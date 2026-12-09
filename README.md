@@ -1,14 +1,8 @@
 # Herdr + OpenCode supervised workers
 
-Claude Code (Opus) plans, delegates and reviews. Local OpenCode workers execute bounded coding tasks. Herdr is the interactive workspace, not the scheduler. First target: Fedora on AMD Ryzen AI Max+ 395 (Strix Halo, 128 GB). This is an initial implementation, not a hardware-validated release.
+Claude Code (Opus) plans, delegates and reviews. Local OpenCode workers execute bounded coding tasks. Herdr is the interactive workspace, not the scheduler. First target: Fedora on AMD Ryzen AI Max+ 395 (Strix Halo, 128 GB). Initial implementation; host acceptance tests are required.
 
-## Resource contract
-
-GPU inference and GPU experiments must not overlap. The launcher holds cooperative per-user GPU and NPU locks. GPU workers acquire both; strict experiments acquire both; NPU workers acquire only the NPU lock. An explicitly opted-in experiment can hold only the GPU lock, allowing a small NPU worker after contention validation. No automatic cloud fallback. Workers are serialized initially, with an on-demand model process that stops after the job. No resident GPU model between jobs.
-
-## Setup
-
-See [installation](docs/SETUP.md), [supervisor workflow](docs/SUPERVISION.md), [resource policy](docs/RESOURCES.md), and [acceptance tests](docs/VALIDATION.md).
+## Quick start
 
 ```bash
 git clone https://github.com/bjoernellens1/herdr-opencode-supervised.git
@@ -17,7 +11,7 @@ bash scripts/install.sh
 hos doctor
 ```
 
-Install and configure models using SETUP.md before running workers. Start Claude Code with Opus inside Herdr; the installed local-worker skill delegates through `hos`, not another cloud agent.
+Follow [setup](docs/SETUP.md) to provision Gufo Qwen4 and optionally FastFlowLM. Start Claude Code with Opus inside Herdr; the installed local-worker skill delegates through `hos`, not another cloud agent.
 
 ```bash
 hos worktree /path/to/project task-001
@@ -25,8 +19,27 @@ hos worker --backend gpu --role implementer --worktree /path/to/project-hos-task
 hos experiment -- ./run-benchmark.sh
 ```
 
-Do not launch Gufo or FastFlowLM independently while using this resource contract. Directly launched workloads, other users and detached child processes are not automatically controlled. Never use concurrent NPU inference in latency-critical measurements by default.
+## Resource policy
 
-## Status
+GPU inference and GPU experiments must not overlap. The launcher holds cooperative per-user GPU and NPU locks. GPU workers acquire both; strict experiments acquire both; NPU workers acquire only the NPU lock. An opted-in experiment can hold only the GPU lock, allowing a small NPU worker after host contention validation. No intentional automatic cloud fallback: OpenCode is explicitly pinned to a local provider, and its policy denies other providers.
 
-Initial scaffold; GPU/NPU model loading, OpenCode API integration, actual task quality and resource isolation must pass host acceptance tests before production use. No model weights, secrets, or private research data are stored here.
+Each worker starts and stops its model process on demand. No model is intentionally kept resident between jobs. Experiments drain existing managed jobs and block new GPU workers until exit. A process stopped with SIGSTOP would retain memory and is not sufficient.
+
+| Role | GPU | NPU |
+| --- | --- | --- |
+| implementer | yes | no |
+| tester | yes | no |
+| reviewer | yes | no |
+| explorer | yes | yes |
+| triage | yes | yes |
+| documenter | yes | yes |
+| light-editor | yes | yes |
+
+- [Installation](docs/SETUP.md)
+- [Claude Code and Herdr workflow](docs/SUPERVISION.md)
+- [Resource policy, idle unloading, experiment modes](docs/RESOURCES.md)
+- [Acceptance tests and measurement protocol](docs/VALIDATION.md)
+
+Do not launch Gufo or FastFlowLM independently while using this resource contract. Directly launched workloads, other users and detached child processes are not automatically controlled. Never use concurrent NPU inference in latency-critical measurements by default. Worktrees are change isolation, not a security sandbox.
+
+No model weights, secrets, or private research data are stored here.

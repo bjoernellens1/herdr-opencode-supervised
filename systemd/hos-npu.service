@@ -1,0 +1,10 @@
+[Unit]
+Description=HOS managed small FastFlowLM NPU worker (on demand)
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/herdr-opencode-supervised/npu-server
+KillMode=control-group
+Restart=no
+TimeoutStopSec=45
+RuntimeMaxSec=45min
+UMask=0077

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HOME/.config/hos/host.env"
+# Fixed small model and bounded context. No GPU backend fallback.
+exec "${FLM_BIN:-flm}" serve qwen3.5:4b --host 127.0.0.1 --port 18081 --ctx-len 8192

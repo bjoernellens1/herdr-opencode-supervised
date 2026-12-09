@@ -1,0 +1,31 @@
+# Acceptance plan (not yet executed on target hardware)
+
+Record date, git commit, kernel, BIOS, firmware, ROCm, XRT, Gufo image digest, FLM/OpenCode/Herdr versions, model revisions and quantizations. Keep private results outside this public repo.
+
+## A. Offline checks
+
+```bash
+python3 -m unittest discover -s tests -v
+bash -n scripts/install.sh scripts/gpu-server scripts/npu-server
+python3 -m json.tool config/opencode.json >/dev/null
+```
+
+## B. Model/agent smoke test
+
+Create a throwaway Git repo with a small function and CPU tests. Create a worktree with hos. Use templates/task.md to request a known small fix and one test. GPU baseline MTP, then DFlash2; verify actual model via /v1/models while running, inspect JSONL log for tool calls and errors, verify expected diff and test independently. Confirm Gufo process/container is absent and port 18080 closed afterward. Test read-only explorer against a prompt requesting an edit; no change allowed. Test NPU independently after GPU stops. Validate small context/tool calling; reject if OpenCode sends unsupported fields or silently falls back. Inspect effective provider policies and accounting to confirm zero paid worker model calls. Neither CLI exit status nor textual report alone counts as success.
+
+## C. Lease and cleanup
+
+Run `hos experiment -- sleep 30` in one shell, then a valid hos worker invocation in another. Expect BUSY (75), no Gufo/FLM load, no listening service ports. When released, worker can run. Test experiment starts while worker is active: it must wait, reject new worker admission during drain, stop models before running experiment. Interrupt worker normally; confirm child and service stopped. Inject wrong model path and missing executable; experiment must fail closed if cleanup cannot be verified. Test timeout, nonzero worker and experiment exits. Simulate stale unit after hard kill then check stop/recovery. Inspect kernel journal.
+
+## D. GPU release and experiment isolation
+
+Measure before worker, during worker, after worker, before experiment and after experiment. Record system memory (free -h, /proc/meminfo), AMD device memory counters (mem_info_vram_used and mem_info_gtt_used under /sys/class/drm/card*/device where present), GPU utilization, processes, and NPU utilization. On UMA, compare with baseline including compositor. Stop other compute jobs. Verify managed service exit and no unexpected GPU inference clients. Run at least three representative Gaussian splatting experiments in strict mode and compare with manually verified no-agent baseline. Report median and p95/p99 frame latency, FPS, peak device/host memory, wall time and failures. Predefine acceptable variation (initial proposal: <=2% median runtime and <=5% p95 latency difference, or tighter based on baseline variance). No GPU inference may run during any strict measurement.
+
+## E. Optional NPU overlap (non-critical only)
+
+First confirm no concurrent-load firmware issues on exact host; use a disposable short GPU workload and small NPU model, then progressively representative runs. Monitor journalctl -k for amdgpu/amdxdna reset, timeout or OOM and use XRT/GPU telemetry. Stop on any error or unexplained slowdown. Compare GPU-alone vs GPU+NPU paired at least three runs; record tail latency and memory. Only after passing agreed thresholds create ~/.config/hos/npu-overlap-validated. This is a manual gate, not proof of permanent safety. Revoke after relevant version/hardware/workload changes. Never enable for latency-sensitive or low-memory experiments.
+
+## F. Token economy and quality
+
+Create 20+ bounded tasks (navigation, mechanical edits, test creation, simple bugfixes, log triage), fixed acceptance tests. Compare Opus-only vs Opus+local GPU vs small NPU for eligible tasks, using identical starting trees and no contamination between arms. Log accepted/failed/retried tasks, elapsed time including cold load and review, local tokens if available, Claude paid tokens, scope violations, test failures and cost per accepted task. Require no degradation on critical acceptance criteria. Tune reasoning/quantization and role routing only after evidence.

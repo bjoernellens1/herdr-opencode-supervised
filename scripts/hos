@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Cooperative resource admission and supervised OpenCode launcher (Linux only)."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess as sp
+import sys
+import time
+import urllib.request
+import uuid
+
+HOME = Path.home()
+CONFIG = HOME / ".config/hos"
+STATE = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hos"
+LOGS = HOME / ".local/state/hos/jobs"
+ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor")
+NPU_ROLES = {"explorer", "triage", "documenter", "light-editor"}
+PORTS = {"gpu": 18080, "npu": 18081}
+MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
+
+class Busy(Exception):
+    pass
+
+def lock(name, wait=False):
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(STATE / (name + ".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        raise Busy(name)
+    except BaseException:
+        os.close(fd)
+        raise
+
+def acquire(stack, names, wait=False):
+    fds = []
+    for name in names:
+        fd = lock(name, wait)
+        stack.callback(os.close, fd)
+        fds.append(fd)
+    return fds
+
+def unit(backend):
+    return "hos-" + backend + ".service"
+
+def ctl(*args, check=True):
+    return sp.run(["systemctl", "--user", *args], check=check, text=True, capture_output=True, timeout=90)
+
+def port_open(backend):
+    with socket.socket() as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex(("127.0.0.1", PORTS[backend])) == 0
+
+def assert_off(backend):
+    state = ctl("show", "-p", "ActiveState", "--value", unit(backend)).stdout.strip()
+    if state not in {"inactive", "failed"} or port_open(backend):
+        raise RuntimeError(f"{backend} not released: {state}, port {PORTS[backend]}")
+    if backend == "gpu":
+        rc = sp.run(["podman", "container", "exists", "hos-gufo"], timeout=15).returncode
+        if rc != 1:
+            raise RuntimeError(f"GPU container cleanup unverified (podman exists rc={rc})")
+
+def stop(backend):
+    ctl("stop", unit(backend))
+    assert_off(backend)
+
+def ready(backend):
+    url = f"http://127.0.0.1:{PORTS[backend]}"
+    path = "/ready" if backend == "gpu" else "/v1/models"
+    deadline = time.monotonic() + 300
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    while time.monotonic() < deadline:
+        if ctl("show", "-p", "ActiveState", "--value", unit(backend)).stdout.strip() in {"failed","inactive"}:
+            raise RuntimeError(f"{backend} server exited; inspect journalctl --user -u {unit(backend)}")
+        try:
+            with opener.open(url + path, timeout=3) as res:
+                if res.status == 200:
+                    with opener.open(url + "/v1/models", timeout=3) as inventory:
+                        ids = [m["id"] for m in json.load(inventory)["data"]]
+                    if MODELS[backend] in ids:
+                        return
+                    raise RuntimeError(f"Expected {MODELS[backend]}, server lists {ids}")
+        except (OSError, ValueError, KeyError):
+            pass
+        time.sleep(2)
+    raise RuntimeError(f"{backend} readiness timed out")
+
+def run_child(argv, cwd=None, timeout=None, stdout=None, env=None, fds=(), stdin=None):
+    child = sp.Popen(argv, cwd=cwd, stdout=stdout, stderr=sp.STDOUT if stdout else None,
+                     env=env, start_new_session=True, pass_fds=tuple(fds), stdin=stdin)
+    try:
+        rc = child.wait(timeout=timeout)
+        # No background children allowed; terminate any surviving same-group descendants.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGTERM)
+        return rc
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGTERM)
+        try:
+            child.wait(timeout=5)
+        except sp.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+        raise
+
+def git(root, *args):
+    return sp.check_output(["git", "-C", str(root), *args], text=True, timeout=30).strip()
+
+def make_worktree(repo, task):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,62}", task):
+        raise ValueError("Use an alphanumeric task ID with optional hyphens.")
+    root = Path(git(Path(repo).resolve(), "rev-parse", "--show-toplevel"))
+    target = root.parent / (root.name + "-hos-" + task)
+    sp.run(["git", "-C", str(root), "worktree", "add", "-b", "hos/" + task, str(target), "HEAD"], check=True)
+    print(target)
+
+def worker_locks(stack, backend, role):
+    with contextlib.ExitStack() as admission:
+        acquire(admission, ["admission"])
+        choices = ["gpu","npu"] if backend == "auto" and role in NPU_ROLES else (["gpu"] if backend == "auto" else [backend])
+        for choice in choices:
+            if choice == "npu" and role not in NPU_ROLES:
+                raise ValueError("Role not eligible for NPU")
+            with contextlib.ExitStack() as attempt:
+                try:
+                    fds = acquire(attempt, ["gpu","npu"] if choice == "gpu" else ["npu"])
+                except Busy:
+                    continue
+                stack.enter_context(attempt.pop_all())
+                return choice, fds
+        raise Busy("accelerators reserved; retry or choose a permitted role")
+
+def worker(args):
+    root = Path(args.worktree).resolve(strict=True)
+    if not (root / ".git").is_file() or Path(git(root,"rev-parse","--show-toplevel")) != root:
+        raise ValueError("Use a linked Git worktree root created with hos worktree.")
+    task = Path(args.task).resolve(strict=True).read_text()
+    if len(task.encode()) > 24000 or not task.strip():
+        raise ValueError("Task must contain 1–24000 bytes; use a bounded assignment.")
+    with contextlib.ExitStack() as locks:
+        backend, fds = worker_locks(locks, args.backend, args.role)
+        print(f"backend={backend} role={args.role}", flush=True)
+        if backend == "gpu":
+            stop("npu")
+        else:
+            assert_off("gpu")
+        stop(backend)
+        LOGS.mkdir(mode=0o700, parents=True, exist_ok=True)
+        log = LOGS / (uuid.uuid4().hex + ".log")
+        print(f"log={log}", flush=True)
+        try:
+            ctl("start", unit(backend))
+            ready(backend)
+            # Explicit model, standalone runner; no --auto or cloud retry.
+            # Remove common API keys, but this is not a network sandbox.
+            env = dict(os.environ)
+            for key in list(env):
+                if key.endswith("_API_KEY") or key in {"ANTHROPIC_AUTH_TOKEN","CLAUDE_CODE_OAUTH_TOKEN","OPENAI_API_KEY"}:
+                    env.pop(key, None)
+            prompt = ("Execute the bounded task below; return a short evidence report. "
+                      "Do not launch GPU/NPU jobs or background processes.\n\n" + task)
+            cli = args.opencode or "opencode"
+            with log.open("x") as out:
+                rc = run_child([cli,"run","--standalone","--model",f"hos-{backend}/worker",
+                                "--agent","hos-"+args.role,"--format","json",prompt],
+                               cwd=root, timeout=args.timeout, stdout=out, env=env, fds=fds,
+                               stdin=sp.DEVNULL)
+        finally:
+            stop(backend)
+        print("exit_code=" + str(rc))
+        print("git_status:\n" + git(root,"status","--short"))
+        print("diff_stat:\n" + git(root,"diff","--stat","HEAD"))
+        # Extract text events without dumping the full tool transcript into Opus.
+        snippets = []
+        with log.open(errors="replace") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                    if event.get("type") == "text":
+                        part = event.get("part", {})
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            snippets.append(part["text"])
+                except (ValueError, AttributeError):
+                    continue
+        print("worker_report (untrusted, verify against diff/tests):")
+        print("".join(snippets)[-4000:] or "No recognized text events; inspect the local log.")
+        return rc
+
+def experiment(args):
+    if not args.command:
+        raise ValueError("Provide a foreground experiment after --")
+    if args.allow_npu and not (CONFIG / "npu-overlap-validated").is_file():
+        raise ValueError("NPU overlap requires host validation marker; see docs/VALIDATION.md.")
+    command = args.command[1:] if args.command[0] == "--" else args.command
+    if not command:
+        raise ValueError("No experiment command")
+    print("Draining managed workers and reserving accelerators...", file=sys.stderr, flush=True)
+    with contextlib.ExitStack() as gpu, contextlib.ExitStack() as npu:
+        # Admission prevents new workers from jumping ahead of a waiting experiment.
+        with contextlib.ExitStack() as admission:
+            acquire(admission, ["admission"], wait=True)
+            gpu_fds = acquire(gpu, ["gpu"], wait=True)
+            npu_fds = acquire(npu, ["npu"], wait=True)
+            stop("gpu")
+            stop("npu")
+            if args.allow_npu:
+                npu.close()
+                npu_fds = []
+        print("Experiment lease active; managed GPU inference stopped.", file=sys.stderr, flush=True)
+        return run_child(command, fds=gpu_fds+npu_fds)
+
+def doctor():
+    for name in ("podman","systemctl","git","opencode","opencode2","herdr","claude","flm","xrt-smi","rocminfo"):
+        print(f"{name}: {shutil.which(name) or 'not found'}")
+    for p in ("/dev/kfd","/dev/dri","/dev/accel","/sys/class/kfd/kfd/topology/nodes"):
+        print(f"{p}: {Path(p).exists()}")
+    print("host config:", CONFIG / "host.env")
+    print("overlap validated:", (CONFIG / "npu-overlap-validated").is_file())
+    for backend in PORTS:
+        result = ctl("show","-p","ActiveState","--value",unit(backend),check=False)
+        print(backend, result.stdout.strip(), "listening:", port_open(backend))
+
+def main():
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    p = argparse.ArgumentParser(description=__doc__)
+    subs = p.add_subparsers(dest="cmd",required=True)
+    subs.add_parser("doctor")
+    subs.add_parser("status")
+    w = subs.add_parser("worktree")
+    w.add_argument("repo"); w.add_argument("task")
+    w = subs.add_parser("worker")
+    w.add_argument("--backend",choices=("gpu","npu","auto"),default="gpu")
+    w.add_argument("--role",choices=ROLES,required=True)
+    w.add_argument("--worktree",required=True); w.add_argument("--task",required=True)
+    w.add_argument("--timeout",type=int,choices=range(1,1801),metavar="SECONDS",default=1800)
+    w.add_argument("--opencode",help="OpenCode V2 executable, if not opencode")
+    e = subs.add_parser("experiment")
+    e.add_argument("--allow-npu",action="store_true")
+    e.add_argument("command",nargs=argparse.REMAINDER)
+    args = p.parse_args()
+    try:
+        if args.cmd in {"doctor","status"}: doctor()
+        elif args.cmd == "worktree": make_worktree(args.repo,args.task)
+        elif args.cmd == "worker": return worker(args)
+        elif args.cmd == "experiment": return experiment(args)
+        return 0
+    except Busy as exc:
+        print("BUSY: " + str(exc),file=sys.stderr); return 75
+    except KeyboardInterrupt:
+        print("Interrupted; managed cleanup attempted.",file=sys.stderr); return 130
+    except (OSError,ValueError,RuntimeError,sp.SubprocessError) as exc:
+        print("FAILED: " + str(exc),file=sys.stderr); return 1
+
+if __name__ == "__main__":
+    sys.exit(main())

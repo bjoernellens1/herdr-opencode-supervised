@@ -1,0 +1,12 @@
+[Unit]
+Description=HOS managed Gufo GPU inference (on demand)
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/herdr-opencode-supervised/gpu-server
+ExecStop=-/usr/bin/podman stop -t 15 hos-gufo
+ExecStopPost=-/usr/bin/podman rm -f hos-gufo
+KillMode=control-group
+Restart=no
+TimeoutStopSec=45
+RuntimeMaxSec=45min
+UMask=0077

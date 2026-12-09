@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ "$(id -u)" != 0 ]] || { echo "Run as your normal user, not root." >&2; exit 1; }
+umask 077
+lib="$HOME/.local/lib/herdr-opencode-supervised"
+oc="$HOME/.config/opencode"
+skill="$HOME/.claude/skills/local-worker"
+mkdir -p "$lib" "$HOME/.local/bin" "$HOME/.config/hos" "$HOME/.config/systemd/user" "$oc" "$skill"
+install -m 755 scripts/hos scripts/gpu-server scripts/npu-server "$lib/"
+ln -sfn "$lib/hos" "$HOME/.local/bin/hos"
+# Don't overwrite host settings, existing OpenCode config, or Claude skill.
+[[ -e "$HOME/.config/hos/host.env" ]] || install -m 600 config/host.env.example "$HOME/.config/hos/host.env"
+for unit in systemd/*.service; do install -m 644 "$unit" "$HOME/.config/systemd/user/"; done
+if [[ ! -e "$oc/opencode.json" && ! -e "$oc/opencode.jsonc" ]]; then
+  install -m 600 config/opencode.json "$oc/opencode.json"
+else
+  echo "Existing OpenCode config preserved. Review/merge config/opencode.json (including policies and roles) before running."
+fi
+if [[ ! -e "$skill/SKILL.md" ]]; then
+  install -m 600 claude/skills/local-worker/SKILL.md "$skill/SKILL.md"
+else
+  echo "Existing local-worker skill preserved; compare with repository version."
+fi
+systemctl --user daemon-reload
+echo "Installed files only; no services enabled or models downloaded."
+echo 'Ensure ~/.local/bin is on PATH; run hos doctor and read docs/SETUP.md.'

@@ -5,8 +5,9 @@ cd "$(dirname "$0")/.."
 umask 077
 lib="$HOME/.local/lib/herdr-opencode-supervised"
 oc="$HOME/.config/opencode"
-skill="$HOME/.claude/skills/local-worker"
-mkdir -p "$lib" "$HOME/.local/bin" "$HOME/.config/hos" "$HOME/.config/systemd/user" "$oc" "$skill"
+skill="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/local-worker"
+codex_skill="$HOME/.agents/skills/local-worker"
+mkdir -p "$lib" "$HOME/.local/bin" "$HOME/.config/hos" "$HOME/.config/systemd/user" "$oc" "$skill" "$codex_skill"
 install -m 755 scripts/hos scripts/gpu-server scripts/npu-server "$lib/"
 ln -sfn "$lib/hos" "$HOME/.local/bin/hos"
 # Don't overwrite host settings, existing OpenCode config, or Claude skill.
@@ -21,6 +22,11 @@ if [[ ! -e "$skill/SKILL.md" ]]; then
   install -m 600 claude/skills/local-worker/SKILL.md "$skill/SKILL.md"
 else
   echo "Existing local-worker skill preserved; compare with repository version."
+fi
+if [[ ! -e "$codex_skill/SKILL.md" ]]; then
+  install -m 600 codex/skills/local-worker/SKILL.md "$codex_skill/SKILL.md"
+else
+  echo "Existing Codex local-worker skill preserved; compare with repository version."
 fi
 systemctl --user daemon-reload
 echo "Installed files only; no services enabled or models downloaded."

@@ -1,6 +1,6 @@
 # Herdr + OpenCode supervised workers
 
-Claude Code (Opus) plans, delegates and reviews. Local OpenCode workers execute bounded coding tasks. Herdr is the interactive workspace, not the scheduler. First target: Fedora on AMD Ryzen AI Max+ 395 (Strix Halo, 128 GB). Initial implementation; host acceptance tests are required.
+Choose Claude Code (Opus) or Codex CLI as supervisor: either plans, delegates and reviews. Local OpenCode workers execute bounded coding tasks. Herdr is the interactive workspace, not the scheduler. First target: Fedora on AMD Ryzen AI Max+ 395 (Strix Halo, 128 GB). Initial implementation; host acceptance tests are required.
 
 ## Quick start
 
@@ -11,7 +11,7 @@ bash scripts/install.sh
 hos doctor
 ```
 
-Follow [setup](docs/SETUP.md) to provision Gufo Qwen4 and optionally FastFlowLM. Start Claude Code with Opus inside Herdr; the installed local-worker skill delegates through `hos`, not another cloud agent.
+Follow [setup](docs/SETUP.md) to provision Gufo Qwen4 and optionally FastFlowLM. Start either `claude` (Opus) or `codex` inside Herdr; both have an installed local-worker skill that delegates through `hos`, not another cloud agent. Claude Code is not a prerequisite for Codex. OpenCode 2.x is required for workers; legacy 1.x is not supported.
 
 ```bash
 hos worktree /path/to/project task-001
@@ -36,7 +36,8 @@ Each worker starts and stops its model process on demand. No model is intentiona
 | light-editor | yes | yes |
 
 - [Installation](docs/SETUP.md)
-- [Claude Code and Herdr workflow](docs/SUPERVISION.md)
+- [Supervisor and Herdr workflow](docs/SUPERVISION.md)
+- [Codex setup](docs/CODEX.md)
 - [Resource policy, idle unloading, experiment modes](docs/RESOURCES.md)
 - [Acceptance tests and measurement protocol](docs/VALIDATION.md)
 

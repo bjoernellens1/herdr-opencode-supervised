@@ -22,20 +22,21 @@ Rootless Podman requires crun for keep-groups. Check device access, shared-memor
 
 ## 2. Install upstream tools
 
-Install Claude Code from https://code.claude.com/docs/en/setup and sign in using your normal supported account. Select Opus in Claude Code; no Anthropic credentials belong in the worker config.
+Install at least one supervisor: Claude Code from https://code.claude.com/docs/en/setup (select Opus), or Codex CLI from https://github.com/openai/codex (select a capable model available to your account). Authenticate normally; no cloud credentials belong in the worker config. See CODEX.md.
 
-Install OpenCode V2 from https://opencode.ai/docs/ and verify `opencode run --help` shows --standalone, --model, --agent and --format. If your V2 binary is opencode2, pass `--opencode opencode2` to hos worker (or adjust your local PATH). Herdr supports V2 in recent versions. Install Herdr from https://herdr.dev/ and inspect version/help.
+Install OpenCode **2.x**, not V1, from https://opencode.ai/docs/ (`npm install -g @opencode/cli` or the official V2 installer). Back up existing V1 settings first; V1 and V2 share config paths and the command name. See https://opencode.ai/docs/migrate-v1. Verify `opencode --version` reports 2.x and `opencode run --help` shows --standalone, --model, --agent and --format. If your V2 binary is opencode2, pass `--opencode opencode2` to hos worker (or adjust your local PATH). Herdr supports V2 in recent versions. Install Herdr from https://herdr.dev/ and inspect version/help.
 
 ```bash
 bash scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"
-mkdir -p ~/.config/opencode ~/.claude
-herdr integration install claude
+mkdir -p ~/.config/opencode
+# For Claude Code, after initial setup: herdr integration install claude
+# For Codex, after initial setup: herdr integration install codex
 herdr integration install opencode
 hos doctor
 ```
 
-The installer does not overwrite existing OpenCode settings or Claude skills. If a config already exists, merge the providers, policies and agents from config/opencode.json manually and review conflicting project/managed settings. The provider allowlist intentionally limits OpenCode to these two local providers; use Claude Code separately. Do not mix V1 keys with V2. Existing plugins/MCP servers may have their own network behavior. For trusted projects only, verify the effective config and disable unwanted plugins before running.
+The installer does not overwrite existing OpenCode settings or Claude/Codex skills. If a config already exists, merge the providers, policies and agents from config/opencode.json manually and review conflicting project/managed settings. The provider allowlist intentionally limits OpenCode to these two local providers; use the selected cloud supervisor separately. Do not mix V1 keys with V2. Existing plugins/MCP servers may have their own network behavior. For trusted projects only, verify the effective config and disable unwanted plugins before running.
 
 ## 3. Gufo model provisioning
 
@@ -54,6 +55,6 @@ Use https://github.com/ROCm/FastFlowLM/releases and official Linux instructions.
 
 ## 5. Acceptance
 
-Follow VALIDATION.md. Services are never enabled at login. Start workers only through hos. To inspect logs use journalctl --user -u hos-gpu.service or hos-npu.service. For upgrades stop all jobs/experiments, install updated files, review config diffs, and repeat validation. To remove managed inference: stop both user units, delete only the installed HOS unit files and launcher files, daemon-reload; preserve logs/models unless explicitly deleting them. Remove the HOS config entries and skill manually to avoid erasing unrelated settings.
+Follow VALIDATION.md. Services are never enabled at login. Start workers only through hos. To inspect logs use journalctl --user -u hos-gpu.service or hos-npu.service. For upgrades stop all jobs/experiments, install updated files, review config diffs, and repeat validation. To remove managed inference: stop both user units, delete only the installed HOS unit files and launcher files, daemon-reload; preserve logs/models unless explicitly deleting them. Remove the HOS config entries and supervisor skills manually to avoid erasing unrelated settings.
 
 References: [Gufo 0.41 install](https://gufo.blog/docs/0.41.0/install), [Gufo Qwen4](https://gufo.blog/docs/0.41.0/models/qwen4-35b-a3b), [Gufo CLI](https://gufo.blog/docs/0.41.0/cli), [OpenCode custom models](https://opencode.ai/docs/models/), [Herdr integrations](https://github.com/herdrdev/herdr), [FastFlowLM](https://github.com/ROCm/FastFlowLM).

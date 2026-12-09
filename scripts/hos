@@ -141,6 +141,13 @@ def worker_locks(stack, backend, role):
                 return choice, fds
         raise Busy("accelerators reserved; retry or choose a permitted role")
 
+def require_opencode_v2(cli):
+    version = sp.check_output([cli, "--version"], text=True, timeout=15).strip()
+    if not re.search(r"(?<![\w.])v?2\.\d+", version):
+        raise RuntimeError(f"OpenCode 2.x required; {cli} reports {version!r}. See docs/SETUP.md.")
+    return version
+
+
 def worker(args):
     root = Path(args.worktree).resolve(strict=True)
     if not (root / ".git").is_file() or Path(git(root,"rev-parse","--show-toplevel")) != root:
@@ -150,6 +157,8 @@ def worker(args):
         raise ValueError("Task must contain 1–24000 bytes; use a bounded assignment.")
     with contextlib.ExitStack() as locks:
         backend, fds = worker_locks(locks, args.backend, args.role)
+        cli = args.opencode or "opencode"
+        print("OpenCode:", require_opencode_v2(cli), flush=True)
         print(f"backend={backend} role={args.role}", flush=True)
         if backend == "gpu":
             stop("npu")
@@ -170,7 +179,6 @@ def worker(args):
                     env.pop(key, None)
             prompt = ("Execute the bounded task below; return a short evidence report. "
                       "Do not launch GPU/NPU jobs or background processes.\n\n" + task)
-            cli = args.opencode or "opencode"
             with log.open("x") as out:
                 rc = run_child([cli,"run","--standalone","--model",f"hos-{backend}/worker",
                                 "--agent","hos-"+args.role,"--format","json",prompt],
@@ -230,7 +238,7 @@ def lease_status(name):
 
 
 def doctor():
-    for name in ("podman","systemctl","git","opencode","opencode2","herdr","claude","flm","xrt-smi","rocminfo"):
+    for name in ("podman","systemctl","git","opencode","opencode2","herdr","claude","codex","flm","xrt-smi","rocminfo"):
         print(f"{name}: {shutil.which(name) or 'not found'}")
     for p in ("/dev/kfd","/dev/dri","/dev/accel","/sys/class/kfd/kfd/topology/nodes"):
         print(f"{p}: {Path(p).exists()}")

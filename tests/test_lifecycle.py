@@ -47,6 +47,13 @@ class Lifecycle(unittest.TestCase):
             run.assert_not_called()
         self.assertEqual(hos.lease_status("gpu"), "free")
 
+    def test_opencode_version_gate(self):
+        with patch.object(hos.sp, "check_output", return_value="1.18.29"):
+            with self.assertRaises(RuntimeError):
+                hos.require_opencode_v2("opencode")
+        with patch.object(hos.sp, "check_output", return_value="2.0.0"):
+            self.assertEqual(hos.require_opencode_v2("opencode"), "2.0.0")
+
     def test_overlap_requires_marker(self):
         with patch.object(hos, "stop") as stop:
             with self.assertRaises(ValueError):
@@ -58,7 +65,7 @@ class Lifecycle(unittest.TestCase):
         task = self.root / "task.md"
         task.write_text("test")
         args = argparse.Namespace(worktree=str(self.root),task=str(task),backend="gpu",role="implementer",timeout=10,opencode=None)
-        with patch.object(hos,"git",return_value=str(self.root)), patch.object(hos,"stop") as stop, patch.object(hos,"ctl"), patch.object(hos,"ready",side_effect=RuntimeError("bad model")), patch.object(hos,"run_child") as run:
+        with patch.object(hos,"git",return_value=str(self.root)), patch.object(hos,"require_opencode_v2",return_value="2.0.0"), patch.object(hos,"stop") as stop, patch.object(hos,"ctl"), patch.object(hos,"ready",side_effect=RuntimeError("bad model")), patch.object(hos,"run_child") as run:
             with self.assertRaises(RuntimeError):
                 hos.worker(args)
             self.assertEqual([x.args[0] for x in stop.call_args_list],["npu","gpu","gpu"])

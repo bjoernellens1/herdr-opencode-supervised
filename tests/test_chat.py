@@ -11,7 +11,7 @@ class Chat(unittest.TestCase):
         p = patch.object(hos, "STATE", Path(self.tmp.name)); p.start(); self.addCleanup(p.stop)
 
     def run_chat(self, **kw):
-        args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role="implementer", npu_profile=None, opencode=None)
+        args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role=None, npu_profile=None, opencode=None)
         vars(args).update(kw)
         calls = []
         def fake_run(argv, **k):
@@ -36,6 +36,17 @@ class Chat(unittest.TestCase):
         calls, _ = self.run_chat(backend="auto", role="explorer", npu_profile="quality")
         self.assertIn("hos-npu/quality", calls[0][0])
         self.assertEqual(hos.lease_status("npu"), "free")
+
+    def test_default_npu_chat_uses_light_editor(self):
+        calls, _ = self.run_chat(backend="npu")
+        argv = calls[0][0]
+        self.assertIn("hos-npu/balanced", argv)
+        self.assertEqual(argv[argv.index("--agent") + 1], "hos-light-editor")
+
+    def test_parser_defaults_to_npu(self):
+        with patch("sys.argv", ["hos", "chat"]), patch.object(hos, "chat", return_value=0) as chat:
+            hos.main()
+        self.assertEqual(chat.call_args.args[0].backend, "npu")
 
 if __name__ == "__main__":
     unittest.main()

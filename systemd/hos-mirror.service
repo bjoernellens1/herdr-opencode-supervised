@@ -1,0 +1,12 @@
+[Unit]
+Description=HOS: mirror background tasks (Claude, agy ACP, detached units) into hc terminals
+
+[Service]
+EnvironmentFile=-%h/.config/hos/host.env
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/lib/herdr-opencode-supervised/hos-mirror
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=default.target

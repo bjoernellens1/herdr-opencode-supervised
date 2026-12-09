@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Mirror background work into hc terminals so the owner sees every task in one place (the hc app/picker).
+
+Sources: Claude Code subagents and background shells (task .output files), agy ACP workers and
+detached systemd user units matching HOS_MIRROR_UNITS. HOS assignments are hc terminals already.
+Each task gets a read-only follower terminal `bg-...`, nested under HOS_MIRROR_PARENT when that
+terminal is live; it closes HOS_MIRROR_GRACE_S after its task ends. A `bg-dashboard` terminal runs
+hos-dash. Runs as the systemd user unit hos-mirror.service (settings in ~/.config/hos/host.env).
+"""
+import glob, hashlib, json, os, re, shlex, subprocess as sp, time
+from pathlib import Path
+
+ENV = os.environ
+PARENT = ENV.get("HOS_MIRROR_PARENT", "supervisor")
+SPACE_DIR = os.path.expanduser(ENV.get("HOS_MIRROR_SPACE_DIR") or "~")  # the app groups terminals by folder
+UNITS = (ENV.get("HOS_MIRROR_UNITS") or "").split()
+CLAUDE_TASKS = ENV.get("HOS_MIRROR_CLAUDE_TASKS", f"/tmp/claude-{os.getuid()}/*/*/tasks/*.output")
+ACP_RUNS = Path(os.path.expanduser(ENV.get("HOS_MIRROR_ACP_RUNS", "~/.local/share/agy-acp-bridge/runs")))
+GRACE_S = int(ENV.get("HOS_MIRROR_GRACE_S", "600"))
+STATE = Path(os.path.expanduser("~/.local/state/hos/mirror.json"))
+DASH = "bg-dashboard"
+HERE = Path(__file__).resolve().parent
+
+def run(cmd):
+    try:
+        return sp.run(cmd, capture_output=True, text=True, timeout=20).stdout
+    except (OSError, sp.SubprocessError):
+        return ""
+
+def claude_sources(now):
+    out = {}
+    for f in glob.glob(CLAUDE_TASKS):
+        try:
+            real = os.path.realpath(f); age = now - os.path.getmtime(real)
+        except OSError:
+            continue
+        tid = Path(f).stem
+        if real.endswith(".jsonl") and age < 300:
+            kind = "agent"
+            try:
+                with open(real, errors="replace") as fh:
+                    kind = next((a for a in (json.loads(l).get("attributionAgent") for l in fh) if a), kind)
+            except (OSError, ValueError):
+                pass
+            out[f"claude:{tid}"] = (f"claude {kind} {tid[:7]}", f"{HERE}/hos-transcript-follow {shlex.quote(real)}")
+        elif not real.endswith(".jsonl") and age < 120 and os.path.getsize(real) > 0:
+            out[f"claude-sh:{tid}"] = (f"claude shell {tid[:7]}", f"tail -n 40 -F {shlex.quote(real)}")
+    return out
+
+def unit_sources():
+    out = {}
+    if not UNITS:
+        return out
+    for line in run(["systemctl", "--user", "list-units", "--state=running", "--no-legend", "--plain", *UNITS]).splitlines():
+        unit = (line.split() or [""])[0]
+        if not unit.endswith(".service") or unit == "hos-mirror.service":
+            continue
+        cmdline = run(["systemctl", "--user", "show", "-p", "ExecStart", "--value", unit])
+        if "agy-acp-run" in cmdline and "--name" in cmdline:
+            name = cmdline.split("--name", 1)[1].split()[0]
+            logs = sorted(glob.glob(str(ACP_RUNS / f"{name}-*.log")), key=os.path.getmtime)
+            if logs:
+                out[f"acp:{name}"] = (f"agy {name}", f"tail -n 40 -F {shlex.quote(logs[-1])}")
+                continue
+        out[f"unit:{unit}"] = (unit.removesuffix(".service"), f"journalctl --user -n 40 -f -u {shlex.quote(unit)}")
+    return out
+
+def term_name(key):
+    base = re.sub(r"[^a-z0-9-]+", "-", key.lower()).strip("-")
+    return ("bg-" + base)[:24] + "-" + hashlib.sha1(key.encode()).hexdigest()[:6]
+
+def live_terminals():
+    try:
+        return {t.get("name") for t in json.loads(run(["hc", "ls", "--json"]) or "{}").get("terminals", [])
+                if t.get("state") == "live"}
+    except ValueError:
+        return None
+
+def start(name, label, cmd, live):
+    parent = ["--parent", PARENT, "--outlive-parent"] if PARENT in live else ["--no-parent"]
+    run(["hc", "run", "--bg", "--name", name, *parent, "--no-notify", "--label", "bg=" + label.replace(" ", "_"),
+         "--cwd", SPACE_DIR, "--", "bash", "-lc", cmd])
+
+def tick(state, now):
+    live = live_terminals()
+    if live is None:
+        return
+    src = {**claude_sources(now), **unit_sources()}
+    for k in src:
+        state["seen"][k] = now
+    terms = state["terms"]
+    for k, name in list(terms.items()):
+        if name not in live:
+            del terms[k]  # the owner closed it, or it exited
+        elif k not in src and now - state["seen"].get(k, 0) > GRACE_S:
+            run(["hc", "kill", name]); run(["hc", "rm", name]); del terms[k]
+    for k, (label, cmd) in src.items():
+        if k not in terms:
+            terms[k] = term_name(k); start(terms[k], label, cmd, live)
+    if DASH not in live:
+        start(DASH, "dashboard", f"watch -t -n 5 {HERE}/hos-dash", live)
+    state["seen"] = {k: v for k, v in state["seen"].items() if now - v < 86400}
+
+def main():
+    state = {"terms": {}, "seen": {}}
+    if STATE.exists():
+        state.update(json.loads(STATE.read_text()))
+    while True:
+        try:
+            tick(state, time.time())
+            STATE.parent.mkdir(parents=True, exist_ok=True)
+            STATE.write_text(json.dumps(state))
+        except Exception as e:  # keep mirroring while hc restarts
+            print("hos-mirror:", e, flush=True)
+        time.sleep(10)
+
+if __name__ == "__main__":
+    main()

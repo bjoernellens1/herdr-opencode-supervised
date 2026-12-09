@@ -142,6 +142,13 @@ class Semantics(unittest.TestCase):
             path.write_text(before)
         self.assertEqual(before, after, "run scripts/gen-opencode-config.py and commit config/opencode.json")
 
+    def test_npu_context_matches_server(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("hos_ctx", str(ROOT / "scripts/hos"))
+        spec = importlib.util.spec_from_loader("hos_ctx", loader); hos = importlib.util.module_from_spec(spec); loader.exec_module(hos)
+        models = (CONFIG.get("provider") or CONFIG["providers"])["hos-npu"]["models"]
+        self.assertEqual({k: m["limit"]["context"] for k, m in models.items()}, hos.NPU_CONTEXT)
+
     def test_install_replaces_only_agents(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:

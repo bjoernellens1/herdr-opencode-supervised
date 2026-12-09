@@ -678,6 +678,7 @@ def steer(args):
     """OpenCode 2.x `run` has no way to inject a message into a running turn (its private --standalone
     server is not addressable), so steering = stop the worker and resume the same session with the new text.
     On a finished assignment this is a follow-up turn (persistent session: the lease is re-acquired)."""
+    text = read_text_arg(args.text)  # validate before stopping a live worker
     rec = load_record(args.name)
     sid = rec.get("session") or session_id(rec["log"])
     if not sid:
@@ -687,7 +688,7 @@ def steer(args):
         release_after_cancel(rec)
     n = rec.get("steers", 0) + 1
     text_file = ASSIGNMENTS / f"{args.name}.steer-{n}.md"
-    text_file.write_text(read_text_arg(args.text))
+    text_file.write_text(text)
     rec = update_record(args.name, state="starting", session=sid, resume_turn=sid, task_file=str(text_file),
                         steers=n, pid=None, start=None, finished=None, error=None)
     launch(rec)

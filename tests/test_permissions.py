@@ -272,9 +272,9 @@ class JobOffload(unittest.TestCase):
     def test_prompt_mentions_offload_rule(self):
         for role in ALL:
             text = self.gen.agent(role, self.runners)["system"]
-            self.assertIn("never run on this machine", text)
+            self.assertIn("never run here", text)
             self.assertEqual("ssh rtx4090" in text, role in RUNNERS, role)
-            self.assertIn("never run on this machine", CONFIG["agents"]["hos-" + role]["system"])
+            self.assertIn("never run here", CONFIG["agents"]["hos-" + role]["system"])
 
     def test_parse_runners_rejects_unsafe(self):
         self.assertEqual(self.gen.parse_runners(""), [])

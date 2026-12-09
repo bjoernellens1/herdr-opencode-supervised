@@ -40,7 +40,7 @@ While a local model is up (`hos status` says "local model active"), the supervis
 
 ## Context windows
 
-GPU worker: 128K (`gufo serve --context 131072`, OpenCode `limit.context` 131072, output 8192). NPU worker: 32K for every profile (`flm serve --ctx-len 32768`, hos `NPU_CONTEXT`, OpenCode `limit.context`) with an explicit `compaction.buffer` of 12K, so compaction starts near 20K tokens. FLM has no prefix cache across requests, so each agent step re-reads the whole conversation and first-token time grows superlinearly (MiniCPM5: 17 s at 14K, 51 s at 28K, 154 s at 56K; TUNING.md). Larger windows (tried 128K on 2026-12-09) made `hos chat` time out. In-chat switching between NPU profiles stays valid because all share the same window; memory admission covers only the starting profile.
+GPU worker: 128K (`gufo serve --context 131072`, OpenCode `limit.context` 131072, output 8192). NPU worker: 32K for every profile (`flm serve --ctx-len 32768`, hos `NPU_CONTEXT`, OpenCode `limit.context`) with an explicit `compaction.buffer` of 12K, so compaction starts near 20K tokens. FLM keeps a prefix cache (a step costs only the tokens since the last matching snapshot), but uncached prefill is superlinear (MiniCPM5: 17 s at 14K, 51 s at 28K, 154 s at 56K; TUNING.md), so large tool results, compaction and window overflow are expensive. Larger windows (tried 128K on 2026-12-09) made `hos chat` time out. In-chat switching between NPU profiles stays valid because all share the same window; memory admission covers only the starting profile.
 
 ## NPU profiles
 

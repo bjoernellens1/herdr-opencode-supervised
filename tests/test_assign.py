@@ -39,6 +39,10 @@ class Base(unittest.TestCase):
         patcher = patch.object(hos, "hc", side_effect=self.fake_hc)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Hermetic: never touch real systemd units (CI has none; locally it would stop live servers).
+        patcher = patch.object(hos, "ctl", return_value=subprocess.CompletedProcess([], 0, "", ""))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         patcher = patch.object(hos, "git", return_value=str(self.worktree))
         patcher.start()
         self.addCleanup(patcher.stop)

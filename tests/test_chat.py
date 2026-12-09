@@ -1,4 +1,4 @@
-import argparse, json, importlib.machinery, importlib.util, subprocess, tempfile, unittest
+import argparse, json, importlib.machinery, importlib.util, os, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,20 +8,28 @@ spec = importlib.util.spec_from_loader("hos_chat", loader); hos = importlib.util
 class Chat(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        p = patch.object(hos, "STATE", Path(self.tmp.name)); p.start(); self.addCleanup(p.stop)
+        for name, value in (("STATE", Path(self.tmp.name)), ("ASSIGNMENTS", Path(self.tmp.name) / "assignments")):
+            p = patch.object(hos, name, value); p.start(); self.addCleanup(p.stop)
 
     def run_chat(self, **kw):
         args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role=None, npu_profile=None, opencode=None)
         vars(args).update(kw)
         calls = []
-        def fake_run(argv, **k):
-            cfg = json.loads(k["env"]["OPENCODE_CONFIG_CONTENT"])
-            calls.append((argv, k, cfg)); self.assertEqual(hos.lease_status(cfg["model"].split("/")[0][4:]), "held")
-            return subprocess.CompletedProcess(argv, 0)
+        test = self
+        class FakeChild:
+            pid = os.getpid()
+            def __init__(self, argv, **k):
+                cfg = json.loads(k["env"]["OPENCODE_CONFIG_CONTENT"])
+                calls.append((argv, k, cfg)); test.assertEqual(hos.lease_status(cfg["model"].split("/")[0][4:]), "held")
+            def wait(self):
+                rec = hos.load_record("chat-" + calls[-1][2]["model"].split("/")[0][4:])
+                test.assertEqual(hos.effective_state(rec), "running")  # visible to hos agents / hos cancel
+                return 0
         with patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "stop") as stop, \
              patch.object(hos, "check_memory"), patch.object(hos, "require_local_gpu_model"), patch.object(hos, "select_npu_model"), \
              patch.object(hos, "ctl"), patch.object(hos, "ready"), patch.object(hos, "host_env", return_value={}), \
-             patch.object(hos.sp, "run", side_effect=fake_run):
+             patch.object(hos.sp, "Popen", FakeChild), \
+             patch.object(hos, "chat_runtime_dropin", return_value=Path(self.tmp.name) / "dropin.conf"):
             self.assertEqual(hos.chat(args), 0)
         return calls, stop
 
@@ -33,6 +41,7 @@ class Chat(unittest.TestCase):
         self.assertEqual(kw["env"]["HIP_VISIBLE_DEVICES"], "-1")
         self.assertEqual([c.args[0] for c in stop.call_args_list], ["gpu", "gpu"])
         self.assertEqual(hos.lease_status("gpu"), "free")
+        self.assertEqual(hos.load_record("chat-gpu")["state"], "done")
 
     def test_auto_light_role_prefers_npu_profile(self):
         calls, _ = self.run_chat(backend="auto", role="explorer", npu_profile="quality")

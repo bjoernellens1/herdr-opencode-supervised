@@ -60,6 +60,11 @@ hos-mirror is a user service: `systemctl --user enable --now hos-mirror`. It pol
 ```bash
 hos chat                                  # NPU (always on), quality profile (qwen4), light-editor role
 hos chat --npu-profile balanced           # light | balanced | fast | quality
+```
+
+A chat is registered like a worker: `hos agents` lists it as `chat-npu` / `chat-gpu`, and a supervisor can end it with `hos cancel chat-gpu` (stops OpenCode, the model and the lease). The model server's 45-minute worker limit does not apply to a chat; it gets `HOS_CHAT_MAX_HOURS` (default 12) through a runtime drop-in removed when the chat ends.
+
+```text
 hos chat --role explorer ~/git/myproject  # read-mostly role, other folder
 hos chat --backend gpu                    # Gufo Qwen worker model, implementer role (any role allowed)
 ```

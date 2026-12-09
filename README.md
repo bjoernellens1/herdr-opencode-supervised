@@ -23,7 +23,7 @@ hos experiment -- ./run-benchmark.sh
 
 ## Resource policy
 
-GPU inference and GPU experiments must not overlap. The launcher holds cooperative per-user GPU and NPU locks. GPU workers acquire both; strict experiments acquire both; NPU workers acquire only the NPU lock. An opted-in experiment can hold only the GPU lock, allowing a small NPU worker after host contention validation. No intentional automatic cloud fallback: OpenCode is explicitly pinned to a local provider, and its policy denies other providers.
+GPU inference and GPU experiments must not overlap. The launcher holds cooperative per-user GPU and NPU locks. GPU workers acquire both; strict experiments acquire both; NPU workers acquire only the NPU lock. An opted-in experiment can hold only the GPU lock, allowing a small NPU worker after host contention validation. Workers run a local model, so they get broad read access and CPU tooling (python, pytest, ruff, cargo, make, read-only kubectl) while commits, pushes, network, installs, systemd/containers and accelerators stay denied; see [permissions](docs/PERMISSIONS.md). No intentional automatic cloud fallback: OpenCode is explicitly pinned to a local provider, and its policy denies other providers.
 
 Each worker starts and stops its model process on demand. No model is intentionally kept resident between jobs. Experiments drain existing managed jobs and block new GPU workers until exit. A process stopped with SIGSTOP would retain memory and is not sufficient.
 
@@ -37,6 +37,7 @@ Each worker starts and stops its model process on demand. No model is intentiona
 | documenter | yes | yes |
 | light-editor | yes | yes |
 
+- [Worker permissions](docs/PERMISSIONS.md)
 - [Installation](docs/SETUP.md)
 - [Supervisor and Herdr workflow](docs/SUPERVISION.md)
 - [Codex setup](docs/CODEX.md)

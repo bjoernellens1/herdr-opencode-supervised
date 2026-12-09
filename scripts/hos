@@ -29,6 +29,10 @@ NPU_PROFILES = {"light": "qwen3.5:4b", "balanced": "minicpm5:15b-a2.5b",
                 "fast": "inkling-2-dflash2:mini", "quality": "qwen4:35b-a3b"}
 DEFAULT_NPU_PROFILE = "balanced"  # light fabricated a fix in validation; see docs/TUNING.md
 MODEL_ROOTS = ("gufo", "flm")
+# Workers may run python/pytest; hide accelerators from their processes so that cannot touch the GPU.
+# The model servers are separate systemd units and are unaffected. Not a sandbox (/dev/kfd stays readable).
+HIDE_ACCELERATORS = {"HIP_VISIBLE_DEVICES": "-1", "ROCR_VISIBLE_DEVICES": "-1", "CUDA_VISIBLE_DEVICES": "-1",
+                     "GPU_DEVICE_ORDINAL": "-1"}
 
 class Busy(Exception):
     pass
@@ -190,8 +194,9 @@ def worker(args):
             for key in list(env):
                 if key.endswith("_API_KEY") or key in {"ANTHROPIC_AUTH_TOKEN","CLAUDE_CODE_OAUTH_TOKEN","OPENAI_API_KEY"}:
                     env.pop(key, None)
+            env.update(HIDE_ACCELERATORS)
             prompt = ("Execute the bounded task below; return a short evidence report. "
-                      "Do not launch GPU/NPU jobs or background processes.\n\n" + task)
+                      "Do not launch GPU/NPU jobs or background processes (accelerators are hidden from your shell).\n\n" + task)
             with log.open("x") as out:
                 rc = run_child([cli,"run","--standalone","--model",f"hos-{backend}/{model_name}",
                                 "--agent","hos-"+args.role,"--format","json",prompt],

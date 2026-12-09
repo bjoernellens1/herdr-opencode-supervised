@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | Idle | unloaded | unloaded | none |
 | GPU worker | Gufo loaded | stopped | prohibited |
-| NPU worker | stopped | small FLM | none or explicitly approved overlap |
+| NPU worker | stopped | FLM, model chosen per job (`--npu-profile`) | none or explicitly approved overlap |
 | Strict experiment | stopped | stopped | exclusive managed lease |
 | NPU overlap experiment | stopped | small FLM only | opt-in, after validation |
 
@@ -28,7 +28,28 @@ After validating contention on this exact driver/firmware and recording the resu
 ```bash
 hos experiment --allow-npu -- ./noncritical-experiment.sh
 ```
-Only small NPU inference is allowed through the worker CLI; roles are restricted to explorer, triage, documenter, light-editor, with 8K context and no build/test permissions. GPU inference remains forbidden. Revoke validation marker after kernel, XRT, firmware, model, or workload changes. Do not use overlap for reported timing, tight VRAM budgets, sensor latency or critical experiments. Watch kernel logs, GPU latency, resident memory and thermal throttling; abort at first error.
+Only small NPU inference is allowed through the worker CLI; roles are restricted to explorer, triage, documenter, light-editor, with 32K context and no build/test permissions. GPU inference remains forbidden. Revoke validation marker after kernel, XRT, firmware, model, or workload changes. Do not use overlap for reported timing, tight VRAM budgets, sensor latency or critical experiments. Watch kernel logs, GPU latency, resident memory and thermal throttling; abort at first error.
+
+## Context windows
+
+GPU worker: 128K (`gufo serve --context 131072`, OpenCode `limit.context` 131072, output 8192). NPU worker: 32K for every profile (`flm serve --ctx-len 32768`). The server and OpenCode values must always match. OpenCode v2 starts compaction when the conversation fills the window minus a buffer of 15% (at least 16K). At 32K that meant compacting at ~16K and again straight after (it keeps ~15K of recent turns), so 32K was too small for the GPU worker and the earlier 8K made NPU compaction meaningless. Qwen4's KV state is small (hybrid linear/sparse attention): 128K reserves 2.9 GiB versus 0.7 GiB at 32K. Measurements and rationale: TUNING.md.
+
+## NPU profiles
+
+`hos worker --backend npu --npu-profile <name>` loads the model for that job only; the unit is stopped afterwards as before. hos writes the choice to `$XDG_RUNTIME_DIR/hos/npu.env`, `npu-server` reads it, and OpenCode runs `hos-npu/<name>`. Profiles (same names in `scripts/hos` and `config/opencode.json`, checked by a test): `light` (qwen3.5:4b), `balanced` (minicpm5:15b-a2.5b, default), `fast` (inkling-2-dflash2:mini), `quality` (qwen4:35b-a3b). NPU role restrictions are unchanged. Switching costs a model load (see TUNING.md for load times).
+
+## Model storage tiers
+
+Daily models stay on local NVMe; unused ones live on the NAS with a symlink left in place, so FastFlowLM still finds them (slower load, same generation speed: weights are copied into accelerator memory at load time). Configure `HOS_MODEL_ARCHIVE` and `HOS_DAILY_MODELS` in host.env, then:
+
+```bash
+hos models status                      # tier, size, last read of every Gufo/FLM model
+hos models archive flm/Qwen3.5-2B-NPU2 # copy to NAS, verify, replace with symlink
+hos models restore flm/Qwen3.5-2B-NPU2 # copy back to NVMe (NAS copy kept)
+hos models tier --unused-days 14 --dry-run   # archive non-daily models not read for 14 days
+```
+
+The configured GPU model (`GUFO_MODEL_REL`) is always daily, and the Gufo container cannot follow a NAS symlink: `gpu-server` and `hos worker` refuse to start an archived GPU model until it is restored. Archive and restore hold all three leases, so no managed model loads while files move. "Last read" uses file access times (`relatime`, about daily resolution). Copies go through a `.hos-partial` folder and are verified by file count and size before the local copy is removed.
 
 ## Does Gufo unload when idle?
 

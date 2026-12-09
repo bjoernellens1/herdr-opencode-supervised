@@ -24,6 +24,8 @@ Use the printed absolute worktree path rather than guessing it. The CLI starts G
 - documenter: named documentation only; GPU or NPU.
 - light-editor: small mechanical edits, no compilation; GPU or NPU.
 
+On the NPU, pick the model per job with `--npu-profile light|balanced|fast|quality` (default balanced, see RESOURCES.md and TUNING.md). The GPU worker has a 128K window; the NPU profiles have 32K.
+
 Role prompts and OpenCode permission rules are in config/opencode.json. CPU test allowlist is intentionally narrow. A test command can still run arbitrary project code or a GPU test; the supervisor must ensure it is CPU-only before delegation. Edit permission is not a file-level sandbox. Use trusted repos, review inherited configs and plugins, and use OS sandboxing or a separate unprivileged user for untrusted code. Do not delegate secrets, credentials or sensitive logs.
 
 ## Token economy

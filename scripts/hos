@@ -24,6 +24,11 @@ ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter"
 NPU_ROLES = {"explorer", "triage", "documenter", "light-editor"}
 PORTS = {"gpu": 18080, "npu": 18081}
 MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
+# NPU models are switched per job; the key is also the OpenCode model name under hos-npu.
+NPU_PROFILES = {"light": "qwen3.5:4b", "balanced": "minicpm5:15b-a2.5b",
+                "fast": "inkling-2-dflash2:mini", "quality": "qwen4:35b-a3b"}
+DEFAULT_NPU_PROFILE = "balanced"  # light fabricated a fix in validation; see docs/TUNING.md
+MODEL_ROOTS = ("gufo", "flm")
 
 class Busy(Exception):
     pass
@@ -73,7 +78,8 @@ def stop(backend):
     ctl("stop", unit(backend))
     assert_off(backend)
 
-def ready(backend):
+def ready(backend, model=None):
+    model = model or MODELS[backend]
     url = f"http://127.0.0.1:{PORTS[backend]}"
     path = "/ready" if backend == "gpu" else "/v1/models"
     deadline = time.monotonic() + 300
@@ -86,9 +92,9 @@ def ready(backend):
                 if res.status == 200:
                     with opener.open(url + "/v1/models", timeout=3) as inventory:
                         ids = [m["id"] for m in json.load(inventory)["data"]]
-                    if MODELS[backend] in ids:
+                    if model in ids:
                         return
-                    raise RuntimeError(f"Expected {MODELS[backend]}, server lists {ids}")
+                    raise RuntimeError(f"Expected {model}, server lists {ids}")
         except (OSError, ValueError, KeyError):
             pass
         time.sleep(2)
@@ -165,12 +171,19 @@ def worker(args):
         else:
             assert_off("gpu")
         stop(backend)
+        profile = getattr(args, "npu_profile", None) or DEFAULT_NPU_PROFILE
+        model_name = "worker" if backend == "gpu" else profile
+        if backend == "npu":
+            select_npu_model(NPU_PROFILES[profile])
+            print(f"npu_profile={profile} model={NPU_PROFILES[profile]}", flush=True)
+        else:
+            require_local_gpu_model()
         LOGS.mkdir(mode=0o700, parents=True, exist_ok=True)
         log = LOGS / (uuid.uuid4().hex + ".log")
         print(f"log={log}", flush=True)
         try:
             ctl("start", unit(backend))
-            ready(backend)
+            ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
             # Explicit model, standalone runner; no --auto or cloud retry.
             # Remove common API keys, but this is not a network sandbox.
             env = dict(os.environ)
@@ -180,7 +193,7 @@ def worker(args):
             prompt = ("Execute the bounded task below; return a short evidence report. "
                       "Do not launch GPU/NPU jobs or background processes.\n\n" + task)
             with log.open("x") as out:
-                rc = run_child([cli,"run","--standalone","--model",f"hos-{backend}/worker",
+                rc = run_child([cli,"run","--standalone","--model",f"hos-{backend}/{model_name}",
                                 "--agent","hos-"+args.role,"--format","json",prompt],
                                cwd=root, timeout=args.timeout, stdout=out, env=env, fds=fds,
                                stdin=sp.DEVNULL)
@@ -237,6 +250,186 @@ def lease_status(name):
     return "free"
 
 
+def host_env():
+    """Read host.env with bash semantics ($HOME etc.) without executing it in this process."""
+    path = CONFIG / "host.env"
+    if not path.is_file():
+        return {}
+    out = sp.run(["bash","-c",'set -a; source "$1" >/dev/null; env -0',"_",str(path)],
+                 check=True, capture_output=True, timeout=15).stdout
+    return dict(item.split("=",1) for item in out.decode().split("\0") if "=" in item)
+
+def select_npu_model(tag):
+    if tag not in NPU_PROFILES.values():
+        raise ValueError(f"Unknown NPU model {tag!r}")
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = STATE / "npu.env.tmp"
+    tmp.write_text(f"FLM_MODEL={tag}\n")
+    os.replace(tmp, STATE / "npu.env")
+
+def model_roots(env=None):
+    env = host_env() if env is None else env
+    roots = {"gufo": Path(env.get("GUFO_MODEL_DIR") or HOME / ".local/share/hos/models"),
+             "flm": Path(env.get("FLM_MODEL_DIR") or HOME / ".config/flm/models")}
+    archive = env.get("HOS_MODEL_ARCHIVE", "").strip()
+    return roots, (Path(archive) if archive else None)
+
+def daily_models(env):
+    """Models that must stay on local NVMe: the configured GPU model plus HOS_DAILY_MODELS."""
+    daily = set()
+    rel = env.get("GUFO_MODEL_REL", "").strip()
+    if rel:
+        daily.add("gufo/" + Path(rel).parts[0])
+    daily.update(x for x in env.get("HOS_DAILY_MODELS", "").split() if x)
+    return daily
+
+def require_local_gpu_model():
+    env = host_env()
+    rel = env.get("GUFO_MODEL_REL", "").strip()
+    if not rel:
+        return
+    roots, _ = model_roots(env)
+    top = roots["gufo"] / Path(rel).parts[0]
+    if top.is_symlink():
+        raise RuntimeError(f"GPU model gufo/{top.name} is archived on the NAS and the container cannot "
+                           f"follow the link; run: hos models restore gufo/{top.name}")
+
+WEIGHT_MIN_BYTES = 1 << 20  # catalog scans (flm list) read small config files; only weights count as use
+
+def tree_size(path):
+    total = files = 0
+    newest_any = newest_weight = 0.0
+    for dirpath, _, names in os.walk(path):
+        for name in names:
+            st = os.lstat(os.path.join(dirpath, name))
+            total += st.st_size; files += 1
+            used = max(st.st_atime, st.st_mtime)
+            newest_any = max(newest_any, used)
+            if st.st_size >= WEIGHT_MIN_BYTES:
+                newest_weight = max(newest_weight, used)
+    return total, files, newest_weight or newest_any
+
+def model_entries(roots):
+    for root_name, root in roots.items():
+        if not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir()):
+            if entry.name.startswith(".") or not (entry.is_dir() or entry.is_symlink()):
+                continue
+            yield root_name, entry
+
+def resolve_model(spec, roots):
+    root_name, _, name = spec.partition("/")
+    if root_name not in roots or not name or "/" in name or name.startswith("."):
+        raise ValueError(f"Name a model as <{'|'.join(MODEL_ROOTS)}>/<folder>, e.g. flm/Qwen3.5-2B-NPU2")
+    return root_name, roots[root_name] / name
+
+def copy_verified(src, dst):
+    """Copy a model tree to dst via a .partial sibling; verify sizes before publishing."""
+    partial = dst.with_name(dst.name + ".hos-partial")
+    if partial.exists():
+        shutil.rmtree(partial)
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src, partial, symlinks=True, copy_function=shutil.copy2)
+    if tree_size(src)[:2] != tree_size(partial)[:2]:
+        shutil.rmtree(partial)
+        raise RuntimeError(f"Copy verification failed for {src}")
+    if dst.exists():
+        shutil.rmtree(dst)
+    os.replace(partial, dst)
+
+@contextlib.contextmanager
+def models_quiescent():
+    """Hold every lease so no managed model loads while files move."""
+    with contextlib.ExitStack() as stack:
+        acquire(stack, ["admission", "gpu", "npu"])
+        for backend in PORTS:
+            assert_off(backend)
+        yield
+
+def archive_model(spec, env=None, force=False):
+    env = host_env() if env is None else env
+    roots, archive = model_roots(env)
+    if archive is None:
+        raise ValueError("Set HOS_MODEL_ARCHIVE in host.env to a NAS directory first.")
+    root_name, path = resolve_model(spec, roots)
+    if path.is_symlink():
+        print(f"{spec}: already on NAS -> {os.readlink(path)}"); return
+    if not path.is_dir():
+        raise ValueError(f"{path} is not a model folder")
+    if f"{root_name}/{path.name}" in daily_models(env) and not force:
+        raise ValueError(f"{spec} is a daily model (GUFO_MODEL_REL/HOS_DAILY_MODELS); use --force to archive it")
+    if not archive.is_dir():
+        raise RuntimeError(f"NAS archive {archive} is not reachable (not mounted?); nothing moved")
+    target = archive / root_name / path.name
+    with models_quiescent():
+        if not (target.is_dir() and tree_size(target)[:2] == tree_size(path)[:2]):
+            copy_verified(path, target)
+        old = path.with_name(path.name + ".hos-old")
+        os.replace(path, old)
+        try:
+            os.symlink(target, path)
+        except BaseException:
+            os.replace(old, path); raise
+        shutil.rmtree(old)
+    print(f"{spec}: archived to {target}")
+
+def restore_model(spec, env=None):
+    env = host_env() if env is None else env
+    roots, _ = model_roots(env)
+    root_name, path = resolve_model(spec, roots)
+    if not path.is_symlink():
+        print(f"{spec}: already local"); return
+    target = Path(os.readlink(path))
+    if not target.is_dir():
+        raise RuntimeError(f"NAS copy missing: {target}")
+    with models_quiescent():
+        copy_verified(target, path.with_name(path.name + ".hos-restore"))
+        path.unlink()
+        os.replace(path.with_name(path.name + ".hos-restore"), path)
+    print(f"{spec}: restored to local NVMe (NAS copy kept at {target})")
+
+def tier_models(days, dry_run=False, env=None):
+    """Archive local, non-daily models whose files were not read for `days` days (relatime)."""
+    env = host_env() if env is None else env
+    roots, archive = model_roots(env)
+    if archive is None:
+        raise ValueError("Set HOS_MODEL_ARCHIVE in host.env to a NAS directory first.")
+    if not archive.is_dir():
+        raise RuntimeError(f"NAS archive {archive} is not reachable (not mounted?); nothing moved")
+    daily, cutoff = daily_models(env), time.time() - days * 86400
+    for root_name, entry in list(model_entries(roots)):
+        spec = f"{root_name}/{entry.name}"
+        if entry.is_symlink() or spec in daily:
+            continue
+        if tree_size(entry)[2] < cutoff:
+            print(("would archive " if dry_run else "archiving ") + spec, flush=True)
+            if not dry_run:
+                archive_model(spec, env)
+
+def models_status(env=None):
+    env = host_env() if env is None else env
+    roots, archive = model_roots(env)
+    daily = daily_models(env)
+    print(f"archive: {archive or 'not configured (HOS_MODEL_ARCHIVE)'}")
+    for root_name, entry in model_entries(roots):
+        spec = f"{root_name}/{entry.name}"
+        if entry.is_symlink():
+            target = Path(os.readlink(entry))
+            size = tree_size(target)[0] if target.is_dir() else 0
+            tier, last = ("nas" if target.is_dir() else "nas-missing"), "-"
+        else:
+            size, _, newest = tree_size(entry)
+            tier, last = "local", time.strftime("%Y-%m-%d", time.localtime(newest))
+        flag = " daily" if spec in daily else ""
+        print(f"{tier:11s} {size/2**30:7.1f} GiB  last-read {last:10s}  {spec}{flag}")
+
+def models(args):
+    if args.action == "status": models_status()
+    elif args.action == "archive": archive_model(args.model, force=args.force)
+    elif args.action == "restore": restore_model(args.model)
+    elif args.action == "tier": tier_models(args.unused_days, args.dry_run)
+
 def doctor():
     for name in ("podman","systemctl","git","opencode","opencode2","herdr","claude","codex","flm","xrt-smi","rocminfo"):
         print(f"{name}: {shutil.which(name) or 'not found'}")
@@ -265,6 +458,15 @@ def main():
     w.add_argument("--worktree",required=True); w.add_argument("--task",required=True)
     w.add_argument("--timeout",type=int,metavar="SECONDS",default=1800)
     w.add_argument("--opencode",help="OpenCode V2 executable, if not opencode")
+    w.add_argument("--npu-profile",choices=sorted(NPU_PROFILES),
+                   help=f"NPU model for this job (default {DEFAULT_NPU_PROFILE}); " +
+                        ", ".join(f"{k}={v}" for k,v in NPU_PROFILES.items()))
+    m = subs.add_parser("models", help="Model storage tiers: daily models on local NVMe, unused ones on the NAS")
+    ms = m.add_subparsers(dest="action", required=True)
+    ms.add_parser("status")
+    a = ms.add_parser("archive"); a.add_argument("model"); a.add_argument("--force", action="store_true")
+    r = ms.add_parser("restore"); r.add_argument("model")
+    t = ms.add_parser("tier"); t.add_argument("--unused-days", type=int, default=14); t.add_argument("--dry-run", action="store_true")
     e = subs.add_parser("experiment")
     e.add_argument("--allow-npu",action="store_true")
     e.add_argument("command",nargs=argparse.REMAINDER)
@@ -276,6 +478,7 @@ def main():
         elif args.cmd == "worktree": make_worktree(args.repo,args.task)
         elif args.cmd == "worker": return worker(args)
         elif args.cmd == "experiment": return experiment(args)
+        elif args.cmd == "models": models(args)
         return 0
     except Busy as exc:
         print("BUSY: " + str(exc),file=sys.stderr); return 75

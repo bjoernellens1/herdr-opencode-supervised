@@ -1,0 +1,8 @@
+[Unit]
+Description=HOS model storage tiers: archive unused models to the NAS
+[Service]
+Type=oneshot
+# Holds all hos leases while moving files; fails without moving anything if the NAS is not mounted.
+ExecStart=%h/.local/lib/herdr-opencode-supervised/hos models tier --unused-days 14
+Nice=10
+IOSchedulingClass=idle

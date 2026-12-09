@@ -8,3 +8,5 @@ Restart=no
 TimeoutStopSec=45
 RuntimeMaxSec=45min
 UMask=0077
+# FastFlowLM maps NPU buffers with mlock; the user-manager default (8 MiB) makes it fail.
+LimitMEMLOCK=infinity

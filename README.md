@@ -16,6 +16,8 @@ Follow [setup](docs/SETUP.md) to provision Gufo Qwen4 and optionally FastFlowLM.
 ```bash
 hos worktree /path/to/project task-001
 hos worker --backend gpu --role implementer --worktree /path/to/project-hos-task-001 --task /path/to/task.md
+hos worker --backend npu --npu-profile balanced --role explorer --worktree /path/to/project-hos-task-001 --task /path/to/task.md
+hos models status   # daily models on local NVMe, unused ones archived to the NAS
 hos experiment -- ./run-benchmark.sh
 ```
 
@@ -40,6 +42,7 @@ Each worker starts and stops its model process on demand. No model is intentiona
 - [Codex setup](docs/CODEX.md)
 - [Resource policy, idle unloading, experiment modes](docs/RESOURCES.md)
 - [Acceptance tests and measurement protocol](docs/VALIDATION.md)
+- [Measured tuning: context, NPU models, GPU+NPU overlap](docs/TUNING.md)
 
 Do not launch Gufo or FastFlowLM independently while using this resource contract. Directly launched workloads, other users and detached child processes are not automatically controlled. Never use concurrent NPU inference in latency-critical measurements by default. Worktrees are change isolation, not a security sandbox.
 

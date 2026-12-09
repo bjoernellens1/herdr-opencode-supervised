@@ -47,11 +47,23 @@ podman pull ghcr.io/gufo-org/toolboxes/gufo-runtime:0.41.0
 
 Download the two UD-Q4_K_XL shards from https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF into the model directory. Download Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf from https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF for the optional drafter. Keep shard filenames intact. The official alternative is `gufo model install qwen4-35b-a3b-q4` inside a persistent Gufo environment, then copy the printed files into the dedicated directory. Approx 37 GB disk for model, projector and drafter; text-only does not need the projector. Record model revisions and hashes for reproducibility.
 
-Edit ~/.config/hos/host.env: set GUFO_MODEL_REL to the actual first shard relative to GUFO_MODEL_DIR; GUFO_DRAFT_REL to the actual drafter. MTP is the default baseline. After acceptance, set GUFO_SPECULATIVE=dflash2 and repeat. Do not mount arbitrary project folders as the model directory; :Z relabels the dedicated directory. The container uses only GPU devices, one session, 32K context, loopback port 18080. No autostart.
+Edit ~/.config/hos/host.env: set GUFO_MODEL_REL to the actual first shard relative to GUFO_MODEL_DIR; GUFO_DRAFT_REL to the actual drafter. MTP is the default baseline. After acceptance, set GUFO_SPECULATIVE=dflash2 and repeat. Do not mount arbitrary project folders as the model directory; :Z relabels the dedicated directory. The container uses only GPU devices, one session, 128K context, loopback port 18080. No autostart.
 
-## 4. Optional FastFlowLM
+## 4. FastFlowLM (NPU)
 
-Use https://github.com/ROCm/FastFlowLM/releases and official Linux instructions. Confirm the release is compatible with your existing Fedora kernel/XRT; don't replace a working XRT stack blindly. If no compatible Linux build exists, leave NPU disabled. Verify `flm --version`, `flm list`, `flm serve --help`. Pull `flm pull qwen3.5:4b`. If needed set FLM_BIN to its absolute path in host.env. The service uses a fixed 4B model, 8K context and loopback port 18081. Test alone first. Large Qwen4 NPU is supported by recent FLM releases, but is deliberately not the concurrent experiment worker.
+Use the portable Linux build from https://github.com/ROCm/FastFlowLM/releases (`fastflowlm_<ver>_linux.tar.gz`, tested with 1.0.15 on Fedora 44, kernel 7.2, in-tree amdxdna 0.10, NPU firmware 1.1.2.65). It bundles its own XRT runtime, so it needs no root and does not touch a system XRT:
+
+```bash
+v=1.0.15; d=$HOME/.local/lib/fastflowlm-$v
+mkdir -p "$d" && tar -xzf fastflowlm_${v}_linux.tar.gz -C "$d"
+ln -sfn "$d/flm" ~/.local/bin/flm
+flm pull qwen3.5:4b            # light (default) profile
+flm pull minicpm5:15b-a2.5b    # optional profiles: balanced, fast, quality
+flm pull inkling-2-dflash2:mini
+flm pull qwen4:35b-a3b         # ~42 GiB
+```
+
+FLM needs a large locked-memory limit. `flm validate` in an ordinary shell may report "Memlock limit is too low (8MB)"; a limits.d entry (e.g. `<user> - memlock 33554432`) applies to new login sessions, and hos-npu.service sets `LimitMEMLOCK=infinity` because systemd user units otherwise get 8 MiB and FLM fails with `mmap ... Resource temporarily unavailable`. Check with `systemd-run --user --pipe -p LimitMEMLOCK=infinity flm validate`. Set FLM_BIN to the absolute path in host.env. `xrt-smi` is not part of the portable build; FLM sets the power mode itself (`--pmode`, default performance). Test alone first, and check `journalctl -k | grep amdxdna` for timeouts. Other NPU users on the host (containers using the NPU directly) are not covered by the hos lease.
 
 ## 5. Acceptance
 

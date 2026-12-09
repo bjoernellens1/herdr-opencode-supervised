@@ -1,4 +1,6 @@
-# Acceptance plan (not yet executed on target hardware)
+# Acceptance plan
+
+Status 2026-12-09 on the target host: A passed (23 unit tests); B passed for the GPU worker (MTP, 32K and 128K) and the NPU explorer on all four profiles (read-only held); C BUSY/lease test passed; E partially (GPU+NPU concurrent serving stable, see TUNING.md), marker not created; B2, D, F not yet run. DFlash2 not tested.
 
 Record date, git commit, kernel, BIOS, firmware, ROCm, XRT, Gufo image digest, FLM/OpenCode/Herdr versions, model revisions and quantizations. Keep private results outside this public repo.
 

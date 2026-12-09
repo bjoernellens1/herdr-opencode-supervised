@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$HOME/.config/hos/host.env"
-# Fixed small model and bounded context. No GPU backend fallback.
-exec "${FLM_BIN:-flm}" serve qwen3.5:4b --host 127.0.0.1 --port 18081 --ctx-len 8192
+# hos worker writes the per-job model (an NPU profile) here before starting the unit.
+sel="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hos/npu.env"
+FLM_MODEL=qwen3.5:4b
+[[ -f "$sel" ]] && source "$sel"
+[[ "$FLM_MODEL" =~ ^[a-z0-9.-]+:[a-z0-9.-]+$ ]] || { echo "Invalid FLM_MODEL" >&2; exit 2; }
+# 32K context: FLM default for these models, keeps OpenCode compaction sane. No GPU backend fallback.
+exec "${FLM_BIN:-flm}" serve "$FLM_MODEL" --host 127.0.0.1 --port 18081 --ctx-len 32768

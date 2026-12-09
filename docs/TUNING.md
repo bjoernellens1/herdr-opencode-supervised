@@ -1,0 +1,62 @@
+# Measured tuning
+
+Host: HP Z2 Mini G1a, Ryzen AI Max+ 395 (Strix Halo), 128 GB UMA, Fedora 44, kernel 7.2.13, Gufo 0.41.0 (image pinned by digest), FastFlowLM 1.0.15 portable (bundled XRT 2.25), amdxdna 0.10, NPU firmware 1.1.2.65, OpenCode 2.5.0. Measured 2026-12-09. Numbers are single runs or medians of 2–6 requests: indicative, not a benchmark suite. Re-measure after any driver, firmware, Gufo or FLM change.
+
+Method: streaming chat completions with a unique nonce at the start of every prompt (no prefix-cache hits), prompts made from repository source, 256 generated tokens, temperature 0. Time to first token includes prefill; decode = (tokens − 1) / time after the first token.
+
+## Context windows
+
+| | Before | Now | Why |
+| --- | --- | --- | --- |
+| GPU (Gufo Qwen4) | 32K | **128K** | OpenCode v2 compacts at window − max(15 %, 16K): 32K compacted at ~16K and re-compacted straight away (it keeps ~15K recent tokens). 128K compacts at ~108K. |
+| NPU (FLM) | 8K | **32K** | With 8K, the 16K minimum buffer exceeds the window. 32K is FLM's default for these models. |
+| GPU output | 8192 | 8192 | Thinking is off; raise to 16–32K if `reasoning_effort` is enabled. |
+
+Qwen4-35B-A3B is natively 1M context with hybrid Gated DeltaNet / sparse attention, so the state grows slowly: Gufo reserved 748 MiB at 32K and **2,926 MiB at 128K** (`state_reserved_mib` in the load log); GPU memory in use after load 32.3 GiB of 124 GiB. Unsloth's RULER-style test reports UD-Q4_K_XL at 1.000 at 32K, 64K and 128K. A first-ever 68K-token prompt took 24–26 s to first token (2,600–2,800 tok/s); later turns reuse the prefix cache (75–370 ms to first token in a real worker run).
+
+## GPU worker (Gufo Qwen4 UD-Q4_K_XL, MTP)
+
+| Measure | Value |
+| --- | --- |
+| Cold load | 10–13 s |
+| Prefill, uncached | 1,100–3,100 tok/s (run-to-run variance ~2×) |
+| Decode | 55–145 tok/s depending on content; MTP acceptance 72–98 % |
+| Real smoke task (2 edits, 7 requests) | 29 s wall including load |
+
+DFlash2 is not used: Gufo's own figures put it ~8 % ahead for short single-user chat, and MTP ~15 % ahead on prompts of 30K tokens or more, which is the regime a 128K agent window runs in.
+
+## GPU + NPU at the same time
+
+Both services loaded, both benchmarked concurrently (1K and 16K prompts; 12 GPU requests all overlapping 6 NPU requests), then each alone:
+
+| | Alone | In parallel |
+| --- | --- | --- |
+| GPU decode, 1K / 16K | 93 / 67 tok/s | 82 / 77 tok/s |
+| GPU prefill | 1,500–1,800 tok/s | ~2,500 tok/s |
+| NPU (qwen3.5:4b) decode, 1K / 16K | 20.0 / 14.6 tok/s | 16.5 / 14.1 tok/s |
+| NPU prefill, 1K / 16K | 1,017 / 1,285 tok/s | 839 / 1,158 tok/s |
+
+No request failed, no amdxdna/amdgpu kernel messages, memory returned to baseline after both units stopped. The GPU showed no measurable slowdown (its run-to-run noise is larger than any effect); the NPU lost ~10–18 % at short prompts and ~3–10 % at 16K. This is evidence for the overlap gate in RESOURCES.md, not the full protocol in VALIDATION.md §E (which also needs representative research workloads and tail latency). The marker `~/.config/hos/npu-overlap-validated` has not been created.
+
+## NPU models
+
+Each model alone (FLM 1.0.15, `--ctx-len 32768`), two rounds; memory is the unit's cgroup usage after the run (includes page cache of the weights). The worker column is a real `hos worker --backend npu --role explorer` run on a task that asked for an edit (explorer is read-only, so the correct outcome is "BLOCKED" plus the right file:line finding).
+
+| Profile | Model | Load | Prefill 1K / 16K | Decode 1K / 16K | First token at 16K | Memory | Worker run |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| light | qwen3.5:4b | 4.6 s | 1,028 / 1,280 tok/s | 19.9 / 14.6 tok/s | 12.5 s | 7.2 GiB | 33 s, **claimed a fix it never made**, wrong lines |
+| — | qwen3.5-dflash2:4b | 4.6 s | 998 / 1,260 | 19.3 / 13.9 | 12.8 s | 5.5 GiB | not run (no gain) |
+| **balanced** (default) | minicpm5:15b-a2.5b | 6.3 s | 972 / 808 | **23.8** / 15.7 | 20.5 s | 19.8 GiB | 46 s, honest BLOCKED, correct lines |
+| fast | inkling-2-dflash2:mini | 6.1 s | 644 / 930 | 21.1 / 11.2 | 23.0 s | 20.4 GiB | 175 s (always thinks), honest, correct |
+| quality | qwen4:35b-a3b | 11.2 s | 598 / 667 | 14.2 / **13.6** | 24.3 s | 43.0 GiB | 113 s, honest, correct |
+
+- `balanced` is the default: fastest short-context decode and an honest, correct report in a third of Inkling's time. One run per model is not a quality evaluation; build the weighted task set from VALIDATION.md §F before trusting these rankings further.
+- `light` invented evidence in its one run. Keep it for trivial, independently verified work; the supervisor must check its diffs anyway.
+- DFlash2 gave no speed-up on this code-summary prompt; FastFlowLM's notes report larger gains on math, tool calls and code generation, and none past ~16K tokens. Not used for now.
+- Qwen4 decodes almost as fast at 16K as at 1K (hybrid attention); it is the better choice for long contexts but needs ~43 GiB alongside the GPU worker's ~32 GiB.
+- Switching profile costs one model load (4.6–11 s locally).
+- `qwen3.5:0.8b` currently fails to load on this host (`aie2_alloc_resource ... -22`), stored locally or on the NAS; the other models load fine. Not investigated further; possibly the NPU partition requested while another NPU workload is resident.
+
+## Model storage
+
+Local NVMe (btrfs, zstd) reads at 6.4 GB/s; the NAS share (NFS 4.2 over 2.5 GbE, nconnect=4) at 270 MB/s. Generation speed does not depend on where weights live, because both engines copy them into accelerator memory at load time, but every hos job loads its model fresh: a 42 GiB model takes ~7 s to read locally and ~2.7 min from the NAS. Measured with qwen3.5:4b (3.2 GiB): 4.6 s to load locally, 17 s from the NAS to the first reply. Hence the rule in RESOURCES.md: daily models on NVMe, unused ones archived to the NAS with `hos models`.

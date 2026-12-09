@@ -12,7 +12,7 @@ install -m 755 scripts/hos scripts/gpu-server scripts/npu-server "$lib/"
 ln -sfn "$lib/hos" "$HOME/.local/bin/hos"
 # Don't overwrite host settings, existing OpenCode config, or Claude skill.
 [[ -e "$HOME/.config/hos/host.env" ]] || install -m 600 config/host.env.example "$HOME/.config/hos/host.env"
-for unit in systemd/*.service; do install -m 644 "$unit" "$HOME/.config/systemd/user/"; done
+for unit in systemd/*.service systemd/*.timer; do install -m 644 "$unit" "$HOME/.config/systemd/user/"; done
 if [[ ! -e "$oc/opencode.json" && ! -e "$oc/opencode.jsonc" ]]; then
   install -m 600 config/opencode.json "$oc/opencode.json"
 else

@@ -3,6 +3,11 @@ set -euo pipefail
 source "$HOME/.config/hos/host.env"
 : "${GUFO_MODEL_REL:?Set GUFO_MODEL_REL in host.env}"
 [[ -d "$GUFO_MODEL_DIR" && -f "$GUFO_MODEL_DIR/$GUFO_MODEL_REL" ]]
+# The container only sees GUFO_MODEL_DIR; a model archived to the NAS (symlink) must be restored first.
+case "$(realpath "$GUFO_MODEL_DIR/$GUFO_MODEL_REL")" in
+  "$(realpath "$GUFO_MODEL_DIR")"/*) ;;
+  *) echo "GPU model is outside GUFO_MODEL_DIR (archived?); run: hos models restore gufo/${GUFO_MODEL_REL%%/*}" >&2; exit 2 ;;
+esac
 args=(--speculative "$GUFO_SPECULATIVE")
 case "$GUFO_SPECULATIVE" in
   mtp|off) ;;
@@ -18,6 +23,6 @@ exec /usr/bin/podman run --rm --name hos-gufo --pull=never \
   --userns=keep-id:uid=1000,gid=1000 --group-add keep-groups \
   --device /dev/kfd --device /dev/dri --ulimit memlock=-1 \
   -p 127.0.0.1:18080:8080 -v "$GUFO_MODEL_DIR:/models:ro,Z" \
-  "$GUFO_IMAGE" gufo serve --host 0.0.0.0 --port 8080 \
-  --served-model-name hos-qwen4 llm --model "/models/$GUFO_MODEL_REL" \
-  --context 32768 --sessions 1 --think off "${args[@]}"
+  "$GUFO_IMAGE" gufo serve --host 0.0.0.0 --port 8080 llm \
+  --served-model-name hos-qwen4 --model "/models/$GUFO_MODEL_REL" \
+  --context 131072 --sessions 1 --think off "${args[@]}"

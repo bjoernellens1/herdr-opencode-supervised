@@ -66,3 +66,13 @@ Each model alone (FLM 1.0.15, `--ctx-len 32768`), two rounds; memory is the unit
 ## Model storage
 
 Local NVMe (btrfs, zstd) reads at 6.4 GB/s; the NAS share (NFS 4.2 over 2.5 GbE, nconnect=4) at 270 MB/s. Generation speed does not depend on where weights live, because both engines copy them into accelerator memory at load time, but every hos job loads its model fresh: a 42 GiB model takes ~7 s to read locally and ~2.7 min from the NAS. Measured with qwen3.5:4b (3.2 GiB): 4.6 s to load locally, 17 s from the NAS to the first reply. Hence the rule in RESOURCES.md: daily models on NVMe, unused ones archived to the NAS with `hos models`.
+
+## NPU context sweet spot (2026-12-09)
+
+`hos chat` on the NPU at 128K never finished a repository overview: OpenCode timed out waiting for response headers at ~62K tokens. Measured MiniCPM5 (balanced) time to first token with repository source prompts, cold (nonce at the start), FLM 1.0.15:
+
+| Prompt tokens | 3.5K | 7.2K | 14.1K | 28.5K | 41.9K | 56.0K |
+| --- | --- | --- | --- | --- | --- | --- |
+| First token | 3.1 s | 7.2 s | 17.2 s | 51.2 s | 94.5 s | 154.0 s |
+
+Prefill is superlinear (~1,000 tok/s short, ~360 tok/s at 56K). FLM keeps **no prefix cache across requests**: the same 28.5K prompt with a short appended turn took 52.3 s again (first request 49.0 s). So every agent step re-reads the whole conversation, unlike Gufo on the GPU (75–370 ms on cached turns). Decision: every NPU profile runs at 32K (`--ctx-len 32768`, OpenCode `limit.context` 32768) with `compaction.buffer` 12000 and `compaction.keep.tokens` 4000: compaction starts near 20K tokens (~20–30 s per step) and restarts from a few thousand tokens. One run per point; re-measure for other profiles before changing them.

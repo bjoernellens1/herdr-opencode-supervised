@@ -130,7 +130,7 @@ class NpuProfiles(unittest.TestCase):
 
     def test_select_writes_only_known_models(self):
         hos.select_npu_model("qwen4:35b-a3b")
-        self.assertEqual((self.root / "locks/npu.env").read_text(), "FLM_MODEL=qwen4:35b-a3b\nFLM_CTX=131072\n")
+        self.assertEqual((self.root / "locks/npu.env").read_text(), "FLM_MODEL=qwen4:35b-a3b\n")
         with self.assertRaises(ValueError):
             hos.select_npu_model("evil; rm -rf /")
 

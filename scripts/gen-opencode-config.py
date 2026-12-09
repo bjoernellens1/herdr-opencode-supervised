@@ -13,6 +13,7 @@ import argparse
 import json
 import re
 import shutil
+import subprocess
 from pathlib import Path
 
 CONFIG = Path(__file__).resolve().parents[1] / "config/opencode.json"
@@ -46,7 +47,7 @@ SYSTEM = (
     "~/.local/share/agy-acp-bridge and /tmp; read-only shell utilities (ls, cat, head, tail, wc, stat, file, du, df, "
     "diff, sort, uniq, cut, jq, rg, grep, find without -delete/-exec, tree, which, env, date, nvidia-smi/rocm-smi "
     "queries); git status/diff/log/show/blame/branch/rev-parse/ls-files/grep; kubectl get/describe/logs/top; "
-    "python -c for read-only inspection. {role_extra}"
+    "python -c for read-only inspection. {role_extra}{remote}"
     "Shell rules are checked per simple command; redirects (>), eval and dynamic command names are denied, so "
     "prefer plain commands without redirects. A denied command is not a pass: report it as BLOCKED, never work around it. "
     "If blocked, stop and explain. End with status DONE/BLOCKED/PARTIAL, changed files, commands actually run and "
@@ -101,6 +102,15 @@ def flag_denies(cmd, *flags):
     """Match a flag as its own word (also directly after the command), not as a substring of a name."""
     return [p for f in flags for p in (f"{cmd} {f}*", f"{cmd} * {f}*")]
 
+SECRET_SHELL = [
+    "*/.ssh*", "*.ssh/*", "*/.gnupg*", "*/.aws*", "*/.kube*", "*/.netrc*", "*/.git-credentials*",
+    "*.env", "*.env *", "*.env.local*", "*.env.prod*", "*id_rsa*", "*id_ed25519*", "*.pem", "*.pem *",
+]
+# Re-denied after a job-offload allow (which would otherwise win under last-match): redirects and destructive forms.
+OFFLOAD_DENY = ["*>*", "*<(*", "* rm *", "* rm", "*rmdir *", "*sudo*", "*shutdown*", "*reboot*", "*poweroff*",
+               "*mkfs*", "* dd *", "*kill *", "*pkill*", "*kubectl delete*", "*delete *", "*git push*", *SECRET_SHELL]
+RUNNER_RE = re.compile(r"[A-Za-z0-9_./-]+( [A-Za-z0-9_.@:=-]+)*")
+
 # Explicit denies placed last so they win over the broad allows above.
 DENY_SHELL = [
     # redirects can write anywhere
@@ -129,14 +139,38 @@ DENY_SHELL = [
     "pip install*", "pip3 install*", "pip *", "pip3 *", "python* -m pip*", "uv pip*", "uv add*", "uv sync*",
     "npm install*", "npm i *", "npm ci*", "npm add*", "pnpm install*", "pnpm add*", "yarn add*", "yarn install*",
     "cargo install*", "cargo add*", "cargo publish*", "dnf*", "yum*", "apt*", "brew*", "conda*", "mamba*",
-    # secrets
-    "*/.ssh*", "*.ssh/*", "*/.gnupg*", "*/.aws*", "*/.kube*", "*/.netrc*", "*/.git-credentials*",
-    "*.env", "*.env *", "*.env.local*", "*.env.prod*", "*id_rsa*", "*id_ed25519*", "*.pem", "*.pem *",
+    *SECRET_SHELL,
 ]
 DENY_OTHER = [rule("subagent", "*", "deny"), rule("webfetch", "*", "deny"), rule("websearch", "*", "deny")]
 SECRET_FILES = ["*.env", "*.env.*", "*.pem", "*id_rsa*", "*id_ed25519*", "*/.ssh/*", "*/.gnupg/*", "*/.aws/*"]
 
-def permissions(role):
+def parse_runners(text):
+    """HOS_JOB_OFFLOAD_COMMANDS: comma-separated command prefixes, e.g. "sw-cluster-run,ssh rtx4090". A bare ssh is refused."""
+    runners = [r.strip() for r in (text or "").split(",") if r.strip()]
+    for r in runners:
+        if not RUNNER_RE.fullmatch(r):
+            raise ValueError(f"Invalid job-offload command {r!r}: use a plain command prefix without globs or shell syntax")
+        if r.split()[0] in {"ssh", "scp", "rsync", "sftp"} and len(r.split()) < 2:
+            raise ValueError(f"Job-offload command {r!r} must name the host, e.g. 'ssh rtx4090'")
+    return runners
+
+def host_runners(path):
+    """Read HOS_JOB_OFFLOAD_COMMANDS from a host.env (bash syntax) without executing it in this process."""
+    path = Path(path).expanduser()
+    if not path.is_file():
+        return []
+    out = subprocess.run(["bash", "-c", 'source "$1" >/dev/null; printf %s "${HOS_JOB_OFFLOAD_COMMANDS-}"', "_", str(path)],
+                         check=True, capture_output=True, text=True, timeout=15).stdout
+    return parse_runners(out)
+
+def offload_sentence(role, runners):
+    base = "Heavy or GPU project jobs (training, scoring, renders, sweeps, long test runs) never run on this machine. "
+    if role in RUNNERS and runners:
+        return (base + "Offload them with: " + ", ".join(runners) +
+                " (as `<command> <args>`) and wait for the result in the foreground. ")
+    return base + "You have no job-offload command: report that the job must be offloaded instead of running it. "
+
+def permissions(role, runners=()):
     rules = [rule("*", "*", "deny"),
              rule("read", "*", "allow"), rule("glob", "*", "allow"), rule("grep", "*", "allow")]
     rules += shell("allow", *READONLY_SHELL, *KUBECTL_READ)
@@ -158,13 +192,17 @@ def permissions(role):
     if role in RUNNERS:
         rules += shell("deny", *PATH_ESCAPES)
     rules += shell("deny", *DENY_SHELL)
+    if role in RUNNERS and runners:  # after the general network/cluster denies so the allow wins; then re-deny misuse
+        rules += shell("allow", *(f"{r} *" for r in runners))
+        rules += shell("deny", *(f"{r} {q}" for r in runners for p in OFFLOAD_DENY
+                              for q in ((p, p[2:]) if p.startswith("* ") else (p,))))
     rules += DENY_OTHER
     return rules
 
-def agent(role):
-    extra = SYSTEM.format(role_extra=ROLE_EXTRA[role]) + DESCRIPTIONS[role]
+def agent(role, runners=()):
+    extra = SYSTEM.format(role_extra=ROLE_EXTRA[role], remote=offload_sentence(role, runners)) + DESCRIPTIONS[role]
     return {"description": DESCRIPTIONS[role], "mode": "primary", "steps": STEPS[role], "system": extra,
-            "permissions": permissions(role)}
+            "permissions": permissions(role, runners)}
 
 def compact_rules(text):
     """Collapse each pretty-printed {action, resource, effect} object onto one line."""
@@ -178,9 +216,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--install", metavar="PATH",
                         help="replace only the `agents` section of an existing OpenCode config (PATH.bak is kept)")
+    parser.add_argument("--host-env", default="~/.config/hos/host.env",
+                        help="with --install: host.env providing HOS_JOB_OFFLOAD_COMMANDS (default %(default)s)")
+    parser.add_argument("--offload-commands", help="comma-separated job-offload command prefixes, overrides host.env")
     args = parser.parse_args()
+    # The committed config never contains host-specific offload commands; only --install (or --offload-commands) adds them.
+    runners = parse_runners(args.offload_commands) if args.offload_commands is not None else (
+        host_runners(args.host_env) if args.install else [])
     config = json.loads(CONFIG.read_text())
-    config["agents"] = {"hos-" + role: agent(role) for role in STEPS}
+    config["agents"] = {"hos-" + role: agent(role, runners) for role in STEPS}
     if not args.install:
         CONFIG.write_text(dump(config))
         return
@@ -189,7 +233,7 @@ def main():
     shutil.copy2(target, target.with_name(target.name + ".bak"))
     live["agents"] = config["agents"]
     target.write_text(dump(live))
-    print(f"updated agents in {target} (backup {target.name}.bak)")
+    print(f"updated agents in {target} (backup {target.name}.bak); job-offload commands: {', '.join(runners) or 'none'}")
 
 if __name__ == "__main__":
     main()

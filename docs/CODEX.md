@@ -18,7 +18,7 @@ The installer places the Codex skill at ~/.agents/skills/local-worker/SKILL.md w
 
 ## Example steering prompt
 
-> Act as supervisor. Use $local-worker for bounded coding, exploration and testing. Reserve your reasoning for planning and acceptance. Use GPU workers only outside experiment leases; during approved NPU overlap use only eligible small-worker roles. Verify each diff and test independently. Do not silently fall back to another cloud agent.
+> Act as supervisor. Use $local-worker for bounded coding, exploration and testing. Reserve your reasoning for planning and acceptance. Use GPU workers only outside experiment leases; NPU workers (eligible small-worker roles) may keep running during an experiment unless it uses --exclusive. Verify each diff and test independently. Do not silently fall back to another cloud agent.
 
 The actual delegation interface is the same `hos worktree` and `hos worker` commands documented in SUPERVISION.md. The supervisor can run deterministic shell commands directly instead of consuming worker inference for trivial tasks.
 

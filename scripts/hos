@@ -10,8 +10,10 @@ import re
 import shutil
 import signal
 import socket
+import statistics
 import subprocess as sp
 import sys
+import threading
 import time
 import urllib.request
 import uuid
@@ -30,6 +32,10 @@ NPU_PROFILES = {"light": "qwen3.5:4b", "balanced": "minicpm5:15b-a2.5b",
                 "fast": "inkling-2-dflash2:mini", "quality": "qwen4:35b-a3b"}
 DEFAULT_NPU_PROFILE = "balanced"  # light fabricated a fix in validation; see docs/TUNING.md
 MODEL_ROOTS = ("gufo", "flm")
+# Unified-memory admission: both models can be resident at once, so refuse a load that would push MemAvailable
+# below a floor. Defaults come from TUNING.md measurements (GPU Qwen4 at 128K 32.3 GiB; NPU unit cgroup memory).
+DEFAULT_FOOTPRINT_GIB = {"gpu": 34.0, "light": 7.5, "balanced": 20.0, "fast": 21.0, "quality": 44.0}
+DEFAULT_MEM_FLOOR_GIB = 16.0
 # Workers may run python/pytest; hide accelerators from their processes so that cannot touch the GPU.
 # The model servers are separate systemd units and are unaffected. Not a sandbox (/dev/kfd stays readable).
 HIDE_ACCELERATORS = {"HIP_VISIBLE_DEVICES": "-1", "ROCR_VISIBLE_DEVICES": "-1", "CUDA_VISIBLE_DEVICES": "-1",
@@ -152,6 +158,29 @@ def worker_locks(stack, backend, role):
                 return choice, fds
         raise Busy("accelerators reserved; retry or choose a permitted role")
 
+def mem_available_gib():
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) / 2**20
+    raise RuntimeError("MemAvailable missing from /proc/meminfo")
+
+def mem_floor_gib(env):
+    return float(env.get("HOS_MEM_FLOOR_GIB") or DEFAULT_MEM_FLOOR_GIB)
+
+def footprint_gib(key, env):
+    """Expected resident GiB of the GPU model (key "gpu") or an NPU profile (host.env may override)."""
+    if key == "gpu":
+        return float(env.get("HOS_GPU_FOOTPRINT_GIB") or DEFAULT_FOOTPRINT_GIB["gpu"])
+    custom = dict(item.split("=", 1) for item in env.get("HOS_NPU_FOOTPRINT_GIB", "").split() if "=" in item)
+    return float(custom.get(key) or DEFAULT_FOOTPRINT_GIB[key])
+
+def check_memory(key, env):
+    """Unified memory is shared by both accelerators: refuse a load that would cross the floor."""
+    floor, need, free = mem_floor_gib(env), footprint_gib(key, env), mem_available_gib()
+    if free - need < floor:
+        raise RuntimeError(f"Memory admission refused for {key}: MemAvailable {free:.1f} GiB - footprint {need:.1f} GiB "
+                           f"< floor {floor:.1f} GiB (HOS_MEM_FLOOR_GIB/HOS_GPU_FOOTPRINT_GIB/HOS_NPU_FOOTPRINT_GIB in host.env)")
+
 def require_opencode_v2(cli):
     version = sp.check_output([cli, "--version"], text=True, timeout=15).strip()
     if not re.search(r"(?<![\w.])v?2\.\d+", version):
@@ -185,6 +214,7 @@ def worker(args, track=None):
         print(f"backend={backend} role={args.role}", flush=True)
         stop(backend)  # each worker owns only its own accelerator; the other one keeps serving
         profile = getattr(args, "npu_profile", None) or DEFAULT_NPU_PROFILE
+        check_memory(profile if backend == "npu" else "gpu", host_env())
         model_name = "worker" if backend == "gpu" else profile
         if backend == "npu":
             select_npu_model(NPU_PROFILES[profile])
@@ -633,7 +663,7 @@ def logs(args):
 
 def release_after_cancel(rec):
     """Unload the model of a stopped assignment, but only if nobody else holds the lease."""
-    backends = ["npu"] if rec["backend"] == "npu" else ["gpu", "npu"]
+    backends = ["npu"] if rec["backend"] == "npu" else ["gpu"]
     try:
         with contextlib.ExitStack() as stack:
             acquire(stack, ["admission", *backends])
@@ -695,13 +725,375 @@ def read_text_arg(text):
         raise ValueError("Steering text must contain 1-24000 bytes.")
     return text
 
+# ---- overlap validation: hos validate overlap | worker-overlap ------------------------------------------
+# On-demand contention re-check for GPU+NPU concurrency on this host (run after kernel, firmware, XRT, model or
+# workload changes). It reports against reference thresholds and never gates anything; everything it starts is
+# stopped on every exit path.
+VALIDATION_DIR = HOME / ".local/state/hos/validation"
+DEFAULT_TIME_RE = r"(?i)(?:elapsed|total time|duration|wall)\D{0,24}(\d+(?:\.\d+)?)\s*s\b"
+KERNEL_ERR = re.compile(r"(?i)(amdgpu|amdxdna|xdna|kfd|drm).*(reset|timeout|timed out|\boom\b|out of memory|\bring\b|hang|fault)"
+                        r"|out of memory:|oom-kill")
+LOAD_PROMPTS = ("Explain how a B-tree keeps itself balanced during inserts, with a short worked example.",
+                "Write a Python function that merges overlapping intervals and explain its complexity.",
+                "Summarise the trade-offs between mutexes, spinlocks and lock-free queues.",
+                "Describe step by step how TCP slow start and congestion avoidance interact.")
+CLOCK = time.monotonic
+
+def parse_workload_time(text, regex):
+    """Last number captured by regex (group 1) in the workload output, or None."""
+    found = re.findall(regex, text)
+    try:
+        return float(found[-1]) if found else None
+    except (TypeError, ValueError):
+        return None
+
+def kernel_errors(text):
+    return [line for line in text.splitlines() if KERNEL_ERR.search(line)]
+
+def kernel_log_since(stamp):
+    """(available, error lines) from the kernel journal since `stamp`; an unreadable journal is not verified."""
+    try:
+        out = sp.run(["journalctl", "-k", "--since", stamp, "--no-pager", "-o", "short-iso"],
+                     capture_output=True, text=True, timeout=60)
+    except (OSError, sp.SubprocessError):
+        return False, []
+    return out.returncode == 0, kernel_errors(out.stdout)
+
+def pct_change(new, old):
+    return (new - old) / old * 100.0
+
+def chat_request(backend, model, prompt, max_tokens=128, timeout=300):
+    """One non-streaming chat completion; returns (completion_tokens, seconds)."""
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
+                       "temperature": 0, "stream": False}).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{PORTS[backend]}/v1/chat/completions", body,
+                                 {"Content-Type": "application/json"})
+    start = time.monotonic()
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as res:
+        data = json.load(res)
+    return int(data["usage"]["completion_tokens"]), time.monotonic() - start
+
+class LoadDriver(threading.Thread):
+    """Sustained load: fixed prompts (with a counter nonce, so no prefix-cache hits) in a loop until stopped."""
+    def __init__(self, backend, model):
+        super().__init__(daemon=True)
+        self.backend, self.model = backend, model
+        self.halt = threading.Event()
+        self.tokens, self.seconds, self.requests, self.errors = 0, 0.0, 0, []
+
+    def run(self):
+        n = 0
+        while not self.halt.is_set():
+            try:
+                tokens, secs = chat_request(self.backend, self.model, f"[{n}] {LOAD_PROMPTS[n % len(LOAD_PROMPTS)]}")
+                self.tokens += tokens; self.seconds += secs; self.requests += 1
+            except Exception as exc:  # recorded and judged by the thresholds; the load must not die silently
+                self.errors.append(repr(exc))
+                self.halt.wait(1)
+            n += 1
+
+    def finish(self):
+        self.halt.set()
+        self.join(timeout=320)
+
+    @property
+    def tps(self):
+        return self.tokens / self.seconds if self.seconds else None
+
+def drive(backend, model, seconds):
+    driver = LoadDriver(backend, model)
+    driver.start()
+    try:
+        driver.halt.wait(seconds)
+    finally:
+        driver.finish()
+    return driver
+
+def merge_load(drivers):
+    tokens, secs = sum(d.tokens for d in drivers), sum(d.seconds for d in drivers)
+    return {"tokens": tokens, "seconds": secs, "requests": sum(d.requests for d in drivers),
+            "tps": tokens / secs if secs else None, "errors": [e for d in drivers for e in d.errors]}
+
+class MemSampler(threading.Thread):
+    def __init__(self, interval=1.0):
+        super().__init__(daemon=True)
+        self.interval, self.halt, self.samples = interval, threading.Event(), []
+
+    def run(self):
+        while True:
+            self.samples.append(mem_available_gib())
+            if self.halt.wait(self.interval):
+                return
+
+    def finish(self):
+        if self.is_alive():
+            self.halt.set()
+            self.join(timeout=10)
+        return {"min_gib": min(self.samples, default=None), "max_gib": max(self.samples, default=None),
+                "samples": len(self.samples)}
+
+def check(name, value, limit, ok, unit_=""):
+    return {"name": name, "value": value, "limit": limit, "ok": bool(ok), "unit": unit_}
+
+def kernel_and_memory_checks(report, th):
+    mem = report.get("mem", {})
+    return [check("kernel log errors", len(report.get("kernel_errors", [])), 0,
+                  report.get("kernel_log_available") and not report.get("kernel_errors")),
+            check("min MemAvailable", mem.get("min_gib"), th["floor"],
+                  mem.get("min_gib") is not None and mem["min_gib"] >= th["floor"], "GiB")]
+
+def evaluate_overlap(report, th):
+    """Reference-threshold checks for `hos validate overlap`; anything missing or aborted counts as exceeded."""
+    pairs = report.get("pairs", [])
+    checks = [check("completed pairs", len(pairs), th["pairs"],
+                    len(pairs) >= th["pairs"] and report.get("status") == "completed")]
+    for label, key in (("wall time", "wall_s"), ("workload-reported time", "own_s")):
+        if not pairs or any(p[k][key] is None for p in pairs for k in ("alone", "with_npu")):
+            if key == "wall_s":
+                checks.append(check("median slowdown, wall time", None, th["median"], False, "%"))
+            continue
+        slow = [pct_change(p["with_npu"][key], p["alone"][key]) for p in pairs]
+        med = statistics.median(slow)
+        checks.append(check(f"median slowdown, {label}", med, th["median"], med <= th["median"], "%"))
+        checks.append(check(f"worst pair slowdown, {label}", max(slow), th["worst"], max(slow) <= th["worst"], "%"))
+    checks += kernel_and_memory_checks(report, th)
+    npu = report.get("npu", {})
+    errors = len(npu.get("concurrent", {}).get("errors", [])) + len(npu.get("alone", {}).get("errors", []))
+    checks.append(check("NPU request errors", errors, 0, errors == 0))
+    checks.append(check("NPU tokens/s alone vs concurrent (informational)",
+                        [npu.get("alone", {}).get("tps"), npu.get("concurrent", {}).get("tps")], None, True, "tok/s"))
+    return checks
+
+def evaluate_worker_overlap(report, th):
+    rounds = report.get("rounds", [])
+    checks = [check("completed rounds", len(rounds), th["pairs"],
+                    len(rounds) >= th["pairs"] and report.get("status") == "completed")]
+    for side in ("gpu", "npu"):
+        drops = [-pct_change(r[side + "_both"], r[side + "_alone"]) for r in rounds
+                 if r.get(side + "_alone") and r.get(side + "_both")]
+        med = statistics.median(drops) if drops else None
+        checks.append(check(f"median {side.upper()} tokens/s drop when both run", med, th["max_drop"],
+                            med is not None and med <= th["max_drop"], "%"))
+    errors = [e for r in rounds for e in r.get("errors", [])]
+    checks.append(check("request errors", len(errors), 0, not errors))
+    checks += kernel_and_memory_checks(report, th)
+    return checks
+
+def fmt_value(value):
+    if isinstance(value, list):
+        return ", ".join(fmt_value(v) for v in value)
+    return "n/a" if value is None else (f"{value:.2f}" if isinstance(value, float) else str(value))
+
+def render_markdown(report):
+    err = f", error: {report['error']}" if report.get("error") else ""
+    lines = [f"# {report['title']}", "", f"Result: **{'within reference' if report['within_reference'] else 'EXCEEDED'}** "
+             f"(status: {report['status']}{err})", "", "| check | value | limit | result |", "| --- | --- | --- | --- |"]
+    for c in report["checks"]:
+        lines.append(f"| {c['name']} | {fmt_value(c['value'])} {c['unit']} | {fmt_value(c['limit']) if c['limit'] is not None else '-'}"
+                     f" | {'ok' if c['ok'] else 'EXCEEDED'} |")
+    if report.get("kernel_errors"):
+        lines += ["", "## Kernel log errors", "", *["    " + e for e in report["kernel_errors"]]]
+    lines += ["", "## Metadata", "", "```json", json.dumps(report["meta"], indent=2), "```", "", "## Raw runs", "", "```json",
+              json.dumps({k: report.get(k) for k in ("pairs", "rounds", "npu", "mem", "warmup")}, indent=2), "```", ""]
+    return "\n".join(lines)
+
+def finish_validation(report, checks, out, name):
+    report["checks"] = checks
+    report["within_reference"] = report["status"] == "completed" and all(c["ok"] for c in checks)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"{name}.json").write_text(json.dumps(report, indent=2, default=str))
+    (out / f"{name}.md").write_text(render_markdown(report))
+    print(render_markdown(report).split("## Metadata")[0])
+    print(f"report: {out / (name + '.json')} and {out / (name + '.md')}")
+    print("Within the reference thresholds." if report["within_reference"] else
+          "Reference thresholds exceeded or the run did not complete: review the report; nothing is gated by this result.")
+
+def validation_meta(args, th):
+    return {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "kernel": os.uname().release, "thresholds": th,
+            "args": {k: v for k, v in vars(args).items() if k != "func"}}
+
+@contextlib.contextmanager
+def validation_session():
+    """Admission + gpu + npu leases (like hos experiment) with both managed servers stopped; every server
+    started through start() is stopped again on every exit path, then the leases are dropped."""
+    started = []
+    with contextlib.ExitStack() as stack:
+        with contextlib.ExitStack() as admission:
+            acquire(admission, ["admission"], wait=True)
+            fds = acquire(stack, ["gpu", "npu"], wait=True)
+            stop("gpu"); stop("npu")
+        def start(backend, model=None):
+            if backend not in started:
+                started.append(backend)
+            ctl("start", unit(backend))
+            ready(backend, model)
+        try:
+            yield fds, start
+        finally:
+            for backend in reversed(started):
+                try:
+                    stop(backend)
+                except BaseException as exc:
+                    print(f"CLEANUP FAILED for {backend}: {exc}", file=sys.stderr)
+
+def run_workload(command, log, timeout, regex, fds):
+    start = CLOCK()
+    with log.open("w") as out:
+        rc = run_child(["bash", "-c", command], stdout=out, timeout=timeout, fds=fds, stdin=sp.DEVNULL)
+    wall = CLOCK() - start
+    return {"rc": rc, "wall_s": wall, "own_s": parse_workload_time(log.read_text(errors="replace"), regex)}
+
+def thresholds(args, env, **extra):
+    floor = args.mem_floor_gib if args.mem_floor_gib is not None else mem_floor_gib(env)
+    return {"pairs": args.pairs, "floor": floor, **extra}
+
+def validate_overlap(args):
+    """GPU workload alone vs with a sustained NPU inference load, paired and interleaved."""
+    if args.pairs < 1:
+        raise ValueError("--pairs must be at least 1")
+    env = host_env()
+    th = thresholds(args, env, median=args.max_median_slowdown, worst=args.max_worst_slowdown)
+    model = NPU_PROFILES[args.npu_profile]
+    name = "overlap-" + time.strftime("%Y%m%d-%H%M%S")
+    out = Path(args.out) if args.out else VALIDATION_DIR / name
+    out.mkdir(parents=True, exist_ok=True)
+    report = {"title": "hos validate overlap: GPU workload with/without NPU load", "status": "running", "pairs": [],
+              "meta": validation_meta(args, th), "npu": {}}
+    since, sampler, loads = time.strftime("%Y-%m-%d %H:%M:%S"), MemSampler(), []
+    try:
+        with validation_session() as (fds, start):
+            check_memory(args.npu_profile, {**env, "HOS_MEM_FLOOR_GIB": str(th["floor"])})
+            select_npu_model(model)
+            sampler.start()
+            start("npu", model)
+            chat_request("npu", model, "warm up")
+            report["npu"]["alone"] = merge_load([drive("npu", model, args.npu_seconds)])
+            def one(tag, with_npu):
+                log, driver = out / f"{tag}.log", LoadDriver("npu", model)
+                if with_npu:
+                    driver.start()
+                    driver.halt.wait(2)  # NPU load is established before the GPU workload starts
+                try:
+                    res = run_workload(args.gpu_cmd, log, args.gpu_timeout, args.time_regex, fds)
+                finally:
+                    if with_npu:
+                        driver.finish()
+                        loads.append(driver)
+                if res["rc"] != 0:
+                    raise RuntimeError(f"GPU workload failed in {tag} (rc={res['rc']}); see {log}")
+                return res
+            report["warmup"] = one("warmup", False)  # discarded
+            for i in range(args.pairs):
+                order = ("alone", "with_npu") if i % 2 == 0 else ("with_npu", "alone")
+                pair = {"order": list(order)}
+                for cond in order:
+                    pair[cond] = one(f"pair{i + 1}-{cond}", cond == "with_npu")
+                report["pairs"].append(pair)
+            report["status"] = "completed"
+    except BaseException as exc:
+        report["status"], report["error"] = "aborted", repr(exc)
+        raise
+    finally:
+        report["mem"] = sampler.finish()
+        report["npu"]["concurrent"] = merge_load(loads)
+        report["kernel_log_available"], report["kernel_errors"] = kernel_log_since(since)
+        finish_validation(report, evaluate_overlap(report, th), out, name)
+    return 0
+
+def validate_worker_overlap(args):
+    """GPU LLM server and NPU LLM server: tokens/s each alone vs both together."""
+    if args.pairs < 1:
+        raise ValueError("--pairs must be at least 1")
+    env = host_env()
+    th = thresholds(args, env, max_drop=args.max_tps_drop)
+    npu_model, gpu_model = NPU_PROFILES[args.npu_profile], MODELS["gpu"]
+    name = "worker-overlap-" + time.strftime("%Y%m%d-%H%M%S")
+    out = Path(args.out) if args.out else VALIDATION_DIR / name
+    report = {"title": "hos validate worker-overlap: GPU LLM + NPU LLM at the same time", "status": "running",
+              "rounds": [], "meta": validation_meta(args, th)}
+    since, sampler = time.strftime("%Y-%m-%d %H:%M:%S"), MemSampler()
+    try:
+        with validation_session() as (_, start):
+            need = footprint_gib("gpu", env) + footprint_gib(args.npu_profile, env)
+            if mem_available_gib() - need < th["floor"]:
+                raise RuntimeError(f"Memory admission refused: MemAvailable {mem_available_gib():.1f} GiB - both "
+                                   f"footprints {need:.1f} GiB < floor {th['floor']:.1f} GiB")
+            require_local_gpu_model()
+            select_npu_model(npu_model)
+            sampler.start()
+            for i in range(args.pairs):
+                start("gpu", gpu_model)
+                chat_request("gpu", gpu_model, "warm up")
+                gpu_alone = drive("gpu", gpu_model, args.load_seconds)
+                start("npu", npu_model)
+                chat_request("npu", npu_model, "warm up")
+                both = {"gpu": LoadDriver("gpu", gpu_model), "npu": LoadDriver("npu", npu_model)}
+                for d in both.values():
+                    d.start()
+                try:
+                    both["gpu"].halt.wait(args.load_seconds)
+                finally:
+                    for d in both.values():
+                        d.finish()
+                stop("gpu")
+                npu_alone = drive("npu", npu_model, args.load_seconds)
+                stop("npu")
+                drivers = [gpu_alone, npu_alone, *both.values()]
+                report["rounds"].append({"round": i + 1, "gpu_alone": gpu_alone.tps, "npu_alone": npu_alone.tps,
+                                         "gpu_both": both["gpu"].tps, "npu_both": both["npu"].tps,
+                                         "errors": [e for d in drivers for e in d.errors]})
+            report["status"] = "completed"
+    except BaseException as exc:
+        report["status"], report["error"] = "aborted", repr(exc)
+        raise
+    finally:
+        report["mem"] = sampler.finish()
+        report["kernel_log_available"], report["kernel_errors"] = kernel_log_since(since)
+        finish_validation(report, evaluate_worker_overlap(report, th), out, name)
+    return 0
+
+def validate(args):
+    return validate_overlap(args) if args.what == "overlap" else validate_worker_overlap(args)
+
+def status_lines():
+    """Concurrency policy and what is running per accelerator right now."""
+    live = []
+    for path in sorted(ASSIGNMENTS.glob("*.json")):
+        rec = json.loads(path.read_text())
+        if effective_state(rec) in LIVE_STATES:
+            live.append(rec)
+    lines = ["concurrency: GPU and NPU workers run side by side; the NPU stays available during experiments "
+             "(--exclusive reserves it too)"]
+    for backend in PORTS:
+        state = ctl("show", "-p", "ActiveState", "--value", unit(backend), check=False).stdout.strip()
+        names = [r["name"] for r in live if r["backend"] == backend]
+        lines.append(f"{backend}: server {state}, lease {lease_status(backend)}, assignments: {', '.join(names) or '-'}")
+    auto = [r["name"] for r in live if r["backend"] == "auto"]
+    if auto:
+        lines.append("auto-routed assignments: " + ", ".join(auto))
+    lines.append(f"memory admission: floor {mem_floor_gib(host_env()):.0f} GiB, MemAvailable {mem_available_gib():.1f} GiB")
+    return lines + offload_hint()
+
+def local_model_active():
+    """A managed model server (worker or assignment) is up; an experiment alone does not count."""
+    states = (ctl("show", "-p", "ActiveState", "--value", unit(b), check=False).stdout.strip() for b in PORTS)
+    return any(state in {"active", "activating"} for state in states)
+
+def offload_hint():
+    runners = [r.strip() for r in host_env().get("HOS_JOB_OFFLOAD_COMMANDS", "").split(",") if r.strip()]
+    if local_model_active():
+        return ["local model active: offload heavy or GPU jobs with: " + (", ".join(runners) or "(set HOS_JOB_OFFLOAD_COMMANDS in host.env)") +
+                " -- all non-timed compute (training, scoring, caches, sweeps, renders, long tests); only timed "
+                "accelerator experiments stay on this machine, under hos experiment"]
+    return ["job-offload commands (HOS_JOB_OFFLOAD_COMMANDS): " + (", ".join(runners) or "none configured")]
+
 def doctor():
     for name in ("podman","systemctl","git","opencode","opencode2","herdr","claude","codex","flm","xrt-smi","rocminfo"):
         print(f"{name}: {shutil.which(name) or 'not found'}")
     for p in ("/dev/kfd","/dev/dri","/dev/accel","/sys/class/kfd/kfd/topology/nodes"):
         print(f"{p}: {Path(p).exists()}")
     print("host config:", CONFIG / "host.env")
-    print("npu policy: always available (experiments reserve it only with --exclusive)")
+    print("\n".join(status_lines()))
     for name in ("admission", "gpu", "npu"):
         print(name + " lease:", lease_status(name))
     for backend in PORTS:
@@ -748,6 +1140,25 @@ def main():
     st.add_argument("name"); st.add_argument("text")
     ca = subs.add_parser("cancel", help="Stop an assignment, release its lease and unload its model"); ca.add_argument("name")
     lh = subs.add_parser("_lease-hold"); lh.add_argument("--name", required=True)
+    v = subs.add_parser("validate", help="On-demand GPU/NPU contention re-check; reports, never gates")
+    vs = v.add_subparsers(dest="what", required=True)
+    def validation_args(parser):
+        parser.add_argument("--pairs", type=int, default=3)
+        parser.add_argument("--npu-profile", choices=sorted(NPU_PROFILES), default=DEFAULT_NPU_PROFILE)
+        parser.add_argument("--out", help="report directory (default ~/.local/state/hos/validation/<run>)")
+        parser.add_argument("--mem-floor-gib", type=float, help="MemAvailable floor (default HOS_MEM_FLOOR_GIB or 16)")
+    vo = vs.add_parser("overlap", help="GPU workload alone vs with a sustained NPU load")
+    validation_args(vo)
+    vo.add_argument("--gpu-cmd", required=True, help="timed GPU workload command (run with bash -c)")
+    vo.add_argument("--gpu-timeout", type=int, default=3600, metavar="SECONDS")
+    vo.add_argument("--time-regex", default=DEFAULT_TIME_RE, help="regex; group 1 = the workload's own seconds")
+    vo.add_argument("--npu-seconds", type=float, default=30, help="NPU-alone baseline duration")
+    vo.add_argument("--max-median-slowdown", type=float, default=2.0, metavar="PCT")
+    vo.add_argument("--max-worst-slowdown", type=float, default=5.0, metavar="PCT")
+    vw = vs.add_parser("worker-overlap", help="GPU LLM server + NPU LLM server together")
+    validation_args(vw)
+    vw.add_argument("--load-seconds", type=float, default=60, help="load duration per measurement")
+    vw.add_argument("--max-tps-drop", type=float, default=15.0, metavar="PCT")
     e = subs.add_parser("experiment")
     e.add_argument("--allow-npu",action="store_true",help="deprecated no-op: the NPU stays available by default")
     e.add_argument("--exclusive",action="store_true",help="also reserve the NPU (latency-sensitive experiments)")
@@ -766,6 +1177,7 @@ def main():
         elif args.cmd == "cancel": cancel(args)
         elif args.cmd == "_lease-hold": return lease_hold(args)
         elif args.cmd == "experiment": return experiment(args)
+        elif args.cmd == "validate": return validate(args)
         elif args.cmd == "models": models(args)
         return 0
     except Busy as exc:

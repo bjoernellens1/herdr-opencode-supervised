@@ -5,12 +5,12 @@
 | Mode | GPU inference | NPU inference | Experiment |
 | --- | --- | --- | --- |
 | Idle | unloaded | unloaded | none |
-| GPU worker | Gufo loaded | stopped | prohibited |
-| NPU worker | stopped | FLM, model chosen per job (`--npu-profile`) | none or explicitly approved overlap |
-| Strict experiment | stopped | stopped | exclusive managed lease |
-| NPU overlap experiment | stopped | small FLM only | opt-in, after validation |
+| GPU worker | Gufo loaded | unchanged (an NPU worker may run) | prohibited |
+| NPU worker | unchanged (a GPU worker may run) | FLM, model chosen per job (`--npu-profile`) | allowed |
+| Experiment (default) | stopped, GPU lease held | NPU workers stay available | GPU only |
+| Experiment `--exclusive` | stopped | stopped, NPU lease held | both |
 
-Strix Halo GPU and NPU share memory bandwidth, power and thermal budgets. Concurrent heavy ROCm and XDNA workloads have also triggered firmware timeouts on some systems: https://github.com/amd/xdna-driver/issues/1605 . This is why strict mode is default; even NPU-only inference is not assumed to be harmless.
+Strix Halo GPU and NPU share memory bandwidth, power and thermal budgets. Concurrent heavy ROCm and XDNA workloads have also triggered firmware timeouts on some systems: https://github.com/amd/xdna-driver/issues/1605 . Re-check contention after driver, firmware or model changes with `hos validate` (VALIDATION.md section E).
 
 ## Reserve GPU for research
 
@@ -29,6 +29,14 @@ Owner decision: the NPU is the "free" accelerator and stays available. `hos expe
 hos experiment --exclusive -- ./latency-sensitive-experiment.sh
 ```
 `--allow-npu` is accepted as a deprecated no-op. Keep watching kernel logs (amdgpu/amdxdna), resident memory and thermals; if contention or errors appear, use `--exclusive` and record it.
+
+## Unified-memory admission
+
+Both models can be resident at once and share the 125 GiB, so every worker checks before starting its model: it is refused, with a message naming the knobs, if `MemAvailable - footprint < floor`. Floor `HOS_MEM_FLOOR_GIB` (default 16), footprints `HOS_GPU_FOOTPRINT_GIB` (default 34: Qwen4 UD-Q4_K_XL at 128K measured 32.3 GiB) and `HOS_NPU_FOOTPRINT_GIB="light=7.5 balanced=20 fast=21 quality=44"` (TUNING.md cgroup measurements, rounded up), all in host.env. The experiment itself is not checked. `hos status` shows the floor and the current MemAvailable. With a GPU worker up, the `quality` NPU profile needs about 78 GiB for both models.
+
+## Offloading project jobs
+
+While a local model is up (`hos status` says "local model active"), the supervisor sends all non-timed compute of the project (training, oracle builds, scoring, caches, sweeps, renders, long test shards, GPU or heavy CPU) to other hardware, so this machine keeps serving local agents. HOS and its workers always stay here; only the project's jobs move. Only timed local-accelerator experiments stay on this machine, under `hos experiment`. List the submit commands in `HOS_JOB_OFFLOAD_COMMANDS` (host.env, comma-separated prefixes such as `sw-cluster-run,ssh rtx4090`). `hos status` prints them, and `gen-opencode-config.py --install` lets implementer and tester workers run exactly those prefixes (PERMISSIONS.md). Nothing else enforces this.
 
 ## Context windows
 

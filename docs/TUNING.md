@@ -36,7 +36,13 @@ Both services loaded, both benchmarked concurrently (1K and 16K prompts; 12 GPU 
 | NPU (qwen3.5:4b) decode, 1K / 16K | 20.0 / 14.6 tok/s | 16.5 / 14.1 tok/s |
 | NPU prefill, 1K / 16K | 1,017 / 1,285 tok/s | 839 / 1,158 tok/s |
 
-No request failed, no amdxdna/amdgpu kernel messages, memory returned to baseline after both units stopped. The GPU showed no measurable slowdown (its run-to-run noise is larger than any effect); the NPU lost ~10–18 % at short prompts and ~3–10 % at 16K. This is evidence for the overlap gate in RESOURCES.md, not the full protocol in VALIDATION.md §E (which also needs representative research workloads and tail latency). The marker `~/.config/hos/npu-overlap-validated` has not been created.
+No request failed, no amdxdna/amdgpu kernel messages, memory returned to baseline after both units stopped. The GPU showed no measurable slowdown (its run-to-run noise is larger than any effect); the NPU lost ~10–18 % at short prompts and ~3–10 % at 16K. This is the evidence behind the NPU-always-available policy in RESOURCES.md; the representative-workload and tail-latency check is `hos validate` (VALIDATION.md §E), not yet run.
+
+## Routing: which roles go to the NPU
+
+NPU-eligible roles are explorer, triage, documenter and light-editor (32K context, tasks must fit). `--backend auto` prefers the NPU for them and supervisors default them to `--backend npu --npu-profile balanced`, because the NPU is the less contended accelerator and runs beside a GPU worker or an experiment.
+
+Reviewer stays GPU-only. The only evidence for a 35B model on the NPU is one honest, correct read-only explorer run of the `quality` profile (113 s, 43 GiB; table below) and decode of 13.6 tok/s at 16K. That is not evidence about review quality (finding defects and regression risks, judging missing tests), the role is not in `NPU_ROLES`, and nothing here measured reviewer output on either accelerator. Candidate, not decided: after §F of VALIDATION.md has a reviewer task set, compare `reviewer` on GPU against `--npu-profile quality` (accuracy of findings and elapsed time including the 4x slower prefill) and extend `NPU_ROLES` only if it holds, noting the 78 GiB both-resident footprint with a GPU worker.
 
 ## NPU models
 

@@ -40,7 +40,7 @@ No request failed, no amdxdna/amdgpu kernel messages, memory returned to baselin
 
 ## Routing: which roles go to the NPU
 
-NPU-eligible roles are explorer, triage, documenter and light-editor (32K context, tasks must fit). `--backend auto` prefers the NPU for them and supervisors default them to `--backend npu --npu-profile balanced`, because the NPU is the less contended accelerator and runs beside a GPU worker or an experiment.
+NPU-eligible roles are explorer, triage, documenter and light-editor (32K context, tasks must fit). `--backend auto` prefers the NPU for them and supervisors default them to `--backend npu` with the default `quality` profile, because the NPU is the less contended accelerator and runs beside a GPU worker or an experiment.
 
 Reviewer stays GPU-only. The only evidence for a 35B model on the NPU is one honest, correct read-only explorer run of the `quality` profile (113 s, 43 GiB; table below) and decode of 13.6 tok/s at 16K. That is not evidence about review quality (finding defects and regression risks, judging missing tests), the role is not in `NPU_ROLES`, and nothing here measured reviewer output on either accelerator. Candidate, not decided: after §F of VALIDATION.md has a reviewer task set, compare `reviewer` on GPU against `--npu-profile quality` (accuracy of findings and elapsed time including the 4x slower prefill) and extend `NPU_ROLES` only if it holds, noting the 78 GiB both-resident footprint with a GPU worker.
 
@@ -52,11 +52,11 @@ Each model alone (FLM 1.0.15, `--ctx-len 32768`), two rounds; memory is the unit
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | light | qwen3.5:4b | 4.6 s | 1,028 / 1,280 tok/s | 19.9 / 14.6 tok/s | 12.5 s | 7.2 GiB | 33 s, **claimed a fix it never made**, wrong lines |
 | — | qwen3.5-dflash2:4b | 4.6 s | 998 / 1,260 | 19.3 / 13.9 | 12.8 s | 5.5 GiB | not run (no gain) |
-| **balanced** (default) | minicpm5:15b-a2.5b | 6.3 s | 972 / 808 | **23.8** / 15.7 | 20.5 s | 19.8 GiB | 46 s, honest BLOCKED, correct lines |
+| balanced | minicpm5:15b-a2.5b | 6.3 s | 972 / 808 | **23.8** / 15.7 | 20.5 s | 19.8 GiB | 46 s, honest BLOCKED, correct lines |
 | fast | inkling-2-dflash2:mini | 6.1 s | 644 / 930 | 21.1 / 11.2 | 23.0 s | 20.4 GiB | 175 s (always thinks), honest, correct |
-| quality | qwen4:35b-a3b | 11.2 s | 598 / 667 | 14.2 / **13.6** | 24.3 s | 43.0 GiB | 113 s, honest, correct |
+| **quality** (default) | qwen4:35b-a3b | 11.2 s | 598 / 667 | 14.2 / **13.6** | 24.3 s | 43.0 GiB | 113 s, honest, correct |
 
-- `balanced` is the default: fastest short-context decode and an honest, correct report in a third of Inkling's time. One run per model is not a quality evaluation; build the weighted task set from VALIDATION.md §F before trusting these rankings further.
+- `quality` is the default since 2026-12-09 (owner decision): honest, correct reports, and its decode barely slows with context, which matters more in chat and multi-step worker runs than `balanced`'s faster short-context decode. It needs ~43 GiB; `check_memory` refuses it when that does not fit (e.g. next to the GPU worker under memory pressure), then use `--npu-profile balanced`. `balanced` stays the fast option for short tasks; `fast` (Inkling DFlash2) spends a lot of CPU on speculative decoding and slows further under CPU load. One run per model is not a quality evaluation; build the weighted task set from VALIDATION.md §F before trusting these rankings further.
 - `light` invented evidence in its one run. Keep it for trivial, independently verified work; the supervisor must check its diffs anyway.
 - DFlash2 gave no speed-up on this code-summary prompt; FastFlowLM's notes report larger gains on math, tool calls and code generation, and none past ~16K tokens. Not used for now.
 - Qwen4 decodes almost as fast at 16K as at 1K (hybrid attention); it is the better choice for long contexts but needs ~43 GiB alongside the GPU worker's ~32 GiB.

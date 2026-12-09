@@ -33,7 +33,7 @@ NPU_PROFILES = {"light": "qwen3.5:4b", "balanced": "minicpm5:15b-a2.5b",
 # NPU context 32K for every profile. FLM's prefix cache makes a step cost only its new tokens, but uncached prefill
 # is superlinear (MiniCPM5 51 s at 28K), so a window that overflows or a compaction re-prefill gets slow (TUNING.md).
 NPU_CONTEXT = {"light": 32768, "balanced": 32768, "fast": 32768, "quality": 32768}
-DEFAULT_NPU_PROFILE = "balanced"  # light fabricated a fix in validation; see docs/TUNING.md
+DEFAULT_NPU_PROFILE = "quality"  # qwen4: most reliable, keeps decode speed at long context; see docs/TUNING.md
 MODEL_ROOTS = ("gufo", "flm")
 # Unified-memory admission: both models can be resident at once, so refuse a load that would push MemAvailable
 # below a floor. Defaults come from TUNING.md measurements (GPU Qwen4 at 128K 32.3 GiB; NPU unit cgroup memory).

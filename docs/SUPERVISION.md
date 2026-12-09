@@ -1,6 +1,6 @@
 # Supervisor protocol
 
-Use Claude Code with Opus in a Herdr pane, not a second paid OpenCode supervisor. The Claude skill is installed globally by scripts/install.sh and can be invoked with /local-worker. Start Claude Code normally inside the project and instruct it to use local workers for routine implementation. The supported delegation interface is the hos CLI via Claude's Bash tool; no MCP server, terminal scraping or custom agent framework required. Normal Claude Code permission prompts remain in place. Do not use --dangerously-skip-permissions.
+Use Claude Code with Opus in a Herdr pane, not a second paid OpenCode supervisor. The Claude skill is installed globally by scripts/install.sh and can be invoked with /local-worker. Start Claude Code normally inside the project and instruct it to use local workers for routine implementation. The supported delegation interface is the hos CLI via Claude's Bash tool; no MCP server, terminal scraping or custom agent framework required. For more consistent automatic delegation, merge the small policy in claude/CLAUDE.md into your personal ~/.claude/CLAUDE.md or a project CLAUDE.md without overwriting existing instructions. The installer intentionally does not change existing global memory or permissions. Normal Claude Code permission prompts remain in place. Do not use --dangerously-skip-permissions.
 
 ## Typical workflow
 

@@ -6,7 +6,7 @@ Record date, git commit, kernel, BIOS, firmware, ROCm, XRT, Gufo image digest, F
 
 ```bash
 python3 -m unittest discover -s tests -v
-bash -n scripts/install.sh scripts/gpu-server scripts/npu-server
+for script in scripts/install.sh scripts/gpu-server scripts/npu-server; do bash -n "$script" || exit; done
 python3 -m json.tool config/opencode.json >/dev/null
 ```
 

@@ -1,0 +1,69 @@
+import argparse
+import contextlib
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+loader = importlib.machinery.SourceFileLoader("hos_lifecycle", str(Path(__file__).resolve().parents[1] / "scripts/hos"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+hos = importlib.util.module_from_spec(spec)
+loader.exec_module(hos)
+
+class Lifecycle(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.addCleanup(setattr, hos, "STATE", hos.STATE)
+        self.addCleanup(setattr, hos, "CONFIG", hos.CONFIG)
+        self.addCleanup(setattr, hos, "LOGS", hos.LOGS)
+        hos.STATE = self.root / "locks"
+        hos.CONFIG = self.root
+        hos.LOGS = self.root / "logs"
+
+    def test_strict_experiment_stops_services_before_launch(self):
+        events = []
+        def stop(backend):
+            events.append("stop-" + backend)
+        def run(command, **kwargs):
+            events.append("run")
+            self.assertEqual(len(kwargs["fds"]), 2)
+            with contextlib.ExitStack() as worker:
+                with self.assertRaises(hos.Busy):
+                    hos.worker_locks(worker, "auto", "explorer")
+            return 7
+        with patch.object(hos, "stop", side_effect=stop), patch.object(hos, "run_child", side_effect=run):
+            self.assertEqual(hos.experiment(argparse.Namespace(command=["--","echo","hello"],allow_npu=False)), 7)
+        self.assertEqual(events, ["stop-gpu","stop-npu","run"])
+        self.assertEqual(hos.lease_status("gpu"), "free")
+
+    def test_failed_release_prevents_experiment(self):
+        with patch.object(hos, "stop", side_effect=RuntimeError("not released")), patch.object(hos, "run_child") as run:
+            with self.assertRaises(RuntimeError):
+                hos.experiment(argparse.Namespace(command=["--","true"],allow_npu=False))
+            run.assert_not_called()
+        self.assertEqual(hos.lease_status("gpu"), "free")
+
+    def test_overlap_requires_marker(self):
+        with patch.object(hos, "stop") as stop:
+            with self.assertRaises(ValueError):
+                hos.experiment(argparse.Namespace(command=["--","true"],allow_npu=True))
+            stop.assert_not_called()
+
+    def test_worker_stops_server_if_readiness_fails(self):
+        (self.root / ".git").write_text("gitdir: fake")
+        task = self.root / "task.md"
+        task.write_text("test")
+        args = argparse.Namespace(worktree=str(self.root),task=str(task),backend="gpu",role="implementer",timeout=10,opencode=None)
+        with patch.object(hos,"git",return_value=str(self.root)), patch.object(hos,"stop") as stop, patch.object(hos,"ctl"), patch.object(hos,"ready",side_effect=RuntimeError("bad model")), patch.object(hos,"run_child") as run:
+            with self.assertRaises(RuntimeError):
+                hos.worker(args)
+            self.assertEqual([x.args[0] for x in stop.call_args_list],["npu","gpu","gpu"])
+            run.assert_not_called()
+        self.assertEqual(hos.lease_status("gpu"),"free")
+
+if __name__ == "__main__":
+    unittest.main()

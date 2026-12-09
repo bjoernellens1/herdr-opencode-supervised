@@ -220,6 +220,15 @@ def experiment(args):
         print("Experiment lease active; managed GPU inference stopped.", file=sys.stderr, flush=True)
         return run_child(command, fds=gpu_fds+npu_fds)
 
+def lease_status(name):
+    try:
+        fd = lock(name)
+    except Busy:
+        return "held"
+    os.close(fd)
+    return "free"
+
+
 def doctor():
     for name in ("podman","systemctl","git","opencode","opencode2","herdr","claude","flm","xrt-smi","rocminfo"):
         print(f"{name}: {shutil.which(name) or 'not found'}")
@@ -227,6 +236,8 @@ def doctor():
         print(f"{p}: {Path(p).exists()}")
     print("host config:", CONFIG / "host.env")
     print("overlap validated:", (CONFIG / "npu-overlap-validated").is_file())
+    for name in ("admission", "gpu", "npu"):
+        print(name + " lease:", lease_status(name))
     for backend in PORTS:
         result = ctl("show","-p","ActiveState","--value",unit(backend),check=False)
         print(backend, result.stdout.strip(), "listening:", port_open(backend))
@@ -244,13 +255,15 @@ def main():
     w.add_argument("--backend",choices=("gpu","npu","auto"),default="gpu")
     w.add_argument("--role",choices=ROLES,required=True)
     w.add_argument("--worktree",required=True); w.add_argument("--task",required=True)
-    w.add_argument("--timeout",type=int,choices=range(1,1801),metavar="SECONDS",default=1800)
+    w.add_argument("--timeout",type=int,metavar="SECONDS",default=1800)
     w.add_argument("--opencode",help="OpenCode V2 executable, if not opencode")
     e = subs.add_parser("experiment")
     e.add_argument("--allow-npu",action="store_true")
     e.add_argument("command",nargs=argparse.REMAINDER)
     args = p.parse_args()
     try:
+        if args.cmd == "worker" and not 1 <= args.timeout <= 1800:
+            raise ValueError("Worker timeout must be between 1 and 1800 seconds.")
         if args.cmd in {"doctor","status"}: doctor()
         elif args.cmd == "worktree": make_worktree(args.repo,args.task)
         elif args.cmd == "worker": return worker(args)

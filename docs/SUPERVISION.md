@@ -53,7 +53,7 @@ What appears there:
 | Claude Code subagents and background shells, agy ACP workers, detached systemd units | a read-only follower terminal `bg-...` started by **hos-mirror**, nested under `HOS_MIRROR_PARENT` (default `supervisor`) |
 | Overview | the `bg-dashboard` terminal (`hos-dash`): HOS leases and assignments, hc terminals, active Claude tasks, units, optional cluster pods |
 
-hos-mirror is a user service: `systemctl --user enable --now hos-mirror`. It polls every 10 s, starts a follower for each new task (Claude subagent transcripts are rendered readably by `hos-transcript-follow`) and closes it `HOS_MIRROR_GRACE_S` (default 600 s) after the task ends; closing a follower yourself is fine. Configure it in `~/.config/hos/host.env` (`HOS_MIRROR_*`, `HOS_DASH_K8S_NAMESPACE`, see `config/host.env.example`). Set `HOS_MIRROR_SPACE_DIR` to the project folder so the followers land in that project's space.
+hos-mirror is a user service: `systemctl --user enable --now hos-mirror`. It polls every 10 s, starts a follower for each new task (Claude subagent transcripts are rendered readably by `hos-transcript-follow`) and closes it `HOS_MIRROR_GRACE_S` (default 120 s) after the task ends, and removes any other stale `bg-` terminal; background shells shorter than `HOS_MIRROR_MIN_SHELL_S` (60 s) get none. Claude subagents are named by the task id in their brief (e.g. `bg-claude-cx-w37-…`). Closing a follower yourself is fine. Configure it in `~/.config/hos/host.env` (`HOS_MIRROR_*`, `HOS_DASH_K8S_NAMESPACE`, see `config/host.env.example`). Set `HOS_MIRROR_SPACE_DIR` to the project folder so the followers land in that project's space.
 
 ## Talking to a local model yourself: `hos chat`
 

@@ -38,7 +38,7 @@ Measure before worker, during worker, after worker, before experiment and after 
 
 ## E. Optional NPU overlap (non-critical only)
 
-First confirm no concurrent-load firmware issues on exact host; use a disposable short GPU workload and small NPU model, then progressively representative runs. Monitor journalctl -k for amdgpu/amdxdna reset, timeout or OOM and use XRT/GPU telemetry. Stop on any error or unexplained slowdown. Compare GPU-alone vs GPU+NPU paired at least three runs; record tail latency and memory. Only after passing agreed thresholds create ~/.config/hos/npu-overlap-validated. This is a manual gate, not proof of permanent safety. Revoke after relevant version/hardware/workload changes. Never enable for latency-sensitive or low-memory experiments.
+First confirm no concurrent-load firmware issues on exact host; use a disposable short GPU workload and small NPU model, then progressively representative runs. Monitor journalctl -k for amdgpu/amdxdna reset, timeout or OOM and use XRT/GPU telemetry. Stop on any error or unexplained slowdown. Compare GPU-alone vs GPU+NPU paired at least three runs; record tail latency and memory. The NPU is now available during experiments by default (owner decision 2026-12-09; see RESOURCES.md); this protocol remains the way to re-check contention after driver/firmware/model changes. Use `hos experiment --exclusive` for latency-sensitive or low-memory experiments.
 
 ## F. Token economy and quality
 

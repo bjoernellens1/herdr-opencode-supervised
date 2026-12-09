@@ -139,13 +139,13 @@ def make_worktree(repo, task):
 def worker_locks(stack, backend, role):
     with contextlib.ExitStack() as admission:
         acquire(admission, ["admission"])
-        choices = ["gpu","npu"] if backend == "auto" and role in NPU_ROLES else (["gpu"] if backend == "auto" else [backend])
+        choices = ["npu","gpu"] if backend == "auto" and role in NPU_ROLES else (["gpu"] if backend == "auto" else [backend])
         for choice in choices:
             if choice == "npu" and role not in NPU_ROLES:
                 raise ValueError("Role not eligible for NPU")
             with contextlib.ExitStack() as attempt:
                 try:
-                    fds = acquire(attempt, ["gpu","npu"] if choice == "gpu" else ["npu"])
+                    fds = acquire(attempt, [choice])  # GPU and NPU workers run side by side
                 except Busy:
                     continue
                 stack.enter_context(attempt.pop_all())
@@ -183,11 +183,7 @@ def worker(args, track=None):
         cli = args.opencode or "opencode"
         print("OpenCode:", require_opencode_v2(cli), flush=True)
         print(f"backend={backend} role={args.role}", flush=True)
-        if backend == "gpu":
-            stop("npu")
-        else:
-            assert_off("gpu")
-        stop(backend)
+        stop(backend)  # each worker owns only its own accelerator; the other one keeps serving
         profile = getattr(args, "npu_profile", None) or DEFAULT_NPU_PROFILE
         model_name = "worker" if backend == "gpu" else profile
         if backend == "npu":
@@ -247,8 +243,6 @@ def worker(args, track=None):
 def experiment(args):
     if not args.command:
         raise ValueError("Provide a foreground experiment after --")
-    if args.allow_npu and not (CONFIG / "npu-overlap-validated").is_file():
-        raise ValueError("NPU overlap requires host validation marker; see docs/VALIDATION.md.")
     command = args.command[1:] if args.command[0] == "--" else args.command
     if not command:
         raise ValueError("No experiment command")
@@ -258,13 +252,15 @@ def experiment(args):
         with contextlib.ExitStack() as admission:
             acquire(admission, ["admission"], wait=True)
             gpu_fds = acquire(gpu, ["gpu"], wait=True)
-            npu_fds = acquire(npu, ["npu"], wait=True)
             stop("gpu")
-            stop("npu")
-            if args.allow_npu:
-                npu.close()
-                npu_fds = []
-        print("Experiment lease active; managed GPU inference stopped.", file=sys.stderr, flush=True)
+            # The NPU stays available to NPU workers by default (owner decision 2026-12-09);
+            # --exclusive also reserves it for latency-sensitive experiments.
+            npu_fds = []
+            if args.exclusive:
+                npu_fds = acquire(npu, ["npu"], wait=True)
+                stop("npu")
+        print("Experiment lease active; managed GPU inference stopped" +
+              ("; NPU reserved." if args.exclusive else "; NPU workers stay available."), file=sys.stderr, flush=True)
         return run_child(command, fds=gpu_fds+npu_fds)
 
 def lease_status(name):
@@ -705,7 +701,7 @@ def doctor():
     for p in ("/dev/kfd","/dev/dri","/dev/accel","/sys/class/kfd/kfd/topology/nodes"):
         print(f"{p}: {Path(p).exists()}")
     print("host config:", CONFIG / "host.env")
-    print("overlap validated:", (CONFIG / "npu-overlap-validated").is_file())
+    print("npu policy: always available (experiments reserve it only with --exclusive)")
     for name in ("admission", "gpu", "npu"):
         print(name + " lease:", lease_status(name))
     for backend in PORTS:
@@ -753,7 +749,8 @@ def main():
     ca = subs.add_parser("cancel", help="Stop an assignment, release its lease and unload its model"); ca.add_argument("name")
     lh = subs.add_parser("_lease-hold"); lh.add_argument("--name", required=True)
     e = subs.add_parser("experiment")
-    e.add_argument("--allow-npu",action="store_true")
+    e.add_argument("--allow-npu",action="store_true",help="deprecated no-op: the NPU stays available by default")
+    e.add_argument("--exclusive",action="store_true",help="also reserve the NPU (latency-sensitive experiments)")
     e.add_argument("command",nargs=argparse.REMAINDER)
     args = p.parse_args()
     try:

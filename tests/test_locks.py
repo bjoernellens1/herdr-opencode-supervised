@@ -32,11 +32,10 @@ class Locks(unittest.TestCase):
             backend, _ = hos.worker_locks(worker, "auto", "light-editor")
             self.assertEqual(backend, "npu")
 
-    def test_gpu_worker_holds_both(self):
+    def test_gpu_and_npu_workers_run_side_by_side(self):
         with contextlib.ExitStack() as first, contextlib.ExitStack() as second:
             self.assertEqual(hos.worker_locks(first, "gpu", "tester")[0], "gpu")
-            with self.assertRaises(hos.Busy):
-                hos.worker_locks(second, "npu", "triage")
+            self.assertEqual(hos.worker_locks(second, "npu", "triage")[0], "npu")
         with contextlib.ExitStack() as next_worker:
             self.assertEqual(hos.worker_locks(next_worker, "npu", "triage")[0], "npu")
 

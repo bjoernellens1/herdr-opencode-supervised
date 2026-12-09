@@ -147,7 +147,7 @@ class Semantics(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             live = Path(tmp) / "opencode.json"
             live.write_text(json.dumps({"model": "keep", "providers": {"x": 1}, "agents": {"hos-explorer": {}}}))
-            subprocess.run([sys.executable, str(ROOT / "scripts/gen-opencode-config.py"), "--install", str(live)],
+            subprocess.run([sys.executable, str(ROOT / "scripts/gen-opencode-config.py"), "--install", str(live), "--offload-commands", ""],
                            check=True, capture_output=True)
             merged = json.loads(live.read_text())
             self.assertEqual((merged["model"], merged["providers"]), ("keep", {"x": 1}))

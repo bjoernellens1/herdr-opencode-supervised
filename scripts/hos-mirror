@@ -4,7 +4,8 @@
 Sources: Claude Code subagents and background shells (task .output files), agy ACP workers and
 detached systemd user units matching HOS_MIRROR_UNITS. HOS assignments are hc terminals already.
 Each task gets a read-only follower terminal `bg-...`, nested under HOS_MIRROR_PARENT when that
-terminal is live; it closes HOS_MIRROR_GRACE_S after its task ends. A `bg-dashboard` terminal runs
+terminal is live; it closes HOS_MIRROR_GRACE_S (default 120 s) after its task ends; shell tasks shorter than
+HOS_MIRROR_MIN_SHELL_S (60 s) get no terminal. A `bg-dashboard` terminal runs
 hos-dash. Runs as the systemd user unit hos-mirror.service (settings in ~/.config/hos/host.env).
 """
 import glob, hashlib, json, os, re, shlex, subprocess as sp, time
@@ -16,7 +17,8 @@ SPACE_DIR = os.path.expanduser(ENV.get("HOS_MIRROR_SPACE_DIR") or "~")  # the ap
 UNITS = (ENV.get("HOS_MIRROR_UNITS") or "").split()
 CLAUDE_TASKS = ENV.get("HOS_MIRROR_CLAUDE_TASKS", f"/tmp/claude-{os.getuid()}/*/*/tasks/*.output")
 ACP_RUNS = Path(os.path.expanduser(ENV.get("HOS_MIRROR_ACP_RUNS", "~/.local/share/agy-acp-bridge/runs")))
-GRACE_S = int(ENV.get("HOS_MIRROR_GRACE_S", "600"))
+GRACE_S = int(ENV.get("HOS_MIRROR_GRACE_S", "120"))
+MIN_SHELL_S = int(ENV.get("HOS_MIRROR_MIN_SHELL_S", "60"))  # short shell tasks are not worth a terminal
 STATE = Path(os.path.expanduser("~/.local/state/hos/mirror.json"))
 DASH = "bg-dashboard"
 HERE = Path(__file__).resolve().parent
@@ -36,16 +38,28 @@ def claude_sources(now):
             continue
         tid = Path(f).stem
         if real.endswith(".jsonl") and age < 300:
-            kind = "agent"
-            try:
-                with open(real, errors="replace") as fh:
-                    kind = next((a for a in (json.loads(l).get("attributionAgent") for l in fh) if a), kind)
-            except (OSError, ValueError):
-                pass
-            out[f"claude:{tid}"] = (f"claude {kind} {tid[:7]}", f"{HERE}/hos-transcript-follow {shlex.quote(real)}")
+            out[f"claude:{tid}"] = (agent_label(real, tid), f"{HERE}/hos-transcript-follow {shlex.quote(real)}")
         elif not real.endswith(".jsonl") and age < 120 and os.path.getsize(real) > 0:
             out[f"claude-sh:{tid}"] = (f"claude shell {tid[:7]}", f"tail -n 40 -F {shlex.quote(real)}")
     return out
+
+def agent_label(path, tid):
+    """Short readable label for a subagent: a task id like CX-W37 from its brief, else its first words."""
+    try:
+        with open(path, errors="replace") as fh:
+            for line in fh:
+                rec = json.loads(line)
+                if rec.get("type") != "user":
+                    continue
+                content = (rec.get("message") or {}).get("content")
+                text = content if isinstance(content, str) else " ".join(
+                    c.get("text", "") for c in content or [] if isinstance(c, dict))
+                m = re.search(r"\b([A-Z]{2,}-[A-Z]?\d+[a-z]?)\b", text)
+                words = re.findall(r"[A-Za-z0-9]+", text)[:3]
+                return "claude " + (m.group(1) if m else " ".join(words) or tid[:7])
+    except (OSError, ValueError):
+        pass
+    return "claude " + tid[:7]
 
 def unit_sources():
     out = {}
@@ -65,9 +79,9 @@ def unit_sources():
         out[f"unit:{unit}"] = (unit.removesuffix(".service"), f"journalctl --user -n 40 -f -u {shlex.quote(unit)}")
     return out
 
-def term_name(key):
-    base = re.sub(r"[^a-z0-9-]+", "-", key.lower()).strip("-")
-    return ("bg-" + base)[:24] + "-" + hashlib.sha1(key.encode()).hexdigest()[:6]
+def term_name(key, label=""):
+    base = re.sub(r"[^a-z0-9-]+", "-", (label or key).lower()).strip("-")
+    return ("bg-" + base)[:26] + "-" + hashlib.sha1(key.encode()).hexdigest()[:4]
 
 def live_terminals():
     try:
@@ -94,9 +108,21 @@ def tick(state, now):
             del terms[k]  # the owner closed it, or it exited
         elif k not in src and now - state["seen"].get(k, 0) > GRACE_S:
             run(["hc", "kill", name]); run(["hc", "rm", name]); del terms[k]
+    first = state.setdefault("first", {})
+    for k in src:
+        first.setdefault(k, now)
+    for k in list(first):
+        if k not in src:
+            del first[k]
     for k, (label, cmd) in src.items():
-        if k not in terms:
-            terms[k] = term_name(k); start(terms[k], label, cmd, live)
+        if k in terms or (k.startswith("claude-sh:") and now - first[k] < MIN_SHELL_S):
+            continue
+        terms[k] = term_name(k, label); start(terms[k], label, cmd, live)
+    # followers left over from an earlier run (state lost) or never tracked: close them too
+    tracked = set(terms.values()) | {DASH}
+    for name in live:
+        if name and name.startswith("bg-") and name not in tracked:
+            run(["hc", "kill", name]); run(["hc", "rm", name])
     if DASH not in live:
         start(DASH, "dashboard", f"watch -t -n 5 {HERE}/hos-dash", live)
     state["seen"] = {k: v for k, v in state["seen"].items() if now - v < 86400}

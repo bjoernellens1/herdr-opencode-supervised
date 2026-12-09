@@ -275,6 +275,7 @@ def chat(args):
     run the OpenCode TUI in this terminal, release and unload on exit. The model follows the backend:
     gpu -> the Gufo worker model, npu -> the chosen NPU profile."""
     root = Path(args.dir or os.getcwd()).resolve(strict=True)
+    args.role = args.role or ("implementer" if args.backend == "gpu" else "light-editor")
     with contextlib.ExitStack() as locks:
         backend, fds = worker_locks(locks, args.backend, args.role)
         cli = args.opencode or "opencode"
@@ -1188,8 +1189,10 @@ def main():
     vw.add_argument("--load-seconds", type=float, default=60, help="load duration per measurement")
     vw.add_argument("--max-tps-drop", type=float, default=15.0, metavar="PCT")
     c = subs.add_parser("chat", help="Talk to a local OpenCode model interactively (holds the lease until you quit)")
-    c.add_argument("--backend", choices=["gpu","npu","auto"], default="auto")
-    c.add_argument("--role", choices=sorted(ROLES), default="implementer")
+    c.add_argument("--backend", choices=["gpu","npu","auto"], default="npu",
+                   help="npu (default): the always-on NPU; gpu: the Gufo worker model; auto: NPU first for light roles")
+    c.add_argument("--role", choices=sorted(ROLES),
+                   help="default: light-editor on the NPU, implementer on the GPU")
     c.add_argument("--npu-profile", choices=sorted(NPU_PROFILES))
     c.add_argument("--opencode")
     c.add_argument("dir", nargs="?")

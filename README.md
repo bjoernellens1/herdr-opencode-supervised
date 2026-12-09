@@ -21,7 +21,11 @@ hos assign implementer --worktree /path/to/project-hos-task-001 --task /path/to/
 hos agents; hos logs t1 --follow; hos steer t1 "also cover empty input"; hos cancel t1
 hos models status   # daily models on local NVMe, unused ones archived to the NAS
 hos experiment -- ./run-benchmark.sh
+hos chat                      # talk to a local model yourself (NPU by default; --backend gpu)
+systemctl --user enable --now hos-mirror   # every background task gets an hc terminal
 ```
+
+Everything runs in hc terminals, so the hc app is the one place to watch and talk to all agents; see [supervision](docs/SUPERVISION.md).
 
 ## Resource policy
 

@@ -36,7 +36,35 @@ Prefer deterministic shell scripts for simple queries. Use local exploration to 
 
 Open Herdr, use one pane for Claude Code or Codex and others for experiment shells, logs and manual observation. Install the chosen supervisor integration and the OpenCode integration. Scripted OpenCode runs are headless; they are not guaranteed to appear as separate resumable agent panes. Herdr session restore of a raw OpenCode command would bypass the resource lease; don't use it to restart workers. To observe a worker use its log path or run hos worker in a dedicated pane. No key injection is needed. Native Herdr worktree conveniences can supplement, not replace, the hos lease.
 
-For parallel independent tasks create separate worktrees. Accelerator workers are still serialized for safe deployment. For asynchronous dispatch, mid-task steering and resumable sessions use `hos assign`, `hos agents`, `hos logs`, `hos steer` and `hos cancel` ([ASSIGNMENTS.md](ASSIGNMENTS.md)); they run the worker in a named hc terminal that holds the lease. Parallel GPU sessions, a job queue and automatic pane creation remain future work, gated on contention and quality measurements.
+For parallel independent tasks create separate worktrees. Accelerator workers are still serialized for safe deployment. For asynchronous dispatch, mid-task steering and resumable sessions use `hos assign`, `hos agents`, `hos logs`, `hos steer` and `hos cancel` ([ASSIGNMENTS.md](ASSIGNMENTS.md)); they run the worker in a named hc terminal that holds the lease. Background work is mirrored into hc terminals (below). Parallel GPU sessions and a job queue remain future work, gated on contention and quality measurements.
+
+## One place for every agent: Herdr, hc and the app
+
+- **hc (herdr-core)** runs every agent and long command in a persistent, named terminal (`hc run / ls / read / send / attach`). It is the single source of truth.
+- **The hc desktop app** is its graphical front end: each hc terminal is a tab, grouped into spaces by folder, with children nested under their parent. This is the one place to watch and talk to everything.
+- **The classic Herdr TUI** (workspaces/tabs/panes) still works; its panes can simply run `hc attach <name>`. New automation targets hc, not Herdr panes.
+
+What appears there:
+
+| Work | How it shows up |
+| --- | --- |
+| HOS workers (`hos assign`) | their own hc terminal, named by the assignment |
+| `hos chat` | the terminal you started it in |
+| Claude Code subagents and background shells, agy ACP workers, detached systemd units | a read-only follower terminal `bg-...` started by **hos-mirror**, nested under `HOS_MIRROR_PARENT` (default `supervisor`) |
+| Overview | the `bg-dashboard` terminal (`hos-dash`): HOS leases and assignments, hc terminals, active Claude tasks, units, optional cluster pods |
+
+hos-mirror is a user service: `systemctl --user enable --now hos-mirror`. It polls every 10 s, starts a follower for each new task (Claude subagent transcripts are rendered readably by `hos-transcript-follow`) and closes it `HOS_MIRROR_GRACE_S` (default 600 s) after the task ends; closing a follower yourself is fine. Configure it in `~/.config/hos/host.env` (`HOS_MIRROR_*`, `HOS_DASH_K8S_NAMESPACE`, see `config/host.env.example`). Set `HOS_MIRROR_SPACE_DIR` to the project folder so the followers land in that project's space.
+
+## Talking to a local model yourself: `hos chat`
+
+```bash
+hos chat                                  # NPU (always on), balanced profile, light-editor role
+hos chat --npu-profile quality            # light | balanced | fast | quality
+hos chat --role explorer ~/git/myproject  # read-mostly role, other folder
+hos chat --backend gpu                    # Gufo Qwen worker model, implementer role (any role allowed)
+```
+
+`hos chat` takes the same lease as a worker, loads the model, opens the OpenCode TUI in the current terminal and unloads/releases on exit; the model follows the backend (`hos-npu/<profile>` or `hos-gpu/worker`), the role sets the OpenCode agent and its permissions. The NPU is the default because it runs beside GPU experiments and GPU workers. The NPU allows only the light roles (explorer, triage, documenter, light-editor); use `--backend gpu` for implementer/tester/reviewer — it waits while `hos experiment` holds the GPU. Do not run a plain `opencode`: it bypasses the lease and finds no model server.
 
 For Codex sandbox/approval guidance and a steering prompt, see [CODEX.md](CODEX.md).
 

@@ -1,4 +1,4 @@
-import argparse, importlib.machinery, importlib.util, subprocess, tempfile, unittest
+import argparse, json, importlib.machinery, importlib.util, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,7 +15,8 @@ class Chat(unittest.TestCase):
         vars(args).update(kw)
         calls = []
         def fake_run(argv, **k):
-            calls.append((argv, k)); self.assertEqual(hos.lease_status(argv[3].split("/")[0][4:]), "held")
+            cfg = json.loads(k["env"]["OPENCODE_CONFIG_CONTENT"])
+            calls.append((argv, k, cfg)); self.assertEqual(hos.lease_status(cfg["model"].split("/")[0][4:]), "held")
             return subprocess.CompletedProcess(argv, 0)
         with patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "stop") as stop, \
              patch.object(hos, "check_memory"), patch.object(hos, "require_local_gpu_model"), patch.object(hos, "select_npu_model"), \
@@ -26,22 +27,21 @@ class Chat(unittest.TestCase):
 
     def test_gpu_chat_uses_worker_model_and_releases(self):
         calls, stop = self.run_chat()
-        argv, kw = calls[0]
-        self.assertEqual(argv[:5], ["opencode", "--standalone", "--model", "hos-gpu/worker", "--agent"])
+        argv, kw, cfg = calls[0]
+        self.assertEqual(argv, ["opencode", "--standalone", self.tmp.name])
+        self.assertEqual(cfg, {"model": "hos-gpu/worker", "default_agent": "hos-implementer"})
         self.assertEqual(kw["env"]["HIP_VISIBLE_DEVICES"], "-1")
         self.assertEqual([c.args[0] for c in stop.call_args_list], ["gpu", "gpu"])
         self.assertEqual(hos.lease_status("gpu"), "free")
 
     def test_auto_light_role_prefers_npu_profile(self):
         calls, _ = self.run_chat(backend="auto", role="explorer", npu_profile="quality")
-        self.assertIn("hos-npu/quality", calls[0][0])
+        self.assertEqual(calls[0][2]["model"], "hos-npu/quality")
         self.assertEqual(hos.lease_status("npu"), "free")
 
     def test_default_npu_chat_uses_light_editor(self):
         calls, _ = self.run_chat(backend="npu")
-        argv = calls[0][0]
-        self.assertIn("hos-npu/balanced", argv)
-        self.assertEqual(argv[argv.index("--agent") + 1], "hos-light-editor")
+        self.assertEqual(calls[0][2], {"model": "hos-npu/balanced", "default_agent": "hos-light-editor"})
 
     def test_parser_defaults_to_npu(self):
         with patch("sys.argv", ["hos", "chat"]), patch.object(hos, "chat", return_value=0) as chat:

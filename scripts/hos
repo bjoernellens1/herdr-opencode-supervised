@@ -294,7 +294,9 @@ def chat(args):
             ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
             env = dict(os.environ)
             env.update(HIDE_ACCELERATORS)
-            return sp.run([cli, "--standalone", "--model", model, "--agent", "hos-" + args.role, str(root)],
+            # The TUI has no --model/--agent flags; a config document passed in the environment selects both.
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"model": model, "default_agent": "hos-" + args.role})
+            return sp.run([cli, "--standalone", str(root)],
                           env=env, pass_fds=tuple(fds)).returncode
         finally:
             stop(backend)

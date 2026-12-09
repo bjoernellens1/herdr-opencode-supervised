@@ -3,8 +3,9 @@
   "model": "hos-gpu/worker",
   "default_agent": "hos-explorer",
   "compaction": {
+    "buffer": 12000,
     "keep": {
-      "tokens": 6000
+      "tokens": 4000
     }
   },
   "tool_output": {
@@ -95,7 +96,7 @@
             }
           },
           "limit": {
-            "context": 131072,
+            "context": 32768,
             "output": 4096
           }
         },
@@ -117,7 +118,7 @@
             }
           },
           "limit": {
-            "context": 65536,
+            "context": 32768,
             "output": 4096
           }
         },
@@ -139,7 +140,7 @@
             }
           },
           "limit": {
-            "context": 131072,
+            "context": 32768,
             "output": 4096
           }
         }

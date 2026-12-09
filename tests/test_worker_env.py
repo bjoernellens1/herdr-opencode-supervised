@@ -35,7 +35,8 @@ class WorkerEnv(unittest.TestCase):
              patch.object(hos, "require_opencode_v2", return_value="2.5.0"), \
              patch.object(hos, "require_local_gpu_model"), \
              patch.object(hos, "stop"), patch.object(hos, "assert_off"), patch.object(hos, "ctl"), \
-             patch.object(hos, "ready"), patch.object(hos, "run_child", side_effect=run):
+             patch.object(hos, "ready"), patch.object(hos, "mem_available_gib", return_value=100.0), \
+             patch.object(hos, "run_child", side_effect=run):
             self.assertEqual(hos.worker(args), 0)
             # only the child's copy changes; a later `hos experiment` in this process still sees the GPU
             self.assertEqual(os.environ["HIP_VISIBLE_DEVICES"], "0")

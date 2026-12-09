@@ -147,6 +147,7 @@ class NpuProfiles(unittest.TestCase):
         with patch.object(hos, "git", return_value=str(self.root)), \
              patch.object(hos, "require_opencode_v2", return_value="2.0.0"), \
              patch.object(hos, "stop"), patch.object(hos, "assert_off"), patch.object(hos, "ctl"), \
+             patch.object(hos, "mem_available_gib", return_value=100.0), \
              patch.object(hos, "ready") as ready, patch.object(hos, "run_child", side_effect=run):
             self.assertEqual(hos.worker(args), 0)
         ready.assert_called_once_with("npu", "qwen4:35b-a3b")

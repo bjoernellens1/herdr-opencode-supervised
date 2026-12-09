@@ -23,6 +23,9 @@ class Lifecycle(unittest.TestCase):
         hos.STATE = self.root / "locks"
         hos.CONFIG = self.root
         hos.LOGS = self.root / "logs"
+        patcher = patch.object(hos, "mem_available_gib", return_value=100.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_strict_experiment_stops_services_before_launch(self):
         events = []

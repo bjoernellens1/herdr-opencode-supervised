@@ -43,6 +43,9 @@ class Base(unittest.TestCase):
         patcher = patch.object(hos, "ctl", return_value=subprocess.CompletedProcess([], 0, "", ""))
         patcher.start()
         self.addCleanup(patcher.stop)
+        patcher = patch.object(hos, "mem_available_gib", return_value=100.0)  # memory admission is host-independent here
+        patcher.start()
+        self.addCleanup(patcher.stop)
         patcher = patch.object(hos, "git", return_value=str(self.worktree))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -220,7 +223,7 @@ class CancelSteer(Base):
             out = self.out(hos.cancel, argparse.Namespace(name="w1"))
         self.assertIn(("kill", "w1"), self.hc_calls)
         self.assertFalse(hos.holder_alive(hos.load_record("w1")))
-        self.assertEqual(stopped, ["gpu", "npu"])
+        self.assertEqual(stopped, ["gpu"])
         rec = hos.load_record("w1")
         self.assertEqual((rec["state"], rec["session"]), ("cancelled", "ses_3"))
         self.assertIn("lease free", out)

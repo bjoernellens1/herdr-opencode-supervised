@@ -1,6 +1,6 @@
 # Acceptance plan
 
-Status 2026-12-09 on the target host: A passed (23 unit tests); B passed for the GPU worker (MTP, 32K and 128K) and the NPU explorer on all four profiles (read-only held); C BUSY/lease test passed; E partially (GPU+NPU concurrent serving stable, see TUNING.md), marker not created; B2, D, F not yet run. DFlash2 not tested.
+Status 2026-12-09 on the target host: A passed (23 unit tests); B passed for the GPU worker (MTP, 32K and 128K) and the NPU explorer on all four profiles (read-only held); C BUSY/lease test passed; E: `hos validate` tooling added, not yet run on the host (earlier manual GPU+NPU serving test: TUNING.md); B2, D, F not yet run. DFlash2 not tested.
 
 Record date, git commit, kernel, BIOS, firmware, ROCm, XRT, Gufo image digest, FLM/OpenCode/Herdr versions, model revisions and quantizations. Keep private results outside this public repo.
 
@@ -36,9 +36,27 @@ Run `hos experiment -- sleep 30` in one shell, then a valid hos worker invocatio
 
 Measure before worker, during worker, after worker, before experiment and after experiment. Record system memory (free -h, /proc/meminfo), AMD device memory counters (mem_info_vram_used and mem_info_gtt_used under /sys/class/drm/card*/device where present), GPU utilization, processes, and NPU utilization. On UMA, compare with baseline including compositor. Stop other compute jobs. Verify managed service exit and no unexpected GPU inference clients. Run at least three representative Gaussian splatting experiments in strict mode and compare with manually verified no-agent baseline. Report median and p95/p99 frame latency, FPS, peak device/host memory, wall time and failures. Predefine acceptable variation (initial proposal: <=2% median runtime and <=5% p95 latency difference, or tighter based on baseline variance). No GPU inference may run during any strict measurement.
 
-## E. Optional NPU overlap (non-critical only)
+## E. GPU/NPU contention re-check
 
-First confirm no concurrent-load firmware issues on exact host; use a disposable short GPU workload and small NPU model, then progressively representative runs. Monitor journalctl -k for amdgpu/amdxdna reset, timeout or OOM and use XRT/GPU telemetry. Stop on any error or unexplained slowdown. Compare GPU-alone vs GPU+NPU paired at least three runs; record tail latency and memory. The NPU is now available during experiments by default (owner decision 2026-12-09; see RESOURCES.md); this protocol remains the way to re-check contention after driver/firmware/model changes. Use `hos experiment --exclusive` for latency-sensitive or low-memory experiments.
+First confirm no concurrent-load firmware issues on exact host; use a disposable short GPU workload and small NPU model, then progressively representative runs. Monitor journalctl -k for amdgpu/amdxdna reset, timeout or OOM and use XRT/GPU telemetry. Stop on any error or unexplained slowdown. Compare GPU-alone vs GPU+NPU paired at least three runs; record tail latency and memory. The NPU is now available during experiments by default (owner decision 2026-12-09; see RESOURCES.md); this protocol remains the way to re-check contention after driver/firmware/model changes, and `hos validate` automates it.
+
+Both tools are run on demand by the supervisor on an idle machine. They take the admission, gpu and npu leases like `hos experiment`, stop both servers first, and stop everything they started on every exit path including SIGINT, SIGTERM and SIGHUP. They report against reference thresholds and never gate anything and never create a file that changes hos behaviour. Each run writes `<name>.json` and `<name>.md` (default `~/.local/state/hos/validation/<run>/`) with per-run numbers, peak/min MemAvailable, the kernel-log scan (`journalctl -k --since <start>`: amdgpu/amdxdna/kfd/drm reset, timeout, OOM, ring errors; an unreadable journal counts as exceeded) and the result (within reference / EXCEEDED). Keep the reports with the host record; if a threshold is exceeded, record it and use `hos experiment --exclusive` where it matters.
+
+### E1. GPU workload with a concurrent NPU load
+
+```bash
+hos validate overlap --gpu-cmd "<the timed GPU workload, e.g. ./run-benchmark.sh --your-flags>" --pairs 3 --npu-profile balanced
+```
+
+Procedure: start the NPU server with the profile and measure its tokens/s alone (`--npu-seconds`, default 30); run the workload once alone as a discarded warmup; then `--pairs` pairs of (alone, with sustained NPU load) in alternating order (alone-first, with-first, ...), the NPU load being a loop of fixed prompts against :18081. Wall time of each run is recorded, plus the workload's own seconds when its output matches `--time-regex` (group 1; default matches `elapsed|total time|duration|wall ... N s`); a non-zero exit aborts the run. Reference thresholds, all configurable: median slowdown <= 2 % (`--max-median-slowdown`), worst pair <= 5 % (`--max-worst-slowdown`), zero kernel errors, MemAvailable never below the floor (`--mem-floor-gib`, else `HOS_MEM_FLOOR_GIB`, 16), no NPU request errors. NPU tokens/s alone versus concurrent is reported for information. Expected runtime: model load ~10 s + 30 s + (1 + 2 x pairs) workload runs. Use a workload of at least a minute, else 2 % is noise.
+
+### E2. GPU LLM server and NPU LLM server at the same time
+
+```bash
+hos validate worker-overlap --pairs 3 --npu-profile balanced --load-seconds 60
+```
+
+Procedure, per round: start the GPU model (Qwen4, `hos-qwen4`) and drive it alone for `--load-seconds`; start the NPU model and drive both at once; stop the GPU model and drive the NPU alone; stop it. Fixed prompts with a counter nonce, one stream per model, tokens/s from the API's `usage`. Reference thresholds: median tokens/s drop of each side (alone to together) <= 15 % (`--max-tps-drop`), no request or kernel errors, MemAvailable floor held. It refuses to start if both footprints plus the floor do not fit. Expected runtime about 10 to 11 minutes for 3 rounds. Rerun with `--npu-profile quality` to check the largest combination (about 78 GiB for both models). Use `hos experiment --exclusive` for latency-sensitive or low-memory experiments.
 
 ## F. Token economy and quality
 

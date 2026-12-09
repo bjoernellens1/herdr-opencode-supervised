@@ -216,5 +216,77 @@ class RolePermissions(unittest.TestCase):
         self.assertEqual(file_effect(rules_for("implementer"), "read", WORKTREE + "/.env"), "deny")
         self.assertEqual(file_effect(rules_for("implementer"), "read", WORKTREE + "/.env.example"), "allow")
 
+def generator():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("gen_opencode", ROOT / "scripts/gen-opencode-config.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+RUNNER_ALLOWED = ["sw-cluster-run train.sh --epochs 3", "ssh rtx4090 python train.py", "ssh rtx4090 nvidia-smi",
+                  "sw-cluster-run kubectl get pods"]
+RUNNER_DENIED = ["ssh rtx4090 rm -rf /data", "ssh rtx4090 sudo reboot", "ssh rtx4090 'ls > /x'",
+                 "sw-cluster-run train.sh > out.log", "ssh otherhost ls", "ssh", "ssh -i key rtx4090 ls",
+                 "sw-cluster-run cat ~/.ssh/id_rsa", "ssh rtx4090 kubectl delete pod x", "sw-gpu-run foo"]
+
+class JobOffload(unittest.TestCase):
+    def setUp(self):
+        self.gen = generator()
+        self.runners = self.gen.parse_runners("sw-cluster-run, ssh rtx4090")
+
+    def rules(self, role, runners=None):
+        return self.gen.permissions(role, self.runners if runners is None else runners)
+
+    def test_allowed_only_for_implementer_and_tester_when_configured(self):
+        for role in ALL:
+            for cmd in RUNNER_ALLOWED:
+                with self.subTest(role=role, cmd=cmd):
+                    want = "allow" if role in RUNNERS else "deny"
+                    self.assertEqual(shell_effect(self.rules(role), cmd), want)
+
+    def test_denied_forms_stay_denied(self):
+        for role in RUNNERS:
+            for cmd in RUNNER_DENIED:
+                with self.subTest(role=role, cmd=cmd):
+                    self.assertEqual(shell_effect(self.rules(role), cmd), "deny")
+
+    def test_not_configured_means_denied(self):
+        for role in ALL:
+            for cmd in RUNNER_ALLOWED:
+                self.assertEqual(shell_effect(self.rules(role, []), cmd), "deny", (role, cmd))
+        self.assertEqual(shell_effect(CONFIG["agents"]["hos-implementer"]["permissions"], "ssh rtx4090 ls"), "deny")
+
+    def test_other_denies_unchanged(self):
+        for cmd in DENIED_EVERYWHERE:
+            if cmd.startswith(("ssh", "sw-cluster-run")):
+                continue
+            self.assertEqual(shell_effect(self.rules("implementer"), cmd), "deny", cmd)
+
+    def test_prompt_mentions_offload_rule(self):
+        for role in ALL:
+            text = self.gen.agent(role, self.runners)["system"]
+            self.assertIn("never run on this machine", text)
+            self.assertEqual("ssh rtx4090" in text, role in RUNNERS, role)
+            self.assertIn("never run on this machine", CONFIG["agents"]["hos-" + role]["system"])
+
+    def test_parse_runners_rejects_unsafe(self):
+        self.assertEqual(self.gen.parse_runners(""), [])
+        for bad in ("ssh", "rm -rf *", "ssh h; rm x", "a$(b)"):
+            with self.assertRaises(ValueError, msg=bad):
+                self.gen.parse_runners(bad)
+
+    def test_install_reads_host_env(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            env, live = Path(tmp) / "host.env", Path(tmp) / "opencode.json"
+            env.write_text('HOS_JOB_OFFLOAD_COMMANDS="sw-cluster-run,ssh rtx4090"\n')
+            live.write_text(json.dumps({"agents": {}}))
+            subprocess.run([sys.executable, str(ROOT / "scripts/gen-opencode-config.py"), "--install", str(live),
+                            "--host-env", str(env)], check=True, capture_output=True)
+            rules = json.loads(live.read_text())["agents"]["hos-implementer"]["permissions"]
+            self.assertEqual(shell_effect(rules, "ssh rtx4090 python x.py"), "allow")
+            reviewer = json.loads(live.read_text())["agents"]["hos-reviewer"]["permissions"]
+            self.assertEqual(shell_effect(reviewer, "ssh rtx4090 python x.py"), "deny")
+
 if __name__ == "__main__":
     unittest.main()

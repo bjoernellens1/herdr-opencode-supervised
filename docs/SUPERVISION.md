@@ -36,7 +36,7 @@ Prefer deterministic shell scripts for simple queries. Use local exploration to 
 
 Open Herdr, use one pane for Claude Code or Codex and others for experiment shells, logs and manual observation. Install the chosen supervisor integration and the OpenCode integration. Scripted OpenCode runs are headless; they are not guaranteed to appear as separate resumable agent panes. Herdr session restore of a raw OpenCode command would bypass the resource lease; don't use it to restart workers. To observe a worker use its log path or run hos worker in a dedicated pane. No key injection is needed. Native Herdr worktree conveniences can supplement, not replace, the hos lease.
 
-For parallel independent tasks create separate worktrees. This v0 serializes accelerator workers for safe initial deployment. Parallel GPU sessions, persistent worker resume, asynchronous job queue and separate per-agent panes are future enhancements, gated on contention and quality measurements.
+For parallel independent tasks create separate worktrees. Accelerator workers are still serialized for safe deployment. For asynchronous dispatch, mid-task steering and resumable sessions use `hos assign`, `hos agents`, `hos logs`, `hos steer` and `hos cancel` ([ASSIGNMENTS.md](ASSIGNMENTS.md)); they run the worker in a named hc terminal that holds the lease. Parallel GPU sessions, a job queue and automatic pane creation remain future work, gated on contention and quality measurements.
 
 For Codex sandbox/approval guidance and a steering prompt, see [CODEX.md](CODEX.md).
 

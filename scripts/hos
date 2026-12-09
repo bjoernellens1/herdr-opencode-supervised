@@ -292,6 +292,8 @@ def chat(args):
             require_local_gpu_model()
         model = f"hos-{backend}/" + ("worker" if backend == "gpu" else profile)
         print(f"hos chat: {model} as hos-{args.role} in {root} (lease held until you quit)", flush=True)
+        name = "chat-" + backend
+        dropin = chat_runtime_dropin(backend)
         try:
             ctl("start", unit(backend))
             ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
@@ -299,10 +301,29 @@ def chat(args):
             env.update(HIDE_ACCELERATORS)
             # The TUI has no --model/--agent flags; a config document passed in the environment selects both.
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"model": model, "default_agent": "hos-" + args.role})
-            return sp.run([cli, "--standalone", str(root)],
-                          env=env, pass_fds=tuple(fds)).returncode
+            child = sp.Popen([cli, "--standalone", str(root)], env=env, pass_fds=tuple(fds))
+            # Registered like a worker so a supervisor can see it (hos agents) and end it (hos cancel chat-gpu).
+            save_record({"name": name, "role": args.role, "backend": backend, "worktree": str(root), "state": "running",
+                         "created": time.time(), "steers": 0, "pid": child.pid, "start": proc_start(child.pid),
+                         "session": None, "log": str(ASSIGNMENTS / (name + ".log")), "chat": True})
+            code = child.wait()
+            if load_record(name).get("state") == "running":
+                update_record(name, state="done", finished=time.time())
+            return code
         finally:
             stop(backend)
+            dropin.unlink(missing_ok=True)
+            ctl("daemon-reload", check=False)
+
+def chat_runtime_dropin(backend):
+    """Workers' servers stop after RuntimeMaxSec (45 min); a chat lasts as long as the user keeps it open,
+    so lift the limit for this run with a runtime drop-in that is removed when the chat ends."""
+    hours = int(host_env().get("HOS_CHAT_MAX_HOURS", "12"))
+    path = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "systemd/user" / (unit(backend) + ".d") / "hos-chat.conf"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"[Service]\nRuntimeMaxSec={hours}h\n")
+    ctl("daemon-reload", check=False)
+    return path
 
 def experiment(args):
     if not args.command:

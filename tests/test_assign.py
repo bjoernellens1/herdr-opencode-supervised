@@ -142,7 +142,7 @@ class LeaseHold(Base):
              patch.object(hos, "ready"), patch.object(hos, "run_child", side_effect=run), \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.run_hold(), 0)
-        self.assertEqual(seen["leases"], ("held", "held"))
+        self.assertEqual(seen["leases"], ("held", "free"))
         self.assertEqual(seen["state"], "running")
         self.assertNotIn("--session", seen["argv"])
         rec = hos.load_record("w1")

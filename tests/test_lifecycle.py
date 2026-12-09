@@ -36,8 +36,23 @@ class Lifecycle(unittest.TestCase):
                     hos.worker_locks(worker, "auto", "explorer")
             return 7
         with patch.object(hos, "stop", side_effect=stop), patch.object(hos, "run_child", side_effect=run):
-            self.assertEqual(hos.experiment(argparse.Namespace(command=["--","echo","hello"],allow_npu=False)), 7)
+            self.assertEqual(hos.experiment(argparse.Namespace(command=["--","echo","hello"],allow_npu=False,exclusive=True)), 7)
         self.assertEqual(events, ["stop-gpu","stop-npu","run"])
+        self.assertEqual(hos.lease_status("gpu"), "free")
+
+    def test_default_experiment_leaves_npu_available(self):
+        events = []
+        def run(command, **kwargs):
+            events.append("run")
+            self.assertEqual(len(kwargs["fds"]), 1)
+            with contextlib.ExitStack() as worker:
+                self.assertEqual(hos.worker_locks(worker, "auto", "explorer")[0], "npu")
+                with self.assertRaises(hos.Busy):
+                    hos.worker_locks(worker, "gpu", "implementer")
+            return 0
+        with patch.object(hos, "stop", side_effect=lambda b: events.append("stop-" + b)), patch.object(hos, "run_child", side_effect=run):
+            self.assertEqual(hos.experiment(argparse.Namespace(command=["--","true"],allow_npu=False,exclusive=False)), 0)
+        self.assertEqual(events, ["stop-gpu","run"])
         self.assertEqual(hos.lease_status("gpu"), "free")
 
     def test_failed_release_prevents_experiment(self):
@@ -54,12 +69,6 @@ class Lifecycle(unittest.TestCase):
         with patch.object(hos.sp, "check_output", return_value="2.0.0"):
             self.assertEqual(hos.require_opencode_v2("opencode"), "2.0.0")
 
-    def test_overlap_requires_marker(self):
-        with patch.object(hos, "stop") as stop:
-            with self.assertRaises(ValueError):
-                hos.experiment(argparse.Namespace(command=["--","true"],allow_npu=True))
-            stop.assert_not_called()
-
     def test_worker_stops_server_if_readiness_fails(self):
         (self.root / ".git").write_text("gitdir: fake")
         task = self.root / "task.md"
@@ -68,7 +77,7 @@ class Lifecycle(unittest.TestCase):
         with patch.object(hos,"git",return_value=str(self.root)), patch.object(hos,"require_opencode_v2",return_value="2.0.0"), patch.object(hos,"stop") as stop, patch.object(hos,"ctl"), patch.object(hos,"ready",side_effect=RuntimeError("bad model")), patch.object(hos,"run_child") as run:
             with self.assertRaises(RuntimeError):
                 hos.worker(args)
-            self.assertEqual([x.args[0] for x in stop.call_args_list],["npu","gpu","gpu"])
+            self.assertEqual([x.args[0] for x in stop.call_args_list],["gpu","gpu"])
             run.assert_not_called()
         self.assertEqual(hos.lease_status("gpu"),"free")
 

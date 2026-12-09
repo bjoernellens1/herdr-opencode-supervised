@@ -18,17 +18,17 @@ Strix Halo GPU and NPU share memory bandwidth, power and thermal budgets. Concur
 hos experiment -- ./run-benchmark.sh --your-flags
 ```
 
-The wrapper obtains the admission lock, waits for current managed jobs to finish (Ctrl-C cancels waiting), acquires both accelerator locks, stops both services, checks unit state and service ports plus absence of the named Gufo container, then starts the foreground command. Exit code is propagated. No auto-restart. While the experiment is running, GPU jobs return BUSY (exit 75), and NPU jobs also return BUSY in strict mode. When finished, later workers may start models again on demand.
+The wrapper obtains the admission lock, waits for current managed jobs to finish (Ctrl-C cancels waiting), acquires the GPU lock (and the NPU lock with --exclusive), stops the GPU service (and the NPU service with --exclusive), checks unit state and service ports plus absence of the named Gufo container, then starts the foreground command. Exit code is propagated. No auto-restart. While the experiment is running, GPU jobs return BUSY (exit 75), and NPU jobs also return BUSY in `--exclusive` mode. When finished, later workers may start models again on demand.
 
 This is cooperative per-user coordination, not a machine-wide device scheduler. The wrapper cannot detect all unrelated GPU processes, another user's jobs or detached workloads. Use `sudo fuser -v /dev/kfd /dev/dri/renderD*` and GPU telemetry to check external workloads; inspect rather than kill indiscriminately. KDE/compositor activity is expected. Do not launch research outside the wrapper. Keep the experiment in the foreground for its full GPU lifetime. On hard kill, power loss or detached child processes, recheck processes, service state and memory before any experiment. The model service RuntimeMaxSec is a last-resort bound, not an idle timer.
 
-## Optional NPU during non-critical GPU jobs
+## NPU always available (default since 2026-12-09)
 
-After validating contention on this exact driver/firmware and recording the result (VALIDATION.md), create ~/.config/hos/npu-overlap-validated. Then explicitly choose:
+Owner decision: the NPU is the "free" accelerator and stays available. `hos experiment` reserves only the GPU and stops only the GPU model; NPU workers (explorer, triage, documenter, light-editor; 32K context) keep running and can start during experiments. GPU and NPU workers also run side by side, each holding only its own lease, and `--backend auto` tries the NPU first for eligible roles. Evidence: docs/TUNING.md (paired GPU+NPU load: no kernel errors, no measurable GPU slowdown beyond run-to-run noise). For latency-sensitive experiments reserve both with:
 ```bash
-hos experiment --allow-npu -- ./noncritical-experiment.sh
+hos experiment --exclusive -- ./latency-sensitive-experiment.sh
 ```
-Only small NPU inference is allowed through the worker CLI; roles are restricted to explorer, triage, documenter, light-editor, with 32K context and no build/test permissions. GPU inference remains forbidden. Revoke validation marker after kernel, XRT, firmware, model, or workload changes. Do not use overlap for reported timing, tight VRAM budgets, sensor latency or critical experiments. Watch kernel logs, GPU latency, resident memory and thermal throttling; abort at first error.
+`--allow-npu` is accepted as a deprecated no-op. Keep watching kernel logs (amdgpu/amdxdna), resident memory and thermals; if contention or errors appear, use `--exclusive` and record it.
 
 ## Context windows
 

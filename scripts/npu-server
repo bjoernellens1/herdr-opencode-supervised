@@ -4,7 +4,9 @@ source "$HOME/.config/hos/host.env"
 # hos worker writes the per-job model (an NPU profile) here before starting the unit.
 sel="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hos/npu.env"
 FLM_MODEL=qwen3.5:4b
+FLM_CTX=32768
 [[ -f "$sel" ]] && source "$sel"
 [[ "$FLM_MODEL" =~ ^[a-z0-9.-]+:[a-z0-9.-]+$ ]] || { echo "Invalid FLM_MODEL" >&2; exit 2; }
-# 32K context: FLM default for these models, keeps OpenCode compaction sane. No GPU backend fallback.
-exec "${FLM_BIN:-flm}" serve "$FLM_MODEL" --host 127.0.0.1 --port 18081 --ctx-len 32768
+[[ "$FLM_CTX" =~ ^[0-9]+$ ]] || { echo "Invalid FLM_CTX" >&2; exit 2; }
+# Context per profile (hos NPU_CONTEXT); must match OpenCode limit.context. No GPU backend fallback.
+exec "${FLM_BIN:-flm}" serve "$FLM_MODEL" --host 127.0.0.1 --port 18081 --ctx-len "$FLM_CTX"

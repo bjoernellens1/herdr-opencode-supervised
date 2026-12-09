@@ -30,6 +30,9 @@ MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
 # NPU models are switched per job; the key is also the OpenCode model name under hos-npu.
 NPU_PROFILES = {"light": "qwen3.5:4b", "balanced": "minicpm5:15b-a2.5b",
                 "fast": "inkling-2-dflash2:mini", "quality": "qwen4:35b-a3b"}
+# Context per profile = the FLM model's default (model_list.json). 32K made OpenCode compact at ~16K and again
+# right after (buffer max(15%, 16K)); only the 4B light model stays at its 32K maximum.
+NPU_CONTEXT = {"light": 32768, "balanced": 131072, "fast": 65536, "quality": 131072}
 DEFAULT_NPU_PROFILE = "balanced"  # light fabricated a fix in validation; see docs/TUNING.md
 MODEL_ROOTS = ("gufo", "flm")
 # Unified-memory admission: both models can be resident at once, so refuse a load that would push MemAvailable
@@ -347,7 +350,8 @@ def select_npu_model(tag):
         raise ValueError(f"Unknown NPU model {tag!r}")
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = STATE / "npu.env.tmp"
-    tmp.write_text(f"FLM_MODEL={tag}\n")
+    profile = next(k for k, v in NPU_PROFILES.items() if v == tag)
+    tmp.write_text(f"FLM_MODEL={tag}\nFLM_CTX={NPU_CONTEXT[profile]}\n")
     os.replace(tmp, STATE / "npu.env")
 
 def model_roots(env=None):

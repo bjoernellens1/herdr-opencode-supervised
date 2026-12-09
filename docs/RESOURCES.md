@@ -40,7 +40,7 @@ While a local model is up (`hos status` says "local model active"), the supervis
 
 ## Context windows
 
-GPU worker: 128K (`gufo serve --context 131072`, OpenCode `limit.context` 131072, output 8192). NPU worker: 32K for every profile (`flm serve --ctx-len 32768`). The server and OpenCode values must always match. OpenCode v2 starts compaction when the conversation fills the window minus a buffer of 15% (at least 16K). At 32K that meant compacting at ~16K and again straight after (it keeps ~15K of recent turns), so 32K was too small for the GPU worker and the earlier 8K made NPU compaction meaningless. Qwen4's KV state is small (hybrid linear/sparse attention): 128K reserves 2.9 GiB versus 0.7 GiB at 32K. Measurements and rationale: TUNING.md.
+GPU worker: 128K (`gufo serve --context 131072`, OpenCode `limit.context` 131072, output 8192). NPU worker: each profile runs at its FLM model default (`flm serve --ctx-len $FLM_CTX`, hos `NPU_CONTEXT`): light 32K (the 4B model's maximum), fast 64K, balanced and quality 128K. Until 2026-12-09 every profile ran at 32K, which made interactive `hos chat` sessions compact after every few file reads (see below). The server and OpenCode values must always match. OpenCode v2 starts compaction when the conversation fills the window minus a buffer of 15% (at least 16K). At 32K that meant compacting at ~16K and again straight after (it keeps ~15K of recent turns), so 32K was too small for the GPU worker and the earlier 8K made NPU compaction meaningless. Qwen4's KV state is small (hybrid linear/sparse attention): 128K reserves 2.9 GiB versus 0.7 GiB at 32K. Measurements and rationale: TUNING.md.
 
 ## NPU profiles
 

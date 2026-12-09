@@ -44,7 +44,7 @@ GPU worker: 128K (`gufo serve --context 131072`, OpenCode `limit.context` 131072
 
 ## NPU profiles
 
-`hos worker --backend npu --npu-profile <name>` loads the model for that job only; the unit is stopped afterwards as before. hos writes the choice to `$XDG_RUNTIME_DIR/hos/npu.env`, `npu-server` reads it, and OpenCode runs `hos-npu/<name>`. Profiles (same names in `scripts/hos` and `config/opencode.json`, checked by a test): `light` (qwen3.5:4b), `balanced` (minicpm5:15b-a2.5b, default), `fast` (inkling-2-dflash2:mini), `quality` (qwen4:35b-a3b). NPU role restrictions are unchanged. Switching costs a model load (see TUNING.md for load times).
+`hos worker --backend npu --npu-profile <name>` loads the model for that job only; the unit is stopped afterwards as before. hos writes the choice to `$XDG_RUNTIME_DIR/hos/npu.env`, `npu-server` reads it, and OpenCode runs `hos-npu/<name>`. Profiles (same names in `scripts/hos` and `config/opencode.json`, checked by a test): `light` (qwen3.5:4b), `balanced` (minicpm5:15b-a2.5b), `fast` (inkling-2-dflash2:mini), `quality` (qwen4:35b-a3b, default). NPU role restrictions are unchanged. Switching costs a model load (see TUNING.md for load times).
 
 ## Model storage tiers
 

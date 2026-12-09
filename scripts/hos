@@ -30,9 +30,8 @@ MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
 # NPU models are switched per job; the key is also the OpenCode model name under hos-npu.
 NPU_PROFILES = {"light": "qwen3.5:4b", "balanced": "minicpm5:15b-a2.5b",
                 "fast": "inkling-2-dflash2:mini", "quality": "qwen4:35b-a3b"}
-# NPU context 32K for every profile: FLM keeps no prefix cache across requests, so every agent step re-reads the
-# whole conversation (MiniCPM5: 17 s at 14K, 51 s at 28K, 154 s at 56K tokens; TUNING.md). Compaction (opencode.json
-# compaction.buffer 12K) keeps a turn near 20K tokens, about 20-30 s to first token.
+# NPU context 32K for every profile. FLM's prefix cache makes a step cost only its new tokens, but uncached prefill
+# is superlinear (MiniCPM5 51 s at 28K), so a window that overflows or a compaction re-prefill gets slow (TUNING.md).
 NPU_CONTEXT = {"light": 32768, "balanced": 32768, "fast": 32768, "quality": 32768}
 DEFAULT_NPU_PROFILE = "balanced"  # light fabricated a fix in validation; see docs/TUNING.md
 MODEL_ROOTS = ("gufo", "flm")

@@ -6,6 +6,6 @@ sel="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hos/npu.env"
 FLM_MODEL=qwen3.5:4b
 [[ -f "$sel" ]] && source "$sel"
 [[ "$FLM_MODEL" =~ ^[a-z0-9.-]+:[a-z0-9.-]+$ ]] || { echo "Invalid FLM_MODEL" >&2; exit 2; }
-# 32K for every model (hos NPU_CONTEXT, OpenCode limit.context): FLM re-prefills the whole prompt each request,
-# so longer windows make agent steps minutes long. Same value for all models keeps in-chat switching valid.
+# 32K for every model (hos NPU_CONTEXT, OpenCode limit.context); FLM's prefix cache is on by default, but
+# uncached prefill is superlinear, so a small window keeps overflow and compaction re-prefills short. Same value for all models keeps in-chat switching valid.
 exec "${FLM_BIN:-flm}" serve "$FLM_MODEL" --host 127.0.0.1 --port 18081 --ctx-len 32768

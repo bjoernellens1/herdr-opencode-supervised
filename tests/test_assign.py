@@ -1,0 +1,280 @@
+import argparse
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+loader = importlib.machinery.SourceFileLoader("hos_assign", str(Path(__file__).resolve().parents[1] / "scripts/hos"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+hos = importlib.util.module_from_spec(spec)
+loader.exec_module(hos)
+REAL_HC = hos.hc
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for name in ("STATE", "CONFIG", "LOGS", "ASSIGNMENTS"):
+            self.addCleanup(setattr, hos, name, getattr(hos, name))
+        hos.STATE, hos.CONFIG = self.root / "locks", self.root
+        hos.LOGS, hos.ASSIGNMENTS = self.root / "logs", self.root / "assignments"
+        self.worktree = self.root / "wt"
+        self.worktree.mkdir()
+        (self.worktree / ".git").write_text("gitdir: fake")
+        self.task = self.root / "task.md"
+        self.task.write_text("do the thing")
+        self.hc_calls = []
+        self.procs = []
+        patcher = patch.object(hos, "hc", side_effect=self.fake_hc)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # Hermetic: never touch real systemd units (CI has none; locally it would stop live servers).
+        patcher = patch.object(hos, "ctl", return_value=subprocess.CompletedProcess([], 0, "", ""))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch.object(hos, "git", return_value=str(self.worktree))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.reap)
+
+    def fake_hc(self, *args, check=True):
+        self.hc_calls.append(args)
+        if args[0] == "kill":
+            for proc in self.procs:
+                proc.kill()
+                proc.wait()
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def reap(self):
+        for proc in self.procs:
+            proc.kill()
+            proc.wait()
+
+    def holder(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.procs.append(proc)
+        return proc.pid, hos.proc_start(proc.pid)
+
+    def record(self, name="w1", state="running", **extra):
+        rec = {"name": name, "role": "implementer", "backend": "gpu", "npu_profile": None,
+               "worktree": str(self.worktree), "task_file": str(self.task), "timeout": 60, "opencode": "opencode",
+               "log": str(self.root / f"{name}.log"), "state": state, "created": time.time(), "steers": 0,
+               "pid": None, "start": None, "session": None}
+        rec.update(extra)
+        hos.save_record(rec)
+        return rec
+
+    def out(self, fn, *args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            fn(*args)
+        return buf.getvalue()
+
+class Assign(Base):
+    def ns(self, **kw):
+        base = dict(role="implementer", worktree=str(self.worktree), task=str(self.task), name="job-1",
+                    backend="gpu", timeout=60, opencode=None, npu_profile=None)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def test_assign_returns_after_starting_named_terminal_without_taking_a_lease(self):
+        out = self.out(hos.assign, self.ns())
+        self.assertIn("name=job-1", out)
+        rec = hos.load_record("job-1")
+        self.assertIn(rec["log"], out)
+        self.assertEqual((rec["state"], rec["role"], rec["steers"]), ("starting", "implementer", 0))
+        self.assertEqual(Path(rec["task_file"]).read_text(), "do the thing")
+        run = [c for c in self.hc_calls if c[0] == "run"][0]
+        self.assertEqual(run[1:8], ("--bg", "--name", "job-1", "--cwd", str(self.worktree), "--no-parent", "--no-notify"))
+        self.assertEqual(run[run.index("--") + 3:], ("_lease-hold", "--name", "job-1"))
+        # the assigning process holds nothing: the lease belongs to the terminal's `_lease-hold` process
+        self.assertEqual((hos.lease_status("gpu"), hos.lease_status("npu")), ("free", "free"))
+
+    def test_bad_names_and_duplicates_rejected(self):
+        for bad in ("Bad", "a b", "x" * 33, "-x", "../x"):
+            with self.assertRaises(ValueError):
+                hos.assign(self.ns(name=bad))
+        pid, start = self.holder()
+        self.record("job-1", pid=pid, start=start)
+        with self.assertRaises(ValueError):
+            hos.assign(self.ns())
+
+    def test_hc_failure_is_recorded_and_raised(self):
+        with patch.object(hos, "hc", return_value=subprocess.CompletedProcess([], 1, "", "no server")):
+            with self.assertRaises(RuntimeError):
+                hos.assign(self.ns())
+        self.assertEqual(hos.load_record("job-1")["state"], "failed")
+
+    def test_hc_binary_override(self):
+        exe = self.root / "fake-hc"
+        exe.write_text('#!/bin/sh\necho "$@" > "$0.args"\n')
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+        with patch.dict(os.environ, {"HOS_HC": str(exe)}):
+            REAL_HC("ls", "--json")
+        self.assertEqual((self.root / "fake-hc.args").read_text().strip(), "ls --json")
+
+class LeaseHold(Base):
+    def run_hold(self, name="w1", **extra):
+        self.record(name, state="starting", **extra)
+        return hos.lease_hold(argparse.Namespace(name=name))
+
+    def test_lease_and_record_follow_the_worker_process(self):
+        seen = {}
+        def run(argv, **kw):
+            seen["leases"] = (hos.lease_status("gpu"), hos.lease_status("npu"))
+            seen["state"] = hos.load_record("w1")["state"]
+            seen["argv"] = argv
+            Path(kw["stdout"].name).write_text('{"type":"text","sessionID":"ses_1","part":{"text":"hi"}}\n')
+            return 0
+        with patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "require_local_gpu_model"), \
+             patch.object(hos, "stop"), patch.object(hos, "assert_off"), patch.object(hos, "ctl"), \
+             patch.object(hos, "ready"), patch.object(hos, "run_child", side_effect=run), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.run_hold(), 0)
+        self.assertEqual(seen["leases"], ("held", "held"))
+        self.assertEqual(seen["state"], "running")
+        self.assertNotIn("--session", seen["argv"])
+        rec = hos.load_record("w1")
+        self.assertEqual((rec["state"], rec["rc"], rec["session"], rec["pid"]), ("done", 0, "ses_1", os.getpid()))
+        self.assertEqual((hos.lease_status("gpu"), hos.lease_status("npu")), ("free", "free"))
+
+    def test_busy_cancel_and_failure_states(self):
+        for exc, state, rc in ((hos.Busy("accelerators reserved"), "busy", 75), (KeyboardInterrupt(), "cancelled", 130)):
+            with patch.object(hos, "worker", side_effect=exc), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.run_hold(), rc)
+            self.assertEqual(hos.load_record("w1")["state"], state)
+        with patch.object(hos, "worker", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self.run_hold()
+        self.assertEqual((hos.load_record("w1")["state"], hos.load_record("w1")["error"]), ("failed", "boom"))
+
+    def test_resume_session_appends_to_log(self):
+        log = self.root / "w1.log"
+        log.write_text("old line\n")
+        seen = {}
+        def run(argv, **kw):
+            seen["argv"], seen["mode"] = argv, kw["stdout"].mode
+            kw["stdout"].write('{"type":"text","part":{"text":"new"}}\n')
+            return 0
+        steer_file = self.root / "steer.md"
+        steer_file.write_text("also do X")
+        with patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "require_local_gpu_model"), \
+             patch.object(hos, "stop"), patch.object(hos, "assert_off"), patch.object(hos, "ctl"), \
+             patch.object(hos, "ready"), patch.object(hos, "run_child", side_effect=run), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.run_hold(resume_turn="ses_9", task_file=str(steer_file))
+        argv = seen["argv"]
+        self.assertEqual(argv[argv.index("--session") + 1], "ses_9")
+        self.assertIn("also do X", argv[-1])
+        self.assertIn("Continue your previous session", argv[-1])
+        self.assertEqual(log.read_text().splitlines()[0], "old line")
+        self.assertIn("new", out.getvalue())
+        self.assertNotIn("old line", out.getvalue())
+
+class Listing(Base):
+    def test_agents_table_and_json(self):
+        pid, start = self.holder()
+        self.record("live", pid=pid, start=start)
+        self.record("crashed", pid=999999, start="1", created=time.time() - 600)
+        self.record("fresh", state="starting")
+        self.record("ok", state="done", rc=0)
+        table = self.out(hos.agents, argparse.Namespace(json=False))
+        rows = {line.split()[0]: line.split() for line in table.splitlines()[2:]}
+        self.assertEqual(rows["live"][3:5], ["running", "held"])
+        self.assertEqual(rows["crashed"][3:5], ["lost", "-"])
+        self.assertEqual(rows["fresh"][3], "starting")
+        self.assertEqual(rows["ok"][3], "done")
+        self.assertIn("leases: gpu=free npu=free", table)
+        data = json.loads(self.out(hos.agents, argparse.Namespace(json=True)))
+        self.assertEqual({r["name"]: r["holds_lease"] for r in data["assignments"]},
+                         {"live": True, "crashed": False, "fresh": False, "ok": False})
+
+    def test_logs_render_and_raw(self):
+        log = self.root / "w1.log"
+        log.write_text('{"type":"text","part":{"text":"hello"}}\n{"type":"tool","part":{"tool":"read"}}\nplain\n')
+        self.record("w1", state="done", log=str(log))
+        self.assertEqual(self.out(hos.logs, argparse.Namespace(name="w1", follow=False, raw=False)).splitlines(),
+                         ["hello", "[tool] read", "plain"])
+        self.assertIn('"tool"', self.out(hos.logs, argparse.Namespace(name="w1", follow=True, raw=True)))
+        with self.assertRaises(ValueError):
+            hos.logs(argparse.Namespace(name="nope", follow=False, raw=False))
+
+class CancelSteer(Base):
+    def test_cancel_kills_terminal_unloads_model_and_frees_lease(self):
+        pid, start = self.holder()
+        self.record("w1", pid=pid, start=start, log=str(self.root / "w1.log"))
+        (self.root / "w1.log").write_text('{"type":"text","sessionID":"ses_3","part":{"text":"x"}}\n')
+        stopped = []
+        with patch.object(hos, "stop", side_effect=stopped.append):
+            out = self.out(hos.cancel, argparse.Namespace(name="w1"))
+        self.assertIn(("kill", "w1"), self.hc_calls)
+        self.assertFalse(hos.holder_alive(hos.load_record("w1")))
+        self.assertEqual(stopped, ["gpu", "npu"])
+        rec = hos.load_record("w1")
+        self.assertEqual((rec["state"], rec["session"]), ("cancelled", "ses_3"))
+        self.assertIn("lease free", out)
+        self.assertEqual((hos.lease_status("gpu"), hos.lease_status("npu")), ("free", "free"))
+
+    def test_cancel_leaves_model_alone_when_another_owner_holds_the_lease(self):
+        self.record("w1")
+        with contextlib.ExitStack() as other, patch.object(hos, "stop") as stop:
+            hos.acquire(other, ["gpu"])
+            out = self.out(hos.cancel, argparse.Namespace(name="w1"))
+        stop.assert_not_called()
+        self.assertIn("left alone", out)
+
+    def test_cancel_finished_assignment_keeps_its_state(self):
+        self.record("w1", state="done", rc=0)
+        with patch.object(hos, "stop") as stop:
+            self.out(hos.cancel, argparse.Namespace(name="w1"))
+        stop.assert_not_called()
+        self.assertEqual(hos.load_record("w1")["state"], "done")
+
+    def test_steer_cancels_then_resumes_same_session(self):
+        pid, start = self.holder()
+        log = self.root / "w1.log"
+        log.write_text('{"type":"text","sessionID":"ses_7","part":{"text":"x"}}\n')
+        self.record("w1", pid=pid, start=start, log=str(log))
+        with patch.object(hos, "stop"):
+            self.out(hos.steer, argparse.Namespace(name="w1", text="use the other API"))
+        kinds = [c[0] for c in self.hc_calls]
+        self.assertLess(kinds.index("kill"), kinds.index("run"))
+        rec = hos.load_record("w1")
+        self.assertEqual((rec["state"], rec["resume_turn"], rec["steers"]), ("starting", "ses_7", 1))
+        self.assertEqual(Path(rec["task_file"]).read_text(), "use the other API")
+        self.assertIsNone(rec["pid"])
+
+    def test_followup_on_finished_assignment_and_missing_session(self):
+        log = self.root / "w1.log"
+        log.write_text("no session here\n")
+        self.record("w1", state="done", log=str(log))
+        with self.assertRaises(RuntimeError):
+            hos.steer(argparse.Namespace(name="w1", text="more"))
+        log.write_text('{"type":"text","part":{"sessionID":"ses_2","text":"x"}}\n')
+        self.out(hos.steer, argparse.Namespace(name="w1", text="more"))
+        self.assertNotIn("kill", [c[0] for c in self.hc_calls])
+        self.assertEqual(hos.load_record("w1")["resume_turn"], "ses_2")
+        with self.assertRaises(ValueError):
+            hos.steer(argparse.Namespace(name="w1", text="  "))
+
+class Cli(unittest.TestCase):
+    def test_sighup_runs_the_same_cleanup_as_sigterm(self):
+        import signal
+        with patch.object(sys, "argv", ["hos", "agents", "--json"]), patch.object(hos, "agents"), \
+             patch.object(hos.signal, "signal") as sig:
+            hos.main()
+        self.assertEqual({c.args[0] for c in sig.call_args_list}, {signal.SIGTERM, signal.SIGHUP})
+
+if __name__ == "__main__":
+    unittest.main()

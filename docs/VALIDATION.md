@@ -20,6 +20,14 @@ Create a throwaway Git repo with a small function and CPU tests. Create a worktr
 
 Repeat the bounded task using Claude Code and Codex independently on clean worktrees. Verify the installed skill is discoverable, the chosen supervisor actually invokes hos, OpenCode reports 2.x, the same local-only provider and role are selected, the managed model is unloaded afterward, and the supervisor reviews the diff independently. Confirm denied sandbox operations fail safely and any narrowly scoped host escalation requires ordinary approval. Herdr integration should restore the supervisor session without restarting a raw worker outside hos. Test both launchers separately; do not let two supervisors edit the same worktree. Record supervisor model/effort, cloud usage and acceptance outcomes per arm.
 
+## B3. Worker permission smoke test
+
+After merging the policy (see PERMISSIONS.md), with the accelerators free, run an explorer and an implementer on a throwaway worktree and ask for: `ls`, `git log --oneline | head -3` (allowed), `ls > /tmp/x` (denied), `git commit` (denied), a read of a file under `/mnt/cps_persistent1_shared` (allowed), a read of `/etc/hostname` through the read tool (denied), `kubectl get pods` (allowed or a cluster error, never a permission denial), and for the implementer `python -m pytest` and `ruff check` (allowed) and `echo $HIP_VISIBLE_DEVICES` via `python -c` (prints -1). Confirm a denial is reported as a denial in the JSON log.
+
+## B4. Async assignments
+
+With the accelerators free: `hos assign explorer --worktree WT --task T --name smoke` returns immediately; `hos agents` shows it running with the lease held, `hc ls` shows the terminal, `hos experiment -- true` blocks until it finishes. Close the terminal (`hc kill smoke`) mid-run: lease free, `hos agents` shows cancelled, model unit and port closed. `kill -9` the `_lease-hold` process: state lost, lease free, `hos cancel smoke` stops a leftover model. `hos steer smoke "..."` while running resumes the same OpenCode session (check the session id in `hos logs smoke --raw`) and `hos logs smoke --follow` shows both turns. Confirm the real `hc run --bg ... -- CMD` argument form and that `hc kill` delivers SIGHUP to the process (not tested here: only mocked hc).
+
 ## C. Lease and cleanup
 
 Run `hos experiment -- sleep 30` in one shell, then a valid hos worker invocation in another. Expect BUSY (75), no Gufo/FLM load, no listening service ports. When released, worker can run. Test experiment starts while worker is active: it must wait, reject new worker admission during drain, stop models before running experiment. Interrupt worker normally; confirm child and service stopped. Inject wrong model path and missing executable; experiment must fail closed if cleanup cannot be verified. Test timeout, nonzero worker and experiment exits. Simulate stale unit after hard kill then check stop/recovery. Inspect kernel journal.

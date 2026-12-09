@@ -17,13 +17,15 @@ Follow [setup](docs/SETUP.md) to provision Gufo Qwen4 and optionally FastFlowLM.
 hos worktree /path/to/project task-001
 hos worker --backend gpu --role implementer --worktree /path/to/project-hos-task-001 --task /path/to/task.md
 hos worker --backend npu --npu-profile balanced --role explorer --worktree /path/to/project-hos-task-001 --task /path/to/task.md
+hos assign implementer --worktree /path/to/project-hos-task-001 --task /path/to/task.md --name t1   # async, returns at once
+hos agents; hos logs t1 --follow; hos steer t1 "also cover empty input"; hos cancel t1
 hos models status   # daily models on local NVMe, unused ones archived to the NAS
 hos experiment -- ./run-benchmark.sh
 ```
 
 ## Resource policy
 
-GPU inference and GPU experiments must not overlap. The launcher holds cooperative per-user GPU and NPU locks. GPU workers acquire both; strict experiments acquire both; NPU workers acquire only the NPU lock. An opted-in experiment can hold only the GPU lock, allowing a small NPU worker after host contention validation. No intentional automatic cloud fallback: OpenCode is explicitly pinned to a local provider, and its policy denies other providers.
+GPU inference and GPU experiments must not overlap. The launcher holds cooperative per-user GPU and NPU locks. GPU workers acquire both; strict experiments acquire both; NPU workers acquire only the NPU lock. An opted-in experiment can hold only the GPU lock, allowing a small NPU worker after host contention validation. Workers run a local model, so they get broad read access and CPU tooling (python, pytest, ruff, cargo, make, read-only kubectl) while commits, pushes, network, installs, systemd/containers and accelerators stay denied; see [permissions](docs/PERMISSIONS.md). No intentional automatic cloud fallback: OpenCode is explicitly pinned to a local provider, and its policy denies other providers.
 
 Each worker starts and stops its model process on demand. No model is intentionally kept resident between jobs. Experiments drain existing managed jobs and block new GPU workers until exit. A process stopped with SIGSTOP would retain memory and is not sufficient.
 
@@ -37,6 +39,8 @@ Each worker starts and stops its model process on demand. No model is intentiona
 | documenter | yes | yes |
 | light-editor | yes | yes |
 
+- [Worker permissions](docs/PERMISSIONS.md)
+- [Async assignments, steering, cancel](docs/ASSIGNMENTS.md)
 - [Installation](docs/SETUP.md)
 - [Supervisor and Herdr workflow](docs/SUPERVISION.md)
 - [Codex setup](docs/CODEX.md)

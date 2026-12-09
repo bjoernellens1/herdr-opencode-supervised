@@ -20,6 +20,7 @@ HOME = Path.home()
 CONFIG = HOME / ".config/hos"
 STATE = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hos"
 LOGS = HOME / ".local/state/hos/jobs"
+ASSIGNMENTS = HOME / ".local/state/hos/assignments"
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor")
 NPU_ROLES = {"explorer", "triage", "documenter", "light-editor"}
 PORTS = {"gpu": 18080, "npu": 18081}
@@ -29,6 +30,10 @@ NPU_PROFILES = {"light": "qwen3.5:4b", "balanced": "minicpm5:15b-a2.5b",
                 "fast": "inkling-2-dflash2:mini", "quality": "qwen4:35b-a3b"}
 DEFAULT_NPU_PROFILE = "balanced"  # light fabricated a fix in validation; see docs/TUNING.md
 MODEL_ROOTS = ("gufo", "flm")
+# Workers may run python/pytest; hide accelerators from their processes so that cannot touch the GPU.
+# The model servers are separate systemd units and are unaffected. Not a sandbox (/dev/kfd stays readable).
+HIDE_ACCELERATORS = {"HIP_VISIBLE_DEVICES": "-1", "ROCR_VISIBLE_DEVICES": "-1", "CUDA_VISIBLE_DEVICES": "-1",
+                     "GPU_DEVICE_ORDINAL": "-1"}
 
 class Busy(Exception):
     pass
@@ -154,13 +159,25 @@ def require_opencode_v2(cli):
     return version
 
 
-def worker(args):
-    root = Path(args.worktree).resolve(strict=True)
+def check_worktree(path):
+    root = Path(path).resolve(strict=True)
     if not (root / ".git").is_file() or Path(git(root,"rev-parse","--show-toplevel")) != root:
         raise ValueError("Use a linked Git worktree root created with hos worktree.")
-    task = Path(args.task).resolve(strict=True).read_text()
+    return root
+
+def read_task(path):
+    task = Path(path).resolve(strict=True).read_text()
     if len(task.encode()) > 24000 or not task.strip():
         raise ValueError("Task must contain 1–24000 bytes; use a bounded assignment.")
+    return task
+
+def worker(args, track=None):
+    """Run one worker turn holding the leases. `track(state, **fields)` reports progress to hos assign records.
+    args.log appends to an existing log; args.resume_session continues an OpenCode session."""
+    track = track or (lambda *_, **__: None)
+    root = check_worktree(args.worktree)
+    task = read_task(args.task)
+    resume = getattr(args, "resume_session", None)
     with contextlib.ExitStack() as locks:
         backend, fds = worker_locks(locks, args.backend, args.role)
         cli = args.opencode or "opencode"
@@ -179,22 +196,30 @@ def worker(args):
         else:
             require_local_gpu_model()
         LOGS.mkdir(mode=0o700, parents=True, exist_ok=True)
-        log = LOGS / (uuid.uuid4().hex + ".log")
+        log = Path(args.log) if getattr(args, "log", None) else LOGS / (uuid.uuid4().hex + ".log")
         print(f"log={log}", flush=True)
+        track("starting", backend=backend)
+        offset = log.stat().st_size if log.exists() else 0
         try:
             ctl("start", unit(backend))
             ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
+            track("running")
             # Explicit model, standalone runner; no --auto or cloud retry.
             # Remove common API keys, but this is not a network sandbox.
             env = dict(os.environ)
             for key in list(env):
                 if key.endswith("_API_KEY") or key in {"ANTHROPIC_AUTH_TOKEN","CLAUDE_CODE_OAUTH_TOKEN","OPENAI_API_KEY"}:
                     env.pop(key, None)
-            prompt = ("Execute the bounded task below; return a short evidence report. "
-                      "Do not launch GPU/NPU jobs or background processes.\n\n" + task)
-            with log.open("x") as out:
+            env.update(HIDE_ACCELERATORS)
+            lead = ("Continue your previous session. The supervisor sends this update; it supersedes conflicting "
+                    "earlier instructions. Return a short evidence report.\n\n" if resume else
+                    "Execute the bounded task below; return a short evidence report. ")
+            prompt = (lead +
+                      "Do not launch GPU/NPU jobs or background processes (accelerators are hidden from your shell).\n\n" + task)
+            with log.open("a" if getattr(args, "log", None) else "x") as out:
                 rc = run_child([cli,"run","--standalone","--model",f"hos-{backend}/{model_name}",
-                                "--agent","hos-"+args.role,"--format","json",prompt],
+                                "--agent","hos-"+args.role,"--format","json",
+                                *(["--session", resume] if resume else []), prompt],
                                cwd=root, timeout=args.timeout, stdout=out, env=env, fds=fds,
                                stdin=sp.DEVNULL)
         finally:
@@ -205,6 +230,7 @@ def worker(args):
         # Extract text events without dumping the full tool transcript into Opus.
         snippets = []
         with log.open(errors="replace") as stream:
+            stream.seek(offset)
             for line in stream:
                 try:
                     event = json.loads(line)
@@ -430,6 +456,249 @@ def models(args):
     elif args.action == "restore": restore_model(args.model)
     elif args.action == "tier": tier_models(args.unused_days, args.dry_run)
 
+# ---- asynchronous assignments: hos assign/agents/logs/steer/cancel -------------------------------------
+# A named hc (herdr-core) terminal runs `hos _lease-hold`, which is `worker()` with progress records. The
+# flock leases, the model unit and the OpenCode child all live and die with that one process, so a closed,
+# killed or crashed terminal releases the lease and unloads the model (worker()'s finally; the kernel drops
+# the flocks even on SIGKILL). hc only provides the terminal, log tailing and attach; it owns no lease.
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")  # hc terminal names: 1-32 of a-z 0-9 - _
+LIVE_STATES = {"starting", "running"}
+SESSION_KEYS = ("sessionID", "sessionId", "session_id")
+
+def hc(*args, check=True):
+    exe = os.environ.get("HOS_HC") or "hc"
+    return sp.run([exe, *args], check=check, text=True, capture_output=True, timeout=60)
+
+def record_path(name):
+    if not NAME_RE.fullmatch(name):
+        raise ValueError("Assignment names use 1-32 of a-z 0-9 - _ (hc terminal names).")
+    return ASSIGNMENTS / (name + ".json")
+
+def load_record(name):
+    try:
+        return json.loads(record_path(name).read_text())
+    except FileNotFoundError:
+        raise ValueError(f"No assignment named {name!r}; see hos agents.") from None
+
+def save_record(rec):
+    ASSIGNMENTS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = record_path(rec["name"])
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(rec, indent=2))
+    os.replace(tmp, path)
+
+def update_record(name, **fields):
+    rec = load_record(name)
+    rec.update(fields)
+    save_record(rec)
+    return rec
+
+def proc_start(pid):
+    """Start time of pid from /proc (guards against pid reuse); None if it is gone."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+def holder_alive(rec):
+    return bool(rec.get("pid")) and proc_start(rec["pid"]) == rec.get("start")
+
+def session_id(log):
+    """First OpenCode session id in the JSON event log, or None."""
+    try:
+        with open(log, errors="replace") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                for holder in (event, event.get("part") if isinstance(event, dict) else None):
+                    if isinstance(holder, dict):
+                        for key in SESSION_KEYS:
+                            if isinstance(holder.get(key), str):
+                                return holder[key]
+    except OSError:
+        pass
+    return None
+
+def launch(rec):
+    """Start the lease-holding wrapper in a named hc terminal and return at once."""
+    argv = [sys.executable, str(Path(__file__).resolve()), "_lease-hold", "--name", rec["name"]]
+    update_record(rec["name"], launched=time.time())
+    hc("rm", rec["name"], check=False)  # a finished terminal of an earlier turn would block the name
+    result = hc("run", "--bg", "--name", rec["name"], "--cwd", rec["worktree"], "--no-parent", "--no-notify",
+                "--label", "hos=assignment", "--", *argv, check=False)
+    if result.returncode:
+        update_record(rec["name"], state="failed", error="hc run failed: " + (result.stderr or result.stdout).strip())
+        raise RuntimeError("hc run failed: " + (result.stderr or result.stdout).strip())
+
+def assign(args):
+    root = check_worktree(args.worktree)
+    task = read_task(args.task)
+    name = args.name or f"{args.role}-{uuid.uuid4().hex[:6]}"
+    path = record_path(name)
+    if path.exists() and effective_state(load_record(name)) in LIVE_STATES:
+        raise ValueError(f"Assignment {name!r} is still running; hos cancel or steer it, or pick another name.")
+    ASSIGNMENTS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    task_file = ASSIGNMENTS / (name + ".task.md")
+    task_file.write_text(task)
+    LOGS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    rec = {"name": name, "role": args.role, "backend": args.backend, "npu_profile": args.npu_profile,
+           "worktree": str(root), "task_file": str(task_file), "timeout": args.timeout,
+           "opencode": args.opencode or shutil.which("opencode") or "opencode",
+           "log": str(LOGS / f"{name}-{uuid.uuid4().hex[:8]}.log"), "state": "starting",
+           "created": time.time(), "steers": 0, "pid": None, "start": None, "session": None}
+    save_record(rec)
+    launch(rec)
+    print(f"name={name}\nlog={rec['log']}\nrecord={path}\nattach: hc attach {name}   status: hos agents")
+
+def lease_hold(args):
+    """Terminal entry point: the lifetime of this process is the lifetime of the lease and the model."""
+    rec = update_record(args.name, pid=os.getpid(), start=proc_start(os.getpid()), state="starting", error=None)
+    ns = argparse.Namespace(worktree=rec["worktree"], task=rec["task_file"], backend=rec["backend"],
+                            role=rec["role"], timeout=rec["timeout"], opencode=rec["opencode"],
+                            npu_profile=rec["npu_profile"], log=rec["log"], resume_session=rec.get("resume_turn"))
+    def track(state, **fields):
+        update_record(args.name, state=state, **fields)
+    try:
+        rc = worker(ns, track)
+        update_record(args.name, state="done" if rc == 0 else "failed", rc=rc, finished=time.time(),
+                      session=session_id(rec["log"]))
+        return rc
+    except Busy as exc:
+        update_record(args.name, state="busy", error=str(exc), finished=time.time())
+        print("BUSY: " + str(exc), file=sys.stderr)
+        return 75
+    except KeyboardInterrupt:
+        update_record(args.name, state="cancelled", finished=time.time(), session=session_id(rec["log"]))
+        print("Cancelled; lease released and model stopped.", file=sys.stderr)
+        return 130
+    except BaseException as exc:
+        update_record(args.name, state="failed", error=str(exc), finished=time.time())
+        raise
+
+def effective_state(rec):
+    """A live-looking record whose process is gone was lost (the OS already dropped its lease)."""
+    if rec["state"] not in LIVE_STATES or holder_alive(rec):
+        return rec["state"]
+    starting = rec.get("pid") is None and time.time() - rec.get("launched", rec["created"]) < 60
+    return rec["state"] if starting else "lost"
+
+def agents(args):
+    rows = []
+    for path in sorted(ASSIGNMENTS.glob("*.json")):
+        rec = json.loads(path.read_text())
+        rec["state"] = effective_state(rec)
+        rec["holds_lease"] = holder_alive(rec) and rec["state"] in LIVE_STATES
+        rows.append(rec)
+    leases = {name: lease_status(name) for name in ("gpu", "npu")}
+    if args.json:
+        print(json.dumps({"leases": leases, "assignments": rows}, indent=2))
+        return
+    print(f"leases: gpu={leases['gpu']} npu={leases['npu']}")
+    print(f"{'NAME':20s} {'ROLE':12s} {'BACKEND':7s} {'STATE':10s} {'LEASE':6s} {'AGE':>6s}  WORKTREE")
+    for rec in sorted(rows, key=lambda r: r["created"]):
+        age = f"{int((time.time() - rec['created']) / 60)}m"
+        print(f"{rec['name']:20s} {rec['role']:12s} {rec['backend']:7s} {rec['state']:10s} "
+              f"{'held' if rec['holds_lease'] else '-':6s} {age:>6s}  {rec['worktree']}")
+
+def render_event(line):
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return line.rstrip()
+    part = event.get("part") if isinstance(event, dict) else None
+    if event.get("type") == "text" and isinstance(part, dict) and isinstance(part.get("text"), str):
+        return part["text"].rstrip()
+    tool = part.get("tool") if isinstance(part, dict) else None
+    return f"[{event.get('type')}] {tool}" if tool else f"[{event.get('type')}]"
+
+def logs(args):
+    rec = load_record(args.name)
+    pos = 0
+    while True:
+        try:
+            with open(rec["log"], "rb") as stream:
+                stream.seek(pos)
+                data = stream.read()
+                pos += len(data)
+        except FileNotFoundError:
+            data = b""
+        for line in data.decode(errors="replace").splitlines():
+            out = line if args.raw else render_event(line)
+            if out:
+                print(out, flush=True)
+        if not args.follow:
+            return
+        if holder_alive(load_record(args.name)):
+            time.sleep(1)
+        elif not data:
+            return  # worker gone and everything it wrote has been shown
+
+def release_after_cancel(rec):
+    """Unload the model of a stopped assignment, but only if nobody else holds the lease."""
+    backends = ["npu"] if rec["backend"] == "npu" else ["gpu", "npu"]
+    try:
+        with contextlib.ExitStack() as stack:
+            acquire(stack, ["admission", *backends])
+            for backend in backends:
+                stop(backend)
+        return "model stopped, lease free"
+    except Busy:
+        return "lease taken by another owner; model left alone"
+
+def stop_holder(rec, grace=120):
+    """Kill the terminal program (SIGHUP then escalate), then the process itself; wait until it is gone."""
+    hc("kill", rec["name"], check=False)
+    deadline = time.monotonic() + grace
+    while holder_alive(rec) and time.monotonic() < deadline:
+        time.sleep(0.5)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if holder_alive(rec):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(rec["pid"], sig)
+            for _ in range(30):
+                if not holder_alive(rec):
+                    break
+                time.sleep(0.5)
+    if holder_alive(rec):
+        raise RuntimeError(f"worker process {rec['pid']} did not exit; lease may still be held")
+
+def cancel(args):
+    rec = load_record(args.name)
+    live = rec["state"] in LIVE_STATES
+    if live:
+        stop_holder(rec)
+    note = release_after_cancel(rec) if live else "already finished"
+    update_record(args.name, state="cancelled" if live else rec["state"], finished=time.time(),
+                  session=session_id(rec["log"]))
+    print(f"{args.name}: cancelled ({note})")
+
+def steer(args):
+    """OpenCode 2.x `run` has no way to inject a message into a running turn (its private --standalone
+    server is not addressable), so steering = stop the worker and resume the same session with the new text.
+    On a finished assignment this is a follow-up turn (persistent session: the lease is re-acquired)."""
+    text = read_text_arg(args.text)  # validate before stopping a live worker
+    rec = load_record(args.name)
+    sid = rec.get("session") or session_id(rec["log"])
+    if not sid:
+        raise RuntimeError("No OpenCode session id in the log yet; wait for the worker's first output.")
+    if rec["state"] in LIVE_STATES:
+        stop_holder(rec)
+        release_after_cancel(rec)
+    n = rec.get("steers", 0) + 1
+    text_file = ASSIGNMENTS / f"{args.name}.steer-{n}.md"
+    text_file.write_text(text)
+    rec = update_record(args.name, state="starting", session=sid, resume_turn=sid, task_file=str(text_file),
+                        steers=n, pid=None, start=None, finished=None, error=None)
+    launch(rec)
+    print(f"{args.name}: steered (session {sid}, update {n}); follow with hos logs {args.name} --follow")
+
+def read_text_arg(text):
+    if not text.strip() or len(text.encode()) > 24000:
+        raise ValueError("Steering text must contain 1-24000 bytes.")
+    return text
+
 def doctor():
     for name in ("podman","systemctl","git","opencode","opencode2","herdr","claude","codex","flm","xrt-smi","rocminfo"):
         print(f"{name}: {shutil.which(name) or 'not found'}")
@@ -445,7 +714,9 @@ def doctor():
 
 def main():
     os.umask(0o077)
-    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    # SIGHUP (closed terminal) must run the same cleanup as SIGTERM: stop the child, unload the model, drop the lease.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     p = argparse.ArgumentParser(description=__doc__)
     subs = p.add_subparsers(dest="cmd",required=True)
     subs.add_parser("doctor")
@@ -467,16 +738,36 @@ def main():
     a = ms.add_parser("archive"); a.add_argument("model"); a.add_argument("--force", action="store_true")
     r = ms.add_parser("restore"); r.add_argument("model")
     t = ms.add_parser("tier"); t.add_argument("--unused-days", type=int, default=14); t.add_argument("--dry-run", action="store_true")
+    a = subs.add_parser("assign", help="Start a worker in a named hc terminal and return at once")
+    a.add_argument("role", choices=ROLES)
+    a.add_argument("--worktree", required=True); a.add_argument("--task", required=True)
+    a.add_argument("--name", help="1-32 of a-z 0-9 - _ (default ROLE-xxxxxx)")
+    a.add_argument("--backend", choices=("gpu","npu","auto"), default="gpu")
+    a.add_argument("--timeout", type=int, metavar="SECONDS", default=1800)
+    a.add_argument("--opencode"); a.add_argument("--npu-profile", choices=sorted(NPU_PROFILES))
+    g = subs.add_parser("agents", help="List assignments with their lease state"); g.add_argument("--json", action="store_true")
+    lg = subs.add_parser("logs", help="Show an assignment's worker events"); lg.add_argument("name")
+    lg.add_argument("--follow", "-f", action="store_true"); lg.add_argument("--raw", action="store_true")
+    st = subs.add_parser("steer", help="Stop the worker and resume its session with an extra instruction")
+    st.add_argument("name"); st.add_argument("text")
+    ca = subs.add_parser("cancel", help="Stop an assignment, release its lease and unload its model"); ca.add_argument("name")
+    lh = subs.add_parser("_lease-hold"); lh.add_argument("--name", required=True)
     e = subs.add_parser("experiment")
     e.add_argument("--allow-npu",action="store_true")
     e.add_argument("command",nargs=argparse.REMAINDER)
     args = p.parse_args()
     try:
-        if args.cmd == "worker" and not 1 <= args.timeout <= 1800:
+        if args.cmd in {"worker", "assign"} and not 1 <= args.timeout <= 1800:
             raise ValueError("Worker timeout must be between 1 and 1800 seconds.")
         if args.cmd in {"doctor","status"}: doctor()
         elif args.cmd == "worktree": make_worktree(args.repo,args.task)
         elif args.cmd == "worker": return worker(args)
+        elif args.cmd == "assign": assign(args)
+        elif args.cmd == "agents": agents(args)
+        elif args.cmd == "logs": logs(args)
+        elif args.cmd == "steer": steer(args)
+        elif args.cmd == "cancel": cancel(args)
+        elif args.cmd == "_lease-hold": return lease_hold(args)
         elif args.cmd == "experiment": return experiment(args)
         elif args.cmd == "models": models(args)
         return 0

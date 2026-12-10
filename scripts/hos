@@ -256,7 +256,7 @@ def pr_read(args):
         raise ValueError("Repository not approved in HOS_GH_READ_REPOS")
     if type(args.number) is not int or args.number < 1:
         raise ValueError("PR number must be positive")
-    number, repo = str(args.number), args.repository
+    number, repo = str(args.number), "github.com/" + args.repository
     prefix = ["gh", "pr"]
     if args.kind == "metadata":
         command = prefix + ["view", number, "--repo", repo, "--json",
@@ -269,8 +269,8 @@ def pr_read(args):
         command = prefix + ["checks", number, "--repo", repo]
     else:
         raise ValueError("Invalid PR read kind")
-    env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_PAGER="cat", GH_NO_UPDATE_NOTIFIER="1",
-               GH_NO_EXTENSION_UPDATE_NOTIFIER="1", NO_COLOR="1")
+    env = dict(os.environ, GH_HOST="github.com", GH_PROMPT_DISABLED="1", GH_PAGER="cat",
+               GH_NO_UPDATE_NOTIFIER="1", GH_NO_EXTENSION_UPDATE_NOTIFIER="1", NO_COLOR="1")
     return sp.run(command, env=env, timeout=120, check=False).returncode
 
 def gpu_pr_rules(env):

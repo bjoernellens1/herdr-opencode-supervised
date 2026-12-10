@@ -47,7 +47,28 @@ class Mcp(unittest.TestCase):
         argv = self.log.read_text().split()
         self.assertEqual(argv[:6], ["run", "--bg", "--name", "impl", "--cwd", "/wt"])
         self.assertIn("implementer", argv)
-        self.assertIn("hc send t3", self.log.read_text())
+        self.assertIn("hos report", self.log.read_text())
+        self.assertNotIn("hc send t3", self.log.read_text())
+
+    def test_spawn_checks_expected_head_before_launch(self):
+        repo = Path(self.tmp.name) / "repo"
+        repo.mkdir()
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(repo), "-c", "user.name=HOS test",
+                                            "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                                            "-c", "core.hooksPath=/dev/null", *args],
+                                           text=True, stderr=subprocess.DEVNULL, timeout=15).strip()
+        git("init")
+        git("commit", "--allow-empty", "-m", "fixture")
+        sha = git("rev-parse", "HEAD")
+        bad = "a" * 40 if sha != "a" * 40 else "b" * 40
+        result = self.call("hos_spawn", role="reviewer", name="review", task="review", cwd=str(repo), expected_head=bad)
+        self.assertTrue(result["isError"])
+        self.assertIn("checkout mismatch", result["content"][0]["text"])
+        self.assertFalse(self.log.exists())
+        result = self.call("hos_spawn", role="reviewer", name="review", task="review", cwd=str(repo), expected_head=sha)
+        self.assertFalse(result["isError"])
+        self.assertIn(sha, self.log.read_text())
 
     def test_spawn_refused_when_the_accelerator_slot_is_taken(self):
         self.slots.write_text(json.dumps({"gpu": "held", "npu": "free"}))

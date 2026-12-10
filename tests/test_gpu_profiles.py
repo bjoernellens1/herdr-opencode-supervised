@@ -50,7 +50,7 @@ class Profiles(unittest.TestCase):
         with patch.object(hos, "host_env", return_value=env), patch.object(hos.sp, "run") as run:
             run.return_value.returncode = 0
             self.assertEqual(hos.pr_read(args), 0)
-            self.assertEqual(run.call_args.args[0], ["gh","pr","diff","114","--repo","owner/repo","--color","never"])
+            self.assertEqual(run.call_args.args[0], ["gh","pr","diff","114","--repo","github.com/owner/repo","--color","never"])
             self.assertFalse(run.call_args.kwargs.get("shell", False))
             for bad in ({"repository":"other/repo"}, {"kind":"merge"}, {"number":0}):
                 with self.assertRaises(ValueError):
@@ -61,6 +61,15 @@ class Profiles(unittest.TestCase):
         self.assertIn({"action":"shell","resource":"hos pr-read owner/repo * diff","effect":"allow"}, rules)
         self.assertFalse(any("gh " in r["resource"] for r in rules))
         self.assertNotIn("agents", hos.local_opencode_config("npu", "explorer", "hos-npu/quality", False, env))
+
+    def test_pr_permission_overlay_keeps_denials(self):
+        from test_permissions import rules_for, shell_effect
+        rules = rules_for("reviewer") + hos.gpu_pr_rules({"HOS_GH_READ_REPOS":"owner/repo"})
+        self.assertEqual(shell_effect(rules, "hos pr-read owner/repo 114 metadata"), "allow")
+        for cmd in ("hos pr-read other/repo 114 diff", "hos pr-read owner/repo 114 merge",
+                    "hos pr-read owner/repo 114 diff; git push", "hos pr-read owner/repo 114 diff > /tmp/log",
+                    "gh pr merge 114", "git fetch origin", "hos experiment -- true"):
+            self.assertEqual(shell_effect(rules, cmd), "deny", cmd)
 
     def test_worktree_prepares_explicit_revision(self):
         with tempfile.TemporaryDirectory() as temp:

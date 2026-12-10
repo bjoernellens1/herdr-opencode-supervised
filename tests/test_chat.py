@@ -54,7 +54,8 @@ class Chat(unittest.TestCase):
 
     def test_default_npu_chat_uses_light_editor(self):
         calls, _ = self.run_chat(backend="npu")
-        self.assertEqual(calls[0][2], {"model": "hos-npu/quality", "default_agent": "hos-light-editor"})
+        self.assertEqual(calls[0][2], {"model": "hos-npu/quality", "default_agent": "hos-light-editor",
+                                       "providers":{"hos-npu":{"settings":{"baseURL":"http://127.0.0.1:18081/v1"}}}})
 
     def test_parser_defaults_to_npu(self):
         with patch("sys.argv", ["hos", "chat"]), patch.object(hos, "chat", return_value=0) as chat:

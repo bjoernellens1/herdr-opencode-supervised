@@ -40,6 +40,16 @@ def t_spawn(a):
         raise ValueError("role must be one of " + ", ".join(ROLES))
     if not task.strip() or len(task.encode()) > 24000:
         raise ValueError("task must contain 1-24000 bytes")
+    cwd = a.get("cwd")
+    expected = a.get("expected_head")
+    if expected is not None:
+        if not cwd or not isinstance(expected, str) or not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", expected):
+            raise ValueError("expected_head requires cwd and a full Git commit SHA")
+        result = sp.run(["git", "-C", cwd, "rev-parse", "--verify", "HEAD"], capture_output=True,
+                        text=True, timeout=15, check=False)
+        if result.returncode or result.stdout.strip().lower() != expected.lower():
+            raise ValueError("Worker checkout mismatch; prepare the expected PR/revision before dispatch")
+        task += "\n\nRequired checkout HEAD: " + expected.lower() + ". Verify before doing work."
     backend = "gpu" if role in GPU_ROLES else "npu"
     try:
         slots = json.loads(hos("agents", "--json")).get("agent_slots", {})
@@ -48,9 +58,8 @@ def t_spawn(a):
     if slots.get(backend) == "held":
         raise RuntimeError(f"the {backend.upper()} accelerator already has a local agent (limit: one per accelerator). "
                            "Wait for it to finish or cancel it; see hos_agents.")
-    cwd = a.get("cwd")
     parent = os.environ.get("HC_TERMINAL_ID")
-    task += f"\n\nReport when done or blocked with: hc send {parent} \"<message>\"" if parent else ""
+    task += '\n\nReport when done or blocked with: hos report "<short plain-text message>"' if parent else ""
     return hc("run", "--bg", "--name", name, *(["--cwd", cwd] if cwd else []), "--json", role, task)
 
 def t_send(a):
@@ -79,7 +88,7 @@ STR = {"type": "string"}
 TOOLS = {
     "hos_agents": ("List Herdr terminals/agents and HOS assignments with lease state.", {"all": {"type": "boolean"}}, [], t_agents),
     "hos_spawn": ("Start a local worker from a Herdr template (role) with a bounded task; it appears under this terminal.",
-                  {"role": {"type": "string", "enum": list(ROLES)}, "name": STR, "task": STR, "cwd": STR}, ["role", "name", "task"], t_spawn),
+                  {"role": {"type": "string", "enum": list(ROLES)}, "name": STR, "task": STR, "cwd": STR, "expected_head": {"type": "string", "description": "Optional full Git HEAD SHA; refuses dispatch if checkout does not match"}}, ["role", "name", "task"], t_spawn),
     "hos_send": ("Send an instruction to a running agent (steering); delivered as terminal input.", {"name": STR, "text": STR}, ["name", "text"], t_send),
     "hos_wait": ("Wait until an agent stops working (seconds, default 120).", {"name": STR, "timeout": {"type": "integer"}}, ["name"], t_wait),
     "hos_read": ("Read an agent's recent screen output (compact; last max_chars).", {"name": STR, "max_chars": {"type": "integer"}}, ["name"], t_read),

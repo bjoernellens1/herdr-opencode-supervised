@@ -1,0 +1,94 @@
+# GPU worker autonomy / long-context profiles
+
+## Why
+
+A PR #114 review ran out of steps after many unsuccessful searches. The expected changes were not in the assigned checkout and shell permission was denied. Higher limits alone cannot fix missing evidence. The latest OpenCode V2 documentation specifies ordered permissions (last match wins) and a per-turn model step ceiling; see https://opencode.ai/docs/agents/ and https://opencode.ai/docs/permissions/ . This patch addresses both workflow and budget without turning on --auto or a blanket shell allow.
+
+## Install after review
+
+Use a separate checkout of the evaluation branch. Do not install during active agents or experiments. Back up the existing HOS installation, host.env and live OpenCode config. The ordinary install script copies HOS files and preserves an existing OpenCode config; to apply generated expanded permissions to that config, run:
+
+```bash
+python3 -m unittest discover -s tests -v
+bash scripts/install.sh
+# Confirm actual live V2 config path before running:
+cp -p ~/.config/opencode/opencode.json ~/.config/opencode/opencode.json.pre-gpu-autonomy
+python3 scripts/gen-opencode-config.py --install ~/.config/opencode/opencode.json
+hos gpu-profile
+```
+
+The generator replaces the agents section and reads existing configured offload commands. Review the diff/backup and reapply any reviewed custom role or Graft/shared-context MCP permissions after regenerating. Preserve unrelated custom agent definitions if needed. Do not overwrite or convert JSONC with this JSON-only script. Restart/reopen local agents; existing OpenCode sessions may retain their original agent selection. If your local `opencode --backend gpu` is a custom wrapper, ensure it calls the updated HOS agent/chat/worker path; a direct OpenCode executable bypasses resource and runtime-profile settings.
+
+## Default runtime settings
+
+GPU roles (model steps per user turn): implementer 200, tester 160, reviewer 160, explorer 100, triage/documenter 80, light-editor 60. Base roles/NPU limits remain 40/32/20. HOS adds GPU-only scalar step overrides at runtime via OPENCODE_CONFIG_CONTENT, preserving existing tool and provider policies. A new user prompt resets OpenCode's per-turn limit. The limit is a ceiling, not a requirement; a worker should end as soon as acceptance is satisfied. Tool calls can outnumber steps.
+
+The GPU role budget may be configured in host.env with e.g.:
+
+```bash
+HOS_GPU_STEPS="implementer=300 tester=200 reviewer=200"
+```
+
+Default 128K context remains until host tests pass. Optional host-wide contexts and conservative admission estimates (GiB), not new measured footprints:
+
+| Context | Output cap | Recent tokens | Header timeout | Base planning floor | Explicit RAM cache default | Total admission floor |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 131072 | 8192 | 16000 | 10 min | 34 | existing auto | 34 |
+| 262144 | 16384 | 24000 | 10 min | 40 | 8 | 48 |
+| 524288 | 16384 | 32000 | 15 min | 48 | 12 | 60 |
+| 1048576 | 32768 | 48000 | 20 min | 64 | 24 | 88 |
+
+Keep native compaction enabled, reserve 15% of the usable input window, disable asynchronous background compaction to avoid lane cache interference, and retain up to 500 lines / 32 KB per tool result. OpenCode input limit is context minus output; server uses the same context. No change to Qwen4 MTP or reasoning-off default. Header timeout allows long cold prefill, not indefinite execution; headless worker timeout remains 1800 s and service runtime bounds still apply. Use interactive HOS agent for longer supervised work. More context is not automatically more effective reasoning. Gufo docs: https://gufo.blog/docs/0.41.0/cache and https://gufo.blog/docs/0.41.0/cli .
+
+After all local jobs/chats and experiments are stopped, stop the gateway and check both models are unloaded, then edit existing ~/.config/hos/host.env (replace, do not duplicate values):
+```bash
+HOS_GPU_CONTEXT=524288
+HOS_GPU_CACHE_RAM_GIB=12
+# Optional, private checkpoints on NVMe:
+HOS_GPU_CACHE_DISK_GIB=128
+```
+For a full 1M test set HOS_GPU_CONTEXT=1048576 and HOS_GPU_CACHE_RAM_GIB=24. These are host-wide, not per-chat; never change while a session/model is active. HOS refuses starts when estimated footprint + system floor exceed MemAvailable; larger context profile's floor wins over stale 34 GiB override. HOS_GPU_FOOTPRINT_GIB can raise the estimate if host measurements require it. Do not lower estimates just to admit an unsafe combination. 1M + NPU quality is likely inadmissible with current estimates. Cache default at 128K retains existing automatic behavior; for controlled memory tests use an explicit RAM cap. Check real peak memory and reclaim after stop.
+
+Disk cache opt-in (default off) uses a private, persistent ~/.cache/hos/gufo/<model-config-namespace> mounted into the container. A cache entry may contain source/conversation-derived data; do not sync, commit or publish. Ensure sufficient local space; a namespace is derived from image/model path/context/speculation/drafter, not actual weight bytes. If weights are replaced at the same path or incompatible runtime settings change, use a fresh namespace/remove the previous cache only after operator review while stopped. Measure actual post-restart cache hits; do not assume guaranteed persistence of every turn. Restart the gateway only after verifying no other HOS jobs are active. `hos gpu-profile` prints effective overlay and estimates without loading a model.
+
+## Autonomy policy
+
+See PERMISSIONS.md. All roles get more routine read-only shell and Git inspection. Implementer/tester additionally get normal CPU tooling: CMake/CTest/Ninja, Meson compile/test, Cargo nextest, offline uv, Make check/build, etc. Cached dependency builds are preferred (CARGO_NET_OFFLINE, PIP_NO_INDEX, UV_OFFLINE, npm offline). A needed dependency install is still a supervisor decision. CPU/build commands can execute arbitrary code; permissions and accelerator environment variables are not a security sandbox. Use trusted worktrees; no unreviewed code or production secrets. Do not use global shell allow, --auto, unrestricted GitHub API or sudo. Commit/push/merge, fetch, destructive operations, package installs, local accelerator launch and arbitrary network tools remain denied. Existing approved cluster offload remains available. Do not broaden policy merely to hide a genuinely unsafe request.
+
+### Read GitHub PRs without requiring the supervisor for every query
+
+Optional: install/authenticate official GitHub CLI in the supervisor environment; review existing credential scope. In host.env explicitly allow only intended projects:
+```bash
+HOS_GH_READ_REPOS="bjoernellens1/sceneweave"
+```
+The owner authorizes these network reads. GPU workers then get exact native CLI wrapper patterns:
+```bash
+hos pr-read bjoernellens1/sceneweave 114 metadata
+hos pr-read bjoernellens1/sceneweave 114 files
+hos pr-read bjoernellens1/sceneweave 114 diff
+hos pr-read bjoernellens1/sceneweave 114 checks
+```
+HOS validates repo and positive PR number and runs fixed gh pr view/diff/checks argv on github.com; no arbitrary gh options/URLs or mutations. Checks can exit nonzero for failed/pending checks; report actual status. The worker must not print credentials. This uses the user's authorized GitHub CLI access and is not network isolation of arbitrary Python/project code. Leave HOS_GH_READ_REPOS empty if no remote reads are intended. NPU profiles do not get these permission overlays. Clear allowlist and reopen sessions to revoke.
+
+### Prepare exact source once
+
+On supervisor's shell, after identifying PR #114 and checking authorization:
+```bash
+cd ~/git/sceneweave
+git fetch origin refs/pull/114/head
+WT=$(hos worktree "$PWD" pr114-review --ref FETCH_HEAD)
+git -C "$WT" rev-parse HEAD
+git -C "$WT" status --short
+```
+Use a fresh task ID if the worktree already exists. Fetch the exact PR base as needed, and confirm the PR metadata head matches this HEAD (PR may change after fetch). Use the read-only reviewer role. A PR's GitHub diff uses the merge base; inspect `git diff BASE_SHA...HEAD -- PATH` once both refs are locally available. Pass full expected HEAD, base, file list, exact acceptance questions and no manual context dump. Native MCP hos_spawn supports expected_head and cwd, with a pre-launch mismatch check; the prompt verifies again at worktree start. A human or supervisor controls fetch, branch creation, integration and pushes. The worker can use native allowed shell in its current directory; no need to run arbitrary git -C external path. If basic git status still reports Permission denied, inspect the actual effective V2 role/config and exact scanner command; no reason to spend 160 steps searching the wrong branch.
+
+## Host acceptance
+
+1. Confirm baseline suite/CI, correct live V2 config and provider endpoint. Verify `hos gpu-profile` after installing.
+2. On disposable linked worktree, launch a GPU reviewer and an implementer via native hc templates. Ask to run pwd, git rev-parse HEAD, git --no-pager diff, git -C . status, git merge-base HEAD BASE, git worktree list, and CPU-only test/build commands for runner roles. Check real tool events and shell results (not model claims). Verify read-only reviewer cannot use edit/build, that git push/fetch/merge, arbitrary gh, sudo, install and GPU jobs remain denied; no raw provider escape.
+3. Enable optional PR allowlist on a trusted repo. Verify exact authorized metadata, file list, diff and checks, unauthorized repo rejection and mutation rejection. Keep Git credentials local. Verify actual PR HEAD and mismatch rejection. Replay the PR #114 task on its true revision, first with baseline step cap then new budget. Measure accepted findings, step count, repetitive searches, time and evidence quality, not just tokens/s.
+4. Context ablation (same model/weights, prompt, source revision, role, steps, and MTP; idle NPU initially): 128K baseline vs 256K, 512K, and 1M. At each context use actual filled prompts near several depths; measure cold prefill, cached continuation, decode, TTFT, peak GTT/host memory, retrieval/needle accuracy, tool-call correctness and wall time. Compare high-step role performance and actual accepted work. 174 t/s at 57K is one observation, not a guarantee at 1M. Increase only after previous profile passes; test MTP acceptance. Track compaction count and preserve original assignment/checklist.
+5. Disk-cache test: warm exact conversation, let HOS unload or reserve GPU, resume same native session; confirm Gufo logs cache hit, reduced prefill, no stale/incorrect result. Measure NVMe footprint and release of model allocation. Strict experiment must still unload inference. Test representative overlap with NPU only after solo validation; use exclusive mode for latency-critical benchmarks.
+6. If new profile fails, revert host.env to 131072, remove explicit larger cache settings and restart gateway after all jobs stopped. Restore prior config backup if permission integration fails. Report negative results and test status; no benchmark claims without actual host measurements.
+
+This branch does not claim true hardware isolation, production-readiness of 1M+MTP, or end-to-end live permission success from offline tests alone.

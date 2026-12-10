@@ -52,6 +52,17 @@ GPU_CONTEXT_PROFILES = {
 }
 GPU_STEPS = {"implementer": 200, "tester": 160, "reviewer": 160, "explorer": 100,
              "triage": 80, "documenter": 80, "light-editor": 60}
+# Role-specific GPU reasoning defaults: (effort, output_tokens)
+GPU_REASONING = {
+    "implementer": ("medium", 16384),
+    "tester": ("high", 24576),
+    "reviewer": ("xhigh", 32768),
+    "explorer": ("medium", 16384),
+    "triage": ("xhigh", 32768),
+    "documenter": ("medium", 16384),
+    "light-editor": ("off", 8192),
+}
+VALID_EFFORTS = ("off", "low", "medium", "high", "xhigh")
 PR_READ_KINDS = ("metadata", "files", "diff", "checks")
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
 # Workers may run python/pytest; hide accelerators from their processes so that cannot touch the GPU.
@@ -244,6 +255,19 @@ def gpu_step_limits(env):
         steps[role] = int(count)
     return steps
 
+def gpu_reasoning(role, override=None):
+    """Return (effort, output_tokens) for a GPU role, with optional explicit override."""
+    if role not in GPU_REASONING:
+        raise ValueError(f"Unknown GPU role: {role}")
+    default_effort, default_output = GPU_REASONING[role]
+    if override is None:
+        return default_effort, default_output
+    if override not in VALID_EFFORTS:
+        raise ValueError(f"Invalid effort '{override}'; must be one of {', '.join(VALID_EFFORTS)}")
+    # Output tokens scale with effort level; use role default as baseline
+    output_map = {"off": 8192, "low": 12288, "medium": 16384, "high": 24576, "xhigh": 32768}
+    return override, output_map[override]
+
 def approved_pr_repos(env):
     values = [x.strip() for x in (env.get("HOS_GH_READ_REPOS") or "").split(",") if x.strip()]
     if any(not REPO_RE.fullmatch(x) or any(p in (".", "..") for p in x.split("/")) for x in values):
@@ -285,7 +309,7 @@ def gpu_pr_rules(env):
                 rules.append({"action": "shell", "resource": prefix + "*" + bad + "*", "effect": "deny"})
     return rules
 
-def local_opencode_config(backend, role, model, gateway=False, env=None):
+def local_opencode_config(backend, role, model, gateway=False, env=None, effort_override=None):
     """Backend-specific V2 overlay. Keep base role policies/permissions and existing MCP configuration."""
     settings = host_env() if env is None else env
     port = (18090 if backend == "gpu" else 18091) if gateway else PORTS[backend]
@@ -293,6 +317,9 @@ def local_opencode_config(backend, role, model, gateway=False, env=None):
     cfg = {"model": model, "default_agent": "hos-" + role,
            "providers": {"hos-" + backend: provider}}
     if backend != "gpu":
+        # NPU: reject GPU-specific effort overrides
+        if effort_override is not None:
+            raise ValueError("Reasoning effort override is only supported for GPU backend")
         return cfg
     context = gpu_context(settings)
     _, output, keep, headers, _ = GPU_CONTEXT_PROFILES[context]
@@ -300,7 +327,19 @@ def local_opencode_config(backend, role, model, gateway=False, env=None):
     gpu_cache_ram_gib(settings)
     gpu_cache_disk_gib(settings)
     provider["settings"].update({"headerTimeout": headers, "chunkTimeout": 900000})
-    provider["models"] = {"worker": {"limit": {"context": context, "input": context - output, "output": output}}}
+
+    # Apply role-specific reasoning defaults or explicit override
+    effort, role_output = gpu_reasoning(role, effort_override)
+    # Ensure input + output <= context
+    effective_output = min(role_output, context)
+    effective_input = context - effective_output
+
+    provider["models"] = {
+        "worker": {
+            "limit": {"context": context, "input": effective_input, "output": effective_output},
+            "body": {"reasoning_effort": effort}
+        }
+    }
     rules = gpu_pr_rules(settings)
     cfg["agents"] = {"hos-" + r: {"steps": count, **({"permissions": rules} if rules else {})}
                      for r, count in gpu_step_limits(settings).items()}
@@ -310,11 +349,16 @@ def local_opencode_config(backend, role, model, gateway=False, env=None):
 
 def gpu_profile(args=None):
     env = host_env()
-    print(json.dumps({"context": gpu_context(env), "steps": gpu_step_limits(env),
+    role = getattr(args, "role", "implementer") if args else "implementer"
+    effort, output = gpu_reasoning(role)
+    context = gpu_context(env)
+    print(json.dumps({"context": context, "steps": gpu_step_limits(env),
                       "cache_ram_gib": gpu_cache_ram_gib(env), "cache_disk_gib": gpu_cache_disk_gib(env),
                       "gpu_footprint_gib": footprint_gib("gpu", env), "mem_floor_gib": mem_floor_gib(env),
                       "approved_pr_repos": approved_pr_repos(env),
-                      "opencode": local_opencode_config("gpu", "implementer", "hos-gpu/worker", True, env)},
+                      "reasoning": {"role": role, "effort": effort, "output_tokens": output,
+                                   "input_limit": context - min(output, context)},
+                      "opencode": local_opencode_config("gpu", role, "hos-gpu/worker", True, env)},
                      indent=2))
 
 def footprint_gib(key, env):
@@ -397,8 +441,9 @@ def worker(args, track=None):
             # Explicit model, standalone runner; no --auto or cloud retry.
             # Remove common API keys, but this is not a network sandbox.
             env = local_env()
+            effort_override = getattr(args, "effort", None)
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(
-                backend, args.role, f"hos-{backend}/{model_name}"))
+                backend, args.role, f"hos-{backend}/{model_name}", effort_override=effort_override))
             lead = ("Continue your previous session. The supervisor sends this update; it supersedes conflicting "
                     "earlier instructions. Return a short evidence report.\n\n" if resume else
                     "Execute the bounded task below; return a short evidence report. ")
@@ -461,7 +506,9 @@ def chat(args):
             gate.close()
             env = local_env()
             # The TUI has no --model/--agent flags; a config document passed in the environment selects both.
-            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(backend, args.role, model))
+            effort_override = getattr(args, "effort", None)
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(backend, args.role, model,
+                                                                               effort_override=effort_override))
             child = sp.Popen([cli, "--standalone", str(root)], env=env, pass_fds=tuple(fds))
             # Registered like a worker so a supervisor can see it (hos agents) and end it (hos cancel chat-gpu).
             save_record({"name": name, "role": args.role, "backend": backend, "worktree": str(root), "state": "running",
@@ -619,7 +666,9 @@ def agent(args):
         profile = args.npu_profile or DEFAULT_NPU_PROFILE
         model = f"hos-{backend}/" + ("worker" if backend == "gpu" else profile)
         env = local_env()
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(backend, role, model, gateway=True))
+        effort_override = getattr(args, "effort", None)
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(backend, role, model, gateway=True,
+                                                                           effort_override=effort_override))
         print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)
         child = sp.Popen([cli, "--standalone", str(root)], env=env, cwd=root)
         stop_status = threading.Event()
@@ -1010,6 +1059,10 @@ def assign(args):
            "opencode": args.opencode or shutil.which("opencode") or "opencode",
            "log": str(LOGS / f"{name}-{uuid.uuid4().hex[:8]}.log"), "state": "starting",
            "created": time.time(), "steers": 0, "pid": None, "start": None, "session": None}
+    # Persist GPU reasoning effort override for session continuation
+    effort_override = getattr(args, "effort", None)
+    if effort_override is not None:
+        rec["effort"] = effort_override
     save_record(rec)
     launch(rec)
     print(f"name={name}\nlog={rec['log']}\nrecord={path}\nattach: hc attach {name}   status: hos agents")
@@ -1019,7 +1072,8 @@ def lease_hold(args):
     rec = update_record(args.name, pid=os.getpid(), start=proc_start(os.getpid()), state="starting", error=None)
     ns = argparse.Namespace(worktree=rec["worktree"], task=rec["task_file"], backend=rec["backend"],
                             role=rec["role"], timeout=rec["timeout"], opencode=rec["opencode"],
-                            npu_profile=rec["npu_profile"], log=rec["log"], resume_session=rec.get("resume_turn"))
+                            npu_profile=rec["npu_profile"], log=rec["log"], resume_session=rec.get("resume_turn"),
+                            effort=getattr(rec, "effort", None))
     def track(state, **fields):
         update_record(args.name, state=state, **fields)
     try:
@@ -1589,6 +1643,7 @@ def main():
     w.add_argument("--worktree",required=True); w.add_argument("--task",required=True)
     w.add_argument("--timeout",type=int,metavar="SECONDS",default=1800)
     w.add_argument("--opencode",help="OpenCode V2 executable, if not opencode")
+    w.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")
     w.add_argument("--npu-profile",choices=sorted(NPU_PROFILES),
                    help=f"NPU model for this job (default {DEFAULT_NPU_PROFILE}); " +
                         ", ".join(f"{k}={v}" for k,v in NPU_PROFILES.items()))
@@ -1605,6 +1660,7 @@ def main():
     a.add_argument("--backend", choices=("gpu","npu","auto"), default="gpu")
     a.add_argument("--timeout", type=int, metavar="SECONDS", default=1800)
     a.add_argument("--opencode"); a.add_argument("--npu-profile", choices=sorted(NPU_PROFILES))
+    a.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")
     g = subs.add_parser("agents", help="List assignments with their lease state"); g.add_argument("--json", action="store_true")
     lg = subs.add_parser("logs", help="Show an assignment's worker events"); lg.add_argument("name")
     lg.add_argument("--follow", "-f", action="store_true"); lg.add_argument("--raw", action="store_true")
@@ -1637,6 +1693,7 @@ def main():
     c.add_argument("--role", choices=sorted(ROLES),
                    help="default: light-editor on the NPU, implementer on the GPU")
     c.add_argument("--npu-profile", choices=sorted(NPU_PROFILES))
+    c.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")
     c.add_argument("--opencode")
     c.add_argument("dir", nargs="?")
     subs.add_parser("mcp", help="MCP stdio server for Claude Code/Codex (hc-backed delegation tools)")
@@ -1646,6 +1703,7 @@ def main():
     ag.add_argument("--role", choices=sorted(ROLES), required=True)
     ag.add_argument("--backend", choices=["gpu","npu","auto"], default="auto")
     ag.add_argument("--name"); ag.add_argument("--npu-profile", choices=sorted(NPU_PROFILES)); ag.add_argument("--opencode")
+    ag.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")
     ag.add_argument("--exit-after-idle", type=int, metavar="SECONDS",
                     help="close the agent and its terminal after this long idle following real work (0 = never; env HOS_AGENT_IDLE_EXIT)")
     rp = subs.add_parser("report", help="Worker: send a short message to the agent that started you"); rp.add_argument("text", nargs="+")

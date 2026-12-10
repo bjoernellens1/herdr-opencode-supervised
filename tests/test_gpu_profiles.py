@@ -14,12 +14,15 @@ hos = importlib.util.module_from_spec(spec); loader.exec_module(hos)
 
 class Profiles(unittest.TestCase):
     def test_context_limit_output_and_memory(self):
-        for context, (base, output, keep, timeout, ram) in hos.GPU_CONTEXT_PROFILES.items():
+        for context, (base, old_output, keep, timeout, ram) in hos.GPU_CONTEXT_PROFILES.items():
             env = {"HOS_GPU_CONTEXT": str(context), "HOS_GPU_FOOTPRINT_GIB": "34"}
             for gateway in (False, True):
                 cfg = hos.local_opencode_config("gpu", "implementer", "hos-gpu/worker", gateway, env)
                 p = cfg["providers"]["hos-gpu"]
-                self.assertEqual(p["models"]["worker"]["limit"], {"context":context,"input":context-output,"output":output})
+                # Now uses role-specific output (implementer = 16384), not the old context-profile output
+                expected_output = min(16384, context)  # implementer default
+                self.assertEqual(p["models"]["worker"]["limit"],
+                               {"context": context, "input": context - expected_output, "output": expected_output})
                 self.assertEqual(p["settings"]["headerTimeout"], timeout)
                 self.assertEqual(cfg["compaction"]["keep"]["tokens"], keep)
                 self.assertEqual(cfg["agents"]["hos-implementer"]["steps"], 200)

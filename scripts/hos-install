@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-latest_backup() { ls -1d "$STATE_DIR"/*/ 2>/dev/null | sort | tail -1 | sed 's:/$::'; }
+latest_backup() { local d; for d in $(ls -1dt "$STATE_DIR"/*/ 2>/dev/null); do [[ -f "${d}manifest.txt" ]] && { echo "${d%/}"; return; }; done; }
 
 require_idle() {
   local n
@@ -73,7 +73,7 @@ do_activate() {
   [[ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ]] || die "repo has uncommitted tracked changes"
   [[ -z "$config" || -f "$config" ]] || die "config $config not found"
   require_idle
-  [[ -n "$backup" ]] || { do_backup; backup="$(latest_backup)"; }
+  [[ -n "$backup" ]] || do_backup
   [[ -f "$backup/manifest.txt" ]] || die "backup manifest missing in $backup"
   ( cd "$repo" && python3 -B -m unittest discover -s tests >/dev/null 2>&1 ) || die "test suite failed; not activating"
   mkdir -p "$LIB_DIR" "$BIN_DIR" "$SYSTEMD_DIR"

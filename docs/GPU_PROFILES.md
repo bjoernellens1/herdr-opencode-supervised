@@ -92,3 +92,20 @@ Use a fresh task ID if the worktree already exists. Fetch the exact PR base as n
 6. If new profile fails, revert host.env to 131072, remove explicit larger cache settings and restart gateway after all jobs stopped. Restore prior config backup if permission integration fails. Report negative results and test status; no benchmark claims without actual host measurements.
 
 This branch does not claim true hardware isolation, production-readiness of 1M+MTP, or end-to-end live permission success from offline tests alone.
+
+### pr-read output and exit codes
+
+`metadata` returns the exact head and base SHA and the total `changedFiles` count (no embedded file list).
+`files` lists every changed filename through the paginated pull-request files endpoint (never the diff API)
+and ends with a `STATUS:` line; it compares the count with `changedFiles` and checks that the head SHA did not
+move during retrieval. `checks` ends with a `STATUS:` line.
+
+| exit | status | meaning |
+| ---- | ------ | ------- |
+| 0 | OK / PASS | retrieval complete; checks all passed |
+| 1 | FAIL | a check failed or was cancelled |
+| 4 | REQUEST_ERROR | authentication, network or HTTP error, or unparsable reply |
+| 5 | INCOMPLETE | fewer files than `changedFiles`, or more than GitHub's 3000-file limit |
+| 6 | REVISION_CHANGED | the PR head moved during the file listing |
+| 8 | PENDING | no failures, at least one check pending |
+| 9 | NO_CHECKS | retrieval succeeded; the PR has no checks (not a passing CI run) |

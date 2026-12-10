@@ -279,28 +279,103 @@ def approved_pr_repos(env):
         raise ValueError("HOS_GH_READ_REPOS: comma-separated GitHub owner/repo names")
     return sorted(set(values))
 
+# `hos pr-read` exit codes (documented in docs/GPU_PROFILES.md):
+#   0 OK / PASS          retrieval complete; for checks: every reported check passed
+#   1 FAIL               checks: at least one check failed or was cancelled
+#   4 REQUEST_ERROR      gh/GitHub request failed (authentication, network, HTTP error, unparsable reply)
+#   5 INCOMPLETE         files: listing shorter than the reported changed-file count, or above GitHub's 3000-file limit
+#   6 REVISION_CHANGED   files: the PR head moved while the listing was retrieved
+#   8 PENDING            checks: no failures, at least one check still pending
+#   9 NO_CHECKS          checks: retrieval succeeded and the PR has no checks (not a successful CI run)
+PR_EXIT = {"OK": 0, "PASS": 0, "FAIL": 1, "REQUEST_ERROR": 4, "INCOMPLETE": 5, "REVISION_CHANGED": 6,
+           "PENDING": 8, "NO_CHECKS": 9}
+GITHUB_PR_FILES_MAX = 3000
+
+def _gh(command, env):
+    return sp.run(command, env=env, timeout=120, check=False, capture_output=True, text=True)
+
+def _pr_status(status, detail=""):
+    print(f"STATUS: {status}" + (f" {detail}" if detail else ""))
+    return PR_EXIT[status]
+
+def _pr_request_error(res):
+    sys.stderr.write(res.stderr if isinstance(res.stderr, str) else "")
+    return _pr_status("REQUEST_ERROR", f"gh exit {res.returncode}")
+
+def _pr_head(number, repo, env):
+    res = _gh(["gh", "pr", "view", number, "--repo", repo, "--json", "headRefOid,changedFiles"], env)
+    if res.returncode != 0:
+        return None, res
+    try:
+        meta = json.loads(res.stdout)
+        return (meta["headRefOid"], int(meta["changedFiles"])), res
+    except (ValueError, KeyError, TypeError):
+        return None, res
+
 def pr_read(args):
     """Fixed read-only GitHub CLI calls. No arbitrary flags, URLs, checkout, or API mutations."""
     if args.repository not in approved_pr_repos(host_env()):
         raise ValueError("Repository not approved in HOS_GH_READ_REPOS")
     if type(args.number) is not int or args.number < 1:
         raise ValueError("PR number must be positive")
-    number, repo = str(args.number), "github.com/" + args.repository
-    prefix = ["gh", "pr"]
-    if args.kind == "metadata":
-        command = prefix + ["view", number, "--repo", repo, "--json",
-                            "number,title,state,url,baseRefName,baseRefOid,headRefName,headRefOid,mergeable,files"]
-    elif args.kind in ("diff", "files"):
-        command = prefix + ["diff", number, "--repo", repo, "--color", "never"]
-        if args.kind == "files":
-            command.append("--name-only")
-    elif args.kind == "checks":
-        command = prefix + ["checks", number, "--repo", repo]
-    else:
+    if args.kind not in PR_READ_KINDS and args.kind != "diff":
         raise ValueError("Invalid PR read kind")
+    number, repo = str(args.number), "github.com/" + args.repository
     env = dict(os.environ, GH_HOST="github.com", GH_PROMPT_DISABLED="1", GH_PAGER="cat",
                GH_NO_UPDATE_NOTIFIER="1", GH_NO_EXTENSION_UPDATE_NOTIFIER="1", NO_COLOR="1")
-    return sp.run(command, env=env, timeout=120, check=False).returncode
+    if args.kind == "metadata":
+        # Exact revisions and the total changed-file count; no embedded file list (gh caps it at 100).
+        # `files` is the authoritative listing.
+        return sp.run(["gh", "pr", "view", number, "--repo", repo, "--json",
+                       "number,title,state,url,baseRefName,baseRefOid,headRefName,headRefOid,mergeable,"
+                       "changedFiles,additions,deletions"], env=env, timeout=120, check=False).returncode
+    if args.kind == "diff":
+        # Full patch; GitHub refuses diffs above 20000 lines (HTTP 406). Never used for file listing.
+        return sp.run(["gh", "pr", "diff", number, "--repo", repo, "--color", "never"],
+                      env=env, timeout=120, check=False).returncode
+    if args.kind == "files":
+        before, res = _pr_head(number, repo, env)
+        if before is None:
+            return _pr_request_error(res)
+        listing = _gh(["gh", "api", "--hostname", "github.com", "--method", "GET", "--paginate",
+                       f"repos/{args.repository}/pulls/{number}/files?per_page=100", "--jq", ".[].filename"], env)
+        if listing.returncode != 0:
+            return _pr_request_error(listing)
+        after, res = _pr_head(number, repo, env)
+        if after is None:
+            return _pr_request_error(res)
+        names = [line for line in listing.stdout.splitlines() if line]
+        for name in names:
+            print(name)
+        head, expected = before
+        if after[0] != head:
+            return _pr_status("REVISION_CHANGED", f"head {head} -> {after[0]} during retrieval; listing discarded as evidence")
+        if expected > GITHUB_PR_FILES_MAX:
+            return _pr_status("INCOMPLETE", f"files={len(names)} expected={expected} head={head}: "
+                                            f"GitHub lists at most {GITHUB_PR_FILES_MAX} files per pull request")
+        if len(names) != expected:
+            return _pr_status("INCOMPLETE", f"files={len(names)} expected={expected} head={head}")
+        return _pr_status("OK", f"files={len(names)} expected={expected} head={head}")
+    # checks
+    res = _gh(["gh", "pr", "checks", number, "--repo", repo, "--json", "name,state,bucket"], env)
+    if res.returncode == 1 and "no checks reported" in (res.stderr or ""):
+        return _pr_status("NO_CHECKS", "retrieval succeeded; the PR has no reported checks (not a passing CI run)")
+    try:
+        checks = json.loads(res.stdout) if res.returncode in (0, 1, 8) else None
+    except ValueError:
+        checks = None
+    if not isinstance(checks, list):
+        return _pr_request_error(res)
+    if not checks:
+        return _pr_status("NO_CHECKS", "retrieval succeeded; the PR has no reported checks (not a passing CI run)")
+    buckets = [str(c.get("bucket", "")).lower() for c in checks]
+    for c in checks:
+        print(f"{c.get('bucket')}\t{c.get('state')}\t{c.get('name')}")
+    if any(b in ("fail", "cancel") for b in buckets):
+        return _pr_status("FAIL", f"checks={len(checks)}")
+    if any(b == "pending" for b in buckets):
+        return _pr_status("PENDING", f"checks={len(checks)}")
+    return _pr_status("PASS", f"checks={len(checks)}")
 
 def gpu_pr_rules(env):
     rules = []
@@ -313,6 +388,27 @@ def gpu_pr_rules(env):
             for bad in (">", "<", "$(", "`", ";", "&", "|", "\\n"):
                 rules.append({"action": "shell", "resource": prefix + "*" + bad + "*", "effect": "deny"})
     return rules
+
+def pr_read_note(env):
+    """Usage lines for roles that may read PRs: exact commands and the approved repositories."""
+    repos = approved_pr_repos(env)
+    if not repos:
+        return ""
+    return ("\n\nPR inspection (read-only), one command per call, no pipes/redirects/chaining:\n"
+            "hos pr-read OWNER/REPO NUMBER metadata   (head/base SHA, changed-file count)\n"
+            "hos pr-read OWNER/REPO NUMBER files      (complete changed-file list; check the STATUS line)\n"
+            "hos pr-read OWNER/REPO NUMBER checks     (PASS, FAIL, PENDING, NO_CHECKS or REQUEST_ERROR)\n"
+            "Use the repository slug and PR number from your assignment; do not search for them. "
+            "Approved repositories: " + ", ".join(repos) + ".")
+
+def load_base_agent(role):
+    """Base agent entry for hos-{role} from the repository or installed configuration ({} if unavailable)."""
+    for path in (Path(__file__).resolve().parents[1] / "config/opencode.json", CONFIG / "opencode-v2/opencode/opencode.json"):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            agent = json.loads(path.read_text())["agents"]["hos-" + role]
+            if isinstance(agent, dict):
+                return agent
+    return {}
 
 def load_base_permissions(role):
     """Load base permission rules for a role from the canonical configuration.
@@ -402,6 +498,10 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
                 # Append PR rules to base permissions (preserving order and deny semantics)
                 merged_perms = base_perms + pr_rules
                 agents_cfg[f"hos-{r}"] = {"steps": count, "permissions": merged_perms}
+                # The overlay replaces `system`, so extend the base prompt instead of setting a new one.
+                base_system = load_base_agent(r).get("system")
+                if base_system:
+                    agents_cfg[f"hos-{r}"]["system"] = base_system + pr_read_note(settings)
             except ValueError as e:
                 # Fail closed: cannot safely configure agent without base permissions
                 raise RuntimeError(

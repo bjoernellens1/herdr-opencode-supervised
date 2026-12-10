@@ -60,6 +60,17 @@ class Profiles(unittest.TestCase):
                     hos.pr_read(argparse.Namespace(**{**vars(args), **bad}))
             self.assertEqual(run.call_count, 1)
         self.assertEqual(hos.gpu_pr_rules({}), [])
+
+    def test_pr_role_prompt_names_command_and_repos(self):
+        env = {"HOS_GH_READ_REPOS": "owner/repo"}
+        base = {"system": "BASE PROMPT", "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}
+        with patch.object(hos, "load_base_agent", return_value=base), patch.object(hos, "load_base_permissions", return_value=base["permissions"]):
+            agent = hos.local_opencode_config("gpu", "reviewer", "hos-gpu/worker", env=env)["agents"]["hos-reviewer"]
+        self.assertTrue(agent["system"].startswith("BASE PROMPT"))
+        for kind in ("metadata", "files", "checks"): self.assertIn(f"hos pr-read OWNER/REPO NUMBER {kind}", agent["system"])
+        self.assertIn("Approved repositories: owner/repo.", agent["system"])
+        plain = hos.local_opencode_config("gpu", "reviewer", "hos-gpu/worker", env={})["agents"]["hos-reviewer"]
+        self.assertNotIn("system", plain)
         rules = hos.gpu_pr_rules(env)
         self.assertIn({"action":"shell","resource":"hos pr-read owner/repo * diff","effect":"allow"}, rules)
         self.assertFalse(any("gh " in r["resource"] for r in rules))

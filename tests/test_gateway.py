@@ -1,4 +1,4 @@
-import importlib.machinery, importlib.util, json, tempfile, threading, time, unittest
+import importlib.machinery, importlib.util, json, tempfile, threading, time, unittest, types
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -239,6 +239,166 @@ class ProxyTests(Base):
         c = HTTPConnection("127.0.0.1", server.server_address[1]); c.request("GET", "/v1/models")
         r = c.getresponse(); self.assertEqual(json.loads(r.read())["data"][0]["id"], "hos-qwen4")
         self.assertFalse(lane.held)
+
+class SlowUpstream(BaseHTTPRequestHandler):
+    delay = 0.4
+    def log_message(self, *a): pass
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0); self.rfile.read(n)
+        time.sleep(self.delay)
+        out = json.dumps({"ok": True}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
+
+class PassthroughTests(Base):
+    """Shared mode: the lease (and the model server) belongs to another process; the gateway only
+    forwards requests to it, tracks them, and never runs the lifecycle of this lane."""
+
+    def _owner_up(self):
+        """Another process holds this lane's lease and its model server answers."""
+        self.hos.port_open = lambda b: True
+        def fake_ctl(*a, **k):
+            self.events.append(("ctl",) + a)
+            return types.SimpleNamespace(stdout="active\n")
+        self.hos.ctl = fake_ctl
+
+    def _server(self, lane):
+        server = gw.ThreadingHTTPServer(("127.0.0.1", 0), type("H", (gw.Handler,), {"lane": lane}))
+        threading.Thread(target=server.serve_forever, daemon=True).start(); self.addCleanup(server.shutdown)
+        return server
+
+    def test_begin_passthroughs_when_owner_holds_lease(self):
+        import contextlib
+        lane = self.lane()
+        self._owner_up()
+        with contextlib.ExitStack() as owner:
+            self.hos.acquire(owner, ["gpu"])
+            self.assertTrue(lane.begin("hos-qwen4"))  # True = served by passthrough
+            self.assertEqual((lane.passthrough_active, lane.active, lane.held), (1, 0, False))
+            lane.end(passthrough=True)
+        self.assertEqual(lane.passthrough_active, 0)
+        self.assertFalse(lane.held)
+        self.assertEqual(self.hos.lease_status("gpu"), "free")  # passthrough never touches the lease
+        self.assertNotIn(("ctl", "start", "hos-gpu.service"), self.events)  # and no lifecycle at all
+        self.assertNotIn(("stop", "gpu"), self.events)
+
+    def test_owner_probe_failure_never_passthroughs(self):
+        import contextlib
+        lane = self.lane()
+        self.hos.port_open = lambda b: True
+        # Base's ctl returns None: the owner probe raises inside owner_running() and must read as "not verifiable"
+        with contextlib.ExitStack() as owner:
+            self.hos.acquire(owner, ["gpu"])
+            with self.assertRaises(gw.Unavailable):  # lease held elsewhere, owner unconfirmed -> no passthrough
+                lane.begin(None)
+        self.assertEqual(lane.passthrough_active, 0)
+        self.assertFalse(lane.held)
+        self.assertNotIn(("ctl", "start", "hos-gpu.service"), self.events)  # an unverified owner never triggers a start
+
+    def test_preempt_flag_refuses_passthrough_too(self):
+        import contextlib
+        lane = self.lane()
+        self._owner_up()
+        lane.preempt_flag().touch()
+        with contextlib.ExitStack() as owner:
+            self.hos.acquire(owner, ["gpu"])
+            with self.assertRaises(gw.Unavailable):  # an experiment draining this lane refuses passthrough as well
+                lane.begin(None)
+        self.assertEqual(lane.passthrough_active, 0)
+
+    def test_http_passthrough_forwards_without_lifecycle(self):
+        import contextlib
+        up = HTTPServer(("127.0.0.1", 0), Upstream); threading.Thread(target=up.serve_forever, daemon=True).start()
+        self.addCleanup(up.shutdown)
+        self.hos.PORTS = {"gpu": up.server_address[1], "npu": 1}
+        self._owner_up()
+        lane = self.lane()
+        server = self._server(lane)
+        c = HTTPConnection("127.0.0.1", server.server_address[1]); self.addCleanup(c.close)
+        with contextlib.ExitStack() as owner:
+            self.hos.acquire(owner, ["gpu"])
+            c.request("POST", "/v1/chat/completions", json.dumps({"model": "hos-qwen4"}), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(json.loads(r.read())["echo"]["model"], "hos-qwen4")
+        for _ in range(100):  # the handler thread finishes its bookkeeping just after the client sees the body
+            if lane.passthrough_active == 0:
+                break
+            time.sleep(0.02)
+        self.assertEqual((lane.passthrough_active, lane.active, lane.held), (0, 0, False))
+        self.assertNotIn(("ctl", "start", "hos-gpu.service"), self.events)
+        self.assertNotIn(("stop", "gpu"), self.events)
+
+    def test_http_dead_owner_server_gets_clean_503(self):
+        import contextlib
+        self._owner_up()
+        self.hos.PORTS = {"gpu": 1, "npu": 1}  # the owner's server died: nothing listens anymore
+        lane = self.lane()
+        server = self._server(lane)
+        c = HTTPConnection("127.0.0.1", server.server_address[1]); self.addCleanup(c.close)
+        with contextlib.ExitStack() as owner:
+            self.hos.acquire(owner, ["gpu"])
+            c.request("POST", "/v1/chat/completions", json.dumps({"model": "hos-qwen4"}), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            self.assertEqual(r.status, 503)
+            self.assertIn("no longer running", json.loads(r.read())["error"]["message"])
+            self.assertEqual(dict(r.getheaders()).get("Retry-After"), "5")  # retryable, not a permanent failure
+        for _ in range(100):
+            if lane.passthrough_active == 0:
+                break
+            time.sleep(0.02)
+        self.assertEqual(lane.passthrough_active, 0)  # the counter always comes back down
+        self.assertFalse(lane.held)
+        self.assertEqual(self.hos.lease_status("gpu"), "free")
+        self.assertNotIn(("stop", "gpu"), self.events)
+
+    def test_status_reports_passthrough_fields_and_inflight(self):
+        import contextlib
+        up = HTTPServer(("127.0.0.1", 0), SlowUpstream); threading.Thread(target=up.serve_forever, daemon=True).start()
+        self.addCleanup(up.shutdown)
+        self.hos.PORTS = {"gpu": up.server_address[1], "npu": 1}
+        self._owner_up()
+        lane = self.lane()
+        server = self._server(lane)
+        def get_status():
+            conn = HTTPConnection("127.0.0.1", server.server_address[1])
+            try:
+                conn.request("GET", "/hos/status")
+                return json.loads(conn.getresponse().read())
+            finally:
+                conn.close()
+        with contextlib.ExitStack() as owner:
+            self.hos.acquire(owner, ["gpu"])
+            st = get_status()
+            self.assertEqual((st["backend"], st["held"], st["active"], st["passthrough_active"], st["passthrough"]),
+                             ("gpu", False, 0, 0, False))
+            done = threading.Event()
+            def fire():
+                conn = HTTPConnection("127.0.0.1", server.server_address[1])
+                try:
+                    conn.request("POST", "/v1/chat/completions", json.dumps({"model": "hos-qwen4"}),
+                                 {"Content-Type": "application/json"})
+                    conn.getresponse().read()
+                finally:
+                    conn.close(); done.set()
+            t = threading.Thread(target=fire); t.start()
+            seen = False
+            for _ in range(200):
+                if get_status()["passthrough_active"] == 1:
+                    seen = True
+                    break
+                time.sleep(0.02)
+            self.assertTrue(seen, "in-flight passthrough never showed up in /hos/status")
+            st = get_status()
+            self.assertTrue(st["passthrough"])
+            self.assertEqual(st["active"], 0)  # passthrough is not counted as activity on this lane
+            self.assertTrue(done.wait(10)); t.join(10)
+            for _ in range(100):
+                if get_status()["passthrough_active"] == 0:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(get_status()["passthrough_active"], 0)
+        self.assertFalse(lane.held)
+        self.assertNotIn(("ctl", "start", "hos-gpu.service"), self.events)
 
 if __name__ == "__main__":
     unittest.main()

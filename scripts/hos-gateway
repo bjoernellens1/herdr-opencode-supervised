@@ -42,6 +42,7 @@ class Lane:
         self.stack = None          # ExitStack holding the lease while the model is resident
         self.profile = None        # NPU profile currently loaded
         self.active = 0
+        self.passthrough_active = 0  # in-flight requests proxied to another owner's server (shared mode)
         self.last = clock()
         self.observer_profile = None  # disabled unless explicitly enabled by the operator
 
@@ -83,12 +84,25 @@ class Lane:
             if self.active or self.preempt_flag().exists():
                 raise Unavailable("NPU busy; defer memory observation", retry=60)
 
+    def owner_running(self):
+        """True when another process (e.g. `hos chat`) holds this backend's lease AND its model server is up:
+        requests may then be passed straight through to the owner's server, with no lease and no lifecycle here."""
+        try:
+            if self.hos.lease_status(self.backend) != "held":
+                return False
+            state = self.hos.ctl("show", "-p", "ActiveState", "--value", self.hos.unit(self.backend),
+                                 check=False).stdout.strip()
+            return state == "active" and self.hos.port_open(self.backend)
+        except Exception:  # a probe that cannot run is not an owner we may passthrough to
+            return False
+
     def begin(self, model_id=None):
-        """Called before proxying a request; loads the model if needed. Raises Unavailable."""
+        """Called before proxying a request; loads the model if needed. Raises Unavailable.
+        Returns True when the request is served by passthrough (owner's server, lease held elsewhere)."""
         hos = self.hos
         want = self.profile_for(model_id)
         with self.mutex:
-            # Refuse even a warm-model request once an experiment is draining this lane.
+            # Refuse even a warm-model request once an experiment is draining this lane (passthrough included).
             if self.preempt_flag().exists():
                 raise Unavailable("accelerator reserved for an experiment")
             if self.held and want != self.profile:
@@ -96,8 +110,12 @@ class Lane:
                     raise Unavailable(f"npu busy with profile {self.profile}", retry=10)
                 self._release()
             if not self.held:
+                if self.owner_running():
+                    self.passthrough_active += 1
+                    return True
                 self._acquire(want)
             self.active += 1
+            return False
 
     def _acquire(self, profile):
         hos = self.hos
@@ -139,9 +157,12 @@ class Lane:
             with contextlib.suppress(FileNotFoundError):
                 self.preempt_flag().unlink()
 
-    def end(self):
+    def end(self, passthrough=False):
         with self.mutex:
-            self.active -= 1
+            if passthrough:
+                self.passthrough_active -= 1
+            else:
+                self.active -= 1
             self.last = self.clock()
 
     def reap(self):
@@ -240,7 +261,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"object": "list", "data": [{"id": tag, "object": "model"}]})
         if self.path == "/hos/status":
             return self.reply(200, {"backend": lane.backend, "held": lane.held, "active": lane.active,
-                                    "profile": lane.profile})
+                                    "profile": lane.profile,
+                                    "passthrough_active": lane.passthrough_active,
+                                    "passthrough": lane.passthrough_active > 0})
         if self.path.rstrip("/").endswith("/models") and not lane.held:
             tags = [lane.hos.MODELS["gpu"]] if lane.backend == "gpu" else list(lane.hos.NPU_PROFILES.values())
             return self.reply(200, {"object": "list", "data": [{"id": t, "object": "model"} for t in tags]})
@@ -282,12 +305,13 @@ class Handler(BaseHTTPRequestHandler):
             with contextlib.suppress(ValueError, AttributeError):
                 model_id = json.loads(data).get("model")
         try:
-            lane.begin(model_id)
+            passthrough = lane.begin(model_id)
         except Unavailable as exc:
             if source == "observer":
                 record_metric(lane.hos, lane.backend, 0, 503, {}, source=source)
             return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
         conn = None
+        headers_sent = False
         try:
             started = time.monotonic()
             tail = bytearray()
@@ -295,6 +319,7 @@ class Handler(BaseHTTPRequestHandler):
             headers = {k: v for k, v in self.headers.items() if k.lower() not in {"host", "connection", "content-length"}}
             conn.request(self.command, target or self.path, body=data, headers=headers)
             res = conn.getresponse()
+            headers_sent = True
             self.send_response(res.status)
             for key, value in res.getheaders():
                 if key.lower() not in {"transfer-encoding", "connection", "content-length"}:
@@ -313,10 +338,15 @@ class Handler(BaseHTTPRequestHandler):
                               extract_usage(bytes(tail), strict=(source == "observer")), extract_request(data), source)
         except OSError:
             self.close_connection = True
+            if passthrough and not headers_sent:
+                # shared mode: the owner's model server died before answering; clean 503, no lease churn
+                return self.reply(503, {"error": {"message": "model server for " + lane.backend +
+                                                               " is no longer running"}},
+                                  [("Retry-After", "5")])
         finally:
             if conn is not None:
                 conn.close()
-            lane.end()
+            lane.end(passthrough)
 
 def serve(hos, backend, ttl, observer_profile=None):
     lane = Lane(hos, backend, ttl)

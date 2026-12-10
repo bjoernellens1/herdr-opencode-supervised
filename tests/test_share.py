@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -29,12 +30,26 @@ class ShareBase(unittest.TestCase):
         patcher = patch.object(hos, "host_env", side_effect=lambda: {})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # hermetic: the operator's session env must not decide share mode or budgets inside a test
+        envp = patch.dict(os.environ)
+        envp.start()
+        self.addCleanup(envp.stop)
+        for key in ("HOS_SHARE", "HOS_SHARE_SESSION_GIB", "HOS_EXPERIMENT_DRAIN_SECS"):
+            os.environ.pop(key, None)
 
     def worktree(self):
         (self.root / ".git").write_text("gitdir: fake")
         task = self.root / "task.md"
         task.write_text("bounded task")
         return task
+
+    def _live(self, name, backend="gpu"):
+        """A registry entry for this very process: alive by pid+start, like a real shared worker."""
+        rec = {"name": name, "backend": backend, "pid": os.getpid(), "start": hos.proc_start(os.getpid()),
+               "model": "worker", "created": 0.0}
+        hos.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (hos.STATE / f"shared-{name}.json").write_text(json.dumps(rec))
+        return rec
 
 class ShareMode(ShareBase):
     def test_shared_worker_runs_while_accelerator_is_fully_held(self):
@@ -82,6 +97,8 @@ class SharedWorker(ShareBase):
         def run(argv, **kw):
             events.append("run")
             self.assertFalse(kw["fds"])  # the shared worker holds no lease fds
+            cfg = json.loads(kw["env"]["OPENCODE_CONFIG_CONTENT"])
+            self.assertIn("18090", cfg["providers"]["hos-gpu"]["settings"]["baseURL"])  # routed through the gateway
             Path(kw["stdout"].name).write_text("")
             return 0
         def fake_ctl(*args, **kw):
@@ -97,11 +114,14 @@ class SharedWorker(ShareBase):
              patch.object(hos, "port_open", return_value=True), \
              patch.object(hos, "ready", side_effect=lambda *a: events.append("ready")), \
              patch.object(hos, "check_memory", side_effect=lambda *a: events.append("check_memory")), \
+             patch.object(hos, "ensure_gateway"), \
+             patch.object(hos, "mem_available_gib", return_value=64.0), \
              patch.object(hos, "run_child", side_effect=run), \
              patch.dict(os.environ, {"HOS_SHARE": "gpu"}):
             hos.acquire(owner, ["gpu", "agent-gpu"])  # the owner (chat) keeps lease + slot for the whole turn
             self.assertEqual(hos.worker(self._args(task)), 0)
             self.assertEqual(hos.lease_status("gpu"), "held")  # ownership never moved to the worker
+            self.assertEqual(list(hos.STATE.glob("shared-*.json")), [])  # registry entry removed on exit
         self.assertEqual(events, ["ready", "run"])  # no stop, no check_memory, no second ready
         self.assertNotIn("start", ctl_calls)  # the shared worker never starts the server
 
@@ -118,6 +138,157 @@ class SharedWorker(ShareBase):
                 hos.worker(self._args(task))
             run.assert_not_called()
 
+class SharedRegistry(ShareBase):
+    def _args(self, task):
+        return argparse.Namespace(worktree=str(self.root), task=str(task), backend="gpu", role="implementer",
+                                  timeout=10, opencode=None, npu_profile=None)
+
+    def test_attach_registers_accounting_and_gateway(self):
+        with patch.object(hos, "mem_available_gib", return_value=64.0), \
+             patch.object(hos, "ensure_gateway") as eg:
+            identity = hos.shared_attach("gpu", argparse.Namespace(name="w1", log=None), "worker")
+        self.assertEqual(identity, "w1")
+        eg.assert_called_once_with("gpu")  # shared workers route through the gateway
+        self.assertEqual(hos.shared_names("gpu"), ["w1"])
+        self.assertTrue(hos.shared_active("gpu"))
+        self.assertEqual(hos.shared_names("npu"), [])  # scoped to its backend
+        rec = json.loads((hos.STATE / "shared-w1.json").read_text())
+        self.assertEqual((rec["pid"], rec["backend"], rec["model"]), (os.getpid(), "gpu", "worker"))
+        hos.shared_unregister("w1")
+        self.assertFalse(hos.shared_active("gpu"))
+
+    def test_attach_memory_admission_and_session_knob(self):
+        args = argparse.Namespace(name="w1", log=None)
+        with patch.object(hos, "mem_available_gib", return_value=4.0), patch.object(hos, "ensure_gateway") as eg:
+            with self.assertRaisesRegex(RuntimeError, "Memory admission refused for shared session"):
+                hos.shared_attach("gpu", args, "worker")
+        eg.assert_not_called()  # refused before touching the gateway
+        self.assertEqual(hos.shared_registry(), [])
+        # default session budget is 2 GiB (floor 16): 20 GiB free admits it ...
+        with patch.object(hos, "mem_available_gib", return_value=20.0), patch.object(hos, "ensure_gateway"):
+            hos.shared_attach("gpu", args, "worker")
+        hos.shared_unregister("w1")
+        # ... but a large HOS_SHARE_SESSION_GIB is still refused against the same memory
+        with patch.object(hos, "mem_available_gib", return_value=20.0), patch.object(hos, "ensure_gateway"), \
+             patch.dict(os.environ, {"HOS_SHARE_SESSION_GIB": "64"}):
+            with self.assertRaises(RuntimeError):
+                hos.shared_attach("gpu", args, "worker")
+        self.assertEqual(hos.shared_registry(), [])
+
+    def test_attach_gateway_failure_leaves_no_entry(self):
+        with patch.object(hos, "mem_available_gib", return_value=64.0), \
+             patch.object(hos, "ensure_gateway", side_effect=RuntimeError("hos-gateway is not running")):
+            with self.assertRaisesRegex(RuntimeError, "hos-gateway"):
+                hos.shared_attach("gpu", argparse.Namespace(name="w1", log=None), "worker")
+        self.assertEqual(hos.shared_registry(), [])
+
+    def test_identity_falls_back_to_log_stem_then_uuid(self):
+        with patch.object(hos, "mem_available_gib", return_value=64.0), patch.object(hos, "ensure_gateway"):
+            self.assertEqual(hos.shared_attach("gpu", argparse.Namespace(name=None, log="/var/log/hos/y.log"), "worker"), "y")
+            identity = hos.shared_attach("gpu", argparse.Namespace(name=None, log=None), "worker")
+        self.assertRegex(identity, r"^[0-9a-f]{12}$")
+        hos.shared_unregister(identity)
+
+    def test_stale_entries_are_pruned_by_pid_liveness(self):
+        self._live("live")
+        hos.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (hos.STATE / "shared-dead.json").write_text(json.dumps(
+            {"name": "dead", "backend": "gpu", "pid": 999999, "start": "1", "model": "worker", "created": 0.0}))
+        self.assertEqual(hos.shared_names("gpu"), ["live"])
+        self.assertFalse((hos.STATE / "shared-dead.json").exists())  # a dead owner cannot wedge the lane
+
+    def test_guard_refuses_exclusive_start_while_shared_workers_active(self):
+        self._live("w1")
+        with self.assertRaisesRegex(RuntimeError, r"shared workers active on gpu: w1; exclusive start refused"):
+            hos.guard_exclusive_start("gpu")
+        hos.guard_exclusive_start("npu")  # another lane is unaffected
+        hos.shared_unregister("w1")
+        hos.guard_exclusive_start("gpu")
+
+    def test_exclusive_worker_refused_while_shared_worker_active(self):
+        task = self.worktree()
+        self._live("w1")
+        events = []
+        with patch.object(hos, "git", return_value=str(self.root)), \
+             patch.object(hos, "require_opencode_v2", return_value="2.5.0"), \
+             patch.object(hos, "stop", side_effect=lambda b: events.append("stop")), \
+             patch.object(hos, "run_child") as run, \
+             patch.dict(os.environ):
+            os.environ.pop("HOS_SHARE", None)
+            with self.assertRaisesRegex(RuntimeError, "exclusive start refused"):
+                hos.worker(self._args(task))
+        self.assertEqual(events, [])  # the running server was never stopped
+        run.assert_not_called()
+
+    def test_release_after_cancel_leaves_shared_model_alone(self):
+        self._live("w1")
+        with patch.object(hos, "stop") as stop:
+            self.assertEqual(hos.release_after_cancel({"backend": "gpu"}), "shared workers active; model left alone")
+        stop.assert_not_called()
+
+    def test_release_after_cancel_stops_when_lane_is_free_of_shared_workers(self):
+        with patch.object(hos, "stop") as stop:
+            self.assertEqual(hos.release_after_cancel({"backend": "gpu"}), "model stopped, lease free")
+        stop.assert_called_once_with("gpu")
+
+class ExperimentDrain(ShareBase):
+    def test_drain_fails_fast_without_gateway(self):
+        with patch.object(hos, "gateway_passthrough", return_value=None):
+            hos.wait_passthrough_drain("gpu", 300)  # unreachable gateway: nothing to drain, no stall
+
+    def test_drain_raises_when_requests_stay_active(self):
+        with patch.object(hos, "gateway_passthrough", return_value=2):
+            with self.assertRaisesRegex(RuntimeError,
+                                       r"experiment: shared requests still active after 0s; refusing to unload"):
+                hos.wait_passthrough_drain("gpu", 0)
+
+    def test_drain_polls_until_nothing_is_in_flight(self):
+        counts = iter([1, 1, 0])
+        with patch.object(hos, "gateway_passthrough", side_effect=lambda *a, **k: next(counts)), \
+             patch.object(hos.time, "sleep"):
+            hos.wait_passthrough_drain("gpu", 300)
+
+    def test_experiment_drains_each_lane_before_stopping_it(self):
+        events = []
+        with patch.object(hos, "stop", side_effect=lambda b: events.append("stop-" + b)), \
+             patch.object(hos, "run_child", side_effect=lambda *a, **k: events.append("run") or 0), \
+             patch.object(hos, "wait_passthrough_drain", side_effect=lambda b, t: events.append(("drain", b, t))):
+            self.assertEqual(hos.experiment(argparse.Namespace(command=["--", "true"], allow_npu=False,
+                                                               exclusive=True)), 0)
+        self.assertEqual(events, [("drain", "gpu", 300), "stop-gpu", ("drain", "npu", 300), "stop-npu", "run"])
+        events.clear()
+        with patch.dict(os.environ, {"HOS_EXPERIMENT_DRAIN_SECS": "7"}), \
+             patch.object(hos, "stop"), patch.object(hos, "run_child", return_value=0), \
+             patch.object(hos, "wait_passthrough_drain", side_effect=lambda b, t: events.append(("drain", b, t))):
+            self.assertEqual(hos.experiment(argparse.Namespace(command=["--", "true"], allow_npu=False,
+                                                               exclusive=False)), 0)
+        self.assertEqual(events, [("drain", "gpu", 7)])  # non-exclusive leaves the NPU to NPU workers
+        self.assertEqual(list(hos.STATE.glob("preempt-*")), [])  # flags cleaned up
+
+class StatusShared(ShareBase):
+    def _status(self):
+        hos.ASSIGNMENTS.mkdir(parents=True, exist_ok=True)
+        with patch.object(hos, "ctl", return_value=types.SimpleNamespace(stdout="active\n")), \
+             patch.object(hos, "mem_available_gib", return_value=70.0), \
+             patch.object(hos, "offload_hint", return_value=[]):
+            return "\n".join(hos.status_lines())
+
+    def test_status_exposes_shared_workers_and_inflight(self):
+        self._live("w1")
+        with patch.object(hos, "gateway_passthrough", return_value=2) as gp:
+            text = self._status()
+        gp.assert_called_once_with("gpu")
+        self.assertIn("gpu: server active, lease free, assignments: -, shared: w1 (2 in-flight)", text)
+        self.assertIn("npu: server active, lease free, assignments: -", text)
+        self.assertNotIn("npu: server active, lease free, assignments: -, shared", text)
+
+    def test_status_unchanged_without_shared_workers(self):
+        with patch.object(hos, "gateway_passthrough") as gp:
+            text = self._status()
+        gp.assert_not_called()  # no shared entries: no probe, byte-identical lines
+        self.assertIn("gpu: server active, lease free, assignments: -", text)
+        self.assertNotIn("shared:", text)
+
 class AssignShare(ShareBase):
     def test_assign_share_flag_is_recorded_and_lease_hold_exports_it(self):
         task = self.worktree()
@@ -132,6 +303,7 @@ class AssignShare(ShareBase):
         seen = {}
         def fake_worker(ns, track):
             seen["share_env"] = os.environ.get("HOS_SHARE")
+            seen["name"] = ns.name  # shared_attach names the registry entry after the assignment
             Path(hos.load_record("share-test")["log"]).write_text("")
             return 0
         old = os.environ.get("HOS_SHARE")
@@ -140,6 +312,7 @@ class AssignShare(ShareBase):
         with patch.object(hos, "worker", side_effect=fake_worker):
             self.assertEqual(hos.lease_hold(argparse.Namespace(name="share-test")), 0)
         self.assertEqual(seen["share_env"], "1")  # every turn of a shared assignment runs shared (steer included)
+        self.assertEqual(seen["name"], "share-test")
 
 if __name__ == "__main__":
     unittest.main()

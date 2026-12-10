@@ -248,6 +248,59 @@ def worker_locks(stack, backend, role):
                 return choice, fds
         raise Busy("accelerators reserved; retry or choose a permitted role")
 
+def shared_registry():
+    """Live shared workers on this host: STATE/shared-<identity>.json records. Entries whose process is
+    gone (pid reuse guarded) are unlinked opportunistically, so a crashed shared worker cannot wedge a lane."""
+    entries = []
+    for path in sorted(STATE.glob("shared-*.json")):
+        try:
+            rec = json.loads(path.read_text())
+        except (OSError, ValueError):
+            rec = None
+        if isinstance(rec, dict) and holder_alive(rec):
+            entries.append(rec)
+        else:
+            path.unlink(missing_ok=True)
+    return entries
+
+def shared_active(backend):
+    return any(rec.get("backend") == backend for rec in shared_registry())
+
+def shared_names(backend):
+    return [rec["name"] for rec in shared_registry() if rec.get("backend") == backend]
+
+def guard_exclusive_start(backend):
+    """Refuse to stop/unload a server that shared workers are actively reusing."""
+    names = shared_names(backend)
+    if names:
+        raise RuntimeError(f"shared workers active on {backend}: {', '.join(names)}; exclusive start refused")
+
+def shared_unregister(identity):
+    (STATE / f"shared-{identity}.json").unlink(missing_ok=True)
+
+def shared_attach(backend, args, model):
+    """Join the running {backend} server as a shared worker: reserve session memory, route through the
+    gateway (it passthroughs to the owner while the lease is held), then register. Last step registers,
+    so a refused admission or a gateway failure leaves no stale entry."""
+    env = host_env()
+    session_gib = float(env.get("HOS_SHARE_SESSION_GIB") or os.environ.get("HOS_SHARE_SESSION_GIB") or 2)
+    floor = mem_floor_gib(env)
+    free = mem_available_gib()
+    if free - session_gib < floor:
+        raise RuntimeError(f"Memory admission refused for shared session on {backend}: MemAvailable {free:.1f} GiB "
+                           f"- session {session_gib:.1f} GiB < floor {floor:.1f} GiB "
+                           "(HOS_SHARE_SESSION_GIB in host.env)")
+    ensure_gateway(backend)
+    identity = getattr(args, "name", None) or (Path(args.log).stem if getattr(args, "log", None)
+                                               else uuid.uuid4().hex[:12])
+    rec = {"name": identity, "backend": backend, "pid": os.getpid(), "start": proc_start(os.getpid()),
+           "model": model, "created": time.time()}
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = STATE / f"shared-{identity}.json.tmp"
+    tmp.write_text(json.dumps(rec))
+    os.replace(tmp, STATE / f"shared-{identity}.json")
+    return identity
+
 def mem_available_gib():
     for line in Path("/proc/meminfo").read_text().splitlines():
         if line.startswith("MemAvailable:"):
@@ -621,10 +674,13 @@ def worker(args, track=None):
         print("OpenCode:", require_opencode_v2(cli), flush=True)
         print(f"backend={backend} role={args.role}" + (" shared=1 (reusing the running server; no lease held)" if shared else ""), flush=True)
         profile = getattr(args, "npu_profile", None) or DEFAULT_NPU_PROFILE
+        shared_identity = None
         gate = None if shared else start_admission(locks)
         if shared:
             require_shared_server(backend, profile)  # the owner's server must already be up; never stop/start it here
+            shared_identity = shared_attach(backend, args, "worker" if backend == "gpu" else profile)
         else:
+            guard_exclusive_start(backend)  # never unload the server shared workers are reusing
             stop(backend)  # each worker owns only its own accelerator; the other one keeps serving
             check_memory(profile if backend == "npu" else "gpu", host_env())
         model_name = "worker" if backend == "gpu" else profile
@@ -650,7 +706,7 @@ def worker(args, track=None):
             env = local_env()
             effort_override = getattr(args, "effort", None)
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(
-                backend, args.role, f"hos-{backend}/{model_name}", effort_override=effort_override))
+                backend, args.role, f"hos-{backend}/{model_name}", gateway=shared, effort_override=effort_override))
             lead = ("Continue your previous session. The supervisor sends this update; it supersedes conflicting "
                     "earlier instructions. Return a short evidence report.\n\n" if resume else
                     "Execute the bounded task below; return a short evidence report. ")
@@ -663,9 +719,14 @@ def worker(args, track=None):
                                cwd=root, timeout=args.timeout, stdout=out, env=env, fds=fds,
                                stdin=sp.DEVNULL)
         finally:
+            if shared_identity:
+                shared_unregister(shared_identity)
             if not shared:
                 stop(backend)  # a shared worker leaves the owner's server running; the owner releases it
         print("exit_code=" + str(rc))
+        if shared and rc != 0:
+            print("shared worker failed: the model server was unavailable or its owner exited; "
+                  "check `hos status` and have the owner restart it (hos chat) before retrying", file=sys.stderr)
         print("git_status:\n" + git(root,"status","--short"))
         print("diff_stat:\n" + git(root,"diff","--stat","HEAD"))
         # Extract text events without dumping the full tool transcript into Opus.
@@ -697,6 +758,7 @@ def chat(args):
         cli = args.opencode or "opencode"
         require_opencode_v2(cli)
         gate = start_admission(locks)
+        guard_exclusive_start(backend)  # never unload the server shared workers are reusing
         stop(backend)
         profile = args.npu_profile or DEFAULT_NPU_PROFILE
         check_memory(profile if backend == "npu" else "gpu", host_env())
@@ -761,6 +823,28 @@ def lane_state(backend, timeout=1.0):
             return "working" if json.load(res).get("active") else "idle"
     except (OSError, ValueError):
         return "idle"
+
+def gateway_passthrough(backend, timeout=1.0):
+    """In-flight passthrough requests on this lane per the gateway; None when it cannot be reached
+    (no gateway, no passthrough traffic to drain)."""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{GATEWAY_PORTS[backend]}/hos/status", timeout=timeout) as res:
+            return int(json.load(res).get("passthrough_active") or 0)
+    except (OSError, ValueError):
+        return None
+
+def wait_passthrough_drain(backend, timeout):
+    """Block until no shared request is in flight on this lane, so an experiment never unloads a model
+    under a running shared worker. Raises RuntimeError when the deadline passes with requests active."""
+    deadline = time.monotonic() + timeout
+    while True:
+        count = gateway_passthrough(backend)
+        if not count:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"experiment: shared requests still active after {int(timeout)}s; refusing to unload")
+        time.sleep(0.5)
 
 def status_loop(backend, stop, write, interval=1.0, probe=None):
     probe = probe or lane_state
@@ -981,6 +1065,8 @@ def experiment(args):
     if not command:
         raise ValueError("No experiment command")
     print("Draining managed workers and reserving accelerators...", file=sys.stderr, flush=True)
+    # Shared requests in flight must finish before the model is unloaded (preempt flags already refuse new ones).
+    drain_secs = int(host_env().get("HOS_EXPERIMENT_DRAIN_SECS") or os.environ.get("HOS_EXPERIMENT_DRAIN_SECS") or 300)
     with contextlib.ExitStack() as gpu, contextlib.ExitStack() as npu:
         # Ask warm-but-idle gateway models to unload (hos-gateway watches these flags).
         exclusive = getattr(args, "exclusive", False)
@@ -993,12 +1079,14 @@ def experiment(args):
             with contextlib.ExitStack() as admission:
                 acquire(admission, ["admission"], wait=True)
                 gpu_fds = acquire(gpu, ["gpu"], wait=True)
+                wait_passthrough_drain("gpu", drain_secs)
                 stop("gpu")
                 # The NPU stays available to NPU workers by default (owner decision 2026-12-09);
                 # --exclusive also reserves it for latency-sensitive experiments.
                 npu_fds = []
                 if exclusive:
                     npu_fds = acquire(npu, ["npu"], wait=True)
+                    wait_passthrough_drain("npu", drain_secs)
                     stop("npu")
         finally:
             for backend in wanted:
@@ -1308,7 +1396,7 @@ def lease_hold(args):
     ns = argparse.Namespace(worktree=rec["worktree"], task=rec["task_file"], backend=rec["backend"],
                             role=rec["role"], timeout=rec["timeout"], opencode=rec["opencode"],
                             npu_profile=rec["npu_profile"], log=rec["log"], resume_session=rec.get("resume_turn"),
-                            effort=getattr(rec, "effort", None))
+                            effort=getattr(rec, "effort", None), name=rec.get("name") or args.name)
     if rec.get("share"):
         os.environ["HOS_SHARE"] = "1"  # this assignment shares its backend with whoever holds the lease
     def track(state, **fields):
@@ -1416,10 +1504,13 @@ def release_after_cancel(rec):
         with contextlib.ExitStack() as stack:
             acquire(stack, ["admission", *backends])
             for backend in backends:
+                guard_exclusive_start(backend)  # shared workers may still be reusing the running server
                 stop(backend)
         return "model stopped, lease free"
     except Busy:
         return "lease taken by another owner; model left alone"
+    except RuntimeError:
+        return "shared workers active; model left alone"
 
 def stop_holder(rec, grace=120):
     """Kill the terminal program (SIGHUP then escalate), then the process itself; wait until it is gone."""
@@ -1827,7 +1918,15 @@ def status_lines():
     for backend in PORTS:
         state = ctl("show", "-p", "ActiveState", "--value", unit(backend), check=False).stdout.strip()
         names = [r["name"] for r in live if r["backend"] == backend]
-        lines.append(f"{backend}: server {state}, lease {lease_status(backend)}, assignments: {', '.join(names) or '-'}")
+        line = f"{backend}: server {state}, lease {lease_status(backend)}, assignments: {', '.join(names) or '-'}"
+        try:  # best effort: status never fails because of the shared registry or a gateway probe
+            shared_here = shared_names(backend)
+            if shared_here:
+                inflight = gateway_passthrough(backend)
+                line += ", shared: " + ", ".join(shared_here) + (f" ({inflight} in-flight)" if inflight else "")
+        except Exception:
+            pass
+        lines.append(line)
     auto = [r["name"] for r in live if r["backend"] == "auto"]
     if auto:
         lines.append("auto-routed assignments: " + ", ".join(auto))

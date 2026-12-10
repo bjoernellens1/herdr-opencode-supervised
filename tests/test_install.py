@@ -60,6 +60,58 @@ class InstallRoundTrip(unittest.TestCase):
         d = next((self.tmp / "state" / "repair-backups").iterdir())
         self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)
 
+    def test_paths_with_spaces_roundtrip(self):
+        t = self.tmp
+        spaced = t / "My Tools" / "lib"; spaced.mkdir(parents=True)
+        (spaced / "hos").write_text("old\n")
+        env = dict(self.env, HOS_LIB_DIR=str(spaced))
+        self.assertEqual(self.run_cmd("backup", "--repo", str(self.repo), env=env).returncode, 0)
+        (spaced / "hos").write_text("new\n")
+        r = self.run_cmd("rollback", env=env); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((spaced / "hos").read_text(), "old\n")
+        self.assertFalse((t / "My").exists())
+
+    def test_fails_closed_when_hos_unreadable(self):
+        self.run_cmd("backup", "--repo", str(self.repo))
+        self.hos.write_text("#!/bin/sh\nexit 3\n")
+        r = self.run_cmd("rollback")
+        self.assertNotEqual(r.returncode, 0); self.assertIn("unknown", r.stderr)
+        self.hos.write_text("#!/bin/sh\necho not-json\n")
+        r = self.run_cmd("rollback")
+        self.assertNotEqual(r.returncode, 0); self.assertIn("unknown", r.stderr)
+
+    def test_no_backup_reports_error_not_silent_exit(self):
+        r = self.run_cmd("rollback")
+        self.assertNotEqual(r.returncode, 0); self.assertIn("no complete backup", r.stderr)
+
+    def test_incomplete_backup_is_never_latest(self):
+        self.run_cmd("backup", "--repo", str(self.repo))
+        good = next((self.tmp / "state" / "repair-backups").iterdir())
+        partial = good.parent / "zzz-partial"; partial.mkdir()
+        (partial / "manifest.txt").write_text("# HOS backup\nFILE\tlib/hos\t/nonexistent\t644\tdead\n")
+        os.utime(partial, (9999999999, 9999999999))
+        (self.tmp / "lib" / "hos").write_text("changed\n")
+        r = self.run_cmd("rollback"); self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.tmp / "lib" / "hos").read_text(), "old-hos\n")
+
+    def test_activate_failure_triggers_automatic_rollback(self):
+        import shutil
+        repo = self.tmp / "arepo"
+        (repo / "scripts").mkdir(parents=True); (repo / "systemd").mkdir(); (repo / "tests").mkdir()
+        for n in "hos gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow".split():
+            (repo / "scripts" / n).write_text("#!/bin/sh\necho NEW\n")
+        (repo / "scripts" / "opencode-wrapper.sh").write_text("#!/bin/sh\necho NEW\n")
+        (repo / "tests" / "test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")
+        g = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(g + ["add", "-A"], check=True); subprocess.run(g + ["commit", "-q", "-m", "x"], check=True)
+        (self.bin / "systemctl").write_text("#!/bin/sh\nexit 1\n")   # daemon-reload fails after files were replaced
+        r = self.run_cmd("activate", "--repo", str(repo))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("automatic rollback complete", r.stderr)
+        self.assertEqual((self.tmp / "lib" / "hos").read_text(), "old-hos\n")
+        self.assertFalse((self.tmp / "lib" / "gpu-server").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

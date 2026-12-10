@@ -1,0 +1,154 @@
+[
+  {
+    "id": "memex",
+    "tier": "essential",
+    "repo": "https://github.com/nicosuave/memex",
+    "why": "Exact local transcript history, CPU indexing, cross-agent search and usage",
+    "commands": [
+      "memex index",
+      "memex skill install --target shared",
+      "memex skill install --target claude",
+      "memex daemon enable --continuous",
+      "claude mcp add --scope user memex -- memex mcp --transport stdio",
+      "codex mcp add memex -- memex mcp --transport stdio"
+    ],
+    "notes": "Enable token_usage = true in existing ~/.memex/config.toml after review. Do not enable embeddings, remote sync, or cross-runtime import initially. The CLI name is shared by unrelated projects; verify the exact upstream."
+  },
+  {
+    "id": "claude-mem",
+    "tier": "essential",
+    "repo": "https://github.com/thedotmack/claude-mem",
+    "why": "Distilled shared project memory and native observation hooks",
+    "commands": [
+      "hos-context memory-config --apply",
+      "npx claude-mem@<REVIEWED_VERSION> install --help",
+      "hos-context memory-config --check"
+    ],
+    "notes": "Use native installers for claude, codex-cli and opencode with the local openai-compatible provider only; see CONTEXT.md. The observer remains disabled until failure-path checks pass."
+  },
+  {
+    "id": "graft",
+    "tier": "essential",
+    "repo": "https://github.com/h0rn3t/Graft",
+    "why": "Deterministic structural index and code navigation",
+    "commands": [
+      "graft init --dry-run --agents claude,agents --no-global",
+      "graft init --agents claude,agents --no-global",
+      "graft check --json",
+      "graft stats --json"
+    ],
+    "notes": "Run in disposable project first; review native generated hooks and configs. Do not install legacy V1 OpenCode keys."
+  },
+  {
+    "id": "rtk",
+    "tier": "essential",
+    "repo": "https://github.com/rtk-ai/rtk",
+    "why": "Shell output filtering with native host hooks; use Apache-only OSS edition",
+    "commands": [
+      "rtk gain",
+      "rtk init -g",
+      "rtk init -g --codex",
+      "rtk init -g --opencode"
+    ],
+    "notes": "Install pinned OSS build from upstream. Enable Claude/Codex first. OpenCode command rewrites must pass HOS permission tests; no blanket rtk shell permission."
+  },
+  {
+    "id": "context-mode",
+    "tier": "essential",
+    "repo": "https://github.com/mksglu/context-mode",
+    "why": "Local indexing and bounded retrieval of large tool outputs",
+    "commands": [
+      "claude plugin marketplace add mksglu/context-mode",
+      "claude plugin install context-mode@context-mode",
+      "codex plugin marketplace add mksglu/context-mode",
+      "codex plugin add context-mode@context-mode",
+      "context-mode doctor"
+    ],
+    "notes": "Optional external ELv2 source-available component, not vendored. Node >=24.15 for V2. Supervisor-only initially; execution tools can bypass worker restrictions. Test RTK and Context Mode separately before composing."
+  },
+  {
+    "id": "serena",
+    "tier": "high",
+    "repo": "https://github.com/oraios/serena",
+    "why": "Language-server-backed precise navigation",
+    "commands": [
+      "serena setup claude-code",
+      "serena setup codex"
+    ],
+    "notes": "Use on demand when Graft lacks precision; OpenCode integration only after V2 config and read-only tool audit. No write-capable MCP tools for restricted roles."
+  },
+  {
+    "id": "open-handoff",
+    "tier": "high",
+    "repo": "https://github.com/luan844/open-handoff",
+    "why": "Branch-aware exact task continuation",
+    "commands": [
+      "open-handoff init --all",
+      "open-handoff doctor",
+      "open-handoff status",
+      "open-handoff resume"
+    ],
+    "notes": "Evaluate in isolated project. Native OpenCode hooks are best effort; explicit resume is reliable. Keep only if it improves continuity beyond Claude-Mem + Memex; do not make a parallel task tracker."
+  },
+  {
+    "id": "agent-chat",
+    "tier": "essential",
+    "repo": "https://github.com/werlang/herdr-agent-chat",
+    "why": "Native Herdr chat, live input and interrupt",
+    "commands": [
+      "herdr-app check <HERDR_APP_HOME>/mods/agent-chat",
+      "herdr-app do tab.new --name 'Agent Chat' --mod agent-chat"
+    ],
+    "notes": "From reviewed pinned checkout use upstream sync recipe; audit model switch and quick approvals. Reject any route around HOS."
+  },
+  {
+    "id": "agent-usage",
+    "tier": "essential",
+    "repo": "https://github.com/stefanoginella/herdr-powertools",
+    "why": "Native Claude/Codex usage and quotas",
+    "commands": [
+      "herdr-app check <HERDR_APP_HOME>/mods/agent-usage"
+    ],
+    "notes": "Use herdr-pkg or reviewed native sync recipe for packages/agent-usage only; no global layout replacement. Fedora support unverified."
+  },
+  {
+    "id": "powertools-git",
+    "tier": "high",
+    "repo": "https://github.com/stefanoginella/herdr-powertools",
+    "why": "Git, diff, file-editor, project search and quick actions",
+    "commands": [],
+    "notes": "Install reviewed packages individually with native recipe; preserve current layout and keys. No automatic commits or cloud message generation."
+  },
+  {
+    "id": "herdr-sessions",
+    "tier": "high",
+    "repo": "https://github.com/cunderw/herdr-sessions",
+    "why": "Browse and resume previous native sessions",
+    "commands": [],
+    "notes": "Verify supported engines and keep HOS-managed OpenCode resume path; fallback to native Memex history."
+  },
+  {
+    "id": "redline",
+    "tier": "high",
+    "repo": "https://github.com/iampedii/herdr-redline",
+    "why": "Interactive Git/PR review",
+    "commands": [],
+    "notes": "Test separately from Power Tools diff; keep one review UI by default. No automatic Git mutation."
+  },
+  {
+    "id": "agenttrail",
+    "tier": "evaluate",
+    "repo": "https://github.com/sodiumsun/agenttrail",
+    "why": "Read-only visual activity",
+    "commands": [],
+    "notes": "Optional after core adoption; avoid duplicate plan or task store."
+  },
+  {
+    "id": "herdr-pkg",
+    "tier": "dependency",
+    "repo": "https://github.com/manastalukdar/herdr-pkg",
+    "why": "Native community mod package manager",
+    "commands": [],
+    "notes": "Inspect a pinned checkout and use its native installer --no-adopt. Do not auto-update or switch layouts during evaluation."
+  }
+]

@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Summarize paired context experiments from explicit, verified usage records (JSONL)."""
+import argparse
+import collections
+import json
+import math
+from pathlib import Path
+import statistics
+import sys
+
+COUNTS = ("input_uncached", "cache_read", "cache_write", "output", "retries",
+          "evidence_correct", "evidence_total", "manual_handover_tokens")
+IDENTITY = ("task", "replicate", "supervisor", "model", "revision")
+REQUIRED = set(COUNTS + IDENTITY + ("arm", "accepted", "wall_s", "usage_source", "cold_or_warm"))
+
+def valid(row):
+    if not isinstance(row, dict) or REQUIRED - row.keys():
+        raise ValueError("Missing required evaluation fields")
+    if any(not isinstance(row[k], str) or not row[k].strip()
+           for k in ("task", "supervisor", "model", "revision", "arm", "usage_source")):
+        raise ValueError("Blank evaluation identity or usage source")
+    if type(row["replicate"]) is not int or row["replicate"] < 1:
+        raise ValueError("Replicate must be a positive integer")
+    if type(row["accepted"]) is not bool or row["cold_or_warm"] not in ("cold", "warm"):
+        raise ValueError("Invalid acceptance or cache condition")
+    for k in COUNTS:
+        if type(row[k]) is not int or row[k] < 0:
+            raise ValueError("Counts must be non-negative integers (unknown is not zero): " + k)
+    if row["evidence_correct"] > row["evidence_total"]:
+        raise ValueError("Evidence numerator exceeds denominator")
+    if (type(row["wall_s"]) not in (int, float) or not math.isfinite(row["wall_s"])
+            or row["wall_s"] <= 0):
+        raise ValueError("Invalid elapsed time")
+    return row
+
+def input_total(row):
+    return sum(row[k] for k in ("input_uncached", "cache_read", "cache_write"))
+
+def aggregate(rows):
+    out = {k: sum(row[k] for row in rows) for k in COUNTS}
+    out["runs"] = len(rows)
+    out["accepted"] = sum(row["accepted"] for row in rows)
+    out["input_total"] = sum(input_total(row) for row in rows)
+    out["cloud_tokens_total"] = out["input_total"] + out["output"]
+    out["median_wall_s"] = statistics.median(row["wall_s"] for row in rows)
+    out["cloud_tokens_per_accepted"] = (out["cloud_tokens_total"] / out["accepted"]
+                                        if out["accepted"] else None)
+    return out
+
+def evaluate(rows, baseline="baseline"):
+    grouped = collections.defaultdict(dict)
+    for row in rows:
+        valid(row)
+        key = tuple(row[k] for k in IDENTITY) + (row["cold_or_warm"],)
+        if row["arm"] in grouped[key]:
+            raise ValueError("Duplicate arm for paired task")
+        grouped[key][row["arm"]] = row
+    if not grouped:
+        raise ValueError("No runs")
+    arms = set.union(*(set(v) for v in grouped.values()))
+    if baseline not in arms or len(arms) < 2:
+        raise ValueError("Require baseline and at least one candidate")
+    if any(set(group) != arms for group in grouped.values()):
+        raise ValueError("Incomplete pairing; do not compare unpaired runs")
+    # Keep providers, models and cold/warm conditions separate; don't blend incompatible usage regimes.
+    strata = collections.defaultdict(list)
+    for key, group in grouped.items():
+        strata[(key[2], key[3], key[-1])].append(group)
+    results = []
+    for (supervisor, model, condition), groups in sorted(strata.items()):
+        aggregates = {arm: aggregate([g[arm] for g in groups]) for arm in sorted(arms)}
+        base = aggregates[baseline]
+        for arm, total in aggregates.items():
+            total["relative_cloud_token_reduction_pct"] = (
+                100 * (1 - total["cloud_tokens_total"] / base["cloud_tokens_total"])
+                if base["cloud_tokens_total"] else None)
+            total["acceptance_delta"] = total["accepted"] - base["accepted"]
+            total["evidence_recall"] = (total["evidence_correct"] / total["evidence_total"]
+                                         if total["evidence_total"] else None)
+            total["baseline_pass_candidate_fail"] = sum(g[baseline]["accepted"] and not g[arm]["accepted"] for g in groups)
+            total["candidate_pass_baseline_fail"] = sum(g[arm]["accepted"] and not g[baseline]["accepted"] for g in groups)
+        results.append({"supervisor": supervisor, "model": model, "condition": condition,
+                        "pairs": len(groups), "arms": aggregates})
+    return {"baseline": baseline, "strata": results, "note": "Recorded token volume, not billing or quota estimates. Failed runs included."}
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("jsonl", type=Path)
+    p.add_argument("--baseline", default="baseline")
+    args = p.parse_args()
+    try:
+        rows = [json.loads(line) for line in args.jsonl.read_text().splitlines() if line.strip()]
+        print(json.dumps(evaluate(rows, args.baseline), indent=2, allow_nan=False))
+        return 0
+    except (ValueError, OSError, TypeError, KeyError) as exc:
+        print("INVALID:", exc, file=sys.stderr)
+        return 1
+
+if __name__ == "__main__":
+    sys.exit(main())

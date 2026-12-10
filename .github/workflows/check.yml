@@ -8,6 +8,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 -m unittest discover -s tests -v
-      - run: python3 -m py_compile scripts/hos
+      - run: python3 -m py_compile scripts/hos scripts/hos-gateway scripts/hos-context scripts/hos-context-eval
       - run: for script in scripts/install.sh scripts/gpu-server scripts/npu-server; do bash -n "$script" || exit; done
       - run: python3 -m json.tool config/opencode.json >/dev/null

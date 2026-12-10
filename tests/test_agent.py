@@ -39,6 +39,8 @@ class Agent(unittest.TestCase):
         cfg = json.loads(seen["kw"]["env"]["OPENCODE_CONFIG_CONTENT"])
         self.assertEqual(cfg["model"], "hos-gpu/worker")
         self.assertEqual(cfg["default_agent"], "hos-implementer")
+        self.assertEqual(cfg["agents"]["hos-implementer"]["steps"], 200)
+        self.assertEqual(cfg["providers"]["hos-gpu"]["models"]["worker"]["limit"]["context"], 131072)
         self.assertEqual(cfg["providers"]["hos-gpu"]["settings"]["baseURL"], "http://127.0.0.1:18090/v1")
         self.assertEqual(seen["kw"]["env"]["HIP_VISIBLE_DEVICES"], "-1")
         self.assertEqual(hos.load_record("impl-1")["state"], "done")
@@ -47,6 +49,7 @@ class Agent(unittest.TestCase):
         seen = self.run_agent(role="explorer", name="exp-1")
         cfg = json.loads(seen["kw"]["env"]["OPENCODE_CONFIG_CONTENT"])
         self.assertEqual(cfg["model"], "hos-npu/quality")
+        self.assertNotIn("agents", cfg)
         self.assertEqual(cfg["providers"]["hos-npu"]["settings"]["baseURL"], "http://127.0.0.1:18091/v1")
 
     def test_cloud_keys_removed(self):

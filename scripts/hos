@@ -5,6 +5,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -41,6 +42,18 @@ MODEL_ROOTS = ("gufo", "flm")
 # below a floor. Defaults come from TUNING.md measurements (GPU Qwen4 at 128K 32.3 GiB; NPU unit cgroup memory).
 DEFAULT_FOOTPRINT_GIB = {"gpu": 34.0, "light": 7.5, "balanced": 20.0, "fast": 21.0, "quality": 44.0}
 DEFAULT_MEM_FLOOR_GIB = 16.0
+# Context, base model/state planning floor (GiB), max output, recent retained tokens, header timeout (ms),
+# explicit default host RAM checkpoint budget (GiB; None preserves the measured 128K baseline).
+GPU_CONTEXT_PROFILES = {
+    131072: (34.0, 8192, 16000, 600000, None),
+    262144: (40.0, 16384, 24000, 600000, 8),
+    524288: (48.0, 16384, 32000, 900000, 12),
+    1048576: (64.0, 32768, 48000, 1200000, 24),
+}
+GPU_STEPS = {"implementer": 200, "tester": 160, "reviewer": 160, "explorer": 100,
+             "triage": 80, "documenter": 80, "light-editor": 60}
+PR_READ_KINDS = ("metadata", "files", "diff", "checks")
+REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
 # Workers may run python/pytest; hide accelerators from their processes so that cannot touch the GPU.
 # The model servers are separate systemd units and are unaffected. Not a sandbox (/dev/kfd stays readable).
 HIDE_ACCELERATORS = {"HIP_VISIBLE_DEVICES": "-1", "ROCR_VISIBLE_DEVICES": "-1", "CUDA_VISIBLE_DEVICES": "-1",
@@ -87,6 +100,11 @@ def local_env():
         if key.endswith("_API_KEY") or key in {"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"}:
             env.pop(key, None)
     env.update(HIDE_ACCELERATORS)
+    # Ordinary local CPU builds should use already installed/cached dependencies. These are conventions,
+    # not a network sandbox; explicit HOS offload commands still use their remote environment.
+    env.update({"GIT_PAGER": "cat", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
+                "CARGO_NET_OFFLINE": "true", "PIP_NO_INDEX": "1", "UV_OFFLINE": "1",
+                "npm_config_offline": "true"})
     return env
 
 def unit(backend):
@@ -158,12 +176,16 @@ def run_child(argv, cwd=None, timeout=None, stdout=None, env=None, fds=(), stdin
 def git(root, *args):
     return sp.check_output(["git", "-C", str(root), *args], text=True, timeout=30).strip()
 
-def make_worktree(repo, task):
+def make_worktree(repo, task, ref="HEAD"):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,62}", task):
         raise ValueError("Use an alphanumeric task ID with optional hyphens.")
     root = Path(git(Path(repo).resolve(), "rev-parse", "--show-toplevel"))
     target = root.parent / (root.name + "-hos-" + task)
-    sp.run(["git", "-C", str(root), "worktree", "add", "-b", "hos/" + task, str(target), "HEAD"], check=True)
+    if not ref or ref.startswith("-"):
+        raise ValueError("Provide a local commit/ref, not a Git option")
+    sha = git(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+    sp.run(["git", "-C", str(root), "worktree", "add", "-b", "hos/" + task, str(target), sha], check=True)
+    print("worktree HEAD=" + sha, file=sys.stderr)
     print(target)
 
 def worker_locks(stack, backend, role):
@@ -191,10 +213,121 @@ def mem_available_gib():
 def mem_floor_gib(env):
     return float(env.get("HOS_MEM_FLOOR_GIB") or DEFAULT_MEM_FLOOR_GIB)
 
+def gpu_context(env):
+    raw = env.get("HOS_GPU_CONTEXT") or "131072"
+    if raw not in {str(n) for n in GPU_CONTEXT_PROFILES}:
+        raise ValueError("HOS_GPU_CONTEXT must be 131072, 262144, 524288 or 1048576")
+    return int(raw)
+
+def gpu_cache_ram_gib(env):
+    raw = env.get("HOS_GPU_CACHE_RAM_GIB")
+    if raw is None or raw == "":
+        return GPU_CONTEXT_PROFILES[gpu_context(env)][4]
+    if not re.fullmatch(r"[0-9]{1,3}", raw) or int(raw) > 64:
+        raise ValueError("HOS_GPU_CACHE_RAM_GIB must be 0..64 (0 disables RAM checkpoints)")
+    return int(raw)
+
+def gpu_cache_disk_gib(env):
+    raw = env.get("HOS_GPU_CACHE_DISK_GIB") or "0"
+    if not re.fullmatch(r"[0-9]{1,4}", raw) or int(raw) > 1024:
+        raise ValueError("HOS_GPU_CACHE_DISK_GIB must be 0..1024")
+    return int(raw)
+
+def gpu_step_limits(env):
+    steps = dict(GPU_STEPS)
+    seen = set()
+    for item in (env.get("HOS_GPU_STEPS") or "").split():
+        role, sep, count = item.partition("=")
+        if not sep or role not in steps or role in seen or not count.isdecimal() or not 1 <= int(count) <= 1000:
+            raise ValueError("HOS_GPU_STEPS: use distinct role=1..1000 entries")
+        seen.add(role)
+        steps[role] = int(count)
+    return steps
+
+def approved_pr_repos(env):
+    values = [x.strip() for x in (env.get("HOS_GH_READ_REPOS") or "").split(",") if x.strip()]
+    if any(not REPO_RE.fullmatch(x) or any(p in (".", "..") for p in x.split("/")) for x in values):
+        raise ValueError("HOS_GH_READ_REPOS: comma-separated GitHub owner/repo names")
+    return sorted(set(values))
+
+def pr_read(args):
+    """Fixed read-only GitHub CLI calls. No arbitrary flags, URLs, checkout, or API mutations."""
+    if args.repository not in approved_pr_repos(host_env()):
+        raise ValueError("Repository not approved in HOS_GH_READ_REPOS")
+    if type(args.number) is not int or args.number < 1:
+        raise ValueError("PR number must be positive")
+    number, repo = str(args.number), args.repository
+    prefix = ["gh", "pr"]
+    if args.kind == "metadata":
+        command = prefix + ["view", number, "--repo", repo, "--json",
+                            "number,title,state,url,baseRefName,baseRefOid,headRefName,headRefOid,mergeable,files"]
+    elif args.kind in ("diff", "files"):
+        command = prefix + ["diff", number, "--repo", repo, "--color", "never"]
+        if args.kind == "files":
+            command.append("--name-only")
+    elif args.kind == "checks":
+        command = prefix + ["checks", number, "--repo", repo]
+    else:
+        raise ValueError("Invalid PR read kind")
+    env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_PAGER="cat", GH_NO_UPDATE_NOTIFIER="1",
+               GH_NO_EXTENSION_UPDATE_NOTIFIER="1", NO_COLOR="1")
+    return sp.run(command, env=env, timeout=120, check=False).returncode
+
+def gpu_pr_rules(env):
+    rules = []
+    for repo in approved_pr_repos(env):
+        for kind in PR_READ_KINDS:
+            prefix = f"hos pr-read {repo} "
+            pattern = prefix + "* " + kind
+            rules.append({"action": "shell", "resource": pattern, "effect": "allow"})
+            # The CLI validates the PR number and kind independently of the shell allowlist.
+            for bad in (">", "<", "$(", "`", ";", "&", "|", "\\n"):
+                rules.append({"action": "shell", "resource": prefix + "*" + bad + "*", "effect": "deny"})
+    return rules
+
+def local_opencode_config(backend, role, model, gateway=False, env=None):
+    """Backend-specific V2 overlay. Keep base role policies/permissions and existing MCP configuration."""
+    settings = host_env() if env is None else env
+    port = (18090 if backend == "gpu" else 18091) if gateway else PORTS[backend]
+    provider = {"settings": {"baseURL": f"http://127.0.0.1:{port}/v1"}}
+    cfg = {"model": model, "default_agent": "hos-" + role,
+           "providers": {"hos-" + backend: provider}}
+    if backend != "gpu":
+        return cfg
+    context = gpu_context(settings)
+    _, output, keep, headers, _ = GPU_CONTEXT_PROFILES[context]
+    # Check all profile values at launch, before inference.
+    gpu_cache_ram_gib(settings)
+    gpu_cache_disk_gib(settings)
+    provider["settings"].update({"headerTimeout": headers, "chunkTimeout": 900000})
+    provider["models"] = {"worker": {"limit": {"context": context, "input": context - output, "output": output}}}
+    rules = gpu_pr_rules(settings)
+    cfg["agents"] = {"hos-" + r: {"steps": count, **({"permissions": rules} if rules else {})}
+                     for r, count in gpu_step_limits(settings).items()}
+    cfg["compaction"] = {"auto": True, "background": False, "buffer": "15%", "keep": {"tokens": keep}}
+    cfg["tool_output"] = {"max_lines": 500, "max_bytes": 32000}
+    return cfg
+
+def gpu_profile(args=None):
+    env = host_env()
+    print(json.dumps({"context": gpu_context(env), "steps": gpu_step_limits(env),
+                      "cache_ram_gib": gpu_cache_ram_gib(env), "cache_disk_gib": gpu_cache_disk_gib(env),
+                      "gpu_footprint_gib": footprint_gib("gpu", env), "mem_floor_gib": mem_floor_gib(env),
+                      "approved_pr_repos": approved_pr_repos(env),
+                      "opencode": local_opencode_config("gpu", "implementer", "hos-gpu/worker", True, env)},
+                     indent=2))
+
 def footprint_gib(key, env):
     """Expected resident GiB of the GPU model (key "gpu") or an NPU profile (host.env may override)."""
     if key == "gpu":
-        return float(env.get("HOS_GPU_FOOTPRINT_GIB") or DEFAULT_FOOTPRINT_GIB["gpu"])
+        base = GPU_CONTEXT_PROFILES[gpu_context(env)][0]
+        cache = gpu_cache_ram_gib(env)
+        # Explicit RAM cache budget is additional; the old 128K automatic budget stays the measured baseline.
+        lower = base + (cache or 0)
+        override = float(env.get("HOS_GPU_FOOTPRINT_GIB") or lower)
+        if not math.isfinite(override) or override <= 0:
+            raise ValueError("HOS_GPU_FOOTPRINT_GIB must be a positive finite number")
+        return max(lower, override)
     custom = dict(item.split("=", 1) for item in env.get("HOS_NPU_FOOTPRINT_GIB", "").split() if "=" in item)
     return float(custom.get(key) or DEFAULT_FOOTPRINT_GIB[key])
 
@@ -264,6 +397,8 @@ def worker(args, track=None):
             # Explicit model, standalone runner; no --auto or cloud retry.
             # Remove common API keys, but this is not a network sandbox.
             env = local_env()
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(
+                backend, args.role, f"hos-{backend}/{model_name}"))
             lead = ("Continue your previous session. The supervisor sends this update; it supersedes conflicting "
                     "earlier instructions. Return a short evidence report.\n\n" if resume else
                     "Execute the bounded task below; return a short evidence report. ")
@@ -326,7 +461,7 @@ def chat(args):
             gate.close()
             env = local_env()
             # The TUI has no --model/--agent flags; a config document passed in the environment selects both.
-            env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"model": model, "default_agent": "hos-" + args.role})
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(backend, args.role, model))
             child = sp.Popen([cli, "--standalone", str(root)], env=env, pass_fds=tuple(fds))
             # Registered like a worker so a supervisor can see it (hos agents) and end it (hos cancel chat-gpu).
             save_record({"name": name, "role": args.role, "backend": backend, "worktree": str(root), "state": "running",
@@ -484,9 +619,7 @@ def agent(args):
         profile = args.npu_profile or DEFAULT_NPU_PROFILE
         model = f"hos-{backend}/" + ("worker" if backend == "gpu" else profile)
         env = local_env()
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
-            "model": model, "default_agent": "hos-" + role,
-            "providers": {f"hos-{backend}": {"settings": {"baseURL": f"http://127.0.0.1:{GATEWAY_PORTS[backend]}/v1"}}}})
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(backend, role, model, gateway=True))
         print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)
         child = sp.Popen([cli, "--standalone", str(root)], env=env, cwd=root)
         stop_status = threading.Event()
@@ -1446,7 +1579,10 @@ def main():
     subs.add_parser("doctor")
     subs.add_parser("status")
     w = subs.add_parser("worktree")
-    w.add_argument("repo"); w.add_argument("task")
+    w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
+    subs.add_parser("gpu-profile", help="Show effective GPU context, steps, cache and memory admission")
+    pr = subs.add_parser("pr-read", help="Read an approved GitHub PR with fixed read-only gh commands")
+    pr.add_argument("repository"); pr.add_argument("number", type=int); pr.add_argument("kind", choices=PR_READ_KINDS)
     w = subs.add_parser("worker")
     w.add_argument("--backend",choices=("gpu","npu","auto"),default="gpu")
     w.add_argument("--role",choices=ROLES,required=True)
@@ -1524,7 +1660,9 @@ def main():
         if args.cmd in {"worker", "assign"} and not 1 <= args.timeout <= 1800:
             raise ValueError("Worker timeout must be between 1 and 1800 seconds.")
         if args.cmd in {"doctor","status"}: doctor()
-        elif args.cmd == "worktree": make_worktree(args.repo,args.task)
+        elif args.cmd == "worktree": make_worktree(args.repo,args.task,args.ref)
+        elif args.cmd == "gpu-profile": gpu_profile(args)
+        elif args.cmd == "pr-read": return pr_read(args)
         elif args.cmd == "worker": return worker(args)
         elif args.cmd == "assign": assign(args)
         elif args.cmd == "agents": agents(args)

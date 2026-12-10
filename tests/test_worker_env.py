@@ -44,6 +44,11 @@ class WorkerEnv(unittest.TestCase):
         for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
             self.assertEqual(env[key], "-1", key)
         self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+        import json
+        cfg = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(cfg["agents"]["hos-implementer"]["steps"], 200)
+        self.assertEqual(cfg["providers"]["hos-gpu"]["settings"]["baseURL"], "http://127.0.0.1:18080/v1")
 
 if __name__ == "__main__":
     unittest.main()

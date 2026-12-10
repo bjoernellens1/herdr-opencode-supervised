@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Mirror background work into hc terminals so the owner sees every task in one place (the hc app/picker).
 
-Sources: Claude Code subagents and background shells (task .output files), agy ACP workers and
+Sources: Claude Code subagents and background shells (task .output files), Codex subagents (rollout files
+marked thread_source=subagent), agy ACP workers and
 detached systemd user units matching HOS_MIRROR_UNITS. HOS assignments are hc terminals already.
 Each task gets a read-only follower terminal `bg-...`, nested under HOS_MIRROR_PARENT when that
 terminal is live; it closes HOS_MIRROR_GRACE_S (default 120 s) after its task ends; shell tasks shorter than
@@ -16,6 +17,7 @@ PARENT = ENV.get("HOS_MIRROR_PARENT", "supervisor")
 SPACE_DIR = os.path.expanduser(ENV.get("HOS_MIRROR_SPACE_DIR") or "~")  # the app groups terminals by folder
 UNITS = (ENV.get("HOS_MIRROR_UNITS") or "").split()
 CLAUDE_TASKS = ENV.get("HOS_MIRROR_CLAUDE_TASKS", f"/tmp/claude-{os.getuid()}/*/*/tasks/*.output")
+CODEX_SESSIONS = os.path.expanduser(ENV.get("HOS_MIRROR_CODEX_SESSIONS", "~/.codex/sessions/*/*/*/rollout-*.jsonl"))
 ACP_RUNS = Path(os.path.expanduser(ENV.get("HOS_MIRROR_ACP_RUNS", "~/.local/share/agy-acp-bridge/runs")))
 GRACE_S = int(ENV.get("HOS_MIRROR_GRACE_S", "120"))
 MIN_SHELL_S = int(ENV.get("HOS_MIRROR_MIN_SHELL_S", "60"))  # short shell tasks are not worth a terminal
@@ -41,6 +43,24 @@ def claude_sources(now):
             out[f"claude:{tid}"] = (agent_label(real, tid), f"{HERE}/hos-transcript-follow {shlex.quote(real)}")
         elif not real.endswith(".jsonl") and age < 120 and os.path.getsize(real) > 0:
             out[f"claude-sh:{tid}"] = (f"claude shell {tid[:7]}", f"tail -n 40 -F {shlex.quote(real)}")
+    return out
+
+def codex_sources(now):
+    """Active Codex subagents: rollout files whose session_meta has thread_source == "subagent" and that were
+    written to within the last 5 minutes. Only recently modified files are opened."""
+    out = {}
+    for f in glob.glob(CODEX_SESSIONS):
+        try:
+            if now - os.path.getmtime(f) >= 300:
+                continue
+            with open(f, errors="replace") as fh:
+                meta = (json.loads(fh.readline()) or {}).get("payload") or {}
+        except (OSError, ValueError):
+            continue
+        if meta.get("thread_source") != "subagent":
+            continue
+        who = " ".join(x for x in (meta.get("agent_nickname"), meta.get("agent_role")) if x) or str(meta.get("id", ""))[:7]
+        out[f"codex:{meta.get('id') or Path(f).stem}"] = (f"codex {who}", f"{HERE}/hos-transcript-follow {shlex.quote(f)}")
     return out
 
 def agent_label(path, tid):
@@ -99,7 +119,7 @@ def tick(state, now):
     live = live_terminals()
     if live is None:
         return
-    src = {**claude_sources(now), **unit_sources()}
+    src = {**claude_sources(now), **codex_sources(now), **unit_sources()}
     for k in src:
         state["seen"][k] = now
     terms = state["terms"]

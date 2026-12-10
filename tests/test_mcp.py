@@ -1,0 +1,62 @@
+import json, os, stat, subprocess, sys, tempfile, unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+class Mcp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        log = Path(self.tmp.name) / "calls.log"
+        fake = Path(self.tmp.name) / "hc"
+        fake.write_text(f"#!/bin/sh\necho \"$@\" >> {log}\necho ok-$1\n")
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        self.log = log
+        self.env = dict(os.environ, HOS_HC=str(fake), HC_TERMINAL_ID="t3")
+
+    def rpc(self, *msgs):
+        data = "".join(json.dumps(m) + "\n" for m in msgs)
+        out = subprocess.run([sys.executable, str(SCRIPTS / "hos-mcp")], input=data, capture_output=True, text=True,
+                             env=self.env, timeout=30).stdout
+        return [json.loads(line) for line in out.splitlines()]
+
+    def call(self, tool, **args):
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+        res = self.rpc(init, {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                       {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": args}})
+        self.assertEqual(len(res), 2)  # the notification gets no reply
+        return res[1]["result"]
+
+    def test_lists_tools(self):
+        res = self.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[0]["result"]["tools"]
+        names = {t["name"] for t in res}
+        self.assertEqual(names, {"hos_agents", "hos_spawn", "hos_send", "hos_wait", "hos_read", "hos_cancel", "hos_resources"})
+        spawn = next(t for t in res if t["name"] == "hos_spawn")
+        self.assertEqual(spawn["inputSchema"]["required"], ["role", "name", "task"])
+
+    def test_spawn_uses_template_and_reports_to_parent(self):
+        r = self.call("hos_spawn", role="implementer", name="impl", task="do it", cwd="/wt")
+        self.assertFalse(r["isError"])
+        argv = self.log.read_text().split()
+        self.assertEqual(argv[:6], ["run", "--bg", "--name", "impl", "--cwd", "/wt"])
+        self.assertIn("implementer", argv)
+        self.assertIn("hc send t3", self.log.read_text())
+
+    def test_send_and_validation(self):
+        self.assertFalse(self.call("hos_send", name="impl", text="hi")["isError"])
+        self.assertIn("send impl hi", self.log.read_text())
+        self.assertTrue(self.call("hos_send", name="Bad Name", text="x")["isError"])
+        self.assertTrue(self.call("hos_spawn", role="root", name="x", task="t")["isError"])
+        self.assertTrue(self.call("hos_spawn", role="tester", name="x", task=" ")["isError"])
+
+    def test_cancel_interrupt_vs_kill(self):
+        self.call("hos_cancel", name="impl", interrupt_only=True)
+        self.call("hos_cancel", name="impl")
+        lines = self.log.read_text().splitlines()
+        self.assertEqual([l.split()[0] for l in lines], ["interrupt", "kill"])
+
+    def test_unknown_method_errors(self):
+        r = self.rpc({"jsonrpc": "2.0", "id": 9, "method": "nope"})[0]
+        self.assertEqual(r["error"]["code"], -32601)
+
+if __name__ == "__main__":
+    unittest.main()

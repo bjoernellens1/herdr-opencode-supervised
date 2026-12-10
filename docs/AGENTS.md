@@ -33,9 +33,22 @@ A second writer in the same directory is refused (`hos` takes a per-worktree loc
 
 While `hos agent` runs in a terminal it reports OSC 7501 `working`/`idle` (app=hos) from the gateway's `/hos/status`, and `clear` on exit. This is **lane-level**: two agents sharing a lane see each other's activity. Permission prompts (`blocked`) are not reported yet.
 
+## MCP tools for supervisors
+
+`hos mcp` is a stdio MCP server (thin layer over `hc`): `hos_agents`, `hos_spawn` (template role + task, reports back to the calling terminal), `hos_send`, `hos_wait`, `hos_read`, `hos_cancel`, `hos_resources`.
+
+```sh
+claude mcp add --scope user hos -- hos mcp
+codex mcp add hos -- hos mcp
+```
+
+## Measuring savings
+
+The gateway appends one line per request (backend, seconds, prompt/completion/cached tokens when the model server reports usage) to `~/.local/state/hos/metrics.jsonl`; `hos stats [--json]` summarises it. Cloud-token savings are the local tokens a supervisor did not have to produce; compare with the supervisor's own usage report.
+
 ## Not done / unverified
 
-- MCP adapter (`hos mcp`) and an ACP gateway are not implemented.
+- An ACP gateway is not implemented (it needs the shared OpenCode V2 server API, which was not exercised here).
 - Discovery of Claude/Codex native subagents beyond the existing `hos-mirror` is not implemented.
 - `hos chat` still holds its lease for its whole lifetime; use `hos agent` for idle-friendly sessions.
 - The provider override in `OPENCODE_CONFIG_CONTENT` (baseURL → gateway) assumes OpenCode deep-merges provider settings; verify on a machine with the models installed.

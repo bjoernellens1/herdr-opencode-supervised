@@ -1,0 +1,115 @@
+{
+ "context": 131072,
+ "disk_gib": 0,
+ "ram_gib": null,
+ "runs": [
+  {
+   "target_fill": 8000,
+   "needle": "amber-falcon",
+   "cold": {
+    "text": "amber-falcon",
+    "ttft_s": 3.5012965202331543,
+    "total_s": 3.649080276489258,
+    "prompt_tokens": 8121,
+    "completion_tokens": 3,
+    "cached_tokens": 0,
+    "decode_tps": 20.299930628377833,
+    "prefill_tps": 2319.4265190253627
+   },
+   "cold_correct": true,
+   "warm": {
+    "text": "amber-falcon",
+    "ttft_s": 1.300100326538086,
+    "total_s": 1.4046571254730225,
+    "prompt_tokens": 8126,
+    "completion_tokens": 3,
+    "cached_tokens": 6144,
+    "decode_tps": 28.692538702020098,
+    "prefill_tps": 1524.4977326308963
+   },
+   "warm_correct": true
+  },
+  {
+   "target_fill": 32000,
+   "needle": "amber-falcon",
+   "cold": {
+    "text": "amber-falcon",
+    "ttft_s": 10.801957845687866,
+    "total_s": 10.852860927581787,
+    "prompt_tokens": 28260,
+    "completion_tokens": 3,
+    "cached_tokens": 0,
+    "decode_tps": 58.93552783801633,
+    "prefill_tps": 2616.192398055078
+   },
+   "cold_correct": true,
+   "warm": {
+    "text": "amber-falcon",
+    "ttft_s": 1.164839267730713,
+    "total_s": 1.1998636722564697,
+    "prompt_tokens": 28265,
+    "completion_tokens": 3,
+    "cached_tokens": 26624,
+    "decode_tps": 85.65456117301893,
+    "prefill_tps": 1408.7780567330306
+   },
+   "warm_correct": true
+  },
+  {
+   "target_fill": 64000,
+   "needle": "amber-falcon",
+   "cold": {
+    "text": "amber-falcon",
+    "ttft_s": 19.778542280197144,
+    "total_s": 19.827198266983032,
+    "prompt_tokens": 55866,
+    "completion_tokens": 3,
+    "cached_tokens": 0,
+    "decode_tps": 61.65736630112016,
+    "prefill_tps": 2824.576210347649
+   },
+   "cold_correct": true,
+   "warm": {
+    "text": "amber-falcon",
+    "ttft_s": 0.3077847957611084,
+    "total_s": 0.3416450023651123,
+    "prompt_tokens": 55871,
+    "completion_tokens": 3,
+    "cached_tokens": 55296,
+    "decode_tps": 88.59957752429236,
+    "prefill_tps": 1868.1884482893513
+   },
+   "warm_correct": true
+  },
+  {
+   "target_fill": 120000,
+   "needle": "amber-falcon",
+   "cold": {
+    "text": "amber-falcon",
+    "ttft_s": 34.14485049247742,
+    "total_s": 34.195082664489746,
+    "prompt_tokens": 102924,
+    "completion_tokens": 3,
+    "cached_tokens": 0,
+    "decode_tps": 59.72268129802695,
+    "prefill_tps": 3014.334475492156
+   },
+   "cold_correct": true,
+   "warm": {
+    "text": "amber-falcon",
+    "ttft_s": 0.3215219974517822,
+    "total_s": 0.3564894199371338,
+    "prompt_tokens": 102929,
+    "completion_tokens": 3,
+    "cached_tokens": 102400,
+    "decode_tps": 85.79414171166748,
+    "prefill_tps": 1645.2995570834394
+   },
+   "warm_correct": true
+  }
+ ],
+ "load_s": 8.0,
+ "gtt_after_load_gib": 31.01,
+ "peak_gtt_gib": 35.19,
+ "max_mem_avail_drop_gib": 40.12
+}

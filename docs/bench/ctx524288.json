@@ -1,0 +1,140 @@
+{
+ "context": 524288,
+ "disk_gib": 64,
+ "ram_gib": null,
+ "runs": [
+  {
+   "decode_at_depth_tps": 107.72788378080857,
+   "decode_tokens": 300,
+   "decode_cached": 28232,
+   "target_fill": 32000,
+   "needle": "amber-falcon",
+   "cold": {
+    "text": "amber-falcon",
+    "ttft_s": 12.036219120025635,
+    "total_s": 12.099148988723755,
+    "prompt_tokens": 28260,
+    "completion_tokens": 3,
+    "cached_tokens": 0,
+    "decode_tps": 47.67211599298344,
+    "prefill_tps": 2347.9133869357315
+   },
+   "cold_correct": true,
+   "warm": {
+    "text": "amber-falcon",
+    "ttft_s": 0.6309056282043457,
+    "total_s": 0.6661851406097412,
+    "prompt_tokens": 28265,
+    "completion_tokens": 3,
+    "cached_tokens": 26624,
+    "decode_tps": 85.0351888520203,
+    "prefill_tps": 2601.022921083361
+   },
+   "warm_correct": true
+  },
+  {
+   "decode_at_depth_tps": 111.16482343328107,
+   "decode_tokens": 300,
+   "decode_cached": 110000,
+   "target_fill": 128000,
+   "needle": "amber-falcon",
+   "cold": {
+    "text": "amber-falcon",
+    "ttft_s": 37.36742854118347,
+    "total_s": 37.41878867149353,
+    "prompt_tokens": 110031,
+    "completion_tokens": 3,
+    "cached_tokens": 0,
+    "decode_tps": 58.4110667533191,
+    "prefill_tps": 2944.5697575558993
+   },
+   "cold_correct": true,
+   "warm": {
+    "text": "amber-falcon",
+    "ttft_s": 0.6675472259521484,
+    "total_s": 0.706444263458252,
+    "prompt_tokens": 110036,
+    "completion_tokens": 3,
+    "cached_tokens": 108544,
+    "decode_tps": 77.12669633334559,
+    "prefill_tps": 2235.047861777723
+   },
+   "warm_correct": true
+  },
+  {
+   "decode_at_depth_tps": 170.40032371277317,
+   "decode_tokens": 300,
+   "decode_cached": 226892,
+   "target_fill": 256000,
+   "needle": "amber-falcon",
+   "cold": {
+    "text": "amber-falcon",
+    "ttft_s": 82.22084379196167,
+    "total_s": 82.2741768360138,
+    "prompt_tokens": 226918,
+    "completion_tokens": 3,
+    "cached_tokens": 0,
+    "decode_tps": 56.25030510293033,
+    "prefill_tps": 2759.859781713705
+   },
+   "cold_correct": true,
+   "warm": {
+    "text": "amber-falcon",
+    "ttft_s": 0.9548461437225342,
+    "total_s": 1.0031044483184814,
+    "prompt_tokens": 226923,
+    "completion_tokens": 3,
+    "cached_tokens": 225280,
+    "decode_tps": 62.16546613309619,
+    "prefill_tps": 1720.6960627129415
+   },
+   "warm_correct": true
+  },
+  {
+   "decode_at_depth_tps": 164.32477949596878,
+   "decode_tokens": 300,
+   "decode_cached": 354076,
+   "target_fill": 400000,
+   "needle": "amber-falcon",
+   "cold": {
+    "text": "amber-falcon",
+    "ttft_s": 135.81658220291138,
+    "total_s": 135.89248752593994,
+    "prompt_tokens": 354107,
+    "completion_tokens": 3,
+    "cached_tokens": 0,
+    "decode_tps": 39.522919873103625,
+    "prefill_tps": 2607.2442278878766
+   },
+   "cold_correct": true,
+   "warm": {
+    "text": "amber-falcon",
+    "ttft_s": 1.215865135192871,
+    "total_s": 1.2737135887145996,
+    "prompt_tokens": 354112,
+    "completion_tokens": 3,
+    "cached_tokens": 352256,
+    "decode_tps": 51.85964044610401,
+    "prefill_tps": 1526.4850897345495
+   },
+   "warm_correct": true
+  }
+ ],
+ "load_s": 22.0,
+ "gtt_after_load_gib": 30.11,
+ "gtt_after_stop_gib": 0.0,
+ "reload_s": 29.060294151306152,
+ "after_restart": {
+  "text": "The deploy passphrase for item 828a1f is **amber-falcon**.",
+  "ttft_s": 58.30504775047302,
+  "total_s": 58.72512078285217,
+  "prompt_tokens": 354107,
+  "completion_tokens": 18,
+  "cached_tokens": 264192,
+  "decode_tps": 42.849691869183175,
+  "prefill_tps": 1542.147780837218
+ },
+ "after_restart_correct": true,
+ "peak_gtt_gib": 41.84,
+ "max_mem_avail_drop_gib": 60.09
+}

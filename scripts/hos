@@ -309,6 +309,50 @@ def gpu_pr_rules(env):
                 rules.append({"action": "shell", "resource": prefix + "*" + bad + "*", "effect": "deny"})
     return rules
 
+def load_base_permissions(role):
+    """Load base permission rules for a role from the canonical configuration.
+    
+    Returns the complete permission array for hos-{role}, or raises ValueError if
+    the configuration is missing or malformed. This ensures we can properly extend
+    rather than replace permissions when adding GPU-specific rules.
+    """
+    import json
+    
+    # Try repository config first (for development/testing)
+    repo_config = Path(__file__).resolve().parents[1] / "config/opencode.json"
+    if repo_config.is_file():
+        try:
+            with open(repo_config) as f:
+                cfg = json.load(f)
+            agent_key = f"hos-{role}"
+            if agent_key in cfg.get("agents", {}):
+                perms = cfg["agents"][agent_key].get("permissions")
+                if isinstance(perms, list):
+                    return perms
+        except (json.JSONDecodeError, KeyError, IOError):
+            pass
+    
+    # Fall back to installed config
+    installed_config = CONFIG / "opencode-v2/opencode/opencode.json"
+    if installed_config.is_file():
+        try:
+            with open(installed_config) as f:
+                cfg = json.load(f)
+            agent_key = f"hos-{role}"
+            if agent_key in cfg.get("agents", {}):
+                perms = cfg["agents"][agent_key].get("permissions")
+                if isinstance(perms, list):
+                    return perms
+        except (json.JSONDecodeError, KeyError, IOError):
+            pass
+    
+    # Fail closed if we cannot determine base permissions
+    raise ValueError(
+        f"Cannot load base permissions for role '{role}'. "
+        "Neither repository nor installed OpenCode configuration contains valid permissions. "
+        "This is required to safely extend permissions without replacement."
+    )
+
 def local_opencode_config(backend, role, model, gateway=False, env=None, effort_override=None):
     """Backend-specific V2 overlay. Keep base role policies/permissions and existing MCP configuration."""
     settings = host_env() if env is None else env
@@ -340,9 +384,30 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
             "body": {"reasoning_effort": effort}
         }
     }
-    rules = gpu_pr_rules(settings)
-    cfg["agents"] = {"hos-" + r: {"steps": count, **({"permissions": rules} if rules else {})}
-                     for r, count in gpu_step_limits(settings).items()}
+    
+    # Load base permissions and extend with GPU-specific PR rules (if any)
+    pr_rules = gpu_pr_rules(settings)
+    
+    agents_cfg = {}
+    for r, count in gpu_step_limits(settings).items():
+        if r == role and pr_rules:
+            # This is the target role and we have PR rules to add
+            try:
+                base_perms = load_base_permissions(r)
+                # Append PR rules to base permissions (preserving order and deny semantics)
+                merged_perms = base_perms + pr_rules
+                agents_cfg[f"hos-{r}"] = {"steps": count, "permissions": merged_perms}
+            except ValueError as e:
+                # Fail closed: cannot safely configure agent without base permissions
+                raise RuntimeError(
+                    f"Cannot configure GPU agent for role '{r}' with PR inspection enabled. "
+                    f"{e} Refusing to launch with incomplete permission configuration."
+                ) from e
+        else:
+            # Either not the target role, or no PR rules - use simple config
+            agents_cfg[f"hos-{r}"] = {"steps": count}
+    
+    cfg["agents"] = agents_cfg
     cfg["compaction"] = {"auto": True, "background": False, "buffer": "15%", "keep": {"tokens": keep}}
     cfg["tool_output"] = {"max_lines": 500, "max_bytes": 32000}
     return cfg

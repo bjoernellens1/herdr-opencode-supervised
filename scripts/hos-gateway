@@ -18,6 +18,7 @@ import threading
 import time
 
 HERE = Path(__file__).resolve().parent
+OBSERVER_PREFIX = "/observer"
 GATEWAY_PORTS = {"gpu": 18090, "npu": 18091}  # model servers stay on hos.PORTS (18080 / 18081)
 
 def load_hos():
@@ -42,6 +43,7 @@ class Lane:
         self.profile = None        # NPU profile currently loaded
         self.active = 0
         self.last = clock()
+        self.observer_profile = None  # disabled unless explicitly enabled by the operator
 
     @property
     def held(self):
@@ -61,11 +63,34 @@ class Lane:
                 return name
         return self.default_profile()
 
+    def observer_model(self):
+        if self.backend != "npu" or self.observer_profile is None:
+            raise Unavailable("background memory observer disabled", retry=60)
+        return self.hos.NPU_PROFILES[self.observer_profile]
+
+    def reserve_observer(self, stack, model_id):
+        """One low-priority request, using the existing agent-slot lock, not a second scheduler."""
+        expected = self.observer_model()
+        if model_id != expected:
+            raise ValueError("observer must use the configured local model")
+        if (self.hos.CONFIG / "context-observer.paused").exists() or self.preempt_flag().exists():
+            raise Unavailable("background memory observer paused", retry=60)
+        try:
+            self.hos.acquire(stack, ["agent-npu"])
+        except self.hos.Busy as exc:
+            raise Unavailable("NPU agent slot occupied; defer memory observation", retry=60) from exc
+        with self.mutex:
+            if self.active or self.preempt_flag().exists():
+                raise Unavailable("NPU busy; defer memory observation", retry=60)
+
     def begin(self, model_id=None):
         """Called before proxying a request; loads the model if needed. Raises Unavailable."""
         hos = self.hos
         want = self.profile_for(model_id)
         with self.mutex:
+            # Refuse even a warm-model request once an experiment is draining this lane.
+            if self.preempt_flag().exists():
+                raise Unavailable("accelerator reserved for an experiment")
             if self.held and want != self.profile:
                 if self.active:
                     raise Unavailable(f"npu busy with profile {self.profile}", retry=10)
@@ -147,8 +172,8 @@ def extract_usage(body):
                     "cached_tokens": details.get("cached_tokens", 0) if isinstance(details, dict) else 0}
     return {}
 
-def record_metric(hos, backend, seconds, status, usage):
-    row = {"t": time.time(), "backend": backend, "seconds": round(seconds, 3), "status": status, **usage}
+def record_metric(hos, backend, seconds, status, usage, source="agent"):
+    row = {"t": time.time(), "backend": backend, "source": source, "seconds": round(seconds, 3), "status": status, **usage}
     try:
         hos.METRICS.parent.mkdir(parents=True, exist_ok=True)
         with hos.METRICS.open("a") as stream:
@@ -175,6 +200,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         lane = self.lane
+        if self.path.startswith(OBSERVER_PREFIX + "/"):
+            if self.path != OBSERVER_PREFIX + "/v1/models":
+                return self.reply(404, {"error": {"message": "unknown observer endpoint"}})
+            try:
+                tag = lane.observer_model()
+            except Unavailable as exc:
+                return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
+            return self.reply(200, {"object": "list", "data": [{"id": tag, "object": "model"}]})
         if self.path == "/hos/status":
             return self.reply(200, {"backend": lane.backend, "held": lane.held, "active": lane.active,
                                     "profile": lane.profile})
@@ -184,11 +217,35 @@ class Handler(BaseHTTPRequestHandler):
         self.proxy(None)
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        observer = self.path.startswith(OBSERVER_PREFIX + "/")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length < 0 or (observer and not 0 < length <= 524288):
+                raise ValueError("invalid observer request size")
+        except ValueError as exc:
+            self.close_connection = True
+            return self.reply(400, {"error": {"message": str(exc)}})
         data = self.rfile.read(length) if length else b""
-        self.proxy(data)
+        if not observer:
+            return self.proxy(data)
+        if self.path != OBSERVER_PREFIX + "/v1/chat/completions":
+            return self.reply(404, {"error": {"message": "unknown observer endpoint"}})
+        lane = self.lane
+        started = time.monotonic()
+        try:
+            payload = json.loads(data)
+            if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+                raise ValueError("observer requires a chat/completions request")
+            with contextlib.ExitStack() as slot:
+                lane.reserve_observer(slot, payload.get("model"))
+                return self.proxy(data, target="/v1/chat/completions", source="observer")
+        except ValueError as exc:
+            return self.reply(400, {"error": {"message": str(exc)}})
+        except Unavailable as exc:
+            record_metric(lane.hos, lane.backend, time.monotonic() - started, 503, {}, "observer")
+            return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
 
-    def proxy(self, data):
+    def proxy(self, data, target=None, source="agent"):
         lane = self.lane
         model_id = None
         if data:
@@ -197,13 +254,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             lane.begin(model_id)
         except Unavailable as exc:
+            if source == "observer":
+                record_metric(lane.hos, lane.backend, 0, 503, {}, source)
             return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
+        conn = None
         try:
             started = time.monotonic()
             tail = bytearray()
-            conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=3600)
+            conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=300 if source == "observer" else 3600)
             headers = {k: v for k, v in self.headers.items() if k.lower() not in {"host", "connection", "content-length"}}
-            conn.request(self.command, self.path, body=data, headers=headers)
+            conn.request(self.command, target or self.path, body=data, headers=headers)
             res = conn.getresponse()
             self.send_response(res.status)
             for key, value in res.getheaders():
@@ -219,14 +279,17 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             conn.close()
             if data:
-                record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status, extract_usage(bytes(tail)))
+                record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status, extract_usage(bytes(tail)), source)
         except OSError:
             self.close_connection = True
         finally:
+            if conn is not None:
+                conn.close()
             lane.end()
 
-def serve(hos, backend, ttl):
+def serve(hos, backend, ttl, observer_profile=None):
     lane = Lane(hos, backend, ttl)
+    lane.observer_profile = observer_profile if backend == "npu" else None
     handler = type("H_" + backend, (Handler,), {"lane": lane})
     server = ThreadingHTTPServer(("127.0.0.1", GATEWAY_PORTS[backend]), handler)
     server.daemon_threads = True
@@ -236,7 +299,16 @@ def serve(hos, backend, ttl):
 def main():
     hos = load_hos()
     ttl = float(hos.host_env().get("HOS_WARM_TTL") or os.environ.get("HOS_WARM_TTL") or 120)
-    lanes = [serve(hos, b, ttl) for b in ("gpu", "npu")]
+    env = hos.host_env()
+    profile = None
+    if env.get("HOS_CONTEXT_OBSERVER", "0") == "1":
+        candidate = env.get("HOS_CONTEXT_OBSERVER_PROFILE", "balanced")
+        if candidate not in ("balanced", "quality"):
+            print("hos-gateway: invalid observer profile; observer disabled", file=sys.stderr)
+        else:
+            profile = candidate
+    lanes = [serve(hos, b, ttl, observer_profile=profile) for b in ("gpu", "npu")]
+    print("hos-gateway: context observer " + (profile or "disabled"), flush=True)
     print(f"hos-gateway: gpu :{GATEWAY_PORTS['gpu']} npu :{GATEWAY_PORTS['npu']} warm ttl {ttl:.0f}s", flush=True)
     try:
         while True:

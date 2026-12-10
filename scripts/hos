@@ -68,6 +68,25 @@ def acquire(stack, names, wait=False):
         fds.append(fd)
     return fds
 
+def start_admission(stack):
+    """Serialize memory check -> model start -> readiness across GPU/NPU starters.
+    The accelerator leases are separate, so without this two starts can both pass check_memory
+    against the same free memory. Returns an ExitStack; close() it once the model is ready."""
+    gate = contextlib.ExitStack()
+    stack.enter_context(gate)  # released on any error path too; close() is idempotent
+    acquire(gate, ["model-start"], wait=True)
+    return gate
+
+def local_env():
+    """Environment for local-model agents: cloud credentials removed, accelerators hidden.
+    Not a network sandbox."""
+    env = dict(os.environ)
+    for key in list(env):
+        if key.endswith("_API_KEY") or key in {"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"}:
+            env.pop(key, None)
+    env.update(HIDE_ACCELERATORS)
+    return env
+
 def unit(backend):
     return "hos-" + backend + ".service"
 
@@ -215,6 +234,7 @@ def worker(args, track=None):
         cli = args.opencode or "opencode"
         print("OpenCode:", require_opencode_v2(cli), flush=True)
         print(f"backend={backend} role={args.role}", flush=True)
+        gate = start_admission(locks)
         stop(backend)  # each worker owns only its own accelerator; the other one keeps serving
         profile = getattr(args, "npu_profile", None) or DEFAULT_NPU_PROFILE
         check_memory(profile if backend == "npu" else "gpu", host_env())
@@ -232,14 +252,11 @@ def worker(args, track=None):
         try:
             ctl("start", unit(backend))
             ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
+            gate.close()
             track("running")
             # Explicit model, standalone runner; no --auto or cloud retry.
             # Remove common API keys, but this is not a network sandbox.
-            env = dict(os.environ)
-            for key in list(env):
-                if key.endswith("_API_KEY") or key in {"ANTHROPIC_AUTH_TOKEN","CLAUDE_CODE_OAUTH_TOKEN","OPENAI_API_KEY"}:
-                    env.pop(key, None)
-            env.update(HIDE_ACCELERATORS)
+            env = local_env()
             lead = ("Continue your previous session. The supervisor sends this update; it supersedes conflicting "
                     "earlier instructions. Return a short evidence report.\n\n" if resume else
                     "Execute the bounded task below; return a short evidence report. ")
@@ -283,6 +300,7 @@ def chat(args):
         backend, fds = worker_locks(locks, args.backend, args.role)
         cli = args.opencode or "opencode"
         require_opencode_v2(cli)
+        gate = start_admission(locks)
         stop(backend)
         profile = args.npu_profile or DEFAULT_NPU_PROFILE
         check_memory(profile if backend == "npu" else "gpu", host_env())
@@ -297,8 +315,8 @@ def chat(args):
         try:
             ctl("start", unit(backend))
             ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
-            env = dict(os.environ)
-            env.update(HIDE_ACCELERATORS)
+            gate.close()
+            env = local_env()
             # The TUI has no --model/--agent flags; a config document passed in the environment selects both.
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"model": model, "default_agent": "hos-" + args.role})
             child = sp.Popen([cli, "--standalone", str(root)], env=env, pass_fds=tuple(fds))

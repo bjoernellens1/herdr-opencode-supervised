@@ -47,5 +47,17 @@ class Mirror(unittest.TestCase):
         self.assertIn(["hc", "kill", name], self.calls)
         self.assertNotIn("claude:abc1234567", state["terms"])
 
+    def test_unowned_bg_terminal_is_never_killed(self):
+        self.live.add("bg-someone-elses")
+        state = {"terms": {}, "seen": {}}
+        mirror.tick(state, time.time())
+        self.assertNotIn(["hc", "kill", "bg-someone-elses"], self.calls)
+
+    def test_owned_orphan_is_closed(self):
+        self.live.add("bg-old-1234")
+        state = {"terms": {}, "seen": {}, "owned": ["bg-old-1234"]}
+        mirror.tick(state, time.time())
+        self.assertIn(["hc", "kill", "bg-old-1234"], self.calls)
+
 if __name__ == "__main__":
     unittest.main()

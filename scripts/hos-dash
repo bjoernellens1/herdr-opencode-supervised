@@ -2,7 +2,7 @@
 # One-screen overview of all background work (the bg-dashboard terminal).
 units=${HOS_MIRROR_UNITS:-}
 echo "== $(date +%T)  HOS"; hos status 2>/dev/null | grep -E '^(gpu|npu|memory|concurrency):'
-echo; echo "== HOS assignments"; hos agents 2>/dev/null | tail -n +2 | head -8
+echo; echo "== HOS assignments"; hos agents 2>/dev/null | tail -n +2 | head -${HOS_DASH_AGENTS:-30}
 echo; echo "== hc terminals"; hc ls --table 2>/dev/null | head -14
 echo; echo "== Claude background tasks (active <5 min)"
 for f in /tmp/claude-$(id -u)/*/*/tasks/*.output; do

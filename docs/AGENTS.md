@@ -61,10 +61,14 @@ The gateway appends one line per request (backend, seconds, prompt/completion/ca
 
 Gotcha found live: hc's `status` is an object (`{"app":"hos","state":"idle"}`) for OSC-reporting programs, and an agent is `idle` while booting and before its first turn. Turn-end detection therefore waits until the agent has been seen `working` (or `HOS_ACP_START_GRACE`, default 60 s).
 
+## Native subagent discovery
+
+`hos-mirror` shows read-only follower terminals (`bg-...`, children of `HOS_MIRROR_PARENT`) for: Claude Code subagents and shells, **Codex subagents**, agy ACP workers and selected units. Codex subagents are recognised from their rollout files (`~/.codex/sessions/*/*/*/rollout-*.jsonl`, override `HOS_MIRROR_CODEX_SESSIONS`): the first record's payload has `thread_source: "subagent"` plus `parent_thread_id`, `agent_nickname` and `agent_role`; a file counts as active while it was written to within 5 minutes. Checked against 18 real subagent rollouts on this host (format of Codex CLI 0.173). These followers are **read-only views**: Codex and Claude subagents are internal threads, not terminals you can attach to and type into. Mirrors are only created and closed by hos-mirror itself.
+
 ## Not done / unverified
 
-- Claude/Codex native subagent discovery: `hos-mirror` still covers only Claude task files, selected units and the ACP bridge logs. No Codex subagent artifacts were found locally to build against, so none was written.
-- Discovery of Claude/Codex native subagents beyond the existing `hos-mirror` is not implemented.
 - `hos chat` still holds its lease for its whole lifetime; use `hos agent` for idle-friendly sessions.
-- The provider override in `OPENCODE_CONFIG_CONTENT` (baseURL → gateway) assumes OpenCode deep-merges provider settings; verify on a machine with the models installed.
-- OpenCode's `steer`/`queue` delivery was not exercised; `hos steer` still uses cancel-and-resume, and `hc send` types into the TUI.
+- The Codex rollout format is undocumented and may change; the mirror ignores files it cannot parse.
+- `hos acp` has not been run against a real ACP client or the ACP conformance kit; `hos experiment` was not run live against a warm gateway model on the GPU lane (its preempt flag was exercised by hand on the NPU lane).
+- OpenCode's native `steer`/`queue` delivery was not exercised. Interactive agents are steered with `hc send` (typed into the live TUI, held back while a human is typing); `hos steer` on a headless `assign` worker still uses cancel-and-resume.
+- OSC status is lane-level (agents sharing a lane see each other's activity) and `blocked` is not reported.

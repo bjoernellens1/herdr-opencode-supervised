@@ -13,6 +13,7 @@ class Mirror(unittest.TestCase):
         self.jsonl.write_text(json.dumps({"attributionAgent": "coder"}) + "\n")
         os.symlink(self.jsonl, self.tmp / "s/x/tasks/abc1234567.output")
         self.calls, self.live = [], {"supervisor"}
+        p = patch.object(mirror, "CODEX_SESSIONS", str(self.tmp / "codex/*/*/rollout-*.jsonl")); p.start(); self.addCleanup(p.stop)
         def fake_run(cmd):
             self.calls.append(cmd)
             if cmd[:2] == ["hc", "ls"]:
@@ -23,6 +24,45 @@ class Mirror(unittest.TestCase):
         for p in (patch.object(mirror, "run", side_effect=fake_run),
                   patch.object(mirror, "CLAUDE_TASKS", str(self.tmp / "*/*/tasks/*.output")), patch.object(mirror, "UNITS", [])):
             p.start(); self.addCleanup(p.stop)
+
+    def codex_file(self, name, meta, age=0):
+        d = self.tmp / "codex/2026/12"; d.mkdir(parents=True, exist_ok=True)
+        f = d / name
+        recs = [{"type": "session_meta", "payload": meta},
+                {"type": "response_item", "timestamp": "2026-12-10T10:00:01Z",
+                 "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "checking volumes"}]}},
+                {"type": "response_item", "timestamp": "2026-12-10T10:00:02Z",
+                 "payload": {"type": "custom_tool_call", "name": "exec", "input": "rg -n foo"}},
+                {"type": "event_msg", "timestamp": "2026-12-10T10:00:03Z",
+                 "payload": {"type": "task_complete", "last_agent_message": "all good"}}]
+        f.write_text("".join(json.dumps(r) + "\n" for r in recs))
+        if age:
+            old = time.time() - age; os.utime(f, (old, old))
+        return f
+
+    def test_codex_subagents_are_discovered_but_not_user_sessions_or_stale_ones(self):
+        sub = {"id": "sub-1", "thread_source": "subagent", "agent_nickname": "Banach", "agent_role": "quick",
+               "parent_thread_id": "p"}
+        self.codex_file("rollout-a.jsonl", sub)
+        self.codex_file("rollout-user.jsonl", {"id": "u-1", "thread_source": "user"})
+        self.codex_file("rollout-old.jsonl", dict(sub, id="sub-old"), age=3600)
+        found = mirror.codex_sources(time.time())
+        self.assertEqual(list(found), ["codex:sub-1"])
+        label, cmd = found["codex:sub-1"]
+        self.assertEqual(label, "codex Banach quick")
+        self.assertIn("hos-transcript-follow", cmd)
+
+    def test_follower_renders_codex_rollout(self):
+        import subprocess, sys
+        f = self.codex_file("rollout-b.jsonl", {"id": "sub-2", "thread_source": "subagent"})
+        script = Path(__file__).resolve().parents[1] / "scripts/hos-transcript-follow"
+        try:
+            out = subprocess.run([sys.executable, str(script), str(f)], capture_output=True, text=True, timeout=3).stdout
+        except subprocess.TimeoutExpired as exc:  # the follower tails forever; take what it printed
+            out = (exc.stdout or b"").decode() if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        self.assertIn("checking volumes", out)
+        self.assertIn("> exec: rg -n foo", out)
+        self.assertIn("done: all good", out)
 
     def started(self):
         return [c[c.index("--name") + 1] for c in self.calls if c[:3] == ["hc", "run", "--bg"]]

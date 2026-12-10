@@ -1,9 +1,28 @@
 #!/usr/bin/env python3
 """Follow a Claude Code subagent transcript (JSONL) and print a readable live view (used by hos-mirror)."""
-import json, sys, time
+import json, os, sys, time
 
 path = sys.argv[1]
+def show_codex(rec):
+    """Codex rollout record: assistant text, tool calls, final message of a subagent."""
+    pl = rec.get("payload") or {}
+    ts = (rec.get("timestamp") or "")[11:19]
+    kind = pl.get("type")
+    if rec.get("type") == "response_item":
+        if kind == "message" and pl.get("role") == "assistant":
+            for c in pl.get("content") or []:
+                if isinstance(c, dict) and c.get("type") == "output_text" and c.get("text", "").strip():
+                    print(f"\033[1m[{ts}] {c['text'].strip()[:1500]}\033[0m", flush=True)
+        elif kind in ("custom_tool_call", "function_call"):
+            arg = pl.get("input") or pl.get("arguments") or ""
+            print(f"[{ts}]   > {pl.get('name')}: {' '.join(str(arg).split())[:160]}", flush=True)
+    elif rec.get("type") == "event_msg" and kind == "task_complete" and pl.get("last_agent_message"):
+        print(f"\033[1m[{ts}] done: {str(pl['last_agent_message']).strip()[:1500]}\033[0m", flush=True)
+
+CODEX = os.path.basename(path).startswith("rollout-")
 def show(rec):
+    if CODEX:
+        return show_codex(rec)
     msg = rec.get("message") or {}
     ts = (rec.get("timestamp") or "")[11:19]
     content = msg.get("content")

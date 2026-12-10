@@ -46,9 +46,13 @@ codex mcp add hos -- hos mcp
 
 The gateway appends one line per request (backend, seconds, prompt/completion/cached tokens when the model server reports usage) to `~/.local/state/hos/metrics.jsonl`; `hos stats [--json]` summarises it. Cloud-token savings are the local tokens a supervisor did not have to produce; compare with the supervisor's own usage report.
 
+## ACP for external clients
+
+`hos acp` is an ACP (v1) agent over stdio, backed by Herdr-core terminals: `session/new` records a session (`_meta.role` picks the template, default `HOS_ACP_ROLE` or implementer), the first `session/prompt` runs `hc run --bg <role> "<prompt>"`, later prompts are `hc send`, the turn ends when the worker stops working, new screen output is streamed as `agent_message_chunk`, `session/cancel` is `hc interrupt`, `session/load` reattaches to an existing session. The session id is the terminal name (`acp-xxxxxxxx`), so `hc attach <id>` takes over the same conversation. Output is terminal text, not structured tool events, and it does not use OpenCode's own ACP (`opencode acp` starts a private server, so it cannot be shared). Not run against a real ACP client or the ACP conformance kit yet.
+
 ## Not done / unverified
 
-- An ACP gateway is not implemented (it needs the shared OpenCode V2 server API, which was not exercised here).
+- Claude/Codex native subagent discovery: `hos-mirror` still covers only Claude task files, selected units and the ACP bridge logs. No Codex subagent artifacts were found locally to build against, so none was written.
 - Discovery of Claude/Codex native subagents beyond the existing `hos-mirror` is not implemented.
 - `hos chat` still holds its lease for its whole lifetime; use `hos agent` for idle-friendly sessions.
 - The provider override in `OPENCODE_CONFIG_CONTENT` (baseURL → gateway) assumes OpenCode deep-merges provider settings; verify on a machine with the models installed.

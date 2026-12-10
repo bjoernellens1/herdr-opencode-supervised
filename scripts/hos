@@ -900,6 +900,12 @@ def stop_holder(rec, grace=120):
 
 def cancel(args):
     rec = load_record(args.name)
+    if rec.get("interactive"):
+        # Interactive agents hold no lease: closing the terminal is enough; the gateway unloads the model on its TTL.
+        hc("kill", rec["name"], check=False)
+        update_record(args.name, state="cancelled", finished=time.time())
+        print(f"{args.name}: terminal closed (model unloads after the gateway warm TTL)")
+        return
     live = rec["state"] in LIVE_STATES
     if live:
         stop_holder(rec)
@@ -914,6 +920,12 @@ def steer(args):
     On a finished assignment this is a follow-up turn (persistent session: the lease is re-acquired)."""
     text = read_text_arg(args.text)  # validate before stopping a live worker
     rec = load_record(args.name)
+    if rec.get("interactive"):
+        # Native steering: the text is typed into the live OpenCode session (hc defers it while a human is typing).
+        hc("send", rec["name"], text)
+        update_record(args.name, steers=rec.get("steers", 0) + 1)
+        print(f"{args.name}: sent to the running session")
+        return
     sid = rec.get("session") or session_id(rec["log"])
     if not sid:
         raise RuntimeError("No OpenCode session id in the log yet; wait for the worker's first output.")
@@ -1376,6 +1388,7 @@ def main():
     c.add_argument("--opencode")
     c.add_argument("dir", nargs="?")
     subs.add_parser("mcp", help="MCP stdio server for Claude Code/Codex (hc-backed delegation tools)")
+    subs.add_parser("acp", help="ACP stdio agent: managed local workers for ACP clients (hc-backed)")
     stt = subs.add_parser("stats", help="Gateway usage: requests, tokens, latency per lane"); stt.add_argument("--json", action="store_true")
     ag = subs.add_parser("agent", help="Interactive OpenCode agent via hos-gateway (holds no accelerator while idle)")
     ag.add_argument("--role", choices=sorted(ROLES), required=True)
@@ -1403,6 +1416,7 @@ def main():
         elif args.cmd == "chat": return chat(args)
         elif args.cmd == "agent": return agent(args)
         elif args.cmd == "mcp": os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve().with_name("hos-mcp"))])
+        elif args.cmd == "acp": os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve().with_name("hos-acp"))])
         elif args.cmd == "stats": stats(args)
         elif args.cmd == "validate": return validate(args)
         elif args.cmd == "models": models(args)

@@ -187,6 +187,26 @@ class RolePermissions(unittest.TestCase):
                 with self.subTest(role=role, cmd=cmd):
                     self.assertEqual(shell_effect(rules_for(role), cmd), "allow")
 
+    def test_extended_repository_and_build_commands(self):
+        for role in ALL:
+            rules = rules_for(role)
+            for cmd in ("git --no-pager diff HEAD", "git -C . status --short",
+                        "git -C . --no-pager show HEAD", "git merge-base HEAD origin/main",
+                        "git rev-list --count HEAD", "git ls-tree HEAD", "git worktree list --porcelain",
+                        "nl -ba src/a.py", "cd src && git status", "sha256sum artifact.bin"):
+                self.assertEqual(shell_effect(rules, cmd), "allow", (role, cmd))
+            for cmd in ("git -C /x status", "git --no-pager push origin main", "git -C . commit -m x",
+                        "git worktree list --porcelain --expire now", "git --no-pager diff --output=x",
+                        "git -C . show --ext-diff HEAD", "git merge main"):
+                self.assertEqual(shell_effect(rules, cmd), "deny", (role, cmd))
+            for cmd in ("cmake -S . -B build", "cmake --build build", "ctest --test-dir build",
+                        "ninja -C build", "cargo nextest run", "cargo metadata --offline", "make check",
+                        "uv run --offline --no-sync pytest -q", "awk 'NR==1' file"):
+                self.assertEqual(shell_effect(rules, cmd), "allow" if role in RUNNERS else "deny", (role, cmd))
+            self.assertEqual(effect(rules, "skill", "graft"), "allow")
+            self.assertEqual(effect(rules, "skill", "shared-context"), "allow")
+            self.assertEqual(effect(rules, "skill", "unreviewed"), "deny")
+
     def test_runner_commands_only_for_implementer_and_tester(self):
         for role in ALL:
             for cmd in RUN_CMDS:

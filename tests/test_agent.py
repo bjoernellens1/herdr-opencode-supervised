@@ -76,6 +76,29 @@ class Agent(unittest.TestCase):
         rows = json.loads(buf.getvalue())["assignments"]
         self.assertFalse(rows[0]["holds_lease"])
 
+    def test_agents_enriched_with_herdr_inventory(self):
+        hos.save_record({"name": "impl-4", "role": "implementer", "backend": "gpu", "worktree": "/x", "state": "running",
+                         "created": 1.0, "steers": 0, "pid": os.getpid(), "start": hos.proc_start(os.getpid()),
+                         "session": None, "log": "/x", "interactive": True})
+        ls = json.dumps({"terminals": [
+            {"name": "impl-4", "state": "live", "status": "working", "address": "t9", "parent": "t3"},
+            {"name": "supervisor", "state": "live", "agent": "claude-code", "status": "idle", "address": "t3"},
+            {"name": "plain", "state": "live", "agent": "bash", "address": "t5"},
+            {"name": "bg-claude-x-1234", "state": "live", "agent": "bash", "address": "t6"},
+            {"name": "gone", "state": "finished", "agent": "codex"}]})
+        import io, contextlib
+        class R: stdout = ls
+        buf = io.StringIO()
+        with patch.object(hos, "hc", return_value=R), contextlib.redirect_stdout(buf):
+            hos.agents(argparse.Namespace(json=True))
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["assignments"][0]["terminal"], {"address": "t9", "status": "working", "parent": "t3"})
+        self.assertEqual([t["name"] for t in out["terminals"]], ["supervisor"])  # no bash, no mirror followers, no finished
+        buf = io.StringIO()
+        with patch.object(hos, "hc", return_value=R), contextlib.redirect_stdout(buf):
+            hos.agents(argparse.Namespace(json=False))
+        self.assertIn("working", buf.getvalue()); self.assertIn("supervisor", buf.getvalue())
+
     def test_steer_and_cancel_use_hc_for_interactive_agents(self):
         hos.save_record({"name": "impl-3", "role": "implementer", "backend": "gpu", "worktree": "/x", "state": "running",
                          "created": 1.0, "steers": 0, "pid": os.getpid(), "start": hos.proc_start(os.getpid()),

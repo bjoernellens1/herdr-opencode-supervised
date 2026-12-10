@@ -818,23 +818,43 @@ def effective_state(rec):
     starting = rec.get("pid") is None and time.time() - rec.get("launched", rec["created"]) < 60
     return rec["state"] if starting else "lost"
 
+def hc_inventory():
+    """Live Herdr-core terminals keyed by name (empty when hc is unavailable)."""
+    try:
+        out = hc("ls", "--json", check=False).stdout
+        return {t["name"]: t for t in json.loads(out or "{}").get("terminals", [])
+                if t.get("name") and t.get("state") == "live"}
+    except (OSError, ValueError, sp.SubprocessError, AttributeError):
+        return {}
+
 def agents(args):
     rows = []
+    inventory = hc_inventory()
     for path in sorted(ASSIGNMENTS.glob("*.json")):
         rec = json.loads(path.read_text())
         rec["state"] = effective_state(rec)
         rec["holds_lease"] = holder_alive(rec) and rec["state"] in LIVE_STATES and not rec.get("interactive")
+        term = inventory.get(rec["name"])
+        rec["terminal"] = {"address": term.get("address"), "status": term.get("status"), "parent": term.get("parent")} if term else None
         rows.append(rec)
+    known = {r["name"] for r in rows}
+    # Live agent terminals Herdr knows about that HOS did not start (Claude, Codex, other programs).
+    others = [{"name": n, "agent": t.get("agent"), "address": t.get("address"), "status": t.get("status"),
+               "parent": t.get("parent")} for n, t in inventory.items()
+              if n not in known and t.get("agent") not in (None, "bash") and not n.startswith("bg-")]
     leases = {name: lease_status(name) for name in ("gpu", "npu")}
     if args.json:
-        print(json.dumps({"leases": leases, "assignments": rows}, indent=2))
+        print(json.dumps({"leases": leases, "assignments": rows, "terminals": others}, indent=2))
         return
     print(f"leases: gpu={leases['gpu']} npu={leases['npu']}")
-    print(f"{'NAME':20s} {'ROLE':12s} {'BACKEND':7s} {'STATE':10s} {'LEASE':6s} {'AGE':>6s}  WORKTREE")
+    print(f"{'NAME':20s} {'ROLE':12s} {'BACKEND':7s} {'STATE':10s} {'LEASE':6s} {'AGE':>6s} {'TERM':8s} WORKTREE")
     for rec in sorted(rows, key=lambda r: r["created"]):
         age = f"{int((time.time() - rec['created']) / 60)}m"
+        term = (rec["terminal"] or {}).get("status") or ("live" if rec["terminal"] else "-")
         print(f"{rec['name']:20s} {rec['role']:12s} {rec['backend']:7s} {rec['state']:10s} "
-              f"{'held' if rec['holds_lease'] else '-':6s} {age:>6s}  {rec['worktree']}")
+              f"{'held' if rec['holds_lease'] else '-':6s} {age:>6s} {term:8s} {rec['worktree']}")
+    for o in others:
+        print(f"{o['name']:20s} {o['agent'] or '-':12s} {'-':7s} {'(herdr)':10s} {'-':6s} {'':>6s} {o['status'] or 'live':8s} parent={o['parent'] or '-'}")
 
 def render_event(line):
     try:

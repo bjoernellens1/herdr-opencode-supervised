@@ -76,6 +76,18 @@ class Agent(unittest.TestCase):
         rows = json.loads(buf.getvalue())["assignments"]
         self.assertFalse(rows[0]["holds_lease"])
 
+    def test_steer_and_cancel_use_hc_for_interactive_agents(self):
+        hos.save_record({"name": "impl-3", "role": "implementer", "backend": "gpu", "worktree": "/x", "state": "running",
+                         "created": 1.0, "steers": 0, "pid": os.getpid(), "start": hos.proc_start(os.getpid()),
+                         "session": None, "log": "/x", "interactive": True})
+        calls = []
+        with patch.object(hos, "hc", side_effect=lambda *a, **k: calls.append(a)):
+            hos.steer(argparse.Namespace(name="impl-3", text="keep the API"))
+            hos.cancel(argparse.Namespace(name="impl-3"))
+        self.assertEqual(calls, [("send", "impl-3", "keep the API"), ("kill", "impl-3")])
+        rec = hos.load_record("impl-3")
+        self.assertEqual((rec["state"], rec["steers"]), ("cancelled", 1))
+
 class Status(unittest.TestCase):
     def test_osc_sequence(self):
         self.assertEqual(hos.osc_status("working"), b"\x1b]7501;state=working:app=hos\x1b\\")

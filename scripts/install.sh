@@ -8,7 +8,7 @@ oc="$HOME/.config/opencode"
 skill="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/local-worker"
 codex_skill="$HOME/.agents/skills/local-worker"
 mkdir -p "$lib" "$HOME/.local/bin" "$HOME/.config/hos" "$HOME/.config/systemd/user" "$oc" "$skill" "$codex_skill"
-install -m 755 scripts/hos scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-gateway scripts/hos-mcp scripts/hos-transcript-follow "$lib/"
+install -m 755 scripts/hos scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-gateway scripts/hos-mcp scripts/hos-acp scripts/hos-transcript-follow "$lib/"
 ln -sfn "$lib/hos" "$HOME/.local/bin/hos"
 # Herdr-core agent templates (hc run <role> "<task>"); existing files are preserved.
 hc_templates="$HOME/.config/herdr-core/templates"

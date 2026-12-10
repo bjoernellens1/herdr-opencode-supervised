@@ -23,7 +23,7 @@ STEPS = {"implementer": 40, "tester": 32, "reviewer": 20, "explorer": 20, "triag
 DESCRIPTIONS = {
     "implementer": "Implement one bounded code change, preserve interfaces, add targeted tests if requested.",
     "tester": "Write or improve scoped tests; run only authorized CPU tests. Never weaken assertions to make a test pass.",
-    "reviewer": "Review changes read-only for defects, regression risks and missing tests. Report evidence by file/line.",
+    "reviewer": "Review changes read-only for defects, regression risks and missing tests. Report evidence by file/line. Do not remove incidental files created during inspection; report them to the supervisor.",
     "explorer": "Locate relevant files, symbols and execution flow. Return concise file/line evidence, not a repo dump.",
     "triage": "Classify supplied logs and failures, identify likely root cause and next diagnostic. Do not claim a fix.",
     "documenter": "Edit only explicitly named documentation files; preserve scientific claims and cite source files.",

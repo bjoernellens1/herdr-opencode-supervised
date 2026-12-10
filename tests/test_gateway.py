@@ -147,7 +147,7 @@ class ProxyTests(Base):
 
     def test_extract_usage_from_sse_stream(self):
         body = b'data: {"choices":[]}\n\ndata: {"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
-        self.assertEqual(gw.extract_usage(body), {"prompt_tokens": 4, "completion_tokens": 2, "cached_tokens": 0})
+        self.assertEqual(gw.extract_usage(body), {"prompt_tokens": 4, "completion_tokens": 2, "cached_tokens": 0, "reasoning_tokens": None})
         self.assertEqual(gw.extract_usage(b"not json"), {})
 
     def test_models_listed_without_loading(self):

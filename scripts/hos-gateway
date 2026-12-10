@@ -143,12 +143,38 @@ def extract_usage(body):
         usage = item.get("usage") if isinstance(item, dict) else None
         if isinstance(usage, dict):
             details = usage.get("prompt_tokens_details") or {}
+            out = usage.get("completion_tokens_details") or {}
             return {"prompt_tokens": usage.get("prompt_tokens", 0), "completion_tokens": usage.get("completion_tokens", 0),
-                    "cached_tokens": details.get("cached_tokens", 0) if isinstance(details, dict) else 0}
+                    "cached_tokens": details.get("cached_tokens", 0) if isinstance(details, dict) else 0,
+                    # Only what the provider reports; never derived from completion_tokens.
+                    "reasoning_tokens": out.get("reasoning_tokens") if isinstance(out, dict) else None}
     return {}
 
-def record_metric(hos, backend, seconds, status, usage):
-    row = {"t": time.time(), "backend": backend, "seconds": round(seconds, 3), "status": status, **usage}
+def extract_request(data):
+    """Requested reasoning settings from a request body (Chat Completions / Responses / Messages shapes).
+    Only these scalar fields are kept; prompts, tool arguments and headers are never recorded.
+    This is what the client asked for, not what Gufo enforced internally (that is not reported)."""
+    try:
+        body = json.loads(data)
+    except ValueError:
+        return {}
+    if not isinstance(body, dict):
+        return {}
+    reasoning = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
+    thinking = body.get("thinking") if isinstance(body.get("thinking"), dict) else {}
+    output_config = body.get("output_config") if isinstance(body.get("output_config"), dict) else {}
+    effort = body.get("reasoning_effort") or reasoning.get("effort") or output_config.get("effort")
+    if effort is None and thinking.get("type") == "disabled":
+        effort = "none"
+    limit = next((body.get(k) for k in ("max_completion_tokens", "max_tokens", "max_output_tokens") if body.get(k) is not None), None)
+    budget = body.get("reasoning_budget_tokens", thinking.get("budget_tokens"))
+    scalar = lambda v: v if isinstance(v, (str, int, float)) and not isinstance(v, bool) else None
+    return {"req_reasoning_effort": scalar(effort), "req_output_limit": scalar(limit), "req_reasoning_budget": scalar(budget)}
+
+def record_metric(hos, backend, seconds, status, usage, request=None):
+    row = {"t": time.time(), "backend": backend, "seconds": round(seconds, 3), "status": status,
+           "req_reasoning_effort": None, "req_output_limit": None, "req_reasoning_budget": None, "reasoning_tokens": None,
+           **(request or {}), **usage}
     try:
         hos.METRICS.parent.mkdir(parents=True, exist_ok=True)
         with hos.METRICS.open("a") as stream:
@@ -219,7 +245,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             conn.close()
             if data:
-                record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status, extract_usage(bytes(tail)))
+                record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status, extract_usage(bytes(tail)),
+                              extract_request(data))
         except OSError:
             self.close_connection = True
         finally:

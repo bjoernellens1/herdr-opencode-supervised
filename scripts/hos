@@ -63,6 +63,9 @@ GPU_REASONING = {
     "light-editor": ("off", 8192),
 }
 VALID_EFFORTS = ("off", "low", "medium", "high", "xhigh")
+# HOS effort name -> value Gufo accepts in Chat Completions `reasoning_effort` (Gufo 0.41 server docs:
+# thinking off is reasoning_effort "none"; "off" is not a documented value).
+GUFO_EFFORT = {"off": "none"}
 PR_READ_KINDS = ("metadata", "files", "diff", "checks")
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
 # Workers may run python/pytest; hide accelerators from their processes so that cannot touch the GPU.
@@ -115,6 +118,8 @@ def local_env():
     # not a network sandbox; explicit HOS offload commands still use their remote environment.
     env.update({"GIT_PAGER": "cat", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
                 "CARGO_NET_OFFLINE": "true", "PIP_NO_INDEX": "1", "UV_OFFLINE": "1",
+                # No incidental __pycache__ from Python inspection (a convention, not a sandbox).
+                "PYTHONDONTWRITEBYTECODE": "1",
                 "npm_config_offline": "true"})
     return env
 
@@ -381,7 +386,7 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     provider["models"] = {
         "worker": {
             "limit": {"context": context, "input": effective_input, "output": effective_output},
-            "body": {"reasoning_effort": effort}
+            "body": {"reasoning_effort": GUFO_EFFORT.get(effort, effort)}
         }
     }
     

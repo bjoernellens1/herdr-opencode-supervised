@@ -7,7 +7,8 @@ import subprocess as sp
 
 def git(root, *args):
     sp.run(["git", "-C", str(root), "-c", "user.name=HOS fixture",
-            "-c", "user.email=fixture@example.invalid", *args], check=True)
+            "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+            "-c", "core.hooksPath=/dev/null", *args], check=True)
 
 def create(root):
     root = root.resolve()

@@ -3,6 +3,8 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import subprocess as sp
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,6 +84,30 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(len({x["id"] for x in entries}), len(entries))
         self.assertTrue({"memex","claude-mem","graft","rtk","context-mode","open-handoff","serena","agent-chat","agent-usage"} <= {x["id"] for x in entries})
 
+class FixtureTests(unittest.TestCase):
+    def test_disposable_two_project_fixture_and_tests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "fixture"
+            result = sp.run([sys.executable, str(ROOT / "context/eval/create_fixture.py"), str(path)],
+                            capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            alpha = path / "alpha/shared-name"
+            beta = path / "beta/shared-name"
+            worktree = path / "alpha/linked-worktree"
+            self.assertTrue((worktree / ".git").is_file())
+            self.assertIn("ALPHA-CONTEXT-72", (worktree / "policy.txt").read_text())
+            self.assertIn("BETA-PRIVATE-FIXTURE-96", (beta / "policy.txt").read_text())
+            remotes = [sp.check_output(["git", "-C", str(p), "remote", "get-url", "origin"],
+                                       text=True, timeout=10).strip() for p in (alpha, beta, worktree)]
+            self.assertEqual(remotes[0], remotes[2])
+            self.assertNotEqual(remotes[0], remotes[1])
+            self.assertTrue(remotes[0].startswith("https://example.invalid/"))
+            self.assertIn("FIXTURE-R42", (alpha / "build.log").read_text())
+            run = sp.run([sys.executable, "-m", "unittest", "discover"], cwd=alpha,
+                         capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("Ran 1 test", run.stderr)
+
 class EvalTests(unittest.TestCase):
     def row(self, arm, n=1000, accepted=True):
         return {"task":"fixture", "replicate":1, "supervisor":"claude", "model":"pinned",
@@ -103,6 +129,8 @@ class EvalTests(unittest.TestCase):
             ev.evaluate([self.row("baseline"), {**self.row("memory"), "cache_read":None}])
         with self.assertRaises(ValueError):
             ev.evaluate([self.row("baseline"), self.row("baseline"), self.row("memory")])
+        with self.assertRaises(ValueError):
+            ev.evaluate([self.row("baseline"), {**self.row("memory"), "evidence_total": 3}])
 
 if __name__ == "__main__":
     unittest.main()

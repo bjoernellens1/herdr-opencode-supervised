@@ -62,6 +62,8 @@ def evaluate(rows, baseline="baseline"):
         raise ValueError("Require baseline and at least one candidate")
     if any(set(group) != arms for group in grouped.values()):
         raise ValueError("Incomplete pairing; do not compare unpaired runs")
+    if any(len({row["evidence_total"] for row in group.values()}) != 1 for group in grouped.values()):
+        raise ValueError("Paired tasks must have identical predefined evidence denominators")
     # Keep providers, models and cold/warm conditions separate; don't blend incompatible usage regimes.
     strata = collections.defaultdict(list)
     for key, group in grouped.items():

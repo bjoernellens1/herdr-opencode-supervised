@@ -154,7 +154,7 @@ class Lane:
                 return True
         return False
 
-def extract_usage(body):
+def extract_usage(body, strict=False):
     """Token usage from an OpenAI-style JSON body or an SSE stream (last chunk carrying `usage`)."""
     candidates = []
     try:
@@ -168,6 +168,10 @@ def extract_usage(body):
         usage = item.get("usage") if isinstance(item, dict) else None
         if isinstance(usage, dict):
             details = usage.get("prompt_tokens_details") or {}
+            if strict:
+                reported = {"prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage.get("completion_tokens"),
+                            "cached_tokens": details.get("cached_tokens") if isinstance(details, dict) else None}
+                return {k: v for k, v in reported.items() if type(v) is int and v >= 0}
             return {"prompt_tokens": usage.get("prompt_tokens", 0), "completion_tokens": usage.get("completion_tokens", 0),
                     "cached_tokens": details.get("cached_tokens", 0) if isinstance(details, dict) else 0}
     return {}
@@ -279,7 +283,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             conn.close()
             if data:
-                record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status, extract_usage(bytes(tail)), source)
+                record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status, extract_usage(bytes(tail), strict=(source == "observer")), source)
         except OSError:
             self.close_connection = True
         finally:

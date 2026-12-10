@@ -244,22 +244,32 @@ class ExitAndReport(unittest.TestCase):
             calls.append(a)
             class R: stdout = json.dumps({"parent": "t3", "name": "impl-1"})
             return R
-        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}), patch.object(hos, "hc", side_effect=fake_hc):
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9",
+                                     "HOS_SUPERVISOR_STATE_DIR": str(Path(self.tmp.name) / "sup")}), \
+             patch.object(hos, "hc", side_effect=fake_hc):
             hos.report(argparse.Namespace(text=["all", "done:", "3", "files"]))
         self.assertEqual(calls, [("get", "t9", "--json"), ("send", "t3", "[impl-1] all done: 3 files")])
+        self.assertTrue((Path(self.tmp.name) / "sup" / "supervisor.db").exists())  # durable copy stored first
 
     def test_hos_report_errors(self):
         def no_parent(*a, **k):
             class R: stdout = json.dumps({"name": "x"})
             return R
-        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}), patch.object(hos, "hc", side_effect=no_parent):
-            with self.assertRaisesRegex(RuntimeError, "no parent"):
+        import contextlib, io
+        sup = str(Path(self.tmp.name) / "sup")
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOS_SUPERVISOR_STATE_DIR": sup}), \
+             patch.object(hos, "hc", side_effect=no_parent):
+            # no parent: the durable copy is stored FIRST, so the report still succeeds
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
                 hos.report(argparse.Namespace(text=["hi"]))
+            self.assertRegex(buf.getvalue(), r"^stored report [0-9a-f]{32}; no parent terminal$")
             with self.assertRaises(ValueError):
                 hos.report(argparse.Namespace(text=["   "]))
             with self.assertRaises(ValueError):
                 hos.report(argparse.Namespace(text=["x" * 5000]))
-        with patch.dict(os.environ, {}, clear=False):
+        blocker = Path(self.tmp.name) / "not-a-dir"; blocker.write_text("x")  # store down: makedirs fails
+        with patch.dict(os.environ, {"HOS_SUPERVISOR_STATE_DIR": str(blocker)}):
             os.environ.pop("HC_TERMINAL_ID", None)
             with self.assertRaisesRegex(RuntimeError, "hc terminal"):
                 hos.report(argparse.Namespace(text=["hi"]))

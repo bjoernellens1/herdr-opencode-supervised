@@ -13,7 +13,7 @@ CONFIG_DIR="${HOS_OPENCODE_CONFIG_DIR:-$HOME/.config/hos/opencode-v2/opencode}"
 SYSTEMD_DIR="${HOS_SYSTEMD_DIR:-$HOME/.config/systemd/user}"
 STATE_DIR="${HOS_STATE_DIR:-$HOME/.local/state/hos}/repair-backups"
 HOST_ENV="${HOS_HOST_ENV:-$HOME/.config/hos/host.env}"
-SCRIPTS=(hos gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow)
+SCRIPTS=(hos hos-supervisor hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 cmd="${1:-}"; [[ -n "$cmd" ]] && shift || true

@@ -797,18 +797,43 @@ def result(args):
         raise ValueError(f"No saved result for {args.name!r} (agents save one when they auto-close).")
     sys.stdout.write(path.read_text())
 
+def durable_report(worker, text):
+    """Store a copy of the report in the supervisor store (best effort). Returns the report id, or None on failure."""
+    try:
+        res = sp.run([sys.executable, str(Path(__file__).resolve().with_name("hos-supervisor")),
+                      "report", "--worker", worker, "--text", text],
+                     capture_output=True, text=True, timeout=30)
+        if res.returncode == 0:
+            return json.loads(res.stdout).get("id")
+    except (OSError, ValueError, sp.SubprocessError):
+        pass
+    return None
+
 def report(args):
-    """Worker -> its parent agent: send a short message to the terminal that started this one. Nothing else."""
+    """Worker -> its parent agent: send a short message to the terminal that started this one. A durable copy is
+    stored FIRST in the supervisor store, so an hc delivery failure never loses the report."""
     text = " ".join(args.text).strip()
     if not text or len(text.encode()) > 4000:
         raise ValueError("Give 1-4000 bytes of plain text: hos report \"message\"")
     me = os.environ.get("HC_TERMINAL_ID")
-    if not me:
-        raise RuntimeError("hos report works only inside an hc terminal")
-    info = json.loads(hc("get", me, "--json").stdout or "{}")
+    info = {}
+    parent_unknown = False
+    if me:
+        try:
+            info = json.loads(hc("get", me, "--json").stdout or "{}")
+        except (OSError, ValueError, sp.SubprocessError, RuntimeError):
+            parent_unknown = True
+    report_id = durable_report(info.get("name") or me or "unknown", text)
     parent = info.get("parent")
+    if parent_unknown:
+        raise RuntimeError(f"could not determine the parent terminal; report stored as {report_id}" if report_id
+                           else "could not determine the parent terminal and the durable store failed")
     if not parent:
-        raise RuntimeError("this agent has no parent to report to")
+        if report_id:
+            print(f"stored report {report_id}; no parent terminal")
+            return
+        raise RuntimeError("hos report works only inside an hc terminal" if not me
+                           else "this agent has no parent to report to")
     hc("send", parent, f"[{info.get('name') or me}] {text}")
     print(f"reported to {parent}")
 

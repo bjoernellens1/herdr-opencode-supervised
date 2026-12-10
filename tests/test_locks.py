@@ -50,5 +50,14 @@ class Locks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 hos.worker_locks(worker, "npu", "implementer")
 
+    def test_start_admission_serializes_model_starts(self):
+        with contextlib.ExitStack() as outer:
+            gate = hos.start_admission(outer)
+            with self.assertRaises(hos.Busy):
+                hos.lock("model-start")  # a second starter must wait while the first loads
+            gate.close()
+            gate.close()  # idempotent
+            hos.os.close(hos.lock("model-start"))
+
 if __name__ == "__main__":
     unittest.main()

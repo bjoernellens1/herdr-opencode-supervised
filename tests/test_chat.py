@@ -39,6 +39,7 @@ class Chat(unittest.TestCase):
         self.assertEqual(argv, ["opencode", "--standalone", self.tmp.name])
         self.assertEqual(cfg, {"model": "hos-gpu/worker", "default_agent": "hos-implementer"})
         self.assertEqual(kw["env"]["HIP_VISIBLE_DEVICES"], "-1")
+        self.assertNotIn("OPENAI_API_KEY", kw["env"])
         self.assertEqual([c.args[0] for c in stop.call_args_list], ["gpu", "gpu"])
         self.assertEqual(hos.lease_status("gpu"), "free")
         self.assertEqual(hos.load_record("chat-gpu")["state"], "done")

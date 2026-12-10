@@ -118,13 +118,21 @@ def tick(state, now):
         if k in terms or (k.startswith("claude-sh:") and now - first[k] < MIN_SHELL_S):
             continue
         terms[k] = term_name(k, label); start(terms[k], label, cmd, live)
-    # followers left over from an earlier run (state lost) or never tracked: close them too
+    # Followers this mirror started earlier but no longer tracks are closed. Only names in the
+    # persisted `owned` registry qualify; unrelated terminals that merely start with "bg-" are left alone.
+    owned = state.setdefault("owned", [])
     tracked = set(terms.values()) | {DASH}
     for name in live:
-        if name and name.startswith("bg-") and name not in tracked:
+        if name in owned and name not in tracked:
             run(["hc", "kill", name]); run(["hc", "rm", name])
     if DASH not in live:
         start(DASH, "dashboard", f"watch -t -n 5 {HERE}/hos-dash", live)
+        if DASH not in owned:
+            owned.append(DASH)
+    for name in terms.values():
+        if name not in owned:
+            owned.append(name)
+    state["owned"] = [n for n in owned if n in live or n in tracked]
     state["seen"] = {k: v for k, v in state["seen"].items() if now - v < 86400}
 
 def main():

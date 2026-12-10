@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Quota-exhaustion hook adapter (F3): translate one agent hook/snapshot JSON document (stdin)
+into `hos-supervisor signal` calls. Hooks must never block the agent: this ALWAYS exits 0 and
+prints nothing, even on garbage input or store errors. State is honoured via the inherited
+HOS_SUPERVISOR_STATE_DIR; the sibling hos-supervisor is invoked with sys.executable.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+TIMEOUT = 30
+
+
+def supervisor_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "hos-supervisor")
+
+
+def run_supervisor(*args):
+    """Best effort: never raises, never prints (output stays captured)."""
+    try:
+        subprocess.run([sys.executable, supervisor_path(), *args], stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=TIMEOUT)
+    except Exception:
+        pass
+
+
+def signal(source, kind, dedupe=None, detail=None):
+    args = ["signal", "--source", str(source), "--kind", kind]
+    if dedupe is not None:
+        args += ["--dedupe", str(dedupe)]
+    if detail is not None:
+        args += ["--detail", json.dumps(detail)]
+    run_supervisor(*args)
+
+
+def quota_status(source):
+    """Current quota status for a source ("exhausted"/"ok"/"unknown"); None when unreadable."""
+    try:
+        res = subprocess.run([sys.executable, supervisor_path(), "quota-status", "--source", source],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        return json.loads(res.stdout).get("status")
+    except Exception:
+        return None
+
+
+def _text(value, limit=500):
+    return ("" if value is None else str(value))[:limit]
+
+
+def _minute():
+    return int(time.time() / 60)
+
+
+def handle_claude(payload):
+    """Claude Code hook payload (one JSON document on stdin)."""
+    if not isinstance(payload, dict):
+        return
+    event = payload.get("hook_event_name")
+    session = _text(payload.get("session_id"), 100)
+    if event == "StopFailure":
+        error = payload.get("error")
+        detail = {"error": _text(error), "session_id": session,
+                  "error_details": _text(payload.get("error_details"))}
+        if error in ("rate_limit", "billing_error"):
+            signal("claude", "quota_exhausted", dedupe=f"{session}|{error}", detail=detail)
+        else:
+            signal("claude", "api_error", dedupe=f"{session}|{error}", detail=detail)
+    elif event in ("Stop", "SessionStart"):
+        if quota_status("claude") == "exhausted":
+            signal("claude", "quota_recovered", dedupe=f"{session}|{event}|{_minute()}")
+    elif event == "Notification":
+        ntype = _text(payload.get("notification_type"), 200)
+        if ntype.startswith("quota_auto_resume"):
+            signal("claude", "quota_exhausted", dedupe=f"{session}|{ntype}",
+                   detail={"notification_type": ntype, "session_id": session})
+    # unknown events: ignore
+
+
+def _to_float(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def handle_codex(payload):
+    """Codex rate-limit snapshot (app-server `account/rateLimits/read` result), with or without
+    the "rateLimits" wrapper. Missing/odd fields (strings, nulls) are tolerated."""
+    if not isinstance(payload, dict):
+        return
+    snap = payload.get("rateLimits")
+    if not isinstance(snap, dict):
+        snap = payload
+    windows = [(name, win) for name, win in snap.items() if isinstance(win, dict)]
+    exhausted = [(name, win) for name, win in windows if (_to_float(win.get("usedPercent")) or 0) >= 100]
+    reached = snap.get("rateLimitReachedType")
+    is_exhausted = bool(exhausted) or bool(reached)
+    if not is_exhausted:
+        if quota_status("codex") == "exhausted":
+            signal("codex", "quota_recovered", dedupe=f"ok|{_minute()}")
+        return
+    earliest = None  # (parsed resetsAt, original value) among exhausted windows
+    for _, win in exhausted:
+        raw = win.get("resetsAt")
+        parsed = _to_float(raw)
+        if parsed is not None and (earliest is None or parsed < earliest[0]):
+            earliest = (parsed, raw)
+    dedupe = str(earliest[1]) if earliest is not None else "reached"
+    signal("codex", "quota_exhausted", dedupe=dedupe)
+
+
+def main(argv):
+    mode = argv[1] if len(argv) > 1 else None
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else None
+    except Exception:
+        payload = None
+    if payload is None:
+        return 0
+    try:
+        if mode == "claude":
+            handle_claude(payload)
+        elif mode == "codex":
+            handle_codex(payload)
+    except Exception:
+        pass  # hooks must never block the agent
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

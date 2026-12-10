@@ -7,6 +7,7 @@ from pathlib import Path
 import secrets
 import shutil
 import stat
+import statistics
 import sys
 import tempfile
 import time
@@ -89,6 +90,8 @@ def memory_config(args):
     print("Observer:", expected["CLAUDE_MEM_OBSERVER_ENABLED"], "cloud fallback: off")
     print("Managed keys:", ", ".join(sorted(expected)))
     if args.apply:
+        if args.enable and observer_models() != [PROFILES[args.profile]]:
+            raise ValueError("Enabled gateway does not advertise the selected observer model")
         # Keep unrelated settings and existing local API token. Disable sync and provider failovers explicitly.
         updated = {**old, **expected}
         if not updated.get("CLAUDE_MEM_LOCAL_API_TOKEN"):
@@ -105,8 +108,33 @@ def observer_models():
     with opener.open("http://127.0.0.1:18091/observer/v1/models", timeout=3) as res:
         return [item["id"] for item in json.load(res)["data"]]
 
+def observer_stats(path):
+    rows, skipped = [], 0
+    if path.exists():
+        with path.open() as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    if isinstance(row, dict) and row.get("source") == "observer":
+                        rows.append(row)
+                except ValueError:
+                    skipped += 1
+    successful = [r for r in rows if isinstance(r.get("status"), int) and 200 <= r["status"] < 300]
+    latency = [r["seconds"] for r in successful if isinstance(r.get("seconds"), (int, float))]
+    keys = ("prompt_tokens", "completion_tokens", "cached_tokens")
+    return {"recorded_requests": len(rows), "successful": len(successful),
+            "deferred_503": sum(r.get("status") == 503 for r in rows),
+            "usage_reported": sum(all(k in r for k in keys) for r in successful),
+            "known_token_totals": {k: sum(r[k] for r in successful if type(r.get(k)) is int) for k in keys},
+            "median_success_seconds": statistics.median(latency) if latency else None,
+            "malformed_lines": skipped,
+            "note": "Recorded gateway requests only; inspect the upstream queue for dropped observations."}
+
 def observer(args):
     marker = CONFIG / "context-observer.paused"
+    if args.action == "stats":
+        print(json.dumps(observer_stats(HOME / ".local/state/hos/metrics.jsonl"), indent=2))
+        return 0
     if args.action == "pause":
         CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
         marker.touch(mode=0o600)
@@ -198,7 +226,7 @@ def main():
     m.add_argument("--enable", action="store_true", help="explicitly enable upstream observation; after host checks only")
     opt = m.add_mutually_exclusive_group()
     opt.add_argument("--apply", action="store_true"); opt.add_argument("--check", action="store_true")
-    o = subs.add_parser("observer"); o.add_argument("action", choices=("status", "pause", "resume"))
+    o = subs.add_parser("observer"); o.add_argument("action", choices=("status", "pause", "resume", "stats"))
     g = subs.add_parser("wire-graft")
     g.add_argument("--settings", default="~/.config/opencode/opencode.json")
     g.add_argument("--apply", action="store_true")

@@ -162,6 +162,20 @@ class ObserverTests(Base):
         tag = json.loads(response.read())["data"][0]["id"]
         self.assertFalse(lane.held)
         payload = json.dumps({"model":tag, "messages":[{"role":"user","content":"synthetic fixture"}]})
+        import contextlib
+        with contextlib.ExitStack() as active:
+            self.hos.acquire(active, ["agent-npu"])
+            c.request("POST", "/observer/v1/chat/completions", payload, {"Content-Type":"application/json"})
+            response = c.getresponse()
+            self.assertEqual(response.status, 503)
+            self.assertIn("Retry-After", dict(response.getheaders()))
+            response.read()
+        self.assertFalse(lane.held)
+        c.request("POST", "/observer/v1/chat/completions", json.dumps({"model":"wrong", "messages":[]}), {"Content-Type":"application/json"})
+        response = c.getresponse()
+        self.assertEqual(response.status, 400)
+        response.read()
+        self.assertFalse(lane.held)
         c.request("POST", "/observer/v1/chat/completions", payload, {"Content-Type":"application/json"})
         response = c.getresponse()
         self.assertEqual(response.status, 200)

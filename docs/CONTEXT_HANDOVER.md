@@ -1,0 +1,26 @@
+# Local agent handover — native context pack
+
+Owner objective: preserve Herdr-core as orchestration, add native shared knowledge and automatic handover, spend no paid model tokens on background memory processing, protect local research workloads. HOS-specific code, tests, extension manifest, local Claude-Mem settings helper and evaluation tool are provided in this branch. Native third-party packages, hooks, UI mods and hardware/runtime acceptance remain host work.
+
+## Work order
+
+1. Read CONTEXT.md, CONTEXT_EVAL.md, AGENTS.md, RESOURCES.md, PERMISSIONS.md. Record exact checked-out commit and `git status --short`. Run offline checks. Audit patch; do not merge until acceptance. Do not replace existing worktree/config or interrupt active sessions/experiments. Use a separate checkout and private backups.
+2. Build the disposable fixture. Install pinned Memex on the host from exact upstream after source/license review; record versions/checksums. Enable CPU indexing and token accounting; verify source/project/session identity and cross-agent history. Run in an isolated profile before indexing real history. Test pause/rollback.
+3. Prepare the local-only Claude-Mem settings (observer disabled, sync/fallback off), use its native installers on reviewed versions for Claude, Codex, OpenCode V2. Audit effective configs and hooks; disable telemetry. Never allow the upstream default cloud observer. If setup is ambiguous, report BLOCKED. Verify local worker actual environment and egress, preferably enforce loopback-only for the observer process using supported host isolation. Do not remove supervisor credentials or globally disable their network. Use only dummy fixtures while proving no cloud fallback. Check local gateway disabled, pause, wrong model, existing NPU slot busy, exclusive reservation, warm preemption and cleanup. Enable on dummy project only after checks; compare MiniCPM5 balanced and Qwen4 quality for accurate observations, backlog and resource impact. Measure actual error/dropped events and fail closed. No direct flm service bypass.
+4. Run M1–M5, H1/H2, P1/R1 first. Check actual native SessionStart memory injection across linked worktrees and runtimes, Memex exact evidence, and read-only access. Ensure stale results are not treated as fresh test results. Confirm project filtering and negative fixture isolation. Evaluate upstream Open Handoff only if helpful. Do not create a duplicate memory database or tracker.
+5. Install audited pinned Graft, RTK OSS, Context Mode (optional external), Serena one at a time; use native setup commands and backups, inspect generated V2 configs. Re-run permission tests including tool rewrites, deny cloud provider, deny writes from explorer, deny network/GPU/commit/push. No broad shell or MCP allowances. Test raw log evidence retrieval and exit status preservation. Test Graft freshness after source changes. Keep Context Mode execution tools out of workers unless safely scoped. Avoid duplicate context injection.
+6. Install reviewed Herdr Agent Chat and Agent Usage first, followed by session browser and Git/review modules independently. Use native mod installation, a separate evaluation layout and normal approvals. Check Fedora compatibility, live visibility, correct terminal/session identity, attach/steer/interruption, correct provider and model routing. Never bypass HOS to resume local sessions. Keep native hc terminal fallback. Record actual pinned sources and rollback.
+7. Run paired evaluation and collect real native cloud usage, accepted tasks, time, handover effort, retrieval correctness and local observer metrics; no estimates presented as measurement. Run actual contention validation only when owner permits a disposable GPU workload; strict experiments stay exclusive and background indexing is paused. Use CONTEXT_EVAL.md acceptance gates. Record versions, configurations and evidence paths in private host report. Share sanitized aggregate results only.
+8. Return concise implementation and validation report, remaining blockers, exact commits/PRs, and recommended enablement settings. Keep all failures and negative results. If a tool duplicates another without measured benefit, propose leaving it disabled. Only merge or enable on real projects with owner approval.
+
+## Required output from local agent
+
+- Component/version/license/provenance matrix with status: installed, verified, failed, deferred; distinguish native package setup from tested integration.
+- Before/after HOS and agent configuration changes (sanitized), no private tokens/logs.
+- M1–M5, H1/H2, G1/O1, P1/R1/U1 results, including exact evidence locations and failed cases.
+- Actual observer local model, confirmed no unexpected cloud requests, capture quality, blocked/deferred/dropped observations, tokens and latency, cleanup/experiment evidence.
+- Paired evaluation JSON and summary, incomplete usage coverage and caveats.
+- Native Herdr mod tests and rollback instructions.
+- Small focused patch/PR for any required HOS extension or upstream compatibility issue; no wholesale rewrite, no fake success.
+
+Do not treat offline CI as proof of hardware, native plugin, or cross-agent behavior. The configured local-only policy is not a security boundary against arbitrary same-user code; use supported OS isolation and verify real processes.

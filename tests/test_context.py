@@ -59,6 +59,24 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ctx.graft_wiring({"mcp":{"legacy":{"command":"x"}}}, "/x")
 
+    def test_observer_stats_separates_local_agents_and_missing_usage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "metrics.jsonl"
+            rows = [
+                {"source":"agent","status":200,"prompt_tokens":999},
+                {"source":"observer","status":503,"seconds":0},
+                {"source":"observer","status":200,"seconds":2},
+                {"source":"observer","status":200,"seconds":4,"prompt_tokens":30,"completion_tokens":2,"cached_tokens":15},
+            ]
+            path.write_text("\n".join(json.dumps(r) for r in rows) + "\nmalformed\n")
+            result = ctx.observer_stats(path)
+            self.assertEqual(result["recorded_requests"], 3)
+            self.assertEqual(result["deferred_503"], 1)
+            self.assertEqual(result["usage_reported"], 1)
+            self.assertEqual(result["known_token_totals"]["prompt_tokens"], 30)
+            self.assertEqual(result["median_success_seconds"], 3)
+            self.assertEqual(result["malformed_lines"], 1)
+
     def test_manifest(self):
         entries = json.loads((ctx.DATA / "extensions.json").read_text())
         self.assertEqual(len({x["id"] for x in entries}), len(entries))

@@ -14,3 +14,9 @@ variable because MTP acceptance depends on output). After a full server restart 
 re-served with 264K tokens cached from disk: TTFT 58 s vs 136 s cold, answer correct.
 
 Not yet measured: 1M, agent-loop quality at 512K, compaction behaviour, NPU overlap.
+
+## Agent-loop comparison and default
+Identical implementation task (see `docs/VALIDATION.md`): 128K finished in 337 s, 512K in 514 s, both accepted on the first
+attempt with the working context under ~35K tokens. A first 512K attempt stalled (`docs/bench/stall-f3a-gufo.log`). Default
+stays **131072**; 512K (`HOS_GPU_CONTEXT=524288`, RAM cache 12, optional disk cache) is for tasks that need >100K working
+context. Do not run 512K unattended without the worker timeout; stall root cause is open.

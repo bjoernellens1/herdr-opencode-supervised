@@ -30,7 +30,7 @@ Everything runs in hc terminals, so the hc app is the one place to watch and tal
 
 ## GPU agent autonomy and long-context profiles
 
-See [GPU worker tuning](docs/GPU_PROFILES.md) for role budgets, expanded shell access, opt-in PR reads, 128K–1M context selection and safe Gufo checkpoint storage. Use `hos gpu-profile` to inspect the effective profile. Keep the 128K baseline until host validation; 512K is a candidate everyday profile and 1M is opt-in. The NPU retains its separate smaller budgets.
+See [GPU worker tuning](docs/GPU_PROFILES.md) for role budgets, expanded shell access, opt-in PR reads, 128K–1M context selection and safe Gufo checkpoint storage. Use `hos gpu-profile` to inspect the effective profile. 128K stays the default (validated on real assignments: 512K gave no quality gain on tasks under ~35K working context and had one intermittent stall); 512K is an opt-in long-context profile and 1M is unevaluated. The NPU retains its separate smaller budgets.
 
 ## Resource policy
 

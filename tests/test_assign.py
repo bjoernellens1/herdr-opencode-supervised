@@ -195,6 +195,45 @@ class LeaseHold(Base):
         self.assertIn("new", out.getvalue())
         self.assertNotIn("old line", out.getvalue())
 
+class EffortPersistence(Base):
+    """An explicit --effort override is persisted by assign and must reach the worker on every turn."""
+
+    def assign_ns(self, **kw):
+        base = dict(role="implementer", worktree=str(self.worktree), task=str(self.task), name="job-1",
+                    backend="gpu", timeout=60, opencode=None, npu_profile=None, effort=None, share=False)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def hold_ns(self, name="job-1"):
+        seen = {}
+        def fake_worker(ns, track):
+            seen["ns"] = ns
+            return 0
+        Path(hos.load_record(name)["log"]).write_text("")  # lease_hold tails this log for the session id
+        with patch.object(hos, "worker", side_effect=fake_worker):
+            self.assertEqual(hos.lease_hold(argparse.Namespace(name=name)), 0)
+        return seen["ns"]
+
+    def test_effort_survives_lease_hold(self):
+        with patch.object(hos, "launch"):
+            self.out(hos.assign, self.assign_ns(effort="high"))
+        self.assertEqual(hos.load_record("job-1")["effort"], "high")
+        self.assertEqual(self.hold_ns().effort, "high")
+
+    def test_effort_survives_continuation(self):
+        with patch.object(hos, "launch"):
+            self.out(hos.assign, self.assign_ns(effort="high"))
+        hos.update_record("job-1", resume_turn="ses_test", state="starting", pid=None, start=None)  # steer relaunch path
+        ns = self.hold_ns()
+        self.assertEqual(ns.effort, "high")
+        self.assertEqual(ns.resume_session, "ses_test")
+
+    def test_no_effort_stays_none(self):
+        with patch.object(hos, "launch"):
+            self.out(hos.assign, self.assign_ns())
+        self.assertNotIn("effort", hos.load_record("job-1"))
+        self.assertIsNone(self.hold_ns().effort)
+
 class Listing(Base):
     def test_agents_table_and_json(self):
         pid, start = self.holder()

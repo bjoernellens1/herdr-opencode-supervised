@@ -1396,7 +1396,7 @@ def lease_hold(args):
     ns = argparse.Namespace(worktree=rec["worktree"], task=rec["task_file"], backend=rec["backend"],
                             role=rec["role"], timeout=rec["timeout"], opencode=rec["opencode"],
                             npu_profile=rec["npu_profile"], log=rec["log"], resume_session=rec.get("resume_turn"),
-                            effort=getattr(rec, "effort", None), name=rec.get("name") or args.name)
+                            effort=rec.get("effort"), name=rec.get("name") or args.name)
     if rec.get("share"):
         os.environ["HOS_SHARE"] = "1"  # this assignment shares its backend with whoever holds the lease
     def track(state, **fields):

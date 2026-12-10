@@ -14,6 +14,7 @@ import re
 import subprocess as sp
 import sys
 import threading
+import time
 import uuid
 
 PROTOCOL_VERSION = 1
@@ -32,6 +33,19 @@ def send(obj):
     with OUT:
         sys.stdout.write(json.dumps(obj) + "\n")
         sys.stdout.flush()
+
+CHROME = re.compile(r"[\u2580-\u259f\u2b1d]|ctrl\+p|esc interrupt|shift\+tab")
+
+def clean_screen(text):
+    """Drop TUI frame lines (block-drawing rules, key hints) and the left gutter; keep the conversation text."""
+    lines = []
+    for line in text.splitlines():
+        if CHROME.search(line):
+            continue
+        line = re.sub(r"^\s*[\u2503\u2502|]\s?", "", line).rstrip()
+        if line.strip() or (lines and lines[-1]):
+            lines.append(line)
+    return "\n".join(lines).strip()
 
 def text_of(prompt):
     parts = []
@@ -87,17 +101,41 @@ class Agent:
         else:
             hc("run", "--bg", "--name", sid, "--cwd", sess["cwd"], sess["role"], text)
             sess["started"] = True
-        while not sess["cancel"].is_set():
-            hc("wait", sid, "--timeout", "20", timeout=60, check=False)
-            if self.idle(sid):
+        # A TUI worker is `idle` while it boots and before its first turn starts, so wait until it has been seen
+        # working (or HOS_ACP_START_GRACE seconds pass, for an instant answer) and only then accept idle/blocked/done.
+        poll = float(os.environ.get("HOS_ACP_POLL", "1"))
+        grace = float(os.environ.get("HOS_ACP_START_GRACE", "60"))
+        limit = float(os.environ.get("HOS_ACP_TURN_TIMEOUT", "1800"))
+        began = time.monotonic()
+        seen_working = False
+        while not sess["cancel"].is_set() and time.monotonic() - began < limit:
+            status, state = self.status(sid)
+            if state == "finished":
                 break
+            seen_working = seen_working or status == "working"
+            if status in ("idle", "done", "blocked", "error", None):
+                if seen_working or time.monotonic() - began >= grace:
+                    break
+            sess["cancel"].wait(poll)
         after = hc("read", sid, check=False)
-        new = after[len(before):] if after.startswith(before) else after
-        if new.strip():
+        new = clean_screen(after[len(before):] if after.startswith(before) else after)
+        if new:
             send({"jsonrpc": "2.0", "method": "session/update",
                   "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk",
-                                                          "content": {"type": "text", "text": new.strip()[-8000:]}}}})
+                                                          "content": {"type": "text", "text": new[-8000:]}}}})
         return {"stopReason": "cancelled" if sess["cancel"].is_set() else "end_turn"}
+
+    def status(self, sid):
+        try:
+            info = json.loads(hc("get", sid, "--json"))
+        except (ValueError, RuntimeError):
+            return None, "finished"
+        # `status` is an object ({"app": ..., "state": "idle"|"working"|...}) when the program reports OSC 7501;
+        # older/plain terminals report a string or nothing.
+        status = info.get("status")
+        if isinstance(status, dict):
+            status = status.get("state")
+        return status, info.get("state")
 
     def idle(self, sid):
         try:

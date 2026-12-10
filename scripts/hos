@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -222,6 +223,10 @@ def read_task(path):
         raise ValueError("Task must contain 1–24000 bytes; use a bounded assignment.")
     return task
 
+def worktree_lock(stack, root):
+    """One writer per worktree: a second worker/chat on the same directory is refused (Busy)."""
+    return acquire(stack, ["wt-" + hashlib.sha1(str(root).encode()).hexdigest()[:16]])
+
 def worker(args, track=None):
     """Run one worker turn holding the leases. `track(state, **fields)` reports progress to hos assign records.
     args.log appends to an existing log; args.resume_session continues an OpenCode session."""
@@ -230,6 +235,7 @@ def worker(args, track=None):
     task = read_task(args.task)
     resume = getattr(args, "resume_session", None)
     with contextlib.ExitStack() as locks:
+        worktree_lock(locks, root)
         backend, fds = worker_locks(locks, args.backend, args.role)
         cli = args.opencode or "opencode"
         print("OpenCode:", require_opencode_v2(cli), flush=True)
@@ -297,6 +303,7 @@ def chat(args):
     root = Path(args.dir or os.getcwd()).resolve(strict=True)
     args.role = args.role or ("implementer" if args.backend == "gpu" else "light-editor")
     with contextlib.ExitStack() as locks:
+        worktree_lock(locks, root)
         backend, fds = worker_locks(locks, args.backend, args.role)
         cli = args.opencode or "opencode"
         require_opencode_v2(cli)
@@ -333,6 +340,94 @@ def chat(args):
             dropin.unlink(missing_ok=True)
             ctl("daemon-reload", check=False)
 
+GATEWAY_PORTS = {"gpu": 18090, "npu": 18091}  # scripts/hos-gateway
+
+def gateway_up(backend):
+    with socket.socket() as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex(("127.0.0.1", GATEWAY_PORTS[backend])) == 0
+
+def ensure_gateway(backend):
+    if gateway_up(backend):
+        return
+    ctl("start", "hos-gateway.service", check=False)
+    for _ in range(20):
+        if gateway_up(backend):
+            return
+        time.sleep(0.5)
+    raise RuntimeError("hos-gateway is not running; systemctl --user start hos-gateway (see docs/AGENTS.md)")
+
+def osc_status(state):
+    """OSC 7501 Program Status Protocol report understood by Herdr-core (idle|working|blocked|done|error|clear)."""
+    return f"\x1b]7501;state={state}:app=hos\x1b\\".encode()
+
+def lane_state(backend, timeout=1.0):
+    """working while the gateway has requests in flight on this agent's accelerator lane, else idle. This is
+    lane-level: two agents sharing one lane see each other's activity."""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{GATEWAY_PORTS[backend]}/hos/status", timeout=timeout) as res:
+            return "working" if json.load(res).get("active") else "idle"
+    except (OSError, ValueError):
+        return "idle"
+
+def status_loop(backend, stop, write, interval=1.0, probe=None):
+    probe = probe or lane_state
+    last = None
+    while not stop.is_set():
+        state = probe(backend)
+        if state != last:
+            write(osc_status(state))
+            last = state
+        stop.wait(interval)
+    write(osc_status("clear"))
+
+def agent(args):
+    """Interactive OpenCode terminal that holds NO accelerator while idle: its provider points at hos-gateway,
+    which takes the lease and loads the model per request and unloads after the warm TTL. Meant to run inside an
+    hc terminal (hc run <template>), so humans take over with `hc attach` and supervisors steer with `hc send`."""
+    root = Path(args.dir or os.getcwd()).resolve(strict=True)
+    role = args.role
+    backend = args.backend
+    if backend == "auto":
+        backend = "npu" if role in NPU_ROLES else "gpu"
+    if backend == "npu" and role not in NPU_ROLES:
+        raise ValueError("Role not eligible for NPU")
+    name = args.name or f"{role}-{os.getpid()}"
+    if not NAME_RE.fullmatch(name):
+        raise ValueError("Agent names use 1-32 of a-z 0-9 - _")
+    cli = args.opencode or "opencode"
+    require_opencode_v2(cli)
+    with contextlib.ExitStack() as locks:
+        worktree_lock(locks, root)
+        ensure_gateway(backend)
+        profile = args.npu_profile or DEFAULT_NPU_PROFILE
+        model = f"hos-{backend}/" + ("worker" if backend == "gpu" else profile)
+        env = local_env()
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
+            "model": model, "default_agent": "hos-" + role,
+            "providers": {f"hos-{backend}": {"settings": {"baseURL": f"http://127.0.0.1:{GATEWAY_PORTS[backend]}/v1"}}}})
+        print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)
+        child = sp.Popen([cli, "--standalone", str(root)], env=env, cwd=root)
+        stop_status = threading.Event()
+        if sys.stdout.isatty():
+            def emit(data):
+                sys.stdout.buffer.write(data); sys.stdout.buffer.flush()
+            threading.Thread(target=status_loop, args=(backend, stop_status, emit), daemon=True).start()
+        save_record({"name": name, "role": role, "backend": backend, "worktree": str(root), "state": "running",
+                     "created": time.time(), "steers": 0, "pid": child.pid, "start": proc_start(child.pid),
+                     "session": None, "log": str(ASSIGNMENTS / (name + ".log")), "interactive": True})
+        try:
+            code = child.wait()
+        except BaseException:
+            child.terminate()
+            raise
+        finally:
+            stop_status.set()
+            if load_record(name).get("state") == "running":
+                update_record(name, state="done", finished=time.time())
+        return code
+
 def chat_runtime_dropin(backend):
     """Workers' servers stop after RuntimeMaxSec (45 min); a chat lasts as long as the user keeps it open,
     so lift the limit for this run with a runtime drop-in that is removed when the chat ends."""
@@ -351,19 +446,29 @@ def experiment(args):
         raise ValueError("No experiment command")
     print("Draining managed workers and reserving accelerators...", file=sys.stderr, flush=True)
     with contextlib.ExitStack() as gpu, contextlib.ExitStack() as npu:
-        # Admission prevents new workers from jumping ahead of a waiting experiment.
-        with contextlib.ExitStack() as admission:
-            acquire(admission, ["admission"], wait=True)
-            gpu_fds = acquire(gpu, ["gpu"], wait=True)
-            stop("gpu")
-            # The NPU stays available to NPU workers by default (owner decision 2026-12-09);
-            # --exclusive also reserves it for latency-sensitive experiments.
-            npu_fds = []
-            if args.exclusive:
-                npu_fds = acquire(npu, ["npu"], wait=True)
-                stop("npu")
+        # Ask warm-but-idle gateway models to unload (hos-gateway watches these flags).
+        exclusive = getattr(args, "exclusive", False)
+        wanted = ["gpu"] + (["npu"] if exclusive else [])
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for backend in wanted:
+            (STATE / f"preempt-{backend}").touch()
+        try:
+            # Admission prevents new workers from jumping ahead of a waiting experiment.
+            with contextlib.ExitStack() as admission:
+                acquire(admission, ["admission"], wait=True)
+                gpu_fds = acquire(gpu, ["gpu"], wait=True)
+                stop("gpu")
+                # The NPU stays available to NPU workers by default (owner decision 2026-12-09);
+                # --exclusive also reserves it for latency-sensitive experiments.
+                npu_fds = []
+                if exclusive:
+                    npu_fds = acquire(npu, ["npu"], wait=True)
+                    stop("npu")
+        finally:
+            for backend in wanted:
+                (STATE / f"preempt-{backend}").unlink(missing_ok=True)
         print("Experiment lease active; managed GPU inference stopped" +
-              ("; NPU reserved." if args.exclusive else "; NPU workers stay available."), file=sys.stderr, flush=True)
+              ("; NPU reserved." if exclusive else "; NPU workers stay available."), file=sys.stderr, flush=True)
         return run_child(command, fds=gpu_fds+npu_fds)
 
 def lease_status(name):
@@ -625,7 +730,11 @@ def launch(rec):
     argv = [sys.executable, str(Path(__file__).resolve()), "_lease-hold", "--name", rec["name"]]
     update_record(rec["name"], launched=time.time())
     hc("rm", rec["name"], check=False)  # a finished terminal of an earlier turn would block the name
-    result = hc("run", "--bg", "--name", rec["name"], "--cwd", rec["worktree"], "--no-parent", "--no-notify",
+    # Child of the calling Herdr terminal (when there is one) so it shows up under its supervisor in the agent tree;
+    # it outlives that terminal, as the lease and model must be cleaned up by the worker itself.
+    parent = os.environ.get("HC_TERMINAL_ID")
+    ownership = ["--parent", parent, "--outlive-parent"] if parent else ["--no-parent"]
+    result = hc("run", "--bg", "--name", rec["name"], "--cwd", rec["worktree"], *ownership, "--no-notify",
                 "--label", "hos=assignment", "--", *argv, check=False)
     if result.returncode:
         update_record(rec["name"], state="failed", error="hc run failed: " + (result.stderr or result.stdout).strip())
@@ -688,7 +797,7 @@ def agents(args):
     for path in sorted(ASSIGNMENTS.glob("*.json")):
         rec = json.loads(path.read_text())
         rec["state"] = effective_state(rec)
-        rec["holds_lease"] = holder_alive(rec) and rec["state"] in LIVE_STATES
+        rec["holds_lease"] = holder_alive(rec) and rec["state"] in LIVE_STATES and not rec.get("interactive")
         rows.append(rec)
     leases = {name: lease_status(name) for name in ("gpu", "npu")}
     if args.json:
@@ -1240,6 +1349,11 @@ def main():
     c.add_argument("--npu-profile", choices=sorted(NPU_PROFILES))
     c.add_argument("--opencode")
     c.add_argument("dir", nargs="?")
+    ag = subs.add_parser("agent", help="Interactive OpenCode agent via hos-gateway (holds no accelerator while idle)")
+    ag.add_argument("--role", choices=sorted(ROLES), required=True)
+    ag.add_argument("--backend", choices=["gpu","npu","auto"], default="auto")
+    ag.add_argument("--name"); ag.add_argument("--npu-profile", choices=sorted(NPU_PROFILES)); ag.add_argument("--opencode")
+    ag.add_argument("dir", nargs="?")
     e = subs.add_parser("experiment")
     e.add_argument("--allow-npu",action="store_true",help="deprecated no-op: the NPU stays available by default")
     e.add_argument("--exclusive",action="store_true",help="also reserve the NPU (latency-sensitive experiments)")
@@ -1259,6 +1373,7 @@ def main():
         elif args.cmd == "_lease-hold": return lease_hold(args)
         elif args.cmd == "experiment": return experiment(args)
         elif args.cmd == "chat": return chat(args)
+        elif args.cmd == "agent": return agent(args)
         elif args.cmd == "validate": return validate(args)
         elif args.cmd == "models": models(args)
         return 0

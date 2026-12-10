@@ -8,8 +8,14 @@ oc="$HOME/.config/opencode"
 skill="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/local-worker"
 codex_skill="$HOME/.agents/skills/local-worker"
 mkdir -p "$lib" "$HOME/.local/bin" "$HOME/.config/hos" "$HOME/.config/systemd/user" "$oc" "$skill" "$codex_skill"
-install -m 755 scripts/hos scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-transcript-follow "$lib/"
+install -m 755 scripts/hos scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-gateway scripts/hos-transcript-follow "$lib/"
 ln -sfn "$lib/hos" "$HOME/.local/bin/hos"
+# Herdr-core agent templates (hc run <role> "<task>"); existing files are preserved.
+hc_templates="$HOME/.config/herdr-core/templates"
+mkdir -p "$hc_templates"
+for t in herdr/templates/*.md; do
+  [[ -e "$hc_templates/$(basename "$t")" ]] || install -m 644 "$t" "$hc_templates/"
+done
 # Don't overwrite host settings, existing OpenCode config, or Claude skill.
 [[ -e "$HOME/.config/hos/host.env" ]] || install -m 600 config/host.env.example "$HOME/.config/hos/host.env"
 for unit in systemd/*.service systemd/*.timer; do install -m 644 "$unit" "$HOME/.config/systemd/user/"; done

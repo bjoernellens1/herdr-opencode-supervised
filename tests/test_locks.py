@@ -50,6 +50,13 @@ class Locks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 hos.worker_locks(worker, "npu", "implementer")
 
+    def test_worktree_has_single_writer(self):
+        with contextlib.ExitStack() as first, contextlib.ExitStack() as second:
+            hos.worktree_lock(first, "/tmp/wt-a")
+            with self.assertRaises(hos.Busy):
+                hos.worktree_lock(second, "/tmp/wt-a")
+            hos.worktree_lock(second, "/tmp/wt-b")  # other worktrees are independent
+
     def test_start_admission_serializes_model_starts(self):
         with contextlib.ExitStack() as outer:
             gate = hos.start_admission(outer)

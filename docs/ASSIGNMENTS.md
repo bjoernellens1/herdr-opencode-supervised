@@ -13,7 +13,7 @@ hc attach NAME                      # watch the terminal (ctrl+\ detaches); opti
 
 ## How the lease stays correct
 
-`hos assign` validates the worktree and task, copies the task to `~/.local/state/hos/assignments/NAME.task.md`, writes `NAME.json` (state, log path, pid) and runs `hc run --bg --name NAME --cwd WT --no-parent --no-notify -- python hos _lease-hold --name NAME`. The assigning process takes no lease. `hos _lease-hold` is `worker()` plus progress records: it acquires the flock leases, stops/starts the model unit, runs OpenCode as its child, and on exit stops the model and drops the leases. Everything lives and dies with that one process:
+`hos assign` validates the worktree and task, copies the task to `~/.local/state/hos/assignments/NAME.task.md`, writes `NAME.json` (state, log path, pid) and runs `hc run --bg --name NAME --cwd WT --no-notify -- python hos _lease-hold --name NAME` (with `--parent $HC_TERMINAL_ID --outlive-parent` when started from an hc terminal, else `--no-parent`). The assigning process takes no lease. `hos _lease-hold` is `worker()` plus progress records: it acquires the flock leases, stops/starts the model unit, runs OpenCode as its child, and on exit stops the model and drops the leases. Everything lives and dies with that one process:
 
 - terminal closed or `hc kill`: SIGHUP/SIGTERM become `KeyboardInterrupt`, the OpenCode process group is killed, the model unit is stopped, the leases are released;
 - process crashed or SIGKILLed: the kernel drops the flocks; `hos agents` shows state `lost`, and `hos cancel NAME` stops a model unit that was left running (only if it can take the leases, i.e. nobody else owns them);

@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """MCP (stdio) adapter: native delegation tools for Claude Code / Codex, as a thin layer over Herdr-core (`hc`)
 and HOS. Register with:  claude mcp add --scope user hos -- hos mcp    |    codex mcp add hos -- hos mcp
-Orchestration stays in hc (spawn, tree, send, wait); this adds no state of its own."""
+Orchestration stays in hc (spawn, tree, send, wait); this adds no state of its own.
+
+Supervisor failover: when HOS_SUPERVISOR_ID names this server (e.g. claude, codex, local-qwen4), the
+consequential tools (hos_spawn, hos_send, hos_cancel, hos_ack) are fenced by the sibling `hos-supervisor`:
+`check --holder $ID --generation $GEN` must pass before hc is touched; a FENCED result is returned as an
+error and hc is never called. HOS_SUPERVISOR_GEN fixes the generation; if unset it is adopted ONCE at
+server startup from the owner row, but only when this server is the current holder (otherwise every
+consequential tool refuses with a FENCED message until hos_claim succeeds). If HOS_SUPERVISOR_ID is
+unset the server is UNMANAGED: nothing is fenced and no supervisor call is made."""
 import json
 import os
 import re
 import subprocess as sp
 import sys
+from pathlib import Path
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "local-chat")
@@ -25,6 +34,41 @@ def hos(*args, timeout=60):
     res = sp.run([sys.executable, exe, *args], capture_output=True, text=True, timeout=timeout)
     return ((res.stdout or "") + (res.stderr or "")).strip()
 
+GEN = None  # adopted supervisor generation; None until adopted (consequential tools then refuse)
+
+def supervisor(*args, timeout=30):
+    res = sp.run([sys.executable, str(Path(__file__).resolve().with_name("hos-supervisor")), *args],
+                 capture_output=True, text=True, timeout=timeout)
+    return res
+
+def adopt_generation():
+    """Once at startup: take the owner's generation, but only when this server is the current holder."""
+    global GEN
+    sid = os.environ.get("HOS_SUPERVISOR_ID")
+    if not sid or (os.environ.get("HOS_SUPERVISOR_GEN") or "").strip():
+        return
+    try:
+        res = supervisor("owner")
+        if res.returncode == 0:
+            row = json.loads(res.stdout)
+            if row.get("holder") == sid:
+                GEN = int(row["generation"])
+    except (ValueError, sp.SubprocessError, OSError):
+        pass  # no/unreachable owner row: GEN stays unset, consequential tools refuse (or stay unmanaged)
+
+def require_current():
+    """Fence gate for consequential tools. Unmanaged (no HOS_SUPERVISOR_ID) passes silently."""
+    sid = os.environ.get("HOS_SUPERVISOR_ID")
+    if not sid:
+        return
+    gen = GEN if GEN is not None else 0  # generation 0 never matches an owner row (they start at 1)
+    res = supervisor("check", "--holder", sid, "--generation", str(gen))
+    if res.returncode == 0:
+        return
+    msg = (res.stderr or "").strip()
+    raise RuntimeError(msg if msg.startswith("FENCED:") else
+                       f"FENCED: supervisor check failed (exit {res.returncode}): {msg[:500] or 'no detail'}")
+
 def need_name(args):
     name = args.get("name", "")
     if not NAME.fullmatch(name):
@@ -35,6 +79,7 @@ def t_agents(a):
     return hc("ls", "--json", *(["--all"] if a.get("all") else [])) + "\n" + hos("agents")
 
 def t_spawn(a):
+    require_current()
     role, name, task = a.get("role"), need_name(a), a.get("task", "")
     if role not in ROLES:
         raise ValueError("role must be one of " + ", ".join(ROLES))
@@ -63,6 +108,7 @@ def t_spawn(a):
     return hc("run", "--bg", "--name", name, *(["--cwd", cwd] if cwd else []), "--json", role, task)
 
 def t_send(a):
+    require_current()
     text = a.get("text", "")
     if not text.strip():
         raise ValueError("text required")
@@ -76,6 +122,7 @@ def t_read(a):
     return out[-int(a.get("max_chars", 6000)):]
 
 def t_cancel(a):
+    require_current()
     return hc("interrupt", need_name(a)) if a.get("interrupt_only") else hc("kill", need_name(a))
 
 def t_resources(a):
@@ -83,6 +130,43 @@ def t_resources(a):
 
 def t_result(a):
     return hos("result", need_name(a))
+
+def t_inbox(a):
+    res = supervisor("inbox", *(["--unacked"] if a.get("unacked") else []))
+    if res.returncode:
+        raise RuntimeError((res.stderr or "").strip() or f"inbox failed (exit {res.returncode})")
+    return res.stdout.strip()
+
+def t_ack(a):
+    sid = os.environ.get("HOS_SUPERVISOR_ID")
+    if not sid:
+        raise ValueError("hos_ack needs HOS_SUPERVISOR_ID (this server is unmanaged)")
+    rid = a.get("id")
+    if not rid:
+        raise ValueError("id required")
+    require_current()
+    res = supervisor("ack", str(rid), "--holder", sid, "--generation", str(GEN if GEN is not None else 0))
+    if res.returncode == 3:
+        raise RuntimeError((res.stderr or "").strip() or "FENCED: ack refused")
+    if res.returncode:
+        raise RuntimeError((res.stderr or "").strip() or f"ack failed (exit {res.returncode})")
+    return res.stdout.strip()
+
+def t_claim(a):
+    sid = os.environ.get("HOS_SUPERVISOR_ID")
+    if not sid:
+        raise ValueError("hos_claim needs HOS_SUPERVISOR_ID (this server is unmanaged)")
+    global GEN
+    res = supervisor("claim", "--holder", sid)
+    if res.returncode == 3:
+        raise RuntimeError((res.stderr or "").strip() or "FENCED: claim refused")
+    if res.returncode:
+        raise RuntimeError((res.stderr or "").strip() or f"claim failed (exit {res.returncode})")
+    try:  # adopt the new generation for the rest of this server's life
+        GEN = int(json.loads(res.stdout)["generation"])
+    except (ValueError, KeyError, TypeError):
+        pass
+    return res.stdout.strip()
 
 STR = {"type": "string"}
 TOOLS = {
@@ -95,6 +179,9 @@ TOOLS = {
     "hos_cancel": ("Kill an agent's terminal, or only interrupt its turn with interrupt_only.", {"name": STR, "interrupt_only": {"type": "boolean"}}, ["name"], t_cancel),
     "hos_resources": ("Show GPU/NPU lease state, memory floor and offload hints.", {}, [], t_resources),
     "hos_result": ("Print the saved final answer of a worker that auto-closed (workers close ~5 min after going idle).", {"name": STR}, ["name"], t_result),
+    "hos_inbox": ("List durable supervisor reports for this project (oldest first; unacked=true only unacknowledged).", {"unacked": {"type": "boolean"}}, [], t_inbox),
+    "hos_ack": ("Acknowledge a durable supervisor report as this server (fenced).", {"id": STR}, ["id"], t_ack),
+    "hos_claim": ("Claim supervisor ownership after a handback to this server; adopts the new generation (fenced).", {}, [], t_claim),
 }
 
 def handle(msg):
@@ -122,6 +209,7 @@ def handle(msg):
     raise KeyError("method not found: " + str(method))
 
 def main():
+    adopt_generation()
     for line in sys.stdin:
         if not line.strip():
             continue

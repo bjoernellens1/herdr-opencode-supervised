@@ -39,6 +39,11 @@ adapters** — no terminal-screen parsing. A signal is a row `(project, ts, sour
 detail)` where `source` names the producer (`claude`, `codex`, …) and `kind` is one of
 `quota_exhausted`, `quota_recovered`, `api_error`. Every insert runs in `BEGIN IMMEDIATE` and journals
 a row; a repeated `(project, source, kind, dedupe_key)` is a no-op returning `{"duplicate": true}`.
+**Re-exhaustion:** because limits recur, `quota_exhausted` inserts fold a per-`(project, source)`
+recovery epoch (the count of `quota_recovered` rows for that source at insert time) into the stored
+key — plain key for epoch 0, `KEY#eN` for `N >= 1` — so repeats within one epoch still dedupe to one
+row, while the same natural key after a recovery inserts a new row and `quota-status` reports the
+re-exhaustion. `quota_recovered`/`api_error` keys are never folded.
 
 `quota-status` is a **pure deterministic function** of the signals for one source: consider only
 `quota_exhausted`/`quota_recovered` newer than `now - max_age` (default 21600 s), take the newest

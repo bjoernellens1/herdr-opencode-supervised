@@ -274,6 +274,86 @@ class SignalLogCLI(QuotaBase):
         self.assertEqual(self.quota_status("codex")["status"], "exhausted")
         self.assertEqual(self.signal_rows()[0]["dedupe_key"], "reached")
 
+    # --- D1 regressions: re-exhaustion after recovery must not be swallowed by the dedupe key ---
+
+    def test_repeated_identical_exhaustion_without_recovery_is_one_row(self):
+        # dedupe's original purpose: identical events with NO intervening recovery stay one row
+        payload = json.dumps({"hook_event_name": "StopFailure", "session_id": "s1",
+                              "error": "rate_limit"})
+        for _ in range(3):
+            self.hook("claude", payload)
+        rows = [r for r in self.signal_rows() if r["kind"] == "quota_exhausted"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["dedupe_key"], "s1|rate_limit")
+        self.assertEqual(self.quota_status("claude")["status"], "exhausted")
+
+    def test_hook_claude_reexhaust_after_recovery_inserts_new_row(self):
+        stopfailure = json.dumps({"hook_event_name": "StopFailure", "session_id": "s1",
+                                  "error": "rate_limit"})
+        self.hook("claude", stopfailure)
+        self.assertEqual(self.quota_status("claude")["status"], "exhausted")
+        self.hook("claude", json.dumps({"hook_event_name": "Stop", "session_id": "s1"}))
+        self.assertEqual(self.quota_status("claude")["status"], "ok")
+        self.hook("claude", stopfailure)  # SAME session+error after recovery: must insert a new row
+        self.hook("claude", stopfailure)  # ... and repeat within the new epoch still dedupes
+        exhausted = [r for r in self.signal_rows() if r["kind"] == "quota_exhausted"]
+        self.assertEqual(len(exhausted), 2)
+        self.assertEqual(exhausted[0]["dedupe_key"], "s1|rate_limit")
+        self.assertNotEqual(exhausted[1]["dedupe_key"], exhausted[0]["dedupe_key"])
+        self.assertEqual(self.quota_status("claude")["status"], "exhausted")
+
+    def test_hook_claude_notification_reexhaust_after_recovery_inserts_new_row(self):
+        notif = json.dumps({"hook_event_name": "Notification", "session_id": "s1",
+                            "notification_type": "quota_auto_resume_x"})
+        self.hook("claude", notif)
+        self.assertEqual(self.quota_status("claude")["status"], "exhausted")
+        self.hook("claude", json.dumps({"hook_event_name": "Stop", "session_id": "s1"}))
+        self.assertEqual(self.quota_status("claude")["status"], "ok")
+        self.hook("claude", notif)
+        exhausted = [r for r in self.signal_rows() if r["kind"] == "quota_exhausted"]
+        self.assertEqual(len(exhausted), 2)
+        self.assertEqual(self.quota_status("claude")["status"], "exhausted")
+
+    def test_hook_codex_reexhaust_after_recovery_inserts_new_row(self):
+        reached = json.dumps({"rateLimits": {"primary": {"usedPercent": 10, "resetsAt": 1},
+                                             "rateLimitReachedType": "soft"}})
+        self.hook("codex", reached)
+        self.assertEqual(self.quota_status("codex")["status"], "exhausted")
+        self.assertEqual(self.signal_rows()[0]["dedupe_key"], "reached")
+        self.hook("codex", json.dumps({"rateLimits": {"primary": {"usedPercent": 5, "resetsAt": 2},
+                                                      "rateLimitReachedType": None}}))
+        self.assertEqual(self.quota_status("codex")["status"], "ok")
+        self.hook("codex", reached)  # same constant "reached" key after recovery
+        self.hook("codex", reached)
+        exhausted = [r for r in self.signal_rows() if r["kind"] == "quota_exhausted"]
+        self.assertEqual(len(exhausted), 2)
+        self.assertEqual(exhausted[0]["dedupe_key"], "reached")
+        self.assertNotEqual(exhausted[1]["dedupe_key"], "reached")
+        self.assertEqual(self.quota_status("codex")["status"], "exhausted")
+
+    def test_signal_exhaustion_epoch_is_per_source_and_project(self):
+        # the epoch counts quota_recovered rows of the SAME (project, source) only
+        self.sup("signal", "--source", "claude", "--kind", "quota_recovered", "--dedupe", "r1")
+        self.sup("signal", "--source", "codex", "--kind", "quota_exhausted", "--dedupe", "reached")
+        self.assertEqual([r["dedupe_key"] for r in self.sup_json("signals", "--source", "codex")],
+                         ["reached"])  # claude's recovery does not suffix codex keys
+        self.sup("--project", "other", "signal", "--source", "claude", "--kind", "quota_exhausted",
+                 "--dedupe", "x")
+        self.assertEqual([r["dedupe_key"] for r in self.sup_json("--project", "other", "signals")],
+                         ["x"])  # another project is unaffected
+        # with a recovery in this project, the next claude exhaustion folds epoch 1 into the key
+        self.sup("signal", "--source", "claude", "--kind", "quota_exhausted", "--dedupe", "x")
+        self.assertEqual([r["dedupe_key"] for r in self.sup_json("signals", "--source", "claude")],
+                         ["r1", "x#e1"])
+        # repeat within the same epoch dedupes; recovered/api_error keys are never folded
+        self.sup("signal", "--source", "claude", "--kind", "quota_exhausted", "--dedupe", "x")
+        self.sup("signal", "--source", "claude", "--kind", "quota_recovered", "--dedupe", "r2")
+        self.sup("signal", "--source", "claude", "--kind", "quota_recovered", "--dedupe", "r2")
+        self.sup("signal", "--source", "claude", "--kind", "api_error", "--dedupe", "e1")
+        self.sup("signal", "--source", "claude", "--kind", "api_error", "--dedupe", "e1")
+        self.assertEqual([r["dedupe_key"] for r in self.sup_json("signals", "--source", "claude")],
+                         ["r1", "x#e1", "r2", "e1"])
+
     def test_hook_codex_bare_object_and_string_numbers(self):
         self.hook("codex", json.dumps({"primary": {"usedPercent": "100", "resetsAt": "42"}}))
         self.assertEqual(self.quota_status("codex")["status"], "exhausted")

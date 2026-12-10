@@ -334,6 +334,17 @@ def cmd_signal(args):
     try:
         row = owner_row(db, args.project)
         generation = row["generation"] if row else 0
+        if args.kind == "quota_exhausted":
+            # A static dedupe key would swallow a re-exhaustion that follows a recovery
+            # (exhaust -> recover -> exhaust, same natural key). Fold a per-(project, source)
+            # recovery epoch into the effective key: epoch 0 keeps the plain key, epoch N>=1
+            # stores "KEY#eN". Repeats within one epoch still dedupe; each recovery opens a
+            # new epoch, so a genuine re-exhaustion always inserts a fresh row.
+            epoch = db.execute("SELECT COUNT(*) FROM signals WHERE project=? AND source=? "
+                               "AND kind='quota_recovered'",
+                               (args.project, args.source)).fetchone()[0]
+            if epoch:
+                dedupe = f"{dedupe}#e{epoch}"
         if db.execute("SELECT 1 FROM signals WHERE project=? AND source=? AND kind=? AND dedupe_key=?",
                       (args.project, args.source, args.kind, dedupe)).fetchone():
             db.rollback()

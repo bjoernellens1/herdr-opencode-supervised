@@ -129,6 +129,33 @@ class Lane:
                 return True
         return False
 
+def extract_usage(body):
+    """Token usage from an OpenAI-style JSON body or an SSE stream (last chunk carrying `usage`)."""
+    candidates = []
+    try:
+        candidates.append(json.loads(body))
+    except ValueError:
+        for line in body.decode(errors="replace").splitlines():
+            if line.startswith("data:") and "usage" in line:
+                with contextlib.suppress(ValueError):
+                    candidates.append(json.loads(line[5:].strip()))
+    for item in reversed(candidates):
+        usage = item.get("usage") if isinstance(item, dict) else None
+        if isinstance(usage, dict):
+            details = usage.get("prompt_tokens_details") or {}
+            return {"prompt_tokens": usage.get("prompt_tokens", 0), "completion_tokens": usage.get("completion_tokens", 0),
+                    "cached_tokens": details.get("cached_tokens", 0) if isinstance(details, dict) else 0}
+    return {}
+
+def record_metric(hos, backend, seconds, status, usage):
+    row = {"t": time.time(), "backend": backend, "seconds": round(seconds, 3), "status": status, **usage}
+    try:
+        hos.METRICS.parent.mkdir(parents=True, exist_ok=True)
+        with hos.METRICS.open("a") as stream:
+            stream.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
+
 class Handler(BaseHTTPRequestHandler):
     lane = None
     protocol_version = "HTTP/1.1"
@@ -172,6 +199,8 @@ class Handler(BaseHTTPRequestHandler):
         except Unavailable as exc:
             return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
         try:
+            started = time.monotonic()
+            tail = bytearray()
             conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=3600)
             headers = {k: v for k, v in self.headers.items() if k.lower() not in {"host", "connection", "content-length"}}
             conn.request(self.command, self.path, body=data, headers=headers)
@@ -183,10 +212,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             while chunk := res.read1(8192):
+                tail += chunk
+                del tail[:-262144]
                 self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
                 self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
             conn.close()
+            if data:
+                record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status, extract_usage(bytes(tail)))
         except OSError:
             self.close_connection = True
         finally:

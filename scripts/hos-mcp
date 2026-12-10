@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""MCP (stdio) adapter: native delegation tools for Claude Code / Codex, as a thin layer over Herdr-core (`hc`)
+and HOS. Register with:  claude mcp add --scope user hos -- hos mcp    |    codex mcp add hos -- hos mcp
+Orchestration stays in hc (spawn, tree, send, wait); this adds no state of its own."""
+import json
+import os
+import re
+import subprocess as sp
+import sys
+
+NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "local-chat")
+
+def hc(*args, timeout=60):
+    exe = os.environ.get("HOS_HC") or "hc"
+    res = sp.run([exe, *args], capture_output=True, text=True, timeout=timeout)
+    out = (res.stdout or "") + (res.stderr or "")
+    if res.returncode:
+        raise RuntimeError(f"hc {args[0]} failed: {out.strip()[:2000]}")
+    return out.strip()
+
+def hos(*args, timeout=60):
+    exe = os.environ.get("HOS_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "hos")
+    res = sp.run([sys.executable, exe, *args], capture_output=True, text=True, timeout=timeout)
+    return ((res.stdout or "") + (res.stderr or "")).strip()
+
+def need_name(args):
+    name = args.get("name", "")
+    if not NAME.fullmatch(name):
+        raise ValueError("name must be 1-32 of a-z 0-9 - _")
+    return name
+
+def t_agents(a):
+    return hc("ls", "--json", *(["--all"] if a.get("all") else [])) + "\n" + hos("agents")
+
+def t_spawn(a):
+    role, name, task = a.get("role"), need_name(a), a.get("task", "")
+    if role not in ROLES:
+        raise ValueError("role must be one of " + ", ".join(ROLES))
+    if not task.strip() or len(task.encode()) > 24000:
+        raise ValueError("task must contain 1-24000 bytes")
+    cwd = a.get("cwd")
+    parent = os.environ.get("HC_TERMINAL_ID")
+    task += f"\n\nReport when done or blocked with: hc send {parent} \"<message>\"" if parent else ""
+    return hc("run", "--bg", "--name", name, *(["--cwd", cwd] if cwd else []), "--json", role, task)
+
+def t_send(a):
+    text = a.get("text", "")
+    if not text.strip():
+        raise ValueError("text required")
+    return hc("send", need_name(a), text)
+
+def t_wait(a):
+    return hc("wait", need_name(a), "--timeout", str(int(a.get("timeout", 120))), timeout=int(a.get("timeout", 120)) + 30)
+
+def t_read(a):
+    out = hc("read", need_name(a))
+    return out[-int(a.get("max_chars", 6000)):]
+
+def t_cancel(a):
+    return hc("interrupt", need_name(a)) if a.get("interrupt_only") else hc("kill", need_name(a))
+
+def t_resources(a):
+    return hos("status")
+
+STR = {"type": "string"}
+TOOLS = {
+    "hos_agents": ("List Herdr terminals/agents and HOS assignments with lease state.", {"all": {"type": "boolean"}}, [], t_agents),
+    "hos_spawn": ("Start a local worker from a Herdr template (role) with a bounded task; it appears under this terminal.",
+                  {"role": {"type": "string", "enum": list(ROLES)}, "name": STR, "task": STR, "cwd": STR}, ["role", "name", "task"], t_spawn),
+    "hos_send": ("Send an instruction to a running agent (steering); delivered as terminal input.", {"name": STR, "text": STR}, ["name", "text"], t_send),
+    "hos_wait": ("Wait until an agent stops working (seconds, default 120).", {"name": STR, "timeout": {"type": "integer"}}, ["name"], t_wait),
+    "hos_read": ("Read an agent's recent screen output (compact; last max_chars).", {"name": STR, "max_chars": {"type": "integer"}}, ["name"], t_read),
+    "hos_cancel": ("Kill an agent's terminal, or only interrupt its turn with interrupt_only.", {"name": STR, "interrupt_only": {"type": "boolean"}}, ["name"], t_cancel),
+    "hos_resources": ("Show GPU/NPU lease state, memory floor and offload hints.", {}, [], t_resources),
+}
+
+def handle(msg):
+    method, mid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        return {"protocolVersion": msg["params"].get("protocolVersion", "2025-03-26"), "capabilities": {"tools": {}},
+                "serverInfo": {"name": "hos", "version": "1"}}
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": [{"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r}}
+                          for n, (d, p, r, _) in TOOLS.items()]}
+    if method == "tools/call":
+        params = msg["params"]
+        tool = TOOLS.get(params.get("name"))
+        if not tool:
+            raise KeyError("unknown tool")
+        try:
+            text, err = tool[3](params.get("arguments") or {}), False
+        except (ValueError, RuntimeError, OSError, sp.SubprocessError) as exc:
+            text, err = str(exc), True
+        return {"content": [{"type": "text", "text": text}], "isError": err}
+    if mid is None:
+        return None  # notification
+    raise KeyError("method not found: " + str(method))
+
+def main():
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            msg = json.loads(line)
+            result = handle(msg)
+            if msg.get("id") is not None and result is not None:
+                reply = {"jsonrpc": "2.0", "id": msg["id"], "result": result}
+            else:
+                continue
+        except KeyError as exc:
+            reply = {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32601, "message": str(exc)}}
+        except ValueError as exc:
+            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
+        sys.stdout.write(json.dumps(reply) + "\n")
+        sys.stdout.flush()
+
+if __name__ == "__main__":
+    main()

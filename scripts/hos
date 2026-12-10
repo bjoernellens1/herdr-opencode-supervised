@@ -24,6 +24,7 @@ CONFIG = HOME / ".config/hos"
 STATE = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hos"
 LOGS = HOME / ".local/state/hos/jobs"
 ASSIGNMENTS = HOME / ".local/state/hos/assignments"
+METRICS = HOME / ".local/state/hos/metrics.jsonl"
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor")
 NPU_ROLES = {"explorer", "triage", "documenter", "light-editor"}
 PORTS = {"gpu": 18080, "npu": 18081}
@@ -427,6 +428,31 @@ def agent(args):
             if load_record(name).get("state") == "running":
                 update_record(name, state="done", finished=time.time())
         return code
+
+def stats(args):
+    """Summarise ~/.local/state/hos/metrics.jsonl written by hos-gateway (one line per proxied request)."""
+    path = METRICS
+    rows = []
+    if path.exists():
+        for line in path.read_text().splitlines():
+            with contextlib.suppress(ValueError):
+                rows.append(json.loads(line))
+    out = {}
+    for lane in ("gpu", "npu"):
+        mine = [r for r in rows if r.get("backend") == lane]
+        lat = sorted(r["seconds"] for r in mine if "seconds" in r)
+        out[lane] = {"requests": len(mine),
+                     "prompt_tokens": sum(r.get("prompt_tokens", 0) for r in mine),
+                     "completion_tokens": sum(r.get("completion_tokens", 0) for r in mine),
+                     "cached_tokens": sum(r.get("cached_tokens", 0) for r in mine),
+                     "median_seconds": statistics.median(lat) if lat else None,
+                     "p95_seconds": lat[int(0.95 * (len(lat) - 1))] if lat else None}
+    if args.json:
+        print(json.dumps(out, indent=2)); return
+    for lane, s in out.items():
+        print(f"{lane}: {s['requests']} requests, {s['prompt_tokens']} prompt / {s['completion_tokens']} completion tokens "
+              f"({s['cached_tokens']} cached), median {s['median_seconds'] or '-'} s, p95 {s['p95_seconds'] or '-'} s")
+    print("Local tokens above were not sent to a cloud model; compare with your supervisor's usage report.")
 
 def chat_runtime_dropin(backend):
     """Workers' servers stop after RuntimeMaxSec (45 min); a chat lasts as long as the user keeps it open,
@@ -1349,6 +1375,8 @@ def main():
     c.add_argument("--npu-profile", choices=sorted(NPU_PROFILES))
     c.add_argument("--opencode")
     c.add_argument("dir", nargs="?")
+    subs.add_parser("mcp", help="MCP stdio server for Claude Code/Codex (hc-backed delegation tools)")
+    stt = subs.add_parser("stats", help="Gateway usage: requests, tokens, latency per lane"); stt.add_argument("--json", action="store_true")
     ag = subs.add_parser("agent", help="Interactive OpenCode agent via hos-gateway (holds no accelerator while idle)")
     ag.add_argument("--role", choices=sorted(ROLES), required=True)
     ag.add_argument("--backend", choices=["gpu","npu","auto"], default="auto")
@@ -1374,6 +1402,8 @@ def main():
         elif args.cmd == "experiment": return experiment(args)
         elif args.cmd == "chat": return chat(args)
         elif args.cmd == "agent": return agent(args)
+        elif args.cmd == "mcp": os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve().with_name("hos-mcp"))])
+        elif args.cmd == "stats": stats(args)
         elif args.cmd == "validate": return validate(args)
         elif args.cmd == "models": models(args)
         return 0

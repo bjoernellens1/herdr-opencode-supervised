@@ -110,7 +110,8 @@ class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0); body = self.rfile.read(n)
-        out = json.dumps({"echo": json.loads(body)}).encode()
+        out = json.dumps({"echo": json.loads(body), "usage": {"prompt_tokens": 7, "completion_tokens": 3,
+                                                         "prompt_tokens_details": {"cached_tokens": 5}}}).encode()
         self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
 
 class ProxyTests(Base):
@@ -118,6 +119,7 @@ class ProxyTests(Base):
         up = HTTPServer(("127.0.0.1", 0), Upstream); threading.Thread(target=up.serve_forever, daemon=True).start()
         self.addCleanup(up.shutdown)
         self.hos.PORTS = {"gpu": up.server_address[1], "npu": 1}
+        self.hos.METRICS = Path(self.tmp.name) / "metrics.jsonl"
         lane = self.lane()
         server = gw.ThreadingHTTPServer(("127.0.0.1", 0), type("H", (gw.Handler,), {"lane": lane}))
         threading.Thread(target=server.serve_forever, daemon=True).start(); self.addCleanup(server.shutdown)
@@ -129,11 +131,24 @@ class ProxyTests(Base):
                 break
             time.sleep(0.02)
         self.assertEqual(lane.active, 0); self.assertTrue(lane.held)
+        row = json.loads(self.hos.METRICS.read_text().splitlines()[0])
+        self.assertEqual((row["backend"], row["prompt_tokens"], row["completion_tokens"], row["cached_tokens"], row["status"]),
+                         ("gpu", 7, 3, 5, 200))
+        import argparse, io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.hos.stats(argparse.Namespace(json=True))
+        self.assertEqual(json.loads(buf.getvalue())["gpu"]["completion_tokens"], 3)
         lane.preempt_flag().touch(); lane.reap()
         lane.preempt_flag().touch()
         c = HTTPConnection("127.0.0.1", server.server_address[1])
         c.request("POST", "/v1/chat/completions", json.dumps({"model": "hos-qwen4"}), {"Content-Type": "application/json"})
         r = c.getresponse(); self.assertEqual(r.status, 503); self.assertIn("Retry-After", dict(r.getheaders()))
+
+    def test_extract_usage_from_sse_stream(self):
+        body = b'data: {"choices":[]}\n\ndata: {"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
+        self.assertEqual(gw.extract_usage(body), {"prompt_tokens": 4, "completion_tokens": 2, "cached_tokens": 0})
+        self.assertEqual(gw.extract_usage(b"not json"), {})
 
     def test_models_listed_without_loading(self):
         lane = self.lane()

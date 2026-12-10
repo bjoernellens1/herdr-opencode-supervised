@@ -162,6 +162,18 @@ class Semantics(unittest.TestCase):
             self.assertTrue((Path(tmp) / "opencode.json.bak").is_file())
 
 class RolePermissions(unittest.TestCase):
+    def test_hos_report_is_the_only_hos_command_and_cannot_be_chained(self):
+        for role in ALL:
+            rules = rules_for(role)
+            for cmd in ('hos report "done: 3 files changed"', "hos report blocked on a denied command"):
+                with self.subTest(role=role, cmd=cmd):
+                    self.assertEqual(effect(rules, "shell", cmd), "allow")
+            for cmd in ("hos report ok; git push", "hos report ok && rm x", "hos report $(id)", "hos report `id`",
+                        "hos report ok | sh", "hos report ok > /tmp/x", "hos report ok < /etc/passwd", "hos assign x",
+                        "hos agents", "hos experiment -- true", "hos reportx", "hos worker --role x", "hos steer a b"):
+                with self.subTest(role=role, cmd=cmd):
+                    self.assertNotEqual(effect(rules, "shell", cmd), "allow")
+
     def test_steps_and_default_deny(self):
         steps = {r: CONFIG["agents"]["hos-" + r]["steps"] for r in ALL}
         self.assertEqual(steps, {"implementer": 40, "tester": 32, "reviewer": 20, "explorer": 20,

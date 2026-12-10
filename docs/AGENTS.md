@@ -7,7 +7,7 @@ Herdr-core (`hc`) owns agent orchestration: starting agents, the parent/child tr
 `scripts/install.sh` copies `herdr/templates/*.md` into `~/.config/herdr-core/templates/` (existing files are kept). Roles: `implementer tester reviewer` (GPU), `explorer triage documenter` (NPU), `local-chat` (NPU), plus `supervisor-claude` / `supervisor-codex`.
 
 ```sh
-hc run --bg --name impl --cwd /path/to/worktree implementer "Add the regression test. Report with hc send $HC_TERMINAL_ID when done."
+hc run --bg --name impl --cwd /path/to/worktree implementer "Add the regression test. Report with hos report when done."
 hc send impl "Preserve the existing API."   # steer
 hc attach impl                              # human takeover (ctrl+\ detaches)
 hc ls --all                                 # tree of every agent
@@ -28,6 +28,14 @@ Each template runs `hos agent --role R --backend B`: an interactive OpenCode ter
 Closing a terminal, unloading a model and cancelling work are separate operations: `hc kill` closes the terminal, the TTL unloads the model, `hc interrupt` stops a turn.
 
 A second writer in the same directory is refused (`hos` takes a per-worktree lock for `worker`, `chat` and `agent`).
+
+## One local agent per accelerator, and how agents end
+
+**Limit:** at most one local agent or worker per accelerator (the `agent-gpu` / `agent-npu` slot, a flock held for the life of the terminal, so an idle open agent still counts). `hos agent`, `hos chat`, `hos assign`/`worker` all take it; a second one fails with `BUSY ... one per accelerator` (exit 75). `hos agents` shows `agent slots: gpu=… npu=…`, and the MCP `hos_spawn` tool refuses up front when the slot is taken. GPU and NPU are independent, so one of each can run side by side.
+
+**Auto-close:** the delegation templates run `hos agent ... --exit-after-idle 300`. Once the agent has done real work (its lane was seen working) and has then been idle for 300 s, `hos agent` stops OpenCode, saves the agent's last answer to `~/.local/state/hos/results/<name>.md`, prints the answer and a resume hint (`opencode -s <session>`), exits 0 (so the parent gets Herdr's exit notice and the slot and worktree lock are freed), and removes its own terminal 60 s later (`HOS_AGENT_REMOVE_DELAY`). Read the answer with `hos result <name>` (MCP: `hos_result`). Any new request resets the timer; an agent that never did any work is not auto-closed. `local-chat` has no auto-close (you close it), and so does anything started without `--exit-after-idle` (env default `HOS_AGENT_IDLE_EXIT`). Idle is lane-level, which is exact because only one agent can be on a lane.
+
+**Reporting back:** workers run `hos report "<message>"` to message only the agent that started them (it looks up its own terminal's parent in Herdr; no arbitrary `hc send`). It is the only `hos` command the worker permission policy allows, shell metacharacters (`; & | > < $( \``) are denied after it. Re-run `python3 scripts/gen-opencode-config.py --install <live opencode.json>` to apply the policy to an installed config (it replaces only the `agents` section and keeps a `.bak`).
 
 ## Status
 

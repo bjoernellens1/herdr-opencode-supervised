@@ -111,6 +111,148 @@ class Agent(unittest.TestCase):
         rec = hos.load_record("impl-3")
         self.assertEqual((rec["state"], rec["steers"]), ("cancelled", 1))
 
+class ExitAndReport(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        for name, value in (("STATE", root), ("ASSIGNMENTS", root / "assignments"), ("RESULTS", root / "results")):
+            p = patch.object(hos, name, value); p.start(); self.addCleanup(p.stop)
+
+    def test_one_local_agent_per_accelerator(self):
+        import contextlib
+        with contextlib.ExitStack() as other:
+            hos.acquire(other, ["agent-gpu"])
+            with self.assertRaises(hos.Busy):
+                hos.worker_locks(contextlib.ExitStack(), "gpu", "implementer")   # headless workers respect the slot
+            backend, _ = hos.worker_locks(other, "npu", "explorer")             # the other accelerator is independent
+            self.assertEqual(backend, "npu")
+            args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role="implementer", name="a-1", npu_profile=None, opencode=None)
+            with patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "ensure_gateway"):
+                with self.assertRaisesRegex(hos.Busy, "one per accelerator"):
+                    hos.agent(args)
+
+    def test_agents_lists_slots(self):
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.ExitStack() as other:
+            hos.acquire(other, ["agent-npu"])
+            with patch.object(hos, "hc_inventory", return_value={}), contextlib.redirect_stdout(buf):
+                hos.agents(argparse.Namespace(json=True))
+        self.assertEqual(json.loads(buf.getvalue())["agent_slots"], {"gpu": "free", "npu": "held"})
+
+    def test_idle_watch_closes_only_after_work_and_the_full_grace(self):
+        t = {"now": 0.0}
+        seq = iter(["idle", "idle", "working", "idle", "idle", "idle", "idle"])
+        closed = []
+        def probe(_):
+            return next(seq)
+        class Stop:
+            def is_set(self): return False
+            def wait(self, s): t["now"] += 100.0   # each poll advances 100 s
+        self.assertTrue(hos.idle_watch("gpu", 250, Stop(), lambda: closed.append(t["now"]), probe=probe, clock=lambda: t["now"]))
+        # idle at 0/100 (never worked: no close), working at 200, idle since 300 -> closes once 250 s passed (at 600)
+        self.assertEqual(closed, [600.0])
+
+    def test_idle_watch_never_closes_an_agent_that_did_no_work(self):
+        t = {"now": 0.0}
+        n = {"polls": 0}
+        class Stop:
+            def is_set(self): return n["polls"] >= 50
+            def wait(self, s): n["polls"] += 1; t["now"] += 100.0
+        closed = []
+        self.assertFalse(hos.idle_watch("gpu", 250, Stop(), lambda: closed.append(1), probe=lambda _: "idle", clock=lambda: t["now"]))
+        self.assertEqual(closed, [])
+
+    def run_closed_agent(self, text="final answer"):
+        import io, contextlib
+        removed = []
+        test = self
+        class FakeChild:
+            pid = os.getpid()
+            def __init__(self, argv, **k): self.event = threading.Event(); self.terminated = False
+            def terminate(self): self.terminated = True; self.event.set()
+            def wait(self): self.event.wait(5); return -15
+        def fake_watch(backend, seconds, stop, on_close, **kw):
+            on_close(); return True
+        args = argparse.Namespace(dir=self.tmp.name, backend="npu", role="explorer", name="exp-1", npu_profile=None,
+                                  opencode=None, exit_after_idle=300)
+        out = io.StringIO()
+        with patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "ensure_gateway"), \
+             patch.object(hos.sp, "Popen", FakeChild), patch.object(hos, "idle_watch", fake_watch), \
+             patch.object(hos, "capture_result", return_value=("ses_abc", text)), \
+             patch.object(hos, "schedule_terminal_removal", side_effect=lambda d: removed.append(d) or True), \
+             contextlib.redirect_stdout(out):
+            code = hos.agent(args)
+        return code, out.getvalue(), removed
+
+    def test_idle_close_saves_result_and_removes_terminal(self):
+        code, out, removed = self.run_closed_agent()
+        self.assertEqual(code, 0)
+        rec = hos.load_record("exp-1")
+        self.assertEqual((rec["state"], rec["closed"], rec["session"]), ("done", "idle", "ses_abc"))
+        self.assertIn("hos result exp-1", out); self.assertIn("opencode -s ses_abc", out); self.assertIn("final answer", out)
+        self.assertEqual(removed, [60])
+        self.assertEqual(hos.lease_status("agent-npu"), "free")  # slot released with the terminal
+
+    def test_capture_result_picks_last_assistant_text(self):
+        export = {"messages": [{"type": "user", "text": "task"},
+                               {"type": "assistant", "content": [{"type": "reasoning", "text": "hmm"}, {"type": "text", "text": "first"}]},
+                               {"type": "idle"},
+                               {"type": "assistant", "content": [{"type": "text", "text": "the final report"}]}]}
+        calls = []
+        def run(argv, **k):
+            calls.append(argv[1:3])
+            class R: pass
+            r = R(); r.stdout = "ses_zzz\ttitle\ttime\n" if argv[2] == "list" else json.dumps(export)
+            return r
+        with patch.object(hos.sp, "run", side_effect=run):
+            sid, text = hos.capture_result("opencode", self.tmp.name, "exp-2")
+        self.assertEqual((sid, text), ("ses_zzz", "the final report"))
+        self.assertEqual((hos.RESULTS / "exp-2.md").read_text(), "the final report\n")
+        self.assertEqual(calls, [["session", "list"], ["session", "export"]])
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            hos.result(argparse.Namespace(name="exp-2"))
+        self.assertEqual(buf.getvalue(), "the final report\n")
+        with self.assertRaises(ValueError):
+            hos.result(argparse.Namespace(name="nobody"))
+
+    def test_hos_report_messages_only_the_parent(self):
+        calls = []
+        def fake_hc(*a, **k):
+            calls.append(a)
+            class R: stdout = json.dumps({"parent": "t3", "name": "impl-1"})
+            return R
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}), patch.object(hos, "hc", side_effect=fake_hc):
+            hos.report(argparse.Namespace(text=["all", "done:", "3", "files"]))
+        self.assertEqual(calls, [("get", "t9", "--json"), ("send", "t3", "[impl-1] all done: 3 files")])
+
+    def test_hos_report_errors(self):
+        def no_parent(*a, **k):
+            class R: stdout = json.dumps({"name": "x"})
+            return R
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}), patch.object(hos, "hc", side_effect=no_parent):
+            with self.assertRaisesRegex(RuntimeError, "no parent"):
+                hos.report(argparse.Namespace(text=["hi"]))
+            with self.assertRaises(ValueError):
+                hos.report(argparse.Namespace(text=["   "]))
+            with self.assertRaises(ValueError):
+                hos.report(argparse.Namespace(text=["x" * 5000]))
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HC_TERMINAL_ID", None)
+            with self.assertRaisesRegex(RuntimeError, "hc terminal"):
+                hos.report(argparse.Namespace(text=["hi"]))
+
+    def test_terminal_removal_is_scheduled_only_inside_a_terminal(self):
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOS_HC": "hc"}), patch.object(hos.sp, "Popen") as popen:
+            self.assertTrue(hos.schedule_terminal_removal(60))
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv[-3:], ["60", "hc", "t9"])
+        with patch.dict(os.environ, {}, clear=False), patch.object(hos.sp, "Popen") as popen:
+            os.environ.pop("HC_TERMINAL_ID", None)
+            self.assertFalse(hos.schedule_terminal_removal(60)); popen.assert_not_called()
+
 class Status(unittest.TestCase):
     def test_osc_sequence(self):
         self.assertEqual(hos.osc_status("working"), b"\x1b]7501;state=working:app=hos\x1b\\")

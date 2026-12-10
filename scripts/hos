@@ -175,7 +175,7 @@ def worker_locks(stack, backend, role):
                 raise ValueError("Role not eligible for NPU")
             with contextlib.ExitStack() as attempt:
                 try:
-                    fds = acquire(attempt, [choice])  # GPU and NPU workers run side by side
+                    fds = acquire(attempt, [choice, "agent-" + choice])  # one local agent/worker per accelerator; GPU and NPU run side by side
                 except Busy:
                     continue
                 stack.enter_context(attempt.pop_all())
@@ -383,6 +383,80 @@ def status_loop(backend, stop, write, interval=1.0, probe=None):
         stop.wait(interval)
     write(osc_status("clear"))
 
+RESULTS = HOME / ".local/state/hos/results"
+DEFAULT_IDLE_EXIT_S = 300
+
+def idle_watch(backend, seconds, stop, on_close, poll=2.0, probe=None, clock=time.monotonic):
+    """Close an agent once its accelerator lane has been idle for `seconds` after it did real work.
+    With one agent per lane the lane state is the agent's state. Returns True if it closed the agent."""
+    probe = probe or lane_state
+    worked, since = False, None
+    while not stop.is_set():
+        if probe(backend) == "working":
+            worked, since = True, None
+        elif worked:
+            since = since if since is not None else clock()
+            if clock() - since >= seconds:
+                on_close()
+                return True
+        stop.wait(poll)
+    return False
+
+def capture_result(cli, root, name):
+    """Save the agent's last answer (newest OpenCode session of this folder) so it outlives the terminal."""
+    try:
+        env = local_env()
+        listing = sp.run([cli, "session", "list", "--standalone"], cwd=root, env=env, capture_output=True,
+                         text=True, timeout=30).stdout.split()
+        sid = listing[0] if listing and listing[0].startswith("ses_") else None
+        if not sid:
+            return None, None
+        data = json.loads(sp.run([cli, "session", "export", sid, "--standalone"], cwd=root, env=env,
+                                 capture_output=True, text=True, timeout=60).stdout)
+    except (OSError, ValueError, sp.SubprocessError):
+        return None, None
+    text = ""
+    for msg in data.get("messages", []):
+        if msg.get("type") == "assistant":
+            parts = [c.get("text", "") for c in msg.get("content") or []
+                     if isinstance(c, dict) and c.get("type") == "text" and c.get("text", "").strip()]
+            if parts:
+                text = "\n".join(parts).strip()
+    RESULTS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (RESULTS / (name + ".md")).write_text(text + "\n" if text else "")
+    return sid, text
+
+def schedule_terminal_removal(delay):
+    """Remove this (by then finished) terminal from Herdr after `delay` seconds, so the parent can still read it."""
+    tid = os.environ.get("HC_TERMINAL_ID")
+    if not tid or delay < 0:
+        return False
+    exe = os.environ.get("HOS_HC") or "hc"
+    sp.Popen(["sh", "-c", 'sleep "$1"; "$2" rm "$3" >/dev/null 2>&1', "hos-rm", str(int(delay)), exe, tid],
+             start_new_session=True, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    return True
+
+def result(args):
+    path = RESULTS / (args.name + ".md")
+    if not NAME_RE.fullmatch(args.name) or not path.exists():
+        raise ValueError(f"No saved result for {args.name!r} (agents save one when they auto-close).")
+    sys.stdout.write(path.read_text())
+
+def report(args):
+    """Worker -> its parent agent: send a short message to the terminal that started this one. Nothing else."""
+    text = " ".join(args.text).strip()
+    if not text or len(text.encode()) > 4000:
+        raise ValueError("Give 1-4000 bytes of plain text: hos report \"message\"")
+    me = os.environ.get("HC_TERMINAL_ID")
+    if not me:
+        raise RuntimeError("hos report works only inside an hc terminal")
+    info = json.loads(hc("get", me, "--json").stdout or "{}")
+    parent = info.get("parent")
+    if not parent:
+        raise RuntimeError("this agent has no parent to report to")
+    hc("send", parent, f"[{info.get('name') or me}] {text}")
+    print(f"reported to {parent}")
+
 def agent(args):
     """Interactive OpenCode terminal that holds NO accelerator while idle: its provider points at hos-gateway,
     which takes the lease and loads the model per request and unloads after the warm TTL. Meant to run inside an
@@ -401,6 +475,11 @@ def agent(args):
     require_opencode_v2(cli)
     with contextlib.ExitStack() as locks:
         worktree_lock(locks, root)
+        try:
+            acquire(locks, ["agent-" + backend])
+        except Busy:
+            raise Busy(f"a local {backend.upper()} agent or worker is already running (limit: one per accelerator); "
+                       "see hos agents") from None
         ensure_gateway(backend)
         profile = args.npu_profile or DEFAULT_NPU_PROFILE
         model = f"hos-{backend}/" + ("worker" if backend == "gpu" else profile)
@@ -411,6 +490,13 @@ def agent(args):
         print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)
         child = sp.Popen([cli, "--standalone", str(root)], env=env, cwd=root)
         stop_status = threading.Event()
+        idle_arg = getattr(args, "exit_after_idle", None)
+        idle_s = idle_arg if idle_arg is not None else int(os.environ.get("HOS_AGENT_IDLE_EXIT", "0"))
+        closed = threading.Event()
+        if idle_s > 0:
+            def close():
+                closed.set(); child.terminate()
+            threading.Thread(target=idle_watch, args=(backend, idle_s, stop_status, close), daemon=True).start()
         if sys.stdout.isatty():
             def emit(data):
                 sys.stdout.buffer.write(data); sys.stdout.buffer.flush()
@@ -427,6 +513,15 @@ def agent(args):
             stop_status.set()
             if load_record(name).get("state") == "running":
                 update_record(name, state="done", finished=time.time())
+        if closed.is_set():
+            sid, text = capture_result(cli, root, name)
+            update_record(name, state="done", finished=time.time(), session=sid, closed="idle")
+            print(f"\nhos agent {name}: closed after {idle_s}s idle. Result saved: hos result {name}"
+                  + (f"; resume: opencode -s {sid}" if sid else ""), flush=True)
+            if text:
+                print("--- last answer ---\n" + text[-3000:], flush=True)
+            schedule_terminal_removal(int(os.environ.get("HOS_AGENT_REMOVE_DELAY", "60")))
+            return 0
         return code
 
 def stats(args):
@@ -843,10 +938,11 @@ def agents(args):
                "parent": t.get("parent")} for n, t in inventory.items()
               if n not in known and t.get("agent") not in (None, "bash") and not n.startswith("bg-")]
     leases = {name: lease_status(name) for name in ("gpu", "npu")}
+    slots = {name: lease_status("agent-" + name) for name in ("gpu", "npu")}
     if args.json:
-        print(json.dumps({"leases": leases, "assignments": rows, "terminals": others}, indent=2))
+        print(json.dumps({"leases": leases, "agent_slots": slots, "assignments": rows, "terminals": others}, indent=2))
         return
-    print(f"leases: gpu={leases['gpu']} npu={leases['npu']}")
+    print(f"leases: gpu={leases['gpu']} npu={leases['npu']}   agent slots (1 per accelerator): gpu={slots['gpu']} npu={slots['npu']}")
     print(f"{'NAME':20s} {'ROLE':12s} {'BACKEND':7s} {'STATE':10s} {'LEASE':6s} {'AGE':>6s} {'TERM':8s} WORKTREE")
     for rec in sorted(rows, key=lambda r: r["created"]):
         age = f"{int((time.time() - rec['created']) / 60)}m"
@@ -1414,6 +1510,10 @@ def main():
     ag.add_argument("--role", choices=sorted(ROLES), required=True)
     ag.add_argument("--backend", choices=["gpu","npu","auto"], default="auto")
     ag.add_argument("--name"); ag.add_argument("--npu-profile", choices=sorted(NPU_PROFILES)); ag.add_argument("--opencode")
+    ag.add_argument("--exit-after-idle", type=int, metavar="SECONDS",
+                    help="close the agent and its terminal after this long idle following real work (0 = never; env HOS_AGENT_IDLE_EXIT)")
+    rp = subs.add_parser("report", help="Worker: send a short message to the agent that started you"); rp.add_argument("text", nargs="+")
+    rs = subs.add_parser("result", help="Print the saved last answer of an auto-closed agent"); rs.add_argument("name")
     ag.add_argument("dir", nargs="?")
     e = subs.add_parser("experiment")
     e.add_argument("--allow-npu",action="store_true",help="deprecated no-op: the NPU stays available by default")
@@ -1435,6 +1535,8 @@ def main():
         elif args.cmd == "experiment": return experiment(args)
         elif args.cmd == "chat": return chat(args)
         elif args.cmd == "agent": return agent(args)
+        elif args.cmd == "report": report(args)
+        elif args.cmd == "result": result(args)
         elif args.cmd == "mcp": os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve().with_name("hos-mcp"))])
         elif args.cmd == "acp": os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve().with_name("hos-acp"))])
         elif args.cmd == "stats": stats(args)

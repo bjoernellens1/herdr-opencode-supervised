@@ -10,6 +10,7 @@ import sys
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "local-chat")
+GPU_ROLES = {"implementer", "tester", "reviewer"}
 
 def hc(*args, timeout=60):
     exe = os.environ.get("HOS_HC") or "hc"
@@ -39,6 +40,14 @@ def t_spawn(a):
         raise ValueError("role must be one of " + ", ".join(ROLES))
     if not task.strip() or len(task.encode()) > 24000:
         raise ValueError("task must contain 1-24000 bytes")
+    backend = "gpu" if role in GPU_ROLES else "npu"
+    try:
+        slots = json.loads(hos("agents", "--json")).get("agent_slots", {})
+    except ValueError:
+        slots = {}
+    if slots.get(backend) == "held":
+        raise RuntimeError(f"the {backend.upper()} accelerator already has a local agent (limit: one per accelerator). "
+                           "Wait for it to finish or cancel it; see hos_agents.")
     cwd = a.get("cwd")
     parent = os.environ.get("HC_TERMINAL_ID")
     task += f"\n\nReport when done or blocked with: hc send {parent} \"<message>\"" if parent else ""
@@ -63,6 +72,9 @@ def t_cancel(a):
 def t_resources(a):
     return hos("status")
 
+def t_result(a):
+    return hos("result", need_name(a))
+
 STR = {"type": "string"}
 TOOLS = {
     "hos_agents": ("List Herdr terminals/agents and HOS assignments with lease state.", {"all": {"type": "boolean"}}, [], t_agents),
@@ -73,6 +85,7 @@ TOOLS = {
     "hos_read": ("Read an agent's recent screen output (compact; last max_chars).", {"name": STR, "max_chars": {"type": "integer"}}, ["name"], t_read),
     "hos_cancel": ("Kill an agent's terminal, or only interrupt its turn with interrupt_only.", {"name": STR, "interrupt_only": {"type": "boolean"}}, ["name"], t_cancel),
     "hos_resources": ("Show GPU/NPU lease state, memory floor and offload hints.", {}, [], t_resources),
+    "hos_result": ("Print the saved final answer of a worker that auto-closed (workers close ~5 min after going idle).", {"name": STR}, ["name"], t_result),
 }
 
 def handle(msg):

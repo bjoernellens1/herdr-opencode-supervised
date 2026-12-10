@@ -184,8 +184,17 @@ def permissions(role, runners=()):
         rules += shell("allow", *(f"{r} *" for r in runners))
         rules += shell("deny", *(f"{r} {q}" for r in runners for p in OFFLOAD_DENY
                               for q in ((p, p[2:]) if p.startswith("* ") else (p,))))
+    rules += report_rules()
     rules += DENY_OTHER
     return rules
+
+# `hos report "<message>"` is the only hos command a worker may run: it can message only its own parent.
+# Allowed after the broad `hos *` deny (last match wins); shell metacharacters are re-denied so it cannot be chained.
+REPORT_ALLOW = "hos report *"
+REPORT_DENY = ["*>*", "*<*", "*$(*", "*`*", "*;*", "*&*", "*|*", "*\\n*"]
+
+def report_rules():
+    return shell("allow", REPORT_ALLOW) + shell("deny", *(f"hos report {p}" for p in REPORT_DENY))
 
 def agent(role, runners=()):
     extra = SYSTEM.format(role_extra=ROLE_EXTRA[role], remote=offload_sentence(role, runners)) + DESCRIPTIONS[role]

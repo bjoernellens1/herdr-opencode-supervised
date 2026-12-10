@@ -11,7 +11,14 @@ class Mcp(unittest.TestCase):
         fake.write_text(f"#!/bin/sh\necho \"$@\" >> {log}\necho ok-$1\n")
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
         self.log = log
-        self.env = dict(os.environ, HOS_HC=str(fake), HC_TERMINAL_ID="t3")
+        self.slots = Path(self.tmp.name) / "slots.json"
+        self.slots.write_text(json.dumps({"gpu": "free", "npu": "free"}))
+        fake_hos = Path(self.tmp.name) / "hos"
+        fake_hos.write_text("import json, sys, os\nargs = sys.argv[1:]\n"
+                            "if args[:2] == ['agents', '--json']:\n"
+                            f"    print(json.dumps({{'agent_slots': json.load(open({str(self.slots)!r}))}}))\n"
+                            "elif args[:1] == ['result']:\n    print('saved answer for ' + args[1])\n")
+        self.env = dict(os.environ, HOS_HC=str(fake), HC_TERMINAL_ID="t3", HOS_BIN=str(fake_hos))
 
     def rpc(self, *msgs):
         data = "".join(json.dumps(m) + "\n" for m in msgs)
@@ -29,7 +36,8 @@ class Mcp(unittest.TestCase):
     def test_lists_tools(self):
         res = self.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[0]["result"]["tools"]
         names = {t["name"] for t in res}
-        self.assertEqual(names, {"hos_agents", "hos_spawn", "hos_send", "hos_wait", "hos_read", "hos_cancel", "hos_resources"})
+        self.assertEqual(names, {"hos_agents", "hos_spawn", "hos_send", "hos_wait", "hos_read", "hos_cancel", "hos_resources",
+                                 "hos_result"})
         spawn = next(t for t in res if t["name"] == "hos_spawn")
         self.assertEqual(spawn["inputSchema"]["required"], ["role", "name", "task"])
 
@@ -40,6 +48,18 @@ class Mcp(unittest.TestCase):
         self.assertEqual(argv[:6], ["run", "--bg", "--name", "impl", "--cwd", "/wt"])
         self.assertIn("implementer", argv)
         self.assertIn("hc send t3", self.log.read_text())
+
+    def test_spawn_refused_when_the_accelerator_slot_is_taken(self):
+        self.slots.write_text(json.dumps({"gpu": "held", "npu": "free"}))
+        r = self.call("hos_spawn", role="implementer", name="impl", task="do it")
+        self.assertTrue(r["isError"])
+        self.assertIn("one per accelerator", r["content"][0]["text"])
+        self.assertFalse(self.log.exists())  # nothing was started
+        self.assertFalse(self.call("hos_spawn", role="explorer", name="exp", task="look")["isError"])  # NPU is free
+
+    def test_result_tool(self):
+        r = self.call("hos_result", name="impl")
+        self.assertEqual(r["content"][0]["text"], "saved answer for impl")
 
     def test_send_and_validation(self):
         self.assertFalse(self.call("hos_send", name="impl", text="hi")["isError"])

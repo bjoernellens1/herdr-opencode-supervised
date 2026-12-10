@@ -42,7 +42,9 @@ class WorkerRouting(Base):
     def test_gpu_and_npu_workers_hold_only_their_own_lease(self):
         with contextlib.ExitStack() as gpu, contextlib.ExitStack() as npu, contextlib.ExitStack() as third:
             backend, fds = hos.worker_locks(gpu, "gpu", "implementer")
-            self.assertEqual((backend, len(fds)), ("gpu", 1))
+            # its own lease plus its own accelerator's agent slot (one local agent/worker per accelerator), nothing else
+            self.assertEqual((backend, len(fds)), ("gpu", 2))
+            self.assertEqual((hos.lease_status("npu"), hos.lease_status("agent-npu")), ("free", "free"))
             self.assertEqual(hos.worker_locks(npu, "npu", "explorer")[0], "npu")
             for want in ("gpu", "npu"):
                 with self.assertRaises(hos.Busy):

@@ -161,6 +161,26 @@ class SupervisorCLI(SupBase):
         self.assertEqual((row["generation"], row["holder"]), (2, row["holder"]))
         self.assertIn(row["holder"], {f"t{i}" for i in range(8)})
 
+    def test_transfer_during_pending_handback_needs_explicit_abort_and_journals_it(self):
+        self.sup("init", "--holder", "A")
+        self.sup("handback", "--to", "B")
+        res = self.sup("transfer", "--to", "C", expect=4)
+        self.assertIn("handback", res.stderr)
+        self.assertEqual(self.sup_json("owner")["state"], "handback_pending")  # nothing mutated
+        row = self.sup_json("transfer", "--to", "C", "--abort-handback", "--reason", "B dead")
+        self.assertEqual((row["holder"], row["state"], row["generation"], row["pending_holder"]), ("C", "active", 2, None))
+        events = self.sup_json("journal", "--tail", "1")
+        detail = events[-1]["detail"]; detail = json.loads(detail) if isinstance(detail, str) else detail
+        self.assertEqual(detail["cancelled_handback_to"], "B")
+        self.sup("claim", "--holder", "B", expect=3)  # the cancelled target can no longer claim
+
+    def test_report_ids_are_scoped_per_project(self):
+        a = dict(self.env, HOS_SUPERVISOR_PROJECT="a"); b = dict(self.env, HOS_SUPERVISOR_PROJECT="b")
+        self.assertFalse(self.sup_json("report", "--worker", "w", "--text", "one", "--id", "same", env=a)["duplicate"])
+        self.assertFalse(self.sup_json("report", "--worker", "w", "--text", "two", "--id", "same", env=b)["duplicate"])
+        self.assertTrue(self.sup_json("report", "--worker", "w", "--text", "one", "--id", "same", env=a)["duplicate"])
+        self.assertEqual(len(self.sup_json("inbox", env=b)), 1)
+
 
 class McpFencing(SupBase):
     """Fake-hc pattern from tests/test_mcp.py plus a real hos-supervisor in a temp state dir."""
@@ -277,11 +297,24 @@ class McpFencing(SupBase):
         self.assertTrue(stale["isError"])
         self.assertTrue(stale["content"][0]["text"].startswith("FENCED:"), stale)
 
+    def test_managed_server_without_owner_row_refuses_consequential_tools(self):
+        env = self.env_for("claude")  # HOS_SUPERVISOR_ID set but `init` never ran
+        r = self.call(env, "hos_spawn", role="implementer", name="impl", task="do it")
+        self.assertTrue(r["isError"]); self.assertIn("no owner row", r["content"][0]["text"])
+        self.assertFalse(self.log.exists())
+
+    def test_managed_server_fails_closed_when_store_is_unreadable(self):
+        self.sup("init", "--holder", "claude")
+        env = self.env_for("claude", gen=1)
+        (self.state / "supervisor.db").write_bytes(b"this is not a sqlite database" * 50)
+        r = self.call(env, "hos_spawn", role="implementer", name="impl", task="do it")
+        self.assertTrue(r["isError"]); self.assertTrue(r["content"][0]["text"].startswith("FENCED:"), r)
+        self.assertFalse(self.log.exists())
+
 
 loader = importlib.machinery.SourceFileLoader("hos_sup_report", str(SCRIPTS / "hos"))
 spec = importlib.util.spec_from_loader("hos_sup_report", loader)
 hos_mod = importlib.util.module_from_spec(spec); loader.exec_module(hos_mod)
-
 
 class HosReportDurable(SupBase):
     """`hos report` must store a durable copy FIRST; hc delivery failure must not lose it."""
@@ -295,7 +328,9 @@ class HosReportDurable(SupBase):
             "import json, os, sys\n"
             f"open({str(self.log)!r}, 'a').write(' '.join(sys.argv[1:]) + chr(10))\n"
             "args = sys.argv[1:]\n"
-            "if args[:2] == ['get', 't3']:\n"
+            "if args[0] == 'get' and os.environ.get('FAKE_HC_FAIL_GET') == '1':\n"
+            "    sys.exit(1)\n"
+            "elif args[:2] == ['get', 't3']:\n"
             "    print(json.dumps({'parent': 't1', 'name': 'worker-1'}))\n"
             "elif args[0] == 'send' and os.environ.get('FAKE_HC_FAIL_SEND') == '1':\n"
             "    sys.exit(1)\n"
@@ -303,7 +338,7 @@ class HosReportDurable(SupBase):
             "    print('ok')\n")
         self.fake_hc.chmod(self.fake_hc.stat().st_mode | stat.S_IEXEC)
 
-    def run_report(self, text="done task", terminal="t3", fail_send=False, broken_state=False):
+    def run_report(self, text="done task", terminal="t3", fail_send=False, broken_state=False, fail_get=False):
         env = dict(os.environ, HOS_HC=str(self.fake_hc), HOS_SUPERVISOR_STATE_DIR=str(self.state))
         if terminal:
             env["HC_TERMINAL_ID"] = terminal
@@ -311,6 +346,8 @@ class HosReportDurable(SupBase):
             env.pop("HC_TERMINAL_ID", None)
         if fail_send:
             env["FAKE_HC_FAIL_SEND"] = "1"
+        if fail_get:
+            env["FAKE_HC_FAIL_GET"] = "1"
         if broken_state:
             blocker = Path(self.tmp.name) / "not-a-dir"
             blocker.write_text("x")
@@ -321,6 +358,11 @@ class HosReportDurable(SupBase):
             with contextlib.redirect_stdout(buf):
                 hos_mod.report(args)
         return buf.getvalue()
+
+    def test_hc_get_failure_is_an_error_but_the_report_is_stored(self):
+        with self.assertRaisesRegex(RuntimeError, "could not determine the parent terminal; report stored as [0-9a-f]{32}"):
+            self.run_report(fail_get=True)
+        self.assertEqual(len(self.stored_reports()), 1)
 
     def test_no_parent_terminal_still_stores(self):
         out = self.run_report(terminal=None)

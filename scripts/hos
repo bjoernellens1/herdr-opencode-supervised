@@ -817,13 +817,17 @@ def report(args):
         raise ValueError("Give 1-4000 bytes of plain text: hos report \"message\"")
     me = os.environ.get("HC_TERMINAL_ID")
     info = {}
+    parent_unknown = False
     if me:
         try:
             info = json.loads(hc("get", me, "--json").stdout or "{}")
-        except (OSError, ValueError, sp.SubprocessError):
-            info = {}
+        except (OSError, ValueError, sp.SubprocessError, RuntimeError):
+            parent_unknown = True
     report_id = durable_report(info.get("name") or me or "unknown", text)
     parent = info.get("parent")
+    if parent_unknown:
+        raise RuntimeError(f"could not determine the parent terminal; report stored as {report_id}" if report_id
+                           else "could not determine the parent terminal and the durable store failed")
     if not parent:
         if report_id:
             print(f"stored report {report_id}; no parent terminal")

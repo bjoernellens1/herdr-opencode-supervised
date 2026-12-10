@@ -39,8 +39,8 @@ CREATE TABLE IF NOT EXISTS owner(
     project TEXT PRIMARY KEY, holder TEXT, generation INTEGER, state TEXT,
     pending_holder TEXT, updated REAL);
 CREATE TABLE IF NOT EXISTS reports(
-    id TEXT PRIMARY KEY, project TEXT, worker TEXT, body TEXT, created REAL, generation INTEGER,
-    acked_by TEXT, acked_generation INTEGER, acked_at REAL);
+    id TEXT, project TEXT, worker TEXT, body TEXT, created REAL, generation INTEGER,
+    acked_by TEXT, acked_generation INTEGER, acked_at REAL, PRIMARY KEY(project, id));
 CREATE TABLE IF NOT EXISTS journal(
     seq INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, ts REAL, event TEXT, detail TEXT);
 """
@@ -133,7 +133,7 @@ def cmd_report(args):
     try:
         row = owner_row(db, args.project)
         generation = row["generation"] if row else 0
-        if db.execute("SELECT 1 FROM reports WHERE id=?", (rid,)).fetchone():
+        if db.execute("SELECT 1 FROM reports WHERE id=? AND project=?", (rid, args.project)).fetchone():
             db.rollback()
             print(json.dumps({"id": rid, "duplicate": True}))
             return EXIT_OK
@@ -208,11 +208,14 @@ def cmd_transfer(args):
             raise Conflict(f"--from {args.h_from!r} does not match the current holder {row['holder']!r}")
         if args.to == row["holder"]:
             raise Conflict(f"cannot transfer to the current holder {args.to!r}")
+        cancelled = row["pending_holder"] if row["state"] == "handback_pending" else None
+        if cancelled is not None and not args.abort_handback:
+            raise Conflict(f"a handback to {cancelled!r} is pending; claim it, or pass --abort-handback to cancel it")
         new_gen = row["generation"] + 1
         db.execute("UPDATE owner SET holder=?, generation=?, state='active', pending_holder=NULL, updated=? "
                    "WHERE project=?", (args.to, new_gen, time.time(), args.project))
-        journal(db, args.project, "transfer", {"from": row["holder"], "to": args.to,
-                                               "reason": args.reason, "generation": new_gen})
+        journal(db, args.project, "transfer", {"from": row["holder"], "to": args.to, "reason": args.reason,
+                                               "generation": new_gen, "cancelled_handback_to": cancelled})
         new = dict(owner_row(db, args.project))
         db.commit()
         print(json.dumps(new))
@@ -304,6 +307,7 @@ def main(argv=None):
     s.add_argument("--to", required=True)
     s.add_argument("--reason", default=None)
     s.add_argument("--from", dest="h_from", default=None)
+    s.add_argument("--abort-handback", action="store_true", help="allow transfer while a handback is pending (cancels it)")
     s = sub.add_parser("handback", help="mark the project handback_pending for --to (holder stops being active)")
     s.add_argument("--to", required=True)
     s = sub.add_parser("claim", help="claim ownership after a handback to this holder")

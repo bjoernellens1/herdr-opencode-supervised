@@ -80,6 +80,17 @@ class PrRead(unittest.TestCase):
             rc, out, _ = self.run_kind("files", [R(1, "", err)])
             self.assertEqual(rc, 4, err)
 
+    def test_gh_config_dir_survives_isolated_xdg(self):
+        envs = []
+        def fake(cmd, **kw):
+            envs.append(kw["env"]); return R(0, "{}")
+        with patch.dict(hos.os.environ, {"XDG_CONFIG_HOME": "/tmp/isolated"}, clear=False), patch.object(hos, "host_env", return_value=ENV), \
+                patch.object(hos.sp, "run", side_effect=fake):
+            hos.os.environ.pop("GH_CONFIG_DIR", None)
+            hos.pr_read(argparse.Namespace(repository="owner/repo", number=114, kind="metadata"))
+        self.assertEqual(envs[0]["GH_CONFIG_DIR"], str(Path.home() / ".config" / "gh"))
+        self.assertNotIn("GH_TOKEN", {k for k in envs[0] if k not in hos.os.environ})
+
     def test_unapproved_repository_rejected_before_network(self):
         with patch.object(hos, "host_env", return_value=ENV), patch.object(hos.sp, "run") as run:
             for kind in ("metadata", "files", "checks", "diff"):

@@ -322,7 +322,10 @@ def pr_read(args):
         raise ValueError("Invalid PR read kind")
     number, repo = str(args.number), "github.com/" + args.repository
     env = dict(os.environ, GH_HOST="github.com", GH_PROMPT_DISABLED="1", GH_PAGER="cat",
-               GH_NO_UPDATE_NOTIFIER="1", GH_NO_EXTENSION_UPDATE_NOTIFIER="1", NO_COLOR="1")
+               GH_NO_UPDATE_NOTIFIER="1", GH_NO_EXTENSION_UPDATE_NOTIFIER="1", NO_COLOR="1",
+               # Local agents run with an isolated XDG_CONFIG_HOME; point only this gh subprocess at the
+               # user's gh configuration (the credential stays in gh/keyring, never in the agent's env).
+               GH_CONFIG_DIR=os.environ.get("GH_CONFIG_DIR") or str(Path.home() / ".config" / "gh"))
     if args.kind == "metadata":
         # Exact revisions and the total changed-file count; no embedded file list (gh caps it at 100).
         # `files` is the authoritative listing.

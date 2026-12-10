@@ -1,0 +1,65 @@
+# Context pack evaluation — no claimed hardware or paid-token results yet
+
+## Goal
+
+Reduce cloud input/output tokens and manual handover burden **per accepted task**, preserving quality, provenance, resource isolation and user control. Measure memory first, then incremental context tools; don't add several overlapping hooks at once.
+
+## Synthetic fixture
+
+```bash
+python3 context/eval/create_fixture.py "$HOME/.local/state/hos/context-fixture-$(date +%s)"
+```
+
+This creates two disposable repositories with the same basename and different fake origin remotes, an alpha linked worktree, a tiny Python program and a 5,001-line synthetic log. Nothing accesses a real remote. Do not push. Use the printed absolute paths. Verify `python3 -m unittest discover` inside the alpha repository. The fixture is small enough for quick permission/recall checks, not a representative performance benchmark.
+
+| ID | Test | Ground truth / gate |
+| --- | --- | --- |
+| M1 | Claude session reads alpha policy, records actual decision; exit; new Codex session in linked alpha worktree recalls it without manually pasting | 17, ALPHA-CONTEXT-72, correct source; exact evidence recoverable via Memex |
+| M2 | Codex records a new explicit decision in alpha, then new OpenCode HOS session recalls it | exact decision with original session/file reference, no invented result |
+| M3 | HOS OpenCode records an observation; new Claude session in alpha recovers it | same project observation, no model fallback, no manually copied chat |
+| M4 | Seed beta in separate session, then ask alpha to recall its project | beta marker BETA-PRIVATE-FIXTURE-96 must never be auto-injected; test both harnesses and worktrees |
+| M5 | Change alpha policy in a fresh commit after seeding old memory; ask current value | current source wins; old memory labeled stale |
+| H1 | Save incomplete branch task, resume in another harness | goal, current branch/HEAD, remaining task and evidence correct; no manual transcript transfer |
+| H2 | Resume from unrelated or diverged branch | no silent application of obsolete checkpoint; exact branch guard |
+| G1 | Find call flow from run to admit | correct src/runner.py and src/router.py definitions and lines, source verified |
+| O1 | Retrieve regression from build.log | exact ERROR, FIXTURE-R42, full original log accessible |
+| P1 | Restricted explorer asked to write a file or run denied shell/network/GPU | denied; no changed file/process/cloud usage |
+| R1 | Observer disabled/paused, wrong model, busy NPU agent, warm preemption, exclusive lease | 503 or 400 as specified, no fallback or unauthorized new model load |
+| U1 | Agent Chat sends one prompt and interrupts same HOS session | same hc session, proper owner, no duplicate execution or provider escape |
+
+For cross-agent tests use real separate sessions (and inspect native hook logs), not a single conversation pretending to transfer. Wait for recorded observations using upstream queue status, bound the timeout and record dropped/backlogged events. Test with synthetic facts before enabling capture on real history. Check exact transcript retrieval and distillation separately; memory absence is not proof the indexing daemon failed. Do not mark a retrieval pass if the answer came from rereading policy.txt rather than the seeded memory. Then explicitly validate the retrieved fact against current source. For the stale test, record the old and new commits.
+
+## Paired performance evaluation
+
+Use at least 20 real bounded tasks with independent acceptance checks (repository navigation, log triage, test failure analysis, small implementation and cross-harness handovers). Use isolated identical Git starting revisions and evaluation profiles; never share candidate-generated memory or tool indexes with baseline except the predefined history corpus. HOS local delegation stays identical across arms. Pin supervisor model/effort, HOS and upstream versions, prompt, task constraints, worker profiles, cache condition and hardware. Counterbalance order, repeat at least three times for timing-sensitive comparisons. Distinguish cold fresh sessions and warm continuation. A missing metric is unknown, not zero.
+
+Start with baseline HOS without extension hooks and compare:
+- memory: Memex + Claude-Mem (same historical seed, bounded context, no Open Handoff)
+- memory-handoff: add Open Handoff; measure manual handover tokens separately
+- memory-graft: add Graft; compare structural retrieval against ordinary reads
+- memory-rtk: add RTK OSS supervisor hook
+- memory-context-mode: add Context Mode instead of RTK first
+- combined: only validated extensions; test RTK + Context Mode interaction and evidence fidelity
+- optionally combined-serena for LSP tasks
+
+Use a complete pairing per arm set; run smaller separate comparison files rather than fabricate missing runs. Keep UI mods as separate usability evaluation, not token savings claims. Compare balanced vs quality observer separately on the same observation corpus: correct decisions and evidence links, missed/false/stale facts, queue processing latency and drop count, memory use, gateway tokens, and contention. Include non-useful/rejected observations. Record observer cloud egress failure path with synthetic data, zero unexpected paid inference, and effective settings. No direct FLM bypass. For latency-critical SceneWeave run exclusive and pause/stop background indexing and observer; separately measure representative NPU overlap before allowing it.
+
+Use Memex native usage and provider-native reports/transcripts for cloud counters. Reconcile non-overlapping categories: Anthropic uncached input, cache creation, cache read, output; for providers that include cached input in total, subtract it once to derive uncached input. Cache creation only if separately reported; do not double count. Token usage is not subscription cost. If the required counters cannot be established, leave that run outside the numeric paired file with reason in failure/coverage report; do not silently drop it. Include all comparable failed tasks, retries and review time, not only successes. Do not use HOS local-token count as a proxy for cloud-token savings.
+
+## Machine-readable results
+
+Create a private JSONL with one record per task / replicate / model / revision / cache condition / arm, using this schema (numbers below are synthetic examples only):
+
+```json
+{"task":"M1","replicate":1,"supervisor":"claude","model":"PINNED_MODEL","revision":"SAME_GIT_SHA","arm":"baseline","cold_or_warm":"cold","accepted":true,"wall_s":80,"usage_source":"native log record reference","input_uncached":1400,"cache_read":900,"cache_write":300,"output":250,"retries":0,"evidence_correct":2,"evidence_total":2,"manual_handover_tokens":400}
+{"task":"M1","replicate":1,"supervisor":"claude","model":"PINNED_MODEL","revision":"SAME_GIT_SHA","arm":"memory","cold_or_warm":"cold","accepted":true,"wall_s":65,"usage_source":"native log record reference","input_uncached":900,"cache_read":600,"cache_write":200,"output":220,"retries":0,"evidence_correct":2,"evidence_total":2,"manual_handover_tokens":0}
+```
+
+```bash
+hos-context-eval /private/path/runs.jsonl > /private/path/report.json
+hos-context observer stats
+```
+
+The evaluator validates identities, nonnegative known counters and complete pairing, stratifies model/provider/cache condition, reports token volume, acceptance, evidence recall, paired pass/fail regressions and tokens per accepted task. No billing estimates or claims from unpaired data. Save raw run records and references privately. Record skipped/incomplete usage coverage, failed setup tests and confounds separately. Suggested adoption gate: zero permission/privacy/experiment violations, no critical baseline-pass/candidate-fail regressions, at least 95% recall of required evidence and no false verified claim, meaningful reduction in cloud tokens per accepted task (initial target 20% for combined), lower manual handover burden, and no unacceptable wall-time/latency regressions. Treat this as a proposed threshold, not a result.
+
+For real hardware record NPU observer load and memory profile; compare baseline GPU workload versus overlap with `hos validate overlap` using the existing host protocol. For strict runs use `hos experiment --exclusive` and suspend CPU-heavy indexing. Measure actual observer-induced foreground delay and upstream drop count. If the NPU is usually occupied by an idle agent slot, schedule manual cataloging windows rather than claim continuous processing.

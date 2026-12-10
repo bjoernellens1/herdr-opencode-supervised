@@ -32,6 +32,23 @@ Everything runs in hc terminals, so the hc app is the one place to watch and tal
 
 See [GPU worker tuning](docs/GPU_PROFILES.md) for role budgets, expanded shell access, opt-in PR reads, 128K–1M context selection and safe Gufo checkpoint storage. Use `hos gpu-profile` to inspect the effective profile. Keep the 128K baseline until host validation; 512K is a candidate everyday profile and 1M is opt-in. The NPU retains its separate smaller budgets.
 
+## Native shared context pack (opt-in)
+
+See [context setup](docs/CONTEXT.md) and [host validation / handover](docs/CONTEXT_HANDOVER.md).
+Memex indexes native transcripts, Claude-Mem distills project observations through an opt-in NPU gateway route,
+Graft supplies repository navigation, and RTK / Context Mode reduce tool output. Upstream Herdr mods are used for UI.
+No duplicate memory database, agent scheduler or UI is introduced.
+
+```bash
+hos-context doctor
+hos-context plan
+hos-context memory-config   # preview, observer disabled
+hos-context observer status
+hos-context observer stats
+```
+
+[Paired evaluation protocol](docs/CONTEXT_EVAL.md) measures actual accepted tasks and cloud token counts, not inferred savings.
+
 ## Resource policy
 
 GPU inference and GPU experiments must not overlap. The launcher holds cooperative per-user locks: a GPU worker holds only the GPU lock, an NPU worker only the NPU lock, so one worker per accelerator runs side by side and `--backend auto` prefers the NPU for light roles. `hos experiment` reserves only the GPU (`--exclusive` also the NPU), so NPU workers stay available during experiments. A unified-memory floor guards every model start, and `hos status` shows what runs per accelerator; `hos validate` re-checks GPU/NPU contention on demand. See [resources](docs/RESOURCES.md). Workers run a local model, so they get broad read access and CPU tooling (python, pytest, ruff, cargo, make, read-only kubectl) while commits, pushes, network, installs, systemd/containers and accelerators stay denied; see [permissions](docs/PERMISSIONS.md). No intentional automatic cloud fallback: OpenCode is explicitly pinned to a local provider, and its policy denies other providers.

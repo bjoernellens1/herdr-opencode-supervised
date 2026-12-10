@@ -18,6 +18,8 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.hos = gw.load_hos()
         self.hos.STATE = Path(self.tmp.name)
+        self.hos.CONFIG = Path(self.tmp.name)
+        self.hos.METRICS = Path(self.tmp.name) / "metrics.jsonl"
         self.events = []
         for name, fn in (("stop", lambda b: self.events.append(("stop", b))),
                          ("ctl", lambda *a, **k: self.events.append(("ctl",) + a)),
@@ -106,6 +108,85 @@ class LaneTests(Base):
         self.assertEqual(self.hos.lease_status("gpu"), "free")
         self.assertEqual(self.hos.lease_status("model-start"), "free")
 
+class ObserverTests(Base):
+    def test_disabled_wrong_model_and_paused(self):
+        import contextlib
+        lane = self.lane("npu")
+        with contextlib.ExitStack() as stack:
+            with self.assertRaises(gw.Unavailable):
+                lane.reserve_observer(stack, "wrong")
+            lane.observer_profile = "balanced"
+            with self.assertRaises(ValueError):
+                lane.reserve_observer(stack, "wrong")
+            (self.hos.CONFIG / "context-observer.paused").touch()
+            with self.assertRaises(gw.Unavailable):
+                lane.reserve_observer(stack, lane.observer_model())
+        self.assertFalse(lane.held)
+        self.assertEqual(self.hos.lease_status("agent-npu"), "free")
+
+    def test_agent_has_priority_and_observer_releases_slot(self):
+        import contextlib
+        lane = self.lane("npu"); lane.observer_profile = "balanced"
+        with contextlib.ExitStack() as active:
+            self.hos.acquire(active, ["agent-npu"])
+            with contextlib.ExitStack() as observer:
+                with self.assertRaises(gw.Unavailable):
+                    lane.reserve_observer(observer, lane.observer_model())
+        with contextlib.ExitStack() as observer:
+            lane.reserve_observer(observer, lane.observer_model())
+            self.assertEqual(self.hos.lease_status("agent-npu"), "held")
+        self.assertEqual(self.hos.lease_status("agent-npu"), "free")
+
+    def test_warm_preempt_refuses_request(self):
+        lane = self.lane("npu")
+        lane.begin(self.hos.NPU_PROFILES["balanced"]); lane.end()
+        lane.preempt_flag().touch()
+        with self.assertRaises(gw.Unavailable):
+            lane.begin(self.hos.NPU_PROFILES["balanced"])
+        self.assertTrue(lane.reap())
+
+    def test_http_observer_endpoint(self):
+        up = HTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        self.addCleanup(up.shutdown)
+        self.hos.PORTS = {"gpu":1, "npu":up.server_address[1]}
+        lane = self.lane("npu"); lane.observer_profile = "balanced"
+        server = gw.ThreadingHTTPServer(("127.0.0.1", 0), type("Observer", (gw.Handler,), {"lane":lane}))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        c = HTTPConnection("127.0.0.1", server.server_address[1])
+        self.addCleanup(c.close)
+        c.request("GET", "/observer/v1/models")
+        response = c.getresponse()
+        self.assertEqual(response.status, 200)
+        tag = json.loads(response.read())["data"][0]["id"]
+        self.assertFalse(lane.held)
+        payload = json.dumps({"model":tag, "messages":[{"role":"user","content":"synthetic fixture"}]})
+        import contextlib
+        with contextlib.ExitStack() as active:
+            self.hos.acquire(active, ["agent-npu"])
+            c.request("POST", "/observer/v1/chat/completions", payload, {"Content-Type":"application/json"})
+            response = c.getresponse()
+            self.assertEqual(response.status, 503)
+            self.assertIn("Retry-After", dict(response.getheaders()))
+            response.read()
+        self.assertFalse(lane.held)
+        c.request("POST", "/observer/v1/chat/completions", json.dumps({"model":"wrong", "messages":[]}), {"Content-Type":"application/json"})
+        response = c.getresponse()
+        self.assertEqual(response.status, 400)
+        response.read()
+        self.assertFalse(lane.held)
+        c.request("POST", "/observer/v1/chat/completions", payload, {"Content-Type":"application/json"})
+        response = c.getresponse()
+        self.assertEqual(response.status, 200)
+        body = json.loads(response.read())
+        self.assertEqual(body["echo"]["model"], tag)
+        for _ in range(100):
+            if self.hos.lease_status("agent-npu") == "free": break
+            time.sleep(.02)
+        self.assertEqual(self.hos.lease_status("agent-npu"), "free")
+        self.assertEqual(json.loads(self.hos.METRICS.read_text().splitlines()[-1])["source"], "observer")
+
 class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
@@ -148,6 +229,7 @@ class ProxyTests(Base):
     def test_extract_usage_from_sse_stream(self):
         body = b'data: {"choices":[]}\n\ndata: {"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
         self.assertEqual(gw.extract_usage(body), {"prompt_tokens": 4, "completion_tokens": 2, "cached_tokens": 0, "reasoning_tokens": None})
+        self.assertEqual(gw.extract_usage(body, strict=True), {"prompt_tokens": 4, "completion_tokens": 2})
         self.assertEqual(gw.extract_usage(b"not json"), {})
 
     def test_models_listed_without_loading(self):

@@ -204,10 +204,38 @@ def make_worktree(repo, task, ref="HEAD"):
     print("worktree HEAD=" + sha, file=sys.stderr)
     print(target)
 
+def share_mode():
+    """HOS_SHARE (1|gpu|npu): opt in to sharing an accelerator with its current lease holder (e.g. hos chat).
+    A shared worker takes neither the agent slot nor the accelerator lease and reuses the already-running model
+    server instead of stopping/starting it; the server's owner keeps owning it. Returns "", "gpu", "npu" or "all"."""
+    raw = (os.environ.get("HOS_SHARE") or "").strip().lower()
+    if raw in {"", "0", "false", "no", "off"}:
+        return ""
+    if raw in {"1", "true", "yes", "on", "all"}:
+        return "all"
+    if raw in {"gpu", "npu"}:
+        return raw
+    raise ValueError("HOS_SHARE must be 1 (all), gpu or npu")
+
+def require_shared_server(backend, profile):
+    """Shared mode never touches the server lifecycle; fail early and clearly when its owner has not started it."""
+    state = ctl("show", "-p", "ActiveState", "--value", unit(backend)).stdout.strip()
+    if state != "active" or not port_open(backend):
+        raise RuntimeError(f"HOS_SHARE: {unit(backend)} is not running (ActiveState={state}); a shared worker reuses "
+                           "the running server — start it first (hos chat, or a lease-holding worker)")
+    ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
+
 def worker_locks(stack, backend, role):
+    share = share_mode()
+    choices = ["npu","gpu"] if backend == "auto" and role in NPU_ROLES else (["gpu"] if backend == "auto" else [backend])
+    if share in ("all", choices[0]):
+        # Opt-in sharing: run alongside the accelerator's current lease holder (e.g. hos chat). No agent slot,
+        # no lease; the running server stays owned by its holder. Scoped to the preferred backend only.
+        if choices[0] == "npu" and role not in NPU_ROLES:
+            raise ValueError("Role not eligible for NPU")
+        return choices[0], []
     with contextlib.ExitStack() as admission:
         acquire(admission, ["admission"])
-        choices = ["npu","gpu"] if backend == "auto" and role in NPU_ROLES else (["gpu"] if backend == "auto" else [backend])
         for choice in choices:
             if choice == "npu" and role not in NPU_ROLES:
                 raise ValueError("Role not eligible for NPU")
@@ -588,16 +616,21 @@ def worker(args, track=None):
     with contextlib.ExitStack() as locks:
         worktree_lock(locks, root)
         backend, fds = worker_locks(locks, args.backend, args.role)
+        shared = not fds
         cli = args.opencode or "opencode"
         print("OpenCode:", require_opencode_v2(cli), flush=True)
-        print(f"backend={backend} role={args.role}", flush=True)
-        gate = start_admission(locks)
-        stop(backend)  # each worker owns only its own accelerator; the other one keeps serving
+        print(f"backend={backend} role={args.role}" + (" shared=1 (reusing the running server; no lease held)" if shared else ""), flush=True)
         profile = getattr(args, "npu_profile", None) or DEFAULT_NPU_PROFILE
-        check_memory(profile if backend == "npu" else "gpu", host_env())
+        gate = None if shared else start_admission(locks)
+        if shared:
+            require_shared_server(backend, profile)  # the owner's server must already be up; never stop/start it here
+        else:
+            stop(backend)  # each worker owns only its own accelerator; the other one keeps serving
+            check_memory(profile if backend == "npu" else "gpu", host_env())
         model_name = "worker" if backend == "gpu" else profile
         if backend == "npu":
-            select_npu_model(NPU_PROFILES[profile])
+            if not shared:
+                select_npu_model(NPU_PROFILES[profile])
             print(f"npu_profile={profile} model={NPU_PROFILES[profile]}", flush=True)
         else:
             require_local_gpu_model()
@@ -607,9 +640,10 @@ def worker(args, track=None):
         track("starting", backend=backend)
         offset = log.stat().st_size if log.exists() else 0
         try:
-            ctl("start", unit(backend))
-            ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
-            gate.close()
+            if not shared:
+                ctl("start", unit(backend))
+                ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
+                gate.close()
             track("running")
             # Explicit model, standalone runner; no --auto or cloud retry.
             # Remove common API keys, but this is not a network sandbox.
@@ -629,7 +663,8 @@ def worker(args, track=None):
                                cwd=root, timeout=args.timeout, stdout=out, env=env, fds=fds,
                                stdin=sp.DEVNULL)
         finally:
-            stop(backend)
+            if not shared:
+                stop(backend)  # a shared worker leaves the owner's server running; the owner releases it
         print("exit_code=" + str(rc))
         print("git_status:\n" + git(root,"status","--short"))
         print("diff_stat:\n" + git(root,"diff","--stat","HEAD"))
@@ -1236,6 +1271,8 @@ def assign(args):
     effort_override = getattr(args, "effort", None)
     if effort_override is not None:
         rec["effort"] = effort_override
+    if getattr(args, "share", False):
+        rec["share"] = True  # lease_hold sets HOS_SHARE for every turn, so steer resumes stay shared
     save_record(rec)
     launch(rec)
     print(f"name={name}\nlog={rec['log']}\nrecord={path}\nattach: hc attach {name}   status: hos agents")
@@ -1247,6 +1284,8 @@ def lease_hold(args):
                             role=rec["role"], timeout=rec["timeout"], opencode=rec["opencode"],
                             npu_profile=rec["npu_profile"], log=rec["log"], resume_session=rec.get("resume_turn"),
                             effort=getattr(rec, "effort", None))
+    if rec.get("share"):
+        os.environ["HOS_SHARE"] = "1"  # this assignment shares its backend with whoever holds the lease
     def track(state, **fields):
         update_record(args.name, state=state, **fields)
     try:
@@ -1817,6 +1856,9 @@ def main():
     w.add_argument("--timeout",type=int,metavar="SECONDS",default=1800)
     w.add_argument("--opencode",help="OpenCode V2 executable, if not opencode")
     w.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")
+    w.add_argument("--share", action="store_true",
+                   help="share the accelerator with its current lease holder (env HOS_SHARE=1): takes no agent slot "
+                        "or lease and reuses the running server instead of stopping/starting it")
     w.add_argument("--npu-profile",choices=sorted(NPU_PROFILES),
                    help=f"NPU model for this job (default {DEFAULT_NPU_PROFILE}); " +
                         ", ".join(f"{k}={v}" for k,v in NPU_PROFILES.items()))
@@ -1834,6 +1876,9 @@ def main():
     a.add_argument("--timeout", type=int, metavar="SECONDS", default=1800)
     a.add_argument("--opencode"); a.add_argument("--npu-profile", choices=sorted(NPU_PROFILES))
     a.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")
+    a.add_argument("--share", action="store_true",
+                   help="share the accelerator with its current lease holder (HOS_SHARE=1) on every turn of this "
+                        "assignment, so it runs alongside e.g. hos chat instead of failing BUSY")
     g = subs.add_parser("agents", help="List assignments with their lease state"); g.add_argument("--json", action="store_true")
     lg = subs.add_parser("logs", help="Show an assignment's worker events"); lg.add_argument("name")
     lg.add_argument("--follow", "-f", action="store_true"); lg.add_argument("--raw", action="store_true")
@@ -1894,7 +1939,10 @@ def main():
         elif args.cmd == "worktree": make_worktree(args.repo,args.task,args.ref)
         elif args.cmd == "gpu-profile": gpu_profile(args)
         elif args.cmd == "pr-read": return pr_read(args)
-        elif args.cmd == "worker": return worker(args)
+        elif args.cmd == "worker":
+            if getattr(args, "share", False):
+                os.environ["HOS_SHARE"] = "1"
+            return worker(args)
         elif args.cmd == "assign": assign(args)
         elif args.cmd == "agents": agents(args)
         elif args.cmd == "logs": logs(args)

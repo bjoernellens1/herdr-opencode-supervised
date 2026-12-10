@@ -50,6 +50,17 @@ The gateway appends one line per request (backend, seconds, prompt/completion/ca
 
 `hos acp` is an ACP (v1) agent over stdio, backed by Herdr-core terminals: `session/new` records a session (`_meta.role` picks the template, default `HOS_ACP_ROLE` or implementer), the first `session/prompt` runs `hc run --bg <role> "<prompt>"`, later prompts are `hc send`, the turn ends when the worker stops working, new screen output is streamed as `agent_message_chunk`, `session/cancel` is `hc interrupt`, `session/load` reattaches to an existing session. The session id is the terminal name (`acp-xxxxxxxx`), so `hc attach <id>` takes over the same conversation. Output is terminal text, not structured tool events, and it does not use OpenCode's own ACP (`opencode acp` starts a private server, so it cannot be shared). Not run against a real ACP client or the ACP conformance kit yet.
 
+## Verified live (2026-12-10, Strix Halo host, OpenCode 2.5.1, hc 0.1.23)
+
+- `hos-gateway` started as a user unit; an idle gateway holds no lease; `/v1/models` is served without loading.
+- A request through the NPU lane loaded the model on demand, recorded usage in `metrics.jsonl` (`hos stats`), and the model unloaded after the warm TTL (lease back to free).
+- `preempt-npu` unloaded an idle warm model within seconds and made new requests answer 503 `Retry-After` until removed. (`hos experiment` writes the same flag; it was not run live because another owner held the GPU lease.)
+- OpenCode with `OPENCODE_CONFIG_CONTENT` `providers.hos-npu.settings.baseURL` pointing at the gateway really goes through it: the override is deep-merged.
+- `hc run --bg explorer "<task>"` starts `hos agent` in an hc terminal; instructions and task arrive as the first message, OpenCode answers via the gateway (35B NPU profile loaded on demand), and hc shows the agent `working`/`idle` from our OSC 7501 reports.
+- `hos acp` drove that agent through two consecutive prompts of one session (the second turn reused the session).
+
+Gotcha found live: hc's `status` is an object (`{"app":"hos","state":"idle"}`) for OSC-reporting programs, and an agent is `idle` while booting and before its first turn. Turn-end detection therefore waits until the agent has been seen `working` (or `HOS_ACP_START_GRACE`, default 60 s).
+
 ## Not done / unverified
 
 - Claude/Codex native subagent discovery: `hos-mirror` still covers only Claude task files, selected units and the ACP bridge logs. No Codex subagent artifacts were found locally to build against, so none was written.

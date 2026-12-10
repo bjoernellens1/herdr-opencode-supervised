@@ -11,7 +11,8 @@ case "$1" in
        role="$1"; shift; echo "[$role] started: $*" >> "$d/screen";;
   send) echo "[worker] got: $3" >> "$d/screen";;
   read) cat "$d/screen" 2>/dev/null;;
-  get) [ -e "$d/gone" ] && exit 1; echo '{"state":"live","status":"idle"}';;
+  get) [ -e "$d/gone" ] && exit 1
+       if [ -s "$d/seq" ]; then s=$(head -1 "$d/seq"); sed -i 1d "$d/seq"; echo '{"state":"live","status":{"app":"hos","state":"'$s'"}}'; else echo '{"state":"live","status":{"app":"hos","state":"idle"}}'; fi;;
   interrupt) echo interrupted >> "$d/screen";;
   wait) :;;
 esac
@@ -21,7 +22,7 @@ class Acp(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         fake = Path(self.tmp.name) / "hc"; fake.write_text(FAKE_HC); fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
-        self.env = dict(os.environ, HOS_HC=str(fake), FAKE_DIR=self.tmp.name)
+        self.env = dict(os.environ, HOS_HC=str(fake), FAKE_DIR=self.tmp.name, HOS_ACP_POLL="0.05", HOS_ACP_START_GRACE="0.2")
         self.log = Path(self.tmp.name) / "calls.log"
 
     def session(self, *msgs, wait=1.0):
@@ -74,6 +75,23 @@ class Acp(unittest.TestCase):
         self.assertIn(f"run --bg --name {sid} --cwd /wt tester write tests", calls)
         self.assertIn(f"send {sid} and one more", calls)
 
+    def test_turn_waits_for_worker_to_start_and_finish(self):
+        (Path(self.tmp.name) / "seq").write_text("idle\nidle\nworking\nworking\nidle\n")
+        self.env["HOS_ACP_START_GRACE"] = "30"  # idle at the start must not end the turn
+        proc = subprocess.Popen([sys.executable, str(SCRIPTS / "hos-acp")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                text=True, env=self.env)
+        def call(msg):
+            proc.stdin.write(json.dumps(msg) + "\n"); proc.stdin.flush()
+        call(self.rq(1, "session/new", cwd="/wt"))
+        sid = json.loads(proc.stdout.readline())["result"]["sessionId"]
+        call(self.rq(2, "session/prompt", sessionId=sid, prompt=[{"type": "text", "text": "go"}]))
+        json.loads(proc.stdout.readline())  # update
+        self.assertEqual(json.loads(proc.stdout.readline())["result"]["stopReason"], "end_turn")
+        proc.stdin.close(); proc.wait(timeout=20)
+        gets = [l for l in self.log.read_text().splitlines() if l.startswith("get ")]
+        self.assertGreaterEqual(len(gets), 5)
+        self.assertEqual((Path(self.tmp.name) / "seq").read_text(), "")
+
     def test_cancel_interrupts(self):
         proc = subprocess.Popen([sys.executable, str(SCRIPTS / "hos-acp")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 text=True, env=self.env)
@@ -82,6 +100,13 @@ class Acp(unittest.TestCase):
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}) + "\n")
         proc.stdin.close(); proc.stdout.read(); proc.wait(timeout=20)
         self.assertIn(f"interrupt {sid}", self.log.read_text())
+
+    def test_clean_screen_drops_tui_chrome(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("hos_acp", str(SCRIPTS / "hos-acp"))
+        spec = importlib.util.spec_from_loader("hos_acp", loader); mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)
+        screen = "  \u2503  Reply PONG\n\n     PONG\n     Hos-Explorer \u00b7 Qwen4 \u00b7 5.2s\n  \u2503\n  \u2579\u2580\u2580\u2580\u2580\u2580\u2580\n  /tmp/x   ctrl+p commands\n"
+        self.assertEqual(mod.clean_screen(screen), "Reply PONG\n\n     PONG\n     Hos-Explorer \u00b7 Qwen4 \u00b7 5.2s")
 
     def test_errors(self):
         res = self.session(self.rq(1, "session/prompt", sessionId="nope", prompt=[{"type": "text", "text": "x"}]),

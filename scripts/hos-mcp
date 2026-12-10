@@ -44,8 +44,15 @@ def supervisor(*args, timeout=30):
 def adopt_generation():
     """Once at startup: take the owner's generation, but only when this server is the current holder."""
     global GEN
+    pin = (os.environ.get("HOS_SUPERVISOR_GEN") or "").strip()
+    if pin:
+        try:
+            GEN = int(pin)  # explicit pin wins; a bad pin fails closed (GEN stays None -> tools refuse)
+        except ValueError:
+            GEN = None
+        return
     sid = os.environ.get("HOS_SUPERVISOR_ID")
-    if not sid or (os.environ.get("HOS_SUPERVISOR_GEN") or "").strip():
+    if not sid:
         return
     try:
         res = supervisor("owner")

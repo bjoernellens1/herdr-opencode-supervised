@@ -99,5 +99,113 @@ class Mcp(unittest.TestCase):
         r = self.rpc({"jsonrpc": "2.0", "id": 9, "method": "nope"})[0]
         self.assertEqual(r["error"]["code"], -32601)
 
+class Fence(unittest.TestCase):
+    """Supervisor fence: HOS_SUPERVISOR_GEN pins the generation, owner row is adopted once, garbage fails closed."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        log = root / "calls.log"
+        fake = root / "hc"
+        fake.write_text(f"#!/bin/sh\necho \"$@\" >> {log}\necho ok-$1\n")
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        self.log = log
+        self.slots = root / "slots.json"
+        self.slots.write_text(json.dumps({"gpu": "free", "npu": "free"}))
+        fake_hos = root / "hos"
+        fake_hos.write_text("import json, sys, os\nargs = sys.argv[1:]\n"
+                            "if args[:2] == ['agents', '--json']:\n"
+                            f"    print(json.dumps({{'agent_slots': json.load(open({str(self.slots)!r}))}}))\n"
+                            "elif args[:1] == ['result']:\n    print('saved answer for ' + args[1])\n")
+        # hos-mcp resolves its sibling hos-supervisor next to its own file: run a COPY in the tempdir
+        # so the fake below (not the real one) answers every supervisor call.
+        self.mcp = root / "hos-mcp"
+        self.mcp.write_text((SCRIPTS / "hos-mcp").read_text())
+        self.state = root / "supervisor-state.json"
+        self.suplog = root / "supervisor-calls.log"
+        (root / "hos-supervisor").write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "root = Path(__file__).resolve().parent\n"
+            "args = sys.argv[1:]\n"
+            "with open(root / 'supervisor-calls.log', 'a') as f:\n"
+            "    f.write(json.dumps(args) + '\\n')\n"
+            "state = root / 'supervisor-state.json'\n"
+            "row = json.loads(state.read_text()).get('row') if state.exists() else None\n"
+            "if args[:1] == ['owner']:\n"
+            "    if row is None:\n        sys.exit(1)\n"
+            "    print(json.dumps(row))\n"
+            "elif args[:1] == ['check']:\n"
+            "    if row is None:\n"
+            "        print(json.dumps({'managed': False}))\n"
+            "    elif row['holder'] == args[args.index('--holder') + 1] and row['generation'] == int(args[args.index('--generation') + 1]):\n"
+            "        print(json.dumps({'managed': True}))\n"
+            "    else:\n"
+            "        print('FENCED: not the current holder/generation', file=sys.stderr)\n"
+            "        sys.exit(1)\n")
+        self.env = {k: v for k, v in os.environ.items() if k not in ("HOS_SUPERVISOR_ID", "HOS_SUPERVISOR_GEN")}
+        self.env.update(HOS_HC=str(fake), HC_TERMINAL_ID="t3", HOS_BIN=str(fake_hos))
+
+    def row(self, holder, generation):
+        self.state.write_text(json.dumps({"row": {"holder": holder, "generation": generation}}))
+
+    def sup_calls(self):
+        return [json.loads(line) for line in self.suplog.read_text().splitlines()] if self.suplog.exists() else []
+
+    def managed(self, **env):
+        self.env.update(env)  # fresh server subprocess per call: GEN is adopted at startup
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+        data = "".join(json.dumps(m) + "\n" for m in
+                       [init, {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": {"name": "hos_spawn", "arguments": {"role": "implementer", "name": "impl", "task": "do it"}}}])
+        out = subprocess.run([sys.executable, str(self.mcp)], input=data, capture_output=True, text=True,
+                             env=self.env, timeout=30).stdout
+        res = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual(len(res), 2)  # the notification gets no reply
+        return res[1]["result"]
+
+    def test_pin_is_honored(self):
+        self.row("claude", 7)
+        r = self.managed(HOS_SUPERVISOR_ID="claude", HOS_SUPERVISOR_GEN="7")
+        self.assertFalse(r["isError"])
+        self.assertIn("run --bg", self.log.read_text())  # hc was called
+        self.assertIn(["check", "--holder", "claude", "--generation", "7"], self.sup_calls())
+
+    def test_pin_mismatch_is_fenced(self):
+        self.row("claude", 8)
+        r = self.managed(HOS_SUPERVISOR_ID="claude", HOS_SUPERVISOR_GEN="7")
+        self.assertTrue(r["isError"])
+        self.assertIn("FENCED", r["content"][0]["text"])
+        self.assertFalse(self.log.exists())  # hc never called
+
+    def test_adopted_from_owner_row_when_no_pin(self):
+        self.row("claude", 5)
+        r = self.managed(HOS_SUPERVISOR_ID="claude")
+        self.assertFalse(r["isError"])
+        self.assertIn("run --bg", self.log.read_text())
+        self.assertIn(["check", "--holder", "claude", "--generation", "5"], self.sup_calls())
+
+    def test_not_holder_is_fenced(self):
+        self.row("codex", 5)
+        r = self.managed(HOS_SUPERVISOR_ID="claude")
+        self.assertTrue(r["isError"])
+        self.assertIn("FENCED", r["content"][0]["text"])
+        self.assertFalse(self.log.exists())  # hc never called
+
+    def test_garbage_pin_fails_closed(self):
+        self.row("claude", 5)
+        r = self.managed(HOS_SUPERVISOR_ID="claude", HOS_SUPERVISOR_GEN="abc")
+        self.assertTrue(r["isError"])
+        self.assertIn("FENCED", r["content"][0]["text"])
+        self.assertFalse(self.log.exists())  # hc never called
+
+    def test_unmanaged_never_calls_supervisor(self):
+        self.row("claude", 5)
+        r = self.managed()  # no HOS_SUPERVISOR_ID
+        self.assertFalse(r["isError"])
+        self.assertIn("run --bg", self.log.read_text())
+        self.assertEqual(self.sup_calls(), [])  # the fake supervisor was never invoked
+
 if __name__ == "__main__":
     unittest.main()

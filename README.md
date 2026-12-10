@@ -22,6 +22,7 @@ hos agents; hos logs t1 --follow; hos steer t1 "also cover empty input"; hos can
 hos models status   # daily models on local NVMe, unused ones archived to the NAS
 hos experiment -- ./run-benchmark.sh
 hos chat                      # talk to a local model yourself (NPU by default; --backend gpu)
+hc run --bg implementer "..."   # Herdr-core agent templates + gateway: see docs/AGENTS.md
 systemctl --user enable --now hos-mirror   # every background task gets an hc terminal
 ```
 

@@ -91,8 +91,10 @@ class Assign(Base):
         base.update(kw)
         return argparse.Namespace(**base)
 
-    def test_assign_returns_after_starting_named_terminal_without_taking_a_lease(self):
-        out = self.out(hos.assign, self.ns())
+    def test_assign_without_parent_terminal(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HC_TERMINAL_ID", None)
+            out = self.out(hos.assign, self.ns())
         self.assertIn("name=job-1", out)
         rec = hos.load_record("job-1")
         self.assertIn(rec["log"], out)
@@ -103,6 +105,14 @@ class Assign(Base):
         self.assertEqual(run[run.index("--") + 3:], ("_lease-hold", "--name", "job-1"))
         # the assigning process holds nothing: the lease belongs to the terminal's `_lease-hold` process
         self.assertEqual((hos.lease_status("gpu"), hos.lease_status("npu")), ("free", "free"))
+
+    def test_assign_is_child_of_calling_terminal(self):
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.out(hos.assign, self.ns())
+        run = [c for c in self.hc_calls if c[0] == "run"][0]
+        self.assertEqual(run[1:9], ("--bg", "--name", "job-1", "--cwd", str(self.worktree), "--parent", "t3", "--outlive-parent"))
+        self.assertNotIn("--no-parent", run)
+
 
     def test_bad_names_and_duplicates_rejected(self):
         for bad in ("Bad", "a b", "x" * 33, "-x", "../x"):

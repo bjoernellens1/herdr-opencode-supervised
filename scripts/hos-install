@@ -13,7 +13,7 @@ CONFIG_DIR="${HOS_OPENCODE_CONFIG_DIR:-$HOME/.config/hos/opencode-v2/opencode}"
 SYSTEMD_DIR="${HOS_SYSTEMD_DIR:-$HOME/.config/systemd/user}"
 STATE_DIR="${HOS_STATE_DIR:-$HOME/.local/state/hos}/repair-backups"
 HOST_ENV="${HOS_HOST_ENV:-$HOME/.config/hos/host.env}"
-SCRIPTS=(hos hos-supervisor hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow)
+SCRIPTS=(hos hos-supervisor hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 cmd="${1:-}"; [[ -n "$cmd" ]] && shift || true
@@ -55,6 +55,11 @@ targets() {
   for s in "${SCRIPTS[@]}"; do printf 'lib/%s\t%s\n' "$s" "$LIB_DIR/$s"; done
   printf 'bin/hos\t%s\n' "$BIN_DIR/hos"
   printf 'bin/opencode\t%s\n' "$BIN_DIR/opencode"
+  printf 'bin/hos-context\t%s\n' "$BIN_DIR/hos-context"
+  printf 'bin/hos-context-eval\t%s\n' "$BIN_DIR/hos-context-eval"
+  # Context data read at runtime by the installed scripts/hos-context via HERE/"context" (= $LIB_DIR/context).
+  printf 'context/extensions.json\t%s\n' "$LIB_DIR/context/extensions.json"
+  printf 'context/claude-mem.json\t%s\n' "$LIB_DIR/context/claude-mem.json"
   printf 'config/opencode.json\t%s\n' "$CONFIG_DIR/opencode.json"
   printf 'config/host.env\t%s\n' "$HOST_ENV"   # reference copy only; never replaced
   # every unit activate installs, plus any hos-* unit already present
@@ -124,7 +129,15 @@ do_activate() {
   mkdir -p "$LIB_DIR" "$BIN_DIR" "$SYSTEMD_DIR" "$CONFIG_DIR"
   local s; for s in "${SCRIPTS[@]}"; do install -m 755 "$repo/scripts/$s" "$LIB_DIR/$s"; done
   ln -sfn "$LIB_DIR/hos" "$BIN_DIR/hos"
+  ln -sfn "$LIB_DIR/hos-context" "$BIN_DIR/hos-context"
+  ln -sfn "$LIB_DIR/hos-context-eval" "$BIN_DIR/hos-context-eval"
   install -m 755 "$repo/scripts/opencode-wrapper.sh" "$BIN_DIR/opencode"
+  # Context data the installed scripts/hos-context reads via HERE/"context" (= $LIB_DIR/context).
+  # Never clobber files already present at runtime (the preserve pattern install.sh uses for skills/host.env).
+  install -d -m 700 "$LIB_DIR/context"
+  local f; for f in extensions.json claude-mem.json; do
+    [[ -e "$LIB_DIR/context/$f" ]] || install -m 600 "$repo/context/$f" "$LIB_DIR/context/$f"
+  done
   local u; for u in "$repo"/systemd/*.service "$repo"/systemd/*.timer; do [[ -f "$u" ]] && install -m 644 "$u" "$SYSTEMD_DIR/"; done
   if [[ -n "$config" ]]; then install -m 600 "$config" "$CONFIG_DIR/opencode.json"
   else echo "opencode.json untouched (pass --config FILE to replace)"; fi

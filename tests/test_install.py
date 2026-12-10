@@ -32,6 +32,21 @@ class InstallRoundTrip(unittest.TestCase):
     def run_cmd(self, *a, env=None):
         return subprocess.run([str(SCRIPT), *a], env=env or self.env, capture_output=True, text=True)
 
+    def make_full_repo(self, name):
+        repo = self.tmp / name
+        for d in ("scripts", "systemd", "tests", "context"):
+            (repo / d).mkdir(parents=True)
+        for n in "hos hos-supervisor hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval".split():
+            (repo / "scripts" / n).write_text("#!/bin/sh\necho NEW\n")
+        (repo / "scripts" / "opencode-wrapper.sh").write_text("#!/bin/sh\necho NEW\n")
+        (repo / "context" / "extensions.json").write_text('{"ext": "repo"}')
+        (repo / "context" / "claude-mem.json").write_text('{"mem": "repo"}')
+        (repo / "tests" / "test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")
+        g = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(g + ["add", "-A"], check=True); subprocess.run(g + ["commit", "-q", "-m", "x"], check=True)
+        return repo
+
     def test_backup_then_rollback_restores_and_spares_host_env(self):
         r = self.run_cmd("backup", "--repo", str(self.repo)); self.assertEqual(r.returncode, 0, r.stderr)
         (self.tmp / "lib" / "hos").write_text("new-hos\n")
@@ -94,23 +109,59 @@ class InstallRoundTrip(unittest.TestCase):
         r = self.run_cmd("rollback"); self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.tmp / "lib" / "hos").read_text(), "old-hos\n")
 
+    def test_activate_installs_context_scripts_data_and_bin_links(self):
+        repo = self.make_full_repo("ctxrepo")
+        r = self.run_cmd("activate", "--repo", str(repo)); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lib, bindir = self.tmp / "lib", self.tmp / "bin"
+        for n in ("hos-context", "hos-context-eval"):
+            self.assertTrue((lib / n).is_file(), n)
+            self.assertTrue(os.access(lib / n, os.X_OK), n)
+            self.assertTrue(os.path.islink(bindir / n), n)
+            self.assertEqual(os.readlink(bindir / n), str(lib / n))
+        self.assertEqual((lib / "context" / "extensions.json").read_text(), '{"ext": "repo"}')
+        self.assertEqual((lib / "context" / "claude-mem.json").read_text(), '{"mem": "repo"}')
+        m = next((self.tmp / "state" / "repair-backups").iterdir()) / "manifest.txt"
+        for rel in ("lib/hos-context\t", "lib/hos-context-eval\t", "bin/hos-context\t", "bin/hos-context-eval\t",
+                    "context/extensions.json\t", "context/claude-mem.json\t"):
+            self.assertIn(rel, m.read_text(), rel)
+
+    def test_activate_keeps_existing_context_data(self):
+        repo = self.make_full_repo("ctxrepo2")
+        (self.tmp / "lib" / "context").mkdir()
+        (self.tmp / "lib" / "context" / "extensions.json").write_text('{"ext": "local"}')
+        r = self.run_cmd("activate", "--repo", str(repo)); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.tmp / "lib" / "context" / "extensions.json").read_text(), '{"ext": "local"}')
+        self.assertEqual((self.tmp / "lib" / "context" / "claude-mem.json").read_text(), '{"mem": "repo"}')
+
+    def test_context_roundtrip_second_activate_rollback_restores_state(self):
+        repo = self.make_full_repo("ctxrepo3")
+        lib, bindir = self.tmp / "lib", self.tmp / "bin"
+        self.assertEqual(self.run_cmd("activate", "--repo", str(repo)).returncode, 0)
+        self.assertEqual(self.run_cmd("activate", "--repo", str(repo)).returncode, 0)  # latest backup now holds the activated state
+        (lib / "hos-context").write_text("tampered\n")
+        (lib / "context" / "extensions.json").write_text("tampered\n")
+        os.unlink(bindir / "hos-context")
+        os.unlink(lib / "context" / "claude-mem.json")
+        r = self.run_cmd("rollback"); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((lib / "hos-context").read_text(), "#!/bin/sh\necho NEW\n")
+        self.assertEqual((lib / "context" / "extensions.json").read_text(), '{"ext": "repo"}')
+        self.assertEqual((lib / "context" / "claude-mem.json").read_text(), '{"mem": "repo"}')
+        self.assertEqual(os.readlink(bindir / "hos-context"), str(lib / "hos-context"))
+        self.assertTrue((lib / "hos-context-eval").is_file())
+        self.assertTrue(os.path.islink(bindir / "hos-context-eval"))
+
     def test_activate_failure_triggers_automatic_rollback(self):
-        import shutil
-        repo = self.tmp / "arepo"
-        (repo / "scripts").mkdir(parents=True); (repo / "systemd").mkdir(); (repo / "tests").mkdir()
-        for n in "hos gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow".split():
-            (repo / "scripts" / n).write_text("#!/bin/sh\necho NEW\n")
-        (repo / "scripts" / "opencode-wrapper.sh").write_text("#!/bin/sh\necho NEW\n")
-        (repo / "tests" / "test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")
-        g = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
-        subprocess.run(g + ["add", "-A"], check=True); subprocess.run(g + ["commit", "-q", "-m", "x"], check=True)
+        repo = self.make_full_repo("arepo")
         (self.bin / "systemctl").write_text("#!/bin/sh\nexit 1\n")   # daemon-reload fails after files were replaced
         r = self.run_cmd("activate", "--repo", str(repo))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("automatic rollback complete", r.stderr)
         self.assertEqual((self.tmp / "lib" / "hos").read_text(), "old-hos\n")
         self.assertFalse((self.tmp / "lib" / "gpu-server").exists())
+        self.assertFalse((self.tmp / "lib" / "hos-context").exists())
+        self.assertFalse(os.path.lexists(self.tmp / "bin" / "hos-context"))
+        self.assertFalse((self.tmp / "lib" / "context" / "extensions.json").exists())
+        self.assertFalse((self.tmp / "lib" / "context" / "claude-mem.json").exists())
 
 
 if __name__ == "__main__":

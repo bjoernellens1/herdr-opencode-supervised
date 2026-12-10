@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Canonical HOS runtime activation: backup -> activate -> rollback.
+#   hos-install backup   [--repo DIR]                     snapshot every file activate would replace
+#   hos-install activate [--repo DIR] [--backup DIR] [--config FILE] [--expect SHA]
+#   hos-install rollback [--backup DIR]                   restore the snapshot (latest if omitted)
+# Refuses to touch the runtime while any HOS agent or accelerator lease is active.
+# Host settings (host.env) are never replaced. opencode.json is replaced only with --config.
+set -euo pipefail
+
+LIB_DIR="${HOS_LIB_DIR:-$HOME/.local/lib/herdr-opencode-supervised}"
+BIN_DIR="${HOS_BIN_DIR:-$HOME/.local/bin}"
+CONFIG_DIR="${HOS_OPENCODE_CONFIG_DIR:-$HOME/.config/hos/opencode-v2/opencode}"
+SYSTEMD_DIR="${HOS_SYSTEMD_DIR:-$HOME/.config/systemd/user}"
+STATE_DIR="${HOS_STATE_DIR:-$HOME/.local/state/hos}/repair-backups"
+HOST_ENV="${HOS_HOST_ENV:-$HOME/.config/hos/host.env}"
+SCRIPTS=(hos gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow)
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+cmd="${1:-}"; [[ -n "$cmd" ]] && shift || true
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; backup=""; config=""; expect=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo) repo="$2"; shift 2;; --backup) backup="$2"; shift 2;;
+    --config) config="$2"; shift 2;; --expect) expect="$2"; shift 2;;
+    *) die "unknown option $1";;
+  esac
+done
+
+latest_backup() { ls -1d "$STATE_DIR"/*/ 2>/dev/null | sort | tail -1 | sed 's:/$::'; }
+
+require_idle() {
+  local n
+  n=$(hos agents --json 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); print(len([a for a in d.get('assignments',[]) if a.get('state') in ('running','starting') or a.get('holds_lease')]))" 2>/dev/null || echo 0)
+  [[ "$n" == 0 ]] || die "$n active agent(s); finish or cancel them first"
+  if hos status 2>&1 | grep -qE "(gpu|npu|admission) lease:.*held|(gpu|npu): server active"; then
+    die "accelerator server or lease active; refusing to touch the runtime"
+  fi
+}
+
+# Every path activate may replace: "<backup-relative>|<live path>"
+targets() {
+  for s in "${SCRIPTS[@]}"; do echo "lib/$s|$LIB_DIR/$s"; done
+  echo "bin/hos|$BIN_DIR/hos"
+  echo "bin/opencode|$BIN_DIR/opencode"
+  echo "config/opencode.json|$CONFIG_DIR/opencode.json"
+  echo "config/host.env|$HOST_ENV"   # reference copy only; never replaced
+  local u; for u in "$SYSTEMD_DIR"/hos-*.service "$SYSTEMD_DIR"/hos-*.timer; do
+    [[ -e "$u" || -L "$u" ]] && echo "systemd/$(basename "$u")|$u"
+  done
+  return 0
+}
+
+do_backup() {
+  [[ -d "$repo/.git" || -f "$repo/.git" ]] || die "$repo is not a git checkout"
+  backup="${backup:-$STATE_DIR/$(date +%Y%m%d-%H%M%S)}"
+  mkdir -p "$backup"; chmod 700 "$backup"
+  local m="$backup/manifest.txt"
+  { echo "# HOS backup $(date -Iseconds)"; echo "# repo_commit: $(git -C "$repo" rev-parse HEAD)"; } > "$m"
+  local rel live
+  while IFS='|' read -r rel live; do
+    if [[ ! -e "$live" && ! -L "$live" ]]; then echo "ABSENT $rel $live" >> "$m"; continue; fi
+    mkdir -p "$(dirname "$backup/$rel")"
+    cp -a "$live" "$backup/$rel"
+    if [[ -L "$live" ]]; then echo "SYMLINK $rel $live -> $(readlink "$live")" >> "$m"
+    else echo "FILE $rel $live $(stat -c %a "$live") $(sha256sum "$live" | cut -d' ' -f1)" >> "$m"; fi
+  done < <(targets)
+  echo "backup: $backup ($(grep -c '^FILE\|^SYMLINK' "$m") entries)"
+}
+
+do_activate() {
+  local head; head=$(git -C "$repo" rev-parse HEAD)
+  [[ -z "$expect" || "$head" == "$expect"* ]] || die "repo at $head, expected $expect"
+  [[ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ]] || die "repo has uncommitted tracked changes"
+  [[ -z "$config" || -f "$config" ]] || die "config $config not found"
+  require_idle
+  [[ -n "$backup" ]] || { do_backup; backup="$(latest_backup)"; }
+  [[ -f "$backup/manifest.txt" ]] || die "backup manifest missing in $backup"
+  ( cd "$repo" && python3 -B -m unittest discover -s tests >/dev/null 2>&1 ) || die "test suite failed; not activating"
+  mkdir -p "$LIB_DIR" "$BIN_DIR" "$SYSTEMD_DIR"
+  local s; for s in "${SCRIPTS[@]}"; do install -m 755 "$repo/scripts/$s" "$LIB_DIR/$s"; done
+  ln -sfn "$LIB_DIR/hos" "$BIN_DIR/hos"
+  install -m 755 "$repo/scripts/opencode-wrapper.sh" "$BIN_DIR/opencode"
+  local u; for u in "$repo"/systemd/*.service "$repo"/systemd/*.timer; do [[ -f "$u" ]] && install -m 644 "$u" "$SYSTEMD_DIR/"; done
+  if [[ -n "$config" ]]; then
+    python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$config" || die "config is not valid JSON"
+    install -m 600 "$config" "$CONFIG_DIR/opencode.json"
+  else
+    echo "opencode.json untouched (pass --config FILE to replace)"
+  fi
+  systemctl --user daemon-reload
+  echo "activated $head; rollback: $0 rollback --backup $backup"
+  hos doctor >/dev/null 2>&1 && echo "hos doctor ok" || echo "hos doctor non-zero (review)"
+}
+
+do_rollback() {
+  backup="${backup:-$(latest_backup)}"; [[ -f "$backup/manifest.txt" ]] || die "no usable backup (${backup:-none})"
+  require_idle
+  local kind rel live rest
+  while read -r kind rel live rest; do
+    [[ "$rel" == config/host.env ]] && continue
+    case "$kind" in
+      FILE|SYMLINK) mkdir -p "$(dirname "$live")"; cp -a "$backup/$rel" "$live";;
+      ABSENT) rm -f "$live";;   # file did not exist before activation
+    esac
+  done < <(grep -E '^(FILE|SYMLINK|ABSENT) ' "$backup/manifest.txt")
+  systemctl --user daemon-reload
+  # verify checksums of restored regular files
+  local bad=0 mode sum
+  while read -r kind rel live mode sum; do
+    [[ "$kind" == FILE && "$rel" != config/host.env ]] || continue
+    [[ "$(sha256sum "$live" | cut -d' ' -f1)" == "$sum" ]] || { echo "MISMATCH $live"; bad=1; }
+  done < <(grep '^FILE ' "$backup/manifest.txt")
+  [[ $bad == 0 ]] || die "restored files do not match backup checksums"
+  echo "rolled back from $backup; checksums verified"
+}
+
+case "$cmd" in
+  backup) do_backup;; activate) do_activate;; rollback) do_rollback;;
+  *) sed -n 2,6p "$0"; exit 2;;
+esac

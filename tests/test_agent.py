@@ -21,6 +21,17 @@ class Agent(unittest.TestCase):
             pid = os.getpid()
             def __init__(self, argv, **k):
                 seen["argv"], seen["kw"] = argv, k
+                self.args = argv
+            def __enter__(self):
+                return self
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                pass
+            def communicate(self, input=None, timeout=None):
+                return (b"", b"")
+            def poll(self):
+                return 0
+            def kill(self):
+                pass
             def wait(self):
                 # while the terminal is open the agent holds no accelerator and is registered as interactive
                 test.assertEqual((hos.lease_status("gpu"), hos.lease_status("npu")), ("free", "free"))
@@ -172,7 +183,13 @@ class ExitAndReport(unittest.TestCase):
         test = self
         class FakeChild:
             pid = os.getpid()
-            def __init__(self, argv, **k): self.event = threading.Event(); self.terminated = False
+            def __init__(self, argv, **k): self.event = threading.Event(); self.terminated = False; self.args = argv
+            def __enter__(self): return self
+            def __exit__(self, exc_type, exc_val, exc_tb): pass
+            def communicate(self, input=None, timeout=None):
+                return (b"", b"")
+            def poll(self): return -15 if self.terminated else None
+            def kill(self): pass
             def terminate(self): self.terminated = True; self.event.set()
             def wait(self): self.event.wait(5); return -15
         def fake_watch(backend, seconds, stop, on_close, **kw):

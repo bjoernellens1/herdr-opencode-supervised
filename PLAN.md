@@ -38,8 +38,9 @@ files: [PLAN.md, docs/AGENTS.md, templates/**]
 - [~] Demonstrate live status updates, actual worker assignments and focused repository view {#plan-ui-live}
   by: codex
   tech: Loopback port 5331 serves this checkout. Agenttrail reports q8-config and plan-ui-local with their actual HOS worker names. Focused view and native event attribution are being checked.
-- [~] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
+- [ ] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
   by: agenttrail-audit
+  tech: The first read-only HOS assignment timed out. The Map resolves explicit by fields. Native OpenCode activity attribution remains open.
 
 Agenttrail is read-only. Source: https://herdr.dev/mods/sodiumsun/agenttrail--herdr--agenttrail/ and https://github.com/sodiumsun/agenttrail. Inspect upstream recipe; do not blindly run init or add duplicate task tracking. Native Claude/Codex log adapters do not imply native OpenCode task attribution. Update this plan at assignment start, completion and blockers; only supervisor closes gates after independent evidence. Keep local event and transcript data private.
 
@@ -53,7 +54,18 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   by: q8-profile-config
 - [ ] Establish Q8 256K one-session admission and smoke; measure cold/warm memory and complete unload {#q8-smoke}
 - [ ] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks; validate real thinking/tool calls {#q8-quality}
+- [ ] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
+  tech: Verify mmproj-BF16.gguf against the pinned model revision and pass its validated path with --mmproj. Keep a text-only comparison arm and include projector memory in admission.
+  from: roadmap
+- [ ] Declare image input for the HOS OpenCode provider and verify image forwarding {#q8-vision-harness}
+  tech: Verify the installed OpenCode schema and end-to-end Gufo request. Expose text and image input only when the backend has loaded the projector. Use the equivalent text/image model declaration for any Pi integration.
+  from: roadmap
+- [ ] Qualify Q8 visual tasks and enable vision by default after acceptance {#q8-vision-accept}
+  tech: Use HOS-owned screenshots, known OCR text, diagrams, plots and multi-image fixtures. Measure correctness, image-processing latency, cold/warm memory and stability under mixed text/image load. Compare the 256K one-slot candidate and the 512K two-slot target against the text baseline.
+  from: roadmap
 - [ ] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
+
+Vision is the preferred Q8 default after host qualification. Qwen4 on Gufo 0.41.0 accepts images and produces text. Keep role-specific reasoning in production. For the visual comparison use high effort and test Gufo's supported temperature 1.0, top_p 0.95 and top_k 20 settings. Image size, count and request limits, local image forwarding, and safe memory headroom need explicit coverage. Use HOS fixtures and leave reconstruction workloads outside this plan.
 
 User direction: prioritize quality with Q8, 256K initial capacity, 512K production target, 1M optional. Gufo v0.41.0 remains the pinned starting runtime. Official install: gufo model install qwen4-35b-a3b-q8; use actual first shard and printed drafter path, verify all files and revisions. Use managed Podman GPU service (not a second unmanaged server), GUFO_MODEL_REL, GUFO_DRAFT_REL and GUFO_SPECULATIVE=dflash2. Inspect actual image help and GGUF metadata first. Add validated session-count setting (proposed HOS_GPU_SESSIONS, default 1 until admission tested); do not change provider identity/role permissions or NPU profiles accidentally.
 
@@ -73,6 +85,8 @@ files: [scripts/hos-gateway, scripts/hos, tests/**, docs/bench/**, docs/VALIDATI
 - [ ] Test long prefill, reasoning/tool streaming, stalls, bounded cancel, shared-user protection and reservation interactions {#watchdog-tests}
 - [ ] Investigate historical Q4 512K stall; isolate cache and speculation; prepare upstream report if reproducible {#watchdog-root}
 - [ ] Validate recoverable native session/assignment failures on host {#watchdog-live}
+- [~] Report the cache hits Gufo actually emits in chat completion timings {#watchdog-cache-telemetry}
+  by: gateway-cache-usage
 
 Do offline work in parallel with deployment/model download. Existing 512K Q4 MTP + RAM12/disk64 incident: no tokens >12 minutes with keepalives after checkpoint publication. Do not automatically replay tool side effects or restart a shared server with live users. Use configurable bounds calibrated against genuine cold-prefill latency. Recovery must preserve partial edits and report uncertainty; no endless retries. Prior 128K vs 512K task comparison 337 vs 514 s at ~25–35K actual working context; not proof that allocated context alone caused slowdown.
 

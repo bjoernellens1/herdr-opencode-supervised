@@ -22,4 +22,18 @@ The fixture checks three outcomes.
 - **Default context isolation.** Alpha's native SessionStart context contains the observation. Beta's context omits it even though the two checkouts have the same folder name.
 - **Pause across restart.** After `hos-context observer pause`, the worker restarts over its private database. The actual gateway returns 503 for the next native observation, its prior records stay intact, the agent-slot lease is free, and the scripted provider has received one request total with no Authorization header.
 
-Explicit cross-project MCP query enforcement, Codex and OpenCode hook acceptance, real NPU routing and preemption, and deferred queue retry or drop behavior remain open. Claude-Mem's project naming scopes default context, and its documentation permits broader explicit queries. Synthetic replies verify the integration and source link. Observer accuracy on real logs requires a separate run. [Pinned project naming and explicit query behavior](https://github.com/thedotmack/claude-mem/blob/v17.3.5/docs/public/configuration.mdx#project-names)
+## Explicit MCP scope check
+
+Use the same verified archive to add the native MCP test to the fixture run.
+
+```bash
+python3 -B tests/fixtures/private_claude_mem_observer.py --check-mcp-scope \
+  --archive "$cmem_fixture_dir/claude-mem-17.3.5.tgz" \
+  --bun "$(command -v bun)" --node "$(command -v node)"
+```
+
+In the shared store, native MCP started from beta can explicitly search alpha and retrieve its observation details. With two separate data directories and loopback workers, the beta client retrieves its own synthetic record and gets empty results for both explicit alpha queries. The fixture checks both the search index and selected observation details. Both observations are scripted and the gateway blocks subsequent model admission after pause.
+
+Keep the shared Claude-Mem server out of managed HOS MCP registrations and role allowlists. The stock [OpenCode policies](../../config/opencode.json) deny tools by default. The managed local supervisor has a verified `hos_handover` reader pinned to its project, holder and checkout. Opt-in delegation adds individual `hos-scope` actions. Separate Claude-Mem stores isolate records delivered by the selected worker. Same-user filesystem and loopback access still follow OS permissions. [Pinned project naming and explicit query behavior](https://github.com/thedotmack/claude-mem/blob/v17.3.5/docs/public/configuration.mdx#project-names)
+
+Codex and OpenCode hook acceptance, real NPU routing and preemption, deferred queue behavior, and observer accuracy on real logs remain open.

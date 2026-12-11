@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
 import shutil
 import socket
 import sqlite3
@@ -31,6 +32,9 @@ MODEL = "minicpm5:15b-a2.5b"
 MARKER = "ERROR fixture: router boundary regression; run_id=FIXTURE-R42"
 TITLE = "Router boundary regression"
 BUILD_LOG = ROOT / "alpha" / "project" / "build.log"
+BETA_MARKER = "BETA-PRIVATE-FIXTURE-76"
+BETA_TITLE = "Independent beta fixture"
+BETA_LOG = ROOT / "beta" / "project" / "build.log"
 
 
 def require(condition, message):
@@ -76,12 +80,14 @@ class ScriptedProvider(BaseHTTPRequestHandler):
             return self.send_error(400)
         payload = self.rfile.read(size)
         body = json.loads(payload)
-        self.server.requests.append((body.get("model"), MARKER.encode() in payload, "Authorization" in self.headers))
-        text = (f"<observation><type>discovery</type><title>{TITLE}</title>"
-                f"<subtitle>Exact regression from build.log</subtitle><facts><fact>{MARKER}</fact></facts>"
-                f"<narrative>The synthetic build log records {MARKER}.</narrative>"
+        title, marker, path = ((BETA_TITLE, BETA_MARKER, BETA_LOG) if BETA_MARKER.encode() in payload
+                               else (TITLE, MARKER, BUILD_LOG))
+        self.server.requests.append((body.get("model"), marker.encode() in payload, "Authorization" in self.headers))
+        text = (f"<observation><type>discovery</type><title>{title}</title>"
+                f"<subtitle>Exact evidence from build.log</subtitle><facts><fact>{marker}</fact></facts>"
+                f"<narrative>The synthetic build log records {marker}.</narrative>"
                 f"<concepts><concept>problem-solution</concept></concepts>"
-                f"<files_read><file>{BUILD_LOG}</file></files_read><files_modified></files_modified></observation>")
+                f"<files_read><file>{path}</file></files_read><files_modified></files_modified></observation>")
         if body.get("stream") is True:
             parts = [{"id": "fixture", "object": "chat.completion.chunk", "created": 0, "model": MODEL,
                       "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
@@ -127,14 +133,14 @@ def fixture_gateway(provider_port):
     return hos, admitted, serve(handler, GATEWAY_PORT)
 
 
-def worker_json(path):
+def worker_json(path, port=WORKER_PORT):
     opener = build_opener(ProxyHandler({}))
-    with opener.open(f"http://127.0.0.1:{WORKER_PORT}" + path, timeout=.5) as response:
+    with opener.open(f"http://127.0.0.1:{port}" + path, timeout=.5) as response:
         return json.load(response)
 
 
 @contextmanager
-def native_worker(env, expected_version):
+def native_worker(env, expected_version, port=WORKER_PORT):
     log = ROOT / "claude-mem-worker.log"
     with log.open("ab") as saved:
         worker = subprocess.Popen([*WORKER, "--daemon"], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
@@ -144,7 +150,7 @@ def native_worker(env, expected_version):
             if worker.poll() is not None:
                 raise RuntimeError("native Claude-Mem worker exited before health check")
             try:
-                status = worker_json("/api/health")
+                status = worker_json("/api/health", port)
             except OSError:
                 return None
             if status.get("initialized") and status.get("mcpReady"):
@@ -155,7 +161,7 @@ def native_worker(env, expected_version):
             health = wait_for(ready, "native worker did not become ready")
             require((health["version"], health["ai"]["provider"], health["dependencies"]["degraded"])
                     == (expected_version, "openai-compatible", False), "unexpected worker version or provider")
-            settings = worker_json("/api/settings")
+            settings = worker_json("/api/settings", port)
             expected = {"CLAUDE_MEM_PROVIDER": "openai-compatible", "CLAUDE_MEM_MEDIA_CAPTURE_ENABLED": "false",
                         "CLAUDE_MEM_MEDIA_INFERENCE_ENABLED": "false", "CLAUDE_MEM_OBSERVER_ENABLED": "true",
                         "CLAUDE_MEM_CHROMA_ENABLED": "false", "CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER": "off",
@@ -183,12 +189,97 @@ def run_hook(action, checkout, session, env, **payload):
     return invoke([*WORKER, "hook", "claude-code", action], cwd=checkout, env=env, data=json.dumps(data))
 
 
-def observe(session, checkout, env):
+def observe(session, checkout, env, source=BUILD_LOG):
     run_hook("session-init", checkout, session, env, hook_event_name="UserPromptSubmit",
              prompt="Diagnose the synthetic router regression.")
     run_hook("observation", checkout, session, env, hook_event_name="PostToolUse", tool_name="Read",
-             tool_use_id=session + "-read", tool_input={"file_path": str(BUILD_LOG)},
-             tool_response={"content": BUILD_LOG.read_text()})
+             tool_use_id=session + "-read", tool_input={"file_path": str(source)},
+             tool_response={"content": source.read_text()})
+
+
+@contextmanager
+def native_mcp(checkout, env):
+    with subprocess.Popen(["/runtime/bun", "--no-install", "/bundle/scripts/mcp-server.cjs"],
+                          cwd=checkout, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True) as proc:
+        next_id = 0
+
+        def send(method, params=None, *, notify=False):
+            nonlocal next_id
+            message = {"jsonrpc": "2.0", "method": method}
+            if params is not None:
+                message["params"] = params
+            if not notify:
+                next_id += 1
+                message["id"] = next_id
+            proc.stdin.write(json.dumps(message) + "\n")
+            proc.stdin.flush()
+            if notify:
+                return None
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                ready, _, _ = select.select([proc.stdout], [], [], max(0, until - time.monotonic()))
+                if not ready:
+                    break
+                line = proc.stdout.readline()
+                require(line, "native MCP process closed stdout")
+                row = json.loads(line)
+                if row.get("id") == next_id:
+                    require("result" in row and not row["result"].get("isError"), f"MCP {method} failed: {row}")
+                    return row["result"]
+            raise RuntimeError(f"native MCP {method} timed out")
+
+        try:
+            send("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                "clientInfo": {"name": "hos-project-scope-fixture", "version": "1"}})
+            send("notifications/initialized", notify=True)
+            inventory = send("tools/list")
+            require({"search", "get_observations"} <= {tool["name"] for tool in inventory["tools"]},
+                    "native Claude-Mem MCP catalog is missing the reviewed read actions")
+
+            def call(name, arguments):
+                result = send("tools/call", {"name": name, "arguments": arguments})
+                return "\n".join(item["text"] for item in result["content"] if item.get("type") == "text")
+
+            yield call
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(2)
+
+
+def verify_explicit_scope(beta, env, settings, version, alpha_record):
+    with native_mcp(beta, env) as call:
+        shared_search = call("search", {"query": TITLE, "project": "fixture/alpha", "type": "observations"})
+        shared_detail = call("get_observations", {"ids": [alpha_record], "project": "fixture/alpha"})
+        require(f"| {TITLE} |" in shared_search and "FIXTURE-R42" in shared_detail,
+                "shared-store beta could not explicitly query alpha")
+
+    beta_data = ROOT / "claude-mem-beta"
+    beta_data.mkdir()
+    beta_port = WORKER_PORT + 2
+    (beta_data / "settings.json").write_text(json.dumps({**settings, "CLAUDE_MEM_WORKER_PORT": str(beta_port)}))
+    beta_env = dict(env, CLAUDE_MEM_DATA_DIR=str(beta_data))
+    BETA_LOG.write_text(BETA_MARKER + "\n")
+    with native_worker(beta_env, version, beta_port):
+        observe("beta-run", beta, beta_env, BETA_LOG)
+        beta_rows = wait_for(lambda: observations(beta_data), "isolated beta observation was not stored")
+        require(len(beta_rows) == 1 and beta_rows[0][2] == "fixture/beta", "wrong project in isolated beta store")
+        with native_mcp(beta, beta_env) as call:
+            beta_search = call("search", {"query": BETA_TITLE, "project": "fixture/beta", "type": "observations"})
+            beta_detail = call("get_observations", {"ids": [beta_rows[0][0]], "project": "fixture/beta"})
+            alpha_search = call("search", {"query": TITLE, "project": "fixture/alpha", "type": "observations"})
+            alpha_detail = call("get_observations", {"ids": [alpha_record], "project": "fixture/alpha"})
+            require(f"| {BETA_TITLE} |" in beta_search and BETA_MARKER in beta_detail,
+                    "isolated beta could not retrieve its own observation")
+            require(alpha_search.startswith("No results found") and alpha_detail == "No selected observations found.",
+                    "isolated beta retrieved an alpha observation")
+    return {"shared_beta_searches_alpha": True, "shared_beta_reads_alpha_details": True,
+            "isolated_beta_reads_own_details": True, "isolated_beta_searches_or_reads_alpha": False}
 
 
 def observations(data):
@@ -196,7 +287,7 @@ def observations(data):
         return db.execute("SELECT id, title, project, facts, files_read FROM observations ORDER BY id").fetchall()
 
 
-def probe(outside_netns, version):
+def probe(outside_netns, version, check_mcp_scope):
     require(outside_netns != os.readlink("/proc/self/ns/net")
             and {name for _, name in socket.if_nameindex()} == {"lo"}
             and Path.home() == ROOT / "home"
@@ -226,6 +317,8 @@ def probe(outside_netns, version):
     # v17.3.5 migrates an explicitly saved media-capture false to true on first boot.
     env = dict(os.environ, CLAUDE_MEM_DATA_DIR=str(data), CLAUDE_MEM_TELEMETRY="false", DO_NOT_TRACK="1",
                CLAUDE_MEM_MEDIA_CAPTURE_ENABLED="false", CLAUDE_MEM_MEDIA_INFERENCE_ENABLED="false")
+    scope = {}
+    expected_requests = 2 if check_mcp_scope else 1
     with serve(ScriptedProvider) as provider:
         provider.requests = []
         hos, admitted, gateway = fixture_gateway(provider.server_port)
@@ -245,6 +338,8 @@ def probe(outside_netns, version):
                     output = run_hook("context", checkout, "readback-" + str(present), env,
                                       hook_event_name="SessionStart", source="startup")
                     require((TITLE in output) == present, "same-name project context isolation failed")
+                if check_mcp_scope:
+                    scope = verify_explicit_scope(beta, env, settings, version, record_id)
                 invoke([sys.executable, "-B", str(SCRIPTS / "hos-context"), "observer", "pause"])
             require((hos.CONFIG / "context-observer.paused").is_file(), "native HOS pause marker was not created")
             with native_worker(env, version) as restarted_pid:
@@ -257,12 +352,13 @@ def probe(outside_netns, version):
 
                 wait_for(gateway_deferred, "restarted worker was not deferred by the actual HOS pause gate")
                 require(observations(data) == rows, "paused observation changed the native records")
-            require(provider.requests == [(MODEL, True, False)] and admitted == [MODEL],
+            require(provider.requests == [(MODEL, True, False)] * expected_requests
+                    and admitted == [MODEL] * expected_requests,
                     "unexpected upstream request or model admission during pause")
             require(hos.lease_status("agent-npu") == "free", "observer leaked the private agent-slot lease")
     print(json.dumps({"version": version, "runtime": runtime, "native_o1": True, "same_name_context_isolation": True,
-                      "gateway_pause_survived_worker_restart": True, "scripted_provider_requests": 1,
-                      "provider_authorization_header": False}, indent=2))
+                      "gateway_pause_survived_worker_restart": True, "scripted_provider_requests": expected_requests,
+                      "provider_authorization_header": False, **scope}, indent=2))
 
 
 def extract_verified(archive, destination, lock):
@@ -291,11 +387,12 @@ def main():
     parser.add_argument("--archive", type=Path, help="reviewed public claude-mem-17.3.5.tgz")
     parser.add_argument("--bun", type=Path, help="absolute local Bun binary path")
     parser.add_argument("--node", type=Path, help="absolute local Node binary path")
+    parser.add_argument("--check-mcp-scope", action="store_true", help="compare explicit native MCP queries in both stores")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--version", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
-        probe(args.outside_netns, args.version)
+        probe(args.outside_netns, args.version, args.check_mcp_scope)
         return 0
     if args.archive is None or any(path is None or not path.is_absolute() for path in (args.bun, args.node)):
         parser.error("provide the archive and absolute paths to Bun and Node")
@@ -324,6 +421,8 @@ def main():
             argv.extend(("--ro-bind", str(repository / "scripts" / script), str(SCRIPTS / script)))
         argv.extend(("--", "/usr/bin/python3", "-B", "/fixture/observer.py", "--outside-netns",
                      os.readlink("/proc/self/ns/net"), "--version", lock["version"]))
+        if args.check_mcp_scope:
+            argv.append("--check-mcp-scope")
         return subprocess.run(argv, timeout=50).returncode
 
 

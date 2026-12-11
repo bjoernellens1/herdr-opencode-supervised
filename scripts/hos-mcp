@@ -535,9 +535,10 @@ def t_local_handover(args):
     checkpoint = handover.get("checkpoint") or {}
     verification = receipt.get("verification") or {}
     evidence = verification.get("evidence") or {}
+    references = checkpoint.get("evidence", [])
     if (checkpoint.get("revision") != revision or verification.get("plan") != {"status": "verified"}
-            or set(evidence) != {item["id"] for item in checkpoint.get("evidence", [])}
-            or any(item.get("status") != "verified" for item in evidence.values())):
+            or set(evidence) != {ref["id"] for ref in references}
+            or any(evidence[ref["id"]].get("status") != "verified" for ref in references if ref.get("kind") != "memory")):
         raise RuntimeError("Local checkpoint revision, plan or evidence could not be verified in the activated checkout")
     if native_handover_root(project, holder) != root or git_value(root, "--verify", "HEAD") != revision:
         raise RuntimeError("FENCED: the native checkout changed during handover verification")

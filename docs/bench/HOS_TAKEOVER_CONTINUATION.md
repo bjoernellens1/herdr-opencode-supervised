@@ -20,16 +20,19 @@ OpenCode sends the exact verified MCP result back into the same turn, and then
 returns the active task's acceptance marker. The fixture checks the marker in
 the native terminal and records its hash. Stale generations, foreign terminals
 and projects, conflicting artifacts, and caller-supplied artifact roots fail
-closed. Herdr, HOS and OpenCode are real in this fixture. The provider response is
-scripted and carries no evidence of local model quality.
+closed. Missing, stale, and conflicting supplemental memory appears as status
+metadata. The native turn can still read the approved checkpoint and its
+verified required artifact. Herdr, HOS and OpenCode are real in this fixture.
+The provider response is scripted.
 
 The runtime role overlay registers a dedicated read-only MCP process. The
 adapter checks current generation and native activation, requires the root
 recorded in the terminal's launch arguments and the matching Git revision, and
-pins artifact verification to that checkout. The `verify=true` call needs the
-checkpoint's plan and artifact hashes to match. It repeats checkout and ownership
-checks before returning. The separate tool registration preserves the existing
-scope and approval paths for delegation.
+pins artifact verification to that checkout. The `verify=true` call requires a
+verified plan and every referenced host artifact and transcript. It reports the
+verification status of optional memory references without returning memory
+prose. It repeats checkout and ownership checks before returning. The separate
+tool registration preserves the existing scope and approval paths for delegation.
 
 ## Reserved Q8 model-participation benchmark
 

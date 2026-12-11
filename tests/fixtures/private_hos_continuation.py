@@ -23,6 +23,7 @@ ROOT = SCRIPTS.parent
 HANDOVER_TOOL = "hos-handover_hos_handover"
 SMALL_MODEL = "fixture-takeover-small"
 TASK = "takeover-approved-check"
+MEMORY_PROSE = "Supplemental fixture prose must stay private."
 PROMPT = ("Continue the approved work from the verified HOS checkpoint. Call the HOS handover tool "
           "with verify=true. Perform only the active task's read-only acceptance check and return its result.")
 APPROVED_TASK_PROMPT = (
@@ -129,8 +130,10 @@ class ContinuationGateway(StaticGateway):
 
 
 class Trial:
-    def __init__(self, *, marker=None, turn_seconds=10, provider_name="private_scripted_sse", context=None):
+    def __init__(self, *, marker=None, turn_seconds=10, provider_name="private_scripted_sse", context=None,
+                 optional_memory=False):
         self.marker, self.turn_seconds, self.provider_name, self.context = marker, turn_seconds, provider_name, context
+        self.optional_memory = optional_memory
 
     def setup(self, root, checkout, env, gateway, controller):
         self.gateway, self.checkout = gateway, checkout
@@ -161,6 +164,21 @@ class Trial:
                       "evidence": [{"id": "approval", "task": task_id, "kind": "artifact", "source": "host",
                                     "path": artifact.name, "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
                                     "session": None}]}
+        self.memory_verification = {}
+        if self.optional_memory:
+            stale_revision = ("0" if revision[0] != "0" else "1") + revision[1:]
+            for status, project, commit in (("missing", PROJECT, revision), ("stale", PROJECT, stale_revision),
+                                            ("conflicting", "foreign-fixture", revision)):
+                ref_id = "memory-" + status
+                path = checkout / (ref_id + ".json")
+                raw = json.dumps({"project": project, "repository": checkpoint["repository"], "revision": commit,
+                                  "source": "memex", "task": task_id, "summary": MEMORY_PROSE}).encode()
+                if status != "missing":
+                    path.write_bytes(raw)
+                checkpoint["evidence"].append({"id": ref_id, "task": task_id, "kind": "memory", "source": "memex",
+                                               "path": path.name, "sha256": hashlib.sha256(raw).hexdigest(),
+                                               "session": None})
+                self.memory_verification[ref_id] = {"status": status}
         self.checkpoint = checkpoint
         self.saved = controller("handover-save", "--holder", CLOUD, "--generation", "1", "--expect-sequence", "0",
                                 data=json.dumps(checkpoint))
@@ -186,7 +204,9 @@ class Trial:
         fail_unless(expected["handover"]["checkpoint"] == self.checkpoint
                     and expected["handover"]["sequence"] == self.saved["sequence"]
                     and expected["verification"] == {"plan": {"status": "verified"},
-                                                     "evidence": {"approval": {"status": "verified"}}},
+                                                     "evidence": {"approval": {"status": "verified"},
+                                                                  **self.memory_verification}}
+                    and MEMORY_PROSE not in json.dumps(expected),
                     "the persisted approved checkpoint failed its independent verification")
         provider.expected_handover = expected
         pinned = {**env, "HOS_SUPERVISOR_PROJECT": PROJECT, "HOS_SUPERVISOR_ID": LOCAL,
@@ -228,10 +248,13 @@ class Trial:
                     f"{getattr(provider, 'last_error', '')}; {getattr(provider, 'diagnostics', {})}")
         fail_unless(self.absent not in screen and len(provider.posts) <= 3,
                     "private fixture reported deferred work or repeated the first turn")
-        return {"sequence": self.saved["sequence"], "revision": self.checkpoint["revision"], "native_turn": sent["turn"],
-                "receipt_sha256": hashlib.sha256(provider.receipt.encode()).hexdigest(),
-                "accepted": True, "verified_plan_and_artifact": True, "stale_and_foreign_pins_fenced": True,
-                "provider": self.provider_name, "approved_checkpoint_received_via_mcp": True}
+        result = {"sequence": self.saved["sequence"], "revision": self.checkpoint["revision"], "native_turn": sent["turn"],
+                  "receipt_sha256": hashlib.sha256(provider.receipt.encode()).hexdigest(),
+                  "accepted": True, "verified_plan_and_artifact": True, "stale_and_foreign_pins_fenced": True,
+                  "provider": self.provider_name, "approved_checkpoint_received_via_mcp": True}
+        if self.optional_memory:
+            result["optional_memory"] = self.memory_verification
+        return result
 
 
     def continue_and_handback(self, root, worker, env, native, controller, attempt):
@@ -286,7 +309,7 @@ def main():
                                "--tmpfs", "/run/user", "--", sys.executable, str(Path(__file__).resolve()),
                                "--hc", args.hc, "--opencode", args.opencode,
                                "--outside-netns", os.readlink("/proc/self/ns/net")], timeout=60).returncode
-    trial = Trial()
+    trial = Trial(optional_memory=True)
     result = probe(args, trial.continue_once, evidence_key="continuation", before_activation=trial.setup,
                    gateway_handler=ContinuationGateway, expect_model_turn=True)
     print(json.dumps(result, indent=2))

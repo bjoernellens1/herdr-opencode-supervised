@@ -47,12 +47,15 @@ Agenttrail is read-only. Source: https://herdr.dev/mods/sodiumsun/agenttrail--he
 ## Qwen4 Q8 migration (P0) {#q8}
 needs: [deploy]
 files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.example, config/opencode.json, tests/test_gpu_profiles.py, docs/GPU_PROFILES.md, docs/CONTEXT_BENCH.md, docs/bench/**]
-- [~] Pin exact UD-Q8_K_XL shards and matching DFlash2 drafter; preserve Q4 fallback and check disk budget {#q8-weights}
+- [x] Pin exact UD-Q8_K_XL shards and matching DFlash2 drafter; preserve Q4 fallback and check disk budget {#q8-weights}
   by: codex
-  tech: Download and SHA-256 verification in progress. Pinned upstream weights 3260a77 and drafter 66d7eb4.
+  tech: Both shards and the drafter downloaded and matched upstream SHA-256. Weights 3260a77 and drafter 66d7eb4. Q4 shards remain local.
 - [~] Make model identity, quantization, session count, reasoning default, sampling and cache namespace explicit in managed configuration {#q8-config}
   by: q8-profile-config
-- [ ] Establish Q8 256K one-session admission and smoke; measure cold/warm memory and complete unload {#q8-smoke}
+  tech: 84e18ca adds profile and slot validation, role reasoning defaults, admission estimates, and checkpoint isolation. Explicit sampling validation remains open.
+- [~] Establish Q8 256K one-session admission and smoke; measure cold/warm memory and complete unload {#q8-smoke}
+  by: codex
+  tech: Isolated managed-service smoke queued behind the existing HOS leases.
 - [ ] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks; validate real thinking/tool calls {#q8-quality}
 - [ ] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
   tech: Verify mmproj-BF16.gguf against the pinned model revision and pass its validated path with --mmproj. Keep a text-only comparison arm and include projector memory in admission.

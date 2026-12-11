@@ -114,6 +114,8 @@ class ClaudeResumeHookTests(unittest.TestCase):
         self.assertEqual(shlex.split(hook["command"]),
                          [sys.executable, "-I", "-B", str(HOOK_PATH), "--resume-manifest", str(self.path)])
         self.assertEqual(set(self.launch.iterdir()), {self.path})
+        self.artifact.write_text("existing launch receipt")
+        self.invoke("--claude-resume-settings", expect=1)
 
     def test_unrelated_or_malformed_events_never_reach_controller(self):
         with self.helper() as helper:

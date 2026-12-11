@@ -332,6 +332,8 @@ def main(argv=None):
             path = canonical_path(args.resume_manifest)
             with load_resume_manifest(path) as (manifest, directory, original):
                 if args.claude_resume_settings:
+                    if os.path.lexists(path.parent / RESUME_ARTIFACT):
+                        raise ValueError("resume settings require a fresh launch directory")
                     print(json.dumps(claude_settings(str(path), manifest, resume=True)))
                     return 0
                 raw = sys.stdin.buffer.read(EVENT_BYTES + 1)

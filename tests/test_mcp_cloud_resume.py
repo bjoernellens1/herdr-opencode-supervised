@@ -28,6 +28,9 @@ class CloudResumeTools(unittest.TestCase):
                         "checkpoint_sequence": 4, "attempt": "1" * 32, "nonce": self.nonce,
                         "session": "550e8400-e29b-41d4-a716-446655440000", "enrollment": "2" * 32,
                         "worktree": self.checkout, "revision": self.revision, "original_generation": 1}
+        self.handover = {"project": "fixture", "owner": {"holder": "claude:private", "generation": 3, "state": "active"},
+                         "handover": {"project": "fixture", "checkpoint": {"revision": self.revision}},
+                         "verification": {"plan": {"status": "verified"}, "evidence": {}}}
         manifest = {key: value for key, value in self.receipt.items() if key != "original_generation"}
         self.write(self.manifest_path, dict(manifest, state_dir=self.env["HOS_SUPERVISOR_STATE_DIR"]))
         self.mcp = load("hos-mcp")
@@ -52,7 +55,7 @@ class CloudResumeTools(unittest.TestCase):
     def test_receipt_is_required_each_time_on_the_same_mcp_instance(self):
         tools = self.mcp.handle({"id": 1, "method": "tools/list"})["tools"]
         self.assertEqual({tool["name"] for tool in tools}, {"hos_handover", "hos_inbox", "hos_ack"})
-        result = SimpleNamespace(returncode=0, stdout='{"verified":true}')
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(self.handover))
         with patch.object(self.mcp, "supervisor", return_value=result) as supervisor:
             self.assertTrue(self.call("hos_inbox", {"unacked": True})["isError"])
             supervisor.assert_not_called()
@@ -99,6 +102,11 @@ class CloudResumeTools(unittest.TestCase):
             reply = self.call("hos_inbox", {})
             self.assertTrue(reply["isError"])
             self.assertNotIn("private", reply["content"][0]["text"])
+            supervisor.return_value = SimpleNamespace(returncode=0, stdout=json.dumps({
+                **self.handover, "verification": {"plan": {"status": "conflicting"}, "evidence": {}}}))
+            reply = self.call("hos_handover", {"verify": True})
+            self.assertTrue(reply["isError"])
+            self.assertNotIn(self.revision, reply["content"][0]["text"])
 
     def test_invalid_explicit_resume_configuration_cannot_fall_back_to_normal_tools(self):
         with patch.dict(os.environ, {"HOS_MCP_CLOUD_RESUME_NONCE": ""}):

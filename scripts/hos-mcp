@@ -516,6 +516,25 @@ def native_handover_root(project, holder):
     return root
 
 
+def require_verified_handover(receipt, project, holder, generation, revision):
+    owner, handover = receipt.get("owner") or {}, receipt.get("handover") or {}
+    if (receipt.get("project") != project or (owner.get("holder"), owner.get("generation"), owner.get("state"))
+            != (holder, generation, "active")):
+        raise RuntimeError("FENCED: the verified handover does not match the current project owner")
+    if not handover:
+        raise RuntimeError("No handover checkpoint is present for the activated project")
+    if handover.get("project") != project:
+        raise RuntimeError("FENCED: the checkpoint belongs to a different project")
+    checkpoint = handover.get("checkpoint") or {}
+    verification = receipt.get("verification") or {}
+    evidence = verification.get("evidence") or {}
+    references = checkpoint.get("evidence", [])
+    if (checkpoint.get("revision") != revision or verification.get("plan") != {"status": "verified"}
+            or set(evidence) != {ref["id"] for ref in references}
+            or any(evidence[ref["id"]].get("status") != "verified" for ref in references if ref.get("kind") != "memory")):
+        raise RuntimeError("Checkpoint revision, plan or evidence could not be verified in the approved checkout")
+
+
 def t_local_handover(args):
     if not isinstance(args, dict) or args.keys() != {"verify"} or args["verify"] is not True:
         raise ValueError("Local handover requires verify=true")
@@ -530,23 +549,7 @@ def t_local_handover(args):
     result = supervisor("handover-context", "--artifact-root", str(root))
     if result.returncode:
         raise RuntimeError("Verified local handover is unavailable")
-    receipt = json_object(result.stdout)
-    owner, handover = receipt.get("owner") or {}, receipt.get("handover") or {}
-    if (receipt.get("project") != project or (owner.get("holder"), owner.get("generation"), owner.get("state"))
-            != (holder, GEN, "active")):
-        raise RuntimeError("FENCED: the verified handover does not match the current project owner")
-    if not handover:
-        raise RuntimeError("No handover checkpoint is present for the activated project")
-    if handover.get("project") != project:
-        raise RuntimeError("FENCED: the checkpoint belongs to a different project")
-    checkpoint = handover.get("checkpoint") or {}
-    verification = receipt.get("verification") or {}
-    evidence = verification.get("evidence") or {}
-    references = checkpoint.get("evidence", [])
-    if (checkpoint.get("revision") != revision or verification.get("plan") != {"status": "verified"}
-            or set(evidence) != {ref["id"] for ref in references}
-            or any(evidence[ref["id"]].get("status") != "verified" for ref in references if ref.get("kind") != "memory")):
-        raise RuntimeError("Local checkpoint revision, plan or evidence could not be verified in the activated checkout")
+    require_verified_handover(json_object(result.stdout), project, holder, GEN, revision)
     if native_handover_root(project, holder) != root or git_value(root, "--verify", "HEAD") != revision:
         raise RuntimeError("FENCED: the native checkout changed during handover verification")
     require_current()
@@ -674,6 +677,9 @@ def call_resume_tool(name, arguments):
     result = supervisor("--project", receipt["project"], *command)
     if result.returncode:
         raise RuntimeError("FENCED: Claude resume ownership or approved checkpoint check failed")
+    if name == "hos_handover":
+        require_verified_handover(json_object(result.stdout), receipt["project"], receipt["holder"],
+                                  receipt["generation"], receipt["revision"])
     return result.stdout.strip()
 
 

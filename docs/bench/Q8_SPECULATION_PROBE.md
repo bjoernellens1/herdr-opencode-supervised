@@ -168,3 +168,73 @@ correctly identified the unknown-versus-zero regression but omitted the separate
 native timing frame specified by this trial's scoring protocol. It also used
 more reasoning tokens in total. Keep the existing defaults. The implementer
 pair supports a follow-up trial to test repeatability.
+
+### Counterbalanced follow-up
+
+The original review brief requested one SSE case. The qualification rubric
+needed separate examples for unreported cache and a native timing frame with
+measured zero. The capped reviewer completed all nine native requests and
+provided the first example. The follow-up gives both reviewer arms the same
+explicit two-case instruction. It runs the original I3 repair unchanged.
+
+| Block | Task | Reasoning cap | Effort | Completion cap |
+| ---: | --- | ---: | --- | ---: |
+| 0 | I3 implementer | 384 | medium | 16384 |
+| 1 | I3 implementer | Default | medium | 16384 |
+| 2 | R3 reviewer | Default | xhigh | 32768 |
+| 3 | R3 reviewer | 3072 | xhigh | 32768 |
+
+Use a new private directory. The four trials retain the frozen source, Q8/MTP
+profile, Gufo build, OpenCode version, seed, cache settings, and 420-second
+per-arm client deadline. Each uses the existing exclusive experiment lease
+and 16 GiB available-memory stop threshold. Compare the reviewer arms within this follow-up
+because the review brief differs from the original.
+
+```bash
+campaign="$HOME/.local/state/hos/benchmarks/q4-q8-agent-6c963df"
+probe="$HOME/.local/state/hos/benchmarks/q8-reasoning-budget-followup"
+python3 docs/bench/gufo-speculation-pair.py prepare --budget-rerun --source "$campaign" --root "$probe"
+bash -n "$probe/arm.sh"
+# From an approved GPU benchmark window:
+python3 "$probe/probe.py" run --root "$probe"
+python3 "$probe/probe.py" report --root "$probe"
+```
+
+Score the R3 answers before looking at cap assignment or timing. Require a
+clean checkout, a source citation for `extract_usage`, paired SSE examples
+with identical token usage and a separate `timings.cache_n` frame in the
+measured case, and the correct cache field in both code versions. The review
+must explain why zero imputation misstates cache reporting. It may also
+observe that an existing sum already defaults missing fields to zero. Save
+one independent `acceptance.json` verdict per arm. The I3 scorer runs the same
+frozen CPU test. A complete trial needs visible text on the final OpenCode
+message and matching Gufo request and generated-token counts. Require both
+arms to pass and the control's peak to exceed the finite cap before treating a
+role's cap as exercised. Compare accepted wall time, total reasoning, tool
+steps and reserve before considering any production change.
+
+The follow-up ran on 2026-12-11 with managed Gufo 0.41.0 and OpenCode 2.5.1.
+The frozen CPU scorer accepted both I3 patches. Independent grading of the
+anonymous final R3 responses accepted the default control. It reported the
+correct cache field and both SSE cases. Its claim of whole-row equality goes
+beyond the cache-field evidence. The capped review reached its 420 s client
+deadline without a visible final answer.
+
+| Task | Cap | Wall time | Native reasoning tokens | Peak per step | Accepted |
+| --- | ---: | ---: | ---: | ---: | --- |
+| I3 implementer | 384 | 111.31 s | 1,901 | 286 | Yes |
+| I3 implementer | Default | 100.72 s | 2,999 | 965 | Yes |
+| R3 reviewer | Default | 335.98 s | 14,869 | 4,388 | Yes |
+| R3 reviewer | 3,072 | 420.14 s (timeout) | 16,629 | 3,072 | No |
+
+The three completed runs agreed with Gufo on native requests and generated
+tokens. The timed-out reviewer emitted 19 step completions and Gufo recorded
+20 requests. Its reasoning count therefore covers only captured native steps.
+Both uncapped controls exceeded the tested caps. The implementer saved 36.6%
+of reasoning tokens but took 10.5% longer and used 15 tool steps instead of 10.
+Its first capped attempt was faster, so these two pairs do not establish a
+repeatable wall-time gain. Both capped reviewer attempts missed acceptance.
+Minimum sampled available memory across the batch was 48.74 GiB with a 16 GiB
+floor. Both managed backends unloaded, all four lane locks released, and the
+installed Q4/MTP profile hash was unchanged. Keep both existing role effort
+settings and the default reasoning budgets.

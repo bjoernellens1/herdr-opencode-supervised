@@ -175,9 +175,9 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
 needs: [foundation, q8]
 links: [activation, handover, watchdog]
 files: [scripts/hos, scripts/hos-gateway, scripts/hos-mcp, scripts/gen-opencode-config.py, tests/**, docs/GPU_PROFILES.md]
-- [~] Qualify optional per-request reasoning budgets without lowering established role effort {#structured-budget}
+- [x] Evaluate optional per-request reasoning budgets without lowering established role effort {#structured-budget}
   by: cloud-failover-signals
-  tech: Managed Q8/MTP at 256K with one slot completed all four matched trials with exact native step counts. The 384-token implementer cap passed and reduced wall time from 147.42 to 133.26 s. The 3,072-token reviewer cap completed in 253.11 versus 274.19 s, but its review missed the separate native timing frame required by the qualification rubric. Keep established role defaults and require more accepted evidence before enabling a cap. See docs/bench/Q8_SPECULATION_PROBE.md.
+  tech: Two counterbalanced Q8/MTP pairs per role at 256K with one slot exercised the finite caps. The 384-token implementer passed both repairs and used fewer reasoning tokens, with opposite wall-time results across the pairs. The 3,072-token reviewer missed required evidence in the first pair and timed out in the second. Both default reviews passed. Keep the existing effort and uncapped defaults. See docs/bench/Q8_SPECULATION_PROBE.md.
 - [x] Qualify native constrained function arguments and JSON Schema outputs in actual HOS workflows {#structured-tools}
   by: cloud-failover-signals
   tech: Managed Q8/DFlash2 produced strictly validated function arguments and JSON Schema output for HOS spawn proposals. The default-off strict plugin is installed. On installed e956da6 with Q8/MTP 256K, both native OpenCode primary requests reached Gufo with the exact four strict, closed HOS schemas. Gufo selected the approved disposable cancellation and the MCP adapter committed one receipt with zero other native or durable effects. The ordinary title request stayed tool-free. The private profile restored, both leases released, and the default settings were preserved.

@@ -80,6 +80,26 @@ class ManagedHandback(SupBase):
         return (command, "pending-send", "--holder", self.local, "--generation", "2", "--kind", "send",
                 "--target", "reviewer", "--payload-sha256", "b" * 64)
 
+    def lose_handback_reply(self, arguments, expected_owner):
+        command = [sys.executable, "-u", str(RECOVERY_CHILD), "after-commit", str(self.state.parent),
+                   "--project", self.project, *arguments]
+        with subprocess.Popen(command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as process:
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 10)[0], f"{arguments[0]} did not reach the post-commit boundary")
+                # The fault injector emits a boundary marker before the CLI can reply.
+                boundary = json.loads(process.stdout.readline())
+                self.assertEqual(boundary["boundary"], "after-commit")
+                self.assertEqual(self.owner(), expected_owner)
+                process.kill()
+                self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+                self.assertEqual(process.stdout.read(), "")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=5)
+        return boundary["value"]
+
     def test_explicit_approval_fences_both_then_grants_original_cloud_once(self):
         self.save()
         recovery = self.recover()
@@ -117,30 +137,14 @@ class ManagedHandback(SupBase):
         reports = self.call("inbox")
 
         claim = self.handback_args("handback-claim")
-        command = [sys.executable, "-u", str(RECOVERY_CHILD), "after-commit", str(self.state.parent),
-                   "--project", self.project, *claim]
-        with subprocess.Popen(command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True) as process:
-            try:
-                self.assertTrue(select.select([process.stdout], [], [], 10)[0], "claim did not reach the post-commit boundary")
-                # The fault injector emits a boundary marker before the CLI can reply.
-                boundary = json.loads(process.stdout.readline())
-                self.assertEqual(boundary["boundary"], "after-commit")
-                self.assertEqual(self.owner(), ("active", self.cloud, 3))
-                process.kill()
-                self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
-                self.assertEqual(process.stdout.read(), "")
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                process.communicate(timeout=5)
+        receipt = self.lose_handback_reply(claim, ("active", self.cloud, 3))
 
         self.handback("handback-claim", holder="codex:other", expect=3)
         self.handback("handback-claim", approve=False, expect=2)
         with ThreadPoolExecutor(max_workers=2) as pool:
             retries = [pool.submit(self.call, *claim) for _ in range(2)]
             for retry in retries:
-                self.assertEqual(retry.result(), boundary["value"])
+                self.assertEqual(retry.result(), receipt)
         after = self.call("handover-read")
         self.assertEqual(after["handover"], before["handover"])
         self.assertEqual(after["reports"], before["reports"])
@@ -154,6 +158,37 @@ class ManagedHandback(SupBase):
                          {"seen": (self.local, 2), "pending": (self.cloud, 3)})
         self.assertEqual(self.owner(), ("active", self.cloud, 3))
         self.assertEqual(sum(row["event"] == "managed_handback_claimed" for row in self.call("journal", "--tail", "100")), 1)
+
+    def test_sigkill_after_stage_and_abort_preserves_fences_and_pending_report(self):
+        saved = self.save()
+        self.call("report", "--worker", "reviewer", "--id", "pending", "--text", "Keep this report.")
+        self.call(*self.action("action-approve"))
+        before = self.call("handover-read")
+        reports = self.call("inbox", "--unacked")
+        recovery = self.recover()
+
+        stage = self.handback_args("handback-stage", recovery=recovery)
+        staged = self.lose_handback_reply(stage, ("managed_handback_pending", self.local, 2))
+        self.assertEqual(staged["owner"]["pending_holder"], self.cloud)
+        self.assertEqual(self.call(*stage), staged)
+        self.handback("handback-stage", recovery=recovery, sequence=saved["sequence"] + 1, expect=3)
+        self.call(*self.action("action-reserve"), expect=3)
+        self.call("check", "--holder", self.cloud, "--generation", "3", expect=3)
+
+        abort = self.handback_args("handback-abort")
+        aborted = self.lose_handback_reply(abort, ("active", self.local, 3))
+        self.assertEqual(aborted["handback"]["state"], "aborted")
+        self.assertEqual(self.call(*abort), aborted)
+        self.call("check", "--holder", self.local, "--generation", "3")
+        self.call(*self.action("action-reserve"), expect=3)
+        self.call("check", "--holder", self.cloud, "--generation", "3", expect=3)
+        self.handback("handback-claim", expect=3)
+        self.handback("handback-stage", recovery=recovery, expect=3)
+        self.assertEqual(self.call("handover-read")["handover"], before["handover"])
+        self.assertEqual(self.call("inbox", "--unacked"), reports)
+        transitions = [row["event"] for row in self.call("journal", "--tail", "100")
+                       if row["event"].startswith("managed_handback_")]
+        self.assertEqual(transitions, ["managed_handback_staged", "managed_handback_aborted"])
 
     def test_completed_handback_allows_exactly_one_fresh_exhaustion_activation(self):
         first_attempt = self.attempt

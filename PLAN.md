@@ -302,7 +302,9 @@ files: [scripts/hos-supervisor, scripts/hos-activate, scripts/hos-mcp, config/**
 - [x] Add explicit cloud-only, auto-failover, local-first and local-only policies with enforced authority boundaries {#local-first-policy}
   by: cloud-vision
   tech: CPU tests cover all policy modes, pending actions and audited abort rebind. Private native Herdr/OpenCode tests bootstrapped generation 1 in both local policies with zero quota or inference requests. Local-first transferred the sealed checkpoint and pending report to the explicitly selected cloud fixture at generation 2. Local-only refused cloud stage and claim and preserved the original local owner and report. Model productivity and authenticated cloud continuation remain under separate gates.
-- [ ] Compare matched cloud-first/local-first HOS work; escalate difficult decisions without abandoning local continuity {#local-first-eval}
+- [~] Compare matched cloud-first/local-first HOS work and preserve continuity through approved escalation {#local-first-eval}
+  by: cloud-vision
+  tech: The reproducible four-arm pilot freezes E1 and S3 from revision 6c963df. Private fixtures rehearsed proactive handback, worker continuation and scoped cloud metadata publication. The pilot has one approved escalation in local-first S3. Matched real model, account and usage measurements remain open.
 
 ## MacBook heterogeneous execution node (P1, independent qualification) {#mac-node}
 needs: [foundation]

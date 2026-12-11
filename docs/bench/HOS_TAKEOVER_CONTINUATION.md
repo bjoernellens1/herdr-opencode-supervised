@@ -279,8 +279,10 @@ process, Herdr core, HOS worker commands and OpenCode session storage are real.
 This verifies operator session continuation across gateway process loss. The
 existing approved handback fixture tests managed effects and report fencing.
 
-For a live continuation check, reuse the dedicated
-[Q4/MTP shared-owner recovery window](GUFO_MANAGED_Q4_SHARING.md) with one
+The live continuation check needs a separately approved managed-sharing
+window. An active `hos experiment` reservation blocks shared admission in
+both the launcher and gateway. In an approved sharing window, reuse the
+[Q4/MTP shared-owner recovery setup](GUFO_MANAGED_Q4_SHARING.md) with one
 disposable `hos assign --share` worker. First complete a harmless marker turn
 and record its native session and checkout revision. For one subsequent request,
 require observed gateway passthrough before stopping only the benchmark's

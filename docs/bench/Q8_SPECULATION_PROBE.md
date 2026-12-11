@@ -212,3 +212,29 @@ message and matching Gufo request and generated-token counts. Require both
 arms to pass and the control's peak to exceed the finite cap before treating a
 role's cap as exercised. Compare accepted wall time, total reasoning, tool
 steps and reserve before considering any production change.
+
+The follow-up ran on 2026-12-11 with managed Gufo 0.41.0 and OpenCode 2.5.1.
+The frozen CPU scorer accepted both I3 patches. Independent grading of the
+anonymous final R3 responses accepted the default control. It reported the
+correct cache field and both SSE cases. Its claim of whole-row equality goes
+beyond the cache-field evidence. The capped review reached its 420 s client
+deadline without a visible final answer.
+
+| Task | Cap | Wall time | Native reasoning tokens | Peak per step | Accepted |
+| --- | ---: | ---: | ---: | ---: | --- |
+| I3 implementer | 384 | 111.31 s | 1,901 | 286 | Yes |
+| I3 implementer | Default | 100.72 s | 2,999 | 965 | Yes |
+| R3 reviewer | Default | 335.98 s | 14,869 | 4,388 | Yes |
+| R3 reviewer | 3,072 | 420.14 s (timeout) | 16,629 | 3,072 | No |
+
+The three completed runs agreed with Gufo on native requests and generated
+tokens. The timed-out reviewer emitted 19 step completions and Gufo recorded
+20 requests. Its reasoning count therefore covers only captured native steps.
+Both uncapped controls exceeded the tested caps. The implementer saved 36.6%
+of reasoning tokens but took 10.5% longer and used 15 tool steps instead of 10.
+Its first capped attempt was faster, so these two pairs do not establish a
+repeatable wall-time gain. Both capped reviewer attempts missed acceptance.
+Minimum sampled available memory across the batch was 48.74 GiB with a 16 GiB
+floor. Both managed backends unloaded, all four lane locks released, and the
+installed Q4/MTP profile hash was unchanged. Keep both existing role effort
+settings and the default reasoning budgets.

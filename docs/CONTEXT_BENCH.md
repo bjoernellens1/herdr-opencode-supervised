@@ -80,3 +80,27 @@ and cache tokens when available, first visible-token latency and request duratio
 measures how the selected model summarizes and resumes a session. The earlier direct API
 retrieval fixtures measure access to facts still present in the raw prompt. Sustained agent-loop
 quality, tool-output-heavy compaction and concurrent 512K admission require separate evidence.
+
+### Two compactions in one 512K session
+
+Add `--sustained --speculative mtp` to the reserved runner invocation. Use the same
+512K one-slot Q8/MTP text candidate with its RAM and SSD checkpoint budgets disabled
+and `HOS_GPU_STALL_TIMEOUT_MS=300000` in the private profile. The runner checks the
+native watchdog argument against the selected service invocation.
+
+The first phase records an approved decision and verifies it after native automatic
+compaction. The second phase adds a new decision in the same OpenCode session,
+fills it again, and verifies both decisions in order from the updated checkpoint.
+Each live phase must send exactly one compaction request with 400,000–480,000
+reported prompt tokens. Each recall must carry its required facts in the checkpoint
+without the original approval or the raw decision update, and return exact JSON.
+Both automatic compactions must complete in the exported session. The offline
+fixture checks these transitions with synthetic provider usage.
+
+Use the existing exclusive managed qualification wrapper, including its memory-floor
+sampler and invocation-owned cleanup. Require memory to stay above the HOS floor,
+the same invocation to serve both phases, and the managed GPU service, container
+and port to release before the reservation ends. Record both phase results and
+the sampler log with the cleanup result. The prior 512K MTP one-phase run spent
+about four minutes in upstream requests. Allow about 8–10 minutes for the two phases
+plus cold startup and release. The runner has a 15-minute turn budget.

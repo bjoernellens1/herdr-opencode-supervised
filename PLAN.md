@@ -2,7 +2,7 @@
 
 HOS only. Do not modify, review or benchmark SceneWeave. Native Herdr-core remains the orchestration foundation; reuse the current HOS gateway, leases, supervisor store, native sessions and context tools. This is the single active planning register; docs/VALIDATION.md and benchmark artifacts hold evidence, not a second roadmap.
 
-Snapshot: 2026-12-11, main c25bd11; PRs #24–28 merged. PR #29 carries the active Q8 qualification branch. CPU checks passed with 348 tests and 1,175 subtests before the cache telemetry follow-up. Q4/MTP with one slot serves production. Q8/DFlash2 passed a short-input smoke at 256K with one slot. Long-context, concurrent-slot and paired workload qualification are open. Check actual remote/local revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced, not that an entire feature is production-ready; [~] means active work, [!] a known blocker, [ ] outstanding. Stable IDs are for Agenttrail. Supervisors update status, by: (actual agent name), evidence and decisions as work proceeds. Do not fabricate assignments or mark tasks done on code presence alone.
+Snapshot: 2026-12-11, main c25bd11; PRs #24–28 merged. PR #29 carries the active Q8 qualification branch. The gateway and profile suite passed 353 tests and 1,185 subtests. Q4/MTP with one slot serves production. Q8/DFlash2 passed a short-input smoke at 256K with one slot. Long-context, concurrent-slot and paired workload qualification are open. Check actual remote/local revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced, not that an entire feature is production-ready; [~] means active work, [!] a known blocker, [ ] outstanding. Stable IDs are for Agenttrail. Supervisors update status, by: (actual agent name), evidence and decisions as work proceeds. Do not fabricate assignments or mark tasks done on code presence alone.
 
 ## Integrated foundation {#foundation}
 files: [scripts/hos, scripts/hos-mcp, scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-gateway, config/**]
@@ -62,7 +62,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
 - [~] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
   by: codex
-  tech: docs/bench/Q8_TASKS.md defines 12 matched tasks. The NPU drafting assignment reached its deadline. Initial API smoke runs are underway and paired agent-loop scoring remains open.
+  tech: docs/bench/Q8_TASKS.md defines 12 matched tasks. The NPU drafting assignment reached its deadline. All four short-input API arms passed. Paired agent-loop scoring remains open.
 - [ ] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
   tech: Verify mmproj-BF16.gguf against the pinned model revision and pass its validated path with --mmproj. Keep a text-only comparison arm and include projector memory in admission.
   from: roadmap
@@ -94,7 +94,7 @@ files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, 
   tech: Start with a controlled opt-in 300000 ms candidate, never a proven default. Native detection can terminate the entire model server (exit 75); test with both shared clients and long prefill. Keep restart limits and resource ownership authoritative; no independent always-restart loop.
 - [x] Implement GPU gateway request deadlines and meaningful-progress detection {#watchdog-impl}
   by: gateway-watchdog
-  tech: The opt-in request watchdog bounds initial output, stream idle time and total time after backend admission. Loopback fixtures cover silent stalls, keepalive floods, reasoning and tool progress, and JSON response bounds. Qualify native queue/prefill telemetry and managed recovery under the related host gates.
+  tech: The local worker produced the gateway patch. The supervisor integrated an independently tested version after the assignment timed out. Loopback fixtures cover initial-output, stream-idle and total deadlines, plus continued service through a shared owner. Qualify native queue/prefill telemetry and managed recovery under the related host gates.
 - [ ] Test long prefill, reasoning/tool streaming, stalls, bounded cancel, shared-user protection and reservation interactions {#watchdog-tests}
 - [ ] Investigate historical Q4 512K stall; isolate cache and speculation; prepare upstream report if reproducible {#watchdog-root}
 - [ ] Validate recoverable native session/assignment failures on host {#watchdog-live}

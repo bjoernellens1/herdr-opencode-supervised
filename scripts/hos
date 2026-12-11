@@ -855,15 +855,18 @@ def worktree_lock(stack, root):
     """One writer per worktree: a second worker/chat on the same directory is refused (Busy)."""
     return acquire(stack, ["wt-" + hashlib.sha1(str(root).encode()).hexdigest()[:16]])
 
-def worker(args, track=None):
+def worker(args, track=None, *, task_text=None, managed=None):
     """Run one worker turn holding the leases. `track(state, **fields)` reports progress to hos assign records.
     args.log appends to an existing log; args.resume_session continues an OpenCode session."""
     track = track or (lambda *_, **__: None)
     root = check_worktree(args.worktree)
-    task = read_task(args.task)
+    task = read_task(args.task) if task_text is None else task_text
     resume = getattr(args, "resume_session", None)
     with contextlib.ExitStack() as locks:
         worktree_lock(locks, root)
+        if managed is not None:
+            verify_managed_worker(managed, root)
+            warm_managed_gpu()
         backend, fds = worker_locks(locks, args.backend, args.role)
         shared = not fds
         cli = args.opencode or "opencode"
@@ -875,6 +878,9 @@ def worker(args, track=None):
             require_shared_server(backend, profile)  # the owner's server must already be up; never stop/start it here
             shared_identity = shared_attach(backend, args, "worker" if backend == "gpu" else profile)
             locks.callback(shared_unregister, shared_identity)
+            if managed is not None:
+                verify_managed_gpu()
+                verify_managed_worker(managed, root)
         else:
             guard_exclusive_start(backend)  # never unload the server shared workers are reusing
             stop(backend)  # each worker owns only its own accelerator; the other one keeps serving
@@ -900,6 +906,10 @@ def worker(args, track=None):
             # Explicit model, standalone runner; no --auto or cloud retry.
             # Remove common API keys, but this is not a network sandbox.
             env = local_env()
+            if managed is not None:
+                env["HOS_SUPERVISOR_PROJECT"] = managed["project"]
+                for key in ("HOS_SUPERVISOR_ID", "HOS_SUPERVISOR_GEN", "HOS_SUPERVISOR_ACTIVATION_ID"):
+                    env.pop(key, None)
             effort_override = getattr(args, "effort", None)
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(
                 backend, args.role, f"hos-{backend}/{model_name}", gateway=shared, effort_override=effort_override))
@@ -1837,6 +1847,142 @@ def hc(*args, check=True):
     exe = os.environ.get("HOS_HC") or "hc"
     return sp.run([exe, *args], check=check, text=True, capture_output=True, timeout=60)
 
+def managed_object(raw):
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("invalid managed worker evidence")
+    return value
+
+
+def managed_controller(request, command, *args):
+    controller = Path(__file__).resolve().with_name("hos-supervisor")
+    result = sp.run([sys.executable, str(controller), "--project", request["project"], command, *args],
+                    capture_output=True, text=True, timeout=10)
+    if result.returncode:
+        raise RuntimeError(f"managed worker is fenced or {command} is unavailable")
+    return managed_object(result.stdout)
+
+
+def verify_managed_worker(request, root):
+    worktree_identity = hashlib.sha256(os.fsencode(root)).hexdigest()
+    common_dir = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve(strict=True)
+    if (str(root) != request["cwd"] or str(common_dir) != request["git_common_dir"]
+            or git(root, "rev-parse", "--verify", "HEAD").lower() != request["expected_head"]):
+        raise RuntimeError("approved linked worktree identity or HEAD changed")
+    pin = ("--holder", request["holder"], "--generation", str(request["generation"]))
+    checked = managed_controller(request, "check", *pin)
+    if checked.get("managed") is not True or checked.get("ok") is not True:
+        raise RuntimeError("native worker requires current managed ownership")
+    event = managed_controller(request, "action-status", request["action_id"])
+    payload = {key: request[key] for key in ("cwd", "git_common_dir", "expected_head", "name", "role", "task", "mode")}
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    target = f"worktree:{request['core']}:{worktree_identity}"
+    authority = {key: request[key] for key in ("project", "holder", "generation")}
+    authority.update(id=request["action_id"], kind="spawn", target=target, payload_sha256=digest)
+    address = os.environ.get("HC_TERMINAL_ID", "")
+    if (not re.fullmatch(r"t[0-9a-z]+", address) or any(event.get(key) != value for key, value in authority.items())
+            or event.get("state") not in ("reserved", "applied")
+            or (event["state"] == "applied" and event.get("reference") != f"{request['core']}:{address}")):
+        raise RuntimeError("native worker has no matching reserved action")
+    activation = managed_controller(request, "activation-status", "--attempt", request["activation_id"])
+    expected = {"id": request["activation_id"], "project": request["project"], "local_holder": request["holder"],
+                "generation": request["generation"], "state": "active", "terminal": request["parent"],
+                "backend": "gpu", "profile": "q8"}
+    if any(activation.get(key) != value for key, value in expected.items()):
+        raise RuntimeError("native worker's local supervisor activation changed")
+    core = managed_object(hc("server", "status", "--json").stdout).get("core")
+    if not isinstance(core, dict) or core.get("id") != request["core"]:
+        raise RuntimeError("native worker's Herdr core changed")
+    terminal = managed_object(hc("get", address, "--json").stdout)
+    labels = terminal.get("labels")
+    expected_labels = {"hos-project": request["project"], "hos-action": request["action_id"],
+                       "hos-worktree": worktree_identity}
+    if (terminal.get("address") != address or terminal.get("state") != "live" or terminal.get("pid") != os.getpid()
+            or terminal.get("cwd") != str(root) or terminal.get("name") != request["name"]
+            or terminal.get("parent") != request["parent"] or not isinstance(labels, dict)
+            or any(labels.get(key) != value for key, value in expected_labels.items())):
+        raise RuntimeError("native worker terminal does not match the reserved dispatch")
+
+
+def managed_gpu_status():
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", GATEWAY_PORTS["gpu"], timeout=3)) as conn:
+        conn.request("GET", "/hos/status")
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError("managed GPU gateway status unavailable")
+        status = managed_object(response.read(8192))
+    if (status.get("backend") != "gpu" or type(status.get("held")) is not bool
+            or type(status.get("passthrough_active")) is not int or status["passthrough_active"] != 0):
+        raise RuntimeError("managed GPU gateway cannot establish ownership")
+    return status
+
+
+def managed_gpu_model():
+    env = host_env()
+    relative = Path(env.get("GUFO_MODEL_REL") or "")
+    if (gpu_quantization(env) != "q8" or relative.is_absolute() or ".." in relative.parts
+            or relative.name.lower() != "qwen4-35b-a3b-ud-q8_k_xl-00001-of-00002.gguf"):
+        raise RuntimeError("managed GPU worker requires the approved Q8 model path")
+    return env, f"/models/{relative}"
+
+
+def verify_managed_gpu():
+    env, model = managed_gpu_model()
+    require_shared_owner("gpu")
+    if managed_gpu_status()["held"] is not True:
+        raise RuntimeError("managed GPU sharing requires a gateway-owned lease")
+    status, body = gufo_probe("/props")
+    props, settings = telemetry_json(body), gufo_model_info(body)
+    if (status != 200 or not isinstance(props, dict) or props.get("model_path") != model
+            or settings["model"] != MODELS["gpu"] or settings["configured_slots"] != gpu_sessions(env)
+            or settings["context_per_slot_tokens"] != gpu_context(env)):
+        raise RuntimeError("loaded Gufo profile does not match the approved Q8 worker lane")
+
+
+def warm_managed_gpu():
+    managed_gpu_model()
+    if preempt_requested("gpu"):
+        raise Busy("gpu reserved for an experiment")
+    ensure_gateway("gpu")
+    if not managed_gpu_status()["held"]:
+        if lease_status("gpu") != "free" or port_open("gpu"):
+            raise Busy("gpu model ownership cannot be attributed to the managed gateway")
+        # The gateway warms its own lease through ordinary admission, even
+        # while the local supervisor occupies agent-gpu.
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", GATEWAY_PORTS["gpu"], timeout=310)) as conn:
+            conn.request("GET", "/ready")
+            response = conn.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"managed GPU gateway readiness returned HTTP {response.status}")
+    verify_managed_gpu()
+
+
+def managed_worker(raw):
+    if len(raw.encode()) > 120000:
+        raise ValueError("managed worker request is too large")
+    request = managed_object(raw)
+    keys = {"cwd", "git_common_dir", "expected_head", "name", "role", "task", "mode", "project",
+            "holder", "generation", "core", "action_id", "parent", "activation_id"}
+    if (request.keys() != keys or type(request["generation"]) is not int or request["generation"] < 1
+            or not all(isinstance(request[key], str) for key in keys - {"generation"})
+            or request["mode"] != "shared-gpu-q8" or request["role"] not in {"implementer", "tester", "reviewer"}
+            or not NAME_RE.fullmatch(request["name"]) or not request["task"].strip() or "\0" in request["task"]
+            or len(request["task"].encode()) > 24000 or request["project"] == "default"
+            or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", request["expected_head"])
+            or not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", request[key])
+                       for key in ("project", "holder", "action_id"))
+            or not all(re.fullmatch(r"[a-f0-9]{32}", request[key]) for key in ("core", "activation_id"))
+            or not re.fullmatch(r"t[0-9a-z]+", request["parent"])):
+        raise ValueError("invalid managed GPU worker request")
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            os.environ.pop(key)
+    os.environ["HOS_SHARE"] = "gpu"
+    args = argparse.Namespace(worktree=request["cwd"], role=request["role"], backend="gpu",
+                              timeout=1800, opencode=None, name=request["name"])
+    return worker(args, task_text=request["task"], managed=request)
+
+
 def record_path(name):
     if not NAME_RE.fullmatch(name):
         raise ValueError("Assignment names use 1-32 of a-z 0-9 - _ (hc terminal names).")
@@ -2555,6 +2701,7 @@ def main():
     st.add_argument("name"); st.add_argument("text")
     ca = subs.add_parser("cancel", help="Stop an assignment, release its lease and unload its model"); ca.add_argument("name")
     lh = subs.add_parser("_lease-hold"); lh.add_argument("--name", required=True)
+    mw = subs.add_parser("_managed-worker"); mw.add_argument("--request", required=True)
     v = subs.add_parser("validate", help="On-demand GPU/NPU contention re-check; reports, never gates")
     vs = v.add_subparsers(dest="what", required=True)
     def validation_args(parser):
@@ -2622,6 +2769,7 @@ def main():
         elif args.cmd == "steer": steer(args)
         elif args.cmd == "cancel": cancel(args)
         elif args.cmd == "_lease-hold": return lease_hold(args)
+        elif args.cmd == "_managed-worker": return managed_worker(args.request)
         elif args.cmd == "experiment": return experiment(args)
         elif args.cmd == "chat": return chat(args)
         elif args.cmd == "agent": return agent(args)

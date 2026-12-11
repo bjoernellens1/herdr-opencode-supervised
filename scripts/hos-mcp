@@ -176,7 +176,7 @@ def scoped_worktree(project_root, expected_head):
 
 def scoped_parent(project, holder, generation):
     if os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1":
-        return Path(os.environ.get("HOS_MCP_PROJECT_ROOT", "")), None
+        return Path(os.environ.get("HOS_MCP_PROJECT_ROOT", "")), None, None
     attempt = os.environ.get("HOS_SUPERVISOR_ACTIVATION_ID", "")
     terminal = os.environ.get("HC_TERMINAL_ID", "")
     if (not re.fullmatch(r"[a-f0-9]{32}", attempt) or not TERMINAL.fullmatch(terminal) or
@@ -192,7 +192,7 @@ def scoped_parent(project, holder, generation):
     if (native.get("address") != terminal or native.get("state") != "live" or not isinstance(labels, dict) or
             labels.get("hos-activation") != attempt or not isinstance(native.get("cwd"), str)):
         raise RuntimeError("FENCED: native supervisor terminal does not match the activation")
-    return Path(native["cwd"]), terminal
+    return Path(native["cwd"]), terminal, row
 
 
 def native_core():
@@ -219,7 +219,7 @@ def t_scoped_spawn(a):
             not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", expected)):
         raise ValueError("invalid managed spawn arguments")
     expected = expected.lower()
-    project_root, parent = scoped_parent(project, holder, GEN)
+    project_root, parent, activation = scoped_parent(project, holder, GEN)
     checkout = scoped_worktree(project_root, expected)
     cwd, common_dir = checkout
     core = native_core()
@@ -227,6 +227,23 @@ def t_scoped_spawn(a):
     target = f"worktree:{core}:{worktree_identity}"
     payload = {"cwd": cwd, "git_common_dir": common_dir, "expected_head": expected,
                "name": name, "role": role, "task": task}
+    managed_share = bool(activation and activation.get("backend") == "gpu" and role in GPU_ROLES)
+    argv = [role, f"{task}\n\nRequired checkout HEAD: {expected}. Verify before doing work."]
+    if managed_share:
+        if activation.get("profile") != "q8":
+            raise RuntimeError("managed GPU dispatch requires the active qualified Q8 lane")
+        payload["mode"] = "shared-gpu-q8"
+        request = dict(payload, project=project, holder=holder, generation=GEN, core=core,
+                       action_id=action_id, parent=parent, activation_id=activation["id"])
+        encoded = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode()) > 120000:
+            raise ValueError("managed worker request is too large for native dispatch")
+        inherited = [f"{key}={Path(os.environ[key]).resolve()}" for key in (
+            "HOS_SUPERVISOR_STATE_DIR", "HOS_HOST_ENV", "XDG_RUNTIME_DIR", "HC_SOCKET"
+        ) if os.environ.get(key)]
+        inherited.extend(f"{key}={os.environ[key]}" for key in ("HC_SESSION", "HOS_HC") if os.environ.get(key))
+        argv = ["/usr/bin/env", *inherited, sys.executable, str(Path(__file__).resolve().with_name("hos")),
+                "_managed-worker", "--request=" + encoded]
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     pin = ("--holder", holder, "--generation", str(GEN))
     reservation = project_action(project, "action-reserve", action_id, *pin,
@@ -242,7 +259,7 @@ def t_scoped_spawn(a):
         raise RuntimeError("invalid managed spawn grant; inspect action-status")
 
     try:
-        if (native_core() != core or scoped_parent(project, holder, GEN) != (project_root, parent) or
+        if (native_core() != core or scoped_parent(project, holder, GEN) != (project_root, parent, activation) or
                 scoped_worktree(project_root, expected) != checkout):
             raise RuntimeError("scope changed after reservation")
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
@@ -252,10 +269,9 @@ def t_scoped_spawn(a):
     labels = {"hos-project": project, "hos-action": action_id, "hos-worktree": worktree_identity}
     label_args = [arg for key, value in labels.items() for arg in ("--label", f"{key}={value}")]
     ancestry = ("--parent", parent, "--outlive-parent") if parent else ("--no-parent",)
-    worker_task = f"{task}\n\nRequired checkout HEAD: {expected}. Verify before doing work."
     try:
         created = json_object(hc("run", "--json", "--bg", "--name", name, "--cwd", cwd, "--no-notify",
-                                 *ancestry, *label_args, "--", role, worker_task))
+                                 *ancestry, *label_args, "--", *argv))
         address = created.get("address")
         if not isinstance(address, str) or not TERMINAL.fullmatch(address) or native_core() != core:
             raise RuntimeError("native spawn receipt lacks a stable terminal identity")
@@ -264,6 +280,8 @@ def t_scoped_spawn(a):
         if (observed.get("address") != address or observed.get("name") != name or observed.get("cwd") != cwd or
                 not isinstance(observed_labels, dict) or any(observed_labels.get(k) != v for k, v in labels.items())):
             raise RuntimeError("native spawn receipt does not match the approved worker")
+        if managed_share and observed.get("argv") != argv:
+            raise RuntimeError("native spawn command does not match the approved GPU worker")
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
         project_action(project, "action-resolve", action_id, *pin, "--outcome", "unknown")
         raise RuntimeError("managed spawn outcome is uncertain; reconcile the recorded action before retrying") from exc

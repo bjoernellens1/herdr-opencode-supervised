@@ -169,7 +169,9 @@ files: [scripts/hos, scripts/hos-mcp, scripts/hos-acp, scripts/hos-mirror, herdr
   tech: docs/VALIDATION.md and docs/AGENTS.md.
 - [ ] Complete representative NPU light/balanced/fast/quality tasks, cache and continuation checks {#native-npu}
 - [ ] Validate GPU+NPU concurrent operation, memory admission and exclusive reservation {#native-hybrid}
-- [ ] Demonstrate Claude, Codex and local supervisors delegating native GPU/NPU workers {#native-delegation}
+- [~] Demonstrate Claude, Codex and local supervisors delegating native GPU/NPU workers {#native-delegation}
+  by: cloud-sharing
+  tech: The shared GPU worker path verifies the approved native action, terminal, checkout and Q8 lane before joining the HOS registry. CPU fixtures preserve the supervisor slot and assign durable reports to the same project. Live deployment and both accelerator paths still require qualification.
 - [ ] Demonstrate attach, steer, cancel, durable report, session recovery and parent disappearance {#native-recovery}
 
 Use exact pinned worktrees/HEAD and scoped assignments. Do not use hc send for TUI slash commands. Preserve one interactive native session per logical agent. No cloud model fallback.
@@ -238,7 +240,7 @@ needs: [handback]
 files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, tests/**, docs/FAILOVER.md]
 - [~] Address check-then-act race with transactional reservation/idempotency and reconcile external effects {#recovery-fence}
   by: cloud-vision
-  tech: The action ledger binds approvals to an owner generation, target and payload digest. A committed reservation grants delivery once. Uncertain actions interlock transfer and activation until reconciled. CPU tests cover named-project native spawn against an approved linked worktree and exact revision, preserving handover access. Scoped send, cancellation, same-lane shared dispatch and live qualification remain open.
+  tech: The action ledger binds approvals to an owner generation, target and payload digest. A committed reservation grants delivery once. Uncertain actions interlock transfer and activation until reconciled. CPU tests cover named-project native spawn and same-lane shared GPU dispatch against an approved linked worktree and exact revision. Scoped send, cancellation and live qualification remain open.
 - [x] Fix dedupe key collision and stable report identity; preserve schema migration and old history {#recovery-dedupe}
   by: cloud-sharing
   tech: The additive SQLite index distinguishes exhaustion by natural key and recovery epoch while retaining legacy signal rows. Terminal-linked report retries reuse the stored identity and acknowledgment. CPU tests cover history migration, simultaneous retries and stale recovery checks. External notifications can still repeat.

@@ -13,8 +13,8 @@ original activation ID, terminal and explicit generation. Its adapter exposes sp
 a separate worker worktree is configured. The local OpenCode role needs a separately qualified
 permission for this tool before the model can call it.
 
-Spawn currently uses the ordinary interactive worker template and its accelerator admission.
-Same-lane delegation from a running local supervisor requires the shared worker path to be wired and qualified.
+Cloud-originated spawn uses the ordinary interactive worker template and its accelerator admission.
+GPU workers under the activated local supervisor use the shared path described below.
 
 `hos_spawn` takes `action_id`, `role`, `name`, `task` and the full `expected_head`. The request cannot
 specify a working directory; the adapter uses the operator-configured worktree. The operator
@@ -42,6 +42,10 @@ core = json.loads(subprocess.check_output([hc, "server", "status", "--json"], te
 target = f"worktree:{core}:{hashlib.sha256(os.fsencode(worktree)).hexdigest()}"
 request.update(cwd=str(worktree), git_common_dir=str(Path(common_dir).resolve(strict=True)),
                expected_head=request["expected_head"].lower())
+# Set HOS_MCP_LOCAL_SUPERVISOR=1 here when approving a GPU worker for the
+# active GPU local supervisor. For an NPU supervisor, leave it unset.
+if os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") == "1" and request["role"] in {"implementer", "tester", "reviewer"}:
+    request["mode"] = "shared-gpu-q8"
 digest = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 controller = Path.home() / ".local/lib/herdr-opencode-supervised/hos-supervisor"
 subprocess.run([
@@ -59,3 +63,12 @@ action uncertain. Inspect `action-status` and reconcile against the original cor
 `hos-project`, `hos-action` and `hos-worktree` labels and the exact native terminal details.
 Confirm the original dispatch has quiesced before recording absence. Reconciliation never
 starts another worker. Native shell actions remain outside the ledger.
+
+A GPU local supervisor reserves the GPU agent slot even while idle. Its approved GPU worker
+uses the native HOS shared-worker entry point. The worker verifies the exact ledger request,
+activation and Herdr process identity, then checks the linked checkout and full Git HEAD
+under its HOS worktree lock. A cold managed gateway can warm its own lease. The worker checks
+the gateway's ownership and Gufo's Q8 weights, context and slot count before and after shared
+registration. It holds no GPU agent slot or accelerator lease. An experiment reservation or
+an unverified model owner blocks the worker. Registration and cleanup follow normal HOS
+shared-worker memory admission and leave the model's lifecycle with the gateway.

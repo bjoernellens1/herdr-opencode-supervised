@@ -19,6 +19,7 @@ if args[:2] == ['server', 'status']:
     print(json.dumps({'core': {'id': '0' * 32}}))
 elif args[0] == 'run':
     row = {'address': 't42', 'name': args[args.index('--name') + 1], 'cwd': args[args.index('--cwd') + 1],
+           'argv': args[args.index('--') + 1:],
            'labels': dict(args[i + 1].split('=', 1) for i in range(len(args)) if args[i] == '--label')}
     with (root / 'runs').open('a') as log:
         log.write(json.dumps(args) + '\\n')
@@ -74,10 +75,12 @@ class ScopedDelegation(SupBase):
     def call(self, tool="hos_spawn", args=None, env=None):
         return self.tools("tools/call", {"name": tool, "arguments": self.arguments if args is None else args}, env)
 
-    def approve(self, holder=None, generation=1):
+    def approve(self, holder=None, generation=1, mode=None):
         args = dict(self.arguments)
         command_id = args.pop("action_id")
         args.update(cwd=str(self.worktree), git_common_dir=str(self.checkout / ".git"))
+        if mode:
+            args["mode"] = mode
         digest = hashlib.sha256(json.dumps(args, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         target = "worktree:" + "0" * 32 + ":" + hashlib.sha256(str(self.worktree).encode()).hexdigest()
         self.sup("action-approve", command_id, "--holder", holder or self.holder, "--generation", str(generation),
@@ -158,7 +161,7 @@ class ScopedDelegation(SupBase):
         self.assertTrue(self.call(env=local_env)["result"]["isError"])
         receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
         self.sup("activation-finalize", "--receipt", json.dumps(dict(receipt, outcome="ready", terminal=native_id)))
-        self.approve(holder=local, generation=2)
+        self.approve(holder=local, generation=2, mode="shared-gpu-q8")
         self.assertTrue(self.call(env=dict(local_env, HC_TERMINAL_ID="t8"))["result"]["isError"])
         parent = {"address": native_id, "state": "live", "cwd": str(self.checkout), "labels": {"hos-activation": "other"}}
         (self.root / (native_id + ".json")).write_text(json.dumps(parent))
@@ -170,3 +173,7 @@ class ScopedDelegation(SupBase):
         self.assertFalse(launch["isError"], launch)
         argv = self.runs()[0]
         self.assertEqual(argv[argv.index("--parent") + 1], native_id)
+        self.assertIn("_managed-worker", argv)
+        request = json.loads(argv[-1].removeprefix("--request="))
+        self.assertEqual((request["mode"], request["expected_head"], request["activation_id"]),
+                         ("shared-gpu-q8", self.head, attempt["id"]))

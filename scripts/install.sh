@@ -26,6 +26,7 @@ for name in hos-quota-hook hos-cloud-resume; do
 done
 install -d -m 700 "$lib/context"
 install -m 600 context/extensions.json context/claude-mem.json "$lib/context/"
+install -m 600 context/extensions.json "$lib/context/release-extensions.json"
 ln -sfn "$lib/hos-context" "$HOME/.local/bin/hos-context"
 ln -sfn "$lib/hos-context-eval" "$HOME/.local/bin/hos-context-eval"
 # Backend-aware OpenCode wrapper (routes `opencode --backend <gpu|npu>` through

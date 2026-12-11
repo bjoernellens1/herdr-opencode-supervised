@@ -1,12 +1,16 @@
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
 import subprocess as sp
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 def load(name, script):
@@ -136,6 +140,120 @@ class FixtureTests(unittest.TestCase):
                          capture_output=True, text=True, timeout=10)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("Ran 1 test", run.stderr)
+
+
+class ScopedMemexTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.source = self.root / "alpha/shared-name"
+        self.source.mkdir(parents=True)
+        self.git(self.source, "init", "-q")
+        self.git(self.source, "commit", "-qm", "approved", "--allow-empty")
+        self.revision = self.git(self.source, "rev-parse", "HEAD").strip()
+        self.worktree = self.root / "alpha/private linked"
+        self.git(self.source, "worktree", "add", "--detach", "-q", str(self.worktree), self.revision)
+        self.index = self.root / "index"
+        self.index.mkdir(mode=0o700)
+        self.binary = self.root / "memex-private"
+        self.binary.write_text("#!/bin/sh\nexit 97\n")
+        self.binary.chmod(0o700)
+        self.args = SimpleNamespace(source_checkout=str(self.source), worktree=str(self.worktree),
+                                    expect_revision=self.revision, index_root=str(self.index), memex=str(self.binary),
+                                    query="--literal search fixture", limit=2)
+        self.record = {"machine": "local", "role": "assistant", "source": "claude", "text": "private exact marker",
+                       "source_path": str(self.root / "source record.jsonl"), "session_id": "fixture", "record_id": "receipt"}
+
+    def git(self, cwd, *args):
+        return sp.check_output(("git", "-C", str(cwd), "-c", "user.name=Fixture", "-c",
+                                "user.email=fixture@example.invalid", *args), text=True, stderr=sp.PIPE, timeout=5)
+
+    def find(self, **changes):
+        args = SimpleNamespace(**(vars(self.args) | changes))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = ctx.memex_find(args)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_exact_linked_source_returns_the_scoped_rows(self):
+        with patch.object(ctx, "memex_search", return_value=json.dumps(self.record).encode()) as search:
+            code, stdout, stderr = self.find()
+        self.assertEqual((code, json.loads(stdout), stderr), (0, self.record, ""))
+        search.assert_called_once_with(self.binary, self.index, self.source, self.args.query, 2)
+        with patch.object(ctx, "memex_search", return_value=b"") as search:
+            self.assertEqual(self.find(), (0, "", ""))
+        search.assert_called_once()
+
+    def test_independent_same_name_clone_with_same_commit_is_refused(self):
+        unrelated = self.root / "beta/shared-name"
+        unrelated.parent.mkdir()
+        self.git(self.root, "clone", "-q", str(self.source), str(unrelated))
+        self.assertEqual(self.git(unrelated, "rev-parse", "HEAD").strip(), self.revision)
+        other_worktree = unrelated.parent / "linked"
+        self.git(unrelated, "worktree", "add", "--detach", "-q", str(other_worktree), self.revision)
+        with patch.object(ctx, "memex_search") as search:
+            self.assertEqual(self.find(worktree=str(other_worktree))[:2], (1, ""))
+        search.assert_not_called()
+
+    def test_path_revision_and_limit_checks_precede_search(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.worktree, target_is_directory=True)
+        nested = self.source / "nested"
+        nested.mkdir()
+        failures = ({"worktree": str(alias)}, {"source_checkout": str(nested)},
+                    {"worktree": f"{self.worktree}/../{self.worktree.name}"}, {"worktree": str(self.source)},
+                    {"expect_revision": self.revision[:12]}, {"expect_revision": "0" * 40},
+                    {"limit": 0}, {"limit": 13}, {"query": "a" * 1025})
+        with patch.object(ctx, "memex_search") as search:
+            for changes in failures:
+                with self.subTest(changes=changes):
+                    self.assertEqual(self.find(**changes)[:2], (1, ""))
+        search.assert_not_called()
+
+    def test_changed_head_after_retrieval_withholds_all_output(self):
+        def revision_changed(*args):
+            self.git(self.worktree, "commit", "-qm", "new revision", "--allow-empty")
+            return json.dumps(self.record).encode()
+
+        with patch.object(ctx, "memex_search", side_effect=revision_changed):
+            result = self.find()
+        self.assertEqual(result, (1, "", "FAILED: scoped Memex lookup refused or unavailable\n"))
+
+    def test_malformed_excess_or_nonlocal_rows_are_never_printed(self):
+        valid = json.dumps(self.record).encode()
+        wrong_machine = json.dumps(dict(self.record, machine="remote-secret")).encode()
+        for raw in (wrong_machine, b'{"text":"hidden payload"}', b'\n'.join((valid,) * 3), valid + b'\ninvalid'):
+            with self.subTest(raw=raw), patch.object(ctx, "memex_search", return_value=raw):
+                self.assertEqual(self.find(), (1, "", "FAILED: scoped Memex lookup refused or unavailable\n"))
+
+    def test_unpinned_memex_and_broad_index_mode_never_launch_sandbox(self):
+        with patch.object(ctx.shutil, "which", return_value="/usr/bin/bwrap"), patch.object(ctx, "bounded_command") as run:
+            with self.assertRaisesRegex(ValueError, "differs from the HOS pin"):
+                ctx.memex_search(self.binary, self.index, self.source, "marker", 2)
+            self.index.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "must be owner-only"):
+                ctx.memex_search(self.binary, self.index, self.source, "marker", 2)
+        run.assert_not_called()
+
+    def test_installed_lookup_uses_release_pins_with_an_older_context_catalog(self):
+        installed = self.root / "installed"
+        data = installed / "context"
+        data.mkdir(parents=True)
+        (data / "extensions.json").write_text('[{"id":"memex"}]')
+        digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+        (data / "release-extensions.json").write_text(json.dumps([{"id": "memex", "linux_x86_64_binary_sha256": digest}]))
+        expected = json.dumps(self.record).encode()
+        with patch.object(ctx, "HERE", installed), patch.object(ctx, "DATA", data), \
+                patch.object(ctx.shutil, "which", return_value="/usr/bin/bwrap"), \
+                patch.object(ctx, "bounded_command", return_value=expected) as run:
+            self.assertEqual(ctx.memex_search(self.binary, self.index, self.source, "marker", 2), expected)
+        run.assert_called_once()
+
+    def test_bounded_subprocess_rejects_an_oversize_stream(self):
+        with self.assertRaisesRegex(ValueError, "byte limit"):
+            ctx.bounded_command((sys.executable, "-c", "print('a' * 32768)"), env={}, limit=128, timeout=5)
+
 
 class EvalTests(unittest.TestCase):
     def row(self, arm, n=1000, accepted=True):

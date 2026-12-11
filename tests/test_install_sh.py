@@ -70,6 +70,8 @@ class InstallShTest(unittest.TestCase):
         # host settings and context data
         self.assertTrue((home / ".config" / "hos" / "host.env").is_file())
         self.assertTrue((home / LIB / "context" / "extensions.json").is_file())
+        self.assertEqual((home / LIB / "context" / "release-extensions.json").read_bytes(),
+                         (ROOT / "context" / "extensions.json").read_bytes())
         self.assertTrue((home / LIB / "context" / "claude-mem.json").is_file())
         self.assertEqual(os.stat(home / LIB / "context" / "extensions.json").st_mode & 0o777, 0o600)
         # systemd units

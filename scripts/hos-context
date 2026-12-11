@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Thin setup/checking helpers for upstream context tools. No database or scheduler."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import selectors
 import shutil
 import stat
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
@@ -21,6 +25,9 @@ PROFILES = {"balanced": "minicpm5:15b-a2.5b", "quality": "qwen4:35b-a3b"}
 GRAFT_READ = {"graft_find_code", "graft_read_symbol", "graft_repo_map", "graft_check_freshness"}
 BINARIES = ("hc", "herdr-app", "hos", "claude", "codex", "opencode", "node",
             "memex", "graft", "rtk", "context-mode", "serena", "open-handoff")
+MEMEX_FIELDS = ("machine", "role", "source", "source_path", "session_id", "record_id", "text")
+MEMEX_MAX_OUTPUT = 128 * 1024
+MEMEX_MAX_LIMIT = 12
 
 def load_json(path, missing=False):
     if path.is_symlink():
@@ -216,6 +223,143 @@ def doctor():
     print("No binaries installed, no model loaded. Read docs/CONTEXT.md.")
     return 0
 
+def canonical_absolute(value):
+    path = Path(value)
+    if (path.anchor != "/" or path == Path("/") or str(path) != value or not value.isprintable()
+            or path.resolve(strict=True) != path):
+        raise ValueError("a canonical absolute path is required")
+    return path
+
+
+def bounded_command(argv, *, env, limit, timeout, pass_fds=()):
+    deadline = time.monotonic() + timeout
+    result = bytearray()
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env=env, pass_fds=pass_fds) as process, selectors.DefaultSelector() as selector:
+        try:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise ValueError("lookup timed out")
+                chunk = os.read(process.stdout.fileno(), min(8192, limit + 1 - len(result)))
+                if not chunk:
+                    break
+                result.extend(chunk)
+                if len(result) > limit:
+                    raise ValueError("lookup output exceeds its byte limit")
+            if process.wait(timeout=max(0, deadline - time.monotonic())) != 0:
+                raise ValueError("lookup process failed")
+        finally:
+            if process.poll() is None:
+                process.kill()
+    return bytes(result)
+
+
+def memex_git(checkout, *args):
+    env = {"PATH": os.defpath, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    return bounded_command(("git", "-C", str(checkout), *args), env=env, limit=64 * 1024, timeout=4)
+
+
+def path_identity(info):
+    return info.st_dev, info.st_ino
+
+
+def binary_identity(info):
+    return (*path_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def memex_scope(source, worktree, revision):
+    def metadata(checkout):
+        raw = memex_git(checkout, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
+                        "--absolute-git-dir", "HEAD")
+        root, common, admin, head = os.fsdecode(raw).splitlines()
+        if root != str(checkout) or head != revision:
+            raise ValueError("checkout is outside the approved revision")
+        return canonical_absolute(common), canonical_absolute(admin), path_identity(checkout.stat())
+
+    source_info, worktree_info = metadata(source), metadata(worktree)
+    common = source_info[0]
+    if source == worktree or worktree_info[0] != common or worktree_info[1] == common:
+        raise ValueError("lookup requires linked checkouts of the same Git repository")
+    listings = memex_git(source, "worktree", "list", "--porcelain", "-z")
+    locations = {record.split(b"\0", 1)[0].removeprefix(b"worktree ")
+                 for record in listings.split(b"\0\0") if record.startswith(b"worktree ")}
+    if not {os.fsencode(source), os.fsencode(worktree)} <= locations:
+        raise ValueError("checkout is not a registered worktree")
+    return source_info, worktree_info, path_identity(common.stat())
+
+
+def memex_search(binary, index, source, query, limit):
+    bwrap = shutil.which("bwrap", path=os.defpath)
+    if not bwrap:
+        raise ValueError("Memex lookup requires Bubblewrap")
+    # The released copy stays in step with the installed command. The operator's
+    # context/extensions.json can predate executable checksums.
+    manifest = DATA / ("release-extensions.json" if DATA == HERE / "context" else "extensions.json")
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError("a regular HOS release pin manifest is required")
+    pins = json.loads(manifest.read_bytes())
+    digest, = (item["linux_x86_64_binary_sha256"] for item in pins if item["id"] == "memex")
+    index_fd = os.open(index, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        index_info = os.fstat(index_fd)
+        if index_info.st_uid != os.geteuid() or index_info.st_mode & 0o077:
+            raise ValueError("the Memex index root must be owner-only")
+        fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111:
+                raise ValueError("Memex must be a regular executable")
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError("Memex binary differs from the HOS pin")
+            if binary_identity(os.fstat(fd)) != binary_identity(info):
+                raise ValueError("Memex binary changed during verification")
+            argv = (bwrap, "--unshare-net", "--unshare-pid", "--die-with-parent", "--clearenv",
+                    "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                    "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                    "--ro-bind", f"/proc/self/fd/{index_fd}", "/index", "--ro-bind", f"/proc/self/fd/{fd}", "/memex",
+                    "--setenv", "HOME", "/tmp", "--setenv", "PATH", os.defpath, "--chdir", "/tmp", "/memex", "search",
+                    "--root", "/index", "--cwd", str(source), "--machine", "local", "--mode", "lexical",
+                    "--content", "conversations", "--non-interactive", "--no-update-check", "--limit", str(limit),
+                    "--fields", ",".join(MEMEX_FIELDS), "--format", "jsonl", "--", query)
+            output = bounded_command(argv, env={"PATH": os.defpath}, limit=MEMEX_MAX_OUTPUT, timeout=12,
+                                     pass_fds=(index_fd, fd))
+            if binary_identity(os.fstat(fd)) != binary_identity(info):
+                raise ValueError("Memex binary changed during lookup")
+        if path_identity(index.stat()) != path_identity(index_info):
+            raise ValueError("Memex index root changed during lookup")
+        return output
+    finally:
+        os.close(index_fd)
+
+
+def memex_find(args):
+    try:
+        source, worktree, index, binary = map(canonical_absolute,
+                                             (args.source_checkout, args.worktree, args.index_root, args.memex))
+        revision, query, limit = args.expect_revision, args.query, args.limit
+        if (not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", revision)
+                or not query.isprintable() or not query.strip() or len(query.encode()) > 1024
+                or not 1 <= limit <= MEMEX_MAX_LIMIT):
+            raise ValueError("invalid revision or retrieval bounds")
+        scope = memex_scope(source, worktree, revision)
+        raw = memex_search(binary, index, source, query, limit)
+        rows = [json.loads(line) for line in raw.splitlines()]
+        if len(rows) > limit or any(not isinstance(row, dict) or set(row) != set(MEMEX_FIELDS)
+                                    or any(not isinstance(value, str) or not value for value in row.values())
+                                    or row["machine"] != "local" for row in rows):
+            raise ValueError("invalid scoped Memex results")
+        if memex_scope(source, worktree, revision) != scope:
+            raise ValueError("checkout scope changed during lookup")
+        for row in rows:
+            print(json.dumps(row))
+        return 0
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError):
+        print("FAILED: scoped Memex lookup refused or unavailable", file=sys.stderr)
+        return 1
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -232,6 +376,14 @@ def main():
     g = subs.add_parser("wire-graft")
     g.add_argument("--settings", default="~/.config/opencode/opencode.json")
     g.add_argument("--apply", action="store_true")
+    f = subs.add_parser("memex-find", help="read an approved source checkout's local Memex index from a linked worktree")
+    f.add_argument("--source-checkout", required=True, help="canonical absolute cwd recorded by Memex")
+    f.add_argument("--worktree", required=True, help="canonical absolute linked checkout")
+    f.add_argument("--expect-revision", required=True, help="full Git revision shared by both checkouts")
+    f.add_argument("--index-root", required=True, help="canonical absolute owner-only Memex index directory")
+    f.add_argument("--memex", required=True, help="canonical absolute executable matching the HOS Memex pin")
+    f.add_argument("--query", required=True, help="bounded lexical search phrase")
+    f.add_argument("--limit", type=int, default=5, help=f"maximum hits (1–{MEMEX_MAX_LIMIT})")
     args = parser.parse_args()
     try:
         if args.cmd == "plan": return plan(args)
@@ -239,6 +391,7 @@ def main():
         if args.cmd == "memory-config": return memory_config(args)
         if args.cmd == "observer": return observer(args)
         if args.cmd == "wire-graft": return wire_graft(args)
+        if args.cmd == "memex-find": return memex_find(args)
     except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
         print("FAILED:", exc, file=sys.stderr)
         return 1

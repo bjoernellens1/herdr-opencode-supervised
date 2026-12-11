@@ -1,16 +1,27 @@
 #!/usr/bin/env python3
-"""Exercise approved native handback with an applied worker still running."""
+"""Exercise approved native handback with an applied worker still running.
+
+The abrupt lifecycle arm uses a scripted PTY worker and a loopback provider.
+It leaves real model turns and persistent model-session recovery to hardware
+qualification.
+"""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import shlex
 import shutil
+import struct
 import subprocess as sp
 import sys
+import termios
 import time
 
 from private_hos_activation import CLOUD, LOCAL, PROJECT, SCRIPTS, probe
@@ -24,6 +35,9 @@ START = "HOS-PRIVATE-WORKER-START"
 RESUME = "HOS-PRIVATE-WORKER-RESUME"
 PROGRESS = "Private native worker started under the local generation."
 RESULT = "Private native worker completed under the adopted cloud generation."
+ATTACH = "HOS-PRIVATE-ATTACH-CHECK"
+ATTACH_REPLY = "WORKER SAW ATTACHED INPUT"
+RECOVERED_REPORT = "fixture-worker-report-after-parent-loss"
 
 
 def sha(raw):
@@ -44,9 +58,10 @@ def wait_for(observe, reason, seconds=8):
     raise RuntimeError(reason)
 
 
-def setup(root, _checkout, env, _gateway, _controller):
+def setup(root, _checkout, env, _gateway, _controller, *, abrupt_lifecycle=False):
     env["HOS_SUPERVISOR_PROJECT"] = PROJECT
     worker = root / "scripted-worker.py"
+    final_generation = 4 if abrupt_lifecycle else 3
     worker.write_text(f"""import json, os, subprocess, sys, termios
 
 settings = termios.tcgetattr(sys.stdin)
@@ -75,8 +90,21 @@ for line in sys.stdin:
         report({PROGRESS!r}, {LOCAL!r}, 2)
         started = True
         print("WORKER STARTED", flush=True)
+    elif {abrupt_lifecycle!r} and line.strip() == {ATTACH!r} and started:
+        print({ATTACH_REPLY!r}, flush=True)
     elif {RESUME!r} in line and started:
-        report({RESULT!r}, {CLOUD!r}, 3)
+        if {abrupt_lifecycle!r}:
+            owner = ctrl("owner")
+            if (owner["holder"], owner["generation"], owner["state"]) != ({CLOUD!r}, {final_generation}, "active"):
+                raise RuntimeError("recovered worker observed the wrong active holder")
+            sent = subprocess.run([sys.executable, {str(SCRIPTS / "hos")!r}, "report", "--id", {RECOVERED_REPORT!r},
+                                   {RESULT!r}], text=True, capture_output=True, timeout=8)
+            matching = [row for row in ctrl("inbox", "--unacked") if row["id"] == {RECOVERED_REPORT!r}]
+            if len(matching) != 1 or matching[0]["body"] != {RESULT!r} or sent.returncode not in (0, 1):
+                raise RuntimeError(f"hos report did not preserve the recovered worker result: {{sent.stderr[:250]}}")
+            print("WORKER REPORT DURABLE", flush=True)
+        else:
+            report({RESULT!r}, {CLOUD!r}, {final_generation})
         print("WORKER COMPLETED", flush=True)
         sys.exit(0)
 raise RuntimeError("scripted worker lost its native input before completion")
@@ -125,7 +153,49 @@ def invoke(env, tool, args):
     return rpc(env, (tool, args))[0]
 
 
-def verify_running(root, worker, env, native, controller, attempt):
+def attach_worker(env, address, shown, *, type_probe=False):
+    """Use the real interactive hc client on an independent foreground PTY."""
+    master, slave = pty.openpty()
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(os.close, master)
+        controlling_tty = ("import fcntl, os, sys, termios\n"
+                           "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+                           "os.execv(sys.argv[1], sys.argv[1:])\n")
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+            client = sp.Popen([sys.executable, "-c", controlling_tty, env["HOS_HC"], "attach", address],
+                              env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        finally:
+            os.close(slave)
+        output = bytearray()
+
+        def watch(text):
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], .05)[0]:
+                    with contextlib.suppress(OSError):
+                        output.extend(os.read(master, 8192))
+                    if text.encode() in output:
+                        return
+                    del output[:-65536]
+                if client.poll() is not None:
+                    break
+            raise RuntimeError(f"native attach did not show {text!r}: {bytes(output[-300:])!r}")
+
+        try:
+            watch(shown)
+            if type_probe:
+                os.write(master, ATTACH.encode() + b"\r")
+                watch(ATTACH_REPLY)
+            os.write(master, b"\x1c")  # The native detach chord, Ctrl+backslash.
+            fail_unless(client.wait(timeout=4) == 0, "native attach did not detach normally")
+        finally:
+            if client.poll() is None:
+                client.kill()
+                client.wait(timeout=3)
+
+
+def verify_running(root, worker, env, native, controller, attempt, *, abrupt_lifecycle=False):
     supervisor = native("get", attempt["terminal"], "--json")
     core = native("server", "status", "--json")["core"]["id"]
     local_pin = ("--holder", LOCAL, "--generation", "2")
@@ -202,20 +272,65 @@ def verify_running(root, worker, env, native, controller, attempt):
                 and all(current[key] == initial[key] for key in ("address", "pid", "argv", "labels", "cwd")))
 
     send_request = {"action_id": SEND, "spawn_action_id": SPAWN, "text": RESUME}
+    send_digest = sha(json_bytes({"spawn_action_id": SPAWN, "reference": reference, "message_sha256": sha(RESUME.encode())}))
+    send_fields = ("--kind", "send", "--target", f"terminal:{reference}", "--payload-sha256", send_digest)
     new_cloud = {**actor(env, CLOUD, 3), "HOS_MCP_PROJECT_ROOT": supervisor["cwd"],
                  "HOS_HANDOVER_ARTIFACT_ROOT": str(artifacts)}
+    if abrupt_lifecycle:
+        attach_worker(env, address, "WORKER STARTED", type_probe=True)
+        stale_action = "fixture-stale-steering"
+        controller("action-approve", stale_action, *local_pin, *send_fields)
+
     staged = controller(*stage)
     fail_unless(staged["owner"]["state"] == "managed_handback_pending" and same_worker("live")
                 and fenced(invoke(local, "hos_send", send_request))
                 and fenced(invoke(new_cloud, "hos_send", send_request))
                 and invoke(old_cloud, "hos_claim", {})["isError"], "the staged handback did not preserve the worker and fence both actors")
+    final_generation = 3
+    lifecycle_proof = {}
+    if abrupt_lifecycle:
+        aborted = controller("handback-abort", *common, "--holder", LOCAL, "--approve")
+        fail_unless((aborted["owner"]["holder"], aborted["owner"]["generation"], aborted["owner"]["state"]) == (LOCAL, 3, "active")
+                    and fenced(invoke(local, "hos_send", send_request)), "aborted handback did not fence the stale local generation")
+        bound = body(invoke(local, "hos_rebind", {"generation": 3}))
+        fail_unless((bound["terminal"], bound["generation"], bound["core"]) == (supervisor["address"], 3, core)
+                    and native("get", supervisor["address"], "--json")["pid"] == supervisor["pid"],
+                    "real native rebind did not preserve the original supervisor terminal and PID")
+        rebound_pin = ("--holder", LOCAL, "--generation", "3")
+        controller("check", *rebound_pin)
+        controller("action-reserve", stale_action, *local_pin, *send_fields, expect=3)
+        controller("action-reserve", stale_action, *rebound_pin, *send_fields, expect=4)
+        saved = controller("handover-save", *rebound_pin, "--expect-sequence", str(saved["sequence"]), data=json.dumps(checkpoint))
+        common = ("--attempt", attempt["id"], "--generation", "3", "--checkpoint-sequence", str(saved["sequence"]))
+        staged = controller("handback-stage", *common, "--holder", LOCAL, "--recovery-signal", str(recovery["id"]),
+                            "--pending", "preserve", "--approve")
+        fail_unless(staged["owner"]["state"] == "managed_handback_pending" and same_worker("live"),
+                    "restaging after the audited rebind lost the applied worker")
+        native("kill", supervisor["address"], "--json")
+
+        def ended_parent():
+            parent = native("get", supervisor["address"], "--json")
+            return parent if parent["state"] == "finished" else None
+
+        parent_end = wait_for(ended_parent, "the private parent did not disappear during handback")
+        fail_unless(parent_end["reason"] == "killed" and same_worker("live")
+                    and fenced(invoke(local, "hos_rebind", {"generation": 3})),
+                    "parent loss changed worker identity or allowed the vanished scope to rebind")
+        attach_worker(env, address, ATTACH_REPLY)
+        fail_unless(same_worker("live"), "reattaching after parent loss changed worker identity")
+        final_generation = 4
+        new_cloud["HOS_SUPERVISOR_GEN"] = str(final_generation)
+        lifecycle_proof = {"native_attach_input_and_detach": True, "native_reattach_after_parent_loss": True,
+                           "native_local_rebind_generation": 3, "parent_killed_while_handback_pending": True,
+                           "vanished_parent_rebind_fenced": True}
+
     controller("handback-claim", *common, "--holder", CLOUD, expect=2)
     claimed = controller("handback-claim", *common, "--holder", CLOUD, "--approve")
-    fail_unless((claimed["owner"]["holder"], claimed["owner"]["generation"]) == (CLOUD, 3) and same_worker("live"),
+    fail_unless((claimed["owner"]["holder"], claimed["owner"]["generation"]) == (CLOUD, final_generation) and same_worker("live"),
                 "the approved cloud claim did not preserve the original live worker")
     progress_ack = ("hos_ack", {"id": initial_inbox[0]["id"]})
     stale, adoption = rpc(old_cloud, progress_ack, ("hos_claim", {}))
-    fail_unless(fenced(stale) and body(adoption)["generation"] == 3 and fenced(invoke(local, "hos_send", send_request)),
+    fail_unless(fenced(stale) and body(adoption)["generation"] == final_generation and fenced(invoke(local, "hos_send", send_request)),
                 "the old cloud generation or retired local holder could still act")
     snapshot = body(invoke(new_cloud, "hos_handover", {"verify": True}))
     fail_unless(snapshot["handover"]["checkpoint"] == checkpoint and snapshot["handover"]["sequence"] == saved["sequence"]
@@ -225,25 +340,30 @@ def verify_running(root, worker, env, native, controller, attempt):
     fail_unless(body(rpc(new_cloud, progress_ack)[0]) == {"id": initial_inbox[0]["id"], "acked": True},
                 "new cloud owner could not acknowledge the generation-2 worker report")
 
-    native("keys", "--json", supervisor["address"], "ctrl+x", "q")
-    wait_for(lambda: native("get", supervisor["address"], "--json")["state"] == "finished",
-             "the retired native supervisor did not close normally")
+    if not abrupt_lifecycle:
+        native("keys", "--json", supervisor["address"], "ctrl+x", "q")
+        wait_for(lambda: native("get", supervisor["address"], "--json")["state"] == "finished",
+                 "the retired native supervisor did not close normally")
     fail_unless(same_worker("live"), "the approved native worker did not outlive its retired supervisor")
-    send_digest = sha(json_bytes({"spawn_action_id": SPAWN, "reference": reference, "message_sha256": sha(RESUME.encode())}))
-    controller("action-approve", SEND, "--holder", CLOUD, "--generation", "3",
-               "--kind", "send", "--target", f"terminal:{reference}", "--payload-sha256", send_digest)
+    controller("action-approve", SEND, "--holder", CLOUD, "--generation", str(final_generation), *send_fields)
     delivery = body(invoke(new_cloud, "hos_send", send_request))
     fail_unless(delivery["state"] == "applied" and delivery["delivery"]["submitted"] is True
                 and delivery["reference"].startswith(reference + ":turn:"),
                 "new cloud owner did not submit the exact approved native continuation")
     wait_for(lambda: same_worker("finished"), "the original worker did not complete after the new owner's delivery")
     end = terminal()
+    worker_screen = native("read", address, "--json", "--lines", "0")["text"]
     fail_unless(end["reason"] == "exited" and end["exit_code"] == 0
-                and native("read", address, "--json", "--lines", "0")["text"].count("WORKER COMPLETED") == 1,
+                and worker_screen.count("WORKER COMPLETED") == 1,
                 "the original worker did not consume the continuation exactly once")
     final_inbox = controller("inbox", "--unacked")
     fail_unless(len(final_inbox) == 1 and final_inbox[0]["worker"] == NAME and final_inbox[0]["body"] == RESULT
-                and final_inbox[0]["generation"] == 3, "the same native worker did not report to the new generation")
+                and final_inbox[0]["generation"] == final_generation, "the same native worker did not report to the new generation")
+    if abrupt_lifecycle:
+        fail_unless(final_inbox[0]["id"] == RECOVERED_REPORT and worker_screen.count("WORKER REPORT DURABLE") == 1
+                    and worker_screen.count(ATTACH_REPLY) == 1,
+                    "production hos report did not preserve the result after parent loss")
+        lifecycle_proof["durable_hos_report_after_parent_loss"] = True
     controller("ack", final_inbox[0]["id"], *local_pin, expect=3)
     fail_unless(body(invoke(new_cloud, "hos_ack", {"id": final_inbox[0]["id"]}))["acked"] is True,
                 "the continued worker report did not acknowledge under the active generation")
@@ -252,17 +372,18 @@ def verify_running(root, worker, env, native, controller, attempt):
                 "the durable receipt or exactly-once continuation was not preserved")
     durable = controller("inbox")
     fail_unless([(row["id"], row["generation"], row["acked_by"], row["acked_generation"]) for row in durable] ==
-                [(initial_inbox[0]["id"], 2, CLOUD, 3), (final_inbox[0]["id"], 3, CLOUD, 3)],
+                [(initial_inbox[0]["id"], 2, CLOUD, final_generation),
+                 (final_inbox[0]["id"], final_generation, CLOUD, final_generation)],
                 "durable report acknowledgments changed across the final controller restart")
     fail_unless(sp.check_output(["git", "-C", worker, "rev-parse", "HEAD"], env=env, text=True, timeout=5).strip() == head
                 and not sp.check_output(["git", "-C", worker, "status", "--porcelain", "--untracked-files=all"],
                                         env=env, text=True, timeout=5).strip(), "the native worker changed its checkout")
     return {"reserved_native_dispatch_blocked_handback": True, "same_worker_live_at_stage_and_claim": True,
             "worker_outlived_retired_supervisor": True, "native_worker_reference": reference,
-            "checkpoint_sequence": saved["sequence"], "claimed_generation": 3,
+            "checkpoint_sequence": saved["sequence"], "claimed_generation": final_generation,
             "new_owner_native_send_submitted_once": True, "worker_finished_normally": True,
-            "worker_authored_report_generations": [2, 3], "both_reports_acked_by_new_owner": True,
-            "old_holder_fenced": True, "worker_checkout_unchanged": True, "scripted_interactive_worker": True}
+            "worker_authored_report_generations": [2, final_generation], "both_reports_acked_by_new_owner": True,
+            "old_holder_fenced": True, "worker_checkout_unchanged": True, "scripted_interactive_worker": True, **lifecycle_proof}
 
 
 def main():
@@ -270,6 +391,7 @@ def main():
     parser.add_argument("--hc", required=True)
     parser.add_argument("--opencode", required=True)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
+    parser.add_argument("--abrupt-lifecycle", action="store_true", help="exercise real attach, audited rebind and abrupt parent loss")
     args = parser.parse_args()
     args.scoped = True
     if not all(Path(exe).is_absolute() for exe in (args.hc, args.opencode)):
@@ -282,8 +404,11 @@ def main():
                        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                        "--tmpfs", "/run/user", "--", sys.executable, "-B", str(Path(__file__).resolve()),
                        "--hc", args.hc, "--opencode", args.opencode,
-                       "--outside-netns", os.readlink("/proc/self/ns/net")], timeout=60).returncode
-    result = probe(args, before_activation=setup, after_activation=verify_running, evidence_key="running_worker_handback")
+                       "--outside-netns", os.readlink("/proc/self/ns/net"),
+                       *(["--abrupt-lifecycle"] if args.abrupt_lifecycle else [])], timeout=75).returncode
+    result = probe(args, before_activation=lambda *parameters: setup(*parameters, abrupt_lifecycle=args.abrupt_lifecycle),
+                   after_activation=lambda *parameters: verify_running(*parameters, abrupt_lifecycle=args.abrupt_lifecycle),
+                   evidence_key="running_worker_handback")
     print(json.dumps(result, indent=2))
     return 0 if result["verified"] and "running_worker_handback" in result else 1
 

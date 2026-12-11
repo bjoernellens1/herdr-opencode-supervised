@@ -19,7 +19,7 @@ class SupervisionPolicy(SupBase):
     def test_resolver_default_legacy_explicit_and_invalid(self):
         self.assertEqual(self.call("policy"), {"policy": "cloud-only", "source": "default",
                                                 "preferred_holder": "cloud", "quota_activation": False,
-                                                "cloud_handback": False})
+                                                "cloud_handback": False, "local_bootstrap": False})
         self.env["HOS_SUPERVISOR_AUTO_FAILOVER"] = "1"
         self.assertEqual(self.call("policy")["source"], "legacy-opt-in")
         self.assertEqual(self.call("policy")["policy"], "auto-failover")
@@ -28,7 +28,8 @@ class SupervisionPolicy(SupBase):
             self.set_policy(mode)
             with self.subTest(mode=mode):
                 self.assertEqual(self.call("policy"), {"policy": mode, "source": "explicit", "preferred_holder": preferred,
-                                                        "quota_activation": activation, "cloud_handback": activation})
+                                                        "quota_activation": activation, "cloud_handback": activation,
+                                                        "local_bootstrap": preferred == "local"})
         self.set_policy("unknown")
         self.call("policy", expect=2)
         self.call("init", "--holder", "codex", expect=2)

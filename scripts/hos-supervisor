@@ -56,6 +56,12 @@ CREATE TABLE IF NOT EXISTS activations(
     local_holder TEXT NOT NULL, generation INTEGER NOT NULL,
     backend TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, terminal TEXT, reason TEXT,
     created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(project, signal_id));
+CREATE TABLE IF NOT EXISTS local_bootstraps(
+    id TEXT PRIMARY KEY, project TEXT NOT NULL, request_id TEXT NOT NULL,
+    previous_holder TEXT, previous_generation INTEGER NOT NULL,
+    local_holder TEXT NOT NULL, generation INTEGER NOT NULL, backend TEXT NOT NULL, profile TEXT NOT NULL,
+    worktree TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL, terminal TEXT, reason TEXT,
+    created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(project, request_id));
 CREATE INDEX IF NOT EXISTS signals_recent ON signals(project, source, ts DESC, id DESC);
 CREATE TABLE IF NOT EXISTS quota_recoveries(
     signal_id INTEGER PRIMARY KEY, exhausted_id INTEGER NOT NULL);
@@ -163,7 +169,8 @@ def supervision_policy():
         raise Usage("HOS_SUPERVISOR_POLICY must be cloud-only, auto-failover, local-first or local-only")
     preferred, activation, handback = SUPERVISION_POLICIES[mode]
     return {"policy": mode, "source": source, "preferred_holder": preferred,
-            "quota_activation": activation, "cloud_handback": handback}
+            "quota_activation": activation, "cloud_handback": handback,
+            "local_bootstrap": mode in ("local-first", "local-only")}
 
 
 def cmd_policy(_args):
@@ -333,6 +340,8 @@ def cmd_transfer(args):
             raise Conflict("local activation is pending; reconcile the launch before transfer")
         if row["state"] == "managed_handback_pending":
             raise Conflict("managed handback needs an approved handback-claim or handback-abort")
+        if row["state"] == "unowned":
+            raise Conflict("an unowned bootstrap project needs a new approved bootstrap")
         require_policy_holder(args.to, previous=row["holder"])
         require_no_pending_action(db, args.project)
         if args.h_from is not None and args.h_from != row["holder"]:
@@ -618,6 +627,8 @@ def quota_episode(db, project, source, now):
 def activation_attempt(row):
     attempt = dict(row)
     attempt["launch_name"] = "failover-" + row["id"][:23]
+    if "request_id" in attempt:
+        attempt["trigger"] = "bootstrap"
     return attempt
 
 
@@ -709,17 +720,85 @@ def cmd_activation_reserve(args):
 def cmd_activation_status(args):
     activation_scope(args)
     db = connect(args.project)
-    if args.attempt is None:
-        row = db.execute("SELECT * FROM activations WHERE project=? ORDER BY rowid DESC LIMIT 1",
-                         (args.project,)).fetchone()
-    else:
-        row = db.execute("SELECT * FROM activations WHERE project=? AND id=?",
-                         (args.project, args.attempt)).fetchone()
+    attempt_id = args.attempt
+    if attempt_id is None:
+        latest = db.execute("SELECT id, generation FROM activations WHERE project=? UNION ALL "
+                            "SELECT id, generation FROM local_bootstraps WHERE project=? ORDER BY generation DESC LIMIT 1",
+                            (args.project, args.project)).fetchone()
+        attempt_id = latest["id"] if latest is not None else None
+    row, _ = find_activation(db, args.project, attempt_id)
     print(json.dumps(activation_attempt(row) if row is not None else None))
     return EXIT_OK
 
 
-def activate_outcome(db, attempt, outcome, terminal, now):
+def find_activation(db, project, attempt_id):
+    for table in ("activations", "local_bootstraps"):
+        row = db.execute(f"SELECT * FROM {table} WHERE project=? AND id=?", (project, attempt_id)).fetchone()
+        if row is not None:
+            return row, table
+    return None, None
+
+
+def bootstrap_request(args):
+    activation_scope(args)
+    require_policy_transition("local_bootstrap")
+    if (not IDENTITY.fullmatch(args.request_id) or not LOCAL_HOLDER.fullmatch(args.local_holder) or
+            (args.holder is not None and not IDENTITY.fullmatch(args.holder)) or
+            not 0 <= args.generation <= 2**63 - 3 or not HANDOVER_REVISION.fullmatch(args.revision) or
+            not os.path.isabs(args.worktree) or os.path.normpath(args.worktree) != args.worktree):
+        raise Usage("bootstrap requires a valid approval ID, holder generation, canonical checkout and full Git HEAD")
+    lane, reason = choose_activation_lane(activation_object(args.lanes, "lanes"))
+    if args.profile not in ACTIVATION_PROFILES[args.backend]:
+        raise Usage("bootstrap requires an approved profile supported on the selected backend")
+    if lane is not None and (lane["backend"], lane["profile"]) != (args.backend, args.profile):
+        raise Usage("ready lane does not match the approved bootstrap backend and profile")
+    expected = {"previous_holder": args.holder, "previous_generation": args.generation,
+                "local_holder": args.local_holder, "worktree": args.worktree, "revision": args.revision,
+                "backend": args.backend, "profile": args.profile}
+    return expected, reason
+
+
+def cmd_bootstrap(args):
+    expected, reason = bootstrap_request(args)
+    reserve = args.cmd == "bootstrap-reserve"
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE" if reserve else "BEGIN")
+        prior = db.execute("SELECT * FROM local_bootstraps WHERE project=? AND request_id=?",
+                           (args.project, args.request_id)).fetchone()
+        if prior is not None:
+            if any(prior[key] != value for key, value in expected.items()):
+                raise Conflict("bootstrap approval ID is bound to another owner, checkout or lane")
+            decision = {"status": "already_attempted", "attempt": activation_attempt(prior)}
+        else:
+            owner = owner_row(db, args.project)
+            observed = (owner["holder"], owner["generation"], owner["state"]) if owner else (None, 0, "unowned")
+            owner_state = "active" if args.holder is not None else "unowned"
+            if observed != (args.holder, args.generation, owner_state):
+                raise Fenced("FENCED: bootstrap owner and generation do not match this approval")
+            require_no_pending_action(db, args.project)
+            if reason is not None:
+                decision = {"status": "queued", "reason": reason}
+            elif not reserve:
+                decision = {"status": "ready", "backend": args.backend, "profile": args.profile}
+            else:
+                attempt_id, now, generation = uuid.uuid4().hex, time.time(), args.generation + 1
+                db.execute("INSERT INTO local_bootstraps (id, project, request_id, previous_holder, previous_generation, "
+                           "local_holder, worktree, revision, backend, profile, generation, state, created, updated) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)",
+                           (attempt_id, args.project, args.request_id, *expected.values(), generation, now, now))
+                db.execute("INSERT INTO owner (project, holder, generation, state, pending_holder, updated) "
+                           "VALUES (?, ?, ?, 'activation_pending', ?, ?) ON CONFLICT(project) DO UPDATE SET "
+                           "generation=excluded.generation, state=excluded.state, pending_holder=excluded.pending_holder, "
+                           "updated=excluded.updated", (args.project, args.holder, generation, args.local_holder, now))
+                journal(db, args.project, "bootstrap_reserved", {"id": attempt_id, "request_id": args.request_id,
+                                                                  "generation": generation, "revision": args.revision})
+                attempt, _ = find_activation(db, args.project, attempt_id)
+                decision = {"status": "reserved", "attempt": activation_attempt(attempt)}
+    print(json.dumps(decision))
+    return EXIT_OK
+
+
+def activate_outcome(db, attempt, table, outcome, terminal, now):
     """Apply a trusted launch observation to the exact pending generation."""
     final = {"ready": "active", "absent": "rolled_back"}.get(outcome)
     if attempt["state"] not in ACTIVATION_PENDING:
@@ -731,14 +810,16 @@ def activate_outcome(db, attempt, outcome, terminal, now):
 
     project = attempt["project"]
     row = owner_row(db, project)
+    bootstrap = table == "local_bootstraps"
+    previous = attempt["previous_holder"] if bootstrap else attempt["cloud_holder"]
     if row is None or (row["holder"], row["pending_holder"], row["generation"], row["state"]) != (
-            attempt["cloud_holder"], attempt["local_holder"], attempt["generation"], "activation_pending"):
+            previous, attempt["local_holder"], attempt["generation"], "activation_pending"):
         raise Conflict("activation no longer owns the pending generation")
 
     reason = None
     if outcome == "unknown":
         reason = "launch_outcome_unknown"
-    elif outcome == "ready":
+    elif outcome == "ready" and not bootstrap:
         signal_id = quota_episode(db, project, attempt["source"], now)
         if signal_id != attempt["signal_id"]:
             reason = "quota_signal_changed"
@@ -750,16 +831,17 @@ def activate_outcome(db, attempt, outcome, terminal, now):
         terminal = terminal or attempt["terminal"]
     else:
         state = final
-        holder = attempt["local_holder"] if outcome == "ready" else attempt["cloud_holder"]
+        holder = attempt["local_holder"] if outcome == "ready" else previous
         generation = attempt["generation"] + (outcome == "absent")
-        db.execute("UPDATE owner SET holder=?, generation=?, state='active', pending_holder=NULL, updated=? "
-                   "WHERE project=?", (holder, generation, now, project))
+        owner_state = "active" if holder is not None else "unowned"
+        db.execute("UPDATE owner SET holder=?, generation=?, state=?, pending_holder=NULL, updated=? "
+                   "WHERE project=?", (holder, generation, owner_state, now, project))
     if (attempt["state"], attempt["terminal"], attempt["reason"]) != (state, terminal, reason):
-        db.execute("UPDATE activations SET state=?, terminal=?, reason=?, updated=? WHERE id=?",
+        db.execute(f"UPDATE {table} SET state=?, terminal=?, reason=?, updated=? WHERE id=?",
                    (state, terminal, reason, now, attempt["id"]))
-        journal(db, project, "activation_" + state,
+        journal(db, project, ("bootstrap_" if bootstrap else "activation_") + state,
                 {"id": attempt["id"], "generation": generation, "terminal": terminal, "reason": reason})
-    return db.execute("SELECT * FROM activations WHERE id=?", (attempt["id"],)).fetchone()
+    return db.execute(f"SELECT * FROM {table} WHERE id=?", (attempt["id"],)).fetchone()
 
 
 def cmd_activation_finalize(args):
@@ -775,17 +857,16 @@ def cmd_activation_finalize(args):
             (terminal is not None and (not isinstance(terminal, str) or not IDENTITY.fullmatch(terminal))) or
             (outcome == "ready" and terminal is None) or (outcome == "absent" and terminal is not None)):
         raise Usage("invalid activation receipt")
-    if outcome == "ready":
-        require_policy_transition("quota_activation")
     with connect(args.project) as db:
         db.execute("BEGIN IMMEDIATE")
-        attempt = db.execute("SELECT * FROM activations WHERE project=? AND id=?",
-                             (args.project, receipt["id"])).fetchone()
+        attempt, table = find_activation(db, args.project, receipt["id"])
         if attempt is None:
             raise NotFound("no such activation in this project")
+        if outcome == "ready":
+            require_policy_transition("local_bootstrap" if table == "local_bootstraps" else "quota_activation")
         if any(receipt[key] != attempt[key] for key in identity_keys):
             raise Conflict("launch receipt does not match the reserved project, generation and lane")
-        result = activation_attempt(activate_outcome(db, attempt, outcome, terminal, time.time()))
+        result = activation_attempt(activate_outcome(db, attempt, table, outcome, terminal, time.time()))
     print(json.dumps(result))
     return EXIT_OK
 
@@ -1327,6 +1408,19 @@ def main(argv=None):
     s.add_argument("--attempt", help="inspect this activation ID")
     s = sub.add_parser("activation-finalize", help="reconcile a trusted launch outcome")
     s.add_argument("--receipt", required=True, help="identity-bound JSON from the launcher or reconciler")
+    for command in ("bootstrap-plan", "bootstrap-reserve"):
+        s = sub.add_parser(command, help="inspect or reserve a proactive local supervisor bootstrap")
+        s.add_argument("--request-id", required=True, help="stable operator approval identity")
+        s.add_argument("--holder", help="expected current holder; omit for an unowned project")
+        s.add_argument("--generation", type=int, required=True, help="expected generation (0 for a fresh project)")
+        s.add_argument("--local-holder", required=True)
+        s.add_argument("--worktree", required=True)
+        s.add_argument("--revision", required=True)
+        s.add_argument("--backend", required=True, choices=tuple(ACTIVATION_PROFILES))
+        s.add_argument("--profile", required=True)
+        s.add_argument("--lanes", required=True, help="trusted runtime admission snapshot for the approved lane")
+        if command == "bootstrap-reserve":
+            s.add_argument("--approve", required=True, action="store_true", help="approve the pinned checkout and lane")
     s = sub.add_parser("handover-save", help="save a fenced checkpoint from JSON on stdin")
     s.add_argument("--holder", required=True)
     s.add_argument("--generation", type=int, required=True)
@@ -1374,6 +1468,7 @@ def main(argv=None):
                 "claim": cmd_claim, "journal": cmd_journal, "signal": cmd_signal, "signals": cmd_signals,
                 "quota-status": cmd_quota_status, "activation-plan": cmd_activation_plan,
                 "activation-reserve": cmd_activation_reserve, "activation-status": cmd_activation_status,
+                "bootstrap-plan": cmd_bootstrap, "bootstrap-reserve": cmd_bootstrap,
                 "activation-finalize": cmd_activation_finalize, "handover-save": cmd_handover_save,
                 "handover-read": cmd_handover_read, "handover-context": cmd_handover_read,
                 "handback-stage": cmd_managed_handback, "handback-claim": cmd_managed_handback,

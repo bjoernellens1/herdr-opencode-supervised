@@ -92,4 +92,17 @@ Explicit `cloud-only` accepts provider holder identities such as `codex:main` an
 
 An operator can reconcile an existing reserved launch after disabling new launches. The controller accepts verified absence or preserves uncertainty and fences new authority. It requires a policy that permits quota activation to accept a ready receipt. It can also abort an existing staged handback to restore the prior local holder at a new generation.
 
-Local-first and local-only policy resolution does not start a local supervisor for an unowned project. Native local bootstrap independent of a prior cloud quota episode needs a separately reviewed ownership and launch flow. The policies govern managed supervisor authority and do not start a watcher, model or fallback service. Direct native or unmanaged actions remain outside managed fencing.
+### Proactive local bootstrap
+
+An operator can explicitly start a supervisor in `local-first` or `local-only` mode without a cloud quota event. Approve an exact logical project, current owner generation, linked worktree, full Git HEAD, local holder and qualified lane. Omit `--holder` for an unowned project. Use the current owner and generation when replacing an active supervisor. `--generation 0` is for a project that has never been initialized.
+
+```bash
+HOS_SUPERVISOR_POLICY=local-only scripts/hos-activate --project my-project bootstrap \
+  --request-id reviewed-local-start-1 --generation 0 --local-holder local-qwen4 \
+  --worktree /absolute/path/to/linked-worktree --revision FULL_GIT_HEAD \
+  --backend gpu --profile q8 --approve
+```
+
+The operator approval ID binds that owner generation, checkout, revision and lane. Repeating it cannot create a second candidate. HOS checks the approved checkout and qualification before reserving, and only grants ownership after verifying the exact Herdr terminal, its registered local assignment, its admitted lease and OpenCode's native readiness. A different checkout HEAD prevents readiness. A lost or ambiguous response remains fenced until reconciled with `hos-activate --project my-project reconcile --attempt ID`. Verified absence rolls back at a higher generation. For a fresh project that never became active, use that new unowned generation and a fresh approval ID to retry.
+
+The quota-linked managed cloud handback applies to quota-triggered activations. A proactively bootstrapped local-first supervisor has no synthetic cloud recovery record. Cloud escalation for that origin needs its own approved handover path. No watcher or restart service is enabled by configuring a mode. Direct native or unmanaged actions remain outside managed fencing.

@@ -47,6 +47,7 @@ class NativeActivation(SupBase):
         self.wrong_record = False
         self.app = "opencode"
         self.core = "fixture-core"
+        self.bootstrap_revision = "a" * 40
         self.agent_lock = self.root / "agent-gpu.lock"
         self.fd = self.agent_lock.open("wb")
         self.addCleanup(self.fd.close)
@@ -55,6 +56,7 @@ class NativeActivation(SupBase):
             Busy=FakeBusy, STATE=self.root, NPU_PROFILES={"quality": "qwen"},
             host_env=lambda: {"HOS_FAILOVER_GPU_QUALIFIED": self.gpu_flag}, gpu_quantization=lambda _env: "q8",
             check_worktree=lambda _root: self.root, worktree_lock=lambda _locks, _root: None,
+            git=lambda _root, *_args: self.bootstrap_revision,
             preempt_requested=lambda _backend: self.blocked,
             lease_status=lambda name: "held" if name == "agent-gpu" and self.lock_held else "free",
             port_open=lambda _backend: False, check_memory=lambda _profile, _env: None,
@@ -100,7 +102,8 @@ class NativeActivation(SupBase):
                               "reported": True, "status": {"app": self.app, "state": "idle"}}
             record = {"name": name, "role": "local-supervisor", "worktree": str(self.root),
                       "interactive": True, "state": "running", "pid": 129, "start": "7", "backend": "gpu",
-                      "supervisor": {"project": self.project, "holder": "local-supervisor", "generation": 2,
+                      "supervisor": {"project": self.project, "holder": "local-supervisor",
+                                     "generation": int(variables["HOS_SUPERVISOR_GEN"]),
                                      "attempt": label, "profile": "q8", "terminal": "t8" if self.wrong_record else "t9"}}
             self.record.write_text(json.dumps(record))
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -133,6 +136,35 @@ class NativeActivation(SupBase):
     def start(self):
         return self.command("launch", "--source", "codex", "--cloud-holder", "codex:main", "--generation", "1",
                             "--local-holder", "local-supervisor", "--worktree", str(self.root))
+
+    def bootstrap(self):
+        return self.command("bootstrap", "--request-id", "operator-approved", "--generation", "0",
+                            "--local-holder", "local-supervisor", "--worktree", str(self.root), "--revision", "a" * 40,
+                            "--backend", "gpu", "--profile", "q8", "--approve")
+
+    def test_proactive_local_launch_reuses_native_ready_or_reconciliation(self):
+        self.project = "fresh-local"
+        self.env["HOS_SUPERVISOR_POLICY"] = "local-only"
+        self.app = "hos"
+        attempt = self.bootstrap()
+        self.assertEqual((attempt["trigger"], attempt["state"]), ("bootstrap", "needs_reconciliation"))
+        self.assertEqual(self.call("signals"), [])
+        self.assertEqual(self.bootstrap()["status"], "already_attempted")
+        self.candidate["status"]["app"] = "opencode"
+        self.bootstrap_revision = "b" * 40
+        self.assertEqual(self.command("reconcile", "--attempt", attempt["id"])["state"], "needs_reconciliation")
+        self.bootstrap_revision = "a" * 40
+        self.assertEqual(self.command("reconcile", "--attempt", attempt["id"])["state"], "active")
+        self.assertEqual(self.call("owner")["holder"], "local-supervisor")
+        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+
+    def test_proactive_local_launch_queues_unqualified_lane_without_grant(self):
+        self.project = "fresh-unqualified"
+        self.env["HOS_SUPERVISOR_POLICY"] = "local-first"
+        self.gpu_flag = "0"
+        self.assertEqual(self.bootstrap(), {"status": "queued", "reason": "no_compatible_lane"})
+        self.assertIsNone(self.call("activation-status"))
+        self.assertEqual(self.calls, [])
 
     def test_native_ready_and_ordinary_slot_grant_once(self):
         result = self.start()

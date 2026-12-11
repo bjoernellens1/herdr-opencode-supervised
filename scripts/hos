@@ -1294,6 +1294,7 @@ def local_supervisor_reservation(args, backend, profile, name, root):
     if Path(git(root, "rev-parse", "--show-toplevel")) != root:
         raise ValueError("Local supervisor requires the assigned Git checkout root")
     controller = Path(__file__).resolve().with_name("hos-supervisor")
+    configured = None
     if policy:
         resolved = sp.run([sys.executable, str(controller), "--project", project, "policy"],
                           capture_output=True, text=True, timeout=5, check=False)
@@ -1301,9 +1302,10 @@ def local_supervisor_reservation(args, backend, profile, name, root):
             configured = json.loads(resolved.stdout) if resolved.returncode == 0 else None
         except (ValueError, RecursionError):
             configured = None
-        if not isinstance(configured, dict) or configured.get("policy") != policy or configured.get("quota_activation") is not True:
-            raise RuntimeError("The pinned supervisor policy does not permit quota activation")
-    response = sp.run([sys.executable, str(controller), "--project", project, "activation-status"],
+        if (not isinstance(configured, dict) or configured.get("policy") != policy or
+                not any(configured.get(key) is True for key in ("quota_activation", "local_bootstrap"))):
+            raise RuntimeError("The pinned supervisor policy does not permit local activation")
+    response = sp.run([sys.executable, str(controller), "--project", project, "activation-status", "--attempt", activation],
                       capture_output=True, text=True, timeout=5, check=False)
     if response.returncode != 0:
         raise RuntimeError("Unable to verify the local supervisor reservation")
@@ -1316,6 +1318,13 @@ def local_supervisor_reservation(args, backend, profile, name, root):
     if (not isinstance(attempt, dict) or type(attempt.get("generation")) is not int or
             any(attempt.get(key) != value for key, value in expected.items())):
         raise RuntimeError("Local supervisor launch does not match the reserved project, generation and lane")
+    if attempt.get("trigger") == "bootstrap":
+        if configured is None or configured.get("local_bootstrap") is not True:
+            raise RuntimeError("The pinned supervisor policy does not permit local bootstrap")
+        if attempt.get("worktree") != str(root) or attempt.get("revision") != git(root, "rev-parse", "--verify", "HEAD"):
+            raise RuntimeError("Local supervisor bootstrap does not match the approved checkout and Git HEAD")
+    elif configured is not None and configured.get("quota_activation") is not True:
+        raise RuntimeError("The pinned supervisor policy does not permit quota activation")
     return {"project": project, "holder": holder, "generation": int(generation),
             "attempt": activation, "profile": profile, "terminal": terminal}
 

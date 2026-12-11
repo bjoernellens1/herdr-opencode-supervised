@@ -92,7 +92,7 @@ class Agent(unittest.TestCase):
                 seen = self.run_agent(role="local-supervisor", name=name, backend=backend)
             synthetic_status.assert_not_called()
             controller.assert_called_once()
-            self.assertEqual(controller.call_args.args[0][2:], ["--project", "hos", "activation-status"])
+            self.assertEqual(controller.call_args.args[0][2:], ["--project", "hos", "activation-status", "--attempt", activation])
             launch_env = seen["kw"]["env"]
             self.assertEqual(launch_env["HOS_MCP_LOCAL_SUPERVISOR"], "1")
             self.assertEqual(seen["agents"]["supervisor"], {**holder, "profile": profile})
@@ -134,7 +134,29 @@ class Agent(unittest.TestCase):
             with patch.object(hos.sp, "run", side_effect=[allowed, found]) as controller:
                 pin = hos.local_supervisor_reservation(args, "gpu", "q8", args.name, Path(self.tmp.name))
             self.assertEqual(pin["attempt"], activation)
-            self.assertEqual([call.args[0][-1] for call in controller.call_args_list], ["policy", "activation-status"])
+            self.assertEqual([call.args[0][4] for call in controller.call_args_list], ["policy", "activation-status"])
+
+    def test_proactive_local_bootstrap_checks_checkout_and_policy_before_start(self):
+        activation = "0123456789abcdef0123456789abcdef"
+        env = {"HOS_SUPERVISOR_PROJECT": "hos", "HOS_SUPERVISOR_ID": "local-qwen4", "HOS_SUPERVISOR_GEN": "1",
+               "HOS_SUPERVISOR_ACTIVATION_ID": activation, "HC_TERMINAL_ID": "t7", "HOS_SUPERVISOR_POLICY": "local-only"}
+        args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role="local-supervisor", name="failover-test",
+                                  npu_profile=None, opencode=None)
+        path, revision = Path(self.tmp.name), "a" * 40
+        attempt = {"id": activation, "project": "hos", "local_holder": "local-qwen4", "generation": 1,
+                   "state": "reserved", "profile": "q8", "backend": "gpu", "launch_name": args.name,
+                   "trigger": "bootstrap", "worktree": str(path), "revision": revision}
+        policy = SimpleNamespace(returncode=0, stdout=json.dumps({"policy": "local-only", "local_bootstrap": True}))
+        reply = SimpleNamespace(returncode=0, stdout=json.dumps(attempt))
+        for head in (revision, "b" * 40):
+            with self.subTest(head=head), patch.dict(os.environ, env, clear=True), \
+                 patch.object(hos.sp, "run", side_effect=[policy, reply]), \
+                 patch.object(hos, "git", side_effect=[str(path), head]):
+                if head == revision:
+                    self.assertEqual(hos.local_supervisor_reservation(args, "gpu", "q8", args.name, path)["attempt"], activation)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "approved checkout and Git HEAD"):
+                        hos.local_supervisor_reservation(args, "gpu", "q8", args.name, path)
 
     def test_local_supervisor_rejects_wrong_reservation(self):
         activation = "0123456789abcdef0123456789abcdef"

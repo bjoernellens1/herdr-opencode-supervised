@@ -20,6 +20,7 @@ IDENTITY = ("id", "project", "generation", "local_holder", "backend", "profile")
 ATTEMPT_ID = re.compile(r"[a-f0-9]{32}")
 PROJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 TERMINAL = re.compile(r"t[0-9a-z]+")
+REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 LABEL = "hos-activation"
 
 
@@ -248,6 +249,8 @@ def observe(hos, attempt, intent):
             or row.get("reported") is not True or type(pid) is not int or pid < 1
             or rec is None or rec.get("state") != "running" or not running_pid(hos, rec)):
         return "unknown", address
+    if attempt.get("trigger") == "bootstrap" and not checkout_matches(hos, intent["root"], attempt["revision"]):
+        return "unknown", address
     env, lanes = qualified_lanes(hos)
     if (lanes.get(attempt["backend"]) != attempt["profile"]
             or lane_state(hos, attempt["backend"], attempt["profile"], env, agent_pid=pid) != "ready"):
@@ -264,6 +267,9 @@ def finalize(attempt, outcome, address=None):
 def reconcile(hos, attempt, intent, wait, *, cancel=False):
     if not isinstance(intent, dict) or any(intent.get(key) != attempt[key] for key in IDENTITY):
         raise RuntimeError("launch intent does not match the reserved project and generation")
+    if attempt.get("trigger") == "bootstrap" and (intent.get("root"), intent.get("revision")) != (
+            attempt["worktree"], attempt["revision"]):
+        raise RuntimeError("bootstrap intent does not match the reserved checkout and revision")
     if attempt["state"] not in PENDING:
         return attempt
     if cancel and intent["phase"] == "submitted":
@@ -290,34 +296,54 @@ def reconcile(hos, attempt, intent, wait, *, cancel=False):
     return finalize(attempt, outcome, address)
 
 
+def checkout_matches(hos, root, revision):
+    return str(hos.check_worktree(root)) == root and hos.git(root, "rev-parse", "--verify", "HEAD") == revision
+
+
 def activate(args, hos, directory):
     root = str(hos.check_worktree(args.worktree))
     env, profiles = qualified_lanes(hos)
+    bootstrap = args.command == "bootstrap"
+    if bootstrap:
+        if not checkout_matches(hos, root, args.revision):
+            raise RuntimeError("bootstrap requires the operator-approved full Git HEAD in a linked worktree")
+        profiles = {args.backend: args.profile} if profiles.get(args.backend) == args.profile else {}
     states = {backend: {"profile": profile, "qualified": True, "state": lane_state(hos, backend, profile, env)}
               for backend, profile in profiles.items()}
     if not worktree_available(hos, root):
         for lane in states.values():
             lane["state"] = "busy"
-    request = ("--source", args.source, "--cloud-holder", args.cloud_holder, "--local-holder", args.local_holder,
-               "--generation", str(args.generation), "--lanes", json.dumps(states))
-    plan = controller(args.project, "activation-plan", *request)
+    common = ("--local-holder", args.local_holder, "--generation", str(args.generation), "--lanes", json.dumps(states))
+    if bootstrap:
+        kind = "bootstrap"
+        request = (*common, "--request-id", args.request_id, "--worktree", root, "--revision", args.revision,
+                   "--backend", args.backend, "--profile", args.profile,
+                   *(("--holder", args.holder) if args.holder else ()))
+    else:
+        kind = "activation"
+        request = (*common, "--source", args.source, "--cloud-holder", args.cloud_holder)
+    plan = controller(args.project, kind + "-plan", *request)
     if plan["status"] != "ready":
         return plan
     core = core_id()
     terminals()  # Confirm a reachable, parseable native inventory before fencing.
-    result = controller(args.project, "activation-reserve", *request, "--signal-id", str(plan["signal_id"]))
+    approval = ("--approve",) if bootstrap else ("--signal-id", str(plan["signal_id"]))
+    result = controller(args.project, kind + "-reserve", *request, *approval)
     if result["status"] != "reserved":
         return result
     attempt = result["attempt"]
     path = directory / (attempt["id"] + ".json")
     intent = {key: attempt[key] for key in IDENTITY}
     intent.update(core=core, root=root, argv=launch_argv(attempt, root, args.policy), phase="prepared", terminal=None)
+    if bootstrap:
+        intent["revision"] = args.revision
     save_intent(path, intent)
     env, profiles = qualified_lanes(hos)
     backend, profile = attempt["backend"], attempt["profile"]
     collision = candidate_addresses(attempt)
     if (core_id() != core or profiles.get(backend) != profile or lane_state(hos, backend, profile, env) != "ready"
-            or not worktree_available(hos, root) or collision):
+            or not worktree_available(hos, root) or collision or
+            (bootstrap and not checkout_matches(hos, root, args.revision))):
         return reconcile(hos, attempt, intent, 0)
     intent["phase"] = "submitted"
     save_intent(path, intent)
@@ -351,10 +377,20 @@ def main(argv=None):
     start.add_argument("--generation", type=int, required=True)
     start.add_argument("--local-holder", required=True)
     start.add_argument("--worktree", required=True)
+    local = sub.add_parser("bootstrap", help="start one approved proactive local supervisor")
+    local.add_argument("--request-id", required=True)
+    local.add_argument("--holder", help="expected current holder; omit for an unowned project")
+    local.add_argument("--generation", type=int, required=True, help="expected generation (0 for a fresh project)")
+    local.add_argument("--local-holder", required=True)
+    local.add_argument("--worktree", required=True)
+    local.add_argument("--revision", required=True, help="operator-approved full Git HEAD")
+    local.add_argument("--backend", choices=("gpu", "npu"), required=True)
+    local.add_argument("--profile", required=True)
+    local.add_argument("--approve", action="store_true", required=True)
     recovery = sub.add_parser("reconcile", help="observe an existing attempt without launching a second terminal")
     recovery.add_argument("--attempt", required=True)
     recovery.add_argument("--cancel", action="store_true", help="stop only this attempt's verified native terminal")
-    for command in (start, recovery):
+    for command in (start, recovery, local):
         command.add_argument("--wait", type=int, default=20, help="readiness polling interval limit in seconds (0..60)")
     args = parser.parse_args(argv)
     if not PROJECT.fullmatch(args.project) or args.project == "default":
@@ -363,11 +399,14 @@ def main(argv=None):
         parser.error("--wait must be in 0..60")
     if args.command == "reconcile" and not ATTEMPT_ID.fullmatch(args.attempt):
         parser.error("invalid activation attempt ID")
+    if args.command == "bootstrap" and not REVISION.fullmatch(args.revision):
+        parser.error("bootstrap requires a full lowercase Git HEAD")
     try:
-        if args.command == "launch":
+        if args.command in ("launch", "bootstrap"):
             args.policy = controller(args.project, "policy")
-            if not isinstance(args.policy, dict) or args.policy.get("quota_activation") is not True:
-                parser.error("effective supervisor policy prohibits quota activation")
+            feature = "local_bootstrap" if args.command == "bootstrap" else "quota_activation"
+            if not isinstance(args.policy, dict) or args.policy.get(feature) is not True:
+                parser.error("effective supervisor policy prohibits " + feature.replace("_", " "))
         hos = load_hos()
         directory = launch_dir()
         lock = directory / (hashlib.sha256(args.project.encode()).hexdigest() + ".lock")
@@ -377,7 +416,7 @@ def main(argv=None):
             except BlockingIOError:
                 print(json.dumps({"status": "idle", "reason": "launcher_busy"}))
                 return 0
-            if args.command == "launch":
+            if args.command in ("launch", "bootstrap"):
                 result = activate(args, hos, directory)
             else:
                 attempt = controller(args.project, "activation-status", "--attempt", args.attempt)

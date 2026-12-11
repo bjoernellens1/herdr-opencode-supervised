@@ -356,6 +356,21 @@ stay fenced. The gateway records zero inference requests. This verifies the cont
 and native terminal behavior with a synthetic cloud identity. Live cloud authentication,
 automatic session resume and a second exhaustion episode remain separate checks.
 
+Run the matching test with a worker still active in a separate linked worktree.
+
+```bash
+python3 -B tests/fixtures/private_hos_running_worker_handback.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+The scripted interactive worker starts using the real scoped `hos_spawn` path.
+Staging refuses while the native dispatch receipt is reserved. Once the receipt
+is applied, the same native worker survives staging, the approved generation-3
+claim and the old supervisor's terminal exit. Generation 3 submits one approved
+message and durably acknowledges both the generation-2 and generation-3 worker
+reports. The checkout stays at the approved revision. This test exercises
+interactive native workers with a synthetic cloud identity and no inference.
+
 ### Escalation after a proactive local-first bootstrap
 
 For a verified proactive bootstrap, stage with `--cloud-holder` instead of `--recovery-signal`.

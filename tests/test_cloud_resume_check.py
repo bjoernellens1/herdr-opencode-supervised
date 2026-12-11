@@ -13,6 +13,7 @@ class CloudResumeCheck(SupBase):
     local = "fixture-local"
     session = "550e8400-e29b-41d4-a716-446655440000"
     other_session = "550e8400-e29b-41d4-a716-446655440001"
+    nonce = "0123456789abcdef0123456789abcdef"
 
     def setUp(self):
         super().setUp()
@@ -41,9 +42,9 @@ class CloudResumeCheck(SupBase):
              "-c", "user.email=fixture@example.invalid", *args], env=self.env, text=True, timeout=5,
         ).strip()
 
-    def call(self, *args, data=None, expect=0):
+    def call(self, *args, data=None, raw=None, expect=0):
         result = subprocess.run([sys.executable, str(SUP), "--project", self.project, *args],
-                                input=json.dumps(data) if data is not None else None,
+                                input=json.dumps(data) if data is not None else raw,
                                 env=self.env, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, expect, result.stderr)
         if expect:
@@ -101,9 +102,25 @@ class CloudResumeCheck(SupBase):
         self.handback("handback-stage")
 
     def check(self, generation=3, sequence=2, *, attempt=None, expect=0, approve=True):
-        return self.call("cloud-session-resume-check", "--holder", self.cloud, "--source", self.provider,
-                         "--attempt", attempt or self.attempt, "--generation", str(generation),
-                         "--expect-sequence", str(sequence), *(("--approve",) if approve else ()), expect=expect)
+        return self.call("cloud-session-resume-check", *self.resume_flags(generation, sequence, attempt=attempt,
+                                                                         approve=approve), expect=expect)
+
+    def resume_flags(self, generation=3, sequence=2, *, holder=None, attempt=None, approve=True):
+        return ("--holder", holder or self.cloud, "--source", self.provider, "--attempt", attempt or self.attempt,
+                "--generation", str(generation), "--expect-sequence", str(sequence), *(("--approve",) if approve else ()))
+
+    def event(self, **changes):
+        return dict({"session_id": self.session, "hook_event_name": "SessionStart", "source": "resume",
+                     "cwd": str(self.worktree), "transcript_path": str(self.transcript)}, **changes)
+
+    def attest(self, *, generation=3, sequence=2, holder=None, nonce=None, event=None, raw=None, expect=0, approve=True):
+        data = (self.event() if event is None else event) if raw is None else None
+        out = self.call("cloud-session-resume-attest", *self.resume_flags(generation, sequence, holder=holder,
+                                                                         approve=approve), "--nonce",
+                        self.nonce if nonce is None else nonce, data=data, raw=raw, expect=expect)
+        self.assertNotIn(str(self.transcript), str(out))
+        self.assertNotIn("Private transcript body", str(out))
+        return out
 
     def test_exact_claimed_claude_session_is_read_only(self):
         self.activate("claude")
@@ -183,3 +200,67 @@ class CloudResumeCheck(SupBase):
         foreign.write_text("Another transcript")
         self.transcript.symlink_to(foreign)
         self.assertIn("transcript is unavailable", self.check(expect=4))
+
+    def test_exact_native_resume_event_returns_only_check_metadata_and_nonce(self):
+        self.activate()
+        self.stage()
+        self.attest(expect=3)
+        self.handback("handback-claim")
+        self.attest(approve=False, expect=2)
+        self.attest(holder="claude:other", expect=3)
+        self.attest(generation=2, expect=2)
+        self.attest(generation=4, expect=3)
+        self.attest(sequence=1, expect=3)
+        db = self.state / "supervisor.db"
+        before = db.read_bytes()
+        expected = dict(self.check(), nonce=self.nonce)
+        self.assertEqual(self.attest(event=self.event(model="scripted-native-model", permission_mode="default")), expected)
+        self.assertEqual(db.read_bytes(), before)
+        self.call("transfer", "--to", self.local)
+        self.attest(expect=3)
+
+    def test_event_cannot_attest_a_different_existing_native_session_or_path(self):
+        self.activate()
+        self.stage()
+        self.handback("handback-claim")
+        different = self.provider_root / f"{self.other_session}.jsonl"
+        different.write_text("Another existing native session")
+        alias = self.state.parent / "checkout-link"
+        alias.symlink_to(self.worktree, target_is_directory=True)
+        cases = (
+            self.event(session_id=self.other_session, transcript_path=str(different)),
+            self.event(transcript_path=str(different)),
+            self.event(transcript_path=str(self.transcript.parent) + "/./" + self.transcript.name),
+            self.event(transcript_path=None),
+            self.event(cwd=str(alias)),
+        )
+        for event in cases:
+            with self.subTest(event=event):
+                self.assertIn("does not match the enrolled session", self.attest(event=event, expect=4))
+        self.save(self.cloud, 3, 2)
+        self.assertIn("no longer current", self.attest(expect=4))
+
+    def test_non_resume_child_oversized_and_malformed_events_are_refused(self):
+        self.activate()
+        self.stage()
+        self.handback("handback-claim")
+        for changes in ({"source": "startup"}, {"source": "fork"}, {"hook_event_name": "SessionEnd"},
+                        {"agent_id": "child"}, {"is_sidechain": True}, {"session_id": "invalid"}):
+            with self.subTest(changes=changes):
+                self.attest(event=self.event(**changes), expect=2)
+        event = self.event()
+        del event["transcript_path"]
+        self.attest(event=event, expect=2)
+        self.attest(raw='{"session_id":"x","session_id":"y"}', expect=2)
+        self.attest(raw=" " * (16 * 1024 + 1), expect=2)
+
+    def test_nonce_and_provider_scope_are_explicit(self):
+        self.activate()
+        self.stage()
+        self.handback("handback-claim")
+        for nonce in ("", "f" * 31, "f" * 33, "F" * 32, "z" * 32):
+            with self.subTest(nonce=nonce):
+                self.assertIn("32 lowercase hexadecimal", self.attest(nonce=nonce, expect=2))
+        self.call("cloud-session-resume-attest", *self.resume_flags(), data=self.event(), expect=2)
+        self.provider = "codex"
+        self.attest(expect=2)

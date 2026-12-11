@@ -16,6 +16,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -35,6 +36,7 @@ RESUME_TEXT = "Resume the approved checkpoint and acknowledge the pending fixtur
 RESUME_REPLY = "Approved native continuation recorded."
 RESUME_REPORT = "fixture-native-pending-report"
 RESUME_BODY = "The local reviewer left this exact pending evidence."
+RESUME_FENCED_REPLY = "The private HOS tools refused this session."
 
 
 def require(condition, message):
@@ -130,27 +132,43 @@ class FixtureResumeMessages(FixtureMessages):
         tools = [("hos_handover", {"verify": True}), ("hos_inbox", {"unacked": True}),
                  ("hos_ack", {"id": RESUME_REPORT})]
         step = self.server.step
+        fenced = self.server.expect_fenced
+        artifact = self.server.resume_artifact
+        if artifact is not None:
+            require(artifact.exists() == (not fenced), "native resume hook published the wrong launch receipt state")
+            advertised = {tool["name"] for tool in payload["tools"] if tool["name"].startswith("mcp__hos__")}
+            require(advertised == {f"mcp__hos__{name}" for name, _ in tools}, "resume exposed unexpected HOS tools")
         if step:
             matching = [part for row in transcript for part in row.get("content", [])
                         if isinstance(part, dict) and part.get("type") == "tool_result"
                         and part.get("tool_use_id") == f"toolu_fixture_{step}"]
             require(len(matching) == 1, f"step {step} tool result count: {len(matching)}")
             result = matching[0]
-            require(not result.get("is_error"), "native resume tool failed")
-            outputs = [block["text"].strip() for block in result["content"] if block.get("type") == "text"]
-            payloads = [text for text in outputs if text.startswith(("{", "["))]
-            require(len(payloads) == 1, f"step {step} should carry one JSON tool receipt")
-            evidence = json.loads(payloads[0])
-            if step == 1:
-                require(evidence["verification"] == {"plan": {"status": "verified"}, "evidence": {}}
-                        and evidence["handover"]["checkpoint"] == self.server.checkpoint
-                        and evidence["owner"]["generation"] == 3, "native resume received a different checkpoint")
-            elif step == 2:
-                report, = evidence
-                require(report["id"] == RESUME_REPORT and report["body"] == RESUME_BODY
-                        and report["generation"] == 2, "native resume received a different report")
+            content = result["content"]
+            outputs = ([content.strip()] if isinstance(content, str)
+                       else [block["text"].strip() for block in content if block.get("type") == "text"])
+            if fenced:
+                # Claude appends its own token accounting to an MCP error on the wire.
+                output = re.sub(r"\s*<system-reminder>\s*<total_tokens>\d+ tokens left</total_tokens>"
+                                r"\s*</system-reminder>\s*$", "", outputs[0]) if len(outputs) == 1 else ""
+                require(result.get("is_error")
+                        and output == "FENCED: Claude resume lacks a valid attestation for this launch",
+                        f"wrong native session was not fenced at tool {tools[step - 1][0]}")
             else:
-                require(evidence == {"id": RESUME_REPORT, "acked": True}, "native resume did not acknowledge")
+                require(not result.get("is_error"), "native resume tool failed")
+                payloads = [text for text in outputs if text.startswith(("{", "["))]
+                require(len(payloads) == 1, f"step {step} should carry one JSON tool receipt")
+                evidence = json.loads(payloads[0])
+                if step == 1:
+                    require(evidence["verification"] == {"plan": {"status": "verified"}, "evidence": {}}
+                            and evidence["handover"]["checkpoint"] == self.server.checkpoint
+                            and evidence["owner"]["generation"] == 3, "native resume received a different checkpoint")
+                elif step == 2:
+                    report, = evidence
+                    require(report["id"] == RESUME_REPORT and report["body"] == RESUME_BODY
+                            and report["generation"] == 2, "native resume received a different report")
+                else:
+                    require(evidence == {"id": RESUME_REPORT, "acked": True}, "native resume did not acknowledge")
         if step < len(tools):
             tool, arguments = tools[step]
             name, = [row["name"] for row in payload["tools"] if row["name"] == f"mcp__hos__{tool}"]
@@ -159,7 +177,7 @@ class FixtureResumeMessages(FixtureMessages):
             reason = "tool_use"
         else:
             block = {"type": "text", "text": ""}
-            delta = {"type": "text_delta", "text": RESUME_REPLY}
+            delta = {"type": "text_delta", "text": RESUME_FENCED_REPLY if fenced else RESUME_REPLY}
             reason = "end_turn"
         message = {"id": f"msg_resume_{step}", "type": "message", "role": "assistant", "model": MODEL,
                    "content": [], "stop_reason": None, "stop_sequence": None,
@@ -396,7 +414,7 @@ def probe(outside_netns):
             "changed_checkpoint_revision_rejected": True, "scripted_loopback_responses": provider.requests}
 
 
-def probe_handback_resume(outside_netns):
+def probe_handback_resume(outside_netns, *, attested=False):
     require_private_runtime(outside_netns)
     home, repo = Path.home(), Path("/scratch/resume-checkout")
     home.mkdir()
@@ -431,9 +449,54 @@ def probe_handback_resume(outside_netns):
     revision = git("rev-parse", "HEAD")
     session = str(uuid.uuid4())
     supervisor("init", "--holder", cloud)
+    checkpoint = {
+        "repository": "fixture/hos", "revision": revision,
+        "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(plan).hexdigest()},
+        "tasks": [{"id": "native-resume", "title": "Review pending report", "state": "active",
+                   "acceptance": ["Read the verified checkpoint and acknowledge the exact report."]}],
+        "assignments": [{"name": "cloud-reviewer", "task": "native-resume", "source": "claude", "session": None}],
+        "pending_decisions": [], "evidence": [],
+    }
+
+    def private_manifest(name, contents):
+        private_dir = Path("/scratch", name)
+        private_dir.mkdir(mode=0o700)
+        manifest = private_dir / "launch.json"
+        with os.fdopen(os.open(manifest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+            json.dump(contents, stream)
+        return manifest
+
+    def launch_settings(manifest, *, resume=False):
+        kind = ("--resume-manifest", "--claude-resume-settings") if resume else ("--manifest", "--claude-settings")
+        return ("--settings", run(sys.executable, "-I", "-B", str(SCRIPTS / "hos-cloud-session-hook"), kind[0],
+                                  str(manifest), kind[1]))
+
+    def original_enrollment():
+        return supervisor("cloud-session-enroll", "--holder", cloud, "--generation", "1", "--source", "claude",
+                          "--expect-sequence", "1", "--task", "native-resume", "--assignment", "cloud-reviewer",
+                          "--repo", str(repo), "--worktree", str(repo), "--provider-root", str(provider_root), "--approve")
+
+    initial_settings = ()
+    previous_sequence = 0
+    if attested:
+        supervisor("handover-save", "--holder", cloud, "--generation", "1", "--expect-sequence", "0",
+                   data=json.dumps(checkpoint))
+        previous_sequence = 1
+        provider_root = home / ".claude" / "projects" / "-scratch-resume-checkout"
+        provider_root.mkdir(parents=True)
+        original = original_enrollment()
+        evidence = Path("/scratch/initial-evidence")
+        evidence.mkdir(mode=0o700)
+        manifest = private_manifest("initial-launch", {
+            "project": project, "holder": cloud, "provider": "claude", "generation": 1,
+            "state_dir": env["HOS_SUPERVISOR_STATE_DIR"], "worktree": str(repo), "evidence_root": str(evidence),
+            "enrollment": original["id"],
+        })
+        initial_settings = launch_settings(manifest)
     with contextlib.ExitStack() as stack:
         provider = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), FixtureResumeMessages))
         provider.phase, provider.requests, provider.step, provider.error = "initial", 0, 0, None
+        provider.expect_fenced, provider.resume_artifact = False, None
         thread = threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
         thread.start()
         stack.callback(thread.join, 2)
@@ -444,11 +507,22 @@ def probe_handback_resume(outside_netns):
         claude = ("/claude", "-p", "--model", MODEL, "--output-format", "json", "--tools", "",
                   "--strict-mcp-config", "--setting-sources", "user")
         initial = json.loads(run(*claude, "--mcp-config", '{"mcpServers":{}}', "--session-id", session,
-                                 USER_TEXT, command_env=claude_env))
+                                 *initial_settings, USER_TEXT, command_env=claude_env))
         require(initial.get("result") == ASSISTANT_TEXT and initial.get("session_id") == session
                 and provider.requests == 1, "initial native session did not persist its single scripted turn")
         transcript, = (home / ".claude" / "projects").glob(f"*/{session}.jsonl")
         original_inode = transcript.stat().st_ino
+        if attested:
+            require(original_enrollment() == {"id": original["id"], "generation": 1, "sequence": 1,
+                                              "session": session, "path_bound": True}
+                    and transcript.parent == provider_root, "native startup did not bind the exact original enrollment")
+            wrong_session = str(uuid.uuid4())
+            wrong_initial = json.loads(run(*claude, "--mcp-config", '{"mcpServers":{}}', "--session-id", wrong_session,
+                                           USER_TEXT, command_env=claude_env))
+            wrong_transcript = provider_root / f"{wrong_session}.jsonl"
+            require(wrong_initial.get("result") == ASSISTANT_TEXT and wrong_initial.get("session_id") == wrong_session
+                    and wrong_transcript.is_file() and provider.requests == 2,
+                    "second native session did not persist its single scripted turn")
 
         exhausted = supervisor("signal", "--source", "claude", "--kind", "quota_exhausted",
                                "--dedupe", "fixture-exhaustion")
@@ -460,17 +534,10 @@ def probe_handback_resume(outside_netns):
         receipt = {key: activation[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
         supervisor("activation-finalize", "--receipt",
                    json.dumps(dict(receipt, outcome="ready", terminal="fixture-local-terminal")))
-        checkpoint = {
-            "repository": "fixture/hos", "revision": revision,
-            "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(plan).hexdigest()},
-            "tasks": [{"id": "native-resume", "title": "Review pending report", "state": "active",
-                       "acceptance": ["Read the verified checkpoint and acknowledge the exact report."]}],
-            "assignments": [{"name": "cloud-reviewer", "task": "native-resume", "source": "claude", "session": session}],
-            "pending_decisions": [], "evidence": [],
-        }
+        checkpoint["assignments"][0]["session"] = session
         provider.checkpoint = checkpoint
-        saved = supervisor("handover-save", "--holder", local, "--generation", "2", "--expect-sequence", "0",
-                           data=json.dumps(checkpoint))
+        saved = supervisor("handover-save", "--holder", local, "--generation", "2", "--expect-sequence",
+                           str(previous_sequence), data=json.dumps(checkpoint))
         supervisor("report", "--worker", "local-reviewer", "--id", RESUME_REPORT, "--text", RESUME_BODY)
         recovery = supervisor("signal", "--source", "claude", "--kind", "quota_recovered", "--dedupe", "fixture-recovery",
                               "--expect-exhausted", str(exhausted["id"]))
@@ -484,33 +551,78 @@ def probe_handback_resume(outside_netns):
         require(claimed["owner"]["holder"] == cloud and claimed["owner"]["generation"] == 3,
                 "claim did not create the intended cloud generation")
 
-        settings = json.dumps({"mcpServers": {"hos": {
-            "command": sys.executable, "args": ["-B", str(SCRIPTS / "hos-mcp")],
-            "env": {"HOS_SUPERVISOR_ID": cloud, "HOS_SUPERVISOR_GEN": "3"},
-        }}})
         provider.phase = "resume"
         allowed = ("--allowedTools", "mcp__hos__hos_handover,mcp__hos__hos_inbox,mcp__hos__hos_ack")
-        resume_cli = (*claude, "--mcp-config", settings, *allowed, "--resume")
-        run(*resume_cli, str(uuid.uuid4()), RESUME_TEXT, expected=1, command_env=claude_env)
-        require(provider.requests == 1 and provider.step == 0 and supervisor("inbox", "--unacked")[0]["id"] == RESUME_REPORT,
-                "unknown session reached the provider or changed the report")
-        try:
-            resumed = json.loads(run(*resume_cli, session, RESUME_TEXT, command_env=claude_env))
-        except RuntimeError as exc:
-            if provider.error:
-                raise RuntimeError(f"private provider rejected native continuation: {provider.error}") from exc
-            raise
-        require(provider.error is None, f"private provider rejected native continuation: {provider.error}")
-        require(provider.step == 4 and resumed.get("result") == RESUME_REPLY and resumed.get("session_id") == session
-                and transcript.stat().st_ino == original_inode and RESUME_REPLY.encode() in transcript.read_bytes(),
+        mcp_env = {"HOS_SUPERVISOR_ID": cloud, "HOS_SUPERVISOR_GEN": "3"}
+        approved = None
+        if attested:
+            approved = supervisor("cloud-session-resume-check", "--holder", cloud, "--source", "claude",
+                                  "--generation", "3", "--attempt", activation["id"], "--expect-sequence",
+                                  str(saved["sequence"]), "--approve")
+            require(approved["session"] == session and approved["enrollment"] == original["id"],
+                    "resume preflight selected a different original native session")
+
+        def resume_cli(*, fenced=False):
+            provider.step, provider.error, provider.expect_fenced = 0, None, fenced
+            provider.resume_artifact = None
+            scoped_env = dict(mcp_env)
+            settings = ()
+            nonce = None
+            if approved is not None:
+                nonce = uuid.uuid4().hex
+                contents = {key: value for key, value in approved.items() if key != "original_generation"}
+                manifest = private_manifest("wrong-resume" if fenced else "approved-resume",
+                                            dict(contents, nonce=nonce, state_dir=env["HOS_SUPERVISOR_STATE_DIR"]))
+                provider.resume_artifact = manifest.with_name("resume-attestation.json")
+                scoped_env.update(HOS_MCP_CLOUD_RESUME_MANIFEST=str(manifest), HOS_MCP_CLOUD_RESUME_NONCE=nonce)
+                settings = launch_settings(manifest, resume=True)
+            mcp = json.dumps({"mcpServers": {"hos": {
+                "command": sys.executable, "args": ["-B", str(SCRIPTS / "hos-mcp")], "env": scoped_env,
+            }}})
+            return (*claude, "--mcp-config", mcp, *settings, *allowed, "--resume"), nonce
+
+        def resume(actual_session, *, fenced=False):
+            invocation, nonce = resume_cli(fenced=fenced)
+            try:
+                result = json.loads(run(*invocation, actual_session, RESUME_TEXT, command_env=claude_env))
+            except RuntimeError as exc:
+                if provider.error:
+                    raise RuntimeError(f"private provider rejected native continuation: {provider.error}") from exc
+                raise
+            expected_reply = RESUME_FENCED_REPLY if fenced else RESUME_REPLY
+            require(provider.error is None and provider.step == 4 and result.get("result") == expected_reply
+                    and result.get("session_id") == actual_session, "native resume did not complete the exact scripted turn")
+            return nonce
+
+        if attested:
+            wrong_nonce = resume(wrong_session, fenced=True)
+            require(not provider.resume_artifact.exists() and RESUME_FENCED_REPLY.encode() in wrong_transcript.read_bytes()
+                    and supervisor("inbox", "--unacked")[0]["id"] == RESUME_REPORT and provider.requests == 6,
+                    "the existing wrong native session changed the report or wrote a launch receipt")
+        else:
+            invocation, _ = resume_cli()
+            run(*invocation, str(uuid.uuid4()), RESUME_TEXT, expected=1, command_env=claude_env)
+            require(provider.requests == 1 and provider.step == 0 and supervisor("inbox", "--unacked")[0]["id"] == RESUME_REPORT,
+                    "unknown session reached the provider or changed the report")
+        nonce = resume(session)
+        if attested:
+            artifact = provider.resume_artifact
+            require(nonce != wrong_nonce and stat.S_IMODE(artifact.stat().st_mode) == 0o600
+                    and json.loads(artifact.read_bytes()) == dict(approved, nonce=nonce) and provider.requests == 10,
+                    "native hook did not write the owner-only attestation for the independent approved nonce")
+        require(transcript.stat().st_ino == original_inode and RESUME_REPLY.encode() in transcript.read_bytes(),
                 "native Claude did not append the final reply to the original session")
     report, = supervisor("inbox")
     require(report["id"] == RESUME_REPORT and report["acked_by"] == cloud and report["acked_generation"] == 3
             and supervisor("inbox", "--unacked") == [], "native acknowledgement did not persist under claimed ownership")
     require(supervisor("handover-read")["handover"]["checkpoint"] == checkpoint,
             "native turn changed the approved checkpoint")
+    proof = ({"original_native_startup_enrollment_bound": True, "native_resume_attestation_published": True,
+              "existing_wrong_session_fenced_from_all_three_tools": True, "independent_launch_nonces": True,
+              "wrong_session_reached_scripted_provider": True, "only_three_managed_tools_advertised": True} if attested
+             else {"unknown_session_refused_before_provider": True})
     return {"claude": version, "same_native_session": True, "verified_checkpoint_consumed": True,
-            "unapproved_claim_and_preclaim_ack_refused": True, "unknown_session_refused_before_provider": True,
+            "unapproved_claim_and_preclaim_ack_refused": True, **proof,
             "report_acknowledged_generation": 3,
             "approved_checkpoint_unchanged": True, "loopback_requests": provider.requests}
 
@@ -521,11 +633,15 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--quota-transition", action="store_true", help="exercise the bundled Claude quota hooks")
     mode.add_argument("--handback-resume", action="store_true", help="resume the original native session after handback")
+    mode.add_argument("--attested-handback-resume", action="store_true", help="verify the native resume hook and scoped MCP fence")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.claude.is_absolute():
         parser.error("use an absolute local Claude Code 2.1.345 binary path")
     if args.outside_netns:
+        if args.attested_handback_resume:
+            print(json.dumps(probe_handback_resume(args.outside_netns, attested=True), indent=2))
+            return 0
         run = probe_handback_resume if args.handback_resume else probe_quota if args.quota_transition else probe
         print(json.dumps(run(args.outside_netns), indent=2))
         return 0
@@ -547,6 +663,8 @@ def main():
             argv.append("--quota-transition")
         if args.handback_resume:
             argv.append("--handback-resume")
+        if args.attested_handback_resume:
+            argv.append("--attested-handback-resume")
         return subprocess.run(argv, timeout=55).returncode
 
 

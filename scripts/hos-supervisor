@@ -321,21 +321,51 @@ def cmd_report(args):
         raise
 
 
+def checkpoint_scope_args(args):
+    holder, generation, sequence = args.holder, args.generation, args.expect_sequence
+    if holder is None and generation is None and sequence is None:
+        return None
+    handover_scope(args.project)
+    if (not handover_match(holder, IDENTITY) or generation is None or sequence is None
+            or not 1 <= generation <= 2**63 - 1 or not 1 <= sequence <= 2**63 - 1):
+        raise Usage("checkpoint scope requires a valid holder, positive generation and checkpoint sequence")
+    return holder, generation, sequence
+
+
+def require_checkpoint_scope(db, project, scope):
+    holder, generation, sequence = scope
+    owner = require_current(db, project, holder, generation)
+    if owner is None:
+        raise Fenced("FENCED: checkpoint scope requires an active project owner")
+    checkpoint = db.execute("SELECT sequence FROM handovers WHERE project=?", (project,)).fetchone()
+    if checkpoint is None or checkpoint["sequence"] != sequence:
+        raise Conflict("approved checkpoint sequence is no longer current")
+    return owner
+
+
 def cmd_inbox(args):
-    db = connect(args.project)
+    scope = checkpoint_scope_args(args)
     sql = "SELECT * FROM reports WHERE project=?"
     if args.unacked:
         sql += " AND acked_by IS NULL"
-    rows = [dict(r) for r in db.execute(sql + " ORDER BY created, rowid", (args.project,))]
+    with closing(connect(args.project, readonly=scope is not None)) as db, db:
+        if scope is not None:
+            db.execute("BEGIN")
+            require_checkpoint_scope(db, args.project, scope)
+        rows = [dict(r) for r in db.execute(sql + " ORDER BY created, rowid", (args.project,))]
     print(json.dumps(rows))
     return EXIT_OK
 
 
 def cmd_ack(args):
+    scope = checkpoint_scope_args(args) if args.expect_sequence is not None else None
     db = connect(args.project)
     db.execute("BEGIN IMMEDIATE")
     try:
-        require_current(db, args.project, args.holder, args.generation)
+        if scope is not None:
+            require_checkpoint_scope(db, args.project, scope)
+        else:
+            require_current(db, args.project, args.holder, args.generation)
         rep = db.execute("SELECT * FROM reports WHERE id=? AND project=?", (args.id, args.project)).fetchone()
         if rep is None:
             raise NotFound(f"no report {args.id!r} in project {args.project!r}")
@@ -1309,7 +1339,7 @@ def cmd_cloud_enroll(args):
     return EXIT_OK
 
 
-def read_cloud_hook():
+def read_cloud_hook(*, resume=False):
     raw = sys.stdin.buffer.read(CLOUD_HOOK_BYTES + 1)
     if len(raw) > CLOUD_HOOK_BYTES:
         raise Usage("cloud hook payload exceeds 16 KiB")
@@ -1321,8 +1351,11 @@ def read_cloud_hook():
             or hook.get("agent_id") is not None or hook.get("is_sidechain", False) is not False
             or not handover_prose(hook.get("cwd"), 4096) or "transcript_path" not in hook):
         raise Usage("cloud hook requires root session metadata")
-    if (hook.get("hook_event_name") != "SessionEnd"
-            and (hook.get("hook_event_name"), hook.get("source")) != ("SessionStart", "startup")):
+    event = hook.get("hook_event_name"), hook.get("source")
+    if resume:
+        if event != ("SessionStart", "resume"):
+            raise Usage("cloud resume requires a root SessionStart with source resume")
+    elif hook.get("hook_event_name") != "SessionEnd" and event != ("SessionStart", "startup"):
         raise Usage("cloud hook requires a fresh SessionStart or the bound session's SessionEnd")
     return hook
 
@@ -1693,7 +1726,7 @@ def resume_transcript_identity(path):
         os.close(fd)
 
 
-def cmd_cloud_resume_check(args):
+def verified_cloud_resume(args, event=None):
     cloud_scope(args)
     require_policy_transition("cloud_handback")
     if (args.generation < 3 or not re.fullmatch(r"[a-f0-9]{32}", args.attempt)
@@ -1710,6 +1743,9 @@ def cmd_cloud_resume_check(args):
             or not any(task["id"] == pins["task"] and task["state"] == "active" for task in checkpoint["tasks"])):
         raise Conflict("approved checkpoint does not identify one exact original native session and revision")
     transcript = cloud_absolute(pins["provider_root"]) / original["transcript"]
+    if event is not None and (event["session_id"], event["cwd"], event["transcript_path"]) != (
+            original["session"], pins["worktree"], str(transcript)):
+        raise Conflict("native resume event does not match the enrolled session, checkout and transcript")
     try:
         before = resume_transcript_identity(transcript)
         filesystem, relative = cloud_files(dict(pins, plan_sha256=checkpoint["plan"]["sha256"]),
@@ -1721,10 +1757,22 @@ def cmd_cloud_resume_check(args):
         raise Conflict("original native transcript is unavailable") from None
     if cloud_resume_snapshot(args) != snapshot:
         raise Conflict("claimed handback or enrollment changed during resume verification")
-    print(json.dumps({"project": args.project, "holder": args.holder, "provider": args.source,
-                      "generation": args.generation, "attempt": args.attempt, "checkpoint_sequence": row["sequence"],
-                      "original_generation": activation["cloud_generation"], "enrollment": original["id"],
-                      "session": original["session"], "worktree": pins["worktree"], "revision": pins["revision"]}))
+    return {"project": args.project, "holder": args.holder, "provider": args.source,
+            "generation": args.generation, "attempt": args.attempt, "checkpoint_sequence": row["sequence"],
+            "original_generation": activation["cloud_generation"], "enrollment": original["id"],
+            "session": original["session"], "worktree": pins["worktree"], "revision": pins["revision"]}
+
+
+def cmd_cloud_resume_check(args):
+    print(json.dumps(verified_cloud_resume(args)))
+    return EXIT_OK
+
+
+def cmd_cloud_resume_attest(args):
+    if not handover_match(args.nonce, CLOUD_ENROLLMENT_ID):
+        raise Usage("cloud resume nonce must be 32 lowercase hexadecimal characters")
+    event = read_cloud_hook(resume=True)
+    print(json.dumps(dict(verified_cloud_resume(args, event=event), nonce=args.nonce)))
     return EXIT_OK
 
 
@@ -1816,11 +1864,11 @@ def handover_redact(row, *keys):
     return result
 
 
-def handover_read(project):
-    with connect(project) as db:
+def handover_read(project, *, scope=None):
+    with closing(connect(project, readonly=scope is not None)) as db, db:
         db.execute("BEGIN")
+        owner = require_checkpoint_scope(db, project, scope) if scope is not None else owner_row(db, project)
         row = db.execute("SELECT * FROM handovers WHERE project=?", (project,)).fetchone()
-        owner = owner_row(db, project)
         reports = list(db.execute(
             "SELECT id, worker, created, generation, acked_by, acked_generation, acked_at FROM reports "
             "WHERE project=? ORDER BY acked_at IS NOT NULL, created, id LIMIT ?", (project, HANDOVER_REPORTS + 1),
@@ -1973,7 +2021,7 @@ def artifact_check(root, ref, project, checkpoint, *, source_sha256=None, root_i
 
 def cmd_handover_read(args):
     handover_scope(args.project)
-    result = handover_read(args.project)
+    result = handover_read(args.project, scope=checkpoint_scope_args(args))
     if args.cmd == "handover-context" and result["handover"] is not None:
         checkpoint = result["handover"]["checkpoint"]
         root = args.artifact_root or os.environ.get("HOS_HANDOVER_ARTIFACT_ROOT")
@@ -2075,6 +2123,11 @@ def cmd_action_resolve(args):
 
 
 def main(argv=None):
+    def add_checkpoint_scope(parser):
+        parser.add_argument("--holder", help="expected active holder (requires generation and checkpoint sequence)")
+        parser.add_argument("--generation", type=int, help="expected active generation")
+        parser.add_argument("--expect-sequence", type=int, help="expected current checkpoint sequence")
+
     p = argparse.ArgumentParser(prog="hos-supervisor", description=__doc__.splitlines()[0])
     p.add_argument("--project", default=None, help="project name (default: $HOS_SUPERVISOR_PROJECT or 'default')")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2090,10 +2143,12 @@ def main(argv=None):
     identity.add_argument("--producer", help="stable identity when the worker display name can change")
     s = sub.add_parser("inbox", help="list the project's reports, oldest first")
     s.add_argument("--unacked", action="store_true")
+    add_checkpoint_scope(s)
     s = sub.add_parser("ack", help="acknowledge a report; fenced")
     s.add_argument("id")
     s.add_argument("--holder", required=True)
     s.add_argument("--generation", required=True, type=int)
+    s.add_argument("--expect-sequence", type=int, help="require an active owner and this current checkpoint sequence")
     s = sub.add_parser("check", help="exit 0 only if holder/generation are current and state is active")
     s.add_argument("--holder", required=True)
     s.add_argument("--generation", required=True, type=int)
@@ -2165,9 +2220,11 @@ def main(argv=None):
     s.add_argument("--holder", required=True)
     s.add_argument("--generation", type=int, required=True)
     s.add_argument("--expect-sequence", type=int, required=True, help="last observed checkpoint sequence, or 0")
-    sub.add_parser("handover-read", help="show the checkpoint and bounded report acknowledgement metadata")
+    s = sub.add_parser("handover-read", help="show the checkpoint and bounded report acknowledgement metadata")
+    add_checkpoint_scope(s)
     s = sub.add_parser("handover-context", help="also verify local checkpoint evidence")
     s.add_argument("--artifact-root", help="trusted directory (default: $HOS_HANDOVER_ARTIFACT_ROOT)")
+    add_checkpoint_scope(s)
     for command, purpose in (
         ("cloud-session-enroll", "approve one native cloud session for the current checkpoint and owner"),
         ("cloud-session-bind", "bind root lifecycle metadata from a trusted native hook on stdin"),
@@ -2187,13 +2244,19 @@ def main(argv=None):
             s.add_argument("--approve", required=True, action="store_true")
         else:
             s.add_argument("--enrollment", required=True, help="receipt supplied by the approved launcher")
-    s = sub.add_parser("cloud-session-resume-check", help="verify the original native session of an approved quota handback")
-    s.add_argument("--holder", required=True)
-    s.add_argument("--generation", type=int, required=True, help="active cloud generation after the approved claim")
-    s.add_argument("--source", choices=("codex", "claude"), required=True)
-    s.add_argument("--attempt", required=True, help="quota activation attempt recorded on the claimed handback")
-    s.add_argument("--expect-sequence", type=int, required=True, help="checkpoint sequence approved on the claim")
-    s.add_argument("--approve", action="store_true", required=True, help="review this exact resume check")
+    for command, purpose, sources in (
+        ("cloud-session-resume-check", "verify the original native session of an approved quota handback", ("codex", "claude")),
+        ("cloud-session-resume-attest", "match a Claude resume hook on stdin to the approved quota handback", ("claude",)),
+    ):
+        s = sub.add_parser(command, help=purpose)
+        s.add_argument("--holder", required=True)
+        s.add_argument("--generation", type=int, required=True, help="active cloud generation after the approved claim")
+        s.add_argument("--source", choices=sources, required=True)
+        s.add_argument("--attempt", required=True, help="quota activation attempt recorded on the claimed handback")
+        s.add_argument("--expect-sequence", type=int, required=True, help="checkpoint sequence approved on the claim")
+        s.add_argument("--approve", action="store_true", required=True, help="review this exact resume")
+        if command == "cloud-session-resume-attest":
+            s.add_argument("--nonce", required=True, help="32 lowercase hexadecimal characters identifying the launch")
     s = sub.add_parser("cloud-capture-propose", help="print a checkpoint proposal from a published capture receipt on stdin")
     s.add_argument("--holder", required=True)
     s.add_argument("--generation", type=int, required=True)
@@ -2247,7 +2310,7 @@ def main(argv=None):
                 "handover-save": cmd_handover_save,
                 "handover-read": cmd_handover_read, "handover-context": cmd_handover_read,
                 "cloud-session-enroll": cmd_cloud_enroll, "cloud-session-bind": cmd_cloud_bind,
-                "cloud-session-resume-check": cmd_cloud_resume_check,
+                "cloud-session-resume-check": cmd_cloud_resume_check, "cloud-session-resume-attest": cmd_cloud_resume_attest,
                 "cloud-capture-propose": cmd_cloud_capture_propose,
                 "handback-stage": cmd_managed_handback, "handback-claim": cmd_managed_handback,
                 "handback-abort": cmd_managed_handback,

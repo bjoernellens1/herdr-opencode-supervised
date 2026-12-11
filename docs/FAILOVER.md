@@ -415,9 +415,39 @@ HOS_SUPERVISOR_AUTO_FAILOVER=1 ./scripts/hos-supervisor --project my-project \
 Use the generation returned by the claim and the checkpoint sequence approved
 at staging. The check derives the native ID from the original cloud enrollment,
 matches it against the current checkpoint's active assignment, and verifies the
-canonical Git checkout, plan digest and existing transcript path. It reads no
-transcript body and returns session and checkout metadata without editing the
-ledger. Launch-time binding and MCP authorization remain separate gates.
+canonical Git checkout, plan digest and existing transcript path. It returns
+session and checkout metadata from a read-only controller check.
+
+A scoped Claude resume uses a fresh mode-0700 launch directory and a mode-0600
+manifest. Use the fields returned by the preflight except `original_generation`.
+Add the absolute `state_dir` and a fresh 32-character lowercase hexadecimal
+`nonce` for that launch.
+Generate inline hook settings with `./scripts/hos-cloud-session-hook --resume-manifest PATH
+--claude-resume-settings`. Pass the same manifest path and nonce to the scoped
+MCP server via `HOS_MCP_CLOUD_RESUME_MANIFEST` and `HOS_MCP_CLOUD_RESUME_NONCE`.
+Set `HOS_SUPERVISOR_PROJECT`, `HOS_SUPERVISOR_ID`, `HOS_SUPERVISOR_GEN` and
+`HOS_SUPERVISOR_STATE_DIR` to the approved values in the manifest. Launch
+`claude --resume` with the exact native session ID, the emitted `--settings`
+and the scoped `--strict-mcp-config --mcp-config` for that launch. The hook
+verifies the original session, exact checkout and transcript path before
+publishing its launch attestation.
+
+Tool discovery can happen before the hook. Every managed call rereads the
+private attestation and checks the Git revision. The controller checks the
+current owner, generation and approved checkpoint in the same read or write
+transaction used by the tool. This scoped mode offers verified handover, inbox
+and acknowledgment. Provider authentication and automatic launch remain open.
+
+```bash
+python3 -B tests/fixtures/private_claude_handover.py \
+  --claude /absolute/path/to/claude --attested-handback-resume
+```
+
+The private native test resumes a different existing Claude session in the same
+checkout under an independent nonce. The scripted provider turn completes and
+all three managed calls return a fence error. An approved resume under a new
+nonce writes the matching attestation, reads the verified checkpoint and exact
+pending report, and durably acknowledges it under the claimed generation.
 
 Run the matching test with a worker still active in a separate linked worktree.
 

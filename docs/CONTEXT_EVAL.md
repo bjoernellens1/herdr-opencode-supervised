@@ -56,9 +56,11 @@ remains unacknowledged, and the previous holder is fenced after transfer.
 The observer fixture starts disposable gateway handlers over a private configuration and
 metrics directory. A pause written with the context CLI is respected by a newly created
 gateway handler. Disabled and paused requests return 503 with retry guidance, and the
-wrong model returns 400. Each refusal precedes model admission and service control. The
-deferred requests remain visible through the context metrics reader. No observer or model
-process is started.
+wrong model returns 400. A valid request during a private exclusive NPU reservation
+returns 503 with `Retry-After: 60`. The test leaves the reservation held until its
+owner releases it and verifies that the agent slot stays free. Each refusal precedes
+provider forwarding, model admission and service control. The deferred requests remain
+visible through the context metrics reader. The fixture starts no observer or model process.
 
 These are CPU checks of the project boundary, durable context recovery and selected P1/R1
 controls. [The pinned native observer fixture](bench/CLAUDE_MEM_OBSERVER.md) also checks

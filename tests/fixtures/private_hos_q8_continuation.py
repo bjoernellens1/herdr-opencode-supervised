@@ -35,6 +35,15 @@ UPSTREAM_SECONDS = 90
 MODEL, CONTEXT = "hos-qwen4", 262144
 STAGES = ("handover_requested", "checkpoint_consumed")
 KNOWN_TOOLS = {HANDOVER_TOOL, "read", "glob", "grep", "invalid"}
+KNOWN_FINISHES = {"tool_calls", "stop", "length", "content_filter"}
+
+
+class RelayDiagnostic(ValueError):
+    """A fixed failure code and static explanation, with no wire content."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
 
 
 def wire_tool():
@@ -50,12 +59,15 @@ WIRE = wire_tool()
 
 
 def read_frame(stream, limit):
-    mode, size = HEADER.unpack(stream.read(HEADER.size))
+    header = stream.read(HEADER.size)
+    if len(header) != HEADER.size:
+        raise RelayDiagnostic("frame_header_truncated", "truncated private relay frame header")
+    mode, size = HEADER.unpack(header)
     if not 0 < size <= limit:
-        raise ValueError("bad private relay frame size")
+        raise RelayDiagnostic("frame_size_invalid", "bad private relay frame size")
     body = stream.read(size)
     if len(body) != size:
-        raise ValueError("truncated private relay frame")
+        raise RelayDiagnostic("frame_body_truncated", "truncated private relay frame body")
     return mode, body
 
 
@@ -78,57 +90,142 @@ class RelayGateway(ContinuationGateway):
         return result
 
 
-def check_request(stage, raw, marker):
-    payload = WIRE.decode(raw)
-    messages = payload["messages"]
+def check_request(stage, raw, marker, evidence=None):
+    evidence = {} if evidence is None else evidence
+    try:
+        payload = WIRE.decode(raw)
+    except WIRE.ProbeFailure:
+        raise RelayDiagnostic("request_json_malformed", "private request must be a JSON object") from None
+    messages, tools = payload.get("messages"), payload.get("tools")
+    evidence.update(model_matches=payload.get("model") == MODEL, stream_enabled=payload.get("stream") is True)
+    if not isinstance(messages, list) or not all(isinstance(row, dict) for row in messages):
+        raise RelayDiagnostic("request_messages_malformed", "private messages must be objects in an array")
+    if not isinstance(tools, list) or any(not isinstance(tool, dict) or not isinstance(tool.get("function"), dict)
+            or not isinstance(tool["function"].get("name"), str) for tool in tools):
+        raise RelayDiagnostic("request_tools_malformed", "private tool declarations must contain function names")
     users = [row.get("content") for row in messages if row.get("role") == "user"]
     results = [row.get("content") for row in messages if row.get("role") == "tool"]
-    offered = {entry["function"]["name"] for entry in payload["tools"]}
+    offered = {entry["function"]["name"] for entry in tools}
+    evidence.update(message_count=len(messages), user_messages=len(users), tool_results=len(results),
+                    offered_tools=len(offered), unknown_tools=len(offered - KNOWN_TOOLS),
+                    handover_tool_offered=HANDOVER_TOOL in offered,
+                    exact_user=(len(users) == 1 and any(is_prompt(users[0], prompt) for prompt in (PROMPT, PROMPT + " "))),
+                    marker_present=marker.encode() in raw,
+                    marker_in_tool_result=any(marker in json.dumps(result) for result in results))
     for message in messages:
         content = message.get("content")
         if message.get("role") not in {"system", "developer", "user", "assistant", "tool"}:
-            raise ValueError("unexpected message role")
+            raise RelayDiagnostic("request_role_mismatch", "unexpected message role")
         if content is not None and not isinstance(content, str) and not (
                 isinstance(content, list) and all(isinstance(part, dict) and part.get("type") == "text"
                                                  and isinstance(part.get("text"), str) for part in content)):
-            raise ValueError("private relay accepts text only")
-    if (payload.get("model") != MODEL or payload.get("stream") is not True or HANDOVER_TOOL not in offered
-            or offered - KNOWN_TOOLS or len(users) != 1
-            or not any(is_prompt(users[0], prompt) for prompt in (PROMPT, PROMPT + " "))):
-        raise ValueError("primary request does not match the fixed private takeover")
-    if (len(results) != stage or (stage == 0 and marker.encode() in raw)
-            or (stage == 1 and marker not in json.dumps(results[0]))):
-        raise ValueError("private checkpoint arrived outside the second primary request")
+            raise RelayDiagnostic("request_content_not_text", "private relay accepts text only")
+    if (not evidence["model_matches"] or not evidence["stream_enabled"] or not evidence["handover_tool_offered"]
+            or evidence["unknown_tools"] or not evidence["exact_user"]):
+        raise RelayDiagnostic("request_scope_mismatch", "primary request does not match the fixed private takeover")
+    if (len(results) != stage or (stage == 0 and evidence["marker_present"])
+            or (stage == 1 and not evidence["marker_in_tool_result"])):
+        raise RelayDiagnostic("request_checkpoint_mismatch", "private checkpoint arrived outside the second primary request")
 
 
-def response_receipt(stage, raw, marker):
-    tool, arguments, content = [], [], []
-    finish, output_tokens = None, None
-    for event in WIRE.stream_events(raw):
-        usage = event.get("usage")
-        if isinstance(usage, dict):
-            output_tokens = WIRE.token_count(usage["completion_tokens"])
-        for choice in event.get("choices", []):
-            if choice.get("index") != 0:
-                raise ValueError("unexpected completion index")
-            delta = choice.get("delta", {})
-            content.append(delta.get("content") or "")
-            for call in delta.get("tool_calls") or []:
-                if call.get("index") != 0:
-                    raise ValueError("unexpected additional provider tool call")
-                fn = call.get("function") or {}
-                tool.append(fn.get("name") or "")
-                arguments.append(fn.get("arguments") or "")
-            if choice.get("finish_reason") is not None:
-                if finish is not None:
-                    raise ValueError("unexpected repeated terminal choice")
-                finish = choice["finish_reason"]
+def reply_shape(text):
+    if not text:
+        return "empty"
+    if text.startswith("```"):
+        return "markdown_fence"
+    if not text.startswith(("{", "[")):
+        return "text"
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return "malformed_json"
+    return "json_object" if isinstance(parsed, dict) else "json_array"
+
+
+def response_receipt(stage, raw, marker, evidence=None):
+    evidence = {} if evidence is None else evidence
+    tool, arguments, content, reasoning = [], [], [], []
+    finish, output_tokens, prompt_tokens = None, None, None
+    evidence.update(frames=0, choice_chunks=0, tool_chunks=0, usage="missing")
+    try:
+        for event in WIRE.stream_events(raw):
+            evidence["frames"] += 1
+            usage = event.get("usage")
+            if usage is not None:
+                evidence["usage"] = "invalid"
+                if not isinstance(usage, dict) or "completion_tokens" not in usage:
+                    raise RelayDiagnostic("response_usage_malformed", "native usage lacks a completion token count")
+                try:
+                    output_tokens = WIRE.token_count(usage["completion_tokens"])
+                except WIRE.ProbeFailure:
+                    raise RelayDiagnostic("response_usage_malformed", "native completion token count is invalid") from None
+                prompt = usage.get("prompt_tokens")
+                if type(prompt) is int and 0 <= prompt < 2**53:
+                    prompt_tokens = prompt
+                evidence["usage"] = "reported"
+            choices = event.get("choices", [])
+            if not isinstance(choices, list) or not all(isinstance(choice, dict) for choice in choices):
+                raise RelayDiagnostic("response_choices_malformed", "native choices must be objects in an array")
+            for choice in choices:
+                evidence["choice_chunks"] += 1
+                if choice.get("index") != 0:
+                    raise RelayDiagnostic("response_choice_index_mismatch", "unexpected completion index")
+                delta = choice.get("delta", {})
+                if not isinstance(delta, dict):
+                    raise RelayDiagnostic("response_delta_malformed", "native delta must be an object")
+                for name, pieces in (("content", content), ("reasoning_content", reasoning), ("reasoning", reasoning)):
+                    text = delta.get(name)
+                    if text is not None and not isinstance(text, str):
+                        raise RelayDiagnostic("response_" + ("content" if name == "content" else "reasoning") + "_malformed",
+                                              "native completion text has an unexpected structure")
+                    if text:
+                        pieces.append(text)
+                calls = delta.get("tool_calls")
+                if calls is not None and (not isinstance(calls, list) or not all(isinstance(call, dict) for call in calls)):
+                    raise RelayDiagnostic("response_tools_malformed", "native tool calls must be objects in an array")
+                for call in calls or []:
+                    evidence["tool_chunks"] += 1
+                    if call.get("index") != 0:
+                        raise RelayDiagnostic("response_tool_index_mismatch", "unexpected additional provider tool call")
+                    fn = call.get("function")
+                    if fn is None:
+                        continue
+                    if not isinstance(fn, dict) or any(fn.get(key) is not None and not isinstance(fn[key], str)
+                                                       for key in ("name", "arguments")):
+                        raise RelayDiagnostic("response_function_malformed", "native function name or arguments have an unexpected structure")
+                    tool.append(fn.get("name") or "")
+                    arguments.append(fn.get("arguments") or "")
+                if choice.get("finish_reason") is not None:
+                    if finish is not None:
+                        raise RelayDiagnostic("response_finish_repeated", "unexpected repeated terminal choice")
+                    candidate = choice["finish_reason"]
+                    finish = candidate if isinstance(candidate, str) and candidate in KNOWN_FINISHES else "other"
+    except WIRE.ProbeFailure as exc:
+        raise RelayDiagnostic("response_" + exc.outcome, "invalid native SSE response") from None
+    finally:
+        visible, thoughts = "".join(content).strip(), "".join(reasoning)
+        expected = "HOS accepted " + marker
+        evidence.update(finish=finish, prompt_tokens=prompt_tokens, completion_tokens=output_tokens, visible_chars=len(visible),
+                        reasoning_chars=len(thoughts), visible_shape=reply_shape(visible),
+                        marker_in_visible=marker in visible, marker_in_reasoning=marker in thoughts,
+                        exact_visible_receipt=visible == expected, extra_visible_text=expected in visible and visible != expected,
+                        exact_tool_name="".join(tool) == HANDOVER_TOOL)
     if stage == 0:
-        if (finish != "tool_calls" or "".join(tool) != HANDOVER_TOOL
-                or json.loads("".join(arguments)) != {"verify": True}):
-            raise ValueError("provider did not select the single verified handover tool")
-    elif tool or finish != "stop" or "".join(content).strip() != "HOS accepted " + marker:
-        raise ValueError("provider did not return the exact approved acceptance reply")
+        if finish != "tool_calls" or not evidence["exact_tool_name"]:
+            raise RelayDiagnostic("response_tool_selection_mismatch", "provider did not select the single verified handover tool")
+        try:
+            decoded = WIRE.decode("".join(arguments))
+        except WIRE.ProbeFailure:
+            raise RelayDiagnostic("response_tool_arguments_malformed", "provider tool arguments are not a JSON object") from None
+        if decoded.keys() != {"verify"} or decoded["verify"] is not True:
+            raise RelayDiagnostic("response_tool_arguments_mismatch", "provider tool arguments do not match the required verification")
+    else:
+        if evidence["tool_chunks"]:
+            raise RelayDiagnostic("response_unexpected_followup_tool", "provider selected another tool instead of the terminal reply")
+        if finish != "stop":
+            raise RelayDiagnostic("response_finish_mismatch", "provider did not finish the approved reply with stop")
+        if not evidence["exact_visible_receipt"]:
+            raise RelayDiagnostic("response_receipt_mismatch", "provider did not return the exact approved acceptance reply")
     return {"finish": finish, "completion_tokens": output_tokens, "response_sha256": hashlib.sha256(raw).hexdigest()}
 
 
@@ -138,20 +235,37 @@ class Relay(socketserver.StreamRequestHandler):
         super().setup()
 
     def handle(self):
+        attempt = {"stage": None, "phase": "frame", "status": "pending"}
         try:
             stage, raw = read_frame(self.rfile, REQUEST_LIMIT)
+            attempt.update(stage=STAGES[stage] if stage < len(STAGES) else None, stage_index=stage,
+                           request_bytes=len(raw), phase="request", request={})
             if stage != self.server.next_stage or stage >= len(STAGES):
-                raise ValueError("unexpected, replayed or extra private request")
-            check_request(stage, raw, self.server.marker)
+                raise RelayDiagnostic("request_stage_mismatch", "unexpected, replayed or extra private request")
+            check_request(stage, raw, self.server.marker, attempt["request"])
             self.server.next_stage += 1  # Each stage has a single attempt, including if upstream fails.
+            attempt["phase"] = "upstream"
             reply = self.server.upstream(stage, raw)
-            receipt = response_receipt(stage, reply, self.server.marker)
+            attempt.update(phase="response", response_bytes=len(reply), response={})
+            receipt = response_receipt(stage, reply, self.server.marker, attempt["response"])
             self.server.records.append({"stage": STAGES[stage], "request_sha256": hashlib.sha256(raw).hexdigest(), **receipt})
+            attempt["phase"] = "delivery"
             self.wfile.write(frame(0, reply))
+            attempt["status"] = "accepted"
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, struct.error, WIRE.ProbeFailure) as exc:
-            self.server.errors.append(exc.outcome if isinstance(exc, WIRE.ProbeFailure) else type(exc).__name__)
+            if isinstance(exc, RelayDiagnostic):
+                code = exc.code
+            elif isinstance(exc, WIRE.ProbeFailure):
+                code = "upstream_" + exc.outcome
+                if type(exc.status) is int:
+                    attempt["upstream_http_status"] = exc.status
+            else:
+                code = attempt["phase"] + "_" + type(exc).__name__
+            attempt.update(status="refused", error_code=code)
             with suppress(OSError):
                 self.wfile.write(frame(1, b"refused"))
+        finally:
+            self.server.attempts.append(attempt)
 
 
 def cpu_upstream(marker):
@@ -224,7 +338,7 @@ def outer(args):
         path = Path(temp)
         with socketserver.UnixStreamServer(str(path / "relay.sock"), Relay) as server:
             server.marker, server.upstream = marker, upstream
-            server.records, server.next_stage, server.errors = [], 0, []
+            server.records, server.next_stage, server.attempts = [], 0, []
             (path / "relay.sock").chmod(0o600)
             command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run/user",
@@ -233,18 +347,29 @@ def outer(args):
                        "--marker", marker, "--provider", provider]
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
             thread.start()
+            exit_code, native, native_error = None, None, None
             try:
                 child = sp.run(command, capture_output=True, text=True, timeout=2 * UPSTREAM_SECONDS + 55)
+                exit_code = child.returncode
+                if exit_code:
+                    native_error = "private_native_exit"
+                else:
+                    native = json.loads(child.stdout)
+                    if not isinstance(native, dict):
+                        native, native_error = None, "private_native_report_malformed"
+            except sp.TimeoutExpired:
+                native_error = "private_native_timeout"
+            except (ValueError, RecursionError):
+                native_error = "private_native_report_malformed"
             finally:
                 server.shutdown()
                 thread.join()
-            if child.returncode:
-                raise RuntimeError(f"private native continuation failed (exit {child.returncode}); observed relay stages: "
-                                   f"{[row['stage'] for row in server.records]}; relay errors: {server.errors}")
-            native = json.loads(child.stdout)
-            return {"passed": native.get("verified") is True and not server.errors and len(server.records) == len(STAGES),
-                    "provider": provider, "production_gateway_admission_verified": False,
-                    "managed_invocation": args.invocation, "relay_requests": server.records, "native": native}
+            passed = (native is not None and native.get("verified") is True and len(server.records) == len(STAGES)
+                      and len(server.attempts) == len(STAGES) and all(row["status"] == "accepted" for row in server.attempts))
+            return {"passed": passed, "provider": provider, "production_gateway_admission_verified": False,
+                    "managed_invocation": args.invocation, "relay_requests": server.records,
+                    "relay_attempts": server.attempts, "native_child_exit_code": exit_code,
+                    "native_error_code": native_error, "native": native}
 
 
 def main():

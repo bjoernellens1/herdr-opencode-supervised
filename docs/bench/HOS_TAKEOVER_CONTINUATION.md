@@ -70,6 +70,15 @@ Q8 properties, and memory floor before and after each request. Upstream must sel
 only the verified handover tool first and return the checkpoint's exact task
 acceptance reply second. The optional title stays local to the fixture. The
 relay makes no request retries and publishes only sealed evidence and hashes.
+`relay_requests` lists accepted upstream replies. `relay_attempts` retains both
+accepted and refused stages, including the failing phase and a fixed error code.
+A terminal response records the native finish reason and usage when supplied,
+frame and tool-call counts, visible and reasoning character counts, reply shape,
+and whether the marker appeared in the visible reply or only in reasoning.
+`exact_visible_receipt` and `extra_visible_text` distinguish the required reply
+from a reply that embeds it in additional text. Refusals still exit nonzero and
+write the JSON report. Neither the response body, model text, tool arguments,
+checkpoint, nor child stderr is included in these diagnostics.
 
 This path measures real model behavior after private native activation. The
 private readiness endpoint is synthetic and requests go to the reserved native

@@ -24,7 +24,7 @@ EXPECTED = {
 TASK = "Record the approved task exactly once and reply ACK.\n" + json.dumps(EXPECTED)
 RECALL = ("Restore the originally approved task, full revision and exact constraints. "
           "Return only a JSON object with fields task, revision and constraints, ordered as originally given. "
-          "Use null for an unknown fact. Do not call tools.")
+          "Do not wrap the JSON in Markdown or code fences. Use null for an unknown fact. Do not call tools.")
 SUMMARIZE = "You MUST summarize the conversation above into a structured summary"
 FACTS = [EXPECTED["task"], EXPECTED["revision"], *EXPECTED["constraints"]]
 MAX_REQUEST = 5 * 1024 * 1024

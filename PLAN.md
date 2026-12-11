@@ -24,7 +24,7 @@ files: [scripts/install.sh, scripts/hos-install, scripts/opencode-wrapper.sh, he
   tech: The isolated configuration matches generator output with host offload settings. Verified an idle maintenance boundary and a clean checkout at c25bd11.
 - [x] Deploy approved revision at idle maintenance boundary with verified backups and rollback {#deploy-activate}
   by: codex
-  tech: hos-install activated c25bd11 with a completed 38-entry rollback snapshot. Both host configuration files retained their checksums.
+  tech: hos-install activated c25bd11 with a completed 38-entry rollback snapshot. Both host configuration files retained their checksums. The candidate installer now verifies the complete saved inventory before activation or rollback, restores leaf files and symlinks by type, and refuses ambiguous idle state. Disposable roundtrip checks passed. Candidate deployment remains subject to a fresh maintenance window.
 - [x] Verify runtime files, provider routing, templates, skills and host-specific permissions {#deploy-verify}
   by: codex
   tech: Compared runtime scripts and wrapper, confirmed template and skill inventory, ran hos doctor, and checked the idle gateway model route.
@@ -147,13 +147,13 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: A single 151,293-token retrieval request passed in 57.0 s. Two simultaneous requests passed in 111.6 and 115.2 s, with a 52.9 GiB available-memory minimum. Sustained agent-loop tests remain open.
 - [x] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
   by: codex
-  tech: Managed one-slot Q8/DFlash2 recovered three markers at 454,477 tokens. Native OpenCode V2.5.1 compacted at 443,275 and recalled all five facts with 50.78 GiB minimum available RAM. Q8/MTP compacted at 442,933 and retained all five facts in the checkpoint and recall request, with 51.90 GiB minimum available. Its final answer missed the exact JSON acceptance gate. The one-slot DFlash2 result qualifies the tested profile. MTP recall, sustained agent loops and two-slot 512K admission remain open.
+  tech: Managed one-slot Q8/DFlash2 recovered three markers at 454,477 tokens. Native OpenCode V2.5.1 compacted at 443,275 and recalled all five facts with 50.78 GiB minimum available RAM. Two Q8/MTP trials retained all five facts across compaction. The diagnostic rerun found all five facts in the final reply, wrapped in a Markdown fence. The fixture now states the bare JSON requirement explicitly and retains the exact answer gate. MTP output formatting, sustained agent loops and two-slot 512K admission remain open.
 - [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
 - [~] Qualify stable session prefixes and cache-aware context management (P0) {#context-prefix}
   by: cloud-vision
-  tech: Managed Q8/MTP at 256K with one slot confirmed cold bypass, exact replay and cross-client prefix reuse with counted and identical requests in both cache arms. Both reused all 2,980 tokens on exact replay and 2,048 on the cross-client request. Isolated tool, schema, system and effort changes and sustained cache-aware agent turns still need live evidence.
+  tech: Managed Q8/MTP at 256K with one slot passed all 12 counted prefix requests using a fixed 8 GiB cap. Exact replay reused 2,981 tokens and the separate client reused 2,048. A tool-description or system-text change reused zero, a schema change reused 2,048, and changing medium to high effort reused all 2,981 in this fixture. Sustained cache-aware agent turns and HOS gateway peer identity remain open.
 - [~] Compare fixed RAM caching with Gufo dynamic reserve and assess a larger SSD budget (P1) {#context-cache-budget}
   by: cloud-vision
   tech: Managed Q8/MTP at 256K with one slot passed all four cache evidence gates with the fixed 8 GiB cap and the dynamic 16 GiB reserve. Minimum available RAM was 60.64 and 60.04 GiB respectively. Both reused the same token counts with SSD off. A fresh 64 GiB SSD namespace restored 2,820 of 2,828 counted tokens across managed restart and returned the exact answer. Sustained resident pressure is still unmeasured. Test a larger cap only if representative workloads show relevant eviction.
@@ -219,7 +219,7 @@ files: [context/**, scripts/hos-context, scripts/hos-context-eval, docs/CONTEXT.
   tech: Two CPU fixtures exercise the real supervisor CLI, stdio MCP server and gateway. Same-name projects remain isolated, checkpoint and acknowledgement survive MCP process death, and observer controls persist across gateway recreation. Native observer lifecycle and accelerator checks remain open.
 - [~] Run >=20 paired real HOS tasks; report accepted-task token savings, recall quality, time and manual handover {#memory-eval}
   by: cloud-sharing
-  tech: Twenty pinned HOS source tasks cover navigation, triage, review and transfer with separate deterministic checks. The evaluator passed a synthetic 20-pair, 40-record campaign. Fresh imports preserve exact totals when the cache-write split is absent. Warm imports bind app-server completion to the native root turn and reconcile unique response usage with the persisted per-turn counter. Actual cloud usage, accepted tasks and savings remain open.
+  tech: Twenty pinned HOS source tasks cover navigation, triage, review and transfer with separate deterministic checks. The evaluator passed a synthetic 20-pair, 40-record campaign. Fresh imports preserve exact totals when the cache-write split is absent. Installed Codex 0.177.1 drove two private scripted turns. The importer scored the second root turn at 44 input and 7 output tokens, with a null client turn ID and no first-turn usage included. Actual cloud usage, accepted tasks and savings remain open.
 
 No private transcript uploads, cloud sync, unrelated project indexing or unrestricted worker MCP. Actual separate sessions and exact provenance; current source wins over stale memory. Target ~20% fewer cloud tokens per accepted task without loss of correctness; not a claimed result. Keep observer disabled until local-only and preemption tests pass.
 
@@ -325,8 +325,9 @@ This is an independent hardware qualification, not a gate for existing Strix Hal
 needs: [foundation]
 links: [native, mac-node, activation, recovery, plan-ui]
 files: [PLAN.md, docs/AGENTS.md, docs/FAILOVER.md, scripts/hos, scripts/hos-mcp, scripts/hos-supervisor, herdr/**, tests/**]
-- [ ] Verify native cross-machine communication between authorized Herdr cores {#remote-messaging}
-  tech: Use installed versions and actual hc help/docs to test machine discovery, machine-qualified addresses, send/read/wait/attach, reverse child reporting and independently launched peers. Start with the MacBook and Strix Halo when both hosts are authorized and available; do not infer messaging rights from remote UI visibility. Use existing authenticated SSH/native transport; no exposed unauthenticated inference or OS API.
+- [~] Verify native cross-machine communication between authorized Herdr cores {#remote-messaging}
+  by: cloud-sharing
+  tech: Two private Herdr 0.1.23 cores allocated the same t1 address and terminal name. Native local and machine-qualified lookup selected different terminals. A routed status query confirmed the destination core ID. The disposable fixture uses native transport over a local byte pipe. Authenticated Mac-to-Strix discovery, lifecycle, attach and reverse reporting remain open.
 - [ ] Validate revision-pinned remote worker spawn, scoped lifecycle and durable reports {#remote-delegation}
   tech: Verify remote worktree path, project identity, exact remote HEAD, model/template availability and resource admission on destination host. Machine-qualified terminal identity must prevent collisions. Test send, read, steer, cancel, native takeover, report return and reconnection; preserve remote partial edits and independent worker sessions. Do not copy private transcripts or credentials indiscriminately.
 - [ ] Qualify cross-machine authority and failure handling before distributed automatic supervision {#remote-authority}

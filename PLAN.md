@@ -62,7 +62,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
 - [~] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
   by: codex
-  tech: All four short-input API arms passed. The compact matrix keeps 12 paired tasks for Q4/MTP and Q8/DFlash2 plus a six-task paired subset for each diagnostic arm. The first Q8/DFlash2 group passed the review and investigation. Its recovery proposal inferred authority and a completed drain without evidence. The first Q4/MTP investigation inferred a retry and fault domain without evidence. Full paired scoring remains in progress.
+  tech: All four short-input API arms passed. The compact matrix keeps 12 paired tasks for Q4/MTP and Q8/DFlash2 plus a six-task paired subset for each diagnostic arm. On the six scored Q8 speculation pairs both modes accepted 6/6, and MTP took 872.39 s versus 1107.63 s for DFlash2. The follow-up will measure phase timing on a small counterbalanced Q8 subset. Full finalist and four-arm scoring remains in progress.
 - [x] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
   by: cloud-vision
   tech: Verified mmproj-BF16.gguf at source revision 3260a77. The opt-in profile validates the path, includes projector memory and cache identity, and loaded in both MTP and DFlash2 host trials.
@@ -204,7 +204,9 @@ files: [context/**, scripts/hos-context, scripts/hos-context-eval, docs/CONTEXT.
 - [~] Complete M1–M5, H1/H2, G1/O1, P1/R1, U1 fixture gates in docs/CONTEXT_EVAL.md {#memory-gates}
   by: cloud-failover-signals
   tech: Two CPU fixtures exercise the real supervisor CLI, stdio MCP server and gateway. Same-name projects remain isolated, checkpoint and acknowledgement survive MCP process death, and observer controls persist across gateway recreation. Native observer lifecycle and accelerator checks remain open.
-- [ ] Run >=20 paired real HOS tasks; report accepted-task token savings, recall quality, time and manual handover {#memory-eval}
+- [~] Run >=20 paired real HOS tasks; report accepted-task token savings, recall quality, time and manual handover {#memory-eval}
+  by: cloud-vision
+  tech: The evaluator can require a frozen manifest, every registered arm and task, and separate result-bound reviewer receipts. The synthetic campaign verified that failed trials count toward tokens per accepted task. The real HOS task campaign remains open.
 
 No private transcript uploads, cloud sync, unrelated project indexing or unrestricted worker MCP. Actual separate sessions and exact provenance; current source wins over stale memory. Target ~20% fewer cloud tokens per accepted task without loss of correctness; not a claimed result. Keep observer disabled until local-only and preemption tests pass.
 

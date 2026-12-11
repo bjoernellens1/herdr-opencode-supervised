@@ -1,3 +1,4 @@
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -147,6 +148,7 @@ class EvalTests(unittest.TestCase):
         result = ev.evaluate([self.row("baseline"), self.row("memory", 200, False)])
         row = result["strata"][0]["arms"]["memory"]
         self.assertIsNone(row["cloud_tokens_per_accepted"])
+        self.assertIsNone(row["relative_cloud_tokens_per_accepted_reduction_pct"])
         self.assertEqual(row["acceptance_delta"], -1)
         self.assertEqual(row["baseline_pass_candidate_fail"], 1)
         self.assertAlmostEqual(row["relative_cloud_token_reduction_pct"], 800/1300*100)
@@ -159,6 +161,80 @@ class EvalTests(unittest.TestCase):
             ev.evaluate([self.row("baseline"), self.row("baseline"), self.row("memory")])
         with self.assertRaises(ValueError):
             ev.evaluate([self.row("baseline"), {**self.row("memory"), "evidence_total": 3}])
+
+    def campaign_fixture(self):
+        manifest = {"schema_version": 1, "protocol_sha256": "a" * 64, "arms": ["baseline", "memory"], "pairs": []}
+        runs, reviews = [], []
+        for n in range(20):
+            spec = {"task": f"fixture-{n}", "replicate": 1, "supervisor": "claude", "model": "pinned",
+                    "revision": "b" * 40, "cold_or_warm": "cold", "prompt_sha256": f"{n:064x}",
+                    "acceptance_sha256": f"{n + 20:064x}", "evidence_total": 2,
+                    "order": manifest["arms"][::1 if n % 2 == 0 else -1]}
+            manifest["pairs"].append(spec)
+            for position, arm in enumerate(spec["order"], 1):
+                run = self.row(arm, 1000 if arm == "baseline" else 350)
+                for field in ("accepted", "evidence_correct", "evidence_total"):
+                    del run[field]
+                run.update({key: spec[key] for key in (*ev.PAIR_IDENTITY, "prompt_sha256")})
+                run_id = f"{spec['task']}-{arm}"
+                result = hashlib.sha256(run_id.encode()).hexdigest()
+                accepted = arm == "baseline" or n % 2 == 0
+                runs.append(dict(run, run_id=run_id, result_sha256=result, position=position))
+                reviews.append({"run_id": run_id, "result_sha256": result, "accepted": accepted,
+                                "acceptance_sha256": spec["acceptance_sha256"], "reviewer": "fixture-checker",
+                                "acceptance_source": f"fixture://acceptance/{run_id}", "evidence_correct": 2 if accepted else 1})
+        return manifest, runs, reviews
+
+    def test_campaign_uses_only_independent_verdicts_and_counts_failed_spend(self):
+        manifest, runs, reviews = self.campaign_fixture()
+        report = ev.evaluate_campaign(manifest, runs, list(reversed(reviews)), "baseline")
+        self.assertEqual(report["campaign"]["distinct_tasks"], 20)
+        self.assertEqual(report["campaign"]["run_records"], 40)
+        memory = report["strata"][0]["arms"]["memory"]
+        self.assertEqual(memory["accepted"], 10)
+        self.assertEqual(memory["cloud_tokens_total"], 13000)
+        self.assertAlmostEqual(memory["relative_cloud_token_reduction_pct"], 50)
+        self.assertEqual(memory["cloud_tokens_per_accepted"], 1300)
+        self.assertAlmostEqual(memory["relative_cloud_tokens_per_accepted_reduction_pct"], 0)
+        self.assertEqual(memory["baseline_pass_candidate_fail"], 10)
+        self.assertEqual(memory["evidence_recall"], .75)
+
+    def test_campaign_refuses_dropped_pairs_mismatches_and_inline_acceptance(self):
+        manifest, runs, reviews = self.campaign_fixture()
+        cases = (
+            ("distinct frozen tasks", {**manifest, "pairs": manifest["pairs"][:-1]}, runs[:-2], reviews[:-2]),
+            ("Missing frozen campaign runs", manifest, runs[:-2], reviews[:-2]),
+            ("frozen prompt or arm order", manifest, [{**runs[0], "prompt_sha256": "b" * 64}, *runs[1:]], reviews),
+            ("frozen prompt or arm order", manifest, [{**runs[0], "position": 2}, *runs[1:]], reviews),
+            ("separate acceptance", manifest, [{**runs[0], "accepted": True}, *runs[1:]], reviews),
+            ("Missing independent acceptance", manifest, runs, reviews[1:]),
+            ("Duplicate independent acceptance", manifest, runs, [*reviews, reviews[0]]),
+            ("differs from result or frozen check", manifest, runs, [{**reviews[0], "result_sha256": "b" * 64}, *reviews[1:]]),
+            ("differs from result or frozen check", manifest, runs, [{**reviews[0], "acceptance_sha256": "b" * 64}, *reviews[1:]]),
+            ("unknown is not zero", manifest, [{**runs[0], "cache_read": None}, *runs[1:]], reviews),
+        )
+        for index, (error, campaign, observed, verdicts) in enumerate(cases):
+            with self.subTest(case=index), self.assertRaisesRegex(ValueError, error):
+                ev.evaluate_campaign(campaign, observed, verdicts, "baseline")
+
+    def test_campaign_cli_verifies_exact_pre_recorded_manifest_bytes(self):
+        manifest, runs, reviews = self.campaign_fixture()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            frozen, observed, verdicts = (path / name for name in ("manifest.json", "runs.jsonl", "acceptance.jsonl"))
+            frozen.write_text(json.dumps(manifest))
+            for file, records in ((observed, runs), (verdicts, reviews)):
+                file.write_text("\n".join(json.dumps(row) for row in records))
+            digest = hashlib.sha256(frozen.read_bytes()).hexdigest()
+            command = [sys.executable, str(ROOT / "scripts/hos-context-eval"), str(observed),
+                       "--campaign", str(frozen), "--campaign-sha256", digest, "--acceptance", str(verdicts)]
+            result = sp.run(command, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["campaign"]["manifest_sha256"], digest)
+            frozen.write_text(frozen.read_text() + "\n")
+            changed = sp.run(command, capture_output=True, text=True, timeout=5)
+            self.assertEqual(changed.returncode, 1)
+            self.assertIn("Campaign digest differs", changed.stderr)
 
 if __name__ == "__main__":
     unittest.main()

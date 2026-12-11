@@ -82,7 +82,75 @@ Use a complete pairing per arm set; run smaller separate comparison files rather
 
 Use Memex native usage and provider-native reports/transcripts for cloud counters. Reconcile non-overlapping categories: Anthropic uncached input, cache creation, cache read, output; for providers that include cached input in total, subtract it once to derive uncached input. Cache creation only if separately reported; do not double count. Token usage is not subscription cost. If the required counters cannot be established, leave that run outside the numeric paired file with reason in failure/coverage report; do not silently drop it. Include all comparable failed tasks, retries and review time, not only successes. Do not use HOS local-token count as a proxy for cloud-token savings.
 
-## Machine-readable results
+## Freeze and score the 20-task campaign
+
+Before any run, choose at least 20 distinct real HOS tasks. For each task, save the
+exact prompt, repository identity and full starting commit, allowed scope, and the
+acceptance check or scoring rubric with the required evidence count. Use the same
+starting commit, prompt and check for every arm of the task. Assign an independent
+checker. Give the checker the acceptance specification and result artifact, with the
+arm hidden when practical.
+
+Save a private protocol file recording pinned experiment inputs, including HOS and
+extension versions, model and reasoning settings, arm profiles, history corpus,
+cache condition, hardware and usage accounting. Prepare a manifest with its SHA-256
+and the exact planned pair matrix. Counterbalance the order of the arms across
+pairs. This abbreviated example shows one entry in the matrix:
+
+```json
+{
+  "schema_version": 1,
+  "protocol_sha256": "SHA256_OF_PROTOCOL_FILE",
+  "arms": ["baseline", "memory"],
+  "pairs": [
+    {
+      "task": "navigation-01",
+      "replicate": 1,
+      "supervisor": "claude",
+      "model": "PINNED_MODEL",
+      "revision": "FULL_STARTING_GIT_SHA",
+      "cold_or_warm": "cold",
+      "prompt_sha256": "SHA256_OF_PROMPT_FILE",
+      "acceptance_sha256": "SHA256_OF_ACCEPTANCE_SPEC",
+      "evidence_total": 2,
+      "order": ["memory", "baseline"]
+    }
+  ]
+}
+```
+
+Record the exact manifest file digest with the experiment owner before execution.
+Use lowercase hexadecimal digests. For each arm, start from the planned commit and
+record the ordinary usage row fields below plus a unique `run_id`, `prompt_sha256`,
+`result_sha256` for the resulting private artifact, and the 1-based `position`
+within the frozen pair order. Omit the inline acceptance and evidence scores.
+The reviewer writes a separate `acceptance.jsonl` with one record per run:
+
+```json
+{"run_id":"navigation-01-memory","result_sha256":"SHA256_OF_RESULT_ARTIFACT","acceptance_sha256":"SHA256_OF_ACCEPTANCE_SPEC","reviewer":"INDEPENDENT_CHECKER_ID","acceptance_source":"PRIVATE_CHECK_RESULT_REFERENCE","accepted":true,"evidence_correct":2}
+```
+
+```bash
+hos-context-eval /private/path/runs.jsonl --campaign /private/path/manifest.json \
+  --campaign-sha256 "$recorded_manifest_sha256" --acceptance /private/path/acceptance.jsonl \
+  > /private/path/report.json
+```
+
+Strict campaign scoring verifies the recorded manifest digest, planned coverage,
+prompt and order pins, and the join between run artifacts and acceptance records.
+Reviewers and operators supply the actual checks and provenance. The evaluator
+checks their recorded identities and digests. Keep the underlying private files
+for audit. A whole missing pair invalidates the campaign score. Preserve setup
+and usage failures in a separate coverage report until all required run counters
+can be established.
+
+Read `relative_cloud_tokens_per_accepted_reduction_pct` alongside acceptance,
+evidence recall, wall time and manual handover. This percentage compares total
+observed cloud spend per accepted task, including failed attempts. It is unknown
+when an arm accepted no tasks or the baseline consumed zero tokens. The existing
+`relative_cloud_token_reduction_pct` compares total recorded token volume.
+
+## Exploratory machine-readable results
 
 Create a private JSONL with one record per task / replicate / model / revision / cache condition / arm, using this schema (numbers below are synthetic examples only):
 
@@ -96,6 +164,6 @@ hos-context-eval /private/path/runs.jsonl > /private/path/report.json
 hos-context observer stats
 ```
 
-The evaluator validates identities, nonnegative known counters and complete pairing, stratifies model/provider/cache condition, reports token volume, acceptance, evidence recall, paired pass/fail regressions and tokens per accepted task. No billing estimates or claims from unpaired data. Save raw run records and references privately. Record skipped/incomplete usage coverage, failed setup tests and confounds separately. Suggested adoption gate: zero permission/privacy/experiment violations, no critical baseline-pass/candidate-fail regressions, at least 95% recall of required evidence and no false verified claim, meaningful reduction in cloud tokens per accepted task (initial target 20% for combined), lower manual handover burden, and no unacceptable wall-time/latency regressions. Treat this as a proposed threshold, not a result.
+The exploratory evaluator validates observed identities, nonnegative known counters and complete pairing within the supplied rows. It stratifies model/provider/cache condition and reports token volume, acceptance, evidence recall, paired pass/fail regressions and tokens per accepted task. Use the frozen campaign mode above for registration and independent acceptance. No billing estimates or claims from unpaired data. Save raw run records and references privately. Record skipped/incomplete usage coverage, failed setup tests and confounds separately. Suggested adoption gate: zero permission/privacy/experiment violations, no critical baseline-pass/candidate-fail regressions, at least 95% recall of required evidence and no false verified claim, meaningful reduction in cloud tokens per accepted task (initial target 20% for combined), lower manual handover burden, and no unacceptable wall-time/latency regressions. Treat this as a proposed threshold, not a result.
 
 For real hardware record NPU observer load and memory profile; compare baseline GPU workload versus overlap with `hos validate overlap` using the existing host protocol. For strict runs use `hos experiment --exclusive` and suspend CPU-heavy indexing. Measure actual observer-induced foreground delay and upstream drop count. If the NPU is usually occupied by an idle agent slot, schedule manual cataloging windows rather than claim continuous processing.

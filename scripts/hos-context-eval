@@ -2,27 +2,126 @@
 """Summarize paired context experiments from explicit, verified usage records (JSONL)."""
 import argparse
 import collections
+import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 import sys
 
 COUNTS = ("input_uncached", "cache_read", "cache_write", "output", "retries",
           "evidence_correct", "evidence_total", "manual_handover_tokens")
 IDENTITY = ("task", "replicate", "supervisor", "model", "revision")
-REQUIRED = set(COUNTS + IDENTITY + ("arm", "accepted", "wall_s", "usage_source", "cold_or_warm"))
+PAIR_IDENTITY = IDENTITY + ("cold_or_warm",)
+REQUIRED = set(COUNTS + PAIR_IDENTITY + ("arm", "accepted", "wall_s", "usage_source"))
+CAMPAIGN_TASKS = 20
+
+
+def text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def validate_identity(row):
+    if any(not text(row.get(k)) for k in ("task", "supervisor", "model", "revision")):
+        raise ValueError("Blank evaluation identity")
+    if type(row.get("replicate")) is not int or row["replicate"] < 1:
+        raise ValueError("Replicate must be a positive integer")
+    if row.get("cold_or_warm") not in ("cold", "warm"):
+        raise ValueError("Invalid cache condition")
+
+
+def pair_key(row):
+    return tuple(row[k] for k in PAIR_IDENTITY)
+
+
+def evaluate_campaign(campaign, runs, reviews, baseline):
+    if (not isinstance(campaign, dict) or type(campaign.get("schema_version")) is not int
+            or campaign["schema_version"] != 1 or not digest(campaign.get("protocol_sha256"))):
+        raise ValueError("Invalid campaign schema or protocol digest")
+    arms = campaign.get("arms")
+    if (not isinstance(arms, list) or not all(text(arm) for arm in arms)
+            or len(arms) < 2 or len(set(arms)) != len(arms) or baseline not in arms):
+        raise ValueError("Frozen campaign must list baseline and distinct candidate arms")
+    if not isinstance(campaign.get("pairs"), list):
+        raise ValueError("Missing frozen campaign pairs")
+    pairs, tasks = {}, {}
+    for spec in campaign["pairs"]:
+        if not isinstance(spec, dict):
+            raise ValueError("Invalid frozen campaign pair")
+        validate_identity(spec)
+        if (not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", spec["revision"])
+                or not all(digest(spec.get(k)) for k in ("prompt_sha256", "acceptance_sha256"))
+                or type(spec.get("evidence_total")) is not int or spec["evidence_total"] < 0):
+            raise ValueError("Frozen pair requires full revision, prompt and acceptance digests, and evidence total")
+        order = spec.get("order")
+        if not isinstance(order, list) or not all(text(arm) for arm in order) or sorted(order) != sorted(arms):
+            raise ValueError("Frozen pair order must list every campaign arm once")
+        key = pair_key(spec)
+        if key in pairs:
+            raise ValueError("Duplicate frozen campaign pair")
+        fixed_task = tuple(spec[k] for k in ("revision", "prompt_sha256", "acceptance_sha256", "evidence_total"))
+        if tasks.setdefault(spec["task"], fixed_task) != fixed_task:
+            raise ValueError("Task definition changed between planned pairs")
+        pairs[key] = spec
+    if len(tasks) < CAMPAIGN_TASKS:
+        raise ValueError(f"Campaign requires at least {CAMPAIGN_TASKS} distinct frozen tasks")
+
+    verdicts = {}
+    for review in reviews:
+        if (not isinstance(review, dict) or not all(text(review.get(k)) for k in
+                ("run_id", "reviewer", "acceptance_source")) or not digest(review.get("result_sha256"))
+                or not digest(review.get("acceptance_sha256")) or type(review.get("accepted")) is not bool):
+            raise ValueError("Invalid independent acceptance receipt")
+        if review["run_id"] in verdicts:
+            raise ValueError("Duplicate independent acceptance receipt")
+        verdicts[review["run_id"]] = review
+
+    actual, combined = set(), []
+    for run in runs:
+        if (not isinstance(run, dict) or not text(run.get("run_id")) or not text(run.get("arm"))
+                or not digest(run.get("result_sha256")) or "accepted" in run or "evidence_correct" in run):
+            raise ValueError("Campaign runs require result identity and separate acceptance receipts")
+        validate_identity(run)
+        key = pair_key(run)
+        arm = run["arm"]
+        spec = pairs.get(key)
+        if spec is None or arm not in arms or (key, arm) in actual:
+            raise ValueError("Unexpected or duplicate campaign run")
+        if (type(run.get("position")) is not int or run["position"] != spec["order"].index(arm) + 1
+                or run.get("prompt_sha256") != spec["prompt_sha256"]):
+            raise ValueError("Run differs from frozen prompt or arm order")
+        review = verdicts.pop(run["run_id"], None)
+        if review is None:
+            raise ValueError("Missing independent acceptance receipt for run")
+        if (review["result_sha256"] != run["result_sha256"]
+                or review["acceptance_sha256"] != spec["acceptance_sha256"]):
+            raise ValueError("Acceptance receipt differs from result or frozen check")
+        actual.add((key, arm))
+        combined.append(dict(run, accepted=review["accepted"], evidence_correct=review.get("evidence_correct"),
+                             evidence_total=spec["evidence_total"]))
+    if verdicts:
+        raise ValueError("Independent acceptance receipt has no matching run")
+    if len(actual) != len(pairs) * len(arms):
+        raise ValueError("Missing frozen campaign runs; record missing usage or setup failures separately")
+    result = evaluate(combined, baseline)
+    result["campaign"] = {"protocol_sha256": campaign["protocol_sha256"], "distinct_tasks": len(tasks),
+                          "paired_groups": len(pairs), "run_records": len(combined)}
+    return result
+
 
 def valid(row):
     if not isinstance(row, dict) or REQUIRED - row.keys():
         raise ValueError("Missing required evaluation fields")
-    if any(not isinstance(row[k], str) or not row[k].strip()
-           for k in ("task", "supervisor", "model", "revision", "arm", "usage_source")):
-        raise ValueError("Blank evaluation identity or usage source")
-    if type(row["replicate"]) is not int or row["replicate"] < 1:
-        raise ValueError("Replicate must be a positive integer")
-    if type(row["accepted"]) is not bool or row["cold_or_warm"] not in ("cold", "warm"):
-        raise ValueError("Invalid acceptance or cache condition")
+    validate_identity(row)
+    if not all(text(row[k]) for k in ("arm", "usage_source")):
+        raise ValueError("Blank evaluation arm or usage source")
+    if type(row["accepted"]) is not bool:
+        raise ValueError("Invalid acceptance")
     for k in COUNTS:
         if type(row[k]) is not int or row[k] < 0:
             raise ValueError("Counts must be non-negative integers (unknown is not zero): " + k)
@@ -51,7 +150,7 @@ def evaluate(rows, baseline="baseline"):
     grouped = collections.defaultdict(dict)
     for row in rows:
         valid(row)
-        key = tuple(row[k] for k in IDENTITY) + (row["cold_or_warm"],)
+        key = pair_key(row)
         if row["arm"] in grouped[key]:
             raise ValueError("Duplicate arm for paired task")
         grouped[key][row["arm"]] = row
@@ -76,6 +175,11 @@ def evaluate(rows, baseline="baseline"):
             total["relative_cloud_token_reduction_pct"] = (
                 100 * (1 - total["cloud_tokens_total"] / base["cloud_tokens_total"])
                 if base["cloud_tokens_total"] else None)
+            base_per_accepted = base["cloud_tokens_per_accepted"]
+            per_accepted = total["cloud_tokens_per_accepted"]
+            total["relative_cloud_tokens_per_accepted_reduction_pct"] = (
+                100 * (1 - per_accepted / base_per_accepted)
+                if base_per_accepted and per_accepted is not None else None)
             total["acceptance_delta"] = total["accepted"] - base["accepted"]
             total["evidence_recall"] = (total["evidence_correct"] / total["evidence_total"]
                                          if total["evidence_total"] else None)
@@ -85,14 +189,32 @@ def evaluate(rows, baseline="baseline"):
                         "pairs": len(groups), "arms": aggregates})
     return {"baseline": baseline, "strata": results, "note": "Recorded token volume, not billing or quota estimates. Failed runs included."}
 
+def read_jsonl(path):
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("jsonl", type=Path)
     p.add_argument("--baseline", default="baseline")
+    p.add_argument("--campaign", type=Path, help="frozen campaign manifest JSON")
+    p.add_argument("--campaign-sha256", help="manifest digest recorded before execution")
+    p.add_argument("--acceptance", type=Path, help="separate independent acceptance receipts JSONL")
     args = p.parse_args()
+    campaign_options = (args.campaign, args.campaign_sha256, args.acceptance)
+    if any(campaign_options) and not all(campaign_options):
+        p.error("--campaign, --campaign-sha256 and --acceptance must be supplied together")
     try:
-        rows = [json.loads(line) for line in args.jsonl.read_text().splitlines() if line.strip()]
-        print(json.dumps(evaluate(rows, args.baseline), indent=2, allow_nan=False))
+        if args.campaign:
+            raw_manifest = args.campaign.read_bytes()
+            if hashlib.sha256(raw_manifest).hexdigest() != args.campaign_sha256:
+                raise ValueError("Campaign digest differs from the pre-recorded digest")
+            report = evaluate_campaign(json.loads(raw_manifest), read_jsonl(args.jsonl),
+                                       read_jsonl(args.acceptance), args.baseline)
+            report["campaign"]["manifest_sha256"] = args.campaign_sha256
+        else:
+            report = evaluate(read_jsonl(args.jsonl), args.baseline)
+        print(json.dumps(report, indent=2, allow_nan=False))
         return 0
     except (ValueError, OSError, TypeError, KeyError) as exc:
         print("INVALID:", exc, file=sys.stderr)

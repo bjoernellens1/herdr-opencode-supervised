@@ -420,19 +420,22 @@ matches it against the current checkpoint's active assignment, and verifies the
 canonical Git checkout, plan digest and existing transcript path. It returns
 session and checkout metadata from a read-only controller check.
 
-A scoped Claude resume uses a fresh mode-0700 launch directory and a mode-0600
-manifest. Use the fields returned by the preflight except `original_generation`.
-Add the absolute `state_dir` and a fresh 32-character lowercase hexadecimal
-`nonce` for that launch.
-Generate inline hook settings with `./scripts/hos-cloud-session-hook --resume-manifest PATH
---claude-resume-settings`. Pass the same manifest path and nonce to the scoped
-MCP server via `HOS_MCP_CLOUD_RESUME_MANIFEST` and `HOS_MCP_CLOUD_RESUME_NONCE`.
-Set `HOS_SUPERVISOR_PROJECT`, `HOS_SUPERVISOR_ID`, `HOS_SUPERVISOR_GEN` and
-`HOS_SUPERVISOR_STATE_DIR` to the approved values in the manifest. Launch
-`claude --resume` with the exact native session ID, the emitted `--settings`
-and the scoped `--strict-mcp-config --mcp-config` for that launch. The hook
-verifies the original session, exact checkout and transcript path before
-publishing its launch attestation.
+Run the explicit operator launcher from the reviewed checkout after the claim.
+
+```bash
+HOS_SUPERVISOR_AUTO_FAILOVER=1 ./scripts/hos-cloud-resume --project my-project \
+  --approve --attempt "$activation_id" --holder claude:main \
+  --generation 3 --expect-sequence 4 --artifact-root "$HOS_HANDOVER_ARTIFACT_ROOT"
+```
+
+The launcher verifies the approved checkpoint and takes a session lock. It opens
+the exact native session in its enrolled checkout using the qualified Claude
+Code 2.1.345 CLI and a fresh private launch directory. It supplies inline hook
+settings and a strict MCP configuration scoped to that launch. The native hook
+matches the session, exact checkout and transcript path before publishing the
+nonce-bound attestation. The launcher checks the attestation again when Claude
+exits successfully and removes the private launch directory. The default opens
+an interactive session. `--prompt` runs one turn and returns native Claude JSON.
 
 Tool discovery can happen before the hook. Every managed call rereads the
 private attestation and checks the Git revision. The controller checks the
@@ -450,6 +453,11 @@ checkout under an independent nonce. The scripted provider turn completes and
 all three managed calls return a fence error. An approved resume under a new
 nonce writes the matching attestation, reads the verified checkpoint and exact
 pending report, and durably acknowledges it under the claimed generation.
+
+Run the same test with `--operator-handback-resume` to exercise the normal
+launcher. It also checks that preclaim, stale-attempt and noncanonical-root
+requests stop before the provider, and that the approved launch cleans up its
+private directory.
 
 Run the matching test with a worker still active in a separate linked worktree.
 

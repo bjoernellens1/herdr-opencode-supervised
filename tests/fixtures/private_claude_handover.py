@@ -112,6 +112,7 @@ class FixtureQuotaMessages(FixtureMessages):
 
 class FixtureResumeMessages(FixtureMessages):
     def do_POST(self):
+        self.server.posts += 1
         if self.server.phase == "initial":
             return super().do_POST()
         try:
@@ -134,6 +135,8 @@ class FixtureResumeMessages(FixtureMessages):
         step = self.server.step
         fenced = self.server.expect_fenced
         artifact = self.server.resume_artifact
+        if self.server.operator_approved is not None:
+            artifact = self.operator_attestation()
         if artifact is not None:
             require(artifact.exists() == (not fenced), "native resume hook published the wrong launch receipt state")
             advertised = {tool["name"] for tool in payload["tools"] if tool["name"].startswith("mcp__hos__")}
@@ -199,6 +202,25 @@ class FixtureResumeMessages(FixtureMessages):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def operator_attestation(self):
+        receipts = list(self.server.launch_root.glob("hos-claude-resume-*/resume-attestation.json"))
+        require(len(receipts) == 1, "operator launcher did not publish exactly one private attestation")
+        artifact = receipts[0]
+        directory, info = artifact.parent.lstat(), artifact.lstat()
+        require(stat.S_ISDIR(directory.st_mode) and stat.S_IMODE(directory.st_mode) == 0o700
+                and stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                and directory.st_uid == info.st_uid == os.geteuid() and info.st_nlink == 1
+                and 0 < info.st_size <= 4096, "operator launcher did not protect its native attestation")
+        receipt = json.loads(artifact.read_bytes())
+        nonce = receipt.get("nonce") if isinstance(receipt, dict) else None
+        require(isinstance(nonce, str) and re.fullmatch(r"[a-f0-9]{32}", nonce)
+                and receipt == dict(self.server.operator_approved, nonce=nonce),
+                "operator launcher attested a different checkout, claim or native session")
+        observed = artifact.parent, info.st_ino, nonce
+        require(self.server.operator_observed in (None, observed), "operator launch attestation changed during the turn")
+        self.server.operator_observed = observed
+        return artifact
 
 
 def await_terminal(fd, *markers, settle=0):
@@ -414,8 +436,9 @@ def probe(outside_netns):
             "changed_checkpoint_revision_rejected": True, "scripted_loopback_responses": provider.requests}
 
 
-def probe_handback_resume(outside_netns, *, attested=False):
+def probe_handback_resume(outside_netns, *, attested=False, operator=False):
     require_private_runtime(outside_netns)
+    attested = attested or operator
     home, repo = Path.home(), Path("/scratch/resume-checkout")
     home.mkdir()
     repo.mkdir()
@@ -476,6 +499,21 @@ def probe_handback_resume(outside_netns, *, attested=False):
                           "--expect-sequence", "1", "--task", "native-resume", "--assignment", "cloud-reviewer",
                           "--repo", str(repo), "--worktree", str(repo), "--provider-root", str(provider_root), "--approve")
 
+    def operator_command(*, attempt=None, artifact_root=repo):
+        return (sys.executable, "-B", str(SCRIPTS / "hos-cloud-resume"), "--project", project, "--holder", cloud,
+                "--generation", "3", "--attempt", attempt or activation["id"], "--expect-sequence",
+                str(saved["sequence"]), "--artifact-root", str(artifact_root), "--approve", "--claude", "/claude",
+                "--model", MODEL, "--prompt", RESUME_TEXT)
+
+    def refuse_operator(**changes):
+        posts = provider.posts
+        result = subprocess.run(operator_command(**changes), capture_output=True, timeout=18, cwd=repo,
+                                env=operator_env)
+        require(result.returncode > 0 and not result.stdout and provider.posts == posts
+                and not list(launch_root.glob("hos-claude-resume-*"))
+                and supervisor("inbox", "--unacked")[0]["id"] == RESUME_REPORT,
+                "refused operator launch reached the provider, changed the report or leaked a launch directory")
+
     initial_settings = ()
     previous_sequence = 0
     if attested:
@@ -497,6 +535,7 @@ def probe_handback_resume(outside_netns, *, attested=False):
         provider = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), FixtureResumeMessages))
         provider.phase, provider.requests, provider.step, provider.error = "initial", 0, 0, None
         provider.expect_fenced, provider.resume_artifact = False, None
+        provider.posts, provider.operator_approved, provider.operator_observed = 0, None, None
         thread = threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
         thread.start()
         stack.callback(thread.join, 2)
@@ -504,6 +543,11 @@ def probe_handback_resume(outside_netns, *, attested=False):
         claude_env = {**env, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{provider.server_port}",
                       "ANTHROPIC_API_KEY": "synthetic-private-fixture-key", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                       "CLAUDE_CODE_MAX_RETRIES": "0", "API_TIMEOUT_MS": "5000"}
+        if operator:
+            launch_root = Path("/scratch/launcher-tmp")
+            launch_root.mkdir(mode=0o700)
+            operator_env = {**claude_env, "TMPDIR": str(launch_root)}
+            provider.launch_root = launch_root
         claude = ("/claude", "-p", "--model", MODEL, "--output-format", "json", "--tools", "",
                   "--strict-mcp-config", "--setting-sources", "user")
         initial = json.loads(run(*claude, "--mcp-config", '{"mcpServers":{}}', "--session-id", session,
@@ -547,6 +591,8 @@ def probe_handback_resume(outside_netns, *, attested=False):
         supervisor("ack", RESUME_REPORT, "--holder", cloud, "--generation", "3", expected=3)
         supervisor("handback-claim", *common, "--holder", cloud, expected=2)
         require(len(supervisor("inbox", "--unacked")) == 1, "preclaim attempts lost the pending report")
+        if operator:
+            refuse_operator()
         claimed = supervisor("handback-claim", *common, "--holder", cloud, "--approve")
         require(claimed["owner"]["holder"] == cloud and claimed["owner"]["generation"] == 3,
                 "claim did not create the intended cloud generation")
@@ -561,6 +607,9 @@ def probe_handback_resume(outside_netns, *, attested=False):
                                   str(saved["sequence"]), "--approve")
             require(approved["session"] == session and approved["enrollment"] == original["id"],
                     "resume preflight selected a different original native session")
+        if operator:
+            refuse_operator(attempt=uuid.uuid4().hex)
+            refuse_operator(artifact_root=f"{repo}/../{repo.name}")
 
         def resume_cli(*, fenced=False):
             provider.step, provider.error, provider.expect_fenced = 0, None, fenced
@@ -582,9 +631,15 @@ def probe_handback_resume(outside_netns, *, attested=False):
             return (*claude, "--mcp-config", mcp, *settings, *allowed, "--resume"), nonce
 
         def resume(actual_session, *, fenced=False):
-            invocation, nonce = resume_cli(fenced=fenced)
+            if operator and not fenced:
+                provider.step, provider.error, provider.expect_fenced = 0, None, False
+                provider.resume_artifact, provider.operator_approved = None, approved
+                invocation, launch_env, nonce = operator_command(), operator_env, None
+            else:
+                invocation, nonce = resume_cli(fenced=fenced)
+                invocation, launch_env = (*invocation, actual_session, RESUME_TEXT), claude_env
             try:
-                result = json.loads(run(*invocation, actual_session, RESUME_TEXT, command_env=claude_env))
+                result = json.loads(run(*invocation, command_env=launch_env))
             except RuntimeError as exc:
                 if provider.error:
                     raise RuntimeError(f"private provider rejected native continuation: {provider.error}") from exc
@@ -605,7 +660,13 @@ def probe_handback_resume(outside_netns, *, attested=False):
             require(provider.requests == 1 and provider.step == 0 and supervisor("inbox", "--unacked")[0]["id"] == RESUME_REPORT,
                     "unknown session reached the provider or changed the report")
         nonce = resume(session)
-        if attested:
+        if operator:
+            require(provider.operator_observed is not None, "provider did not observe the operator launch attestation")
+            directory, _, nonce = provider.operator_observed
+            require(nonce != wrong_nonce and not directory.exists() and not list(launch_root.glob("hos-claude-resume-*"))
+                    and provider.requests == provider.posts == 10,
+                    "operator launch reused a nonce, left a private directory or made extra requests")
+        elif attested:
             artifact = provider.resume_artifact
             require(nonce != wrong_nonce and stat.S_IMODE(artifact.stat().st_mode) == 0o600
                     and json.loads(artifact.read_bytes()) == dict(approved, nonce=nonce) and provider.requests == 10,
@@ -621,6 +682,10 @@ def probe_handback_resume(outside_netns, *, attested=False):
               "existing_wrong_session_fenced_from_all_three_tools": True, "independent_launch_nonces": True,
               "wrong_session_reached_scripted_provider": True, "only_three_managed_tools_advertised": True} if attested
              else {"unknown_session_refused_before_provider": True})
+    if operator:
+        proof.update(operator_cli=True, preclaim_operator_launch_refused=True, stale_attempt_refused=True,
+                     lexical_artifact_root_refused=True, private_attestation_observed_during_turn=True,
+                     private_launch_directory_cleaned=True)
     return {"claude": version, "same_native_session": True, "verified_checkpoint_consumed": True,
             "unapproved_claim_and_preclaim_ack_refused": True, **proof,
             "report_acknowledged_generation": 3,
@@ -634,13 +699,15 @@ def main():
     mode.add_argument("--quota-transition", action="store_true", help="exercise the bundled Claude quota hooks")
     mode.add_argument("--handback-resume", action="store_true", help="resume the original native session after handback")
     mode.add_argument("--attested-handback-resume", action="store_true", help="verify the native resume hook and scoped MCP fence")
+    mode.add_argument("--operator-handback-resume", action="store_true", help="verify the operator launcher after claimed handback")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.claude.is_absolute():
         parser.error("use an absolute local Claude Code 2.1.345 binary path")
     if args.outside_netns:
-        if args.attested_handback_resume:
-            print(json.dumps(probe_handback_resume(args.outside_netns, attested=True), indent=2))
+        if args.attested_handback_resume or args.operator_handback_resume:
+            print(json.dumps(probe_handback_resume(args.outside_netns, attested=args.attested_handback_resume,
+                                                   operator=args.operator_handback_resume), indent=2))
             return 0
         run = probe_handback_resume if args.handback_resume else probe_quota if args.quota_transition else probe
         print(json.dumps(run(args.outside_netns), indent=2))
@@ -665,6 +732,8 @@ def main():
             argv.append("--handback-resume")
         if args.attested_handback_resume:
             argv.append("--attested-handback-resume")
+        if args.operator_handback_resume:
+            argv.append("--operator-handback-resume")
         return subprocess.run(argv, timeout=55).returncode
 
 

@@ -12,6 +12,16 @@ python3 context/eval/create_fixture.py "$HOME/.local/state/hos/context-fixture-$
 
 This creates two disposable repositories with the same basename and different fake origin remotes, an alpha linked worktree, a tiny Python program and a 5,001-line synthetic log. Nothing accesses a real remote. Do not push. Use the printed absolute paths. Verify `python3 -m unittest discover` inside the alpha repository. The fixture is small enough for quick permission/recall checks, not a representative performance benchmark.
 
+The pinned Memex transcript boundary passed in a disposable network-isolated fixture. Native lexical search returned six exact records from two same-basename Git projects across Claude, Codex and OpenCode V2. Each original session page matched its search record ID and source path. The usage query returned both projects when given the combined source corpus. When given only alpha's sources, it matched these native fixture counters.
+
+| Source | Uncached input | Cache read | Cache write | Output |
+| --- | ---: | ---: | ---: | ---: |
+| Claude | 11 | 13 | 17 | 7 |
+| Codex | 60 | 40 | 0 | 25 |
+| OpenCode V2 | 19 | 23 | 29 | 13 |
+
+Run `python3 context/eval/verify_memex.py --binary /path/to/verified/memex` to reproduce. This qualifies the exact retrieval portion of M1 and the synthetic project-isolation portion of M4. The M1–M5 live capture, injection and current-source checks still require separate harness sessions.
+
 | ID | Test | Ground truth / gate |
 | --- | --- | --- |
 | M1 | Claude session reads alpha policy, records actual decision; exit; new Codex session in linked alpha worktree recalls it without manually pasting | 17, ALPHA-CONTEXT-72, correct source; exact evidence recoverable via Memex |
@@ -28,6 +38,32 @@ This creates two disposable repositories with the same basename and different fa
 | U1 | Agent Chat sends one prompt and interrupts same HOS session | same hc session, proper owner, no duplicate execution or provider escape |
 
 For cross-agent tests use real separate sessions (and inspect native hook logs), not a single conversation pretending to transfer. Wait for recorded observations using upstream queue status, bound the timeout and record dropped/backlogged events. Test with synthetic facts before enabling capture on real history. Check exact transcript retrieval and distillation separately; memory absence is not proof the indexing daemon failed. Do not mark a retrieval pass if the answer came from rereading policy.txt rather than the seeded memory. Then explicitly validate the retrieved fact against current source. For the stale test, record the old and new commits.
+
+### Scoped context and observer controls
+
+```sh
+python3 -m unittest discover -s tests -p test_context_boundaries.py -v
+```
+
+The fixture exercises the actual supervisor CLI and stdio MCP server over a private store.
+It seeds the two same-basename Git projects with different revisions, canaries and memory
+artifacts, plus the same report ID. The managed MCP server refuses the other project's linked
+checkout before invoking Herdr, refuses an attempt to override the handover project, and marks
+the other artifact root's evidence as conflicting. After the acknowledging MCP process is killed,
+a fresh process recovers the original checkpoint and acknowledgement. The other project's report
+remains unacknowledged, and the previous holder is fenced after transfer.
+
+The observer fixture starts disposable gateway handlers over a private configuration and
+metrics directory. A pause written with the context CLI is respected by a newly created
+gateway handler. Disabled and paused requests return 503 with retry guidance, and the
+wrong model returns 400. Each refusal precedes model admission and service control. The
+deferred requests remain visible through the context metrics reader. No observer or model
+process is started.
+
+These are CPU checks of the project boundary, durable context recovery and selected P1/R1
+controls. Live Explorer write, shell, network and accelerator denials, native observer
+process restart and queue recovery, and NPU contention, warm preemption and exclusive
+reservation tests remain separate gates.
 
 ## Paired performance evaluation
 
@@ -46,7 +82,204 @@ Use a complete pairing per arm set; run smaller separate comparison files rather
 
 Use Memex native usage and provider-native reports/transcripts for cloud counters. Reconcile non-overlapping categories: Anthropic uncached input, cache creation, cache read, output; for providers that include cached input in total, subtract it once to derive uncached input. Cache creation only if separately reported; do not double count. Token usage is not subscription cost. If the required counters cannot be established, leave that run outside the numeric paired file with reason in failure/coverage report; do not silently drop it. Include all comparable failed tasks, retries and review time, not only successes. Do not use HOS local-token count as a proxy for cloud-token savings.
 
-## Machine-readable results
+### RTK evidence-fidelity screen
+
+The December 11 screen used the checksum-verified RTK OSS v1.3.0 Linux binary
+and a disposable repository with network isolation. It compared raw and filtered
+stdout plus stderr bytes while checking exact evidence markers and exit codes.
+[Pinned upstream release](https://github.com/rtk-ai/rtk/releases/tag/v1.3.0)
+
+| Fixture | Raw bytes | Filtered bytes | Required evidence retained | Exit status |
+| --- | ---: | ---: | ---: | ---: |
+| `git status --short` | 66 | 65 | 4/4 paths | 0 both |
+| `git diff -- planner.py` | 185 | 179 | 2/2 changed lines | 0 both |
+| `rg -n generation_record evidence.txt` | 2,271 | 1,034 | 25/60 matches | 0 both |
+| Failing unittest via `rtk test` | 709 | 184 | 0/2 failure markers | 1 both |
+
+Retain raw search and failure output for evidence. Keep broad RTK hooks disabled
+until a narrower scope shows both material savings and preserved evidence. These
+are tool-output bytes on synthetic fixtures. The remaining paired campaign measures
+model tokens and accepted tasks.
+
+## Freeze and score the 20-task campaign
+
+The checked-in task set covers five tasks each for navigation, failure triage, review and transfer.
+It uses real HOS source from the full revision pinned in `context/eval/hos_tasks.py` and synthetic
+case facts. Use a clone that contains that revision and the same detached source checkout for each arm. Give the worker its prompt and
+the planned synthetic history only. Keep the checks and raw results in a private directory
+outside the worker checkout. Use the existing synthetic fixture to seed project history for
+the selected retrieval arms and record the exact input corpus in the protocol.
+
+```bash
+python3 context/eval/freeze_hos_tasks.py prepare --repository /path/to/hos-clone \
+  --protocol /private/path/protocol.txt --output /private/path/campaign \
+  --supervisor "$SUPERVISOR" --model "$PINNED_MODEL" --arm baseline --arm memory
+```
+
+Preparation checks that every evidence anchor exists at the pinned revision and writes the
+exact prompt files, checks, protocol and strict evaluator manifest. The model and supervisor
+arguments identify the planned run. Preparation makes no model calls. Record the printed
+manifest digest before execution. The initial campaign freezes one cold pair per task.
+Use a separate campaign with additional cache conditions or replicates when a decision
+depends on repeatability.
+
+An independent reviewer can score each raw JSON result without knowing its arm. Each claim
+requires the exact value and the decisive source line. Correct source citations count toward
+evidence recall even when the answer derived from them is wrong. Acceptance requires every
+claim and citation to pass. Leave benchmark usage recording separate from the reviewer output.
+
+```bash
+python3 context/eval/freeze_hos_tasks.py grade --repository /path/to/hos-clone \
+  --check /private/path/campaign/checks/navigation-vision.json --result /private/path/result.json \
+  --run-id "$RUN_ID" --reviewer "$REVIEWER" >> /private/path/acceptance.jsonl
+```
+
+Before any run, choose at least 20 distinct real HOS tasks. For each task, save the
+exact prompt, repository identity and full starting commit, allowed scope, and the
+acceptance check or scoring rubric with the required evidence count. Use the same
+starting commit, prompt and check for every arm of the task. Assign an independent
+checker. Give the checker the acceptance specification and result artifact, with the
+arm hidden when practical.
+
+Save a private protocol file recording pinned experiment inputs, including HOS and
+extension versions, model and reasoning settings, arm profiles, history corpus,
+cache condition, hardware and usage accounting. Prepare a manifest with its SHA-256
+and the exact planned pair matrix. Counterbalance the order of the arms across
+pairs. This abbreviated example shows one entry in the matrix:
+
+```json
+{
+  "schema_version": 1,
+  "protocol_sha256": "SHA256_OF_PROTOCOL_FILE",
+  "arms": ["baseline", "memory"],
+  "pairs": [
+    {
+      "task": "navigation-01",
+      "replicate": 1,
+      "supervisor": "claude",
+      "model": "PINNED_MODEL",
+      "revision": "FULL_STARTING_GIT_SHA",
+      "cold_or_warm": "cold",
+      "prompt_sha256": "SHA256_OF_PROMPT_FILE",
+      "acceptance_sha256": "SHA256_OF_ACCEPTANCE_SPEC",
+      "evidence_total": 2,
+      "order": ["memory", "baseline"]
+    }
+  ]
+}
+```
+
+Record the exact manifest file digest with the experiment owner before execution.
+Use lowercase hexadecimal digests. For each arm, start from the planned commit and
+record the ordinary usage row fields below plus a unique `run_id`, `prompt_sha256`,
+`result_sha256` for the resulting private artifact, and the 1-based `position`
+within the frozen pair order. Omit the inline acceptance and evidence scores.
+The reviewer writes a separate `acceptance.jsonl` with one record per run:
+
+```json
+{"run_id":"navigation-01-memory","result_sha256":"SHA256_OF_RESULT_ARTIFACT","acceptance_sha256":"SHA256_OF_ACCEPTANCE_SPEC","reviewer":"INDEPENDENT_CHECKER_ID","acceptance_source":"PRIVATE_CHECK_RESULT_REFERENCE","accepted":true,"evidence_correct":2}
+```
+
+```bash
+hos-context-eval /private/path/runs.jsonl --campaign /private/path/manifest.json \
+  --campaign-sha256 "$recorded_manifest_sha256" --acceptance /private/path/acceptance.jsonl \
+  > /private/path/report.json
+```
+
+Strict campaign scoring verifies the recorded manifest digest, planned coverage,
+prompt and order pins, and the join between run artifacts and acceptance records.
+Reviewers and operators supply the actual checks and provenance. The evaluator
+checks their recorded identities and digests. Keep the underlying private files
+for audit. A whole missing pair invalidates the campaign score. Preserve setup
+and usage failures in a separate coverage report until all required run counters
+can be established.
+
+### Import a saved Codex receipt
+
+Save one native `codex exec --json` stream per run, the exact submitted prompt and
+the raw final response used for review. The importer hashes the result after
+checking it matches the last native final message. A single terminal newline is
+allowed. Keep the receipt and artifacts private. The installed Codex CLI 0.177.1
+serializes the cache-write field in `turn.completed`. Earlier versions can emit
+exact input, cached input and output totals without that field. [Codex 0.177.1 event schema](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/exec/src/exec_events.rs#L56-L68), [Codex 0.121.0 event schema](https://github.com/openai/codex/blob/rust-v0.121.0/codex-rs/exec/src/exec_events.rs#L55-L63)
+
+Use `codex exec --json` receipts for cold runs in fresh threads. Codex CLI 0.177.1 emits the
+latest cumulative thread usage, and a resumed thread can restore earlier usage.
+Use the app-server and rollout receipts below for warm continuation. [Codex 0.177.1 JSONL event processor](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L115-L126), [Codex 0.177.1 session restore](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/core/src/session/mod.rs#L1773-L1781)
+
+Record the observed task, replicate, supervisor, model, Git revision, cache state,
+arm and position with the run ID. Use the measured subprocess duration as `wall_s`
+and record the exit code, exact receipt SHA-256, retry count and manual handover
+tokens. The run counters must cover the same invocation as the receipt.
+
+```json
+{
+  "task": "navigation-vision", "replicate": 1, "supervisor": "codex", "model": "PINNED_MODEL",
+  "revision": "FULL_STARTING_GIT_SHA", "cold_or_warm": "cold", "arm": "baseline", "position": 1,
+  "run_id": "navigation-vision-baseline", "wall_s": 12.5, "retries": 0, "manual_handover_tokens": 0,
+  "exit_code": 0, "receipt_sha256": "SHA256_OF_NATIVE_JSONL"
+}
+```
+
+```bash
+hos-context-eval /private/path/native.jsonl --ingest-codex /private/path/capture.json \
+  --campaign /private/path/manifest.json --campaign-sha256 "$recorded_manifest_sha256" \
+  --prompt /private/path/prompt.txt --result /private/path/final.json >> /private/path/runs.jsonl
+```
+
+Import checks the observed metadata and prompt against the frozen manifest. It
+counts cache reads and writes once by subtracting both from native total input,
+and takes output directly from the native receipt. If the receipt omits cache
+writes, `cache_write` and `input_uncached` stay unknown for that run and its arm
+aggregate. Exact input and output totals still contribute to token volume and
+tokens per accepted task. A reported zero reflects the CLI counter. Codex can
+serialize zero when an upstream response omits cache-write details. [Codex 0.177.1 usage conversion](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/codex-api/src/sse/responses.rs#L114-L145), [Codex 0.177.1 cache-usage test](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/codex-api/src/sse/responses.rs#L863-L886)
+
+Missing total usage, invalid duration, duplicate usage and failed or incomplete
+streams yield no row. Record those runs in the coverage report. The importer runs
+offline, and the separate reviewer receipt records task acceptance.
+
+### Import a resumed Codex turn
+
+Capture the local app-server JSONL stream and the complete canonical rollout for
+the measured root turn. Record the native turn ID from `turn/start`. In the capture
+JSON above, set `cold_or_warm` to `warm` and add `thread_id`, `turn_id`,
+`client_turn_id` and `rollout_sha256`. Copy `clientTurnId` from the completion,
+including `null` when the app-server supplies no client turn ID. Record
+the digest of the app-server JSONL in `receipt_sha256`. Take `wall_s` from the measured
+turn interval. Save the frozen prompt and the exact native final result for review.
+
+```bash
+hos-context-eval /private/path/app-server.jsonl --ingest-codex /private/path/capture.json \
+  --rollout /private/path/rollout.jsonl --campaign /private/path/manifest.json \
+  --campaign-sha256 "$recorded_manifest_sha256" --prompt /private/path/prompt.txt \
+  --result /private/path/final.json >> /private/path/runs.jsonl
+```
+
+The importer matches the native app-server completion and the persisted start and
+completion of the same root turn. It verifies the final message against the result,
+sums each matching response ID once and checks the sum against the native
+`turn_token_usage` counter. Replay notifications and compaction checkpoints can
+repeat usage snapshots. Only response records contribute to the sum. A compaction
+with an identified response requires its corresponding usage record. [Codex native completion](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/app-server/src/bespoke_event_handling.rs#L1535-L1559), [Codex rollout usage record](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/protocol/src/protocol.rs#L2470-L2483), [Codex turn accumulator](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/core/src/state/session.rs#L248-L288)
+
+A private loopback fixture exercised two native turns on installed Codex 0.177.1
+with a scripted provider. The CLI imported 44 input and 7 output tokens from the
+second root turn, including 2 cached input tokens. It excluded the first turn's
+43 tokens. Both completions had `clientTurnId: null`.
+
+Measure the direct root turn under the pinned model. The recorded usage is limited
+to responses for which Codex observed usage. Account for child-thread and background
+model work separately when the protocol permits it. Preserve incomplete or conflicting
+native evidence in the coverage report. [Codex usage persistence](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/core/src/session/mod.rs#L6002-L6026), [Codex foreground and background compaction](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/core/src/compact_remote_v2.rs#L505-L541)
+
+Read `relative_cloud_tokens_per_accepted_reduction_pct` alongside acceptance,
+evidence recall, wall time and manual handover. This percentage compares total
+observed cloud spend per accepted task, including failed attempts. It is unknown
+when an arm accepted no tasks or the baseline consumed zero tokens. The existing
+`relative_cloud_token_reduction_pct` compares total recorded token volume.
+
+## Exploratory machine-readable results
 
 Create a private JSONL with one record per task / replicate / model / revision / cache condition / arm, using this schema (numbers below are synthetic examples only):
 
@@ -60,6 +293,6 @@ hos-context-eval /private/path/runs.jsonl > /private/path/report.json
 hos-context observer stats
 ```
 
-The evaluator validates identities, nonnegative known counters and complete pairing, stratifies model/provider/cache condition, reports token volume, acceptance, evidence recall, paired pass/fail regressions and tokens per accepted task. No billing estimates or claims from unpaired data. Save raw run records and references privately. Record skipped/incomplete usage coverage, failed setup tests and confounds separately. Suggested adoption gate: zero permission/privacy/experiment violations, no critical baseline-pass/candidate-fail regressions, at least 95% recall of required evidence and no false verified claim, meaningful reduction in cloud tokens per accepted task (initial target 20% for combined), lower manual handover burden, and no unacceptable wall-time/latency regressions. Treat this as a proposed threshold, not a result.
+The exploratory evaluator validates observed identities, nonnegative known counters and complete pairing within the supplied rows. It stratifies model/provider/cache condition and reports token volume, acceptance, evidence recall, paired pass/fail regressions and tokens per accepted task. Use the frozen campaign mode above for registration and independent acceptance. No billing estimates or claims from unpaired data. Save raw run records and references privately. Record skipped/incomplete usage coverage, failed setup tests and confounds separately. Suggested adoption gate: zero permission/privacy/experiment violations, no critical baseline-pass/candidate-fail regressions, at least 95% recall of required evidence and no false verified claim, meaningful reduction in cloud tokens per accepted task (initial target 20% for combined), lower manual handover burden, and no unacceptable wall-time/latency regressions. Treat this as a proposed threshold, not a result.
 
 For real hardware record NPU observer load and memory profile; compare baseline GPU workload versus overlap with `hos validate overlap` using the existing host protocol. For strict runs use `hos experiment --exclusive` and suspend CPU-heavy indexing. Measure actual observer-induced foreground delay and upstream drop count. If the NPU is usually occupied by an idle agent slot, schedule manual cataloging windows rather than claim continuous processing.

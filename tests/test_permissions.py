@@ -162,6 +162,22 @@ class Semantics(unittest.TestCase):
             self.assertTrue((Path(tmp) / "opencode.json.bak").is_file())
 
 class RolePermissions(unittest.TestCase):
+    def test_local_supervisor_only_has_checkout_inspection(self):
+        role = "local-supervisor"
+        rules = rules_for(role)
+        self.assertEqual(rules, generator().permissions(role, ("ssh rtx4090",)))
+        self.assertEqual(CONFIG["agents"]["hos-" + role]["steps"], 300)
+        for action in ("read", "glob", "grep"):
+            self.assertEqual(file_effect(rules, action, WORKTREE + "/src/model.py"), "allow")
+            self.assertEqual(file_effect(rules, action, "/tmp/private/logs"), "deny")
+            self.assertEqual(file_effect(rules, action, WORKTREE + "/.git/config"), "deny")
+            self.assertEqual(file_effect(rules, action, WORKTREE + "/deploy/.env"), "deny")
+        for action, resource in (("shell", "git status"), ("shell", "hc run implementer"),
+                                 ("shell", "hos worker"), ("edit", "src/model.py"), ("subagent", "hos-implementer"),
+                                 ("mcp", "hos_spawn"), ("hos_spawn", "*"), ("websearch", "HOS"), ("skill", "graft")):
+            with self.subTest(action=action, resource=resource):
+                self.assertEqual(effect(rules, action, resource), "deny")
+
     def test_hos_report_is_the_only_hos_command_and_cannot_be_chained(self):
         for role in ALL:
             rules = rules_for(role)

@@ -38,24 +38,19 @@ Install only in a dedicated trusted evaluation profile at first. Native plugins 
 
 ### 3.1 Memex (raw evidence and accounting)
 
-Use the exact upstream nicosuave/memex, not another similarly named project. Install its reviewed pinned release or build the pinned source using upstream instructions. Then:
+HOS pins Memex `v0.37.0` from `nicosuave/memex` at `e364e0899a66941d5657a4cdb333ff723a3099a1`.
+The upstream Linux x86_64 archive and its extracted executable hashes are recorded in `context/extensions.json`.
+Run the fixture with the extracted executable in a disposable location. [Pinned release](https://github.com/nicosuave/memex/releases/tag/v0.37.0)
 
 ```bash
-memex index
-memex skill install --target shared
-memex skill install --target claude
-memex daemon enable --continuous
+python3 context/eval/verify_memex.py --binary /path/to/verified/memex
 ```
 
-Enable `token_usage = true` in the existing ~/.memex/config.toml using a TOML-aware merge; preserve other keys. Verify `memex usage`, `memex search "FIXTURE-R42" --format text`, `memex sessions --cwd . --limit 5`, and `memex session SESSION_ID`. Check the actual record's source/runtime/project, not just snippets. Use BM25 first (no GPU or cloud calls). For strict timed experiments stop/pause continuous indexing using the installed daemon's supported controls after validating the exact CLI; background CPU and I/O can affect measurements.
+The verifier checks the binary digest and version and starts it under Bubblewrap with networking disabled and generated transcripts mounted read-only. It explicitly builds a lexical index in scratch space and reads back records by session ID, exact source path and record ID. It checks Claude JSONL, Codex JSONL and the OpenCode V2 SQLite projection.
 
-Native supervisor MCP registrations (only after backup and review, avoid duplicates):
-```bash
-claude mcp add --scope user memex -- memex mcp --transport stdio
-codex mcp add memex -- memex mcp --transport stdio
-```
+Live retrieval should use an explicitly reviewed corpus and the absolute checkout via `search --cwd`. Keep the source path and session/record IDs when retrieving the original. The pinned `usage` CLI has no `--cwd` filter and can scan sources to cache counters. Give it only the approved project corpus and a private writable index. Treat reconstructed counters as usage evidence alongside native logs. For the isolated OpenCode V2 profile, the reviewed corpus source derives from `~/.local/share/hos/opencode-v2/opencode` and is exposed through `OPENCODE_DATA_DIR`. HOS worker stdout JSONL and the OpenCode V2 database are distinct sources.
 
-Use a project/session filter for retrieval. The MCP can search other projects; do not automatically allow it in restricted OpenCode roles. The shared skill also guides manual retrieval. The installed skill may not be callable under HOS role permissions until explicitly audited. In Herdr-core use a named terminal to run the existing Memex TUI; do not let its generic resume bypass HOS for local OpenCode sessions. Test history across all three harnesses using the fixture before indexing real history. Native transcripts remain authoritative.
+Native Memex tools can search across projects. Worker MCP permissions, global indexing and daemon enablement remain behind live scope and lifecycle qualification. Verify actual HOS OpenCode records and project/session identity before enabling capture or resume on live work. Keep native transcripts authoritative.
 
 ### 3.2 Claude-Mem — one local worker, all three runtimes
 

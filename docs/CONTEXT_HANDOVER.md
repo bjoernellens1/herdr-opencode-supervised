@@ -24,3 +24,106 @@ Owner objective: preserve Herdr-core as orchestration, add native shared knowled
 - Small focused patch/PR for any required HOS extension or upstream compatibility issue; no wholesale rewrite, no fake success.
 
 Do not treat offline CI as proof of hardware, native plugin, or cross-agent behavior. The configured local-only policy is not a security boundary against arbitrary same-user code; use supported OS isolation and verify real processes.
+
+## Durable supervisor handover
+
+The supervisor stores the latest approved checkpoint in the existing SQLite database. Use the
+same explicit logical project as ownership, quota signals and the supervisor MCP server.
+The checkpoint carries the approving holder, generation and sequence. A different owner can
+read an existing checkpoint after transfer. Only the active holder at the current generation
+can save a replacement. A save also verifies the sequence the writer last read, so simultaneous
+writes cannot silently overwrite one another.
+
+| Command | Behavior |
+|---|---|
+| `hos-supervisor --project team-hos handover-read` | Read the checkpoint, current ownership and up to 50 project report ACK records. |
+| `hos-supervisor --project team-hos handover-save --holder codex --generation 1 --expect-sequence 0 < checkpoint.json` | Save an approved, redacted JSON checkpoint. Use sequence 0 for the first save and the last read sequence thereafter. |
+| `hos-supervisor --project team-hos handover-context --artifact-root /path/to/approved-evidence` | Read the checkpoint and verify the referenced plan and evidence files. |
+| `hos_handover` with `verify: true` | Verify evidence within the MCP server's configured project and `HOS_HANDOVER_ARTIFACT_ROOT`. |
+
+The MCP tool accepts only the verification flag. It uses the project and supervisor identity
+configured on that server. A prospective supervisor can read the checkpoint while ownership
+is pending. Saves take place through the generation-fenced CLI.
+
+`checkpoint.json` is a JSON object of at most 32 KiB. It includes these fields.
+
+| Field | Contents |
+|---|---|
+| `repository`, `revision` | Stable repository identifier and full Git commit SHA. |
+| `plan` | Relative `path` and lowercase `sha256` for the approved plan. |
+| `tasks` | Up to 64 entries with `id`, `title`, `state` (`open`, `active`, `blocked` or `accepted`) and an `acceptance` list of one to eight criteria. |
+| `assignments` | Up to 32 entries with a native assignment `name`, approved `task` ID, `source` (`claude`, `codex` or `opencode`) and `session` ID or null. |
+| `pending_decisions` | Up to 24 entries with `id`, `task` ID and `question`. |
+| `evidence` | Up to 16 entries with `id`, `task` ID, `kind`, `source`, relative `path`, lowercase `sha256` and `session` (null for non-transcripts). |
+
+Accepted tasks must cite an `artifact` with `source: "host"`. Verify that the plan and acceptance
+artifact are present before relying on an accepted state. The repository and revision are
+assertions from the approving supervisor. File verification checks local bytes against the
+registered SHA-256. It does not rerun tests or prove that a file came from a Git commit.
+
+The receiver gets the checkpoint even when the evidence root or optional memory is absent.
+The report projection includes acknowledgement metadata and omits report bodies. It lists
+unacknowledged reports first and flags a truncated projection. Use the original project inbox
+to check other report IDs. Match assignment names and sessions to live HOS state before
+steering or resuming work.
+
+Evidence verification accepts regular files up to 128 KiB under the configured artifact
+directory. It refuses symbolic links below that root. For a `transcript`, register an immutable
+copy of a bounded native JSONL segment with a session ID that matches the assignment. Codex
+segments need a `session_meta` record. The result records session identity and an assistant
+event count. Assistant text, user text, tool arguments and provider payloads stay in the
+original transcript. Review checkpoint prose before saving. Known credential patterns and
+control characters fail validation.
+
+A `memory` export from `memex`, `claude-mem` or `graft` is optional. Its local JSON file must name
+the same `project`, `repository`, `revision`, `source` and `task`. The reader verifies identity
+and digest and reports `missing`, `stale`, `conflicting`, `oversized`, `unavailable` or
+`verified` as applicable. It does not inject memory prose or change approved task state.
+
+### Capture metadata from a named OpenCode assignment
+
+Run the helper from the HOS checkout with an existing evidence directory. The canonical
+plan task needs a unique stable ID and an explicit `by:` entry naming the HOS assignment.
+
+```sh
+scripts/hos-handover-capture --project team-hos --repo /path/to/hos-plan-worktree \
+  --task approved-task-id --artifact-root /path/to/approved-evidence
+```
+
+The helper checks the assignment belongs to the same Git project, verifies any recorded
+logical project, and reads only the named assignment's registered HOS JSONL log. Each assistant
+event must carry the recorded OpenCode session ID. Missing, ambiguous, changing, oversized,
+symlinked or mixed-session evidence fails capture. A session must already be recorded in HOS
+assignment metadata. The helper does not search for an interactive session whose record has
+no native log.
+
+The private, content-addressed file records session and task identity, the source-byte hash
+and assistant-event markers. Assistant prose, user messages, tool arguments and absolute log
+paths stay out of both the file and command output. The emitted `assignment` and `evidence`
+objects can be added to the approved checkpoint. Save it with `handover-save` and use the same
+artifact directory for `handover-context`, which verifies the exported file's digest and
+session metadata. The capture leaves owner and checkpoint state to the fenced save.
+
+### Verify evidence across managed handover
+
+```sh
+python3 -m unittest discover -s tests -p test_handover_capture.py -v
+```
+
+The lifecycle fixture captures OpenCode event metadata on a disposable linked checkout at
+the approved revision. The real supervisor CLI commits a cloud checkpoint, transfers
+ownership to the reserved local holder using a synthetic ready receipt, then returns
+ownership to the original cloud holder using a linked quota recovery and explicit handback
+approval. New MCP processes verify the checkpoint while each receiver is pending and after
+the ownership transfer commits.
+
+All four reads recover the same plan digest, revision, task, pending decision, approved
+assignment, exact session and assistant-event count. The acknowledged report stays
+acknowledged, and the previous holder is fenced. Supplemental files are marked missing,
+stale or conflicting according to their evidence, with the original context intact.
+An unrelated logical project returns no checkpoint or reports. Raw transcript and memory
+prose stay out of the verified context.
+
+The fixture exercises durable ownership and evidence retrieval with private synthetic
+records. Live OpenCode capture and continuation, Claude and Codex session selection,
+and optional memory export wiring remain separate qualification steps.

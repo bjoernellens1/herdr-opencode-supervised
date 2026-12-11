@@ -17,7 +17,7 @@ HOST_ENV="${HOS_HOST_ENV:-$HOME/.config/hos/host.env}"
 TEMPLATES_DIR="${HOS_HERDR_TEMPLATES_DIR:-$HOME/.config/herdr-core/templates}"
 CLAUDE_CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 AGENTS_DIR="${HOS_AGENTS_DIR:-$HOME/.agents}"
-SCRIPTS=(hos hos-supervisor hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval)
+SCRIPTS=(hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 cmd="${1:-}"; [[ -n "$cmd" ]] && shift || true
@@ -44,13 +44,52 @@ latest_backup() {
 require_idle() {
   local out n
   out=$(hos agents --json 2>/dev/null) || die "cannot read 'hos agents' (runtime state unknown); refusing"
-  n=$(printf '%s' "$out" | python3 -c "import sys,json; d=json.load(sys.stdin); print(len([a for a in d.get('assignments',[]) if a.get('state') in ('running','starting') or a.get('holds_lease')]))" 2>/dev/null) \
+  n=$(python3 -c '
+import json, sys
+
+data = json.load(sys.stdin)
+assignments = data["assignments"]
+if not isinstance(assignments, list):
+    sys.exit(1)
+active = 0
+for row in assignments:
+    state, held = row["state"], row["holds_lease"]
+    if state not in {"starting", "running", "done", "failed", "busy", "cancelled", "lost"} or type(held) is not bool:
+        sys.exit(1)
+    active += state in {"starting", "running"} or held
+for key in ("leases", "agent_slots"):
+    for backend in ("gpu", "npu"):
+        state = data[key][backend]
+        if state not in {"free", "held"}:
+            sys.exit(1)
+        if state == "held":
+            print("held")
+            sys.exit()
+print(active)
+' <<<"$out" 2>/dev/null) \
     || die "unparsable 'hos agents' output (runtime state unknown); refusing"
+  [[ "$n" != held ]] || die "accelerator or agent slot lease active; refusing to touch the runtime"
   [[ "$n" == 0 ]] || die "$n active agent(s); finish or cancel them first"
   out=$(hos status 2>&1) || die "cannot read 'hos status'; refusing"
-  if grep -qE "(gpu|npu|admission) lease:.*held|(gpu|npu): server active" <<<"$out"; then
-    die "accelerator server or lease active; refusing to touch the runtime"
-  fi
+  python3 -c '
+import re, sys
+
+lines = sys.stdin.read().splitlines()
+for lane in ("admission", "gpu", "npu"):
+    prefix = f"{lane} lease:"
+    if [line for line in lines if line.startswith(prefix)] != [f"{prefix} free"]:
+        sys.exit(1)
+for backend in ("gpu", "npu"):
+    summaries = [line for line in lines if line.startswith(f"{backend}: server")]
+    listeners = [line for line in lines if line.startswith(f"{backend} ") and "listening:" in line]
+    if len(summaries) != 1:
+        sys.exit(1)
+    match = re.fullmatch(rf"{backend}: server (inactive|failed), lease free, assignments: -", summaries[0])
+    if not match or listeners != [f"{backend} {match[1]} listening: False"]:
+        sys.exit(1)
+if any(line.startswith("auto-routed assignments:") for line in lines):
+    sys.exit(1)
+' <<<"$out" || die "hos status does not establish an idle runtime (server, assignment or lease active or unknown); refusing"
 }
 
 # Every path activate may replace, "<backup-relative><TAB><live path>"
@@ -58,6 +97,7 @@ targets() {
   local s u t
   for s in "${SCRIPTS[@]}"; do printf 'lib/%s\t%s\n' "$s" "$LIB_DIR/$s"; done
   printf 'bin/hos\t%s\n' "$BIN_DIR/hos"
+  printf 'bin/hos-activate\t%s\n' "$BIN_DIR/hos-activate"
   printf 'bin/opencode\t%s\n' "$BIN_DIR/opencode"
   printf 'bin/hos-context\t%s\n' "$BIN_DIR/hos-context"
   printf 'bin/hos-context-eval\t%s\n' "$BIN_DIR/hos-context-eval"
@@ -86,38 +126,120 @@ targets() {
 do_backup() {
   [[ -d "$repo/.git" || -f "$repo/.git" ]] || die "$repo is not a git checkout"
   backup="${backup:-$STATE_DIR/$(date +%Y%m%d-%H%M%S)-$$}"
-  [[ ! -e "$backup/manifest.txt" ]] || die "backup $backup already exists"
+  [[ ! -L "$backup" && ! -e "$backup/manifest.txt" && ! -L "$backup/manifest.txt" ]] || die "backup $backup already exists"
   mkdir -p "$backup"; chmod 700 "$backup"
   local m="$backup/manifest.txt" rel live
-  { echo "# HOS backup $(date -Iseconds)"; echo "# repo_commit: $(git -C "$repo" rev-parse HEAD)"; } > "$m"
+  { echo "# HOS backup $(date -Iseconds)"; echo "# repo_commit: $(git -C "$repo" rev-parse HEAD)"; echo "# inventory: 1"; } > "$m"
   while IFS=$'\t' read -r rel live; do
     if [[ ! -e "$live" && ! -L "$live" ]]; then printf 'ABSENT\t%s\t%s\n' "$rel" "$live" >> "$m"; continue; fi
+    [[ -L "$live" || -f "$live" ]] || die "unsupported backup path type: $live"
     mkdir -p "$(dirname "$backup/$rel")"
-    cp -a "$live" "$backup/$rel"
+    cp -aT --remove-destination -- "$live" "$backup/$rel"
     if [[ -L "$live" ]]; then printf 'SYMLINK\t%s\t%s\t%s\n' "$rel" "$live" "$(readlink "$live")" >> "$m"
-    else printf 'FILE\t%s\t%s\t%s\t%s\n' "$rel" "$live" "$(stat -c %a "$live")" "$(sha256sum "$live" | cut -d' ' -f1)" >> "$m"; fi
+    else printf 'FILE\t%s\t%s\t%s\t%s\n' "$rel" "$live" "$(stat -c %a "$backup/$rel")" "$(sha256sum < "$backup/$rel" | cut -d' ' -f1)" >> "$m"; fi
   done < <(targets)
+  local digest
+  digest=$(sha256sum < "$m" | cut -d' ' -f1)
+  echo "# inventory-sha256: $digest" >> "$m"
   echo "# COMPLETE" >> "$m"
-  echo "backup: $backup ($(grep -cP '^(FILE|SYMLINK)\t' "$m") entries)"
+  echo "backup: $backup ($(grep -cP '^(FILE|SYMLINK)\t' "$m" || true) entries)"
 }
 
-# Restore every manifest entry (never host.env) and verify checksums. No idle check: callers decide.
+# Check all saved entries before touching installed paths. Legacy manifests have no
+# inventory checksum. Activation additionally requires an entry for every target.
+verify_inventory() {
+  local root="$1" phase="$2"
+  python3 - "$root" "$phase" "${3:-}" <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+root = Path(sys.argv[1]).resolve()
+phase, required = sys.argv[2:]
+sizes = {"FILE": 5, "SYMLINK": 4, "ABSENT": 3}
+
+
+def verify_entry(path, kind, expected):
+    if kind == "ABSENT":
+        return not os.path.lexists(path)
+    if kind == "SYMLINK":
+        return path.is_symlink() and os.readlink(path) == expected[0]
+    mode = path.lstat().st_mode
+    if not stat.S_ISREG(mode) or format(stat.S_IMODE(mode), "o") != expected[0]:
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == expected[1]
+
+
+try:
+    manifest = root / "manifest.txt"
+    if manifest.is_symlink():
+        raise ValueError("manifest is a symlink")
+    raw_lines = manifest.read_bytes().splitlines(keepends=True)
+    if not raw_lines or raw_lines[-1] != b"# COMPLETE\n":
+        raise ValueError("missing completion marker")
+    lines = [os.fsdecode(line.removesuffix(b"\n")) for line in raw_lines[:-1]]
+    versions = [line for line in lines if line.startswith("# inventory:")]
+    checksums = [line for line in lines if line.startswith("# inventory-sha256:")]
+    if versions or checksums:
+        digest = hashlib.sha256(b"".join(raw_lines[:-2])).hexdigest()
+        if versions != ["# inventory: 1"] or checksums != [f"# inventory-sha256: {digest}"] or lines[-1] != checksums[0]:
+            raise ValueError("inventory checksum mismatch")
+    inventory = {}
+    destinations = set()
+    for line in lines:
+        if line.startswith("#"):
+            continue
+        kind, rel, live, *expected = line.split("\t")
+        if (sizes.get(kind) != len(expected) + 3 or rel in inventory or live in destinations
+                or not re.fullmatch(r"[a-z]+/[^/]+", rel) or rel.split("/")[1] in {".", ".."}
+                or not Path(live).is_absolute()):
+            raise ValueError("invalid or duplicate inventory entry")
+        inventory[rel] = live
+        destinations.add(live)
+        destination = Path(live)
+        if phase == "saved":
+            saved = root / rel
+            if saved.parent.is_symlink() or not verify_entry(saved, kind, expected):
+                raise ValueError(f"saved entry mismatch: {rel}")
+            if rel != "config/host.env" and os.path.lexists(destination):
+                mode = destination.lstat().st_mode
+                if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                    raise ValueError(f"unsupported restore path type: {rel}")
+        elif rel != "config/host.env" and not verify_entry(destination, kind, expected):
+            raise ValueError(f"restored entry mismatch: {rel}")
+    if not {"lib/hos", "bin/hos", "config/host.env"} <= inventory.keys():
+        raise ValueError("missing core inventory entries")
+    if required:
+        for line in Path(required).read_text().splitlines():
+            rel, live = line.split("\t")
+            if inventory.get(rel) != live:
+                raise ValueError(f"missing activation target: {rel}")
+except (OSError, ValueError) as error:
+    sys.exit(f"backup inventory verification failed: {error}")
+PY
+}
+
+# Restore every manifest entry, except the host.env reference. No idle check: callers decide.
 restore_from() {
-  local b="$1" kind rel live a b2
-  while IFS=$'\t' read -r kind rel live a b2; do
+  local b="$1" kind rel live rest
+  verify_inventory "$b" saved || return 1
+  while IFS=$'\t' read -r kind rel live rest; do
     [[ "$rel" == config/host.env ]] && continue
     case "$kind" in
-      FILE|SYMLINK) mkdir -p "$(dirname "$live")"; cp -a "$b/$rel" "$live";;
-      ABSENT) rm -f -- "$live";;   # did not exist before activation
+      FILE|SYMLINK)
+        mkdir -p -- "$(dirname "$live")" && cp -aT --remove-destination -- "$b/$rel" "$live" || return 1;;
+      ABSENT) rm -f -- "$live" || return 1;;
     esac
-  done < <(grep -P '^(FILE|SYMLINK|ABSENT)\t' "$b/manifest.txt")
+  done < "$b/manifest.txt"
+  verify_inventory "$b" restored || return 1
   systemctl --user daemon-reload || true
-  local bad=0
-  while IFS=$'\t' read -r kind rel live a b2; do
-    [[ "$rel" == config/host.env ]] && continue
-    [[ "$(sha256sum "$live" | cut -d' ' -f1)" == "$b2" ]] || { echo "MISMATCH $live" >&2; bad=1; }
-  done < <(grep -P '^FILE\t' "$b/manifest.txt")
-  [[ $bad == 0 ]]
 }
 
 # Additive install: never overwrite an existing file (install.sh's preserve pattern).
@@ -144,12 +266,14 @@ do_activate() {
   [[ -z "$config" ]] || python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$config" || die "config is not valid JSON"
   require_idle
   [[ -n "$backup" ]] || do_backup
-  tail -n1 "$backup/manifest.txt" 2>/dev/null | grep -q '^# COMPLETE' || die "backup in $backup is missing or incomplete"
+  verify_inventory "$backup" saved <(targets) || die "backup in $backup is missing or incomplete"
   ( cd "$repo" && python3 -B -m unittest discover -s tests >/dev/null 2>&1 ) || die "test suite failed; not activating"
+  require_idle
   trap on_exit EXIT; mutating=1
   mkdir -p "$LIB_DIR" "$BIN_DIR" "$SYSTEMD_DIR" "$CONFIG_DIR"
   local s; for s in "${SCRIPTS[@]}"; do install -m 755 "$repo/scripts/$s" "$LIB_DIR/$s"; done
   ln -sfn "$LIB_DIR/hos" "$BIN_DIR/hos"
+  ln -sfn "$LIB_DIR/hos-activate" "$BIN_DIR/hos-activate"
   ln -sfn "$LIB_DIR/hos-context" "$BIN_DIR/hos-context"
   ln -sfn "$LIB_DIR/hos-context-eval" "$BIN_DIR/hos-context-eval"
   install -m 755 "$repo/scripts/opencode-wrapper.sh" "$BIN_DIR/opencode"
@@ -184,10 +308,9 @@ do_activate() {
 do_rollback() {
   backup="${backup:-$(latest_backup)}"
   [[ -n "$backup" ]] || die "no complete backup found in $STATE_DIR"
-  tail -n1 "$backup/manifest.txt" 2>/dev/null | grep -q '^# COMPLETE' || die "backup $backup is missing or incomplete"
   require_idle
-  restore_from "$backup" || die "restored files do not match backup checksums"
-  echo "rolled back from $backup; checksums verified"
+  restore_from "$backup" || die "rollback failed; review backup and installed entries"
+  echo "rolled back from $backup; inventory verified"
 }
 
 case "$cmd" in

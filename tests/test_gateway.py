@@ -1,7 +1,9 @@
 import importlib.machinery, importlib.util, json, tempfile, threading, time, unittest, types
-from http.client import HTTPConnection
+from contextlib import closing
+from http.client import HTTPConnection, HTTPResponse, IncompleteRead
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import socket
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -67,7 +69,66 @@ class LaneTests(Base):
         lane.preempt_flag().touch()
         self.assertTrue(lane.reap())
         self.assertEqual(self.hos.lease_status("gpu"), "free")
-        self.assertFalse(lane.preempt_flag().exists())
+        self.assertTrue(lane.preempt_flag().exists())
+
+    def test_live_reservation_survives_gateway_reap(self):
+        import contextlib
+        lane = self.lane()
+        lane.begin(None)
+        lane.end()
+        with contextlib.ExitStack() as reservation:
+            self.hos.acquire(reservation, [self.hos.experiment_lock("gpu")])
+            self.assertTrue(lane.reap())
+            self.assertFalse(lane.held)
+            self.assertTrue(self.hos.preempt_requested("gpu"))
+            with self.assertRaises(gw.Unavailable):
+                lane.begin(None)
+        self.assertFalse(self.hos.preempt_requested("gpu"))
+
+    def test_preempt_during_owner_probe_refuses_passthrough(self):
+        import contextlib
+        lane = self.lane()
+        with contextlib.ExitStack() as reservation:
+            def owner():
+                self.hos.acquire(reservation, [self.hos.experiment_lock("gpu")])
+                return True
+            with patch.object(lane, "owner_running", side_effect=owner):
+                with self.assertRaisesRegex(gw.Unavailable, "reserved"):
+                    lane.begin(None)
+            self.assertEqual(lane.status()["passthrough_active"], 0)
+
+    def test_status_waits_for_request_being_admitted(self):
+        lane = self.lane()
+        probing, release, querying = threading.Event(), threading.Event(), threading.Event()
+        snapshots = []
+
+        def owner():
+            probing.set()
+            return release.wait(5)
+
+        def status():
+            querying.set()
+            snapshots.append(lane.status())
+
+        with patch.object(lane, "owner_running", side_effect=owner):
+            request_thread = threading.Thread(target=lane.begin, daemon=True)
+            status_thread = threading.Thread(target=status, daemon=True)
+            request_thread.start()
+            try:
+                self.assertTrue(probing.wait(5))
+                status_thread.start()
+                self.assertTrue(querying.wait(5))
+                status_thread.join(.05)
+                self.assertTrue(status_thread.is_alive())
+            finally:
+                release.set()
+                request_thread.join(5)
+                if status_thread.ident is not None:
+                    status_thread.join(5)
+            self.assertFalse(request_thread.is_alive())
+            self.assertFalse(status_thread.is_alive())
+            self.assertEqual(snapshots[0]["passthrough_active"], 1)
+            lane.end(passthrough=True)
 
     def test_requests_refused_while_experiment_holds_lease(self):
         import contextlib
@@ -148,13 +209,15 @@ class ObserverTests(Base):
     def test_http_observer_endpoint(self):
         up = HTTPServer(("127.0.0.1", 0), Upstream)
         threading.Thread(target=up.serve_forever, daemon=True).start()
+        self.addCleanup(up.server_close)
         self.addCleanup(up.shutdown)
         self.hos.PORTS = {"gpu":1, "npu":up.server_address[1]}
         lane = self.lane("npu"); lane.observer_profile = "balanced"
         server = gw.ThreadingHTTPServer(("127.0.0.1", 0), type("Observer", (gw.Handler,), {"lane":lane}))
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        c = HTTPConnection("127.0.0.1", server.server_address[1])
+        c = HTTPConnection("127.0.0.1", server.server_address[1], timeout=2)
         self.addCleanup(c.close)
         c.request("GET", "/observer/v1/models")
         response = c.getresponse()
@@ -186,6 +249,15 @@ class ObserverTests(Base):
             time.sleep(.02)
         self.assertEqual(self.hos.lease_status("agent-npu"), "free")
         self.assertEqual(json.loads(self.hos.METRICS.read_text().splitlines()[-1])["source"], "observer")
+        # Send only headers to prove the observer refuses the declared excess before reading it.
+        c.putrequest("POST", "/observer/v1/chat/completions")
+        c.putheader("Content-Length", str(524288 + 1))
+        c.endheaders()
+        with c.getresponse() as response:
+            self.assertEqual(response.status, 413)
+            self.assertEqual(response.getheader("Connection"), "close")
+            self.assertLess(len(response.read()), 512)
+        self.assertEqual(self.hos.lease_status("agent-npu"), "free")
 
 class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -196,6 +268,64 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
 
 class ProxyTests(Base):
+    def test_http_framing_keeps_long_vision_and_preserves_partial_failure(self):
+        frame = b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+
+        class FramedUpstream(Upstream):
+            def do_POST(self):
+                if self.path != "/v1/completions":
+                    return super().do_POST()
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(frame) + 32))
+                self.end_headers()
+                self.wfile.write(frame)
+
+        def listen(server):
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True).start()
+            return server.server_port
+
+        upstream = listen(HTTPServer(("127.0.0.1", 0), FramedUpstream))
+        self.hos.PORTS = {"gpu": upstream}
+        lane = self.lane()
+        handler = type("FramingGateway", (gw.Handler,), {"lane": lane})
+        proxy = listen(gw.ThreadingHTTPServer(("127.0.0.1", 0), handler))
+        address = ("127.0.0.1", proxy)
+
+        with self.subTest(case="truncated request"), closing(socket.create_connection(address, timeout=2)) as sock:
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 15\r\n\r\n{}")
+            sock.shutdown(socket.SHUT_WR)
+            with HTTPResponse(sock) as response:
+                response.begin()
+                self.assertEqual(response.status, 400)
+                self.assertEqual(response.getheader("Connection"), "close")
+                self.assertLess(len(response.read()), 512)
+            self.assertEqual(self.events, [])
+
+        with self.subTest(case="truncated upstream"), closing(HTTPConnection(*address, timeout=2)) as client:
+            client.request("POST", "/v1/completions", body=b"{}")
+            with client.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                with self.assertRaises(IncompleteRead) as truncated:
+                    response.read()
+                self.assertEqual(truncated.exception.partial, frame)
+            self.assertFalse(self.hos.METRICS.exists())
+
+        with self.subTest(case="long vision request"), closing(HTTPConnection(*address, timeout=2)) as client:
+            image = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+                     "AAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==")
+            payload = {"model": "hos-qwen4", "messages": [{"role": "user", "content": [
+                {"type": "text", "text": " note" * 110000}, {"type": "image_url", "image_url": {"url": image}},
+            ]}]}
+            client.request("POST", "/v1/chat/completions", body=json.dumps(payload),
+                           headers={"Content-Type": "application/json"})
+            with client.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(response.read())["echo"], payload)
+
     def test_proxy_forwards_and_503s_when_reserved(self):
         up = HTTPServer(("127.0.0.1", 0), Upstream); threading.Thread(target=up.serve_forever, daemon=True).start()
         self.addCleanup(up.shutdown)
@@ -226,9 +356,18 @@ class ProxyTests(Base):
         c.request("POST", "/v1/chat/completions", json.dumps({"model": "hos-qwen4"}), {"Content-Type": "application/json"})
         r = c.getresponse(); self.assertEqual(r.status, 503); self.assertIn("Retry-After", dict(r.getheaders()))
 
+    def test_gufo_cache_timing_may_arrive_separately_from_usage(self):
+        usage = b'data: {"usage":{"prompt_tokens":9,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":5}}}\n\n'
+        timing = b'data: {"timings":{"cache_n":7}}\n\n'
+        self.assertEqual(gw.extract_usage(usage + timing)["cached_tokens"], 7)
+        self.assertEqual(gw.extract_usage(timing), {"cached_tokens": 7})
+        self.assertEqual(gw.extract_usage(b'{"timings":{"cache_n":0}}'), {"cached_tokens": 0})
+        self.assertEqual(gw.extract_usage(b'{"timings":{"cache_n":false}}'), {})
+        self.assertEqual(gw.extract_usage(usage + b'data: {"timings":{"cache_n":-1}}\n\n')["cached_tokens"], 5)
+
     def test_extract_usage_from_sse_stream(self):
         body = b'data: {"choices":[]}\n\ndata: {"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
-        self.assertEqual(gw.extract_usage(body), {"prompt_tokens": 4, "completion_tokens": 2, "cached_tokens": 0, "reasoning_tokens": None})
+        self.assertEqual(gw.extract_usage(body), {"prompt_tokens": 4, "completion_tokens": 2, "reasoning_tokens": None})
         self.assertEqual(gw.extract_usage(body, strict=True), {"prompt_tokens": 4, "completion_tokens": 2})
         self.assertEqual(gw.extract_usage(b"not json"), {})
 
@@ -294,7 +433,7 @@ class PassthroughTests(Base):
         self.assertFalse(lane.held)
         self.assertNotIn(("ctl", "start", "hos-gpu.service"), self.events)  # an unverified owner never triggers a start
 
-    def test_stale_preempt_flag_of_dead_owner_does_not_block_the_gateway(self):
+    def test_stale_preempt_flag_of_dead_owner_is_ignored(self):
         import subprocess
         proc = subprocess.Popen(["true"]); proc.wait()
         lane = self.lane()
@@ -302,7 +441,7 @@ class PassthroughTests(Base):
         lane.preempt_flag().write_text(str(proc.pid))
         lane.begin(None)  # dead owner: flag ignored, request served
         lane.end()
-        self.assertFalse(lane.preempt_flag().exists())
+        self.assertTrue(lane.preempt_flag().exists())
 
     def test_preempt_flag_refuses_passthrough_too(self):
         import contextlib

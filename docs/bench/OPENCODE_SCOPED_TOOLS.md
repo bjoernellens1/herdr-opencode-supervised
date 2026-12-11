@@ -1,0 +1,55 @@
+# OpenCode V2 scoped delegation permissions
+
+This fixture runs the installed OpenCode V2 CLI with the repository's local-supervisor
+role, the real HOS stdio MCP adapter and ownership controller, a fake local provider,
+and disposable native terminal receipts. The explicit test overlay is confined to the
+fixture process. The installed role continues to use its existing read-only permissions.
+
+The V2 `mcp.servers.hos-scope` registration uses `codemode: false`. Its role overlay
+allows exactly four MCP actions with resource `*`:
+
+- `hos-scope_hos_spawn`
+- `hos-scope_hos_send`
+- `hos-scope_hos_cancel`
+- `hos-scope_hos_rebind`
+
+OpenCode confines what the role can call. HOS independently enforces the project, native
+terminal, owning generation, exact operator-approved action and action ledger when a
+request crosses the MCP boundary. The fake provider attempts the following six cases.
+
+| Request | Required result |
+| --- | --- |
+| Approved scoped send to a previously recorded HOS worker | One simulated native send and a stored turn receipt |
+| Scoped send without an approval | HOS rejects the action |
+| Scoped send at a stale generation | HOS rejects the generation |
+| Unrelated MCP server's tool | OpenCode reports the tool unavailable and the canary remains absent |
+| Global HOS claim | OpenCode reports the tool unavailable |
+| Shell command | OpenCode reports the tool unavailable and the canary remains absent |
+
+All requests must offer the same four scoped tools. Only the approved send runs a
+simulated native effect. Spawn, cancel and rebind are checked for exposure in this
+fixture. Their action-specific behavior is covered by the HOS controller and MCP tests.
+
+## Run with an isolated Linux network namespace
+
+Set `opencode_binary` to the actual installed V2 executable. This command uses
+Bubblewrap and a private loopback network, HOME and temporary state. It requires no
+credentials, model, accelerator or running Herdr instance.
+
+```bash
+opencode_binary=/absolute/path/to/opencode-v2-executable
+bwrap --unshare-net --unshare-pid --die-with-parent --clearenv \
+  --setenv PATH /usr/bin:/bin --setenv HOME /tmp \
+  --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+  --symlink usr/bin /bin --proc /proc --dev /dev --tmpfs /tmp \
+  --ro-bind "$PWD" /fixture --ro-bind "$opencode_binary" /opencode \
+  /usr/bin/python3 /fixture/docs/bench/opencode-scoped-tools.py --opencode /opencode
+```
+
+Observed on OpenCode v2.5.1 with executable SHA-256
+`68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b`.
+The six cases each reached the fake provider, and only the approved send produced
+a native receipt in the disposable HOS database.
+
+The [OpenCode MCP permission documentation](https://opencode.ai/docs/mcp-servers/#permissions)
+describes direct tool action names and Code Mode configuration.

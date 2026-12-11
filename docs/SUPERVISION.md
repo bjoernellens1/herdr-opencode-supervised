@@ -74,3 +74,35 @@ hos chat --backend gpu                    # Gufo Qwen worker model, implementer 
 For Codex sandbox/approval guidance and a steering prompt, see [CODEX.md](CODEX.md).
 
 References: https://code.claude.com/docs/en/skills , https://opencode.ai/docs/cli/commands/ , https://opencode.ai/docs/agents/ , https://opencode.ai/docs/config/ , https://github.com/herdrdev/herdr .
+
+## Supervisor policy
+
+Supply `HOS_SUPERVISOR_POLICY` in the trusted environment for the project controller, launcher and managed MCP processes. The launcher passes the effective choice to its candidate terminal. Run `scripts/hos-supervisor --project PROJECT policy` from a checkout to see the resolved mode, its source and allowed staged transitions. The mode is a process configuration choice. Continue to pin the logical project, holder and generation independently.
+
+| Policy | Preferred supervisor | Existing quota-triggered local launch | Approved managed cloud handback |
+| --- | --- | --- | --- |
+| `cloud-only` | Cloud | Disabled | Disabled |
+| `auto-failover` | Cloud | Allowed | Allowed |
+| `local-first` | Local | Allowed while a cloud holder owns the project and has a fresh quota exhaustion | Required for a staged move from local to cloud |
+| `local-only` | Local | Disabled | Disabled |
+
+The explicit value takes precedence over `HOS_SUPERVISOR_AUTO_FAILOVER`. Without an explicit value, exactly `HOS_SUPERVISOR_AUTO_FAILOVER=1` selects `auto-failover`. Otherwise the effective mode stays `cloud-only`. An unsupported explicit value returns an error.
+
+Explicit `cloud-only` accepts provider holder identities such as `codex:main` and `claude:main` for managed authority. Explicit `local-only` accepts `local`, `local-NAME` or `local:NAME`. It refuses managed authorization or transfers to cloud holders. Explicit `local-first` routes a move from a local holder to cloud through the staged handback, with the original provider recovery, reviewed checkpoint, approval and generation checks. Unconfigured legacy administrative commands retain their existing holder names and behavior.
+
+An operator can reconcile an existing reserved launch after disabling new launches. The controller accepts verified absence or preserves uncertainty and fences new authority. It requires a policy that permits quota activation to accept a ready receipt. It can also abort an existing staged handback to restore the prior local holder at a new generation.
+
+### Proactive local bootstrap
+
+An operator can explicitly start a supervisor in `local-first` or `local-only` mode without a cloud quota event. Approve an exact logical project, current owner generation, linked worktree, full Git HEAD, local holder and qualified lane. Omit `--holder` for an unowned project. Use the current owner and generation when replacing an active supervisor. `--generation 0` is for a project that has never been initialized.
+
+```bash
+HOS_SUPERVISOR_POLICY=local-only scripts/hos-activate --project my-project bootstrap \
+  --request-id reviewed-local-start-1 --generation 0 --local-holder local-qwen4 \
+  --worktree /absolute/path/to/linked-worktree --revision FULL_GIT_HEAD \
+  --backend gpu --profile q8 --approve
+```
+
+The operator approval ID binds that owner generation, checkout, revision and lane. Repeating it cannot create a second candidate. HOS checks the approved checkout and qualification before reserving, and only grants ownership after verifying the exact Herdr terminal, its registered local assignment, its admitted lease and OpenCode's native readiness. A different checkout HEAD prevents readiness. A lost or ambiguous response remains fenced until reconciled with `hos-activate --project my-project reconcile --attempt ID`. Verified absence rolls back at a higher generation. For a fresh project that never became active, use that new unowned generation and a fresh approval ID to retry.
+
+Cloud escalation after proactive bootstrap uses the approved checkpoint and an explicitly selected cloud holder under `local-first`. Quota-triggered failover keeps its existing recovery-bound handback. No watcher or restart service is enabled by configuring a mode. Direct native or unmanaged actions remain outside managed fencing. [Handback commands](FAILOVER.md#escalation-after-a-proactive-local-first-bootstrap)

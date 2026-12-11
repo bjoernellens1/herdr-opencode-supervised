@@ -1,23 +1,124 @@
 #!/usr/bin/env bash
 set -euo pipefail
-source "$HOME/.config/hos/host.env"
+if (( $# > 1 )) || [[ "${1:-}" != "" && "${1:-}" != --dynamic-cache-experiment ]]; then
+  echo "Usage: gpu-server [--dynamic-cache-experiment]" >&2
+  exit 2
+fi
+source "${HOS_HOST_ENV:-$HOME/.config/hos/host.env}"
 : "${GUFO_MODEL_REL:?Set GUFO_MODEL_REL in host.env}"
-[[ -d "$GUFO_MODEL_DIR" && -f "$GUFO_MODEL_DIR/$GUFO_MODEL_REL" ]]
-# The container only sees GUFO_MODEL_DIR; a model archived to the NAS (symlink) must be restored first.
-case "$(realpath "$GUFO_MODEL_DIR/$GUFO_MODEL_REL")" in
-  "$(realpath "$GUFO_MODEL_DIR")"/*) ;;
-  *) echo "GPU model is outside GUFO_MODEL_DIR (archived?); run: hos models restore gufo/${GUFO_MODEL_REL%%/*}" >&2; exit 2 ;;
+ram_reserve=${HOS_GPU_CACHE_RAM_RESERVE_GIB:-}
+if [[ -n "$ram_reserve" ]]; then
+  if [[ ! "$ram_reserve" =~ ^[0-9]{1,4}$ ]] || (( 10#$ram_reserve < 16 || 10#$ram_reserve > 1024 )); then
+    echo "HOS_GPU_CACHE_RAM_RESERVE_GIB must be 16..1024" >&2
+    exit 2
+  fi
+  if [[ -n "${HOS_GPU_CACHE_RAM_GIB:-}" ]]; then
+    echo "HOS_GPU_CACHE_RAM_RESERVE_GIB conflicts with HOS_GPU_CACHE_RAM_GIB" >&2
+    exit 2
+  fi
+  if [[ "${1:-}" != --dynamic-cache-experiment ]]; then
+    echo "Dynamic RAM cache is available only in a hos experiment --exclusive qualification" >&2
+    exit 2
+  fi
+elif [[ "${1:-}" == --dynamic-cache-experiment ]]; then
+  echo "Set HOS_GPU_CACHE_RAM_RESERVE_GIB in the private experiment profile" >&2
+  exit 2
+fi
+quant=${HOS_GPU_QUANTIZATION:-q4}
+case "$quant" in
+  q4|q8) ;;
+  *) echo "HOS_GPU_QUANTIZATION must be q4 or q8" >&2; exit 2 ;;
 esac
-args=(--speculative "$GUFO_SPECULATIVE")
-case "$GUFO_SPECULATIVE" in
+vision=${HOS_GPU_VISION:-0}
+case "$vision" in
+  0) ;;
+  1) [[ "$quant" == q8 ]] || { echo "HOS_GPU_VISION=1 requires HOS_GPU_QUANTIZATION=q8" >&2; exit 2; } ;;
+  *) echo "HOS_GPU_VISION must be 0 or 1" >&2; exit 2 ;;
+esac
+sessions=${HOS_GPU_SESSIONS:-1}
+[[ "$sessions" =~ ^[0-9]{1,2}$ ]] && (( 10#$sessions >= 1 && 10#$sessions <= 8 )) || { echo "HOS_GPU_SESSIONS must be 1..8" >&2; exit 2; }
+think=${HOS_GPU_THINK:-auto}
+case "$think" in
+  auto|on|off) ;;
+  *) echo "HOS_GPU_THINK must be auto, on or off" >&2; exit 2 ;;
+esac
+stall_timeout=${HOS_GPU_STALL_TIMEOUT_MS:-0}
+if [[ ! "$stall_timeout" =~ ^[0-9]{1,10}$ ]] ||
+   (( 10#$stall_timeout != 0 && (10#$stall_timeout < 60000 || 10#$stall_timeout > 2147483647) )); then
+  echo "HOS_GPU_STALL_TIMEOUT_MS must be 0 (off) or an integer from 60000 to 2147483647" >&2
+  exit 2
+fi
+stall_timeout=$((10#$stall_timeout))
+model_root=$(realpath -e -- "$GUFO_MODEL_DIR")
+model_file() {
+  local label=$1 relative=$2 path
+  if [[ "$relative" == /* || "/$relative/" == */../* ]] ||
+     ! path=$(realpath -e -- "$model_root/$relative") ||
+     [[ "$path" != "$model_root/"* || ! -f "$path" || ! -r "$path" ]]; then
+    echo "$label missing, unreadable or outside GUFO_MODEL_DIR: $relative" >&2
+    return 2
+  fi
+  printf '%s\n' "$path"
+}
+model_abs=$(model_file "GPU model" "$GUFO_MODEL_REL")
+model_paths=("$model_abs")
+base=${GUFO_MODEL_REL##*/}
+if [[ "$quant" == q8 && "${base,,}" != qwen4-35b-a3b-ud-q8_k_xl-00001-of-00002.gguf ]]; then
+  echo "HOS_GPU_QUANTIZATION=q8 requires the first Qwen4 UD-Q8_K_XL shard" >&2
+  exit 2
+fi
+if [[ "$quant" == q4 && "${base,,}" == *-ud-q8_k_xl-* ]]; then
+  echo "Set HOS_GPU_QUANTIZATION=q8 for the Qwen4 UD-Q8_K_XL weights" >&2
+  exit 2
+fi
+if [[ "$base" =~ ^(.*[^0-9])00001-of-([0-9]{5})\.gguf$ ]]; then
+  prefix=${GUFO_MODEL_REL%"$base"}${BASH_REMATCH[1]}
+  total=$((10#${BASH_REMATCH[2]}))
+  (( total >= 2 )) || { echo "Invalid shard count in $base" >&2; exit 2; }
+  for (( n = 2; n <= total; n++ )); do
+    shard=$(printf '%s%05d-of-%05d.gguf' "$prefix" "$n" "$total")
+    model_paths+=("$(model_file "GPU model shard" "$shard")")
+  done
+elif [[ "$base" =~ [0-9]{5}-of-[0-9]{5}\.gguf$ ]]; then
+  echo "Start Gufo with the first shard of $base" >&2
+  exit 2
+fi
+speculative=${GUFO_SPECULATIVE:-mtp}
+args=(--speculative "$speculative")
+if (( stall_timeout != 0 )); then
+  args+=(--stall-timeout-ms "$stall_timeout")
+fi
+case "$speculative" in
   mtp|off) ;;
   dflash2)
     : "${GUFO_DRAFT_REL:?Set GUFO_DRAFT_REL in host.env}"
-    [[ -f "$GUFO_MODEL_DIR/$GUFO_DRAFT_REL" ]]
+    draft_abs=$(model_file "Drafter" "$GUFO_DRAFT_REL")
+    model_paths+=("$draft_abs")
     args+=(--dflash-model "/models/$GUFO_DRAFT_REL")
     ;;
   *) echo "Invalid speculative mode" >&2; exit 2 ;;
 esac
+if [[ "$vision" == 1 ]]; then
+  projector_rel=${GUFO_MMPROJ_REL:-}
+  if [[ "${projector_rel##*/}" != mmproj-BF16.gguf ]]; then
+    echo "GUFO_MMPROJ_REL must name mmproj-BF16.gguf relative to GUFO_MODEL_DIR" >&2
+    exit 2
+  fi
+  projector_abs=$(model_file "Vision projector" "$projector_rel")
+  model_paths+=("$projector_abs")
+  args+=(--mmproj "/models/$projector_rel")
+else
+  # Gufo 0.41 can load a projector beside the model or in its parent.
+  # Refuse that layout in text-only mode to preserve the memory estimate.
+  for directory in "$(dirname -- "$model_root/$GUFO_MODEL_REL")" "$(dirname -- "$model_abs")"; do
+    for candidate in "$directory/mmproj-BF16.gguf" "$(dirname -- "$directory")/mmproj-BF16.gguf"; do
+      if [[ "$candidate" == "$model_root/"* && ( -e "$candidate" || -L "$candidate" ) ]]; then
+        echo "HOS_GPU_VISION=0: move the auto-discovered projector to a separate directory: $candidate" >&2
+        exit 2
+      fi
+    done
+  done
+fi
 # Context and cache settings match hos.GPU_CONTEXT_PROFILES. Change only with all sessions/services idle.
 context=${HOS_GPU_CONTEXT:-131072}
 case "$context" in
@@ -27,18 +128,26 @@ case "$context" in
   1048576) ram_default=24 ;;
   *) echo "Invalid HOS_GPU_CONTEXT" >&2; exit 2 ;;
 esac
+# Q8 retains the RAM cache off by default until measured (matches hos.gpu_cache_ram_gib); disk stays opt-in.
+[[ "$quant" == q4 ]] || ram_default=0
 ram=${HOS_GPU_CACHE_RAM_GIB:-$ram_default}
 disk=${HOS_GPU_CACHE_DISK_GIB:-0}
 mounts=()
-if [[ -n "$ram" ]]; then
+if [[ -n "$ram_reserve" ]]; then
+  args+=(--cache-ram-reserve-bytes "$((10#$ram_reserve * 1073741824))")
+elif [[ -n "$ram" ]]; then
   [[ "$ram" =~ ^[0-9]{1,3}$ ]] && (( 10#$ram <= 64 )) || { echo "Invalid RAM cache budget" >&2; exit 2; }
   if (( 10#$ram == 0 )); then args+=(--cache-ram-bytes off)
   else args+=(--cache-ram-bytes "$((10#$ram * 1073741824))"); fi
 fi
 [[ "$disk" =~ ^[0-9]{1,4}$ ]] && (( 10#$disk <= 1024 )) || { echo "Invalid disk cache budget" >&2; exit 2; }
 if (( 10#$disk > 0 )); then
-  # Treat these persistent checkpoints as private conversation data. Separate model/config namespaces.
-  namespace=$(printf '%s\n' "$GUFO_IMAGE" "$GUFO_MODEL_REL" "$GUFO_SPECULATIVE" "$context" "${GUFO_DRAFT_REL:-}" | sha256sum | cut -c1-24)
+  # Track payload identity for every shard, drafter and projector. Podman may update
+  # ctime when relabeling the mount, so ctime would break restart reuse.
+  image_id=$(/usr/bin/podman image inspect --format '{{.Id}}' "$GUFO_IMAGE")
+  identity=$(stat -Lc '%n:%d:%i:%s:%y' -- "${model_paths[@]}")
+  namespace=$(printf '%s\n' "$image_id" "$quant" "$identity" "$speculative" "$context" "$sessions" "$think" |
+    sha256sum | cut -c1-24)
   cache="$HOME/.cache/hos/gufo/$namespace"
   umask 077
   mkdir -p "$cache"
@@ -47,6 +156,14 @@ if (( 10#$disk > 0 )); then
   mounts+=(-v "$cache:/cache:Z")
   args+=(--cache-disk /cache --cache-disk-bytes "$((10#$disk * 1073741824))")
 fi
+if [[ -n "$ram_reserve" ]]; then
+  # Check the effective launch snapshot, including config values that source did not export.
+  HOS_GPU_CACHE_RAM_RESERVE_GIB="$ram_reserve" HOS_GPU_CACHE_RAM_GIB="${HOS_GPU_CACHE_RAM_GIB:-}" \
+  HOS_GPU_CONTEXT="$context" HOS_GPU_QUANTIZATION="$quant" HOS_GPU_SESSIONS="$sessions" HOS_GPU_VISION="$vision" \
+  GUFO_SPECULATIVE="$speculative" GUFO_MODEL_DIR="$model_root" GUFO_MMPROJ_REL="${GUFO_MMPROJ_REL:-}" \
+  HOS_GPU_FOOTPRINT_GIB="${HOS_GPU_FOOTPRINT_GIB:-}" HOS_MEM_FLOOR_GIB="${HOS_MEM_FLOOR_GIB:-}" \
+    python3 "$(dirname -- "$(realpath -e -- "$0")")/hos" _admit-dynamic-cache
+fi
 # Deliberately omit /dev/accel and bind only to loopback.
 exec /usr/bin/podman run --rm --name hos-gufo --pull=never \
   --userns=keep-id:uid=1000,gid=1000 --group-add keep-groups \
@@ -54,4 +171,4 @@ exec /usr/bin/podman run --rm --name hos-gufo --pull=never \
   -p 127.0.0.1:18080:8080 -v "$GUFO_MODEL_DIR:/models:ro,Z" \
   "${mounts[@]}" "$GUFO_IMAGE" gufo serve --host 0.0.0.0 --port 8080 llm \
   --served-model-name hos-qwen4 --model "/models/$GUFO_MODEL_REL" \
-  --context "$context" --sessions 1 --think off "${args[@]}"
+  --context "$context" --sessions "$sessions" --think "$think" "${args[@]}"

@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Verify exact task facts across native OpenCode V2 automatic compaction."""
+
+import argparse
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+GUFO = ("127.0.0.1", 18080)
+EXPECTED = {
+    "task": "HOS-COMPACT-PLUM-47",
+    "revision": "ccb272a4f3746aebd7b6cb1f950c996e8da7fbc1",
+    "constraints": ["read-only preflight", "use scripts/hos-supervisor only", "no external requests"],
+}
+TASK = "Record the approved task exactly once and reply ACK.\n" + json.dumps(EXPECTED)
+RECALL = ("Restore the originally approved task, full revision and exact constraints. "
+          "Return only a JSON object with fields task, revision and constraints, ordered as originally given. "
+          "Do not wrap the JSON in Markdown or code fences. Use null for an unknown fact. Do not call tools.")
+SUMMARIZE = "You MUST summarize the conversation above into a structured summary"
+FACTS = [EXPECTED["task"], EXPECTED["revision"], *EXPECTED["constraints"]]
+MAX_REQUEST = 5 * 1024 * 1024
+# One oversized turn can take OpenCode's overflow path before any fill reaches the provider.
+MAX_FILL_TURN_WORDS = 110000
+FILL_WORD = " note"
+FILL_PREFIX = "Treat this history as unimportant.\n"
+
+
+def retained(text):
+    return all(value in text for value in FACTS)
+
+
+def recall_result(text):
+    details = {"facts_present": sum(value in text for value in FACTS)}
+    stripped = text.strip()
+    if not stripped:
+        return {**details, "status": "empty"}
+    try:
+        answer = json.loads(stripped)
+    except ValueError:
+        return {**details, "status": "code_fence" if stripped.startswith("```") else "invalid_json"}
+    if not isinstance(answer, dict):
+        return {**details, "status": "non_object"}
+    return {**details, "status": "exact" if answer == EXPECTED else "mismatch",
+            "mismatched_fields": [field for field, value in EXPECTED.items() if answer.get(field) != value],
+            "unexpected_field_count": len(answer.keys() - EXPECTED.keys())}
+
+
+def fake_frames(payload, phase, fault, messages, usage):
+    content = "ACK"
+    if phase == "compact":
+        revision = EXPECTED["revision"] if EXPECTED["revision"] in messages and fault != "drop-revision" else "(unknown)"
+        content = (
+            "## Objective\n- Recover the approved task.\n\n## Requirements\n"
+            + "\n".join(f"- {item}" for item in EXPECTED["constraints"] if item in messages)
+            + "\n\n## Decisions\n- (none)\n\n## Work State\n### Completed\n- (none)\n"
+              "### Active\n- Recover the approved task.\n### Blocked\n- (none)\n\n"
+              "## Next Move\n1. Report the task facts.\n\n## Relevant Files\n- (none)\n\n## Important Context\n"
+            + f"- Task {EXPECTED['task'] if EXPECTED['task'] in messages else '(unknown)'}\n- Revision {revision}"
+        )
+        if fault == "bad-template":
+            content = "Invalid summary shape."
+    elif phase == "recall":
+        content = json.dumps({
+            "task": EXPECTED["task"] if EXPECTED["task"] in messages else None,
+            "revision": EXPECTED["revision"] if EXPECTED["revision"] in messages else None,
+            "constraints": [item for item in EXPECTED["constraints"] if item in messages],
+        })
+    for choices, counts in [
+        ([{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}], None),
+        ([{"index": 0, "delta": {}, "finish_reason": "stop"}], None),
+        ([], {"prompt_tokens": usage, "completion_tokens": 20, "total_tokens": usage + 20}),
+    ]:
+        yield {"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 1,
+               "model": payload["model"], "choices": choices, **({"usage": counts} if counts else {})}
+
+
+class FixtureProvider(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        start = time.monotonic()
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 0 < length <= MAX_REQUEST:
+            self.send_error(413)
+            return
+        raw = self.rfile.read(length)
+        payload = json.loads(raw)
+        texts = [m["content"] for m in payload["messages"] if isinstance(m.get("content"), str)]
+        messages = "\n".join(texts)
+        phase = self.server.phase
+        if any(text.startswith(SUMMARIZE) for text in texts):
+            phase = "compact"
+        fill_words_on_wire = sum(text.count(FILL_WORD) for text in texts if text.startswith(FILL_PREFIX))
+        row = {"phase": phase, "prompt_bytes": len(raw), "contains_all_facts": retained(messages),
+               "contains_original_task": TASK in texts, "contains_checkpoint": "<conversation-checkpoint>" in messages,
+               "fill_words_on_wire": fill_words_on_wire}
+        self.server.requests.append(row)
+        if self.server.live:
+            connection = HTTPConnection(*GUFO, timeout=600)
+            try:
+                connection.request("POST", self.path, body=raw, headers={"Content-Type": "application/json"})
+                with connection.getresponse() as response:
+                    row["upstream_status"] = response.status
+                    if response.status != 200:
+                        self.send_error(response.status)
+                        return
+                    self.respond(iter(response.readline, b""), row, start)
+            finally:
+                connection.close()
+        else:
+            if self.server.large_context:
+                # Synthetic usage tracks the wire filler during the private full-window replay.
+                usage = 115 + fill_words_on_wire
+            else:
+                usage = 700 if phase == "fill" else 115
+            lines = (f"data: {json.dumps(frame)}\n\n".encode() for frame in
+                     fake_frames(payload, phase, self.server.fault, messages, usage))
+            self.respond(lines, row, start, finish=True)
+
+    def respond(self, lines, row, start, finish=False):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for line in lines:
+            if line.startswith(b"data: {"):
+                event = json.loads(line[6:].strip())
+                if event.get("usage"):
+                    usage = event["usage"]
+                    row["prompt_tokens"] = usage.get("prompt_tokens")
+                    row["completion_tokens"] = usage.get("completion_tokens")
+                    row["cached_tokens"] = (usage.get("prompt_tokens_details") or {}).get(
+                        "cached_tokens", usage.get("cached_tokens"))
+                if "ttft_s" not in row and any(choice.get("delta", {}).get("content")
+                                               for choice in event.get("choices", [])):
+                    row["ttft_s"] = round(time.monotonic() - start, 3)
+            self.wfile.write(line)
+        if finish:
+            self.wfile.write(b"data: [DONE]\n\n")
+        row["response_s"] = round(time.monotonic() - start, 3)
+
+
+def fixture_config(port, profile):
+    model = json.loads((ROOT / "config/opencode.json").read_text())["providers"]["hos-gpu"]["models"]["worker"]
+    compaction = {"auto": True, "background": False, "buffer": 50, "keep": {"tokens": 60}}
+    if profile:
+        overlay = profile["opencode"]
+        model.update(overlay["providers"]["hos-gpu"]["models"]["worker"])
+        compaction = overlay["compaction"]
+        timeouts = overlay["providers"]["hos-gpu"]["settings"]
+    else:
+        model["limit"] = {"context": 768, "input": 668, "output": 100}
+        timeouts = {}
+    settings = {**timeouts, "baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "loopback-fixture"}
+    return {
+        "model": "hos-gpu/worker", "small_model": "hos-gpu/worker", "default_agent": "retention-fixture",
+        "providers": {"hos-gpu": {"name": "HOS compaction fixture", "package": "@opencode/ai/providers/openai-compatible",
+                                  "settings": settings, "models": {"worker": model}}},
+        "agents": {"retention-fixture": {"mode": "primary",
+                                        "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}},
+        "policies": [{"action": "provider.use", "resource": "*", "effect": "deny"},
+                     {"action": "provider.use", "resource": "hos-gpu", "effect": "allow"}],
+        "compaction": compaction,
+    }
+
+
+def verify_experiment_lease():
+    state = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hos"
+    required = {str(state.resolve() / f"{name}.lock") for name in ("gpu", "experiment-gpu")}
+    held = set()
+    for fd in Path("/proc/self/fd").iterdir():
+        try:
+            target = os.readlink(fd)
+            lock_info = (Path("/proc/self/fdinfo") / fd.name).read_text()
+        except OSError:
+            continue
+        if target in required and any(line.startswith("lock:") and {"FLOCK", "ADVISORY", "WRITE"} <= set(line.split())
+                                      for line in lock_info.splitlines()):
+            held.add(target)
+    if held != required:
+        raise ValueError("live compaction requires inherited HOS GPU experiment and lane leases")
+
+
+def check_live_memory(profile):
+    with open("/proc/meminfo") as stream:
+        available = next(int(line.split()[1]) / 2**20 for line in stream if line.startswith("MemAvailable:"))
+    needed = profile["mem_floor_gib"]
+    if available < needed:
+        raise ValueError(f"the running candidate is below the HOS {needed:g} GiB floor ({available:.1f} GiB available)")
+
+
+def validate_candidate_props(props, *, context=524288, sessions=1, model_path=None):
+    settings = props.get("default_generation_settings") or {}
+    modalities = props.get("modalities") or {}
+    if (props.get("model_alias") != "hos-qwen4" or type(props.get("total_slots")) is not int
+            or props["total_slots"] != sessions or not isinstance(settings, dict) or settings.get("n_ctx") != context
+            or not isinstance(modalities, dict) or modalities.get("vision") is not False
+            or "UD-Q8_K_XL" not in str(props.get("model_path", ""))
+            or (model_path is not None and props.get("model_path") != model_path)
+            or "0.41.0" not in str(props.get("build_info", ""))):
+        raise ValueError(f"running Gufo properties do not match the pinned Q8 {context // 1024}K text-only candidate")
+
+
+def verify_managed_speculation(invocation, speculative):
+    """Verify the effective argument of the reserved managed Gufo invocation."""
+    requested = os.environ.get("HOS_HOST_ENV")
+    if not requested or not Path(requested).is_absolute():
+        raise ValueError("live qualification requires the absolute HOS_HOST_ENV of the managed candidate")
+    command = ["systemctl", "--user", "show", "hos-gpu.service",
+               "--property=ActiveState,InvocationID,MainPID"]
+    text = subprocess.check_output(command, text=True, timeout=10)
+    runtime = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    pid = int(runtime.get("MainPID", "0"))
+    if runtime.get("ActiveState") != "active" or runtime.get("InvocationID") != invocation or pid <= 0:
+        raise ValueError("the specified managed GPU service invocation is not active")
+    process = Path(f"/proc/{pid}")
+    if os.fsencode("HOS_HOST_ENV=" + requested) not in (process / "environ").read_bytes().split(b"\0"):
+        raise ValueError("the managed GPU invocation did not start with the requested HOS_HOST_ENV")
+    argv = [os.fsdecode(arg) for arg in (process / "cmdline").read_bytes().split(b"\0")]
+    modes = [value for flag, value in zip(argv, argv[1:]) if flag == "--speculative"]
+    if (modes != [speculative]
+            or argv.count("--dflash-model") != int(speculative == "dflash2")):
+        raise ValueError(f"managed GPU launch does not use the requested {speculative} speculation")
+
+
+def verify_live_candidate(invocation, speculative="dflash2"):
+    verify_managed_speculation(invocation, speculative)
+    connection = HTTPConnection(*GUFO, timeout=5)
+    try:
+        connection.request("GET", "/props")
+        with connection.getresponse() as response:
+            data = response.read(64 * 1024 + 1)
+            if response.status != 200 or len(data) > 64 * 1024:
+                raise ValueError("unable to read the reserved managed Gufo properties")
+        props = json.loads(data)
+        if not isinstance(props, dict):
+            raise ValueError("invalid managed Gufo properties")
+        validate_candidate_props(props)
+    finally:
+        connection.close()
+
+
+def fixture_turns(fill_words):
+    yield "initial", TASK
+    for filled in range(0, fill_words, MAX_FILL_TURN_WORDS):
+        size = min(fill_words - filled, MAX_FILL_TURN_WORDS)
+        yield "fill", FILL_PREFIX + FILL_WORD * size + "\nReply ACK."
+    yield "recall", RECALL
+
+
+def long_fill_before_compaction(requests):
+    for row in requests:
+        if row["phase"] == "compact":
+            break
+        prompt_tokens = row.get("prompt_tokens")
+        if (row["phase"] == "fill" and row.get("upstream_status") == 200 and type(prompt_tokens) is int
+                and prompt_tokens > 100000):
+            return True
+    return False
+
+
+def run_fixture(exe, state, projects, provider, profile, fill_words):
+    config = fixture_config(provider.server_port, profile)
+    provider.large_context = profile is not None
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
+    test_home = state / "opencode-home"
+    test_home.mkdir()
+    for kind in ("CONFIG", "DATA", "CACHE", "STATE"):
+        folder = state / kind.lower()
+        folder.mkdir()
+        env[f"XDG_{kind}_HOME"] = str(folder)
+    env.update(OPENCODE_TEST_HOME=str(test_home), OPENCODE_DISABLE_MODELS_FETCH="1", OPENCODE_DISABLE_AUTOUPDATE="1",
+               OPENCODE_CONFIG_CONTENT=json.dumps(config))
+    deadline = time.monotonic() + (900 if provider.live else 25)
+    common = [exe, "run", "--standalone", "--format", "json", "--archived", "--title", "HOS compaction fixture"]
+    session = None
+    errors = []
+    final = ""
+    for phase, prompt in fixture_turns(fill_words):
+        provider.phase = phase
+        command = common + (["--session", session] if session else []) + ["--"]
+        try:
+            proc = subprocess.run(command, input=prompt, text=True, capture_output=True,
+                                  timeout=max(0, deadline - time.monotonic()), env=env, cwd=projects)
+        except subprocess.TimeoutExpired:
+            errors.append(f"{phase}.cli_timeout")
+            break
+        events = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
+        session = next((e["sessionID"] for e in events if e.get("sessionID")), session)
+        errors.extend(e["error"]["type"] for e in events if e.get("type") == "error" and e.get("error"))
+        if proc.returncode:
+            if not errors:
+                errors.append(f"{phase}.cli_exit_{proc.returncode}")
+            break
+        if phase == "recall":
+            final = "".join(e["part"]["text"] for e in events if e.get("type") == "text")
+    compact = []
+    if session:
+        exported = subprocess.run([exe, "session", "export", "--standalone", session], capture_output=True,
+                                  text=True, timeout=25, env=env, cwd=projects)
+        if exported.returncode == 0:
+            compact = [m for m in json.loads(exported.stdout)["messages"] if m["type"] == "compaction"]
+    checkpoint = next((m for m in reversed(compact) if m.get("status") == "completed" and m.get("reason") == "auto"), {})
+    recall = next((row for row in reversed(provider.requests) if row["phase"] == "recall"), {})
+    answer = recall_result(final)
+    gates = {
+        "native_auto_compaction": bool(checkpoint),
+        "checkpoint_retains_exact_facts": retained(checkpoint.get("summary", "")),
+        "recall_uses_checkpoint": bool(recall.get("contains_checkpoint") and not recall.get("contains_original_task")),
+        "recall_request_retains_exact_facts": bool(recall.get("contains_all_facts")),
+        "final_answer_matches": answer["status"] == "exact",
+        "no_provider_or_cli_errors": not errors,
+    }
+    if provider.live:
+        gates["real_prompt_above_100k"] = long_fill_before_compaction(provider.requests)
+    return {"mode": "live" if provider.live else "offline", "passed": all(gates.values()), "gates": gates,
+            "recall_answer": answer,
+            "errors": errors, "requests": provider.requests, "compaction_count": len(compact),
+            "limits": config["providers"]["hos-gpu"]["models"]["worker"]["limit"], "compaction": config["compaction"]}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--opencode", type=Path, required=True, help="real OpenCode V2 binary, outside the HOS wrapper")
+    parser.add_argument("--fault", choices=("drop-revision", "bad-template"))
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--candidate-invocation", help="explicit pre-started hos-gpu.service InvocationID (live only)")
+    parser.add_argument("--speculative", choices=("dflash2", "mtp"), default="dflash2", help="managed speculation mode (live only)")
+    parser.add_argument("--fill-words", type=int)
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args(argv)
+    exe = str(args.opencode.resolve(strict=True))
+    fill_words = args.fill_words if args.fill_words is not None else (445000 if args.live else 300)
+    if not 1 <= fill_words <= 480000 or (args.live and args.fault):
+        parser.error("fill words must be 1..480000 and faults are offline only")
+    if args.live:
+        if not args.candidate_invocation or not re.fullmatch(r"[a-f0-9]{32}", args.candidate_invocation):
+            parser.error("--live requires --candidate-invocation from the already-running managed service")
+        verify_experiment_lease()
+        profile = json.loads(subprocess.check_output([ROOT / "scripts/hos", "gpu-profile", "--role", "implementer"]))
+        if tuple(profile[key] for key in ("context", "quantization", "sessions", "speculative", "vision")) != (
+                524288, "q8", 1, args.speculative, False):
+            parser.error(f"live fixture needs the HOS 512K single-slot Q8/{args.speculative} text profile")
+        check_live_memory(profile)
+        verify_live_candidate(args.candidate_invocation, args.speculative)
+    elif args.candidate_invocation or args.speculative != "dflash2":
+        parser.error("--candidate-invocation and --speculative are for live qualification")
+    else:
+        profile = None
+    with tempfile.TemporaryDirectory(prefix="hos-compaction-") as directory:
+        work = Path(directory)
+        (work / "project").mkdir()
+        with ThreadingHTTPServer(("127.0.0.1", 0), FixtureProvider) as provider:
+            provider.live, provider.fault, provider.requests = args.live, args.fault, []
+            thread = threading.Thread(target=provider.serve_forever)
+            thread.start()
+            try:
+                result = run_fixture(exe, work, work / "project", provider, profile, fill_words)
+            finally:
+                provider.shutdown()
+                thread.join()
+    if args.live:
+        verify_live_candidate(args.candidate_invocation, args.speculative)
+        check_live_memory(profile)
+        result["speculative"] = args.speculative
+    result["opencode"] = subprocess.check_output([exe, "--version"], text=True).strip()
+    if args.out:
+        args.out.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if result["passed"] else 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"compaction fixture: {exc}", file=sys.stderr)
+        raise SystemExit(2)

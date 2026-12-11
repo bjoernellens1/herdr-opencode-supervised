@@ -1,0 +1,284 @@
+import contextlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.machinery
+import importlib.util
+import json
+import pathlib
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader('hos_gateway_watchdog_fixture', str(ROOT / 'scripts/hos-gateway'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+gw = importlib.util.module_from_spec(spec)
+loader.exec_module(gw)
+
+class Upstream(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *_):
+        pass
+
+    def send_frame(self, frame):
+        self.wfile.write(b'%x\r\n' % len(frame) + frame + b'\r\n')
+        self.wfile.flush()
+
+    def do_POST(self):
+        mode = self.rfile.read(int(self.headers['content-length'])).decode()
+        with contextlib.suppress(OSError):
+            if mode == 'device-lost':
+                body = b'{"error":{"code":"device_lost"}}'
+                self.send_response(503)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if mode == 'quiet':
+                time.sleep(.6)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json' if mode == 'nonstream' else 'text/event-stream')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            if mode == 'nonstream':
+                time.sleep(.6)
+            if mode == 'progress':
+                self.send_frame(b'data: {"choices":[{"delta":{"reasoning_content":"r')
+                self.send_frame(b'"}}]}\n\n')
+            if mode in {'keepalive', 'progress', 'total'}:
+                for _ in range(13):
+                    frame = b'data: {"choices":[{"delta":{"content":"w"}}]}\n\n' if mode == 'total' else b': keepalive\n\n'
+                    self.send_frame(frame)
+                    time.sleep(.04)
+            self.wfile.write(b'0\r\n\r\n')
+            self.wfile.flush()
+
+class Lane:
+    backend = 'gpu'
+    def __init__(self, path, port):
+        self.hos = SimpleNamespace(METRICS=path, PORTS={'gpu': port})
+        self.active = 0
+    def begin(self, _):
+        self.active += 1
+        return True
+    def end(self, _):
+        self.active -= 1
+
+def fixture(mode, deadlines, status, expected_phase):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / 'metrics.jsonl'
+        with ThreadingHTTPServer(('127.0.0.1',0), Upstream) as upstream:
+            upstream.daemon_threads = True
+            lane = Lane(path, upstream.server_port)
+            handler = type('Gateway', (gw.Handler,), {'lane':lane, 'watchdog_config':deadlines})
+            with ThreadingHTTPServer(('127.0.0.1',0), handler) as proxy:
+                for server in (proxy, upstream):
+                    threading.Thread(target=server.serve_forever, kwargs={'poll_interval':.02}, daemon=True).start()
+                client=http.client.HTTPConnection('127.0.0.1',proxy.server_port,timeout=2)
+                started=time.monotonic()
+                try:
+                    client.request('POST','/v1/chat/completions',body=mode)
+                    response=client.getresponse()
+                    assert response.status == status
+                    try:
+                        data=response.read()
+                        assert status==504
+                    except http.client.IncompleteRead as exc:
+                        data=exc.partial
+                        assert status==200
+                    if mode != 'nonstream':
+                        assert expected_phase.encode() in data, data
+                    assert time.monotonic() - started < 1
+                    rows = []
+                    for _ in range(100):
+                        rows = path.read_text().splitlines() if path.exists() else []
+                        if lane.active == 0 and rows:
+                            break
+                        time.sleep(.01)
+                    assert lane.active == 0
+                    assert len(rows) == 1 and expected_phase in rows[0], rows
+                finally:
+                    client.close()
+                    proxy.shutdown()
+                    upstream.shutdown()
+
+class WatchdogTests(unittest.TestCase):
+    def test_request_deadlines(self):
+        cases = (
+            ('quiet', {'first_output': .16}, 504, 'first_output'),
+            ('nonstream', {'first_output': .16}, 200, 'first_output'),
+            ('keepalive', {'first_output': .20, 'idle_output': .08}, 200, 'first_output'),
+            ('progress', {'first_output': .25, 'idle_output': .10}, 200, 'idle_output'),
+            ('total', {'first_output': .25, 'idle_output': .15, 'total': .23}, 200, 'total'),
+        )
+        for mode, deadlines, status, phase in cases:
+            with self.subTest(mode=mode):
+                fixture(mode, deadlines, status, phase)
+
+    def test_generation_progress_frames(self):
+        parser = gw.SSEProgress()
+        self.assertFalse(parser.feed(b': keepalive\n\ndata: {"choices":[{"delta":{"role":"assistant"}}]}\n'))
+        self.assertFalse(parser.feed(b'data: {"choices":1}\ndata: {"type":[]}\n'))
+        self.assertFalse(parser.feed(b'data: {"choices":[{"delta":{"tool_calls":7}}]}\n'))
+        self.assertTrue(parser.feed(b'data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{"}}]}}]}\n'))
+        self.assertTrue(parser.feed(b'data: {"type":"response.output_text.delta","delta":"token"}\n'))
+        self.assertFalse(parser.feed(b'data: {"type":"unrecognized","delta":"metadata only"}\n'))
+
+    def test_native_prefill_records_only_new_uncached_work(self):
+        parser = gw.SSEProgress(prompt_route="/v1/chat/completions")
+
+        def frame(**changes):
+            return b"data: " + json.dumps({"prompt_progress": {
+                "total": 4096, "cache": 1024, "processed": 2048, "time_ms": 850, **changes,
+            }}).encode() + b"\n\n"
+
+        self.assertFalse(parser.feed(frame(processed=1024, time_ms=0)))
+        self.assertEqual(parser.prefill_tokens, 0)
+        first = frame()
+        self.assertFalse(parser.feed(first[:31]))
+        self.assertEqual(parser.prefill_tokens, 0)
+        self.assertFalse(parser.feed(first[31:]))
+        self.assertEqual(parser.prefill_tokens, 1024)
+        for invalid in (
+                frame(time_ms=900), frame(processed=1800), frame(processed=4097), frame(processed=True),
+                frame(processed=3000, time_ms=800), frame(processed=3000, total=4097),
+                frame(processed=3000, cache=512), frame(processed=3000, time_ms="900"),
+                frame(processed=3000, total=2**31), b": keepalive\n\n",
+                b'data: {"error":{},"prompt_progress":{"total":4096,"cache":1024,"processed":3000,"time_ms":900}}\n\n'):
+            with self.subTest(frame=invalid):
+                self.assertFalse(parser.feed(invalid))
+                self.assertEqual(parser.prefill_tokens, 1024)
+        self.assertFalse(parser.feed(frame(processed=3072, time_ms=900)))
+        self.assertEqual(parser.prefill_tokens, 2048)
+        untracked = gw.SSEProgress()
+        untracked.feed(frame())
+        self.assertEqual(untracked.prefill_tokens, 0)
+        responses = gw.SSEProgress(prompt_route="/v1/responses")
+        responses.feed(b'data: {"type":"response.in_progress","response":{}}\n\n')
+        self.assertEqual(responses.prefill_tokens, 0)
+        responses.feed(frame().replace(b'"prompt_progress"', b'"type":"response.in_progress","prompt_progress"', 1))
+        self.assertEqual(responses.prefill_tokens, 1024)
+
+    def test_native_prefill_never_resurrects_timeout_or_extends_total_deadline(self):
+        now = [0]
+        watchdog = gw.RequestWatchdog(None, "gpu", {"first_output": 5, "idle_output": 2, "total": 13},
+                                      clock=lambda: now[0])
+        watchdog.set_streaming(True)
+        for moment in (4, 8, 12):
+            now[0] = moment
+            watchdog.mark_prefill()
+            self.assertFalse(watchdog.first_seen)
+            self.assertIsNone(watchdog._breach(moment))
+        now[0] = 13
+        watchdog.mark_prefill()
+        self.assertEqual(watchdog._breach(now[0]), "total")
+        self.assertEqual(watchdog.last_prefill, 12)
+        now[0] = 0
+        expired = gw.RequestWatchdog(None, "gpu", {"first_output": 5}, clock=lambda: now[0])
+        expired.set_streaming(True)
+        now[0] = 5
+        expired.mark_prefill()
+        self.assertEqual(expired._breach(now[0]), "first_output")
+
+    def test_passthrough_timeout_keeps_owner_lease_and_next_request(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as owner:
+            hos = gw.load_hos()
+            hos.STATE = pathlib.Path(tmp)
+            hos.METRICS = hos.STATE / "metrics.jsonl"
+            hos.port_open = lambda _backend: True
+            hos.ctl = lambda *_args, **_kwargs: SimpleNamespace(stdout="active")
+            stops = []
+            hos.stop = stops.append
+            hos.acquire(owner, ["gpu"])
+            with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+                hos.PORTS = {"gpu": upstream.server_port}
+                lane = gw.Lane(hos, "gpu")
+                handler = type("SharedGateway", (gw.Handler,), {
+                    "lane": lane, "watchdog_config": {"first_output": .25},
+                })
+                with ThreadingHTTPServer(("127.0.0.1", 0), handler) as proxy:
+                    for server in (proxy, upstream):
+                        server.daemon_threads = True
+                        threading.Thread(target=server.serve_forever,
+                                         kwargs={"poll_interval": .02}, daemon=True).start()
+                    client = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=2)
+                    try:
+                        client.request("POST", "/v1/chat/completions", body="quiet")
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 504)
+                        self.assertEqual(response.getheader("Connection"), "close")
+                        response.read()
+                        client.request("POST", "/v1/chat/completions", body="immediate")
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 200)
+                        response.read()
+                        for _ in range(50):
+                            if lane.passthrough_active == 0:
+                                break
+                            time.sleep(.01)
+                        self.assertEqual(lane.passthrough_active, 0)
+                        self.assertEqual(hos.lease_status("gpu"), "held")
+                        self.assertFalse(lane.held)
+                        self.assertEqual(stops, [])
+                    finally:
+                        client.close()
+                        proxy.shutdown()
+                        upstream.shutdown()
+
+    def test_deadlines_reject_misconfiguration(self):
+        self.assertEqual(gw.watchdog_deadlines({}), {})
+        name = "HOS_GATEWAY_WATCHDOG_FIRST_OUTPUT"
+        for value in ("0", "-1", "nan", "inf", "bad"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, name):
+                gw.watchdog_deadlines({name: value})
+        self.assertEqual(gw.watchdog_deadlines({name: "120"}), {"first_output": 120.0})
+
+    def test_native_device_loss_keeps_shared_lease_and_reports_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as owner:
+            hos = gw.load_hos()
+            hos.STATE = pathlib.Path(tmp)
+            hos.METRICS = hos.STATE / "metrics.jsonl"
+            hos.port_open = lambda _backend: True
+            service = SimpleNamespace(stdout="active")
+            service_calls = []
+
+            def ctl(*args, **_kwargs):
+                service_calls.append(args[0])
+                return service
+
+            hos.ctl = ctl
+            hos.acquire(owner, ["gpu"])
+            with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+                hos.PORTS = {"gpu": upstream.server_port}
+                lane = gw.Lane(hos, "gpu")
+                handler = type("DeviceLossGateway", (gw.Handler,), {"lane": lane})
+                with ThreadingHTTPServer(("127.0.0.1", 0), handler) as proxy:
+                    for server in (proxy, upstream):
+                        server.daemon_threads = True
+                        threading.Thread(target=server.serve_forever,
+                                         kwargs={"poll_interval": .02}, daemon=True).start()
+                    client = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=2)
+                    try:
+                        client.request("POST", "/v1/chat/completions", body="device-lost")
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 503)
+                        self.assertEqual(json.loads(response.read())["error"]["code"], "device_lost")
+
+                        # The native server has exited but its shared owner still holds the lease.
+                        service.stdout = "failed"
+                        client.request("POST", "/v1/chat/completions", body="immediate")
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 503)
+                        self.assertIn("accelerator reserved", response.read().decode())
+                        self.assertEqual(lane.passthrough_active, 0)
+                        self.assertEqual(hos.lease_status("gpu"), "held")
+                        self.assertFalse(lane.held)
+                        self.assertEqual(service_calls, ["show", "show"])
+                    finally:
+                        client.close()
+                        proxy.shutdown()
+                        upstream.shutdown()

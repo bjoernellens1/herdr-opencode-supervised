@@ -9,7 +9,10 @@ consequential tools (hos_spawn, hos_send, hos_cancel, hos_ack) are fenced by the
 error and hc is never called. HOS_SUPERVISOR_GEN fixes the generation; if unset it is adopted ONCE at
 server startup from the owner row, but only when this server is the current holder (otherwise every
 consequential tool refuses with a FENCED message until hos_claim succeeds). If HOS_SUPERVISOR_ID is
-unset the server is UNMANAGED: nothing is fenced and no supervisor call is made."""
+unset the server is UNMANAGED: nothing is fenced and no supervisor call is made.
+Explicit managed projects use approved, worktree-scoped spawn reservations. The legacy implicit/default
+project retains its check-only interface."""
+import hashlib
 import json
 import os
 import re
@@ -18,7 +21,10 @@ import sys
 from pathlib import Path
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
+TERMINAL = re.compile(r"t[0-9a-z]+")
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "local-chat")
+WORKER_ROLES = tuple(role for role in ROLES if role != "local-chat")
 GPU_ROLES = {"implementer", "tester", "reviewer"}
 
 def hc(*args, timeout=60):
@@ -120,6 +126,334 @@ def t_spawn(a):
     task += '\n\nReport when done or blocked with: hos report "<short plain-text message>"' if parent else ""
     return hc("run", "--bg", "--name", name, *(["--cwd", cwd] if cwd else []), "--json", role, task)
 
+
+def json_object(raw):
+    if not raw or len(raw) > 524288:
+        raise ValueError("unexpected JSON reply size")
+    try:
+        value = json.loads(raw)
+    except RecursionError as exc:
+        raise ValueError("invalid nested JSON reply") from exc
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
+def project_action(project, command, *args):
+    result = supervisor("--project", project, command, *args)
+    if result.returncode:
+        raise RuntimeError((result.stderr or "").strip() or f"managed action {command} failed")
+    return json_object(result.stdout)
+
+
+def git_value(root, *args):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    result = sp.run(["git", "-C", str(root), "rev-parse", *args], env=env,
+                    capture_output=True, text=True, timeout=5)
+    if result.returncode:
+        raise ValueError("configured worktree is not a usable Git checkout")
+    return result.stdout.strip()
+
+
+def scoped_worktree(project_root, expected_head):
+    configured = Path(os.environ.get("HOS_MCP_DELEGATION_WORKTREE", ""))
+    if not configured.is_absolute() or not project_root.is_absolute():
+        raise ValueError("scope requires an absolute project checkout and a configured worker worktree")
+    worktree = configured.resolve(strict=True)
+    project_root = project_root.resolve(strict=True)
+    if (worktree == project_root or not (worktree / ".git").is_file() or
+            Path(git_value(worktree, "--show-toplevel")) != worktree or
+            Path(git_value(project_root, "--show-toplevel")) != project_root):
+        raise ValueError("scope requires a distinct linked worker worktree and the project checkout root")
+    common_args = ("--path-format=absolute", "--git-common-dir")
+    common_dir = Path(git_value(worktree, *common_args)).resolve(strict=True)
+    if Path(git_value(project_root, *common_args)).resolve(strict=True) != common_dir:
+        raise ValueError("worker worktree is outside the configured project")
+    if git_value(worktree, "--verify", "HEAD").lower() != expected_head:
+        raise ValueError("worker checkout does not match the approved full Git HEAD")
+    return str(worktree), str(common_dir)
+
+
+def local_native_activation(project, holder):
+    attempt = os.environ.get("HOS_SUPERVISOR_ACTIVATION_ID", "")
+    terminal = os.environ.get("HC_TERMINAL_ID", "")
+    generation = os.environ.get("HOS_SUPERVISOR_GEN", "")
+    if (not re.fullmatch(r"[a-f0-9]{32}", attempt) or not TERMINAL.fullmatch(terminal) or
+            not re.fullmatch(r"[1-9][0-9]{0,18}", generation)):
+        raise RuntimeError("FENCED: local supervisor requires a pinned activation, generation and terminal")
+    row = project_action(project, "activation-status", "--attempt", attempt)
+    expected = {"id": attempt, "project": project, "local_holder": holder, "generation": int(generation),
+                "state": "active", "terminal": terminal}
+    if any(row.get(key) != value for key, value in expected.items()):
+        raise RuntimeError("FENCED: local supervisor is not the active pinned terminal")
+    native = json_object(hc("get", terminal, "--json", timeout=5))
+    labels = native.get("labels")
+    if (native.get("address") != terminal or native.get("state") != "live" or not isinstance(labels, dict) or
+            labels.get("hos-activation") != attempt or not isinstance(native.get("cwd"), str)):
+        raise RuntimeError("FENCED: native supervisor terminal does not match the activation")
+    return row, native
+
+
+def scoped_parent(project, holder, generation):
+    if os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1":
+        return Path(os.environ.get("HOS_MCP_PROJECT_ROOT", "")), None, None
+    row, native = local_native_activation(project, holder)
+    if generation != row["generation"]:
+        local_rebind(project, holder, row, native, generation, check_only=True)
+    return Path(native["cwd"]), native["address"], row
+
+
+def native_core():
+    core = json_object(hc("server", "status", "--json", timeout=5)).get("core")
+    if not isinstance(core, dict) or not isinstance(core.get("id"), str) or not re.fullmatch(r"[a-f0-9]{32}", core["id"]):
+        raise RuntimeError("Herdr server identity unavailable")
+    return core["id"]
+
+
+def local_rebind(project, holder, activation, native, generation, *, check_only=False):
+    argv = native.get("argv")
+    if (native.get("name") != activation.get("launch_name") or native.get("keep") is not False
+            or not isinstance(argv, list) or not argv or not all(isinstance(item, str) for item in argv)):
+        raise RuntimeError("FENCED: native supervisor rebind requires the original terminal command")
+    core = native_core()
+    proof = {"id": activation["id"], "holder": holder, "launch_generation": activation["generation"],
+             "generation": generation, "terminal": native["address"], "core": core, "cwd": native["cwd"],
+             "argv_sha256": hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode()).hexdigest()}
+    flags = ("--check-only",) if check_only else ()
+    result = project_action(project, "activation-rebind", "--proof", json.dumps(proof), *flags)
+    expected = {key: proof[key] for key in ("id", "holder", "generation", "terminal", "core")}
+    if result.get("project") != project or any(result.get(key) != value for key, value in expected.items()):
+        raise RuntimeError("FENCED: invalid local rebind result")
+    return result
+
+
+def t_local_rebind(args):
+    """Adopt only the active generation reached by aborting this native activation's handback."""
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+    if (os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1" or project == "default"
+            or not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder)):
+        raise RuntimeError("FENCED: rebind requires a scoped local supervisor")
+    if (not isinstance(args, dict) or args.keys() != {"generation"}
+            or type(args["generation"]) is not int or not 1 <= args["generation"] <= 2**63 - 1):
+        raise ValueError("local rebind requires the positive owner generation returned by handback-abort")
+    activation, native = local_native_activation(project, holder)
+    result = local_rebind(project, holder, activation, native, args["generation"])
+    global GEN
+    GEN = result["generation"]
+    return json.dumps(result)
+
+
+def t_scoped_spawn(a):
+    """Submit one approved native spawn and bind its address to the action ledger."""
+    require_current()
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+    if not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder) or GEN is None:
+        raise RuntimeError("FENCED: managed spawn requires an explicit project and holder generation")
+    if not isinstance(a, dict) or set(a) != {"action_id", "role", "name", "task", "expected_head"}:
+        raise ValueError("managed spawn requires action_id, role, name, task and expected_head")
+    action_id, role, name, task, expected = (a[k] for k in ("action_id", "role", "name", "task", "expected_head"))
+    if not all(isinstance(value, str) for value in a.values()):
+        raise ValueError("managed spawn arguments must be strings")
+    if (not IDENTITY.fullmatch(action_id) or not NAME.fullmatch(name) or role not in WORKER_ROLES or
+            not task.strip() or len(task.encode()) > 24000 or "\0" in task or
+            not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", expected)):
+        raise ValueError("invalid managed spawn arguments")
+    expected = expected.lower()
+    project_root, parent, activation = scoped_parent(project, holder, GEN)
+    checkout = scoped_worktree(project_root, expected)
+    cwd, common_dir = checkout
+    core = native_core()
+    worktree_identity = hashlib.sha256(os.fsencode(cwd)).hexdigest()
+    target = f"worktree:{core}:{worktree_identity}"
+    payload = {"cwd": cwd, "git_common_dir": common_dir, "expected_head": expected,
+               "name": name, "role": role, "task": task}
+    managed_share = bool(activation and activation.get("backend") == "gpu" and role in GPU_ROLES)
+    argv = [role, f"{task}\n\nRequired checkout HEAD: {expected}. Verify before doing work."]
+    if managed_share:
+        if activation.get("profile") != "q8":
+            raise RuntimeError("managed GPU dispatch requires the active qualified Q8 lane")
+        payload["mode"] = "shared-gpu-q8"
+        request = dict(payload, project=project, holder=holder, generation=GEN, core=core,
+                       action_id=action_id, parent=parent, activation_id=activation["id"])
+        encoded = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode()) > 120000:
+            raise ValueError("managed worker request is too large for native dispatch")
+        inherited = [f"{key}={Path(os.environ[key]).resolve()}" for key in (
+            "HOS_SUPERVISOR_STATE_DIR", "HOS_HOST_ENV", "XDG_RUNTIME_DIR", "HC_SOCKET"
+        ) if os.environ.get(key)]
+        inherited.extend(f"{key}={os.environ[key]}" for key in ("HC_SESSION", "HOS_HC") if os.environ.get(key))
+        argv = ["/usr/bin/env", *inherited, sys.executable, str(Path(__file__).resolve().with_name("hos")),
+                "_managed-worker", "--request=" + encoded]
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    pin = ("--holder", holder, "--generation", str(GEN))
+    reservation = project_action(project, "action-reserve", action_id, *pin,
+                                 "--kind", "spawn", "--target", target, "--payload-sha256", digest)
+    row = reservation.get("action")
+    identity = {"id": action_id, "project": project, "holder": holder, "generation": GEN, "kind": "spawn",
+                "target": target, "payload_sha256": digest}
+    if not isinstance(row, dict) or any(row.get(k) != v for k, v in identity.items()):
+        raise RuntimeError("invalid managed spawn reservation; inspect action-status")
+    if reservation.get("granted") is not True:
+        return json.dumps(row)
+    if row.get("state") != "reserved":
+        raise RuntimeError("invalid managed spawn grant; inspect action-status")
+
+    try:
+        if (native_core() != core or scoped_parent(project, holder, GEN) != (project_root, parent, activation) or
+                scoped_worktree(project_root, expected) != checkout):
+            raise RuntimeError("scope changed after reservation")
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+        project_action(project, "action-resolve", action_id, *pin, "--outcome", "absent")
+        raise RuntimeError("managed spawn preflight failed before dispatch; issue a new approval after review") from exc
+
+    labels = {"hos-project": project, "hos-action": action_id, "hos-worktree": worktree_identity}
+    label_args = [arg for key, value in labels.items() for arg in ("--label", f"{key}={value}")]
+    ancestry = ("--parent", parent, "--outlive-parent") if parent else ("--no-parent",)
+    try:
+        created = json_object(hc("run", "--json", "--bg", "--name", name, "--cwd", cwd, "--no-notify",
+                                 *ancestry, *label_args, "--", *argv))
+        address = created.get("address")
+        if not isinstance(address, str) or not TERMINAL.fullmatch(address) or native_core() != core:
+            raise RuntimeError("native spawn receipt lacks a stable terminal identity")
+        observed = json_object(hc("get", address, "--json", timeout=5))
+        observed_labels = observed.get("labels")
+        if (observed.get("address") != address or observed.get("name") != name or observed.get("cwd") != cwd or
+                not isinstance(observed_labels, dict) or any(observed_labels.get(k) != v for k, v in labels.items())):
+            raise RuntimeError("native spawn receipt does not match the approved worker")
+        if managed_share and observed.get("argv") != argv:
+            raise RuntimeError("native spawn command does not match the approved GPU worker")
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+        project_action(project, "action-resolve", action_id, *pin, "--outcome", "unknown")
+        raise RuntimeError("managed spawn outcome is uncertain; reconcile the recorded action before retrying") from exc
+    return json.dumps(project_action(project, "action-resolve", action_id, *pin,
+                                     "--outcome", "applied", "--reference", f"{core}:{address}"))
+
+
+def observed_spawn_worker(project, spawn_id, core, address, worktree):
+    if native_core() != core:
+        raise RuntimeError("recorded worker belongs to a different Herdr core")
+    terminal = json_object(hc("get", address, "--json", timeout=5))
+    labels = terminal.get("labels")
+    cwd = terminal.get("cwd")
+    state = terminal.get("state")
+    expected_labels = {"hos-project": project, "hos-action": spawn_id, "hos-worktree": worktree}
+    if (terminal.get("address") != address or state not in ("live", "finished")
+            or not isinstance(cwd, str) or not Path(cwd).is_absolute()
+            or hashlib.sha256(os.fsencode(cwd)).hexdigest() != worktree
+            or not isinstance(labels, dict) or any(labels.get(k) != v for k, v in expected_labels.items())
+            or "hos-activation" in labels or terminal.get("keep", False) is not False):
+        raise RuntimeError("native terminal does not match the recorded project worker")
+    if state == "finished" and terminal.get("reason") not in (
+            "exited", "killed", "signaled", "host_shutdown", "server_stop", "stopped_by_restart"):
+        raise RuntimeError("native worker has no verified terminal exit")
+    return terminal
+
+
+def scoped_worker_result(row):
+    if row["kind"] == "send" and row["state"] == "applied":
+        match = re.fullmatch(r"[a-f0-9]{32}:t[0-9a-z]+:turn:([0-9]{1,20})", row.get("reference") or "")
+        if match is not None and int(match[1]) < 2**64:
+            row = dict(row, delivery={"submitted": True, "turn": int(match[1])})
+    return json.dumps(row)
+
+
+def scoped_worker_action(args, kind):
+    """Deliver one approved action to a verified same-project spawn."""
+    require_current()
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+    if not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder) or GEN is None:
+        raise RuntimeError(f"FENCED: managed {kind} requires an explicit project and holder generation")
+    fields = {"action_id", "spawn_action_id"}
+    if kind == "send":
+        fields.add("text")
+    if not isinstance(args, dict) or args.keys() != fields:
+        raise ValueError(f"managed {kind} requires {', '.join(sorted(fields))}")
+    action_id, spawn_id = args["action_id"], args["spawn_action_id"]
+    if (not all(isinstance(value, str) and IDENTITY.fullmatch(value) for value in (action_id, spawn_id))
+            or action_id == spawn_id):
+        raise ValueError(f"managed {kind} requires distinct action_id and spawn_action_id values")
+    text = args.get("text")
+    if kind == "send" and (not isinstance(text, str) or not text.strip() or "\0" in text
+                           or len(text.encode()) > 24000):
+        raise ValueError("managed send requires 1–24000 bytes of text")
+    scope = scoped_parent(project, holder, GEN)
+    spawn = project_action(project, "action-status", spawn_id)
+    reference = spawn.get("reference")
+    match = re.fullmatch(r"([a-f0-9]{32}):(t[0-9a-z]+)", reference) if isinstance(reference, str) else None
+    spawn_target = spawn.get("target")
+    if (spawn.get("project") != project or spawn.get("id") != spawn_id or spawn.get("kind") != "spawn"
+            or spawn.get("state") != "applied" or match is None or not isinstance(spawn_target, str)
+            or type(spawn.get("generation")) is not int or not 1 <= spawn["generation"] <= GEN):
+        raise RuntimeError(f"managed {kind} requires an applied spawn in this project")
+    core, address = match.groups()
+    target_match = re.fullmatch(rf"worktree:{core}:([a-f0-9]{{64}})", spawn_target)
+    if target_match is None:
+        raise RuntimeError("spawn worktree identity does not match the recorded Herdr core")
+    worktree = target_match[1]
+    target = f"terminal:{reference}"
+    payload = {"spawn_action_id": spawn_id, "reference": reference}
+    if kind == "send":
+        payload["message_sha256"] = hashlib.sha256(text.encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    pin = ("--holder", holder, "--generation", str(GEN))
+    reservation = project_action(project, "action-reserve", action_id, *pin,
+                                 "--kind", kind, "--target", target, "--payload-sha256", digest)
+    row = reservation.get("action")
+    identity = {"id": action_id, "project": project, "holder": holder, "generation": GEN,
+                "kind": kind, "target": target, "payload_sha256": digest}
+    if not isinstance(row, dict) or any(row.get(k) != v for k, v in identity.items()):
+        raise RuntimeError(f"invalid managed {kind} reservation; inspect action-status")
+    if reservation.get("granted") is not True:
+        return scoped_worker_result(row)
+    if row.get("state") != "reserved":
+        raise RuntimeError(f"invalid managed {kind} grant; inspect action-status")
+
+    try:
+        require_current()
+        if scoped_parent(project, holder, GEN) != scope:
+            raise RuntimeError("supervisor scope changed after reservation")
+        terminal = observed_spawn_worker(project, spawn_id, core, address, worktree)
+        state = terminal["state"]
+        if kind == "send" and (state != "live" or terminal.get("template") not in WORKER_ROLES):
+            raise RuntimeError("managed send needs a live interactive HOS worker template")
+        if state == "live" and native_core() != core:
+            raise RuntimeError(f"Herdr core changed before {kind}")
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+        project_action(project, "action-resolve", action_id, *pin, "--outcome", "absent")
+        raise RuntimeError(f"managed {kind} refused before delivery: {exc}") from exc
+
+    if state == "live":
+        try:
+            if kind == "cancel":
+                hc("kill", address, "--json", timeout=10)
+                if observed_spawn_worker(project, spawn_id, core, address, worktree)["state"] != "finished":
+                    raise RuntimeError("worker has no verified terminal exit after cancellation")
+            else:
+                # Herdr can hold a person's draft for up to 60 seconds. A
+                # successful receipt reports submission, which may precede any agent turn.
+                receipt = json_object(hc("send", "--json", "--", address, text, timeout=70))
+                turn = receipt.get("turn")
+                if type(turn) is not int or not 0 <= turn < 2**64 or native_core() != core:
+                    raise RuntimeError("send did not return a verified Herdr submission receipt")
+                reference = f"{reference}:turn:{turn}"
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+            project_action(project, "action-resolve", action_id, *pin, "--outcome", "unknown")
+            raise RuntimeError(f"managed {kind} outcome is uncertain; reconcile the native worker") from exc
+    return scoped_worker_result(project_action(project, "action-resolve", action_id, *pin,
+                                                "--outcome", "applied", "--reference", reference))
+
+
+def t_scoped_cancel(args):
+    return scoped_worker_action(args, "cancel")
+
+
+def t_scoped_send(args):
+    return scoped_worker_action(args, "send")
+
+
 def t_send(a):
     require_current()
     text = a.get("text", "")
@@ -149,6 +483,67 @@ def t_inbox(a):
     if res.returncode:
         raise RuntimeError((res.stderr or "").strip() or f"inbox failed (exit {res.returncode})")
     return res.stdout.strip()
+
+def t_handover(a):
+    if not os.environ.get("HOS_SUPERVISOR_ID") or not os.environ.get("HOS_SUPERVISOR_PROJECT"):
+        raise ValueError("hos_handover needs a configured supervisor and explicit project")
+    if not isinstance(a, dict) or a.keys() - {"verify"} or type(a.get("verify", False)) is not bool:
+        raise ValueError("hos_handover accepts only a boolean verify flag")
+    command = "handover-context" if a.get("verify") is True else "handover-read"
+    res = supervisor(command)
+    if res.returncode:
+        raise RuntimeError((res.stderr or "").strip() or f"handover failed (exit {res.returncode})")
+    return res.stdout.strip()
+
+def native_handover_root(project, holder):
+    activation, native = local_native_activation(project, holder)
+    if GEN != activation["generation"]:
+        local_rebind(project, holder, activation, native, GEN, check_only=True)
+    argv = native.get("argv")
+    root = Path(native["cwd"])
+    if (native.get("name") != activation["launch_name"] or native.get("keep") is not False
+            or not isinstance(argv, list) or not argv or argv[-1] != str(root)
+            or not root.is_absolute() or root != root.resolve(strict=True)
+            or Path(git_value(root, "--show-toplevel")) != root):
+        raise RuntimeError("FENCED: local handover requires the activated Git checkout root")
+    return root
+
+
+def t_local_handover(args):
+    if not isinstance(args, dict) or args.keys() != {"verify"} or args["verify"] is not True:
+        raise ValueError("Local handover requires verify=true")
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+    if (os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1" or project == "default"
+            or not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder) or GEN is None):
+        raise RuntimeError("FENCED: local handover requires a pinned project, holder and generation")
+    require_current()
+    root = native_handover_root(project, holder)
+    revision = git_value(root, "--verify", "HEAD")
+    result = supervisor("handover-context", "--artifact-root", str(root))
+    if result.returncode:
+        raise RuntimeError("Verified local handover is unavailable")
+    receipt = json_object(result.stdout)
+    owner, handover = receipt.get("owner") or {}, receipt.get("handover") or {}
+    if (receipt.get("project") != project or (owner.get("holder"), owner.get("generation"), owner.get("state"))
+            != (holder, GEN, "active")):
+        raise RuntimeError("FENCED: the verified handover does not match the current project owner")
+    if not handover:
+        raise RuntimeError("No handover checkpoint is present for the activated project")
+    if handover.get("project") != project:
+        raise RuntimeError("FENCED: the checkpoint belongs to a different project")
+    checkpoint = handover.get("checkpoint") or {}
+    verification = receipt.get("verification") or {}
+    evidence = verification.get("evidence") or {}
+    if (checkpoint.get("revision") != revision or verification.get("plan") != {"status": "verified"}
+            or set(evidence) != {item["id"] for item in checkpoint.get("evidence", [])}
+            or any(item.get("status") != "verified" for item in evidence.values())):
+        raise RuntimeError("Local checkpoint revision, plan or evidence could not be verified in the activated checkout")
+    if native_handover_root(project, holder) != root or git_value(root, "--verify", "HEAD") != revision:
+        raise RuntimeError("FENCED: the native checkout changed during handover verification")
+    require_current()
+    return result.stdout.strip()
+
 
 def t_ack(a):
     sid = os.environ.get("HOS_SUPERVISOR_ID")
@@ -193,9 +588,49 @@ TOOLS = {
     "hos_resources": ("Show GPU/NPU lease state, memory floor and offload hints.", {}, [], t_resources),
     "hos_result": ("Print the saved final answer of a worker that auto-closed (workers close ~5 min after going idle).", {"name": STR}, ["name"], t_result),
     "hos_inbox": ("List durable supervisor reports for this project (oldest first; unacked=true only unacknowledged).", {"unacked": {"type": "boolean"}}, [], t_inbox),
+    "hos_handover": ("Read the durable handover for this project. With verify=true, verify configured local evidence.", {"verify": {"type": "boolean"}}, [], t_handover),
     "hos_ack": ("Acknowledge a durable supervisor report as this server (fenced).", {"id": STR}, ["id"], t_ack),
     "hos_claim": ("Claim supervisor ownership after a handback to this server; adopts the new generation (fenced).", {}, [], t_claim),
 }
+
+SCOPED_SPAWN_FIELDS = {"action_id": STR, "role": {"type": "string", "enum": list(WORKER_ROLES)},
+                       "name": STR, "task": STR, "expected_head": STR}
+SCOPED_CANCEL_FIELDS = {"action_id": STR, "spawn_action_id": STR}
+SCOPED_SEND_FIELDS = {"action_id": STR, "spawn_action_id": STR, "text": STR}
+LOCAL_REBIND = ("Adopt the new local generation after an approved handback abort.",
+                {"generation": {"type": "integer"}}, ["generation"], t_local_rebind)
+SCOPED_TOOLS = {
+    "hos_spawn": ("Start one preapproved worker on this project's configured worktree.", SCOPED_SPAWN_FIELDS,
+                  list(SCOPED_SPAWN_FIELDS), t_scoped_spawn),
+    "hos_cancel": ("Cancel the worker from a recorded spawn after separate approval.", SCOPED_CANCEL_FIELDS,
+                   list(SCOPED_CANCEL_FIELDS), t_scoped_cancel),
+    "hos_send": ("Submit an approved message to the live interactive worker from a recorded spawn.",
+                 SCOPED_SEND_FIELDS, list(SCOPED_SEND_FIELDS), t_scoped_send),
+    "hos_inbox": TOOLS["hos_inbox"],
+    "hos_handover": TOOLS["hos_handover"],
+    "hos_ack": TOOLS["hos_ack"],
+    "hos_claim": TOOLS["hos_claim"],
+}
+
+
+def active_tools():
+    local = os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") == "1"
+    if os.environ.get("HOS_MCP_HANDOVER_ONLY") == "1":
+        project = os.environ.get("HOS_SUPERVISOR_PROJECT", "default")
+        holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+        if not local or project == "default" or not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder):
+            return {}
+        return {"hos_handover": ("Read the verified checkpoint for this native local supervisor's Git checkout.",
+                                 {"verify": {"type": "boolean", "enum": [True]}}, ["verify"], t_local_handover)}
+    if os.environ.get("HOS_SUPERVISOR_ID") and os.environ.get("HOS_SUPERVISOR_PROJECT", "default") != "default":
+        if local:
+            tools = {"hos_rebind": LOCAL_REBIND}
+            if os.environ.get("HOS_MCP_DELEGATION_WORKTREE"):
+                tools.update((name, SCOPED_TOOLS[name]) for name in ("hos_spawn", "hos_cancel", "hos_send"))
+            return tools
+        return SCOPED_TOOLS
+    return {} if local else TOOLS
+
 
 def handle(msg):
     method, mid = msg.get("method"), msg.get("id")
@@ -204,12 +639,13 @@ def handle(msg):
                 "serverInfo": {"name": "hos", "version": "1"}}
     if method == "ping":
         return {}
+    tools = active_tools()
     if method == "tools/list":
         return {"tools": [{"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r}}
-                          for n, (d, p, r, _) in TOOLS.items()]}
+                          for n, (d, p, r, _) in tools.items()]}
     if method == "tools/call":
         params = msg["params"]
-        tool = TOOLS.get(params.get("name"))
+        tool = tools.get(params.get("name"))
         if not tool:
             raise KeyError("unknown tool")
         try:
@@ -222,7 +658,8 @@ def handle(msg):
     raise KeyError("method not found: " + str(method))
 
 def main():
-    adopt_generation()
+    if os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1" or active_tools():
+        adopt_generation()
     for line in sys.stdin:
         if not line.strip():
             continue

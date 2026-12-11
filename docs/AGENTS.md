@@ -21,7 +21,7 @@ Each template runs `hos agent --role R --backend B`: an interactive OpenCode ter
 
 - the first request takes the lease, checks memory, loads the model (serialized by the `model-start` lock);
 - the model is unloaded `HOS_WARM_TTL` seconds (default 120, host.env) after the last request;
-- `hos experiment` drops `preempt-gpu` (and `preempt-npu` with `--exclusive`) in `$XDG_RUNTIME_DIR/hos`; an idle warm model is unloaded at once and new loads are refused until the experiment ends;
+- `hos experiment` announces preemption by taking a per-accelerator reservation lock in `$XDG_RUNTIME_DIR/hos`. The gateway drains current requests and unloads idle warm models. New requests are refused on reserved lanes until the experiment exits.
 - a reserved accelerator answers `503` + `Retry-After`; ten idle chats hold nothing;
 - NPU requests select the profile from the request's model id; a switch is refused (503) while another profile is serving.
 
@@ -59,6 +59,10 @@ codex mcp add hos -- hos mcp
 ## Measuring savings
 
 The gateway appends one line per request (backend, seconds, prompt/completion/cached tokens when the model server reports usage) to `~/.local/state/hos/metrics.jsonl`; `hos stats [--json]` summarises it. Cloud-token savings are the local tokens a supervisor did not have to produce; compare with the supervisor's own usage report.
+
+`hos telemetry` shows native Gufo readiness, slot occupancy, queue and first-token latency, decode rate, prompt and generated token counters, speculative acceptance, and available host memory in the HOS dashboard. `hos telemetry --json` exposes the same snapshot with separate Gufo and recent GPU gateway sections. The collector probes fixed loopback routes only when the managed GPU service is running. It excludes prompts, tool data and request identifiers and leaves unavailable values as JSON `null`.
+
+Gufo counters and averages belong to the sampled server process and reset on restart. The recent gateway section counts its own recorded requests from the last hour, with a bounded log tail and a count of the records that included reasoning usage. Device losses reported by Gufo and request timeouts observed by the gateway have different scopes. Add neither to the other. The sampler discards native results if the managed service changes during collection. [Gufo 0.41.0 server metrics](https://gufo.blog/docs/0.41.0/server#metrics)
 
 ## ACP for external clients
 

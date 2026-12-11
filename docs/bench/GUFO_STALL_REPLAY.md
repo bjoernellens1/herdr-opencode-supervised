@@ -1,0 +1,200 @@
+# Historical Q4 512K stall replay
+
+## What the archive establishes
+
+The startup records identify Q4, MTP, one 524,288-token session, 12 GiB RAM cache and a
+64 GiB disk cap. The checked-in server log records eight completed Chat requests, r3
+through r10. r2 was model discovery. r3 and r4 arrived in the same logged second.
+The r10 completion reports 25,276 prompt tokens, 19,823 reused, 5,453 prefilled,
+224 generated, 2,655.8 ms to first token and 4,684.2 ms overall.
+
+| Last visible event | Recorded value |
+|---|---|
+| r11 received | 91,414 request-body bytes at 16:29:31 in the server log |
+| Adjacent cache acquire | 25,500 tokens selected from live state and zero restored bytes |
+| Adjacent cost estimate | Target 25,874 tokens and 227.760154 ms estimated prefill |
+| Adjacent persistence refusal | `min_step` at 25,868 tokens for checkpoint 95958 |
+| Last adjacent publication | 671,490,832 payload bytes at 25,500 tokens for checkpoint 95934 |
+| r11 completion | Absent from the capture |
+
+The cache lines lack a request ID. Their order shows what was logged around r11,
+with no causal attribution to a specific scheduler or disk operation. The
+[incident entry](../VALIDATION.md) separately reports over 12 minutes of keepalives
+without tokens, GPU utilization near 100% at roughly 37 W, container CPU near 104% and
+no observed kernel GPU message. Its timestamp is written as 17:29:31. The archived
+server log does not specify a timezone. Disk completion, RAM exhaustion and MTP
+involvement remain unproven.
+The later successful synthetic retrieval and the successful second agent attempt
+establish that the incident was intermittent. [Checked-in server log](stall-f3a-gufo.log)
+
+## Prepare matched inputs offline
+
+```sh
+python3 docs/bench/gufo-stall-pack.py --run-id q4-stall-001 --out /private/q4-stall-pack
+python3 -m unittest discover -s tests -p test_gufo_stall_pack.py -v
+```
+
+The pack uses ASCII synthetic evidence, simulated tool-history messages and an
+append-only transcript. The baseline byte sizes match the nine historical Chat
+requests in arrival order, and the manifest includes per-file SHA-256, sizes and
+allowlisted historical metrics. Tokenization and generated frontiers must be measured
+on the candidate. The original messages, tool arguments and model outputs are absent.
+The baseline replay sends requests sequentially. Once it is measured, repeat initial
+r3/r4 overlap as a separate concurrency control if needed.
+
+Keep the pinned Gufo v0.41.0 image digest, exact Q4 shard digests, one session, text-only
+mode, server thinking off, explicit request effort medium, and cache RAM 12 GiB fixed
+across arms. Keep the rendered inputs and their ordering fixed. Start in private,
+known cache state and record any retained state. HOS derives the SSD namespace from
+the image, model-file identity and several profile settings. Use a reserved candidate
+namespace isolated from production, and keep production cache contents intact.
+
+| Arm | Single difference from the baseline |
+|---|---|
+| `baseline` | 512K, MTP, SSD 64 GiB, native watchdog off |
+| `disk-off` | `HOS_GPU_CACHE_DISK_GIB=0` |
+| `mtp-off` | `GUFO_SPECULATIVE=off` |
+| `128k` | `HOS_GPU_CONTEXT=131072`, with explicit RAM 12 GiB |
+| No-persist request control | Keep the baseline service and generate a second pack with `--request-control no-persist` |
+| No-reuse request control | Keep the baseline service and use `--request-control no-reuse` |
+| `watchdog` | `HOS_GPU_STALL_TIMEOUT_MS=300000` |
+| `progress-control` | `HOS_GPU_STALL_TIMEOUT_MS=60000`, for the separate cold prefill |
+
+A no-reuse request can still leave a checkpoint. No-persist keeps new checkpoints
+out of the disk tier. Alternate baseline and disk-off trials with distinct initial
+cache state. Record non-reproduction and aborts as well as recurrent stalls.
+[Gufo per-request cache controls](https://gufo.blog/docs/0.41.0/cache#per-request-controls)
+
+## Reserved managed replay
+
+Stage the managed campaign without opening the GPU service or taking a lease.
+
+```bash
+python3 docs/bench/gufo-stall-replay.py prepare --out /private/q4-stall-replay \
+  --models /absolute/path/to/local/hos/models \
+  --image 'ghcr.io/gufo-org/toolboxes/gufo-runtime:0.41.0@sha256:<approved-digest>'
+# After the benchmark window is available:
+scripts/hos experiment --exclusive -- python3 docs/bench/gufo-stall-replay.py \
+  run --out /private/q4-stall-replay
+```
+
+Use the approved, locally present image and original Q4 shards. The launcher checks
+normal memory admission, the exclusive lease, the private runtime drop-in and the
+running managed invocation. It verifies the native profile before each request.
+The first arm uses the historical 512K MTP, RAM12 and SSD64 settings with a 300-second
+native watchdog. Each arm gets its own fresh cache directory and container identity.
+The 64 GiB cache cap is Gufo's budget. Use a private filesystem path with at least
+65 GiB available. The managed service uses the original launcher with two staged
+substitutions for the cache root and container name.
+
+The launcher records request size and digest, HTTP status, native request ID,
+progress counts and native loss/exit evidence. The two comparisons keep the
+watchdog enabled and run only if the baseline's r11 request matches the native
+scheduler timeout and exit 75, with all eight earlier requests completed. Completed
+replay without a recurrence and inconclusive failure leave the comparisons off.
+Each arm has a 20-minute request budget and a 520-second per-request limit.
+The launcher removes only its verified drop-in and scratch tree after the managed
+invocation is released. If ownership cannot be verified or the launcher is forcibly
+terminated, it retains scratch state for inspection. The drop-in requires an open
+file descriptor owned by the launcher, so an abandoned drop-in refuses to start
+the candidate.
+
+The following manual procedure supports separate controls outside the managed campaign.
+
+After other benchmarks release the accelerators, use `hos experiment --exclusive`
+with the approved absolute `HOS_HOST_ENV` of the selected arm. Start the candidate
+through the existing managed `hos-gpu.service` in that reservation and complete
+normal memory admission before loading. Verify the actual runtime and hold the
+reservation through teardown. The replay guard checks both inherited experiment
+and lane leases, the active systemd invocation, its profile and launch arguments,
+native readiness and properties, and the available-memory floor. It has no service
+lifecycle operations.
+
+Enter the reserved shell and run the fixed-profile memory preflight before loading
+the managed candidate.
+
+```bash
+env HOS_HOST_ENV=/absolute/path/to/approved-arm.env scripts/hos experiment --exclusive -- bash
+# Inside the reserved shell:
+python3 - <<'PY'
+import runpy
+
+hos = runpy.run_path("scripts/hos")
+hos["require_exclusive_experiment_fds"]()
+hos["check_memory"]("gpu", hos["host_env"]())
+PY
+```
+
+Run this in the existing reserved foreground shell after that candidate is ready.
+Use a private report directory and the synthetic pack produced above.
+
+```bash
+set -o pipefail
+stall_arm=baseline
+stall_cases=(r3 r4 r5 r6 r7 r8 r9 r10 r11)
+stall_pack=/private/q4-stall-pack
+stall_report=/private/q4-stall-results
+stall_invocation=$(systemctl --user show --value --property=InvocationID hos-gpu.service)
+if mkdir -m 700 "$stall_report"; then
+  for stall_case in "${stall_cases[@]}"; do
+    python3 docs/bench/gufo-stall-pack.py --verify-arm "$stall_arm" --invocation "$stall_invocation" || break
+    curl --noproxy '*' --silent --show-error --no-buffer --fail-with-body --max-time 600 \
+      --dump-header "$stall_report/$stall_case.headers" -H 'Content-Type: application/json' \
+      --data-binary "@$stall_pack/$stall_case.json" http://127.0.0.1:18080/v1/chat/completions \
+      | python3 docs/bench/gufo-stall-pack.py --summarize-stream > "$stall_report/$stall_case.json" || break
+  done
+fi
+```
+
+Record `X-Request-ID`, terminal status, the last increasing prefill count or model
+delta, memory and device utilization, and the native service invocation before each
+request. When a request fails, save the bounded summary and check the matching native
+log before any further action. Keep the HTTP headers and host diagnostics private.
+Use an allowlisted timeline for an upstream report. Content tracing is unnecessary.
+
+## Distinguish cold prefill from a reproduced native stall
+
+Prepare a separate, private run directory for the positive control. Reuse the
+same reviewed Q4 model root and pinned image digest as the stall replay.
+
+```bash
+python3 docs/bench/gufo-stall-replay.py prepare --cold-prefill --out /private/q4-cold-prefill \
+  --models /absolute/path/to/local/hos/models \
+  --image 'ghcr.io/gufo-org/toolboxes/gufo-runtime:0.41.0@sha256:<approved-digest>'
+# After the existing accelerator owner releases both accelerators:
+scripts/hos experiment --exclusive -- python3 docs/bench/gufo-stall-replay.py \
+  run --out /private/q4-cold-prefill
+```
+
+The `progress-control` arm starts the managed Q4/MTP 512K candidate with one
+slot, RAM12, a private SSD64 cache cap and a 60-second native watchdog. It uses
+at most eight native token-count requests to find a synthetic input of
+210,000–222,000 rendered tokens. That band targets roughly 71–95 seconds of
+prefill using the observed Q4 rates. It sends the exact counted body once,
+with both cache reuse and persistence disabled and generation capped at 16
+tokens. The generation request has a 180-second ceiling.
+
+The result requires positive uncached token progress before and after 60 seconds,
+complete native prompt accounting with zero cached tokens, a first generated
+output after 60 seconds and a terminal stream without error. The same managed
+invocation and memory floor are checked after completion. A clean completion
+before the threshold leaves the control inconclusive. The calibration and
+summary keep counts, timings and request digests. Plan about two to three
+minutes including load and cleanup. The 300-second stall-reproduction arm
+and gateway request deadlines remain separate.
+[Q4 context timings](../CONTEXT_BENCH.md) · [Gufo 0.41 native prompt progress](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/server.md#prompt-progress)
+
+For a reproducible stall, require an admitted request with no advancing prefill
+or model output, and correlate its request ID with Gufo's native loss log and
+the unit's exit evidence. Heartbeats and successful health polls alone do not
+establish progress. Native Gufo v0.41.0 reports `event=device_lost`, HTTP 503 or
+a terminal SSE error according to when headers committed, and exit 75. A 300-second
+timeout can take up to about 450 seconds to detect, with teardown bounded separately.
+A client timeout or an operator stop without that native evidence is a different
+recorded outcome. The HOS gateway request watchdog and managed recovery with shared
+clients are separate tests. [Gufo native loss and progress semantics](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/server.md#lifecycle-and-limits)
+
+Report repeated stalls by arm, actual cache, prompt and generated counts, memory
+floor, the last progress point and native error or exit evidence. An apparent
+difference across a single pair is a lead. The baseline and controls still require
+reserved host replay before assigning a root cause or selecting a production timeout.

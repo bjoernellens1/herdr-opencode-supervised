@@ -19,6 +19,7 @@ class Mcp(unittest.TestCase):
                             f"    print(json.dumps({{'agent_slots': json.load(open({str(self.slots)!r}))}}))\n"
                             "elif args[:1] == ['result']:\n    print('saved answer for ' + args[1])\n")
         self.env = dict(os.environ, HOS_HC=str(fake), HC_TERMINAL_ID="t3", HOS_BIN=str(fake_hos))
+        self.env.pop("HOS_MCP_LOCAL_SUPERVISOR", None)
 
     def rpc(self, *msgs):
         data = "".join(json.dumps(m) + "\n" for m in msgs)
@@ -37,7 +38,7 @@ class Mcp(unittest.TestCase):
         res = self.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[0]["result"]["tools"]
         names = {t["name"] for t in res}
         self.assertEqual(names, {"hos_agents", "hos_spawn", "hos_send", "hos_wait", "hos_read", "hos_cancel", "hos_resources",
-                                 "hos_result", "hos_inbox", "hos_ack", "hos_claim"})
+                                 "hos_result", "hos_inbox", "hos_handover", "hos_ack", "hos_claim"})
         spawn = next(t for t in res if t["name"] == "hos_spawn")
         self.assertEqual(spawn["inputSchema"]["required"], ["role", "name", "task"])
 
@@ -98,6 +99,19 @@ class Mcp(unittest.TestCase):
     def test_unknown_method_errors(self):
         r = self.rpc({"jsonrpc": "2.0", "id": 9, "method": "nope"})[0]
         self.assertEqual(r["error"]["code"], -32601)
+
+    def test_local_supervisor_profile_cannot_use_legacy_mcp_tools(self):
+        self.env.update(HOS_MCP_LOCAL_SUPERVISOR="1", HOS_SUPERVISOR_ID="local-qwen4", HOS_SUPERVISOR_GEN="8",
+                        HOS_SUPERVISOR_STATE_DIR=self.tmp.name)
+        tools = ("hos_agents", "hos_spawn", "hos_send", "hos_wait", "hos_read", "hos_cancel", "hos_resources",
+                 "hos_result", "hos_inbox", "hos_ack", "hos_claim")
+        replies = self.rpc({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}, *(
+            {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": tool, "arguments": {}}}
+            for i, tool in enumerate(tools, 1)))
+        self.assertEqual(replies[0]["result"]["tools"], [])
+        self.assertEqual([reply["error"]["code"] for reply in replies[1:]], [-32601] * len(tools))
+        self.assertFalse(self.log.exists())
+        self.assertFalse((Path(self.tmp.name) / "supervisor.db").exists())
 
 class Fence(unittest.TestCase):
     """Supervisor fence: HOS_SUPERVISOR_GEN pins the generation, owner row is adopted once, garbage fails closed."""

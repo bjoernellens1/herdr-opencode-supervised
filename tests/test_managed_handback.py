@@ -1,0 +1,184 @@
+"""CPU-only verification of the controlled cloud handback and action fence."""
+import json
+import sqlite3
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from test_supervisor import SUP, SupBase
+
+
+class ManagedHandback(SupBase):
+    project = "hos-handback"
+    cloud = "codex:main"
+    local = "local-supervisor"
+
+    def setUp(self):
+        super().setUp()
+        self.env["HOS_SUPERVISOR_AUTO_FAILOVER"] = "1"
+        self.call("init", "--holder", self.cloud)
+        self.exhausted = self.signal("codex", "quota_exhausted", "exhausted")["id"]
+        reservation = self.call(
+            "activation-reserve", "--source", "codex", "--cloud-holder", self.cloud, "--generation", "1",
+            "--local-holder", self.local, "--signal-id", str(self.exhausted), "--lanes",
+            json.dumps({"gpu": {"state": "ready", "qualified": True, "profile": "q8"}}),
+        )["attempt"]
+        self.attempt = reservation["id"]
+        receipt = {key: reservation[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        self.call("activation-finalize", "--receipt", json.dumps(dict(receipt, outcome="ready", terminal="t9")))
+        self.checkpoint = {
+            "repository": "team/hos", "revision": "a" * 40, "plan": {"path": "PLAN.md", "sha256": "a" * 64},
+            "tasks": [{"id": "alpha", "title": "Verify handback", "state": "active", "acceptance": ["Run tests."]}],
+            "assignments": [{"name": "reviewer", "task": "alpha", "source": "opencode", "session": "session-a"}],
+            "pending_decisions": [{"id": "rollout", "task": "alpha", "question": "Approve deployment?"}],
+            "evidence": [],
+        }
+
+    def call(self, *args, **kwargs):
+        return self.sup_json("--project", self.project, *args, **kwargs)
+
+    def signal(self, source, kind, key, *args):
+        return self.call("signal", "--source", source, "--kind", kind, "--dedupe", key, *args)
+
+    def recover(self, exhausted=None):
+        exhausted = self.exhausted if exhausted is None else exhausted
+        return self.signal("codex", "quota_recovered", f"ready-{exhausted}", "--expect-exhausted", str(exhausted))["id"]
+
+    def save(self, generation=2, previous=0):
+        result = subprocess.run([sys.executable, str(SUP), "--project", self.project,
+                                 "handover-save", "--holder", self.local, "--generation", str(generation),
+                                 "--expect-sequence", str(previous)], input=json.dumps(self.checkpoint),
+                                env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def handback_args(self, command, *, holder=None, generation=2, sequence=1, recovery=None, approve=True):
+        identity = holder or (self.cloud if command == "handback-claim" else self.local)
+        arguments = [command, "--attempt", self.attempt, "--holder", identity, "--generation", str(generation),
+                     "--checkpoint-sequence", str(sequence)]
+        if command == "handback-stage":
+            arguments.extend(("--recovery-signal", str(recovery), "--pending", "preserve"))
+        if approve:
+            arguments.append("--approve")
+        return arguments
+
+    def handback(self, command, *, expect=0, **kwargs):
+        return self.call(*self.handback_args(command, **kwargs), expect=expect)
+
+    def owner(self):
+        row = self.call("owner")
+        return row["state"], row["holder"], row["generation"]
+
+    def action(self, command):
+        return (command, "pending-send", "--holder", self.local, "--generation", "2", "--kind", "send",
+                "--target", "reviewer", "--payload-sha256", "b" * 64)
+
+    def test_explicit_approval_fences_both_then_grants_original_cloud_once(self):
+        self.save()
+        recovery = self.recover()
+        self.call(*self.action("action-approve"))
+        self.handback("handback-stage", recovery=recovery, approve=False, expect=2)
+        self.handback("handback-stage", recovery=recovery, holder="other", expect=3)
+        staged = self.handback("handback-stage", recovery=recovery)
+        self.assertEqual(self.handback("handback-stage", recovery=recovery), staged)
+        self.assertEqual(staged["owner"]["pending_holder"], self.cloud)
+        self.assertEqual(self.owner(), ("managed_handback_pending", self.local, 2))
+        self.call(*self.action("action-reserve"), expect=3)
+        self.call("check", "--holder", self.cloud, "--generation", "3", expect=3)
+        self.call("claim", "--holder", self.cloud, expect=4)
+        self.call("transfer", "--to", self.cloud, "--abort-handback", expect=4)
+        self.handback("handback-claim", holder="codex:other", expect=3)
+        self.handback("handback-claim", approve=False, expect=2)
+        result = self.handback("handback-claim")
+        self.assertEqual(self.owner(), ("active", self.cloud, 3))
+        self.assertEqual(self.handback("handback-claim"), result)
+        self.assertEqual(self.call("claim", "--holder", self.cloud)["generation"], 3)
+        self.assertEqual(self.call("handover-read")["handover"]["checkpoint"], self.checkpoint)
+        self.call("check", "--holder", self.local, "--generation", "2", expect=3)
+        self.assertEqual(sum(r["event"] == "managed_handback_claimed" for r in self.call("journal")), 1)
+
+    def test_rejects_unlinked_recovery_wrong_source_and_unapproved_checkpoint(self):
+        linked = self.recover()
+        self.handback("handback-stage", recovery=linked, expect=4)
+        self.save()
+        self.handback("handback-stage", recovery=linked, sequence=2, expect=4)
+        other = self.signal("claude", "quota_exhausted", "other")["id"]
+        other = self.signal("claude", "quota_recovered", "ready-other", "--expect-exhausted", str(other))["id"]
+        self.handback("handback-stage", recovery=other, expect=4)
+        vague = self.signal("codex", "quota_recovered", "unlinked")["id"]
+        self.handback("handback-stage", recovery=vague, expect=4)
+        self.assertEqual(self.owner(), ("active", self.local, 2))
+
+    def test_recovery_must_remain_fresh_at_claim_and_abort_fences_old_local_generation(self):
+        self.save()
+        recovery = self.recover()
+        self.handback("handback-stage", recovery=recovery)
+        with sqlite3.connect(self.state / "supervisor.db") as db:
+            db.execute("UPDATE signals SET ts='malformed' WHERE id=?", (recovery,))
+        self.handback("handback-claim", expect=4)
+        with sqlite3.connect(self.state / "supervisor.db") as db:
+            db.execute("UPDATE signals SET ts=? WHERE id=?", (time.time() - 7 * 3600, recovery))
+        self.handback("handback-claim", expect=4)
+        newer_exhaustion = self.signal("codex", "quota_exhausted", "again")["id"]
+        self.handback("handback-claim", expect=4)
+        aborted = self.handback("handback-abort")
+        self.assertEqual(self.handback("handback-abort"), aborted)
+        self.assertEqual(self.owner(), ("active", self.local, 3))
+        self.call("check", "--holder", self.local, "--generation", "2", expect=3)
+        self.handback("handback-claim", expect=3)
+        fresh = self.recover(newer_exhaustion)
+        self.save(generation=3, previous=1)
+        self.handback("handback-stage", generation=3, sequence=2, recovery=fresh)
+        self.handback("handback-claim", generation=3, sequence=2)
+        self.assertEqual(self.owner(), ("active", self.cloud, 4))
+
+    def test_pending_action_and_new_handback_are_exclusive(self):
+        self.save()
+        recovery = self.recover()
+        self.call(*self.action("action-approve"))
+        stage = self.handback_args("handback-stage", recovery=recovery)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reservation = pool.submit(self.sup, "--project", self.project, *self.action("action-reserve"), expect=None)
+            handback = pool.submit(self.sup, "--project", self.project, *stage, expect=None)
+        outcomes = reservation.result().returncode, handback.result().returncode
+        self.assertIn(outcomes, ((0, 4), (3, 0)))
+        if outcomes == (0, 4):
+            self.call("action-resolve", "pending-send", "--holder", self.local, "--generation", "2",
+                      "--outcome", "unknown")
+            self.handback("handback-stage", recovery=recovery, expect=4)
+            self.call("action-resolve", "pending-send", "--holder", self.local, "--generation", "2",
+                      "--outcome", "absent")
+            self.handback("handback-stage", recovery=recovery)
+        self.assertEqual(self.owner(), ("managed_handback_pending", self.local, 2))
+
+    def test_disabled_opt_in_keeps_current_owner(self):
+        self.save()
+        recovery = self.recover()
+        self.env["HOS_SUPERVISOR_AUTO_FAILOVER"] = "0"
+        self.handback("handback-stage", recovery=recovery, expect=2)
+        self.assertEqual(self.owner(), ("active", self.local, 2))
+
+    def test_local_first_requires_managed_handback_and_approval(self):
+        self.env["HOS_SUPERVISOR_POLICY"] = "local-first"
+        self.call("transfer", "--to", self.cloud, expect=3)
+        self.call("handback", "--to", self.cloud, expect=3)
+        self.save()
+        recovery = self.recover()
+        self.handback("handback-stage", recovery=recovery, approve=False, expect=2)
+        self.handback("handback-stage", recovery=recovery)
+        self.handback("handback-claim", approve=False, expect=2)
+        self.handback("handback-claim")
+        self.assertEqual(self.owner(), ("active", self.cloud, 3))
+
+    def test_local_only_blocks_cloud_claim_but_can_abort_existing_handback(self):
+        self.save()
+        recovery = self.recover()
+        self.env["HOS_SUPERVISOR_POLICY"] = "local-only"
+        self.handback("handback-stage", recovery=recovery, expect=2)
+        self.env["HOS_SUPERVISOR_POLICY"] = "auto-failover"
+        self.handback("handback-stage", recovery=recovery)
+        self.env["HOS_SUPERVISOR_POLICY"] = "local-only"
+        self.handback("handback-claim", expect=2)
+        self.handback("handback-abort")
+        self.assertEqual(self.owner(), ("active", self.local, 3))

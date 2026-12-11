@@ -14,7 +14,7 @@ class SupBase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name) / "state"
         self.env = dict(os.environ, HOS_SUPERVISOR_STATE_DIR=str(self.state))
-        for var in ("HOS_SUPERVISOR_PROJECT", "HOS_SUPERVISOR_ID", "HOS_SUPERVISOR_GEN"):
+        for var in ("HOS_SUPERVISOR_PROJECT", "HOS_SUPERVISOR_ID", "HOS_SUPERVISOR_GEN", "HOS_SUPERVISOR_POLICY"):
             self.env.pop(var, None)
 
     def sup(self, *args, expect=0, env=None):
@@ -62,6 +62,26 @@ class SupervisorCLI(SupBase):
         self.assertEqual([(r["id"], r["body"], r["worker"], r["generation"]) for r in rows],
                          [("r0", "durable", "w", 0)])  # generation 0: no owner row at send time
         self.assertEqual([r["id"] for r in self.sup_json("inbox")], ["r0"])
+
+    def test_report_retry_reuses_acked_identity_after_transfer(self):
+        self.sup("init", "--holder", "claude")
+        report = ("report", "--worker", "w", "--text", "finished")
+        rid = self.sup_json(*report)["id"]
+        self.sup("ack", rid, "--holder", "claude", "--generation", "1")
+        prior = self.stored_reports()[0]
+        self.sup("transfer", "--to", "codex")
+        self.assertEqual(self.sup_json(*report), {"id": rid, "duplicate": True})
+        self.assertEqual(self.stored_reports(), [prior])
+        self.assertEqual(len([e for e in self.sup_json("journal") if e["event"] == "report"]), 1)
+        self.assertFalse(self.sup_json(*report, "--id", "second-completion")["duplicate"])
+        self.assertNotEqual(self.sup_json("report", "--worker", "other", "--text", "finished")["id"], rid)
+
+    def test_report_id_conflict_keeps_original_body(self):
+        report = ("report", "--worker", "w", "--id", "report1", "--text")
+        self.sup(*report, "original")
+        prior = self.stored_reports()
+        self.assertIn("identifies a different report", self.sup(*report, "changed", expect=4).stderr)
+        self.assertEqual(self.stored_reports(), prior)
 
     def test_inbox_order_and_unacked(self):
         for rid in ("r1", "r2", "r3"):
@@ -338,7 +358,8 @@ class HosReportDurable(SupBase):
             "    print('ok')\n")
         self.fake_hc.chmod(self.fake_hc.stat().st_mode | stat.S_IEXEC)
 
-    def run_report(self, text="done task", terminal="t3", fail_send=False, broken_state=False, fail_get=False):
+    def run_report(self, text="done task", terminal="t3", fail_send=False, broken_state=False, fail_get=False,
+                   report_id=None):
         env = dict(os.environ, HOS_HC=str(self.fake_hc), HOS_SUPERVISOR_STATE_DIR=str(self.state))
         if terminal:
             env["HC_TERMINAL_ID"] = terminal
@@ -352,7 +373,7 @@ class HosReportDurable(SupBase):
             blocker = Path(self.tmp.name) / "not-a-dir"
             blocker.write_text("x")
             env["HOS_SUPERVISOR_STATE_DIR"] = str(blocker)  # makedirs fails: the durable store is down
-        args = argparse.Namespace(text=text.split())
+        args = argparse.Namespace(text=text.split(), id=report_id)
         buf = io.StringIO()
         with patch.dict(os.environ, env, clear=True):  # clear: an inherited HC_TERMINAL_ID must not leak in
             with contextlib.redirect_stdout(buf):
@@ -362,7 +383,11 @@ class HosReportDurable(SupBase):
     def test_hc_get_failure_is_an_error_but_the_report_is_stored(self):
         with self.assertRaisesRegex(RuntimeError, "could not determine the parent terminal; report stored as [0-9a-f]{32}"):
             self.run_report(fail_get=True)
-        self.assertEqual(len(self.stored_reports()), 1)
+        prior = self.stored_reports()
+        self.assertEqual(len(prior), 1)
+        self.assertEqual(prior[0]["worker"], "t3")
+        self.assertEqual(self.run_report().strip(), "reported to t1")
+        self.assertEqual(self.stored_reports(), prior)
 
     def test_no_parent_terminal_still_stores(self):
         out = self.run_report(terminal=None)
@@ -385,7 +410,17 @@ class HosReportDurable(SupBase):
     def test_hc_delivery_failure_does_not_lose_the_stored_report(self):
         with self.assertRaises(subprocess.CalledProcessError):
             self.run_report(fail_send=True)
-        self.assertEqual(len(self.stored_reports()), 1)  # the durable copy survived the failed send
+        prior = self.stored_reports()
+        self.assertEqual(len(prior), 1)
+        self.assertEqual(self.run_report().strip(), "reported to t1")
+        self.assertEqual(self.stored_reports(), prior)
+
+    def test_report_identity_conflict_does_not_send_to_parent(self):
+        self.run_report(report_id="first-task")
+        with self.assertRaisesRegex(RuntimeError, "identifies a different report"):
+            self.run_report(text="different report", report_id="first-task")
+        self.assertEqual(self.log.read_text().count("send t1 "), 1)
+        self.assertEqual([row["id"] for row in self.stored_reports()], ["first-task"])
 
     def test_store_failure_does_not_crash_when_a_parent_exists(self):
         out = self.run_report(broken_state=True)

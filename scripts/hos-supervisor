@@ -5,13 +5,16 @@ a quota/API signal log (F3).
 State lives in $HOS_SUPERVISOR_STATE_DIR (default ~/.local/state/hos/supervisor), sqlite file
 `supervisor.db` (dir mode 0700, db 0600). Project = --project, else $HOS_SUPERVISOR_PROJECT, else
 "default". Every mutation runs in BEGIN IMMEDIATE and journals a row in the same transaction.
-Exit codes: 0 ok, 2 usage/not found, 3 FENCED, 4 conflict. No automatic transitions: ownership
-changes only via init/transfer/handback/claim.
+Exit codes: 0 ok, 2 usage/not found, 3 FENCED, 4 conflict. Ownership changes via manual
+commands or the opt-in staged activation protocol. The controller does not start processes.
 """
 import argparse
+import hashlib
 import json
 import os
+import re
 import sqlite3
+import stat
 import sys
 import time
 import uuid
@@ -47,10 +50,81 @@ CREATE TABLE IF NOT EXISTS journal(
 CREATE TABLE IF NOT EXISTS signals(
     id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, ts REAL, source TEXT, kind TEXT,
     dedupe_key TEXT, detail TEXT, UNIQUE(project, source, kind, dedupe_key));
+CREATE TABLE IF NOT EXISTS activations(
+    id TEXT PRIMARY KEY, project TEXT NOT NULL, signal_id INTEGER NOT NULL, source TEXT NOT NULL,
+    cloud_holder TEXT NOT NULL, cloud_generation INTEGER NOT NULL,
+    local_holder TEXT NOT NULL, generation INTEGER NOT NULL,
+    backend TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, terminal TEXT, reason TEXT,
+    created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(project, signal_id));
+CREATE TABLE IF NOT EXISTS local_bootstraps(
+    id TEXT PRIMARY KEY, project TEXT NOT NULL, request_id TEXT NOT NULL,
+    previous_holder TEXT, previous_generation INTEGER NOT NULL,
+    local_holder TEXT NOT NULL, generation INTEGER NOT NULL, backend TEXT NOT NULL, profile TEXT NOT NULL,
+    worktree TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL, terminal TEXT, reason TEXT,
+    created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(project, request_id));
+CREATE INDEX IF NOT EXISTS signals_recent ON signals(project, source, ts DESC, id DESC);
+CREATE TABLE IF NOT EXISTS quota_recoveries(
+    signal_id INTEGER PRIMARY KEY, exhausted_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS exhaustion_keys(
+    project TEXT NOT NULL, source TEXT NOT NULL, recovery_id INTEGER NOT NULL,
+    natural_key TEXT NOT NULL, signal_id INTEGER NOT NULL UNIQUE, display_key TEXT NOT NULL,
+    PRIMARY KEY(project, source, recovery_id, natural_key));
+CREATE TABLE IF NOT EXISTS handovers(
+    project TEXT PRIMARY KEY, sequence INTEGER NOT NULL, holder TEXT NOT NULL,
+    generation INTEGER NOT NULL, updated REAL NOT NULL, checkpoint TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS managed_handbacks(
+    project TEXT NOT NULL, generation INTEGER NOT NULL, activation_id TEXT NOT NULL,
+    local_holder TEXT NOT NULL, cloud_holder TEXT NOT NULL, checkpoint_sequence INTEGER NOT NULL,
+    recovery_id INTEGER NOT NULL, state TEXT NOT NULL, updated REAL NOT NULL,
+    PRIMARY KEY(project, generation));
+CREATE TABLE IF NOT EXISTS proactive_handbacks(
+    project TEXT NOT NULL, generation INTEGER NOT NULL, activation_id TEXT NOT NULL,
+    local_holder TEXT NOT NULL, cloud_holder TEXT NOT NULL, checkpoint_sequence INTEGER NOT NULL,
+    state TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY(project, generation));
+CREATE TABLE IF NOT EXISTS activation_rebinds(
+    project TEXT NOT NULL, activation_id TEXT NOT NULL, generation INTEGER NOT NULL,
+    terminal TEXT NOT NULL, core TEXT NOT NULL, created REAL NOT NULL,
+    PRIMARY KEY(project, activation_id, generation));
+CREATE TABLE IF NOT EXISTS supervisor_actions(
+    project TEXT NOT NULL, id TEXT NOT NULL, holder TEXT NOT NULL, generation INTEGER NOT NULL,
+    kind TEXT NOT NULL, target TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
+    state TEXT NOT NULL, reference TEXT, created REAL NOT NULL, updated REAL NOT NULL,
+    PRIMARY KEY(project, id), CHECK (state IN ('approved','reserved','uncertain','applied','absent')));
+CREATE UNIQUE INDEX IF NOT EXISTS supervisor_one_pending_action ON supervisor_actions(project)
+    WHERE state IN ('reserved','uncertain');
 """
 
 SIGNAL_KINDS = ("quota_exhausted", "quota_recovered", "api_error")
 QUOTA_KINDS = ("quota_exhausted", "quota_recovered")
+DEFAULT_QUOTA_MAX_AGE = 21600.0
+ACTIVATION_PROFILES = {"gpu": {"q8"}, "npu": {"light", "balanced", "fast", "quality"}}
+ACTIVATION_PENDING = ("reserved", "needs_reconciliation")
+SUPERVISION_POLICIES = {
+    "cloud-only": ("cloud", False, False),
+    "auto-failover": ("cloud", True, True),
+    "local-first": ("local", True, True),
+    "local-only": ("local", False, False),
+}
+IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
+LOCAL_HOLDER = re.compile(r"local(?:[-:][a-zA-Z0-9][a-zA-Z0-9_.:-]{0,121})?")
+NATIVE_TERMINAL = re.compile(r"t[0-9a-z]+")
+HANDOVER_PATH = re.compile(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+){0,15}")
+HANDOVER_DIGEST = re.compile(r"[0-9a-f]{64}")
+HANDOVER_REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+HANDOVER_CHECKPOINT_BYTES = 32 * 1024
+HANDOVER_ARTIFACT_BYTES = 128 * 1024
+HANDOVER_REPORTS = 50
+HANDOVER_SOURCES = {
+    "artifact": ("host",),
+    "transcript": ("claude", "codex", "opencode"),
+    "memory": ("memex", "claude-mem", "graft"),
+}
+HANDOVER_SECRET = re.compile(
+    r"(?i)\b(?:bearer\s+\S+|(?:api[_ -]?key|password|secret|access[_ -]?token)\s*[:=]\s*\S+|"
+    r"sk-[\w-]{16,}|gh[pousr]_[\w]{16,}|github_pat_[\w_]{16,})|-----BEGIN [^-]+PRIVATE KEY-----"
+)
+ACTION_KINDS = ("spawn", "send", "cancel", "interrupt")
+ACTION_OUTCOMES = {"applied": "applied", "absent": "absent", "unknown": "uncertain"}
 
 
 def state_dir():
@@ -92,17 +166,71 @@ def fence_message(project, row, holder, generation):
             f"state {row['state']!r}; caller {holder!r} generation {generation} is stale")
 
 
+def supervision_policy():
+    explicit = os.environ.get("HOS_SUPERVISOR_POLICY")
+    if explicit:
+        mode, source = explicit, "explicit"
+    elif os.environ.get("HOS_SUPERVISOR_AUTO_FAILOVER") == "1":
+        mode, source = "auto-failover", "legacy-opt-in"
+    else:
+        mode, source = "cloud-only", "default"
+    if mode not in SUPERVISION_POLICIES:
+        raise Usage("HOS_SUPERVISOR_POLICY must be cloud-only, auto-failover, local-first or local-only")
+    preferred, activation, handback = SUPERVISION_POLICIES[mode]
+    return {"policy": mode, "source": source, "preferred_holder": preferred,
+            "quota_activation": activation, "cloud_handback": handback,
+            "local_bootstrap": mode in ("local-first", "local-only")}
+
+
+def cmd_policy(_args):
+    print(json.dumps(supervision_policy()))
+    return EXIT_OK
+
+
+def require_policy_holder(holder, previous=None):
+    policy = supervision_policy()
+    if policy["source"] != "explicit":
+        return  # preserve arbitrary existing holder names on the legacy admin interface
+    mode = policy["policy"]
+    cloud = activation_provider(holder) is not None
+    if mode == "local-only" and not LOCAL_HOLDER.fullmatch(holder):
+        raise Fenced("FENCED: local-only policy requires a local holder identity")
+    if mode == "cloud-only" and not cloud:
+        raise Fenced("FENCED: cloud-only policy requires a cloud holder identity")
+    if mode == "local-first" and previous is not None and cloud and activation_provider(previous) is None:
+        raise Fenced("FENCED: local-first cloud escalation requires approved managed handback")
+
+
+def require_policy_transition(feature):
+    policy = supervision_policy()
+    if not policy[feature]:
+        raise Usage(f"{policy['policy']} supervisor policy prohibits {feature.replace('_', ' ')}")
+
+
 def require_current(db, project, holder, generation):
     """Raise Fenced unless the caller holds the project right now. No owner row => unmanaged: allowed."""
     row = owner_row(db, project)
     if row is None:
         return None
     if holder == row["holder"] and generation == row["generation"] and row["state"] == "active":
+        require_policy_holder(holder)
         return row
     raise Fenced(fence_message(project, row, holder, generation))
 
 
+def pending_action(db, project):
+    return db.execute("SELECT * FROM supervisor_actions WHERE project=? AND state IN ('reserved','uncertain')",
+                      (project,)).fetchone()
+
+
+def require_no_pending_action(db, project):
+    action = pending_action(db, project)
+    if action is not None:
+        raise Conflict(f"action {action['id']!r} is {action['state']}; reconcile its external effect first")
+
+
 def cmd_init(args):
+    require_policy_holder(args.holder)
     db = connect(args.project)
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -134,13 +262,21 @@ def cmd_report(args):
     data = args.text.encode()
     if not 1 <= len(data) <= 4000:
         raise Usage("text must be 1..4000 bytes")
-    rid = args.id or uuid.uuid4().hex
+    if args.id == "" or args.producer == "":
+        raise Usage("report ID and producer must be nonempty")
+    sender = ("producer", args.producer) if args.producer else ("worker", args.worker)
+    key = ["hos-report-v1", args.project, sender, args.text]
+    rid = args.id or hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()[:32]
     db = connect(args.project)
     db.execute("BEGIN IMMEDIATE")
     try:
         row = owner_row(db, args.project)
         generation = row["generation"] if row else 0
-        if db.execute("SELECT 1 FROM reports WHERE id=? AND project=?", (rid, args.project)).fetchone():
+        existing = db.execute("SELECT body FROM reports WHERE id=? AND project=?",
+                              (rid, args.project)).fetchone()
+        if existing:
+            if existing["body"] != args.text:
+                raise Conflict("report ID already identifies a different report")
             db.rollback()
             print(json.dumps({"id": rid, "duplicate": True}))
             return EXIT_OK
@@ -193,15 +329,13 @@ def cmd_ack(args):
 
 def cmd_check(args):
     db = connect(args.project)
-    row = owner_row(db, args.project)
+    row = require_current(db, args.project, args.holder, args.generation)
     if row is None:
         print(json.dumps({"managed": False}))  # unmanaged project is not fenced
         return EXIT_OK
-    if args.holder == row["holder"] and args.generation == row["generation"] and row["state"] == "active":
-        print(json.dumps({"managed": True, "ok": True, "holder": row["holder"],
-                          "generation": row["generation"], "state": row["state"]}))
-        return EXIT_OK
-    raise Fenced(fence_message(args.project, row, args.holder, args.generation))
+    print(json.dumps({"managed": True, "ok": True, "holder": row["holder"],
+                      "generation": row["generation"], "state": row["state"]}))
+    return EXIT_OK
 
 
 def cmd_transfer(args):
@@ -211,6 +345,14 @@ def cmd_transfer(args):
         row = owner_row(db, args.project)
         if row is None:
             raise NotFound(f"project {args.project!r} has no owner row (run init)")
+        if row["state"] == "activation_pending":
+            raise Conflict("local activation is pending; reconcile the launch before transfer")
+        if row["state"] == "managed_handback_pending":
+            raise Conflict("managed handback needs an approved handback-claim or handback-abort")
+        if row["state"] == "unowned":
+            raise Conflict("an unowned bootstrap project needs a new approved bootstrap")
+        require_policy_holder(args.to, previous=row["holder"])
+        require_no_pending_action(db, args.project)
         if args.h_from is not None and args.h_from != row["holder"]:
             raise Conflict(f"--from {args.h_from!r} does not match the current holder {row['holder']!r}")
         if args.to == row["holder"]:
@@ -241,6 +383,8 @@ def cmd_handback(args):
             raise NotFound(f"project {args.project!r} has no owner row (run init)")
         if row["state"] != "active":
             raise Conflict(f"handback needs state 'active', project is {row['state']!r}")
+        require_policy_holder(args.to, previous=row["holder"])
+        require_no_pending_action(db, args.project)
         if row["holder"] == args.to:
             raise Conflict(f"holder cannot hand back to itself ({args.to!r})")
         db.execute("UPDATE owner SET state='handback_pending', pending_holder=?, updated=? WHERE project=?",
@@ -260,7 +404,11 @@ def cmd_claim(args):
     db.execute("BEGIN IMMEDIATE")
     try:
         row = owner_row(db, args.project)
+        if row is not None and row["state"] == "managed_handback_pending":
+            raise Conflict("managed handback needs an approved handback-claim")
         if row is not None and row["state"] == "handback_pending" and row["pending_holder"] == args.holder:
+            require_policy_holder(args.holder, previous=row["holder"])
+            require_no_pending_action(db, args.project)
             new_gen = row["generation"] + 1
             db.execute("UPDATE owner SET holder=?, generation=?, state='active', pending_holder=NULL, updated=? "
                        "WHERE project=?", (args.holder, new_gen, time.time(), args.project))
@@ -270,6 +418,7 @@ def cmd_claim(args):
             print(json.dumps(new))
             return EXIT_OK
         if row is not None and row["state"] == "active" and row["holder"] == args.holder:
+            require_policy_holder(args.holder)
             db.rollback()  # idempotent: nothing mutated
             print(json.dumps(dict(row)))
             return EXIT_OK
@@ -319,6 +468,9 @@ def quota_state(rows, now, max_age, source=None):
 def cmd_signal(args):
     if args.kind not in SIGNAL_KINDS:
         raise Usage(f"--kind must be one of {', '.join(SIGNAL_KINDS)} (got {args.kind!r})")
+    expected = args.expect_exhausted
+    if expected is not None and (expected < 1 or args.kind != "quota_recovered"):
+        raise Usage("--expect-exhausted requires a positive signal ID and quota_recovered")
     detail = args.detail if args.detail is not None else "{}"
     try:
         parsed = json.loads(detail)
@@ -329,38 +481,66 @@ def cmd_signal(args):
     if len(detail.encode()) > 2000:
         raise Usage("--detail must be at most 2000 bytes")
     dedupe = args.dedupe or uuid.uuid4().hex
+    storage_key = dedupe
     db = connect(args.project)
     db.execute("BEGIN IMMEDIATE")
     try:
         row = owner_row(db, args.project)
         generation = row["generation"] if row else 0
-        if args.kind == "quota_exhausted":
-            # A static dedupe key would swallow a re-exhaustion that follows a recovery
-            # (exhaust -> recover -> exhaust, same natural key). Fold a per-(project, source)
-            # recovery epoch into the effective key: epoch 0 keeps the plain key, epoch N>=1
-            # stores "KEY#eN". Repeats within one epoch still dedupe; each recovery opens a
-            # new epoch, so a genuine re-exhaustion always inserts a fresh row.
-            epoch = db.execute("SELECT COUNT(*) FROM signals WHERE project=? AND source=? "
-                               "AND kind='quota_recovered'",
-                               (args.project, args.source)).fetchone()[0]
-            if epoch:
-                dedupe = f"{dedupe}#e{epoch}"
-        if db.execute("SELECT 1 FROM signals WHERE project=? AND source=? AND kind=? AND dedupe_key=?",
-                      (args.project, args.source, args.kind, dedupe)).fetchone():
+        if expected is not None:
+            current = db.execute(
+                "SELECT id, kind FROM signals WHERE project=? AND source=? AND kind IN (?,?) AND ts>? "
+                "ORDER BY ts DESC, id DESC LIMIT 1",
+                (args.project, args.source, *QUOTA_KINDS, time.time() - DEFAULT_QUOTA_MAX_AGE),
+            ).fetchone()
+            if current is None or current["kind"] != "quota_exhausted" or current["id"] != expected:
+                db.rollback()
+                print(json.dumps({"stale": True}))
+                return EXIT_OK
+        exhaustion = args.kind == "quota_exhausted"
+        recovery_id = 0
+        display_key = dedupe
+        if exhaustion:
+            epoch, recovery_id = db.execute(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM signals WHERE project=? AND source=? "
+                "AND kind='quota_recovered'", (args.project, args.source),
+            ).fetchone()
+            display_key = f"{dedupe}#e{epoch}" if epoch else dedupe
+            storage_key = display_key
+        existing = db.execute(
+            "SELECT id FROM signals WHERE project=? AND source=? AND kind=? AND dedupe_key=?",
+            (args.project, args.source, args.kind, storage_key),
+        ).fetchone()
+        duplicate = existing is not None and (not exhaustion or existing["id"] > recovery_id)
+        if exhaustion and not duplicate:
+            duplicate = db.execute(
+                "SELECT 1 FROM exhaustion_keys WHERE project=? AND source=? AND recovery_id=? AND natural_key=?",
+                (args.project, args.source, recovery_id, dedupe),
+            ).fetchone() is not None
+        if duplicate:
             db.rollback()
             print(json.dumps({"duplicate": True}))
             return EXIT_OK
+        if existing:
+            # Keep the older signal intact. CLI keys contain no NUL, so this
+            # encoding lives outside the legacy decoration's namespace.
+            storage_key = "\x00" + json.dumps([recovery_id, dedupe], separators=(",", ":"))
         cur = db.execute("INSERT INTO signals(project, ts, source, kind, dedupe_key, detail) "
                          "VALUES (?,?,?,?,?,?)",
-                         (args.project, time.time(), args.source, args.kind, dedupe, detail))
-        journal(db, args.project, "signal", {"id": cur.lastrowid, "source": args.source,
-                                             "kind": args.kind, "dedupe": dedupe, "generation": generation})
+                         (args.project, time.time(), args.source, args.kind, storage_key, detail))
+        record = {"id": cur.lastrowid, "source": args.source, "kind": args.kind,
+                  "dedupe": display_key, "generation": generation}
+        if exhaustion:
+            db.execute("INSERT INTO exhaustion_keys VALUES (?,?,?,?,?,?)",
+                       (args.project, args.source, recovery_id, dedupe, cur.lastrowid, display_key))
+            record.update(natural_key=dedupe, recovery_id=recovery_id)
+        if expected is not None:
+            db.execute("INSERT INTO quota_recoveries(signal_id, exhausted_id) VALUES (?,?)",
+                       (cur.lastrowid, expected))
+            record["exhausted_id"] = expected
+        journal(db, args.project, "signal", record)
         db.commit()
         print(json.dumps({"id": cur.lastrowid, "duplicate": False}))
-        return EXIT_OK
-    except sqlite3.IntegrityError:
-        db.rollback()  # lost a same-key race: still a no-op duplicate
-        print(json.dumps({"duplicate": True}))
         return EXIT_OK
     except BaseException:
         db.rollback()
@@ -369,12 +549,21 @@ def cmd_signal(args):
 
 def cmd_signals(args):
     db = connect(args.project)
-    sql = "SELECT * FROM signals WHERE project=?"
+    sql = ("SELECT s.*, e.display_key, e.natural_key, e.recovery_id FROM signals s "
+           "LEFT JOIN exhaustion_keys e ON e.signal_id=s.id WHERE s.project=?")
     params = [args.project]
     if args.source:
-        sql += " AND source=?"
+        sql += " AND s.source=?"
         params.append(args.source)
-    rows = [dict(r) for r in db.execute(sql + " ORDER BY ts DESC, id DESC LIMIT ?", (*params, args.tail))]
+    rows = []
+    for row in db.execute(sql + " ORDER BY s.ts DESC, s.id DESC LIMIT ?", (*params, args.tail)):
+        signal = dict(row)
+        display_key = signal.pop("display_key")
+        if display_key is None:
+            del signal["natural_key"], signal["recovery_id"]
+        else:
+            signal["dedupe_key"] = display_key
+        rows.append(signal)
     rows.reverse()  # newest last
     print(json.dumps(rows))
     return EXIT_OK
@@ -385,7 +574,883 @@ def cmd_quota_status(args):
     rows = [dict(r) for r in db.execute(
         "SELECT * FROM signals WHERE project=? AND source=? AND kind IN (?,?)",
         (args.project, args.source, QUOTA_KINDS[0], QUOTA_KINDS[1]))]
-    print(json.dumps(quota_state(rows, time.time(), args.max_age, source=args.source)))
+    status = quota_state(rows, time.time(), args.max_age, source=args.source)
+    if args.include_signal:
+        row = next((row for row in rows if row["id"] == status["signal_id"]), None)
+        status["detail"] = json.loads(row["detail"]) if row else None
+    print(json.dumps(status))
+    return EXIT_OK
+
+
+def activation_scope(args):
+    if not args.project_explicit or args.project == "default" or not IDENTITY.fullmatch(args.project):
+        raise Usage("activation requires an explicit logical project other than 'default'")
+
+
+def activation_object(raw, label):
+    if len(raw.encode()) > 4096:
+        raise Usage(f"{label} must be at most 4096 bytes")
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        value = None
+    if not isinstance(value, dict):
+        raise Usage(f"{label} must be a JSON object")
+    return value
+
+
+def choose_activation_lane(lanes):
+    if any(backend not in ACTIVATION_PROFILES for backend in lanes):
+        raise Usage("lanes may include only gpu and npu")
+    compatible = {}
+    for backend, lane in lanes.items():
+        if (not isinstance(lane, dict) or set(lane) != {"state", "profile", "qualified"} or
+                lane["state"] not in ("ready", "busy", "blocked", "unavailable") or
+                not isinstance(lane["profile"], str) or not IDENTITY.fullmatch(lane["profile"]) or
+                type(lane["qualified"]) is not bool):
+            raise Usage(f"invalid {backend} lane: expected state, profile and boolean qualified")
+        if lane["qualified"] and lane["profile"] in ACTIVATION_PROFILES[backend]:
+            compatible[backend] = lane
+    for backend in ACTIVATION_PROFILES:
+        lane = compatible.get(backend)
+        if lane is not None and lane["state"] == "ready":
+            return {"backend": backend, "profile": lane["profile"]}, None
+    return None, "compatible_lanes_unavailable" if compatible else "no_compatible_lane"
+
+
+def quota_episode(db, project, source, now):
+    """Return one stable ID for consecutive reports of the same exhaustion."""
+    episode = None
+    latest = now
+    for row in db.execute(
+        "SELECT id, kind, ts FROM signals WHERE project=? AND source=? AND kind IN (?,?) AND ts<=? "
+        "ORDER BY ts DESC, id DESC", (project, source, *QUOTA_KINDS, now),
+    ):
+        if row["kind"] == "quota_recovered" or latest - row["ts"] >= DEFAULT_QUOTA_MAX_AGE:
+            break
+        episode = row["id"]
+        latest = row["ts"]
+    return episode
+
+
+def activation_attempt(row):
+    attempt = dict(row)
+    attempt["launch_name"] = "failover-" + row["id"][:23]
+    if "request_id" in attempt:
+        attempt["trigger"] = "bootstrap"
+    return attempt
+
+
+def activation_provider(holder):
+    provider, separator, label = holder.partition(":")
+    if provider in ("claude", "codex") and (not separator or IDENTITY.fullmatch(label)):
+        return provider
+    return None
+
+
+def check_activation_request(args):
+    if not IDENTITY.fullmatch(args.cloud_holder) or not IDENTITY.fullmatch(args.local_holder):
+        raise Usage("activation holder IDs must be 1..128 characters of letters, digits, dot, colon, dash or underscore")
+    if activation_provider(args.cloud_holder) != args.source:
+        raise Usage("the cloud holder must match the source (provider or provider:label)")
+    if args.local_holder.partition(":")[0] in ("claude", "codex") or args.generation < 1:
+        raise Usage("activation requires a local holder and a positive cloud generation")
+    return choose_activation_lane(activation_object(args.lanes, "lanes"))
+
+
+def activation_decision(db, args, lane, unavailable_reason, now, expected_signal_id=None):
+    owner = owner_row(db, args.project)
+    if owner is None:
+        return {"status": "idle", "reason": "unmanaged_project"}
+    if owner["state"] == "activation_pending":
+        return {"status": "idle", "reason": "activation_pending"}
+    if (owner["state"], owner["holder"], owner["generation"]) != ("active", args.cloud_holder, args.generation):
+        return {"status": "idle", "reason": "owner_changed"}
+    signal_id = quota_episode(db, args.project, args.source, now)
+    if signal_id is None:
+        return {"status": "idle", "reason": "no_current_exhaustion"}
+    if expected_signal_id is not None and signal_id != expected_signal_id:
+        return {"status": "idle", "reason": "quota_signal_changed"}
+    prior = db.execute("SELECT * FROM activations WHERE project=? AND signal_id=?",
+                       (args.project, signal_id)).fetchone()
+    if prior is not None:
+        return {"status": "already_attempted", "attempt": activation_attempt(prior)}
+    if pending_action(db, args.project) is not None:
+        return {"status": "queued", "reason": "action_reconciliation_required", "signal_id": signal_id}
+    if lane is None:
+        return {"status": "queued", "reason": unavailable_reason, "signal_id": signal_id}
+    return {"status": "ready", "signal_id": signal_id, **lane}
+
+
+def cmd_activation_plan(args):
+    activation_scope(args)
+    lane, reason = check_activation_request(args)
+    with connect(args.project) as db:
+        db.execute("BEGIN")
+        print(json.dumps(activation_decision(db, args, lane, reason, time.time())))
+    return EXIT_OK
+
+
+def cmd_activation_reserve(args):
+    activation_scope(args)
+    require_policy_transition("quota_activation")
+    lane, reason = check_activation_request(args)
+    if args.signal_id < 1:
+        raise Usage("activation requires a positive signal ID from activation-plan")
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        prior = db.execute("SELECT * FROM activations WHERE project=? AND signal_id=?",
+                           (args.project, args.signal_id)).fetchone()
+        if prior is not None:
+            decision = {"status": "already_attempted", "attempt": activation_attempt(prior)}
+        else:
+            now = time.time()
+            decision = activation_decision(db, args, lane, reason, now, args.signal_id)
+            if decision["status"] == "ready":
+                attempt_id = uuid.uuid4().hex
+                generation = args.generation + 1
+                db.execute(
+                    "INSERT INTO activations (id, project, signal_id, source, cloud_holder, cloud_generation, "
+                    "local_holder, generation, backend, profile, state, created, updated) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,'reserved',?,?)",
+                    (attempt_id, args.project, args.signal_id, args.source, args.cloud_holder, args.generation,
+                     args.local_holder, generation, lane["backend"], lane["profile"], now, now),
+                )
+                db.execute("UPDATE owner SET generation=?, state='activation_pending', pending_holder=?, updated=? "
+                           "WHERE project=?", (generation, args.local_holder, now, args.project))
+                journal(db, args.project, "activation_reserved",
+                        {"id": attempt_id, "signal_id": args.signal_id, "generation": generation, **lane})
+                attempt = db.execute("SELECT * FROM activations WHERE id=?", (attempt_id,)).fetchone()
+                decision = {"status": "reserved", "attempt": activation_attempt(attempt)}
+    print(json.dumps(decision))
+    return EXIT_OK
+
+
+def cmd_activation_status(args):
+    activation_scope(args)
+    db = connect(args.project)
+    attempt_id = args.attempt
+    if attempt_id is None:
+        latest = db.execute("SELECT id, generation FROM activations WHERE project=? UNION ALL "
+                            "SELECT id, generation FROM local_bootstraps WHERE project=? ORDER BY generation DESC LIMIT 1",
+                            (args.project, args.project)).fetchone()
+        attempt_id = latest["id"] if latest is not None else None
+    row, _ = find_activation(db, args.project, attempt_id)
+    print(json.dumps(activation_attempt(row) if row is not None else None))
+    return EXIT_OK
+
+
+def find_activation(db, project, attempt_id):
+    for table in ("activations", "local_bootstraps"):
+        row = db.execute(f"SELECT * FROM {table} WHERE project=? AND id=?", (project, attempt_id)).fetchone()
+        if row is not None:
+            return row, table
+    return None, None
+
+
+def bootstrap_request(args):
+    activation_scope(args)
+    require_policy_transition("local_bootstrap")
+    if (not IDENTITY.fullmatch(args.request_id) or not LOCAL_HOLDER.fullmatch(args.local_holder) or
+            (args.holder is not None and not IDENTITY.fullmatch(args.holder)) or
+            not 0 <= args.generation <= 2**63 - 3 or not HANDOVER_REVISION.fullmatch(args.revision) or
+            not os.path.isabs(args.worktree) or os.path.normpath(args.worktree) != args.worktree):
+        raise Usage("bootstrap requires a valid approval ID, holder generation, canonical checkout and full Git HEAD")
+    lane, reason = choose_activation_lane(activation_object(args.lanes, "lanes"))
+    if args.profile not in ACTIVATION_PROFILES[args.backend]:
+        raise Usage("bootstrap requires an approved profile supported on the selected backend")
+    if lane is not None and (lane["backend"], lane["profile"]) != (args.backend, args.profile):
+        raise Usage("ready lane does not match the approved bootstrap backend and profile")
+    expected = {"previous_holder": args.holder, "previous_generation": args.generation,
+                "local_holder": args.local_holder, "worktree": args.worktree, "revision": args.revision,
+                "backend": args.backend, "profile": args.profile}
+    return expected, reason
+
+
+def cmd_bootstrap(args):
+    expected, reason = bootstrap_request(args)
+    reserve = args.cmd == "bootstrap-reserve"
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE" if reserve else "BEGIN")
+        prior = db.execute("SELECT * FROM local_bootstraps WHERE project=? AND request_id=?",
+                           (args.project, args.request_id)).fetchone()
+        if prior is not None:
+            if any(prior[key] != value for key, value in expected.items()):
+                raise Conflict("bootstrap approval ID is bound to another owner, checkout or lane")
+            decision = {"status": "already_attempted", "attempt": activation_attempt(prior)}
+        else:
+            owner = owner_row(db, args.project)
+            observed = (owner["holder"], owner["generation"], owner["state"]) if owner else (None, 0, "unowned")
+            owner_state = "active" if args.holder is not None else "unowned"
+            if observed != (args.holder, args.generation, owner_state):
+                raise Fenced("FENCED: bootstrap owner and generation do not match this approval")
+            require_no_pending_action(db, args.project)
+            if reason is not None:
+                decision = {"status": "queued", "reason": reason}
+            elif not reserve:
+                decision = {"status": "ready", "backend": args.backend, "profile": args.profile}
+            else:
+                attempt_id, now, generation = uuid.uuid4().hex, time.time(), args.generation + 1
+                db.execute("INSERT INTO local_bootstraps (id, project, request_id, previous_holder, previous_generation, "
+                           "local_holder, worktree, revision, backend, profile, generation, state, created, updated) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)",
+                           (attempt_id, args.project, args.request_id, *expected.values(), generation, now, now))
+                db.execute("INSERT INTO owner (project, holder, generation, state, pending_holder, updated) "
+                           "VALUES (?, ?, ?, 'activation_pending', ?, ?) ON CONFLICT(project) DO UPDATE SET "
+                           "generation=excluded.generation, state=excluded.state, pending_holder=excluded.pending_holder, "
+                           "updated=excluded.updated", (args.project, args.holder, generation, args.local_holder, now))
+                journal(db, args.project, "bootstrap_reserved", {"id": attempt_id, "request_id": args.request_id,
+                                                                  "generation": generation, "revision": args.revision})
+                attempt, _ = find_activation(db, args.project, attempt_id)
+                decision = {"status": "reserved", "attempt": activation_attempt(attempt)}
+    print(json.dumps(decision))
+    return EXIT_OK
+
+
+def activate_outcome(db, attempt, table, outcome, terminal, now):
+    """Apply a trusted launch observation to the exact pending generation."""
+    final = {"ready": "active", "absent": "rolled_back"}.get(outcome)
+    if attempt["state"] not in ACTIVATION_PENDING:
+        if attempt["state"] == final and attempt["terminal"] == terminal:
+            return attempt
+        raise Conflict("activation already has a different terminal outcome")
+    if attempt["terminal"] is not None and terminal is not None and attempt["terminal"] != terminal:
+        raise Conflict("activation already recorded a different candidate terminal")
+
+    project = attempt["project"]
+    row = owner_row(db, project)
+    bootstrap = table == "local_bootstraps"
+    previous = attempt["previous_holder"] if bootstrap else attempt["cloud_holder"]
+    if row is None or (row["holder"], row["pending_holder"], row["generation"], row["state"]) != (
+            previous, attempt["local_holder"], attempt["generation"], "activation_pending"):
+        raise Conflict("activation no longer owns the pending generation")
+
+    reason = None
+    if outcome == "unknown":
+        reason = "launch_outcome_unknown"
+    elif outcome == "ready" and not bootstrap:
+        signal_id = quota_episode(db, project, attempt["source"], now)
+        if signal_id != attempt["signal_id"]:
+            reason = "quota_signal_changed"
+
+    if reason is not None:
+        state = "needs_reconciliation"
+        generation = attempt["generation"]
+        # Keep the candidate's ID for the reconciler without granting it ownership.
+        terminal = terminal or attempt["terminal"]
+    else:
+        state = final
+        holder = attempt["local_holder"] if outcome == "ready" else previous
+        generation = attempt["generation"] + (outcome == "absent")
+        owner_state = "active" if holder is not None else "unowned"
+        db.execute("UPDATE owner SET holder=?, generation=?, state=?, pending_holder=NULL, updated=? "
+                   "WHERE project=?", (holder, generation, owner_state, now, project))
+    if (attempt["state"], attempt["terminal"], attempt["reason"]) != (state, terminal, reason):
+        db.execute(f"UPDATE {table} SET state=?, terminal=?, reason=?, updated=? WHERE id=?",
+                   (state, terminal, reason, now, attempt["id"]))
+        journal(db, project, ("bootstrap_" if bootstrap else "activation_") + state,
+                {"id": attempt["id"], "generation": generation, "terminal": terminal, "reason": reason})
+    return db.execute(f"SELECT * FROM {table} WHERE id=?", (attempt["id"],)).fetchone()
+
+
+def cmd_activation_finalize(args):
+    activation_scope(args)
+    receipt = activation_object(args.receipt, "receipt")
+    identity_keys = {"id", "project", "generation", "local_holder", "backend", "profile"}
+    outcome = receipt.get("outcome")
+    terminal = receipt.get("terminal")
+    if (set(receipt) != identity_keys | {"outcome", "terminal"} or
+            not isinstance(receipt.get("id"), str) or not re.fullmatch(r"[a-f0-9]{32}", receipt["id"]) or
+            type(receipt.get("generation")) is not int or
+            outcome not in ("ready", "absent", "unknown") or
+            (terminal is not None and (not isinstance(terminal, str) or not IDENTITY.fullmatch(terminal))) or
+            (outcome == "ready" and terminal is None) or (outcome == "absent" and terminal is not None)):
+        raise Usage("invalid activation receipt")
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        attempt, table = find_activation(db, args.project, receipt["id"])
+        if attempt is None:
+            raise NotFound("no such activation in this project")
+        if outcome == "ready":
+            require_policy_transition("local_bootstrap" if table == "local_bootstraps" else "quota_activation")
+        if any(receipt[key] != attempt[key] for key in identity_keys):
+            raise Conflict("launch receipt does not match the reserved project, generation and lane")
+        result = activation_attempt(activate_outcome(db, attempt, table, outcome, terminal, time.time()))
+    print(json.dumps(result))
+    return EXIT_OK
+
+
+def handover_match(value, pattern):
+    return isinstance(value, str) and pattern.fullmatch(value) and not HANDOVER_SECRET.search(value)
+
+
+def handover_object(value, fields):
+    return isinstance(value, dict) and value.keys() == set(fields.split())
+
+
+def handover_json(raw):
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate key")
+        return result
+    return json.loads(raw, object_pairs_hook=unique_object)
+
+
+def handover_prose(value, limit):
+    return (isinstance(value, str) and value.strip() and value.isprintable()
+            and len(value.encode()) <= limit and not HANDOVER_SECRET.search(value))
+
+
+def handover_path(value):
+    return (handover_match(value, HANDOVER_PATH) and len(value) <= 240
+            and not {".", ".."}.intersection(value.split("/")))
+
+
+def handover_rows(checkpoint, key, size, fields, primary):
+    rows = checkpoint[key]
+    if not isinstance(rows, list) or len(rows) > size:
+        raise Usage(f"{key} must be a list of at most {size} entries")
+    seen = set()
+    for row in rows:
+        if (not handover_object(row, fields) or not handover_match(row[primary], IDENTITY)
+                or row[primary] in seen):
+            raise Usage(f"invalid or repeated {key} entry")
+        seen.add(row[primary])
+    return rows
+
+
+def read_checkpoint():
+    raw = sys.stdin.buffer.read(HANDOVER_CHECKPOINT_BYTES + 1)
+    if len(raw) > HANDOVER_CHECKPOINT_BYTES:
+        raise Usage("handover checkpoint exceeds 32 KiB")
+    try:
+        checkpoint = handover_json(raw)
+    except (ValueError, RecursionError):
+        raise Usage("handover checkpoint must be valid JSON") from None
+    fields = "repository revision plan tasks assignments pending_decisions evidence"
+    if (not handover_object(checkpoint, fields) or not handover_path(checkpoint["repository"])
+            or not handover_match(checkpoint["revision"], HANDOVER_REVISION)):
+        raise Usage("checkpoint requires a repository, full commit SHA, plan, tasks, assignments, decisions and evidence")
+    plan = checkpoint["plan"]
+    if (not handover_object(plan, "path sha256") or not handover_path(plan["path"])
+            or not handover_match(plan["sha256"], HANDOVER_DIGEST)):
+        raise Usage("plan requires a relative path and SHA-256")
+    tasks = handover_rows(checkpoint, "tasks", 64, "id title state acceptance", "id")
+    assignments = handover_rows(checkpoint, "assignments", 32, "name task source session", "name")
+    decisions = handover_rows(checkpoint, "pending_decisions", 24, "id task question", "id")
+    evidence = handover_rows(checkpoint, "evidence", 16, "id task kind source path sha256 session", "id")
+    task_ids = {row["id"] for row in tasks}
+    for row in assignments + decisions + evidence:
+        if not handover_match(row["task"], IDENTITY) or row["task"] not in task_ids:
+            raise Usage("handover entry refers to an unknown task")
+    for row in tasks:
+        criteria = row["acceptance"]
+        if (not handover_prose(row["title"], 240) or row["state"] not in ("open", "active", "blocked", "accepted")
+                or not isinstance(criteria, list) or not 1 <= len(criteria) <= 8
+                or not all(handover_prose(item, 400) for item in criteria)):
+            raise Usage("tasks require a title, state and bounded acceptance criteria")
+    sessions = set()
+    for row in assignments:
+        source, session = row["source"], row["session"]
+        if source not in HANDOVER_SOURCES["transcript"] or (session is not None
+                and not handover_match(session, IDENTITY)):
+            raise Usage("assignment requires a native source and a session ID or null")
+        if session is not None:
+            sessions.add((row["task"], source, session))
+    for row in decisions:
+        if not handover_prose(row["question"], 400):
+            raise Usage("pending decisions require a bounded question")
+    for row in evidence:
+        kind, source, session = row["kind"], row["source"], row["session"]
+        if (not isinstance(kind, str) or source not in HANDOVER_SOURCES.get(kind, ())
+                or not handover_path(row["path"]) or not handover_match(row["sha256"], HANDOVER_DIGEST)):
+            raise Usage("evidence requires a known source and kind, a relative path and SHA-256")
+        if kind == "transcript":
+            if not handover_match(session, IDENTITY) or (row["task"], source, session) not in sessions:
+                raise Usage("transcript evidence must match a registered task, source and session")
+        elif session is not None:
+            raise Usage("only transcript evidence may declare a session")
+    artifact_tasks = {row["task"] for row in evidence if row["kind"] == "artifact"}
+    if any(row["state"] == "accepted" and row["id"] not in artifact_tasks for row in tasks):
+        raise Usage("accepted tasks require an exact acceptance artifact")
+    return checkpoint
+
+
+def handover_scope(project):
+    if project == "default" or not handover_match(project, IDENTITY):
+        raise Usage("handover requires an explicit logical project other than 'default'")
+
+
+def cmd_handover_save(args):
+    handover_scope(args.project)
+    if not handover_match(args.holder, IDENTITY):
+        raise Usage("handover holder requires a bounded identifier")
+    if args.expect_sequence < 0:
+        raise Usage("expected sequence must be zero or a positive integer")
+    checkpoint = read_checkpoint()
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if require_current(db, args.project, args.holder, args.generation) is None:
+            raise Fenced("FENCED: handover requires a managed project")
+        row = db.execute("SELECT sequence FROM handovers WHERE project=?", (args.project,)).fetchone()
+        sequence = row["sequence"] if row is not None else 0
+        if sequence != args.expect_sequence:
+            raise Conflict("handover checkpoint changed; reread it before updating")
+        db.execute(
+            "INSERT INTO handovers(project, sequence, holder, generation, updated, checkpoint) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(project) DO UPDATE SET sequence=excluded.sequence, holder=excluded.holder, "
+            "generation=excluded.generation, updated=excluded.updated, checkpoint=excluded.checkpoint",
+            (args.project, sequence + 1, args.holder, args.generation, time.time(),
+             json.dumps(checkpoint, sort_keys=True)),
+        )
+        result = {"sequence": sequence + 1, "holder": args.holder, "generation": args.generation}
+        journal(db, args.project, "handover_saved", dict(result, revision=checkpoint["revision"],
+                                                       plan_sha256=checkpoint["plan"]["sha256"]))
+    print(json.dumps(result))
+    return EXIT_OK
+
+
+def require_handback_checkpoint(db, args, local_holder):
+    row = db.execute("SELECT holder, generation, sequence FROM handovers WHERE project=?",
+                     (args.project,)).fetchone()
+    if row is None or tuple(row) != (local_holder, args.generation, args.checkpoint_sequence):
+        raise Conflict("approved checkpoint does not match the current local generation and sequence")
+
+
+def require_handback_recovery(db, activation, signal_id, now):
+    row = db.execute(
+        "SELECT s.id, s.kind, s.ts, e.id AS exhausted_id, e.ts AS exhausted_at "
+        "FROM signals s LEFT JOIN quota_recoveries r ON r.signal_id=s.id "
+        "LEFT JOIN signals e ON e.id=r.exhausted_id AND e.project=s.project AND e.source=s.source "
+        "AND e.kind='quota_exhausted' "
+        "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) ORDER BY s.ts DESC, s.id DESC LIMIT 1",
+        (activation["project"], activation["source"], *QUOTA_KINDS),
+    ).fetchone()
+    if (row is None or row["id"] != signal_id or row["kind"] != "quota_recovered"
+            or type(row["ts"]) not in (int, float) or type(row["exhausted_at"]) not in (int, float)
+            or not 0 <= now - row["ts"] < DEFAULT_QUOTA_MAX_AGE or row["ts"] < activation["updated"]
+            or row["exhausted_id"] is None or not activation["signal_id"] <= row["exhausted_id"] < row["id"]
+            or not row["exhausted_at"] <= row["ts"]):
+        raise Conflict("original cloud source has no matching fresh recovery linked to its exhaustion")
+
+
+def handback_table(activation_table):
+    return "proactive_handbacks" if activation_table == "local_bootstraps" else "managed_handbacks"
+
+
+def handback_row(db, table, project, generation):
+    return db.execute(f"SELECT * FROM {table} WHERE project=? AND generation=?",
+                      (project, generation)).fetchone()
+
+
+def stage_handback(db, args, activation, owner, now, table):
+    proactive = table == "proactive_handbacks"
+    cloud_holder = args.cloud_holder if proactive else activation["cloud_holder"]
+    current = tuple(owner[key] for key in ("holder", "generation", "state")) if owner else None
+    if current == (args.holder, args.generation, "managed_handback_pending"):
+        staged = handback_row(db, table, args.project, args.generation)
+        if (staged is not None and staged["state"] == "pending" and staged["activation_id"] == activation["id"]
+                and staged["checkpoint_sequence"] == args.checkpoint_sequence and staged["cloud_holder"] == cloud_holder
+                and (proactive or staged["recovery_id"] == args.recovery_signal)):
+            return
+    if current != (args.holder, args.generation, "active"):
+        raise Fenced("FENCED: handback needs the current active local holder and generation")
+    previous = handback_row(db, table, args.project, args.generation - 1)
+    resumed = (previous is not None and previous["state"] == "aborted"
+               and previous["activation_id"] == activation["id"])
+    if activation["local_holder"] != args.holder or (activation["generation"] != args.generation and not resumed):
+        raise Conflict("managed handback requires the local owner from the reserved activation")
+    require_no_pending_action(db, args.project)
+    require_handback_checkpoint(db, args, args.holder)
+    values = (args.project, args.generation, activation["id"], args.holder, cloud_holder, args.checkpoint_sequence)
+    if proactive:
+        db.execute("INSERT INTO proactive_handbacks(project, generation, activation_id, local_holder, cloud_holder, "
+                   "checkpoint_sequence, state, updated) VALUES (?,?,?,?,?,?,'pending',?)", (*values, now))
+    else:
+        require_handback_recovery(db, activation, args.recovery_signal, now)
+        db.execute("INSERT INTO managed_handbacks(project, generation, activation_id, local_holder, cloud_holder, "
+                   "checkpoint_sequence, recovery_id, state, updated) VALUES (?,?,?,?,?,?,?,'pending',?)",
+                   (*values, args.recovery_signal, now))
+    db.execute("UPDATE owner SET state='managed_handback_pending', pending_holder=?, updated=? WHERE project=?",
+               (cloud_holder, now, args.project))
+    details = {"activation_id": activation["id"], "generation": args.generation, "to": cloud_holder,
+               "checkpoint_sequence": args.checkpoint_sequence, "pending": args.pending}
+    if not proactive:
+        details["recovery_id"] = args.recovery_signal
+    journal(db, args.project, "proactive_handback_staged" if proactive else "managed_handback_staged", details)
+
+
+def finish_handback(db, args, activation, owner, now, table):
+    handback = handback_row(db, table, args.project, args.generation)
+    proactive = table == "proactive_handbacks"
+    claim = args.cmd == "handback-claim"
+    state = "claimed" if claim else "aborted"
+    if (handback is None or handback["activation_id"] != activation["id"]
+            or handback["checkpoint_sequence"] != args.checkpoint_sequence
+            or handback["cloud_holder" if claim else "local_holder"] != args.holder):
+        raise Fenced("FENCED: approved handback does not match the staged identity")
+    current = tuple(owner[key] for key in ("holder", "generation", "state", "pending_holder")) if owner else None
+    generation = args.generation + 1
+    if handback["state"] == state and current == (args.holder, generation, "active", None):
+        return
+    if (handback["state"] != "pending" or current != (
+            handback["local_holder"], args.generation, "managed_handback_pending", handback["cloud_holder"])):
+        raise Fenced("FENCED: handback is no longer pending at that generation")
+    require_no_pending_action(db, args.project)
+    if claim:
+        require_handback_checkpoint(db, args, handback["local_holder"])
+        if not proactive:
+            require_handback_recovery(db, activation, handback["recovery_id"], now)
+    db.execute("UPDATE owner SET holder=?, generation=?, state='active', pending_holder=NULL, updated=? "
+               "WHERE project=?", (args.holder, generation, now, args.project))
+    db.execute(f"UPDATE {table} SET state=?, updated=? WHERE project=? AND generation=?",
+               (state, now, args.project, args.generation))
+    journal(db, args.project, ("proactive_handback_" if proactive else "managed_handback_") + state,
+            {"activation_id": activation["id"], "generation": generation, "holder": args.holder,
+             "checkpoint_sequence": args.checkpoint_sequence})
+
+
+def cmd_managed_handback(args):
+    activation_scope(args)
+    if (not re.fullmatch(r"[a-f0-9]{32}", args.attempt) or not handover_match(args.holder, IDENTITY)
+            or not 1 <= args.generation <= 2**63 - 2 or not 1 <= args.checkpoint_sequence <= 2**63 - 1):
+        raise Usage("handback requires a valid attempt, holder, generation and checkpoint sequence")
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        activation, source_table = find_activation(db, args.project, args.attempt)
+        if activation is None or activation["state"] != "active":
+            raise NotFound("no active local activation matches the requested handback")
+        table = handback_table(source_table)
+        proactive = table == "proactive_handbacks"
+        if proactive and not handover_match(activation["terminal"], NATIVE_TERMINAL):
+            raise Fenced("FENCED: proactive handback requires the verified native bootstrap terminal")
+        if args.cmd != "handback-abort":
+            if proactive and supervision_policy()["policy"] != "local-first":
+                raise Usage("proactive cloud handback requires local-first supervisor policy")
+            require_policy_transition("cloud_handback")
+        owner = owner_row(db, args.project)
+        if args.cmd == "handback-stage":
+            if proactive:
+                if not handover_match(args.cloud_holder, IDENTITY) or activation_provider(args.cloud_holder) is None:
+                    raise Usage("proactive handback requires an explicitly selected cloud holder and no recovery signal")
+            elif args.recovery_signal is None or not 1 <= args.recovery_signal <= 2**63 - 1:
+                raise Usage("quota failover handback requires its original-source recovery ID")
+            stage_handback(db, args, activation, owner, time.time(), table)
+        else:
+            finish_handback(db, args, activation, owner, time.time(), table)
+        result = {"owner": dict(owner_row(db, args.project)),
+                  "handback": dict(handback_row(db, table, args.project, args.generation))}
+        if proactive:
+            result["handback"]["trigger"] = "bootstrap"
+    print(json.dumps(result))
+    return EXIT_OK
+
+
+def require_rebind_launch(project, activation, proof):
+    path = os.path.join(state_dir(), "launches", activation["id"] + ".json")
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("launch intent is not a regular file")
+            data = stream.read(32769)
+        if len(data) > 32768:
+            raise ValueError("unbounded launch intent")
+        launch = handover_json(data)
+    except (OSError, ValueError, RecursionError):
+        raise Fenced("FENCED: original native launch evidence is unavailable") from None
+    expected = {key: activation[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+    expected.update(project=project, phase="submitted", core=proof["core"], root=proof["cwd"])
+    if "worktree" in activation.keys():
+        if proof["cwd"] != activation["worktree"]:
+            raise Fenced("FENCED: native checkout differs from the original bootstrap")
+        expected["revision"] = activation["revision"]
+    if not isinstance(launch, dict) or any(launch.get(key) != value for key, value in expected.items()):
+        raise Fenced("FENCED: new native evidence does not match the original launch")
+    argv = launch.get("argv")
+    if (launch.get("terminal") not in (None, proof["terminal"]) or not isinstance(argv, list)
+            or not argv or not all(isinstance(item, str) for item in argv)
+            or hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode()).hexdigest() != proof["argv_sha256"]):
+        raise Fenced("FENCED: original native terminal command changed")
+
+
+def cmd_activation_rebind(args):
+    activation_scope(args)
+    proof = activation_object(args.proof, "native rebind proof")
+    fields = {"id", "holder", "launch_generation", "generation", "terminal", "core", "cwd", "argv_sha256"}
+    if (proof.keys() != fields or not handover_match(proof["holder"], IDENTITY)
+            or not all(isinstance(proof[key], str) and re.fullmatch(r"[a-f0-9]{32}", proof[key])
+                       for key in ("id", "core"))
+            or not handover_match(proof["terminal"], NATIVE_TERMINAL)
+            or not isinstance(proof["cwd"], str) or not os.path.isabs(proof["cwd"])
+            or not handover_match(proof["argv_sha256"], HANDOVER_DIGEST)
+            or not all(type(proof[key]) is int for key in ("generation", "launch_generation"))
+            or not 1 <= proof["launch_generation"] < proof["generation"] <= 2**63 - 1):
+        raise Usage("invalid native rebind proof")
+    with connect(args.project) as db:
+        db.execute("BEGIN" if args.check_only else "BEGIN IMMEDIATE")
+        owner = require_current(db, args.project, proof["holder"], proof["generation"])
+        activation, source_table = find_activation(db, args.project, proof["id"])
+        if (owner is None or activation is None or (activation["local_holder"], activation["generation"],
+                activation["terminal"], activation["state"]) != (
+                    proof["holder"], proof["launch_generation"], proof["terminal"], "active")):
+            raise Fenced("FENCED: no matching active owner and original local activation")
+        table = handback_table(source_table)
+        bounds = (args.project, proof["id"], proof["holder"], proof["launch_generation"], proof["generation"])
+        quota_filter = " AND cloud_holder=?" if table == "managed_handbacks" else ""
+        aborted = db.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE project=? AND activation_id=? AND local_holder=? "
+            "AND generation>=? AND generation<? AND state='aborted'" + quota_filter,
+            (*bounds, activation["cloud_holder"]) if quota_filter else bounds,
+        ).fetchone()[0]
+        if aborted != proof["generation"] - proof["launch_generation"]:
+            raise Fenced("FENCED: generation did not advance solely through approved handback aborts")
+        require_rebind_launch(args.project, activation, proof)
+        key = (args.project, proof["id"], proof["generation"])
+        row = db.execute("SELECT terminal, core FROM activation_rebinds WHERE project=? AND activation_id=? "
+                         "AND generation=?", key).fetchone()
+        native = (proof["terminal"], proof["core"])
+        if row is None:
+            if args.check_only:
+                raise Fenced("FENCED: local supervisor has no audited rebind at this generation")
+            db.execute("INSERT INTO activation_rebinds VALUES (?,?,?,?,?,?)", (*key, *native, time.time()))
+            journal(db, args.project, "local_supervisor_rebound",
+                    {"activation_id": proof["id"], "holder": proof["holder"], "terminal": proof["terminal"],
+                     "core": proof["core"], "launch_generation": proof["launch_generation"],
+                     "generation": proof["generation"]})
+        elif tuple(row) != native:
+            raise Fenced("FENCED: rebind belongs to a different native terminal")
+        result = {"project": args.project, "id": proof["id"], "holder": proof["holder"],
+                  "generation": proof["generation"], "terminal": proof["terminal"], "core": proof["core"]}
+    print(json.dumps(result))
+    return EXIT_OK
+
+
+def handover_redact(row, *keys):
+    result = dict(row)
+    for key in keys:
+        value = result[key]
+        if value is not None and not handover_match(value, IDENTITY):
+            result[key] = "redacted:" + hashlib.sha256(value.encode()).hexdigest()
+    return result
+
+
+def handover_read(project):
+    with connect(project) as db:
+        db.execute("BEGIN")
+        row = db.execute("SELECT * FROM handovers WHERE project=?", (project,)).fetchone()
+        owner = owner_row(db, project)
+        reports = list(db.execute(
+            "SELECT id, worker, created, generation, acked_by, acked_generation, acked_at FROM reports "
+            "WHERE project=? ORDER BY acked_at IS NOT NULL, created, id LIMIT ?", (project, HANDOVER_REPORTS + 1),
+        ))
+    checkpoint = dict(row) if row is not None else None
+    if checkpoint is not None:
+        checkpoint["checkpoint"] = json.loads(checkpoint["checkpoint"])
+    return {"project": project, "owner": handover_redact(owner, "holder", "pending_holder") if owner else None,
+            "handover": checkpoint,
+            "reports": [handover_redact(row, "id", "worker", "acked_by") for row in reports[:HANDOVER_REPORTS]],
+            "reports_truncated": len(reports) > HANDOVER_REPORTS}
+
+
+def artifact_bytes(root, path):
+    if not root:
+        return "unavailable", None
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = None
+    try:
+        fd = os.open(root, directory)
+        parts = path.split("/")
+        for component in parts[:-1]:
+            child = os.open(component, directory, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        artifact = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            st = os.fstat(artifact)
+            if not stat.S_ISREG(st.st_mode):
+                return "unavailable", None
+            if st.st_size > HANDOVER_ARTIFACT_BYTES:
+                return "oversized", None
+            with os.fdopen(artifact, "rb", closefd=False) as stream:
+                raw = stream.read(HANDOVER_ARTIFACT_BYTES + 1)
+            return ("oversized", None) if len(raw) > HANDOVER_ARTIFACT_BYTES else ("present", raw)
+        finally:
+            os.close(artifact)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "unavailable", None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def transcript_metadata(raw, source, expected_session):
+    sessions, count = set(), 0
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        record = handover_json(line)
+        if not isinstance(record, dict):
+            return None
+        kind = record.get("type")
+        if source == "codex":
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            session = payload.get("id") if kind == "session_meta" else None
+            assistant = (kind == "response_item" and payload.get("type") == "message"
+                         and payload.get("role") == "assistant")
+        elif source == "claude":
+            session = record.get("sessionId")
+            assistant = kind == "assistant"
+        else:
+            part = record.get("part")
+            for entry in (record, part):
+                if isinstance(entry, dict):
+                    for key in ("sessionID", "sessionId", "session_id"):
+                        session = entry.get(key)
+                        if session is not None:
+                            if session != expected_session:
+                                return None
+                            sessions.add(session)
+            session = None
+            assistant = kind == "text"
+        if session is not None:
+            if not isinstance(session, str):
+                return None
+            sessions.add(session)
+        count += assistant
+    return {"session": expected_session, "assistant_events": count} if sessions == {expected_session} else None
+
+
+def artifact_check(root, ref, project, checkpoint):
+    state, raw = artifact_bytes(root, ref["path"])
+    if raw is None:
+        return {"status": state}
+    if hashlib.sha256(raw).hexdigest() != ref["sha256"]:
+        return {"status": "conflicting"}
+    try:
+        if ref.get("kind") == "transcript":
+            metadata = transcript_metadata(raw, ref["source"], ref["session"])
+            return {"status": "verified", **metadata} if metadata is not None else {"status": "conflicting"}
+        if ref.get("kind") == "memory":
+            payload = handover_json(raw)
+            if (not isinstance(payload, dict) or payload.get("project") != project
+                    or payload.get("repository") != checkpoint["repository"]
+                    or payload.get("source") != ref["source"] or payload.get("task") != ref["task"]):
+                return {"status": "conflicting"}
+            revision = payload.get("revision")
+            if not handover_match(revision, HANDOVER_REVISION):
+                return {"status": "conflicting"}
+            if revision != checkpoint["revision"]:
+                return {"status": "stale"}
+    except (ValueError, RecursionError):
+        return {"status": "conflicting"}
+    return {"status": "verified"}
+
+
+def cmd_handover_read(args):
+    handover_scope(args.project)
+    result = handover_read(args.project)
+    if args.cmd == "handover-context" and result["handover"] is not None:
+        checkpoint = result["handover"]["checkpoint"]
+        root = args.artifact_root or os.environ.get("HOS_HANDOVER_ARTIFACT_ROOT")
+        result["verification"] = {
+            "plan": artifact_check(root, checkpoint["plan"], args.project, checkpoint),
+            "evidence": {ref["id"]: artifact_check(root, ref, args.project, checkpoint)
+                         for ref in checkpoint["evidence"]},
+        }
+    print(json.dumps(result))
+    return EXIT_OK
+
+
+def action_scope(args):
+    if not args.project_explicit or args.project == "default" or not IDENTITY.fullmatch(args.project):
+        raise Usage("managed actions require an explicit logical project other than 'default'")
+    if args.id is not None and not IDENTITY.fullmatch(args.id):
+        raise Usage("invalid action ID")
+
+
+def action_row(db, project, action_id):
+    return db.execute("SELECT * FROM supervisor_actions WHERE project=? AND id=?", (project, action_id)).fetchone()
+
+
+def require_action_holder(db, args):
+    if not IDENTITY.fullmatch(args.holder) or not 1 <= args.generation <= 2**63 - 1:
+        raise Usage("action requires a valid holder and positive generation")
+    if require_current(db, args.project, args.holder, args.generation) is None:
+        raise Fenced("FENCED: managed actions require a project owner")
+
+
+def action_authorization(args, reserve):
+    """Record operator consent, or issue the sole delivery grant for a matching approval."""
+    action_scope(args)
+    if not IDENTITY.fullmatch(args.target) or not re.fullmatch(r"[a-f0-9]{64}", args.payload_sha256):
+        raise Usage("action requires a named target and lowercase SHA-256 payload digest")
+    identity = {"holder": args.holder, "generation": args.generation, "kind": args.kind,
+                "target": args.target, "payload_sha256": args.payload_sha256}
+    granted = False
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        require_action_holder(db, args)
+        row = action_row(db, args.project, args.id)
+        if row is not None and any(row[key] != value for key, value in identity.items()):
+            raise Conflict("action ID is already bound to another owner generation, target or payload")
+        if reserve:
+            if row is None:
+                raise NotFound("action requires a matching approval")
+            if row["state"] == "approved":
+                require_no_pending_action(db, args.project)
+                db.execute("UPDATE supervisor_actions SET state='reserved', updated=? WHERE project=? AND id=?",
+                           (time.time(), args.project, args.id))
+                journal(db, args.project, "action_reserved", {"id": args.id, "generation": args.generation})
+                granted = True
+        elif row is None:
+            now = time.time()
+            db.execute("INSERT INTO supervisor_actions "
+                       "(project, id, holder, generation, kind, target, payload_sha256, state, created, updated) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)",
+                       (args.project, args.id, *identity.values(), now, now))
+            journal(db, args.project, "action_approved", {"id": args.id, "generation": args.generation})
+        result = dict(action_row(db, args.project, args.id))
+    # The caller may act only after receiving this grant from a committed transaction.
+    print(json.dumps({"granted": granted, "action": result} if reserve else result))
+    return EXIT_OK
+
+
+def cmd_action_status(args):
+    action_scope(args)
+    with connect(args.project) as db:
+        row = pending_action(db, args.project) if args.id is None else action_row(db, args.project, args.id)
+        if row is None and args.id is not None:
+            raise NotFound("no such action in this project")
+    print(json.dumps(dict(row) if row is not None else None))
+    return EXIT_OK
+
+
+def cmd_action_resolve(args):
+    action_scope(args)
+    if args.reference is not None and (args.outcome != "applied" or not IDENTITY.fullmatch(args.reference)):
+        raise Usage("a result reference must be an identifier for an applied action")
+    state = ACTION_OUTCOMES[args.outcome]
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        require_action_holder(db, args)
+        row = action_row(db, args.project, args.id)
+        if row is None:
+            raise NotFound("no such action in this project")
+        if (row["holder"], row["generation"]) != (args.holder, args.generation):
+            raise Fenced("FENCED: action belongs to another holder generation")
+        if (row["state"], row["reference"]) != (state, args.reference):
+            if row["state"] not in ("reserved", "uncertain"):
+                raise Conflict("action must be pending or already have the same resolution")
+            db.execute("UPDATE supervisor_actions SET state=?, reference=?, updated=? WHERE project=? AND id=?",
+                       (state, args.reference, time.time(), args.project, args.id))
+            journal(db, args.project, "action_" + state, {"id": args.id, "generation": args.generation})
+            row = action_row(db, args.project, args.id)
+    print(json.dumps(dict(row)))
     return EXIT_OK
 
 
@@ -396,10 +1461,13 @@ def main(argv=None):
     s = sub.add_parser("init", help="create the owner row (generation=1, state=active)")
     s.add_argument("--holder", required=True)
     s = sub.add_parser("owner", help="print the owner row")
+    sub.add_parser("policy", help="show the effective supervisor mode and transition permissions")
     s = sub.add_parser("report", help="store a durable report (dedupes by id)")
     s.add_argument("--worker", required=True)
     s.add_argument("--text", required=True)
-    s.add_argument("--id", default=None)
+    identity = s.add_mutually_exclusive_group()
+    identity.add_argument("--id", help="explicit identity for a report or its retries")
+    identity.add_argument("--producer", help="stable identity when the worker display name can change")
     s = sub.add_parser("inbox", help="list the project's reports, oldest first")
     s.add_argument("--unacked", action="store_true")
     s = sub.add_parser("ack", help="acknowledge a report; fenced")
@@ -425,18 +1493,105 @@ def main(argv=None):
     s.add_argument("--kind", required=True, help=f"one of: {', '.join(SIGNAL_KINDS)}")
     s.add_argument("--dedupe", default=None, help="dedupe key (default: a fresh uuid4 hex)")
     s.add_argument("--detail", default=None, help="JSON object, at most 2000 bytes (default: {})")
+    s.add_argument("--expect-exhausted", type=int,
+                   help="only record recovery when this source's current exhaustion has the specified ID")
     s = sub.add_parser("signals", help="list the project's signals, newest last")
     s.add_argument("--source", default=None)
     s.add_argument("--tail", type=int, default=50)
     s = sub.add_parser("quota-status", help="deterministic quota state for a source from its signals")
     s.add_argument("--source", required=True)
-    s.add_argument("--max-age", dest="max_age", type=float, default=21600.0)
+    s.add_argument("--max-age", dest="max_age", type=float, default=DEFAULT_QUOTA_MAX_AGE)
+    s.add_argument("--include-signal", action="store_true", help="include detail for the current quota signal")
+    for command, purpose in (
+        ("activation-plan", "plan opt-in activation without changing ownership"),
+        ("activation-reserve", "reserve one staged activation for a current exhaustion"),
+    ):
+        s = sub.add_parser(command, help=purpose)
+        s.add_argument("--source", choices=("claude", "codex"), required=True)
+        s.add_argument("--cloud-holder", required=True)
+        s.add_argument("--local-holder", required=True)
+        s.add_argument("--generation", type=int, required=True, help="expected active cloud generation")
+        s.add_argument("--lanes", required=True, help="trusted preflight JSON for gpu/npu lanes")
+        if command == "activation-reserve":
+            s.add_argument("--signal-id", required=True, type=int, help="exhaustion ID from activation-plan")
+    s = sub.add_parser("activation-status", help="inspect the latest or a named staged activation")
+    s.add_argument("--attempt", help="inspect this activation ID")
+    s = sub.add_parser("activation-finalize", help="reconcile a trusted launch outcome")
+    s.add_argument("--receipt", required=True, help="identity-bound JSON from the launcher or reconciler")
+    for command in ("bootstrap-plan", "bootstrap-reserve"):
+        s = sub.add_parser(command, help="inspect or reserve a proactive local supervisor bootstrap")
+        s.add_argument("--request-id", required=True, help="stable operator approval identity")
+        s.add_argument("--holder", help="expected current holder; omit for an unowned project")
+        s.add_argument("--generation", type=int, required=True, help="expected generation (0 for a fresh project)")
+        s.add_argument("--local-holder", required=True)
+        s.add_argument("--worktree", required=True)
+        s.add_argument("--revision", required=True)
+        s.add_argument("--backend", required=True, choices=tuple(ACTIVATION_PROFILES))
+        s.add_argument("--profile", required=True)
+        s.add_argument("--lanes", required=True, help="trusted runtime admission snapshot for the approved lane")
+        if command == "bootstrap-reserve":
+            s.add_argument("--approve", required=True, action="store_true", help="approve the pinned checkout and lane")
+    s = sub.add_parser("activation-rebind", help="audit or verify an aborted-handback rebind")
+    s.add_argument("--proof", required=True, help="native identity proof from the project-scoped adapter")
+    s.add_argument("--check-only", action="store_true", help="require an existing audit record")
+    s = sub.add_parser("handover-save", help="save a fenced checkpoint from JSON on stdin")
+    s.add_argument("--holder", required=True)
+    s.add_argument("--generation", type=int, required=True)
+    s.add_argument("--expect-sequence", type=int, required=True, help="last observed checkpoint sequence, or 0")
+    sub.add_parser("handover-read", help="show the checkpoint and bounded report acknowledgement metadata")
+    s = sub.add_parser("handover-context", help="also verify local checkpoint evidence")
+    s.add_argument("--artifact-root", help="trusted directory (default: $HOS_HANDOVER_ARTIFACT_ROOT)")
+    for command, purpose in (
+        ("handback-stage", "fence local delegation and stage the approved checkpoint for cloud handback"),
+        ("handback-claim", "activate the approved cloud holder after verifying the staged authority"),
+        ("handback-abort", "restore the local holder at a new generation"),
+    ):
+        s = sub.add_parser(command, help=purpose)
+        s.add_argument("--attempt", required=True, help="active local activation ID")
+        s.add_argument("--holder", required=True, help="local holder, or the staged cloud holder for claim")
+        s.add_argument("--generation", type=int, required=True, help="staged local owner generation")
+        s.add_argument("--checkpoint-sequence", type=int, required=True, help="reviewed checkpoint sequence")
+        s.add_argument("--approve", action="store_true", required=True, help="approve this exact handback operation")
+        if command == "handback-stage":
+            evidence = s.add_mutually_exclusive_group(required=True)
+            evidence.add_argument("--recovery-signal", type=int, help="reviewed original-source recovery ID")
+            evidence.add_argument("--cloud-holder", help="explicit approved target for proactive local-first escalation")
+            s.add_argument("--pending", choices=("preserve",), required=True,
+                           help="preserve the checkpoint's assignments and pending decisions")
+    for command, purpose in (("action-approve", "record operator approval for one managed action"),
+                             ("action-reserve", "obtain the only external delivery grant for an approved action"),
+                             ("action-resolve", "record a trusted observation of the external effect")):
+        s = sub.add_parser(command, help=purpose)
+        s.add_argument("id")
+        s.add_argument("--holder", required=True)
+        s.add_argument("--generation", required=True, type=int)
+        if command == "action-resolve":
+            s.add_argument("--outcome", required=True, choices=tuple(ACTION_OUTCOMES))
+            s.add_argument("--reference", help="observed stable identifier for an applied effect")
+        else:
+            s.add_argument("--kind", required=True, choices=ACTION_KINDS)
+            s.add_argument("--target", required=True)
+            s.add_argument("--payload-sha256", required=True)
+    s = sub.add_parser("action-status", help="inspect a named or the pending managed action")
+    s.add_argument("id", nargs="?")
     args = p.parse_args(argv)
-    args.project = args.project or os.environ.get("HOS_SUPERVISOR_PROJECT") or "default"
-    handlers = {"init": cmd_init, "owner": cmd_owner, "report": cmd_report, "inbox": cmd_inbox,
+    project = args.project or os.environ.get("HOS_SUPERVISOR_PROJECT")
+    args.project_explicit = project is not None
+    args.project = project or "default"
+    handlers = {"init": cmd_init, "owner": cmd_owner, "policy": cmd_policy, "report": cmd_report, "inbox": cmd_inbox,
                 "ack": cmd_ack, "check": cmd_check, "transfer": cmd_transfer, "handback": cmd_handback,
                 "claim": cmd_claim, "journal": cmd_journal, "signal": cmd_signal, "signals": cmd_signals,
-                "quota-status": cmd_quota_status}
+                "quota-status": cmd_quota_status, "activation-plan": cmd_activation_plan,
+                "activation-reserve": cmd_activation_reserve, "activation-status": cmd_activation_status,
+                "bootstrap-plan": cmd_bootstrap, "bootstrap-reserve": cmd_bootstrap,
+                "activation-finalize": cmd_activation_finalize, "activation-rebind": cmd_activation_rebind,
+                "handover-save": cmd_handover_save,
+                "handover-read": cmd_handover_read, "handover-context": cmd_handover_read,
+                "handback-stage": cmd_managed_handback, "handback-claim": cmd_managed_handback,
+                "handback-abort": cmd_managed_handback,
+                "action-approve": lambda args: action_authorization(args, reserve=False),
+                "action-reserve": lambda args: action_authorization(args, reserve=True),
+                "action-resolve": cmd_action_resolve, "action-status": cmd_action_status}
     try:
         return handlers[args.cmd](args)
     except Fenced as exc:

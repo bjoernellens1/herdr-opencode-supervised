@@ -1,0 +1,56 @@
+# Native Agenttrail task attribution
+
+The [source patch](patches/agenttrail-0.4.1-hos-attribution.patch) targets Agenttrail
+`3785d4e`, whose package identifies as version 0.4.1. Start from that Git commit.
+The installed npm package may contain different source under the same version.
+[Agenttrail source revision](https://github.com/sodiumsun/agenttrail/tree/3785d4e)
+
+The patched board calls `hos-plan-attribution` with its own canonical Git worktree
+and explicitly configured task IDs. The exporter checks PLAN.md and the HOS
+assignment's Git project and session metadata. The board independently checks the
+returned task ID, assignment and session shape before showing the OpenCode session
+in the task's details. The binding is an observation about the recorded session.
+The board does not infer a live run or a task's completion from it.
+
+The option accepts up to eight task IDs. The board refreshes bindings every 15
+seconds and when the plan changes. Importer time and output are bounded. Missing,
+ambiguous or out-of-project evidence yields no binding. No extra HTTP ingestion
+route, transcript access or change to Claude and Codex log ingestion is required.
+Session bindings are available on the owning board's loopback model and are
+stripped from peer boards' aggregate views.
+
+## Reproduce in a separate source worktree
+
+Apply the patch from an Agenttrail checkout at `3785d4e`.
+
+```sh
+git apply --check /path/to/hos/docs/patches/agenttrail-0.4.1-hos-attribution.patch
+git apply /path/to/hos/docs/patches/agenttrail-0.4.1-hos-attribution.patch
+HOS_TEST_REAL_EXPORTER=/path/to/hos/scripts/hos-plan-attribution \
+  node --test test/hos-attribution.test.mjs test/herdr-map.test.mjs test/request-boundary.test.mjs
+```
+
+The optional exporter test uses a disposable Git repository, linked worktree,
+and HOS assignment metadata to verify the complete path. The default tests also
+exercise forwarded hook spoofing, revoked plan assignments and sibling boards.
+
+For an isolated UI evaluation, start the patched daemon on a free loopback port
+with a trusted absolute exporter path. Use the patched Map mod from the same
+source checkout in the evaluation layout and point it at that daemon. The
+stock Map launch command starts the stock npm package.
+
+```sh
+node bin/agenttrail.mjs /path/to/canonical/hos-plan-worktree --no-open --port 15443 \
+  --hos-exporter /path/to/hos/scripts/hos-plan-attribution --hos-task plan-ui-local
+```
+
+The upstream fixture suite passed 235 tests. A separate live loopback board and
+isolated Chrome browser verified the `q8-config` detail against recorded HOS
+assignment metadata. The workstation's HOS board on port 5331 then moved to the
+patched daemon with `--hos-task q8-config`. The installed Map feed and renderer
+accepted the same binding, and the mod loader check passed.
+
+The HOS user unit uses `20-hos-attribution.conf` to select the patched daemon.
+The workstation backup at `~/.local/state/hos/herdr-backups/agenttrail-attribution.NlxjcW`
+holds the original `feed.js` and `graph.js`. Restore those two files, remove the
+attribution override and reload the HOS Agenttrail user unit for rollback.

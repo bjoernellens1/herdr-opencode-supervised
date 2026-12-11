@@ -1,0 +1,100 @@
+"""Child process for the HOS recovery acceptance tests. It uses no native tools."""
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+
+
+def load(name):
+    loader = importlib.machinery.SourceFileLoader("recovery_" + name, str(SCRIPTS / name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def pause(boundary, value):
+    # The test parent kills this exact process after receiving the boundary.
+    print(json.dumps({"boundary": boundary, "value": value}), flush=True)
+    sys.stdin.buffer.read(1)
+    raise RuntimeError("recovery fixture resumed unexpectedly")
+
+
+def dispatch(root, phase, action_id):
+    snapshot = json.loads((root / "native.json").read_text())
+    mcp = load("hos-mcp")
+    controller = mcp.project_action
+
+    def project_action(project, command, *args):
+        result = controller(project, command, *args)
+        if command == "action-reserve" and result.get("granted") is True and phase == "before-delivery":
+            pause(phase, result["action"]["id"])
+        return result
+
+    def native(*args, **_kwargs):
+        address = snapshot["terminal"]["address"]
+        if args == ("server", "status", "--json"):
+            return json.dumps({"core": {"id": snapshot["core"]}})
+        if args == ("get", address, "--json"):
+            return json.dumps(snapshot["terminal"])
+        if len(args) != 5 or args[:4] != ("send", "--json", "--", address):
+            raise AssertionError(f"unexpected native call in recovery fixture: {args[:4]}")
+        effect = {"core": snapshot["core"], "terminal": address, "action": action_id, "turn": 17,
+                  "message_sha256": hashlib.sha256(args[4].encode()).hexdigest()}
+        # Do not deduplicate here. Every native delivery attempt is visible on disk.
+        with (root / "effects.jsonl").open("a") as stream:
+            stream.write(json.dumps(effect) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if phase == "after-delivery":
+            pause(phase, effect)
+        return json.dumps({"turn": 17})
+
+    mcp.hc = native
+    mcp.project_action = project_action
+    mcp.adopt_generation()
+    request = {"action_id": action_id, "spawn_action_id": snapshot["spawn_id"], "text": snapshot["text"]}
+    try:
+        print(mcp.t_scoped_send(request))
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 4
+    return 0
+
+
+def controller(phase, argv):
+    sup = load("hos-supervisor")
+    if phase == "after-commit":
+        def capture(value, *_, **_kwargs):
+            pause(phase, json.loads(value))
+        sup.print = capture
+    elif phase == "before-ack-commit":
+        journal = sup.journal
+
+        def journal_with_pause(db, project, event, detail):
+            journal(db, project, event, detail)
+            if event == "ack":
+                pause(phase, detail)
+        sup.journal = journal_with_pause
+    elif phase == "busy":
+        connect = sup.connect
+
+        def short_connect(project):
+            db = connect(project)
+            db.execute("PRAGMA busy_timeout=30")
+            return db
+        sup.connect = short_connect
+    return sup.main(argv)
+
+
+if __name__ == "__main__":
+    mode, root, *args = sys.argv[1:]
+    if mode in ("dispatch", "before-delivery", "after-delivery"):
+        sys.exit(dispatch(Path(root), mode, args[0]))
+    sys.exit(controller(mode, args))

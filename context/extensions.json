@@ -3,16 +3,15 @@
     "id": "memex",
     "tier": "essential",
     "repo": "https://github.com/nicosuave/memex",
+    "release": "v0.37.0",
+    "commit": "e364e0899a66941d5657a4cdb333ff723a3099a1",
+    "linux_x86_64_archive_sha256": "20d19c62cc9902a527d48a588428053a030c9c6102fe4813631f0b3d494f3a02",
+    "linux_x86_64_binary_sha256": "b06275b594337379384434e579e0464195c70d12309cfaecd093a84a9764b90c",
     "why": "Exact local transcript history, CPU indexing, cross-agent search and usage",
     "commands": [
-      "memex index",
-      "memex skill install --target shared",
-      "memex skill install --target claude",
-      "memex daemon enable --continuous",
-      "claude mcp add --scope user memex -- memex mcp --transport stdio",
-      "codex mcp add memex -- memex mcp --transport stdio"
+      "python3 context/eval/verify_memex.py --binary /path/to/verified/memex"
     ],
-    "notes": "Enable token_usage = true in existing ~/.memex/config.toml after review. Do not enable embeddings, remote sync, or cross-runtime import initially. The CLI name is shared by unrelated projects; verify the exact upstream."
+    "notes": "Pinned v0.37.0 Linux x86_64 fixture gate. The verifier uses isolated indexes and generated transcripts. Review live project scoping and usage provenance before enabling host indexing or MCP."
   },
   {
     "id": "claude-mem",

@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Opt-in launch and reconciliation for one managed HOS supervisor reservation."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+PENDING = {"reserved", "needs_reconciliation"}
+IDENTITY = ("id", "project", "generation", "local_holder", "backend", "profile")
+ATTEMPT_ID = re.compile(r"[a-f0-9]{32}")
+PROJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+TERMINAL = re.compile(r"t[0-9a-z]+")
+REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+LABEL = "hos-activation"
+DELEGATION_SCOPE = "HOS_MCP_DELEGATION_WORKTREE"
+
+
+def load_hos():
+    loader = importlib.machinery.SourceFileLoader("hos_admission", str(HERE / "hos"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    hos = importlib.util.module_from_spec(spec)
+    loader.exec_module(hos)
+    return hos
+
+
+def object_output(result):
+    if result.returncode:
+        raise RuntimeError(f"{Path(result.args[0]).name} {result.args[1]} exited {result.returncode}")
+    value = json.loads(result.stdout)
+    if not isinstance(value, dict):
+        raise RuntimeError("expected a JSON object")
+    return value
+
+
+def hc(*argv):
+    return sp.run([os.environ.get("HOS_HC") or "hc", *argv], capture_output=True, text=True, timeout=5)
+
+
+def controller(project, command, *args):
+    result = sp.run([sys.executable, str(HERE / "hos-supervisor"), "--project", project, command, *args],
+                    capture_output=True, text=True, timeout=35)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or f"controller {command} exited {result.returncode}")
+    return json.loads(result.stdout)
+
+
+def core_id():
+    core = object_output(hc("server", "status", "--json")).get("core")
+    if not isinstance(core, dict) or not isinstance(core.get("id"), str) or not core["id"]:
+        raise RuntimeError("Herdr server identity unavailable")
+    return core["id"]
+
+
+def terminals(attempt_id=None):
+    labels = ("--label", f"{LABEL}={attempt_id}") if attempt_id is not None else ()
+    rows = object_output(hc("ls", "--all", "--json", *labels)).get("terminals")
+    if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("address"), str)
+            or row.get("state") not in ("live", "finished")
+            for row in rows):
+        raise RuntimeError("Herdr terminal inventory unavailable")
+    return rows
+
+
+def qualified_lanes(hos):
+    env = hos.host_env()
+    lanes = {}
+    if env.get("HOS_FAILOVER_GPU_QUALIFIED") == "1" and hos.gpu_quantization(env) == "q8":
+        lanes["gpu"] = "q8"
+    npu = env.get("HOS_FAILOVER_NPU_PROFILE", "")
+    if npu:
+        if npu not in hos.NPU_PROFILES:
+            raise ValueError("unrecognized HOS_FAILOVER_NPU_PROFILE in host.env")
+        lanes["npu"] = npu
+    return env, lanes
+
+
+def lane_state(hos, backend, profile, env, *, agent_pid=None):
+    if hos.preempt_requested(backend):
+        return "blocked"
+    if (hos.lease_status(backend) != "free" or hos.port_open(backend)
+            or (agent_pid is None and hos.lease_status("agent-" + backend) != "free")):
+        return "busy"
+    if agent_pid is not None and not owns_agent_slot(hos, backend, agent_pid):
+        return "busy"
+    try:
+        if backend == "gpu":
+            hos.require_local_gpu_model()
+        hos.check_memory(backend if backend == "gpu" else profile, env)
+    except (OSError, RuntimeError, ValueError):
+        return "unavailable"
+    return "ready"
+
+
+def owns_agent_slot(hos, backend, pid):
+    """Use the kernel's flock owner, not a lane-wide held bit."""
+    try:
+        file = (hos.STATE / ("agent-" + backend + ".lock")).stat()
+        for row in Path("/proc/locks").read_text().splitlines():
+            parts = row.split()
+            if len(parts) < 8 or parts[1:5] != ["FLOCK", "ADVISORY", "WRITE", str(pid)]:
+                continue
+            major, minor, inode = parts[5].split(":")
+            if (int(major, 16), int(minor, 16), int(inode)) == (
+                    os.major(file.st_dev), os.minor(file.st_dev), file.st_ino):
+                return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def worktree_available(hos, root):
+    try:
+        with contextlib.ExitStack() as locks:
+            hos.worktree_lock(locks, Path(root))
+    except hos.Busy:
+        return False
+    return True
+
+
+def launch_argv(attempt, root, policy, delegation):
+    variables = {"HOS_SUPERVISOR_POLICY": policy["policy"], "HOS_SUPERVISOR_PROJECT": attempt["project"],
+                 "HOS_SUPERVISOR_ID": attempt["local_holder"], "HOS_SUPERVISOR_GEN": str(attempt["generation"]),
+                 "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"]}
+    if policy["source"] == "legacy-opt-in":
+        variables["HOS_SUPERVISOR_AUTO_FAILOVER"] = "1"
+    for key in ("HOS_SUPERVISOR_STATE_DIR", "HOS_HOST_ENV", "XDG_RUNTIME_DIR"):
+        if value := os.environ.get(key):
+            variables[key] = str(Path(value).resolve())
+    unset = ("-u", DELEGATION_SCOPE) if delegation is None else ()
+    if delegation is not None:
+        variables[DELEGATION_SCOPE] = delegation
+    argv = ["/usr/bin/env", *unset, *(f"{key}={value}" for key, value in variables.items()),
+            sys.executable, str(HERE / "hos"), "agent", "--role", "local-supervisor",
+            "--backend", attempt["backend"], "--name", attempt["launch_name"], "--exit-after-idle", "0"]
+    if attempt["backend"] == "npu":
+        argv.extend(("--npu-profile", attempt["profile"]))
+    return [*argv, root]
+
+
+def launch_dir():
+    state = Path(os.environ.get("HOS_SUPERVISOR_STATE_DIR") or Path.home() / ".local/state/hos/supervisor")
+    path = state / "launches"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def save_intent(path, intent):
+    temp = path.with_suffix(".tmp")
+    with os.fdopen(os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w") as stream:
+        json.dump(intent, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp, path)
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def matching_terminal(attempt, intent, row):
+    address, labels = row.get("address"), row.get("labels")
+    return (isinstance(address, str) and TERMINAL.fullmatch(address) is not None
+            and row.get("name") == attempt["launch_name"] and isinstance(labels, dict)
+            and labels.get(LABEL) == attempt["id"]
+            and row.get("argv") == intent["argv"] and row.get("cwd") == intent["root"]
+            and row.get("keep") is False)
+
+
+def candidate_addresses(attempt):
+    named = {row["address"] for row in terminals() if row.get("name") == attempt["launch_name"]}
+    labeled = {row["address"] for row in terminals(attempt["id"])}
+    return named | labeled
+
+
+def assignment(hos, name):
+    path = hos.record_path(name)
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    if not isinstance(data, dict):
+        raise RuntimeError("malformed supervisor assignment")
+    return data
+
+
+def running_pid(hos, record):
+    pid, start = record.get("pid"), record.get("start")
+    if type(pid) is not int or pid < 1 or not isinstance(start, str) or not start.isdecimal():
+        raise RuntimeError("invalid assignment process identity")
+    return hos.proc_start(pid) == start
+
+
+def native_candidate(attempt, intent):
+    if core_id() != intent["core"]:
+        raise RuntimeError("Herdr server does not match the recorded launch")
+    addresses = candidate_addresses(attempt)
+    if not addresses:
+        return None
+    if len(addresses) != 1:
+        raise RuntimeError("conflicting native terminal identity")
+    address = next(iter(addresses))
+    if not TERMINAL.fullmatch(address):
+        raise RuntimeError("native terminal address is not local")
+    if any(value not in (None, address) for value in (attempt.get("terminal"), intent.get("terminal"))):
+        raise RuntimeError("terminal address does not match the recorded launch")
+    row = object_output(hc("get", address, "--json"))
+    if row.get("address") != address or not matching_terminal(attempt, intent, row):
+        raise RuntimeError("native terminal changed during lookup")
+    return row
+
+
+def observe(hos, attempt, intent):
+    row = native_candidate(attempt, intent)
+    rec = assignment(hos, attempt["launch_name"])
+    if row is None:
+        # A submitted RPC may have been accepted even when its caller lost the response.
+        return ("absent", None) if intent["phase"] == "prepared" and rec is None else ("unknown", None)
+    if intent["phase"] != "submitted":
+        return "unknown", None
+    address = row["address"]
+    if rec is not None:
+        expected = {"project": attempt["project"], "holder": attempt["local_holder"],
+                    "generation": attempt["generation"], "attempt": attempt["id"],
+                    "profile": attempt["profile"], "terminal": address}
+        if (rec.get("name") != attempt["launch_name"] or rec.get("backend") != attempt["backend"]
+                or rec.get("worktree") != intent["root"] or rec.get("role") != "local-supervisor"
+                or rec.get("interactive") is not True or rec.get("supervisor") != expected):
+            return "unknown", None
+    if row.get("state") == "finished":
+        if (row.get("reason") in {"exited", "killed", "signaled", "stopped_by_restart"}
+                and (rec is None or not running_pid(hos, rec))
+                and hos.lease_status("agent-" + attempt["backend"]) == "free"
+                and worktree_available(hos, intent["root"])):
+            return "absent", None
+        return "unknown", address
+    status = row.get("status")
+    pid = row.get("pid")
+    if (row.get("state") != "live" or not isinstance(status, dict)
+            or not isinstance(status.get("app"), str) or status["app"].lower() != "opencode"
+            or status.get("state") not in ("idle", "done")
+            or row.get("reported") is not True or type(pid) is not int or pid < 1
+            or rec is None or rec.get("state") != "running" or not running_pid(hos, rec)):
+        return "unknown", address
+    if attempt.get("trigger") == "bootstrap" and not checkout_matches(hos, intent["root"], attempt["revision"]):
+        return "unknown", address
+    env, lanes = qualified_lanes(hos)
+    if (lanes.get(attempt["backend"]) != attempt["profile"]
+            or lane_state(hos, attempt["backend"], attempt["profile"], env, agent_pid=pid) != "ready"):
+        return "unknown", address
+    return "ready", address
+
+
+def finalize(attempt, outcome, address=None):
+    receipt = {key: attempt[key] for key in IDENTITY}
+    return controller(attempt["project"], "activation-finalize", "--receipt",
+                      json.dumps(dict(receipt, outcome=outcome, terminal=address)))
+
+
+def reconcile(hos, attempt, intent, wait, *, cancel=False):
+    if not isinstance(intent, dict) or any(intent.get(key) != attempt[key] for key in IDENTITY):
+        raise RuntimeError("launch intent does not match the reserved project and generation")
+    if attempt.get("trigger") == "bootstrap" and (intent.get("root"), intent.get("revision")) != (
+            attempt["worktree"], attempt["revision"]):
+        raise RuntimeError("bootstrap intent does not match the reserved checkout and revision")
+    if attempt["state"] not in PENDING:
+        return attempt
+    if cancel and intent["phase"] == "submitted":
+        row = native_candidate(attempt, intent)
+        if row is not None and row["state"] == "live":
+            # Addresses stay stable in this core. Keep the terminal and its final status for reconciliation.
+            if core_id() != intent["core"]:
+                raise RuntimeError("Herdr server changed before cancellation")
+            try:
+                hc("kill", row["address"], "--json")
+            except (OSError, sp.SubprocessError):
+                pass  # Verify the terminal's observed outcome even after a lost response.
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            outcome, address = observe(hos, attempt, intent)
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError):
+            outcome, address = "unknown", None
+        if cancel and outcome == "ready":
+            outcome = "unknown"
+        if outcome != "unknown" or time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    return finalize(attempt, outcome, address)
+
+
+def checkout_matches(hos, root, revision):
+    return str(hos.check_worktree(root)) == root and hos.git(root, "rev-parse", "--verify", "HEAD") == revision
+
+
+def activate(args, hos, directory):
+    root = str(hos.check_worktree(args.worktree))
+    configured = os.environ.get(DELEGATION_SCOPE)
+    delegation = None if configured is None else str(hos.delegation_worktree(Path(root), configured))
+    env, profiles = qualified_lanes(hos)
+    bootstrap = args.command == "bootstrap"
+    if bootstrap:
+        if not checkout_matches(hos, root, args.revision):
+            raise RuntimeError("bootstrap requires the operator-approved full Git HEAD in a linked worktree")
+        profiles = {args.backend: args.profile} if profiles.get(args.backend) == args.profile else {}
+    states = {backend: {"profile": profile, "qualified": True, "state": lane_state(hos, backend, profile, env)}
+              for backend, profile in profiles.items()}
+    if not worktree_available(hos, root):
+        for lane in states.values():
+            lane["state"] = "busy"
+    common = ("--local-holder", args.local_holder, "--generation", str(args.generation), "--lanes", json.dumps(states))
+    if bootstrap:
+        kind = "bootstrap"
+        request = (*common, "--request-id", args.request_id, "--worktree", root, "--revision", args.revision,
+                   "--backend", args.backend, "--profile", args.profile,
+                   *(("--holder", args.holder) if args.holder else ()))
+    else:
+        kind = "activation"
+        request = (*common, "--source", args.source, "--cloud-holder", args.cloud_holder)
+    plan = controller(args.project, kind + "-plan", *request)
+    if plan["status"] != "ready":
+        return plan
+    core = core_id()
+    terminals()  # Confirm a reachable, parseable native inventory before fencing.
+    approval = ("--approve",) if bootstrap else ("--signal-id", str(plan["signal_id"]))
+    result = controller(args.project, kind + "-reserve", *request, *approval)
+    if result["status"] != "reserved":
+        return result
+    attempt = result["attempt"]
+    path = directory / (attempt["id"] + ".json")
+    intent = {key: attempt[key] for key in IDENTITY}
+    intent.update(core=core, root=root, argv=launch_argv(attempt, root, args.policy, delegation), phase="prepared", terminal=None)
+    if bootstrap:
+        intent["revision"] = args.revision
+    save_intent(path, intent)
+    env, profiles = qualified_lanes(hos)
+    backend, profile = attempt["backend"], attempt["profile"]
+    collision = candidate_addresses(attempt)
+    if (core_id() != core or profiles.get(backend) != profile or lane_state(hos, backend, profile, env) != "ready"
+            or not worktree_available(hos, root) or collision or
+            (bootstrap and not checkout_matches(hos, root, args.revision))):
+        return reconcile(hos, attempt, intent, 0)
+    intent["phase"] = "submitted"
+    save_intent(path, intent)
+    try:
+        parent = os.environ.get("HC_TERMINAL_ID")
+        ancestry = ("--parent", parent, "--outlive-parent") if parent and TERMINAL.fullmatch(parent) else ("--no-parent",)
+        row = object_output(hc("run", "--json", "--bg", "--name", attempt["launch_name"], "--cwd", root,
+                               "--no-notify", *ancestry, "--label", f"{LABEL}={attempt['id']}", "--", *intent["argv"]))
+        address = row.get("address")
+        # Some CLI versions return a compact acknowledgement. It can pin the
+        # native address, while only a fresh detailed get can prove readiness.
+        if (isinstance(address, str) and TERMINAL.fullmatch(address)
+                and ("name" not in row or row["name"] == attempt["launch_name"])):
+            intent["terminal"] = address
+            save_intent(path, intent)
+        else:
+            # A contradictory successful reply is not equivalent to a lost reply.
+            return finalize(attempt, "unknown")
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError):
+        pass  # The response alone cannot establish that the native mutation failed.
+    return reconcile(hos, attempt, intent, args.wait)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", required=True, help="explicit logical project configured for the quota hook")
+    sub = parser.add_subparsers(dest="command", required=True)
+    start = sub.add_parser("launch", help="plan and run one staged activation")
+    start.add_argument("--source", choices=("codex", "claude"), required=True)
+    start.add_argument("--cloud-holder", required=True)
+    start.add_argument("--generation", type=int, required=True)
+    start.add_argument("--local-holder", required=True)
+    start.add_argument("--worktree", required=True)
+    local = sub.add_parser("bootstrap", help="start one approved proactive local supervisor")
+    local.add_argument("--request-id", required=True)
+    local.add_argument("--holder", help="expected current holder; omit for an unowned project")
+    local.add_argument("--generation", type=int, required=True, help="expected generation (0 for a fresh project)")
+    local.add_argument("--local-holder", required=True)
+    local.add_argument("--worktree", required=True)
+    local.add_argument("--revision", required=True, help="operator-approved full Git HEAD")
+    local.add_argument("--backend", choices=("gpu", "npu"), required=True)
+    local.add_argument("--profile", required=True)
+    local.add_argument("--approve", action="store_true", required=True)
+    recovery = sub.add_parser("reconcile", help="observe an existing attempt without launching a second terminal")
+    recovery.add_argument("--attempt", required=True)
+    recovery.add_argument("--cancel", action="store_true", help="stop only this attempt's verified native terminal")
+    for command in (start, recovery, local):
+        command.add_argument("--wait", type=int, default=20, help="readiness polling interval limit in seconds (0..60)")
+    args = parser.parse_args(argv)
+    if not PROJECT.fullmatch(args.project) or args.project == "default":
+        parser.error("explicit logical project other than 'default' required")
+    if not 0 <= args.wait <= 60:
+        parser.error("--wait must be in 0..60")
+    if args.command == "reconcile" and not ATTEMPT_ID.fullmatch(args.attempt):
+        parser.error("invalid activation attempt ID")
+    if args.command == "bootstrap" and not REVISION.fullmatch(args.revision):
+        parser.error("bootstrap requires a full lowercase Git HEAD")
+    try:
+        if args.command in ("launch", "bootstrap"):
+            args.policy = controller(args.project, "policy")
+            feature = "local_bootstrap" if args.command == "bootstrap" else "quota_activation"
+            if not isinstance(args.policy, dict) or args.policy.get(feature) is not True:
+                parser.error("effective supervisor policy prohibits " + feature.replace("_", " "))
+        hos = load_hos()
+        directory = launch_dir()
+        lock = directory / (hashlib.sha256(args.project.encode()).hexdigest() + ".lock")
+        with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as guard:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(json.dumps({"status": "idle", "reason": "launcher_busy"}))
+                return 0
+            if args.command in ("launch", "bootstrap"):
+                result = activate(args, hos, directory)
+            else:
+                attempt = controller(args.project, "activation-status", "--attempt", args.attempt)
+                if attempt is None:
+                    raise RuntimeError("no such activation in this project")
+                intent = json.loads((directory / (args.attempt + ".json")).read_text())
+                result = reconcile(hos, attempt, intent, args.wait, cancel=args.cancel)
+        print(json.dumps(result))
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+        print(f"hos-activate: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

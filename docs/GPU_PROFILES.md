@@ -38,7 +38,29 @@ Default 128K context remains until host tests pass. Optional host-wide contexts 
 | 524288 | 16384 | 32000 | 15 min | 48 | 12 | 60 |
 | 1048576 | 32768 | 48000 | 20 min | 64 | 24 | 88 |
 
-Keep native compaction enabled, reserve 15% of the usable input window, disable asynchronous background compaction to avoid lane cache interference, and retain up to 500 lines / 32 KB per tool result. OpenCode input limit is context minus output; server uses the same context. No change to Qwen4 MTP or reasoning-off default. Header timeout allows long cold prefill, not indefinite execution; headless worker timeout remains 1800 s and service runtime bounds still apply. Use interactive HOS agent for longer supervised work. More context is not automatically more effective reasoning. Gufo docs: https://gufo.blog/docs/0.41.0/cache and https://gufo.blog/docs/0.41.0/cli .
+Keep native compaction enabled, reserve 15% of the usable input window, disable asynchronous background compaction to avoid lane cache interference, and retain up to 500 lines / 32 KB per tool result. OpenCode input limit is context minus output; server uses the same context. The default profile uses Q4 with MTP and one session. The server defaults to automatic reasoning, and HOS sets the effort for each role. Header timeout allows long cold prefill, not indefinite execution; headless worker timeout remains 1800 s and service runtime bounds still apply. Use interactive HOS agent for longer supervised work. More context is not automatically more effective reasoning. Gufo docs: https://gufo.blog/docs/0.41.0/cache and https://gufo.blog/docs/0.41.0/cli .
+
+### Preview a reasoning-token budget for qualification
+
+```sh
+scripts/hos gpu-profile --role implementer --reasoning-budget-tokens 4096 \
+  --completion-reserve-tokens 4096
+```
+
+Both flags belong to the profile preview. The selected role retains its effort, context and
+generation limits. The preview places `reasoning_budget_tokens` in the Gufo Chat model body
+and reports the nominal room left in the role's completion cap. Choose the reserve to cover
+the expected visible answer, tool arguments and reasoning-end framing. A preview is rejected
+if it cannot leave that reserve within the cap. A thinking-off role keeps its ordinary
+`reasoning_effort: "none"` and rejects finite budget previews.
+
+Gufo v0.41.0 uses a nonnegative integer in the signed 32-bit range for a finite budget. Zero ends
+reasoning immediately. Omit the preview flags to use the normal profile and server defaults.
+Gufo can use extra tokens to finish a UTF-8 character and write the reasoning-end marker.
+Measure actual completion and reasoning usage, valid completed tool calls and answers,
+latency, and task acceptance before selecting a budget. Keep one effort and budget across
+all turns of each disposable qualification session. HOS worker launches and resumes use
+their existing settings. [Pinned Gufo reasoning controls](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/server.md#reasoning-controls)
 
 After all local jobs/chats and experiments are stopped, stop the gateway and check both models are unloaded, then edit existing ~/.config/hos/host.env (replace, do not duplicate values):
 ```bash
@@ -49,7 +71,112 @@ HOS_GPU_CACHE_DISK_GIB=128
 ```
 For a full 1M test set HOS_GPU_CONTEXT=1048576 and HOS_GPU_CACHE_RAM_GIB=24. These are host-wide, not per-chat; never change while a session/model is active. HOS refuses starts when estimated footprint + system floor exceed MemAvailable; larger context profile's floor wins over stale 34 GiB override. HOS_GPU_FOOTPRINT_GIB can raise the estimate if host measurements require it. Do not lower estimates just to admit an unsafe combination. 1M + NPU quality is likely inadmissible with current estimates. Cache default at 128K retains existing automatic behavior; for controlled memory tests use an explicit RAM cap. Check real peak memory and reclaim after stop.
 
-Disk cache opt-in (default off) uses a private, persistent ~/.cache/hos/gufo/<model-config-namespace> mounted into the container. A cache entry may contain source/conversation-derived data; do not sync, commit or publish. Ensure sufficient local space; a namespace is derived from image/model path/context/speculation/drafter, not actual weight bytes. If weights are replaced at the same path or incompatible runtime settings change, use a fresh namespace/remove the previous cache only after operator review while stopped. Measure actual post-restart cache hits; do not assume guaranteed persistence of every turn. Restart the gateway only after verifying no other HOS jobs are active. `hos gpu-profile` prints effective overlay and estimates without loading a model.
+Disk cache opt-in (default off) uses a private, persistent ~/.cache/hos/gufo/<model-config-namespace> mounted into the container. A cache entry may contain source/conversation-derived data; do not sync, commit or publish. Ensure sufficient local space; The namespace includes the resolved image identity, every model shard and active drafter file identity, quantization, context, session count, reasoning mode, and speculation. Replacing weights or changing these settings creates a new namespace. Measure actual post-restart cache hits; do not assume guaranteed persistence of every turn. Restart the gateway only after verifying no other HOS jobs are active. `hos gpu-profile` prints effective overlay and estimates without loading a model.
+
+## Q8 candidate
+
+Start qualification with these settings in a private host profile. Keep the existing Q4 profile for normal HOS work while the candidate is evaluated.
+
+```bash
+HOS_GPU_QUANTIZATION=q8
+GUFO_MODEL_REL=UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
+GUFO_DRAFT_REL=qwen4-dflash2/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf
+GUFO_SPECULATIVE=dflash2
+HOS_GPU_CONTEXT=262144
+HOS_GPU_SESSIONS=1
+HOS_GPU_THINK=auto
+HOS_GPU_CACHE_RAM_GIB=0
+HOS_GPU_CACHE_DISK_GIB=0
+```
+
+Use the Gufo 0.41.0 image and verify the model files before testing. The candidate uses [Qwen4 GGUF revision 3260a77](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q8_K_XL) and the [DFlash2 drafter revision 66d7eb4](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/tree/66d7eb473e4a26ce6331e7cf78a2551b439e341a). Paths are relative to the mounted model directory. Pin the first shard and install both siblings together. For the MTP comparison set `GUFO_SPECULATIVE=mtp`.
+
+At 256K, the initial admission estimate is 66 GiB for one Q8 slot, plus 2 GiB for DFlash2 and 8 GiB for each additional slot. Explicit RAM checkpoints add their configured budget. These are starting estimates. Host measurements determine the qualified operating profile. Keep the 16 GiB system floor and check the effect of NPU coexistence separately. Use the existing `hos experiment` reservation to measure candidate settings.
+
+### Dynamic RAM cache qualification
+
+Gufo 0.41's `--cache-ram-reserve-bytes` sets an available-memory target and allows cache growth past the default 32 GiB ceiling. Its checkpoint eviction can return cache memory under pressure. Cached checkpoints are separate from model weights, projector, drafter and active inference state. [Gufo 0.41 cache documentation](https://gufo.blog/docs/0.41.0/cache)
+
+Use a private candidate profile with `HOS_GPU_CACHE_RAM_RESERVE_GIB=16` and omit `HOS_GPU_CACHE_RAM_GIB`. The reserve must meet the configured HOS memory floor. HOS keeps managed workers and the GPU service on the usual cache profiles. The native reserve is available only through the foreground qualification launcher, which verifies that it inherited both accelerator leases and both experiment reservations. It also checks both managed backends are off, shared agents have exited and current `MemAvailable` covers the model and slots plus the reserve.
+
+```bash
+hos experiment --exclusive -- env HOS_HOST_ENV=/absolute/path/to/private-candidate.env \
+  /absolute/path/to/hos-checkout/scripts/gpu-server --dynamic-cache-experiment
+```
+
+Run the foreground qualification with the same container environment as the managed GPU unit. On a host where the unit supplies `CONTAINERS_CONF_OVERRIDE` for device access, export that same qualified path for the experiment command.
+
+For a single 256K Q8 DFlash2 text session, the current 68 GiB model estimate and a 16 GiB reserve require at least 84 GiB available before the launch. `hos gpu-profile` shows the reserve separately and reports only the model and active state estimate in `gpu_footprint_gib` for this profile. Use the existing fixed 8 GiB cap at 256K for the matched comparison, and hold the model, context, sessions, prompt sequence and disk cache setting constant. Start with disk cache off for both runs.
+
+Capture Gufo's reported cache budget and hits, time to first token, `/proc/meminfo` `MemAvailable` and server residency before launch, at readiness, after warm turns, during controlled CPU memory pressure and after unloading. Compare the minimum available memory with the HOS floor, verify recovery after pressure drops and confirm model/lease cleanup. Qualify pressure behavior and any future NPU coexistence separately before considering managed dynamic reserve mode.
+
+### Q8 vision qualification profile
+
+For a controlled vision experiment, add these settings to the private Q8 profile:
+
+```bash
+HOS_GPU_VISION=1
+GUFO_MMPROJ_REL=qwen4-vision/mmproj-BF16.gguf
+```
+
+Use the [BF16 projector from the pinned Qwen4 GGUF revision](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3260a77d6f04ad2a5b227b1915b6a1d148140fad/mmproj-BF16.gguf). Verify its SHA-256 `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e` before use. Store the file in a separate directory within `GUFO_MODEL_DIR` so [Gufo's automatic discovery](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/server.md) cannot load it on the text-only profile. Keep that folder local while using vision, for example by adding `gufo/qwen4-vision` to `HOS_DAILY_MODELS`.
+
+The initial admission estimate adds 4 GiB per enabled vision slot for weights and image encoding scratch. Measure this allowance on the host. Persistent cache namespaces include the enabled projector's file identity. OpenCode advertises image input when the running Gufo backend reports the configured model and loaded vision support. A GPU `hos worker` or `hos chat` checks this after the backend starts. An on-demand `hos agent` started while Gufo is cold offers text input. Use `hos chat` when you need image input from the first turn.
+
+### Native GPU stall detection
+
+`HOS_GPU_STALL_TIMEOUT_MS` defaults to `0` (off). Set `300000` in a private qualification profile to pass `--stall-timeout-ms 300000` to Gufo. HOS accepts enabled values from `60000` through `2147483647` milliseconds. Verify the configured value with `hos gpu-profile`. [Gufo 0.41 CLI reference](https://gufo.blog/docs/0.41.0/cli)
+
+Gufo reports a device loss as HTTP 503 with `device_lost` before streaming starts, or as a stream error once output has begun. The process exits with status 75. This affects every client of the managed GPU service. The gateway's separate request deadline closes the individual request. Qualify long prefills and two shared clients before using the native timeout on a shared service. [Gufo 0.41 server reference](https://gufo.blog/docs/0.41.0/server)
+
+The managed GPU unit uses `Restart=no`. The current lease owner should coordinate recovery with the supervisor, account for affected assignments and check for pending experiment reservations before releasing the lease and restarting through normal HOS admission. Automated assignment recovery and restart qualification are tracked in `PLAN.md`.
+
+#### Shared-client lifecycle qualification
+
+Run the production gateway handler and lease logic against a scripted loopback model with
+the standard library.
+
+```bash
+python3 -m unittest discover -s tests -p test_shared_gateway_lifecycle.py -v
+```
+
+The fixture uses separate sockets and prompts, temporary HOS locks and a controlled clock.
+It checks cold readiness before the request watchdog starts, long prefill with keepalives,
+reasoning and tool progress, a request deadline, and a client disconnect. The surviving
+request must finish with its own output, the fake upstream must receive each admitted
+prompt once, and the original model lease must remain held. A reservation must return
+HTTP 503 with `Retry-After` for newly arriving work while an admitted stream finishes.
+The lost-owner case checks HTTP 503 and no takeover while the old lease is held, followed
+by successful admission of a new request after release.
+
+The post-benchmark hardware window still needs evidence from the pinned managed Gufo
+invocation. Run native inference probes only in a foreground command that has inherited
+the HOS GPU experiment and accelerator locks. Verify the service invocation before and
+after the probes, then record readiness, separate prompt IDs, first meaningful output,
+completion or cancel of each request, available memory, and service/lease state. Qualify
+the one-slot queue and two-slot capacity separately. The offline fixture injects owner loss
+and stalled output. A normal hardware run can measure positive readiness, prefill and
+client cancellation without inducing a device failure.
+
+The installed gateway rejects new requests during an HOS experiment reservation. Native
+probes during that window therefore measure the reserved model directly. A positive
+two-client run through the installed gateway requires a separately authorized managed
+sharing window. Record gateway passthrough counts and service identity through both
+requests in that window before counting it as live sharing evidence.
+
+For native queue qualification, load a 256K Q8 text profile with two slots using the same
+absolute `HOS_HOST_ENV` for the managed unit and probe in the existing exclusive experiment.
+The default probe mode is DFlash2. For MTP, set `GUFO_SPECULATIVE=mtp` in the private profile
+and add `--speculative mtp` to the invocation below. The probe checks the actual managed
+launch argument. It submits two synthetic marker requests. Once both
+slots are processing, it submits a third request and checks the native pending gauge.
+It requires three exact responses, a drained queue, and the configured memory floor.
+Initial memory and slot checks precede any request. Use the actual candidate invocation.
+
+```bash
+invocation=$(systemctl --user show hos-gpu.service --property=InvocationID --value)
+python3 docs/bench/gufo-native-queue.py --invocation "$invocation"
+```
 
 ## Autonomy policy
 

@@ -2,20 +2,22 @@
 
 State: SQLite at `~/.local/state/hos/supervisor/supervisor.db` (0700 dir, 0600 file). One **logical** supervisor per
 project (`HOS_SUPERVISOR_PROJECT`, default `default`) with `holder` (claude, codex, local-qwen4 ...), a monotonically
-increasing `generation`, and a state machine `active -> handback_pending -> active`. Reports are durable rows keyed by
+increasing `generation`. Ownership can be active, pending handback or pending activation. Reports are durable rows keyed by
 `(project, id)`; every mutation is `BEGIN IMMEDIATE` + a journal row.
 
 | Command | Effect |
 |---|---|
 | `init --holder H` | create owner (generation 1) |
-| `report --worker W --text T [--id ID]` | durable report; same id = no-op (duplicate prevention); works with no owner row |
+| `report --worker W --text T [--id ID | --producer P]` | durable report, available without an owner row |
 | `inbox [--unacked]`, `ack ID --holder H --generation G` | acks are fenced and idempotent |
 | `transfer --to H [--from H0] [--abort-handback]` | generation += 1; refused while a handback is pending unless `--abort-handback` (journals the cancelled target) |
 | `handback --to H` / `claim --holder H` | old holder is fenced immediately; only the target may claim (generation += 1) |
 | `check --holder H --generation G` | exit 0 only for the active holder at that generation, else exit 3 `FENCED:` |
-| `signal --source S --kind K [--dedupe KEY] [--detail JSON]` | record a quota/API signal; kinds `quota_exhausted`, `quota_recovered`, `api_error`; repeating `(source, kind, dedupe)` is a no-op `{"duplicate": true}` |
+| `signal --source S --kind K [--dedupe KEY] [--detail JSON]` | record a quota/API signal of kind `quota_exhausted`, `quota_recovered`, or `api_error` |
 | `signals [--source S] [--tail N]` | list the project's signals, newest last |
 | `quota-status --source S [--max-age SECONDS]` | deterministic quota state from the signal log (default max age 21600 s) |
+| `activation-plan` / `activation-reserve` | choose a qualified lane for a current quota exhaustion and reserve a new generation once |
+| `activation-status` / `activation-finalize` | inspect the latest or a named reservation and apply a trusted launch observation |
 
 ## Fencing in the HOS MCP server
 `HOS_SUPERVISOR_ID` makes a `hos-mcp` server *managed*: `hos_spawn`, `hos_send`, `hos_cancel`, `hos_ack` run `check` first
@@ -30,7 +32,20 @@ are never fenced. A server adopts the current generation at startup if it is the
 - Check-then-act window: the fence check and the `hc` call are separate processes, so one in-flight dispatch authorised just
   before a transfer can still execute (bounded to one action; every later call is fenced). Closing it would need `hc` to
   revalidate the generation at action time.
-- `hos report` ids are random per call: a retried report can be stored twice (consumers dedupe by content/worker).
+
+## Durable report retries
+
+`hos report` stores a copy before sending it to the parent terminal. The default durable ID
+uses the project, the Herdr terminal ID when available, and the message text. A retry resolves
+to the same ID even when the first attempt could only use the terminal ID as the worker name.
+Direct `hos-supervisor report` calls use the worker name by default and accept a stable producer
+identity through `--producer`.
+
+Use `hos report --id ID "message"` to record distinct events with identical text. Reuse that ID
+and text to retry one event. Reusing the ID with different text returns a conflict. Durable
+retries preserve the original worker name, generation, and acknowledgement. Earlier reports
+keep their existing IDs. A retry can resend the parent-terminal notification because `hc send`
+has no idempotency key.
 
 ## Quota detection (F3)
 
@@ -38,12 +53,13 @@ Native quota-exhaustion detection via a durable **signal log** in the controller
 adapters** — no terminal-screen parsing. A signal is a row `(project, ts, source, kind, dedupe_key,
 detail)` where `source` names the producer (`claude`, `codex`, …) and `kind` is one of
 `quota_exhausted`, `quota_recovered`, `api_error`. Every insert runs in `BEGIN IMMEDIATE` and journals
-a row; a repeated `(project, source, kind, dedupe_key)` is a no-op returning `{"duplicate": true}`.
-**Re-exhaustion:** because limits recur, `quota_exhausted` inserts fold a per-`(project, source)`
-recovery epoch (the count of `quota_recovered` rows for that source at insert time) into the stored
-key — plain key for epoch 0, `KEY#eN` for `N >= 1` — so repeats within one epoch still dedupe to one
-row, while the same natural key after a recovery inserts a new row and `quota-status` reports the
-re-exhaustion. `quota_recovered`/`api_error` keys are never folded.
+a row. Recovery and API error repeats dedupe by project, source, kind, and key.
+
+Exhaustion repeats dedupe by project, source, latest recovery ID, and the producer's original key.
+The first recovery opens a new epoch, which allows the same natural key to record another exhaustion.
+The signal history preserves legacy rows and the historical `KEY#eN` display format. New exhaustion
+rows expose `natural_key` and `recovery_id` so clients can distinguish a producer's literal suffix
+from an epoch suffix. Recovery CAS still checks the current unexpired exhaustion ID.
 
 `quota-status` is a **pure deterministic function** of the signals for one source: consider only
 `quota_exhausted`/`quota_recovered` newer than `now - max_age` (default 21600 s), take the newest
@@ -53,61 +69,337 @@ re-exhaustion. `quota_recovered`/`api_error` keys are never folded.
 
 ### Claude Code hooks
 
-`hos-quota-hook claude` reads one Claude Code hook payload (JSON) on stdin. It maps:
-
-| `hook_event_name` | condition | signal |
-|---|---|---|
-| `StopFailure` | `error` in `{rate_limit, billing_error}` | `quota_exhausted` (dedupe `{session_id}\|{error}`) |
-| `StopFailure` | any other `error` | `api_error` |
-| `Stop`, `SessionStart` | claude `quota-status` is `exhausted` | `quota_recovered` (dedupe `{session_id}\|{event}\|{minute}`) |
-| `Notification` | `notification_type` starts with `quota_auto_resume` | `quota_exhausted` (dedupe `{session_id}\|{notification_type}`) |
-| (unknown) | — | ignored |
-
-Add to `~/.claude/settings.json` (merge with existing `hooks`; do not overwrite other settings):
-
-```json
-{
-  "hooks": {
-    "StopFailure": [
-      { "matcher": "rate_limit|billing_error",
-        "hooks": [ { "type": "command", "command": "hos-quota-hook claude" } ] }
-    ],
-    "Stop": [
-      { "hooks": [ { "type": "command", "command": "hos-quota-hook claude" } ] }
-    ],
-    "Notification": [
-      { "hooks": [ { "type": "command", "command": "hos-quota-hook claude" } ] }
-    ]
-  }
-}
-```
-
-### Codex snapshots
-
-Codex has **no hook system** (app-server only), so snapshots are fed manually. Take an
-`account/rateLimits/read` result from a codex app-server session and pipe it in:
+Start a supervisor session with the bundled opt-in settings overlay. Use the same logical project
+key as the supervisor store and expose the installed `hos-quota-hook` on the session's PATH.
 
 ```sh
-hos-quota-hook codex < snapshot.json
+HOS_SUPERVISOR_PROJECT=project-name claude --settings /absolute/path/to/claude/quota-hooks.json
 ```
 
-`{"rateLimits": {"primary": {"usedPercent": 100, "resetsAt": 1796999999}, "secondary": {...},
-"rateLimitReachedType": null}}` (or the same object without the `rateLimits` wrapper) is `exhausted`
-if any window has `usedPercent >= 100` **or** `rateLimitReachedType` is non-null/non-empty; the dedupe
-key is the string of the earliest `resetsAt` among exhausted windows (or `reached`). Otherwise, if
-codex is currently `exhausted`, a `quota_recovered` is signalled. Missing/odd fields (numbers as
-strings, nulls) are tolerated.
+The overlay observes the native [Claude Code hook events](https://code.claude.com/docs/en/hooks).
+`StopFailure` records quota exhaustion for the documented rate-limit and billing errors, and
+records other recognized failure types as API errors. HOS discards provider error bodies and
+assistant text. Claude's `quota_auto_resume_fired`, `quota_auto_resume_stale` and
+`quota_auto_resume_disabled` notifications describe the end of an auto-continue wait.
+They leave the quota state unchanged while HOS awaits evidence from a turn.
 
-### The hook always stays out of the way
+A successful main-agent `Stop` can recover the current Claude exhaustion only when it has a
+nonempty final response, has `stop_hook_active: false`, and comes from the same session.
+Session start, interruption, a different session and incomplete events provide no recovery proof.
+The hooks use a short synchronous timeout to preserve event ordering.
 
-`hos-quota-hook` reads exactly one JSON document on stdin and **always exits 0, printing nothing** —
-even on garbage input, an unknown mode, or a store error — because a hook must never block the agent.
-It locates the sibling `hos-supervisor` next to itself and invokes it with `sys.executable`, so
-`HOS_SUPERVISOR_STATE_DIR` is honoured through the inherited environment.
+### Codex app-server feed
 
-### Caveat (explicit, unverified)
+Run the listener under the same logical project key as the Codex supervisor. It attaches to the
+existing trusted local [Codex app-server](https://learn.chatgpt.com/docs/app-server), reads an
+initial snapshot, and consumes `account/rateLimits/updated` notifications. It
+creates no daemon, account login, thread or agent turn. It exits with a diagnostic when the
+socket disconnects, so the owner can reconcile the feed.
 
-It is **unverified whether `StopFailure` fires during Claude Code's interactive usage-limit wait
-state.** The `Notification` `quota_auto_resume_*` event and statusline `rate_limits` are therefore
-additional triggers, not replacements. Codex has no hook at all (app-server only), so its detection
-depends on manually feeding `account/rateLimits/read` snapshots.
+```sh
+HOS_SUPERVISOR_PROJECT=project-name hos-quota-hook codex --watch
+```
+
+A client that already owns the app-server transport can route its native quota notifications
+and correlated `account/rateLimits/read` responses into `hos-quota-hook codex --stream` as JSONL.
+For a one-shot check, `hos-quota-hook codex < snapshot.json` still accepts the result, its
+JSON-RPC response, or a bare snapshot. Match response IDs to the read request before forwarding
+methodless results. Use one ordered feed for the intended account and project.
+
+HOS only uses the canonical `codex` bucket. A recognized native reached classification or an
+observed window at 100% establishes exhaustion. The signature in its dedupe key captures window
+evidence and lets changed exhaustion evidence reach the journal even when reset times match.
+Recovery needs an explicit clear classification, both window fields (each a valid observation
+or explicit null), and at least one observed healthy window. Previously observed windows must remain present with
+consistent duration and a reset time that does not move backwards. Malformed, sparse or
+unrelated snapshots leave the quota state alone.
+
+On the watcher, rolling notifications can report exhaustion or suggest a recovery check for an
+active episode. A recovery check sends one correlated `account/rateLimits/read` at a time, with
+a five-second deadline and up to two distinct window observations per exhaustion signal on the
+connection. A newer notification can supersede an outstanding read. Recovery requires a complete
+response that covers the episode's windows, honors the reset times reported by the notifications,
+and explicitly sets `ordinaryUsageAllowed: true`. The store compares the exhaustion ID again
+when writing recovery. [Codex 0.177.1 account protocol](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
+
+### Signal writes and recovery guard
+
+`hos-supervisor signal --expect-exhausted ID` records a recovery only if that exhaustion remains the
+latest current quota signal for the same project and source. It performs the check in the signal
+transaction. A stale attempt returns `{"stale":true}` and leaves the journal untouched. Operator
+signals and the default `quota-status` output remain available. Use `quota-status --include-signal`
+when the current record's evidence is needed.
+
+One-shot and stream adapters produce no stdout and exit zero. A failed store operation emits a
+short stderr diagnostic with the operation and exit status or timeout. Each store call has a
+one-second timeout. HOS omits provider payloads, paths and child error output from diagnostics.
+Malformed inputs are ignored. Adapter evidence does not transfer ownership on its own.
+
+The installed Codex schema and Claude flag have been checked. The fixtures cover native message
+shapes, proxy sequencing and stale recovery. Authenticated account quota transitions and
+behavior during an interactive Claude quota wait still require live qualification.
+
+## Staged local activation (F4)
+
+Use the same explicit logical project for the cloud supervisor, hook adapters and activator.
+The cloud holder is named for its quota source (`codex` or `claude`, optionally with a `:label`).
+Reservation and ready finalization require an effective supervisor policy that permits quota activation.
+The legacy `HOS_SUPERVISOR_AUTO_FAILOVER=1` opt-in still selects `auto-failover` when an explicit mode is unset.
+See [supervision policies](SUPERVISION.md). The current owner generation
+must match the generation passed to the planner. Reports from the same source that arrive less
+than six hours apart and have no intervening recovery count as one exhaustion episode.
+
+1. Call `activation-plan` with `--source`, `--cloud-holder`, `--generation`, `--local-holder` and
+   `--lanes`. The lanes parameter is a JSON object keyed by `gpu` and/or `npu`. Each includes
+   `state` (`ready`, `busy`, `blocked` or `unavailable`), a named `profile` and a boolean
+   `qualified`. HOS prefers qualified GPU Q8, then a qualified NPU profile. If neither is ready
+   it returns `queued`, with ownership intact.
+2. Send the same arguments and the returned `--signal-id` to `activation-reserve`. Only the caller
+   receiving `reserved` may launch the candidate. A reservation atomically fences both holders and
+   returns the new generation and a stable `launch_name`. A process that finds an existing
+   reservation must inspect its status and reconcile the launch before taking further action.
+3. The trusted launcher must recheck the selected profile and lane through ordinary HOS admission.
+   The candidate needs the reserved name and pinned `HOS_SUPERVISOR_PROJECT`, `HOS_SUPERVISOR_ID`
+   and `HOS_SUPERVISOR_GEN`. The launcher verifies the native terminal, its initial readiness and
+   the reservation identity before reporting an outcome.
+4. Pass `activation-finalize --receipt` a JSON object with the reserved `id`, `project`,
+   `generation`, `local_holder`, `backend`, `profile`, plus `outcome` and `terminal`. A `ready`
+   receipt includes the verified terminal ID and grants ownership if the original episode
+   persists. An `absent` receipt has a null terminal and restores the cloud holder at a newer
+   generation. Its MCP session must call `hos_claim` to adopt that generation. Use `absent`
+   only after confirming that the named candidate and its resources are absent. An `unknown`
+   outcome, or changed quota evidence at readiness, leaves both holders fenced. Reconcile
+   under the same reservation after checking the candidate's actual state.
+
+`activation-status` returns the latest attempt, or the specified `--attempt`, within the project.
+`owner` reports current ownership. The controller persists observations from trusted local
+callers. Use the installed `hos-activate` command for native launch and reconciliation.
+
+### Launch and reconcile a native supervisor
+
+Set `HOS_FAILOVER_GPU_QUALIFIED=1` in the HOS host configuration after qualifying the active Q8
+profile. Set `HOS_FAILOVER_NPU_PROFILE` to a qualified NPU profile to enable that fallback. Both
+lanes start unqualified. The launcher checks the candidate's HOS worktree, memory budget,
+accelerator lease, experiment reservation and agent slot before reservation and again at launch.
+Busy lanes stay queued. The launcher waits for a cold lane to avoid adopting an unverified
+warm model.
+
+```bash
+HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-activate --project my-project launch \
+  --source codex --cloud-holder codex:main --generation 7 \
+  --local-holder local-supervisor --worktree /path/to/linked-worktree
+```
+
+The controller fences both holders while a launch is pending. The launcher requires a local
+Herdr terminal with the reserved name, full attempt label, command, and worktree. It checks the
+assignment identity and live child PID and confirms that the terminal process holds the HOS agent
+slot. Herdr must report native OpenCode readiness. A returned terminal address or a HOS idle
+status alone leaves ownership pending.
+
+If launch returns `needs_reconciliation`, use the same project and attempt ID to inspect it again.
+The launcher checks the recorded Herdr server instance and candidate identity. It never issues a
+second launch for that attempt. Add `--cancel` to stop only the verified candidate terminal and
+roll back after Herdr reports it finished and its slot and worktree are free. The cloud holder
+then uses the new generation.
+
+```bash
+HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-activate --project my-project reconcile \
+  --attempt "$attempt_id"
+```
+
+A lost launch response followed by an empty inventory leaves both holders fenced because Herdr
+may still fulfill the request. Inspect the same Herdr server and preserve its terminal history
+until reconciliation finishes. CPU fixtures cover launch, retry, and rollback. Validate the
+live Herdr connection and installed HOS runtime before enabling failover.
+
+### Isolated OpenCode startup check
+
+The probe runs the installed binaries inside Bubblewrap with private loopback, scratch
+HOME/XDG paths, a new Herdr socket and a minimal device filesystem. The loopback provider
+returns static SSE. Use the actual OpenCode binary path in place of any HOS wrapper.
+
+```bash
+python3 tests/fixtures/native_opencode_readiness.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+In the tested `hc 0.1.23` and `OpenCode v2.5.1` installation, the live terminal first
+showed `reported: false` and a null status. It then reported `app: opencode` and
+`state: idle` with zero provider POSTs. A single `hc send --if idle` returned a receipt
+with `started: true`, `status: idle` and `turn: 0`. The provider received the exact
+synthetic input once on the primary model and one auxiliary small-model request.
+The primary reply appeared in the terminal.
+
+This qualifies the installed binaries' native startup marker and interactive dispatch in
+the fixture. HOS checks that marker alongside assignment identity and lane ownership
+before granting activation. A missing marker leaves the reservation fenced.
+
+### Private managed activation check
+
+The composition fixture runs `hos-activate`, the SQLite controller and the actual
+`hos agent` role in the same kind of disposable Herdr/OpenCode namespace. A static
+gateway occupies the private loopback endpoint. The fixture supplies simulated available
+memory and a qualified profile in scratch state. It uses real HOS admission flocks.
+
+```bash
+python3 tests/fixtures/private_hos_activation.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+In the recorded run, a synthetic cloud exhaustion activated the local supervisor at
+generation 2. Herdr reported native OpenCode idle with the reserved activation label,
+and HOS verified the terminal process held the agent slot. The controller accepted the
+local holder's check and fenced the original cloud generation. The private gateway received
+zero POST requests. This checks the managed ownership transition with a synthetic lane.
+The installed production service and hardware qualification remain separate.
+
+Run the private recovery fixture to exercise a scoped cancellation across an adapter crash.
+
+```bash
+python3 tests/fixtures/private_hos_recovery.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+The fixture starts a disposable terminal and records its native identity in the spawn ledger.
+It uses the actual Herdr cancellation call, then kills the MCP adapter before it can record
+the result. The restart reads the existing reservation, ownership transfer stays blocked, and
+the operator resolves the action using the verified terminal exit. A fresh adapter returns
+the durable receipt, and the next generation fences the retired supervisor. The fixture
+checks that Herdr received one kill request, that the supervisor survived, and that the
+private gateway received zero inference requests.
+
+## Approved cloud handback (F6)
+
+Use the approved checkpoint to carry active assignments, native session IDs and pending decisions
+back to the cloud. The local holder saves it at its current generation with `handover-save`.
+Review the saved sequence through `handover-context` before staging. Inspect the original cloud
+source with `quota-status --include-signal`. Its latest quota signal must be a fresh recovery
+recorded through `--expect-exhausted` after the local activation. This binds recovery to the
+original project's cloud quota feed and a specific exhausted observation.
+
+```bash
+HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-supervisor --project my-project handback-stage \
+  --attempt "$activation_id" --holder local-supervisor --generation 2 \
+  --checkpoint-sequence 4 --recovery-signal 12 --pending preserve --approve
+```
+
+Staging and the managed action ledger share one transaction. Reconcile any reserved or uncertain
+external action before staging. An approval that has no delivery grant stays recorded and
+cannot reserve after staging. Both supervisors are fenced while the handback is pending.
+The checkpoint preserves session references, and the shared inbox retains durable reports.
+
+```bash
+HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-supervisor --project my-project handback-claim \
+  --attempt "$activation_id" --holder codex:main --generation 2 \
+  --checkpoint-sequence 4 --approve
+```
+
+Only the original cloud holder can claim. Claim rechecks the approved checkpoint and recovery
+before granting the next generation. The cloud MCP session then uses `hos_claim` to adopt it.
+If quota evidence changes or expires, use `handback-abort` with the same attempt, local
+generation and checkpoint sequence, the local holder ID, and explicit approval. Abort restores
+local ownership at a newer generation. In the original supervisor's project-scoped MCP
+session, call `hos_rebind` with the returned `generation`. The deployment must permit this tool
+for the local session. The adapter checks the live native terminal
+against the stored launch core, address, checkout and command. The controller checks the current
+owner and every intervening approved abort in one transaction, then writes a rebind audit entry.
+Earlier action approvals remain tied to their old generations. Save an updated checkpoint
+before staging again.
+
+The existing manual commands still support legacy handbacks. Once managed handback is staged,
+the approved claim or abort closes it. This workflow requires explicit operator approval and
+does not start or resume a cloud agent.
+
+### Private handback check
+
+```bash
+python3 tests/fixtures/private_hos_handback.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+The fixture starts the installed binaries in a private namespace, activates a supervisor
+on a synthetic lane, verifies a checkpoint against its Git revision and saved artifacts,
+and records synthetic recovery linked to the original exhaustion. Staging fences both
+holders. Only the original cloud identity can claim the next generation with approval.
+Its MCP adapter adopts that generation, reads the verified checkpoint and preserves the
+local holder's report acknowledgment while acknowledging the remaining report.
+
+The original OpenCode terminal stays live, and its generation and prior action approval
+stay fenced. The gateway records zero inference requests. This verifies the controller
+and native terminal behavior with a synthetic cloud identity. Live cloud authentication,
+automatic session resume and a second exhaustion episode remain separate checks.
+
+### Escalation after a proactive local-first bootstrap
+
+For a verified proactive bootstrap, stage with `--cloud-holder` instead of `--recovery-signal`.
+Only `local-first` permits this route. Review and approve the current local generation and
+checkpoint, and select the exact Claude or Codex holder that should receive ownership.
+
+```bash
+HOS_SUPERVISOR_POLICY=local-first scripts/hos-supervisor --project my-project handback-stage \
+  --attempt "$activation_id" --holder local-supervisor --generation 1 \
+  --checkpoint-sequence 4 --cloud-holder claude:review --pending preserve --approve
+
+HOS_SUPERVISOR_POLICY=local-first scripts/hos-supervisor --project my-project handback-claim \
+  --attempt "$activation_id" --holder claude:review --generation 1 \
+  --checkpoint-sequence 4 --approve
+```
+
+Staging persists the selected target and fences both holders while pending. Reconcile any
+reserved or uncertain managed action before staging. Claim requires a separate approval from
+the exact staged holder and rechecks the approved checkpoint before granting the next
+generation. This route does not use or create quota signals. `local-only` refuses both
+staging and cloud claim, and the original local holder may still explicitly abort an already
+staged transition. An abort restores local ownership at a new generation. `hos_rebind`
+requires the original native activation, its pinned checkout and revision, and an unbroken
+sequence of approved aborts for that same bootstrap. Earlier action approvals remain fenced.
+
+## Managed action reservations (F7)
+
+The action ledger provides a transaction boundary for external effects such as spawning or
+sending to a worker. It is available to trusted local callers. The legacy MCP adapter still
+uses the check described above until project-scoped target authorization is wired in.
+
+1. A trusted operator uses `action-approve ID --holder H --generation G --kind KIND --target T
+   --payload-sha256 HASH` with an explicit logical project. Approval binds the stable action
+   ID, holder generation, operation, target identity and digest of the exact authorized
+   request. Keep the payload outside the ledger. A different payload requires another approval.
+2. The managed adapter calls `action-reserve` with the same arguments. A single committed
+   reservation returns `granted: true`. Every retry returns `granted: false` for an already
+   reserved or resolved action, including a retry after a lost response. An approved action
+   from an older generation cannot reserve.
+3. Before any new dispatch after a restart, inspect `action-status` without an ID for the
+   outstanding reservation. Inspect the external target and verify that the original
+   dispatcher has finished or can no longer issue the effect. Record a trusted observation
+   with `action-resolve ID --holder H --generation G --outcome applied|absent|unknown`.
+   An applied effect can carry an observed stable identifier via `--reference`. Record
+   `absent` only with evidence the effect did not happen and cannot still happen. An unknown
+   outcome stays pending, blocks new grants and ownership changes, and is never retried
+   automatically. A new attempt after verified absence requires a new action ID and approval.
+
+Approval, reservation, resolution and their journal entries use SQLite transactions. While
+an effect is pending, manual transfer, handback and staged local activation cannot advance
+ownership. Other projects have independent reservations. An unexposed grant after a process
+failure can still require reconciliation. Direct `hc` and CLI operations outside the managed
+adapter remain outside this guarantee.
+
+### Offline recovery acceptance
+
+Run the process-death and contention fixtures with the standard library.
+
+```bash
+python3 -m unittest discover -s tests -p test_recovery_inject.py -v
+```
+
+The fixture runs the production MCP adapter and controller against a temporary store. It
+kills the dispatcher after a committed action reservation, then repeats the experiment
+after a simulated native delivery but before resolution. It checks that retries never
+deliver again, ownership stays interlocked, and an operator can resolve the action after
+the old dispatcher has exited and the expected effect has been inspected. The fake native
+call is synchronous in the killed process. A real Herdr timeout can leave queued work on the
+server, so real reconciliation must also verify that no later delivery can occur.
+
+The same fixtures inject a lost resolution reply, a lost report reply, death on both sides
+of an acknowledgement commit, and contention against a real SQLite writer. A report
+acknowledgement records receipt even when the action prompted by that report has no native
+effect yet. Duplicate report and acknowledgement retries preserve their original records.

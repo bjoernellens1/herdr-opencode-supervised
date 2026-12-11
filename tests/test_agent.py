@@ -1,5 +1,6 @@
 import argparse, json, importlib.machinery, importlib.util, os, tempfile, threading, unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 loader = importlib.machinery.SourceFileLoader("hos_agent", str(Path(__file__).resolve().parents[1] / "scripts/hos"))
@@ -71,6 +72,128 @@ class Agent(unittest.TestCase):
     def test_heavy_role_not_on_npu(self):
         with self.assertRaises(ValueError):
             self.run_agent(backend="npu")
+
+    def test_local_supervisor_launch_pins_lane_and_gates_mcp(self):
+        activation = "0123456789abcdef0123456789abcdef"
+        env = {"HOS_SUPERVISOR_AUTO_FAILOVER": "1", "HOS_SUPERVISOR_PROJECT": "hos",
+               "HOS_SUPERVISOR_ID": "local-qwen4", "HOS_SUPERVISOR_GEN": "8",
+               "HOS_SUPERVISOR_ACTIVATION_ID": activation, "HC_TERMINAL_ID": "terminal-8"}
+        holder = {"project": "hos", "holder": "local-qwen4", "generation": 8, "attempt": activation,
+                  "terminal": "terminal-8"}
+        name = "failover-0123456789"
+        for backend, profile in (("gpu", "q8"), ("npu", "quality")):
+            attempt = {"id": activation, "project": "hos", "local_holder": "local-qwen4", "generation": 8, "state": "reserved",
+                       "profile": profile, "backend": backend, "launch_name": name}
+            with self.subTest(backend=backend), patch.dict(os.environ, env, clear=True), \
+                 patch.object(hos, "host_env", return_value={"HOS_GPU_QUANTIZATION": "q8"}), \
+                 patch.object(hos, "git", return_value=self.tmp.name), \
+                 patch.object(hos.sys.stdout, "isatty", return_value=True) as synthetic_status, \
+                 patch.object(hos, "verify_scoped_opencode") as preflight, \
+                 patch.object(hos.sp, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(attempt))) as controller:
+                seen = self.run_agent(role="local-supervisor", name=name, backend=backend)
+            synthetic_status.assert_not_called()
+            controller.assert_called_once()
+            self.assertEqual(controller.call_args.args[0][2:], ["--project", "hos", "activation-status", "--attempt", activation])
+            launch_env = seen["kw"]["env"]
+            self.assertEqual(launch_env["HOS_MCP_LOCAL_SUPERVISOR"], "1")
+            self.assertEqual(seen["agents"]["supervisor"], {**holder, "profile": profile})
+            cfg = json.loads(launch_env["OPENCODE_CONFIG_CONTENT"])
+            self.assertEqual(cfg["default_agent"], "hos-local-supervisor")
+            self.assertEqual(cfg["agents"]["hos-local-supervisor"]["steps"], 300)
+            preflight.assert_called_once()
+            self.assertEqual(set(cfg["mcp"]["servers"]), {"hos-handover"})
+            if backend == "gpu":
+                model = cfg["providers"]["hos-gpu"]["models"]["worker"]
+                self.assertEqual(model["body"]["reasoning_effort"], "xhigh")
+                self.assertEqual(model["limit"]["output"], 32768)
+
+    def test_local_supervisor_rejects_unmanaged_launch_before_gateway(self):
+        args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role="local-supervisor", name="failover-test",
+                                  npu_profile=None, opencode=None)
+        with patch.dict(os.environ, {}, clear=True), patch.object(hos, "host_env", return_value={}), \
+             patch.object(hos, "ensure_gateway") as gateway, patch.object(hos.sp, "Popen") as launch:
+            with self.assertRaisesRegex(ValueError, "explicit project"):
+                hos.agent(args)
+        gateway.assert_not_called()
+        launch.assert_not_called()
+
+    def test_explicit_supervisor_policy_is_checked_before_agent_slot(self):
+        activation = "0123456789abcdef0123456789abcdef"
+        env = {"HOS_SUPERVISOR_PROJECT": "hos", "HOS_SUPERVISOR_ID": "local-qwen4", "HOS_SUPERVISOR_GEN": "8",
+               "HOS_SUPERVISOR_ACTIVATION_ID": activation, "HC_TERMINAL_ID": "terminal-8",
+               "HOS_SUPERVISOR_POLICY": "local-first"}
+        args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role="local-supervisor", name="failover-test",
+                                  npu_profile=None, opencode=None)
+        attempt = {"id": activation, "project": "hos", "local_holder": "local-qwen4", "generation": 8,
+                   "state": "reserved", "profile": "q8", "backend": "gpu", "launch_name": args.name}
+        with patch.dict(os.environ, env, clear=True), patch.object(hos, "git", return_value=self.tmp.name):
+            denial = SimpleNamespace(returncode=0, stdout=json.dumps(dict(policy="cloud-only", quota_activation=False)))
+            with patch.object(hos.sp, "run", return_value=denial) as controller:
+                with self.assertRaisesRegex(RuntimeError, "policy does not permit"):
+                    hos.local_supervisor_reservation(args, "gpu", "q8", args.name, Path(self.tmp.name))
+            self.assertEqual(controller.call_args.args[0][2:], ["--project", "hos", "policy"])
+            allowed = SimpleNamespace(returncode=0, stdout=json.dumps(dict(policy="local-first", quota_activation=True)))
+            found = SimpleNamespace(returncode=0, stdout=json.dumps(attempt))
+            with patch.object(hos.sp, "run", side_effect=[allowed, found]) as controller:
+                pin = hos.local_supervisor_reservation(args, "gpu", "q8", args.name, Path(self.tmp.name))
+            self.assertEqual(pin["attempt"], activation)
+            self.assertEqual([call.args[0][4] for call in controller.call_args_list], ["policy", "activation-status"])
+
+    def test_proactive_local_bootstrap_checks_checkout_and_policy_before_start(self):
+        activation = "0123456789abcdef0123456789abcdef"
+        env = {"HOS_SUPERVISOR_PROJECT": "hos", "HOS_SUPERVISOR_ID": "local-qwen4", "HOS_SUPERVISOR_GEN": "1",
+               "HOS_SUPERVISOR_ACTIVATION_ID": activation, "HC_TERMINAL_ID": "t7", "HOS_SUPERVISOR_POLICY": "local-only"}
+        args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role="local-supervisor", name="failover-test",
+                                  npu_profile=None, opencode=None)
+        path, revision = Path(self.tmp.name), "a" * 40
+        attempt = {"id": activation, "project": "hos", "local_holder": "local-qwen4", "generation": 1,
+                   "state": "reserved", "profile": "q8", "backend": "gpu", "launch_name": args.name,
+                   "trigger": "bootstrap", "worktree": str(path), "revision": revision}
+        policy = SimpleNamespace(returncode=0, stdout=json.dumps({"policy": "local-only", "local_bootstrap": True}))
+        reply = SimpleNamespace(returncode=0, stdout=json.dumps(attempt))
+        for head in (revision, "b" * 40):
+            with self.subTest(head=head), patch.dict(os.environ, env, clear=True), \
+                 patch.object(hos.sp, "run", side_effect=[policy, reply]), \
+                 patch.object(hos, "git", side_effect=[str(path), head]):
+                if head == revision:
+                    self.assertEqual(hos.local_supervisor_reservation(args, "gpu", "q8", args.name, path)["attempt"], activation)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "approved checkout and Git HEAD"):
+                        hos.local_supervisor_reservation(args, "gpu", "q8", args.name, path)
+
+    def test_local_supervisor_rejects_wrong_reservation(self):
+        activation = "0123456789abcdef0123456789abcdef"
+        env = {"HOS_SUPERVISOR_AUTO_FAILOVER": "1", "HOS_SUPERVISOR_PROJECT": "hos",
+               "HOS_SUPERVISOR_ID": "local-qwen4", "HOS_SUPERVISOR_GEN": "8",
+               "HOS_SUPERVISOR_ACTIVATION_ID": activation, "HC_TERMINAL_ID": "terminal-8"}
+        args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role="local-supervisor", name="failover-test",
+                                  npu_profile=None, opencode=None)
+        attempt = {"id": activation, "project": "hos", "local_holder": "local-qwen4", "generation": 8, "state": "reserved",
+                   "backend": "gpu", "profile": "q8", "launch_name": "failover-test"}
+        for mismatch in ({"project": "other"}, {"local_holder": "another"}, {"generation": 7}, {"generation": "8"},
+                         {"backend": "npu"}, {"profile": "q4"}, {"state": "active"}, {"launch_name": "other"},
+                         {"id": "f" * 32}):
+            response = SimpleNamespace(returncode=0, stdout=json.dumps({**attempt, **mismatch}))
+            with self.subTest(mismatch=mismatch), patch.dict(os.environ, env, clear=True), \
+                 patch.object(hos,"host_env", return_value={"HOS_GPU_QUANTIZATION": "q8"}), \
+                 patch.object(hos, "git", return_value=self.tmp.name), patch.object(hos.sp, "run", return_value=response), \
+                 patch.object(hos, "ensure_gateway") as gateway:
+                with self.assertRaisesRegex(RuntimeError, "does not match"):
+                    hos.agent(args)
+                gateway.assert_not_called()
+
+    def test_local_supervisor_never_gets_shell_pr_tools_or_lower_gpu_effort(self):
+        role = "local-supervisor"
+        with patch.object(hos, "gpu_pr_rules") as pr_rules:
+            cfg = hos.local_opencode_config("gpu", role, "hos-gpu/worker", env={"HOS_GH_READ_REPOS": "owner/repo"})
+        pr_rules.assert_not_called()
+        rules = cfg["agents"]["hos-" + role]["permissions"]
+        self.assertEqual({rule["action"] for rule in rules if rule["effect"] == "allow"}, {"read", "glob", "grep"})
+        with self.assertRaisesRegex(ValueError, "requires xhigh"):
+            hos.gpu_reasoning(role, "high")
+        with patch.object(hos, "load_base_agent", return_value={}):
+            with self.assertRaisesRegex(RuntimeError, "read-only local-supervisor profile"):
+                hos.local_opencode_config("npu", role, "hos-npu/quality", env={})
 
     def test_second_agent_in_same_directory_refused(self):
         import contextlib

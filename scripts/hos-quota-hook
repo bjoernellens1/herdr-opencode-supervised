@@ -1,132 +1,385 @@
 #!/usr/bin/env python3
-"""Quota-exhaustion hook adapter (F3): translate one agent hook/snapshot JSON document (stdin)
-into `hos-supervisor signal` calls. Hooks must never block the agent: this ALWAYS exits 0 and
-prints nothing, even on garbage input or store errors. State is honoured via the inherited
-HOS_SUPERVISOR_STATE_DIR; the sibling hos-supervisor is invoked with sys.executable.
-"""
+"""Translate trusted Claude hook or Codex app-server quota events into HOS signals."""
+
+import hashlib
 import json
+import math
 import os
+import re
+import selectors
 import subprocess
 import sys
 import time
 
-TIMEOUT = 30
+TIMEOUT = 1.0
+CONNECT_TIMEOUT = 5.0
+MAX_REFRESH_READS = 2
+MAX_INPUT = 256 * 1024
+EVENT_ID = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
+CLAUDE_ERRORS = {
+    "rate_limit", "authentication_failed", "oauth_org_not_allowed", "account_on_hold",
+    "billing_error", "invalid_request", "model_not_found", "server_error", "max_output_tokens",
+    "cloud_credential_error", "unknown",
+}
+CODEX_REACHED_TYPES = {
+    "rate_limit_reached", "workspace_owner_credits_depleted", "workspace_member_credits_depleted",
+    "workspace_owner_usage_limit_reached", "workspace_member_usage_limit_reached",
+}
+WINDOW_KEYS = ("primary", "secondary")
 
 
 def supervisor_path():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "hos-supervisor")
 
 
-def run_supervisor(*args):
-    """Best effort: never raises, never prints (output stays captured)."""
+def diagnostic(source, operation, reason):
+    # Client stderr can be logged externally. Keep all payload and child output out of it.
+    print(f"hos-quota-hook: {source} {operation} {reason}", file=sys.stderr)
+
+
+def run_supervisor(source, operation, *args):
     try:
-        subprocess.run([sys.executable, supervisor_path(), *args], stdin=subprocess.DEVNULL,
-                       capture_output=True, timeout=TIMEOUT)
-    except Exception:
-        pass
-
-
-def signal(source, kind, dedupe=None, detail=None):
-    args = ["signal", "--source", str(source), "--kind", kind]
-    if dedupe is not None:
-        args += ["--dedupe", str(dedupe)]
-    if detail is not None:
-        args += ["--detail", json.dumps(detail)]
-    run_supervisor(*args)
-
-
-def quota_status(source):
-    """Current quota status for a source ("exhausted"/"ok"/"unknown"); None when unreadable."""
-    try:
-        res = subprocess.run([sys.executable, supervisor_path(), "quota-status", "--source", source],
-                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
-        return json.loads(res.stdout).get("status")
-    except Exception:
+        res = subprocess.run([sys.executable, supervisor_path(), operation, "--source", source, *args],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        diagnostic(source, operation, "timed out")
         return None
+    except (OSError, UnicodeError):
+        diagnostic(source, operation, "could not read supervisor output")
+        return None
+    if res.returncode:
+        diagnostic(source, operation, f"failed (exit {res.returncode})")
+        return None
+    try:
+        result = json.loads(res.stdout)
+    except ValueError:
+        result = None
+    if not isinstance(result, dict):
+        diagnostic(source, operation, "returned invalid JSON")
+        return None
+    return result
 
 
-def _text(value, limit=500):
-    return ("" if value is None else str(value))[:limit]
+def signal(source, kind, dedupe, detail, expected=None):
+    args = ["--kind", kind, "--dedupe", dedupe, "--detail", json.dumps(detail)]
+    if expected is not None:
+        args += ["--expect-exhausted", str(expected)]
+    run_supervisor(source, "signal", *args)
 
 
-def _minute():
-    return int(time.time() / 60)
+def exhaustion(source):
+    current = run_supervisor(source, "quota-status", "--include-signal")
+    if current and current.get("status") == "exhausted":
+        sid = current.get("signal_id")
+        if type(sid) is int and sid > 0 and isinstance(current.get("detail"), dict):
+            return sid, current["detail"]
+    return None, {}
+
+
+def event_id(value):
+    return value if isinstance(value, str) and EVENT_ID.fullmatch(value) else None
 
 
 def handle_claude(payload):
-    """Claude Code hook payload (one JSON document on stdin)."""
-    if not isinstance(payload, dict):
-        return
     event = payload.get("hook_event_name")
-    session = _text(payload.get("session_id"), 100)
+    session = event_id(payload.get("session_id"))
+    if session is None:
+        return
     if event == "StopFailure":
         error = payload.get("error")
-        detail = {"error": _text(error), "session_id": session,
-                  "error_details": _text(payload.get("error_details"))}
-        if error in ("rate_limit", "billing_error"):
-            signal("claude", "quota_exhausted", dedupe=f"{session}|{error}", detail=detail)
-        else:
-            signal("claude", "api_error", dedupe=f"{session}|{error}", detail=detail)
-    elif event in ("Stop", "SessionStart"):
-        if quota_status("claude") == "exhausted":
-            signal("claude", "quota_recovered", dedupe=f"{session}|{event}|{_minute()}")
-    elif event == "Notification":
-        ntype = _text(payload.get("notification_type"), 200)
-        if ntype.startswith("quota_auto_resume"):
-            signal("claude", "quota_exhausted", dedupe=f"{session}|{ntype}",
-                   detail={"notification_type": ntype, "session_id": session})
-    # unknown events: ignore
+        if isinstance(error, str) and error in CLAUDE_ERRORS:
+            kind = "quota_exhausted" if error in {"rate_limit", "billing_error"} else "api_error"
+            signal("claude", kind, f"{session}|{error}", {"error": error, "session_id": session})
+    elif event == "Stop":
+        message = payload.get("last_assistant_message")
+        if payload.get("stop_hook_active") is not False or not isinstance(message, str) or not message.strip():
+            return
+        expected, detail = exhaustion("claude")
+        if expected is not None and detail.get("session_id") == session:
+            signal("claude", "quota_recovered", f"ok|{expected}", {"session_id": session}, expected)
 
 
-def _to_float(value):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+def number(value):
+    if isinstance(value, bool):
         return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
 
 
-def handle_codex(payload):
-    """Codex rate-limit snapshot (app-server `account/rateLimits/read` result), with or without
-    the "rateLimits" wrapper. Missing/odd fields (strings, nulls) are tolerated."""
+def positive_integer(value):
+    parsed = number(value)
+    return int(parsed) if parsed and parsed.is_integer() and parsed <= 2**53 - 1 else None
+
+
+def codex_snapshot(payload):
+    # The reader must correlate methodless JSON-RPC responses to account/rateLimits/read.
+    notification = "method" in payload
+    if notification:
+        if payload["method"] != "account/rateLimits/updated" or "id" in payload:
+            return None
+        payload = payload.get("params")
+    elif "result" in payload:
+        if type(payload.get("id")) not in (int, str) or "error" in payload:
+            return None
+        payload = payload["result"]
     if not isinstance(payload, dict):
-        return
-    snap = payload.get("rateLimits")
-    if not isinstance(snap, dict):
-        snap = payload
-    windows = [(name, win) for name, win in snap.items() if isinstance(win, dict)]
-    exhausted = [(name, win) for name, win in windows if (_to_float(win.get("usedPercent")) or 0) >= 100]
-    reached = snap.get("rateLimitReachedType")
-    is_exhausted = bool(exhausted) or bool(reached)
-    if not is_exhausted:
-        if quota_status("codex") == "exhausted":
-            signal("codex", "quota_recovered", dedupe=f"ok|{_minute()}")
-        return
-    earliest = None  # (parsed resetsAt, original value) among exhausted windows
-    for _, win in exhausted:
-        raw = win.get("resetsAt")
-        parsed = _to_float(raw)
-        if parsed is not None and (earliest is None or parsed < earliest[0]):
-            earliest = (parsed, raw)
-    dedupe = str(earliest[1]) if earliest is not None else "reached"
-    signal("codex", "quota_exhausted", dedupe=dedupe)
+        return None
+    if "rateLimitsByLimitId" in payload and payload["rateLimitsByLimitId"] is not None:
+        buckets = payload["rateLimitsByLimitId"]
+        if not isinstance(buckets, dict):
+            return None
+        snapshot = buckets.get("codex")
+    else:
+        snapshot = payload.get("rateLimits", payload)
+    if isinstance(snapshot, dict):
+        limit_id = snapshot.get("limitId")
+        if limit_id == "codex" or (limit_id is None and not notification):
+            return snapshot
+    return None
 
+
+def codex_windows_match(windows, previous, *, partial=False):
+    if not isinstance(previous, dict):
+        return False
+    for key, old in previous.items():
+        if not isinstance(old, dict):
+            return False
+        if key not in windows:
+            if partial:
+                continue
+            return False
+        current = windows[key]
+        previous_reset = positive_integer(old.get("resetsAt"))
+        previous_duration = positive_integer(old.get("windowDurationMins"))
+        if previous_reset is not None and current["resetsAt"] < previous_reset:
+            return False
+        duration = current["windowDurationMins"]
+        if previous_duration is not None and duration != previous_duration and not (partial and duration is None):
+            return False
+    return True
+
+
+def handle_codex(payload, *, rolling=False, refresh=None):
+    snap = codex_snapshot(payload)
+    if snap is None:
+        return
+    result = payload.get("result")
+    ordinary_allowed = result.get("ordinaryUsageAllowed") if isinstance(result, dict) else None
+    if refresh is not None and ordinary_allowed is not True:
+        return
+    reached = snap.get("rateLimitReachedType")
+    reached_known = isinstance(reached, str) and reached in CODEX_REACHED_TYPES
+    windows = {}
+    exhausted = {}
+    for key in WINDOW_KEYS:
+        win = snap.get(key)
+        used = number(win.get("usedPercent")) if isinstance(win, dict) else None
+        if used is not None:
+            window = {"resetsAt": positive_integer(win.get("resetsAt")),
+                      "windowDurationMins": positive_integer(win.get("windowDurationMins"))}
+            windows[key] = window
+            if used >= 100:
+                exhausted[key] = window
+    if exhausted or reached_known:
+        if refresh is not None:
+            return  # the refresh can only confirm recovery of the episode that requested it
+        resets = [win["resetsAt"] for win in exhausted.values() if win["resetsAt"] is not None]
+        evidence = {"windows": windows, "exhausted": sorted(exhausted), "reached": reached if reached_known else None}
+        # Preserve retries of an identical observation while retaining new window
+        # evidence, even when two exhaustion snapshots share an earliest reset.
+        signature = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()[:16]
+        signal("codex", "quota_exhausted", f"{min(resets) if resets else 'reached'}|{signature}", evidence)
+        return
+
+    if (reached is not None or
+            (snap.get("spendControlReached") is not None and snap["spendControlReached"] is not False) or
+            not windows or any(snap.get(key) is not None and key not in windows for key in WINDOW_KEYS) or
+            any(window["resetsAt"] is None for window in windows.values())):
+        return
+    # A rolling notification can omit account and window fields. It can request a
+    # fresh read, but its nullable fields do not authorize handback.
+    if rolling:
+        expected, detail = exhaustion("codex")
+        previous = detail.get("windows", {})
+        if expected is not None and codex_windows_match(windows, previous, partial=True):
+            return expected, previous, windows
+        return
+    if "rateLimitReachedType" not in snap or any(key not in snap for key in WINDOW_KEYS):
+        return
+    if isinstance(result, dict) and "ordinaryUsageAllowed" in result and ordinary_allowed is not True:
+        return
+    if refresh is None:
+        expected, detail = exhaustion("codex")
+        previous = detail.get("windows", {})
+    else:
+        expected, previous, hinted = refresh
+        if not codex_windows_match(windows, hinted):
+            return
+    if expected is not None and codex_windows_match(windows, previous):
+        signal("codex", "quota_recovered", f"ok|{expected}", {}, expected)
+
+
+def json_object(raw):
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def handle_json(raw, handler):
+    payload = json_object(raw)
+    if payload is not None:
+        handler(payload)
+
+
+def watch_codex_connection(process):
+    """Read the account snapshot and updates from one already-running local app server."""
+    def send(message):
+        process.stdin.write(json.dumps(message).encode() + b"\n")
+        process.stdin.flush()
+
+    send({"id": 0, "method": "initialize",
+          "params": {"clientInfo": {"name": "hos_quota_hook", "version": "1"}}})
+    pending = 0
+    saw_update = False
+    deadline = time.monotonic() + CONNECT_TIMEOUT
+    next_id = 2
+    refresh = queued = last_hint = None
+    attempted_episode, attempted_windows = None, []
+    buffer = bytearray()
+    discard = False
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while True:
+            if pending is None and queued is not None:
+                episode, _, windows = queued
+                if attempted_episode != episode:
+                    attempted_episode, attempted_windows = episode, []
+                if (windows not in attempted_windows and len(attempted_windows) < MAX_REFRESH_READS
+                        and exhaustion("codex")[0] == episode):
+                    attempted_windows.append(windows)
+                    pending, refresh = next_id, queued
+                    next_id += 1
+                    send({"id": pending, "method": "account/rateLimits/read"})
+                    deadline = time.monotonic() + CONNECT_TIMEOUT
+                queued = None
+            wait = None if pending is None else max(0, deadline - time.monotonic())
+            if wait == 0 or not selector.select(wait):
+                if pending is not None and pending >= 2:
+                    diagnostic("codex", "watch", "timed out waiting for quota refresh")
+                    pending = refresh = None
+                    continue
+                diagnostic("codex", "watch", "timed out waiting for app-server")
+                return 1
+            chunk = process.stdout.read1(8192)
+            if not chunk:
+                diagnostic("codex", "watch", "app-server connection closed")
+                return 1
+            for index, part in enumerate(chunk.split(b"\n")):
+                if index:
+                    event = None if discard else json_object(buffer)
+                    buffer.clear()
+                    discard = False
+                    if event is not None:
+                        if pending is not None and type(event.get("id")) is int and event["id"] == pending:
+                            failed = "method" in event or "error" in event or not isinstance(event.get("result"), dict)
+                            if pending >= 2:
+                                if failed:
+                                    diagnostic("codex", "watch", "quota refresh failed")
+                                elif refresh is not None:
+                                    handle_codex(event, refresh=refresh)
+                                pending = refresh = None
+                            elif failed:
+                                diagnostic("codex", "watch", "app-server request failed")
+                                return 1
+                            elif pending == 0:
+                                send({"method": "initialized"})
+                                send({"id": 1, "method": "account/rateLimits/read"})
+                                pending = 1
+                                deadline = time.monotonic() + CONNECT_TIMEOUT
+                            else:
+                                # An update delivered during the initial read may
+                                # be newer than that response's snapshot.
+                                if not saw_update:
+                                    handle_codex(event)
+                                pending = None
+                        elif pending != 0 and event.get("method") == "account/rateLimits/updated":
+                            if codex_snapshot(event) is not None:
+                                saw_update = True
+                                hint = handle_codex(event, rolling=True)
+                                same_episode = hint is not None and last_hint is not None and hint[0] == last_hint[0]
+                                stale = same_episode and not codex_windows_match(hint[2], last_hint[2], partial=True)
+                                if not stale:
+                                    if same_episode:
+                                        # Keep the reset and any known duration of a window omitted by a later hint.
+                                        windows = last_hint[2] | hint[2]
+                                        for key in last_hint[2].keys() & hint[2].keys():
+                                            if windows[key]["windowDurationMins"] is None:
+                                                windows[key] = dict(windows[key], windowDurationMins=last_hint[2][key]["windowDurationMins"])
+                                        hint = (*hint[:2], windows)
+                                    queued = hint
+                                    if hint is not None:
+                                        last_hint = hint
+                                    if hint != refresh:
+                                        refresh = None
+                if not discard:
+                    if len(buffer) + len(part) > MAX_INPUT:
+                        buffer.clear()
+                        discard = True
+                    else:
+                        buffer.extend(part)
+
+
+def watch_codex():
+    # The proxy attaches to Codex's trusted local control socket. It does not
+    # create a daemon, authenticate, open a thread, or send an agent turn.
+    try:
+        process = subprocess.Popen(["codex", "app-server", "proxy"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        diagnostic("codex", "watch", "could not start app-server proxy")
+        return 1
+    try:
+        return watch_codex_connection(process)
+    except (OSError, ValueError):
+        diagnostic("codex", "watch", "app-server transport failed")
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=TIMEOUT)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        process.stdin.close()
+        process.stdout.close()
 
 def main(argv):
-    mode = argv[1] if len(argv) > 1 else None
+    args = argv[1:]
+    if args == ["codex", "--watch"]:
+        return watch_codex()
     try:
-        raw = sys.stdin.read()
-        payload = json.loads(raw) if raw.strip() else None
-    except Exception:
-        payload = None
-    if payload is None:
-        return 0
-    try:
-        if mode == "claude":
-            handle_claude(payload)
-        elif mode == "codex":
-            handle_codex(payload)
-    except Exception:
-        pass  # hooks must never block the agent
+        if args == ["codex", "--stream"]:
+            for line in iter(lambda: sys.stdin.readline(MAX_INPUT + 1), ""):
+                if len(line) > MAX_INPUT:
+                    while line and not line.endswith("\n"):
+                        line = sys.stdin.readline(MAX_INPUT + 1)
+                    continue
+                handle_json(line, handle_codex)
+        elif args in (["claude"], ["codex"]):
+            raw = sys.stdin.read(MAX_INPUT + 1)
+            if len(raw) <= MAX_INPUT:
+                handle_json(raw, handle_claude if args[0] == "claude" else handle_codex)
+    except (OSError, UnicodeError):
+        pass
     return 0
 
 

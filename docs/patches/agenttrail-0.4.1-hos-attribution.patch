@@ -1,0 +1,327 @@
+diff --git a/bin/agenttrail.mjs b/bin/agenttrail.mjs
+index 229fe0f..51c1550 100644
+--- a/bin/agenttrail.mjs
++++ b/bin/agenttrail.mjs
+@@ -10,6 +10,7 @@ import os from 'node:os'
+ import crypto from 'node:crypto'
+ import { applyTaskEffect, claudeTaskEffect, clean, taskList } from './lib/tasks.mjs'
+ import { hasMapRelay, repointRelays } from './lib/hooks.mjs'
++import { attachHosBinding, readHosBindings, taskId, withoutHosBindings } from './lib/hos-attribution.mjs'
+ import { ClaudeLogReader, SUBAGENT_TOOL, subagentName, toolDetail as describeTool } from './lib/claude.mjs'
+ import { CodexLogReader } from './lib/codex.mjs'
+ import { panelFeed } from './lib/panel.mjs'
+@@ -36,6 +37,8 @@ let hooksOnly = false
+ let assumeYes = false
+ let removeFlag = false
+ let printFlag = false
++let hosExporter = null
++const hosTasks = new Set()
+ for (let i = 0; i < argv.length; i++) {
+   const a = argv[i]
+   if (a === 'init') cmd = 'init'
+@@ -49,8 +52,15 @@ for (let i = 0; i < argv.length; i++) {
+   else if (a === '--remove') removeFlag = true
+   else if (a === '--print') printFlag = true
+   else if (a === '--hooks-only') hooksOnly = true
++  else if (a === '--hos-exporter') hosExporter = argv[++i] || ''
++  else if (a === '--hos-task') hosTasks.add(argv[++i])
+   else repo = path.resolve(a)
+ }
++if ((hosExporter !== null || hosTasks.size) && (!hosExporter || !path.isAbsolute(hosExporter)
++    || !hosTasks.size || hosTasks.size > 8 || [...hosTasks].some(id => !id || !taskId.test(id)))) {
++  console.error('HOS attribution requires an absolute --hos-exporter path and 1–8 --hos-task IDs')
++  process.exit(2)
++}
+ const planPath = path.join(repo, 'PLAN.md')
+ const atDir = path.join(repo, '.agenttrail')
+ // Logs record the resolved path; a repo reached through a symlink must still match.
+@@ -189,6 +199,7 @@ function parsePlan(text) {
+ const session = { id: Math.random().toString(36).slice(2, 10), project: path.basename(repo), startedAt: new Date().toISOString() }
+ let planText = safeRead(planPath)
+ let parsed = parsePlan(planText)
++let hosBindings = new Map()
+ const inferring = () => planText.length === 0 // no plan: the map is built from git history
+ const SCAN_FORMAT = 1 // raise when a saved scan's shape changes: an older one is dropped, not read
+ let gitScan = null // what git-scan.mjs last read, plus { print, scannedAt, splitAt }
+@@ -649,6 +660,11 @@ function readPlan() {
+   const was = inferring()
+   planText = safeRead(planPath)
+   parsed = parsePlan(planText)
++  if (hosExporter) {
++    hosBindings = new Map()
++    worldCache = { at: 0, data: null }
++    refreshHosBindings()
++  }
+   planMtime = statMtime(planPath)
+   if (inferring()) { useGit(); if (!gitScan) scanGit() }
+   else { if (was) dropGit(); rebuildMatchers() }
+@@ -708,7 +724,7 @@ function model({ lite = false } = {}) {
+   return {
+     boards, port,
+     runs: liveRuns(),
+-    session, plan: parsed.nodes.map(n => n.level === 'component' ? { ...n, touchedAt: compTouched[n.id] || null, recent: compRecent[n.id] || [], filesList: compFilesFor(n.id) } : n), tree,
++    session, plan: parsed.nodes.map(n => n.level === 'component' ? { ...n, touchedAt: compTouched[n.id] || null, recent: compRecent[n.id] || [], filesList: compFilesFor(n.id) } : attachHosBinding(n, hosBindings)), tree,
+     planTitle: parsed.title,
+     hasPlan: planText.length > 0, treeTruncated,
+     activity, recentActivity, planMtime, handoffs, hotFiles: hotFiles(), cycles,
+@@ -835,7 +851,7 @@ async function worldModel() {
+     if (b.self) { out.push(liteModel()); return }
+     try {
+       const r = await fetch(`http://127.0.0.1:${b.port}/board-lite`, { signal: AbortSignal.timeout(500) })
+-      out.push(await r.json())
++      out.push(withoutHosBindings(await r.json()))
+     } catch {}
+   }))
+   out.sort((a, b) => a.port - b.port)
+@@ -1074,8 +1090,20 @@ function startLogs() {
+   pollLogs()
+   setInterval(pollLogs, 2000).unref()
+ }
++async function refreshHosBindings() {
++  const current = parsed.nodes
++  const bindings = await readHosBindings(hosExporter, repoRoots.at(-1), [...hosTasks], current)
++  if (current !== parsed.nodes || JSON.stringify([...hosBindings]) === JSON.stringify([...bindings])) return
++  hosBindings = bindings
++  worldCache = { at: 0, data: null }
++  broadcast()
++}
+ function onListen() {
+   publishActionToken()
++  if (hosExporter) {
++    refreshHosBindings()
++    setInterval(refreshHosBindings, 15000).unref()
++  }
+   // A log is read once, and worktrees decide which logs are ours: with no plan they come first.
+   if (firstGitScan) Promise.race([firstGitScan, new Promise(r => setTimeout(r, 3000))]).then(startLogs)
+   else startLogs()
+diff --git a/bin/lib/hos-attribution.mjs b/bin/lib/hos-attribution.mjs
+new file mode 100644
+index 0000000..f448906
+--- /dev/null
++++ b/bin/lib/hos-attribution.mjs
+@@ -0,0 +1,45 @@
++import { execFile } from 'node:child_process'
++import { promisify } from 'node:util'
++
++const execute = promisify(execFile)
++export const taskId = /^[a-z0-9][a-z0-9-]{0,127}$/
++const assignmentName = /^[a-z0-9][a-z0-9_-]{0,31}$/
++const sessionId = /^ses_[a-zA-Z0-9]{1,124}$/
++
++async function loadBinding(executable, repo, task) {
++  try {
++    const { stdout } = await execute(executable, ['--repo', repo, '--task', task.id], {
++      cwd: repo, timeout: 1500, maxBuffer: 1024,
++    })
++    const row = JSON.parse(stdout)
++    if (row?.task_id !== task.id || row.assignment !== task.by || row.agent !== 'opencode'
++        || typeof row.session_id !== 'string' || !sessionId.test(row.session_id)) return null
++    return [task.id, { assignment: row.assignment, id: row.session_id }]
++  } catch {
++    return null
++  }
++}
++
++export async function readHosBindings(executable, repo, selected, nodes) {
++  const bindings = await Promise.all(selected.map(id => {
++    const owners = nodes.filter(node => node.id === id)
++    const task = owners[0]
++    if (owners.length !== 1 || task.level !== 'task' || !assignmentName.test(task.by)) return null
++    return loadBinding(executable, repo, task)
++  }))
++  return new Map(bindings.filter(Boolean))
++}
++
++export function attachHosBinding(node, bindings) {
++  const binding = bindings.get(node.id)
++  return node.level === 'task' && binding?.assignment === node.by ? { ...node, hosSession: binding } : node
++}
++
++export function withoutHosBindings(board) {
++  if (!Array.isArray(board?.plan)) return board
++  return { ...board, plan: board.plan.map(node => {
++    if (!node?.hosSession) return node
++    const { hosSession, ...rest } = node
++    return rest
++  }) }
++}
+diff --git a/herdr/agenttrail/mods/agenttrail/feed.js b/herdr/agenttrail/mods/agenttrail/feed.js
+index a7b65a4..b27ed2b 100644
+--- a/herdr/agenttrail/mods/agenttrail/feed.js
++++ b/herdr/agenttrail/mods/agenttrail/feed.js
+@@ -57,9 +57,14 @@ const tool = (t) => ({ name: text(t.name), detail: text(t.detail), at: count(t.a
+
+ function cleanNode(n) {
+   const id = safeId(n.id);
++  const binding = n.hosSession;
++  const hosSession = isObj(binding) && binding.assignment === n.by && typeof binding.assignment === "string"
++    && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(binding.assignment)
++    && typeof binding.id === "string" && /^ses_[a-zA-Z0-9]{1,124}$/.test(binding.id)
++    ? { id: binding.id, assignment: text(binding.assignment) } : null;
+   return {
+     ...n, id, level: text(n.level), parent: safeId(n.parent) || null, title: text(n.title) || id, status: text(n.status) || "pending",
+-    tech: text(n.tech), needs: ids(n.needs), links: ids(n.links), by: text(n.by) || null, src: text(n.src),
++    tech: text(n.tech), needs: ids(n.needs), links: ids(n.links), by: text(n.by) || null, src: text(n.src), hosSession,
+     kind: typeof n.kind === "string" ? n.kind : undefined, col: Number.isInteger(n.col) && n.col >= 0 && n.col < 1000 ? n.col : null,
+     touchedAt: time(n.touchedAt), recent: list(n.recent).map(touch).filter((a) => a.file),
+     derived: Boolean(n.derived), commits: list(n.commits).map((c) => ({ s: text(c.s), at: count(c.at), landed: Boolean(c.landed) })),
+diff --git a/herdr/agenttrail/mods/agenttrail/graph.js b/herdr/agenttrail/mods/agenttrail/graph.js
+index 9f72d8b..2dc13c3 100644
+--- a/herdr/agenttrail/mods/agenttrail/graph.js
++++ b/herdr/agenttrail/mods/agenttrail/graph.js
+@@ -21,6 +21,7 @@ export function taskDetails(b, task, ago) {
+   const compActive = b.plan.some((x) => x.parent === task.parent && x.status === "active");
+   const live = Boolean(comp && (comp.recent ?? []).length && (task.status === "active" || task.status === "blocked" || (task.status === "done" && !compActive)));
+   const rows = live ? comp.recent.slice(0, 4).map((a) => ({ label: a.file + (a.n > 1 ? ` ×${a.n}` : ""), meta: ago(a.at) })) : [];
++  if (task.hosSession) rows.push({ label: `OpenCode ${task.hosSession.id}`, meta: "HOS" });
+   if (task.tech) rows.push({ label: task.tech, meta: "" });
+   if (!rows.length) rows.push({ label: "No activity recorded yet", meta: "" });
+   return { rows, live };
+diff --git a/public/index.html b/public/index.html
+index 6a803ff..83ce124 100644
+--- a/public/index.html
++++ b/public/index.html
+@@ -372,6 +372,7 @@ function graphTaskMarker(task,index){if(task.status==='done')return`<span class=
+ function graphTaskDetails(task){const comp=M.plan.find(x=>x.id===task.parent),compActive=M.plan.some(x=>x.parent===task.parent&&x.status==='active')
+   const live=!!(comp&&(comp.recent||[]).length&&(task.status==='active'||task.status==='blocked'||(task.status==='done'&&!compActive)))
+   const rows=live?comp.recent.slice(0,4).map(a=>({label:a.file+(a.n>1?` ×${a.n}`:''),meta:ago(a.at)})):[]
++  if(task.hosSession)rows.push({label:`OpenCode ${task.hosSession.id}`,meta:'HOS'})
+   if(task.tech)rows.push({label:task.tech,meta:''})
+   if(!rows.length)rows.push({label:'No activity recorded yet',meta:''})
+   return{rows,live,comp}}
+diff --git a/test/helpers.mjs b/test/helpers.mjs
+index 3a82934..08766cf 100644
+--- a/test/helpers.mjs
++++ b/test/helpers.mjs
+@@ -39,8 +39,8 @@ export async function freePortBase() {
+ }
+
+ const running = new Set()
+-export async function startMap({ repo, home, base, port = base, env = {} }) {
+-  const child = spawn(process.execPath, [BIN, repo, '--no-open'], {
++export async function startMap({ repo, home, base, port = base, env = {}, args = [] }) {
++  const child = spawn(process.execPath, [BIN, repo, '--no-open', ...args], {
+     env: cleanEnv(home, { AGENTTRAIL_PORT_BASE: String(base), AGENTTRAIL_PORT: String(port), ...env }),
+     stdio: ['ignore', 'pipe', 'pipe'],
+   })
+diff --git a/test/hos-attribution.test.mjs b/test/hos-attribution.test.mjs
+new file mode 100644
+index 0000000..12104e3
+--- /dev/null
++++ b/test/hos-attribution.test.mjs
+@@ -0,0 +1,115 @@
++import assert from 'node:assert/strict'
++import { execFileSync } from 'node:child_process'
++import fs from 'node:fs'
++import path from 'node:path'
++import { after, before, test } from 'node:test'
++import { cleanBoard } from '../herdr/agenttrail/mods/agenttrail/feed.js'
++import { taskDetails } from '../herdr/agenttrail/mods/agenttrail/graph.js'
++import { freePortBase, startMap, stopAll, tempWorld, until } from './helpers.mjs'
++
++const plan = [
++  '## Component {#component}',
++  '- [~] Review the scoped change {#review-hos}',
++  '  by: check-hos',
++  '- [ ] Check a second task {#other-task}',
++  '  by: other-worker',
++  '- [ ] Missing recorded session {#missing-session}',
++  '  by: pending-worker',
++  '- [ ] Ambiguous task {#duplicate}',
++  '  by: check-hos',
++  '- [ ] Ambiguous duplicate {#duplicate}',
++  '  by: check-hos',
++].join('\n')
++let world, foreign, map, sibling
++const task = (board, id = 'review-hos') => board.plan.find(n => n.id === id)
++
++before(async () => {
++  world = tempWorld(plan)
++  foreign = tempWorld(plan)
++  const executable = path.join(world.root, 'hos-exporter')
++  fs.writeFileSync(executable, `#!/usr/bin/env node
++const [repoFlag, repo, taskFlag, id] = process.argv.slice(2)
++if (repoFlag !== '--repo' || repo !== process.env.FIXTURE_REPO || taskFlag !== '--task') process.exit(2)
++const assignments = {'review-hos': 'check-hos', 'other-task': 'wrong-worker', 'duplicate': 'check-hos'}
++if (!assignments[id]) process.exit(2)
++console.log(JSON.stringify({task_id: id, assignment: assignments[id], agent: 'opencode', session_id: 'ses_fixture1',
++                            unapproved: 'PRIVATE EXTRA METADATA'}))
++`, { mode: 0o700 })
++  const base = await freePortBase()
++  const args = ['--hos-exporter', executable, '--hos-task', 'review-hos', '--hos-task', 'other-task',
++                '--hos-task', 'missing-session', '--hos-task', 'duplicate']
++  const env = { FIXTURE_REPO: world.repo }
++  map = await startMap({ repo: world.repo, home: world.home, base, args, env })
++  sibling = await startMap({ repo: foreign.repo, home: foreign.home, base, port: base + 1, args, env })
++})
++after(async () => { await stopAll(); world?.cleanup(); foreign?.cleanup() })
++
++test('verified OpenCode attribution is presented on the native task details', async () => {
++  const board = await until(async () => {
++    const data = JSON.parse((await map.get('/board-lite')).body)
++    return task(data)?.hosSession && data
++  }, 'HOS attribution')
++  assert.deepEqual(task(board).hosSession, { assignment: 'check-hos', id: 'ses_fixture1' })
++  assert.ok(!JSON.stringify(board).includes('PRIVATE EXTRA METADATA'))
++  assert.equal(task(board, 'other-task').hosSession, undefined)
++  assert.equal(task(board, 'missing-session').hosSession, undefined)
++  assert.equal(task(board, 'duplicate').hosSession, undefined)
++  const clean = cleanBoard(board)
++  assert.deepEqual(taskDetails(clean, task(clean), () => '').rows,
++                   [{ label: 'OpenCode ses_fixture1', meta: 'HOS' }])
++})
++
++test('generic hooks cannot supply task attribution and Claude runs retain their behavior', async () => {
++  await map.post('/hook', { cwd: world.repo, session_id: 'claude-1', agent: 'claude',
++                           hook_event_name: 'SessionStart', source: 'startup' })
++  await map.post('/hook', { cwd: world.repo, session_id: 'ses_untrusted', agent: 'opencode',
++                           hook_event_name: 'SessionStart', task_id: 'review-hos',
++                           hosSession: { assignment: 'check-hos', id: 'ses_untrusted' } })
++  const board = await map.model()
++  assert.equal(board.runs.find(run => run.id === 'claude-1').provider, 'claude')
++  assert.equal(task(board).hosSession.id, 'ses_fixture1')
++  assert.equal(board.runs.find(run => run.id === 'ses_untrusted').hosSession, undefined)
++})
++
++test('another projects board and its world view do not expose the HOS binding', async () => {
++  assert.equal(task(await sibling.model()).hosSession, undefined)
++  const peer = await until(async () => {
++    const response = JSON.parse((await sibling.get('/world')).body)
++    return response.find(board => board.port === map.port)
++  }, 'peer board')
++  assert.equal(task(peer).hosSession, undefined)
++})
++
++test('changing the plan owner withdraws the binding', async () => {
++  fs.writeFileSync(path.join(world.repo, 'PLAN.md'), plan.replace('by: check-hos', 'by: different-worker'))
++  const row = await until(async () => {
++    const current = task(await map.model())
++    return current?.by === 'different-worker' && current
++  }, 'changed plan owner')
++  assert.equal(row.hosSession, undefined)
++})
++
++test('real HOS exporter proves a linked-worktree session', { skip: !process.env.HOS_TEST_REAL_EXPORTER }, async () => {
++  const project = tempWorld(plan)
++  let board
++  try {
++    const git = (...args) => execFileSync('git', ['-C', project.repo, ...args])
++    git('init', '-q')
++    git('-c', 'user.name=HOS Fixture', '-c', 'user.email=fixture@example.invalid',
++        'commit', '-q', '--allow-empty', '-m', 'fixture')
++    const worktree = path.join(project.root, 'worker')
++    git('worktree', 'add', '-q', '--detach', worktree)
++    const assignments = path.join(project.home, '.local', 'state', 'hos', 'assignments')
++    fs.mkdirSync(assignments, { recursive: true })
++    fs.writeFileSync(path.join(assignments, 'check-hos.json'), JSON.stringify({
++      name: 'check-hos', session: 'ses_realexporter1', worktree,
++    }))
++    board = await startMap({ repo: project.repo, home: project.home, base: await freePortBase(),
++                            args: ['--hos-exporter', process.env.HOS_TEST_REAL_EXPORTER, '--hos-task', 'review-hos'] })
++    const binding = await until(async () => task(await board.model())?.hosSession, 'HOS exporter binding')
++    assert.deepEqual(binding, { assignment: 'check-hos', id: 'ses_realexporter1' })
++  } finally {
++    await board?.stop()
++    project.cleanup()
++  }
++})

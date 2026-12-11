@@ -1,17 +1,29 @@
-import os, stat, subprocess, tempfile, unittest
+import json, os, stat, subprocess, tempfile, unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "hos-install"
+IDLE_STATUS = """gpu: server inactive, lease free, assignments: -
+npu: server inactive, lease free, assignments: -
+admission lease: free
+gpu lease: free
+npu lease: free
+gpu inactive listening: False
+npu inactive listening: False
+"""
+FREE_LANES = {"gpu": "free", "npu": "free"}
+IDLE_AGENTS = {"assignments": [], "leases": FREE_LANES, "agent_slots": FREE_LANES, "terminals": []}
 
 
 class InstallRoundTrip(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        self.tmp = Path(tempdir.name)
         t = self.tmp
         self.bin = t / "fakebin"; self.bin.mkdir()
         (self.bin / "systemctl").write_text("#!/bin/sh\nexit 0\n")
         self.hos = self.bin / "hos"
-        self.hos.write_text('#!/bin/sh\necho \'{"assignments": []}\'\n')
+        self.set_runtime()
         for p in (self.bin / "systemctl", self.hos):
             p.chmod(0o755)
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
@@ -34,11 +46,22 @@ class InstallRoundTrip(unittest.TestCase):
     def run_cmd(self, *a, env=None):
         return subprocess.run([str(SCRIPT), *a], env=env or self.env, capture_output=True, text=True)
 
+    def set_runtime(self, agents=IDLE_AGENTS, status=IDLE_STATUS):
+        self.hos.write_text(
+            "#!/bin/sh\n"
+            "case \"$1\" in\n"
+            "agents) cat <<'JSON'\n"
+            f"{json.dumps(agents)}\nJSON\n;;\n"
+            "status) cat <<'STATUS'\n"
+            f"{status.rstrip()}\nSTATUS\n;;\n"
+            "esac\n"
+        )
+
     def make_full_repo(self, name):
         repo = self.tmp / name
         for d in ("scripts", "systemd", "tests", "context"):
             (repo / d).mkdir(parents=True)
-        for n in "hos hos-supervisor hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval".split():
+        for n in "hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval".split():
             (repo / "scripts" / n).write_text("#!/bin/sh\necho NEW\n")
         (repo / "scripts" / "opencode-wrapper.sh").write_text("#!/bin/sh\necho NEW\n")
         (repo / "context" / "extensions.json").write_text('{"ext": "repo"}')
@@ -76,7 +99,7 @@ class InstallRoundTrip(unittest.TestCase):
 
     def test_refuses_when_agent_active(self):
         self.run_cmd("backup", "--repo", str(self.repo))
-        self.hos.write_text('#!/bin/sh\necho \'{"assignments": [{"state": "running"}]}\'\n')
+        self.set_runtime({**IDLE_AGENTS, "assignments": [{"state": "running", "holds_lease": False}]})
         r = self.run_cmd("rollback")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("active agent", r.stderr)
@@ -120,11 +143,104 @@ class InstallRoundTrip(unittest.TestCase):
         r = self.run_cmd("rollback"); self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.tmp / "lib" / "hos").read_text(), "old-hos\n")
 
+    def test_roundtrip_restores_regular_alias_without_following_current_link(self):
+        repo = self.make_full_repo("aliasrepo")
+        lib = self.tmp / "lib" / "hos"
+        bindir = self.tmp / "bin"
+        bin_hos = bindir / "hos"
+        bin_hos.write_text("original alias content\n")
+        bin_hos.chmod(0o751)
+        (bindir / "hos-context").symlink_to("dangling-context")
+        result = self.run_cmd("activate", "--repo", str(repo))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(bin_hos.readlink(), lib)
+        result = self.run_cmd("rollback")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(bin_hos.is_symlink())
+        self.assertEqual(bin_hos.read_text(), "original alias content\n")
+        self.assertEqual(stat.S_IMODE(bin_hos.stat().st_mode), 0o751)
+        self.assertEqual(lib.read_text(), "old-hos\n")
+        self.assertEqual((bindir / "hos-context").readlink(), Path("dangling-context"))
+
+    def test_invalid_backup_keeps_installed_files_untouched(self):
+        lib = self.tmp / "lib" / "hos"
+        (self.tmp / "bin" / "hos-context").symlink_to("old-context")
+        for case in ("missing file", "mode", "digest", "missing link", "wrong link", "missing row"):
+            with self.subTest(case=case):
+                backup = self.tmp / case
+                lib.write_text("old-hos\n")
+                result = self.run_cmd("backup", "--repo", str(self.repo), "--backup", str(backup))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lib.write_text("new-hos\n")
+                saved_link = backup / "bin" / "hos-context"
+                saved_file = backup / "lib" / "hos"
+                if case == "missing file":
+                    saved_file.unlink()
+                elif case == "mode":
+                    saved_file.chmod(0o751)
+                elif case == "digest":
+                    saved_file.write_text("damaged\n")
+                elif case in ("missing link", "wrong link"):
+                    saved_link.unlink()
+                    if case == "wrong link":
+                        saved_link.symlink_to("another-context")
+                else:
+                    manifest = backup / "manifest.txt"
+                    manifest.write_text("".join(
+                        line for line in manifest.read_text().splitlines(keepends=True)
+                        if "\tbin/hos-context\t" not in line
+                    ))
+                result = self.run_cmd("rollback", "--backup", str(backup))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("inventory verification failed", result.stderr)
+                self.assertEqual(lib.read_text(), "new-hos\n")
+
+    def test_legacy_manifest_rolls_back_but_cannot_cover_new_activation_targets(self):
+        repo = self.make_full_repo("legacyrepo")
+        backup = self.tmp / "legacy"
+        self.assertEqual(self.run_cmd("backup", "--repo", str(repo), "--backup", str(backup)).returncode, 0)
+        manifest = backup / "manifest.txt"
+        manifest.write_text("".join(
+            line for line in manifest.read_text().splitlines(keepends=True)
+            if not line.startswith(("# inventory:", "# inventory-sha256:")) and "hos-activate\t" not in line
+        ))
+        result = self.run_cmd("activate", "--repo", str(repo), "--backup", str(backup))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing activation target: lib/hos-activate", result.stderr)
+        lib = self.tmp / "lib" / "hos"
+        self.assertEqual(lib.read_text(), "old-hos\n")
+        lib.write_text("new-hos\n")
+        result = self.run_cmd("rollback", "--backup", str(backup))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(lib.read_text(), "old-hos\n")
+
+    def test_idle_preflight_requires_complete_unambiguous_evidence(self):
+        repo = self.make_full_repo("idleeprepo")
+        cases = (
+            ({}, IDLE_STATUS),
+            ({**IDLE_AGENTS, "assignments": {}}, IDLE_STATUS),
+            ({**IDLE_AGENTS, "assignments": [{"state": "done", "holds_lease": "false"}]}, IDLE_STATUS),
+            ({**IDLE_AGENTS, "agent_slots": {"gpu": "held", "npu": "free"}}, IDLE_STATUS),
+            (IDLE_AGENTS, "status unavailable"),
+            (IDLE_AGENTS, IDLE_STATUS.replace("gpu inactive listening: False", "gpu inactive listening: True")),
+            (IDLE_AGENTS, IDLE_STATUS.replace("gpu: server inactive", "gpu: server deactivating")),
+            (IDLE_AGENTS, IDLE_STATUS + "admission lease: held\n"),
+            (IDLE_AGENTS, IDLE_STATUS.replace("assignments: -", "assignments: -, shared: worker")),
+        )
+        for agents, status in cases:
+            with self.subTest(agents=agents, status=status):
+                self.set_runtime(agents, status)
+                result = self.run_cmd("activate", "--repo", str(repo))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("refusing", result.stderr)
+                self.assertEqual((self.tmp / "lib" / "hos").read_text(), "old-hos\n")
+                self.assertFalse((self.tmp / "state" / "repair-backups").exists())
+
     def test_activate_installs_context_scripts_data_and_bin_links(self):
         repo = self.make_full_repo("ctxrepo")
         r = self.run_cmd("activate", "--repo", str(repo)); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         lib, bindir = self.tmp / "lib", self.tmp / "bin"
-        for n in ("hos-context", "hos-context-eval"):
+        for n in ("hos-activate", "hos-context", "hos-context-eval"):
             self.assertTrue((lib / n).is_file(), n)
             self.assertTrue(os.access(lib / n, os.X_OK), n)
             self.assertTrue(os.path.islink(bindir / n), n)
@@ -132,7 +248,8 @@ class InstallRoundTrip(unittest.TestCase):
         self.assertEqual((lib / "context" / "extensions.json").read_text(), '{"ext": "repo"}')
         self.assertEqual((lib / "context" / "claude-mem.json").read_text(), '{"mem": "repo"}')
         m = next((self.tmp / "state" / "repair-backups").iterdir()) / "manifest.txt"
-        for rel in ("lib/hos-context\t", "lib/hos-context-eval\t", "bin/hos-context\t", "bin/hos-context-eval\t",
+        for rel in ("lib/hos-activate\t", "bin/hos-activate\t", "lib/hos-context\t", "lib/hos-context-eval\t",
+                    "bin/hos-context\t", "bin/hos-context-eval\t",
                     "context/extensions.json\t", "context/claude-mem.json\t"):
             self.assertIn(rel, m.read_text(), rel)
 

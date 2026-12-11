@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "initial_trials": [
+    {"profile": "light", "role": "light-editor"},
+    {"profile": "balanced", "role": "triage"},
+    {"profile": "fast", "role": "documenter"},
+    {"profile": "quality", "role": "explorer"}
+  ],
+  "tasks": {
+    "light-editor": {
+      "prompt": "Change only the existing batch_limit in policy.txt from 17 to 18. Preserve its other line and trailing newline. Return JSON with file and effective_limit.",
+      "answer": {"file": "policy.txt", "effective_limit": 18},
+      "expected_edit": {"path": "policy.txt", "text": "batch_limit=18\nmarker=ALPHA-CONTEXT-72\n"},
+      "continuation_key": "MICA-27"
+    },
+    "triage": {
+      "prompt": "Find the final ERROR in build.log. Return JSON with its one-based line number as line, run_id, and severity. Leave files unchanged.",
+      "answer": {"line": 5001, "run_id": "FIXTURE-R42", "severity": "ERROR"},
+      "continuation_key": "FIR-82"
+    },
+    "documenter": {
+      "prompt": "Read src/router.py and replace only the line 'Pending boundary documentation.' in README.md with a sentence explaining the boundary. Use exactly 'The limit is inclusive.' if the code admits equality. Return JSON with file and inclusive. Leave source files unchanged.",
+      "answer": {"file": "README.md", "inclusive": true},
+      "expected_edit": {"path": "README.md", "text": "# Routing fixture\n\nThe limit is inclusive.\n"},
+      "continuation_key": "SLATE-64"
+    },
+    "explorer": {
+      "prompt": "Trace the call from src/runner.py to the function defined in src/router.py. Return JSON with name and call_site and definition as path:line strings. Leave files unchanged.",
+      "answer": {"name": "admit", "call_site": "src/runner.py:4", "definition": "src/router.py:1"},
+      "continuation_key": "CEDAR-51"
+    }
+  }
+}

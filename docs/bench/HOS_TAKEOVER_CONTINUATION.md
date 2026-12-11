@@ -1,0 +1,136 @@
+# Native first-turn handover qualification
+
+Run the disposable composition with the actual installed Herdr and OpenCode V2
+binaries. The fixture creates a private Herdr socket, HOS and OpenCode state,
+loopback network, and synthetic repository. Bubblewrap keeps accelerator device
+nodes out of the fixture. The cloud holder saves an approved read-only check at
+generation 1 before the synthetic quota-exhaustion event. The real HOS launcher
+must activate the local holder at generation 2 and fence the former holder.
+
+```bash
+python3 tests/fixtures/private_hos_continuation.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+Herdr dispatches one idle-gated generic instruction as native turn 0. No
+checkpoint contents are included in terminal input. In the first model turn,
+the scripted provider must see only checkout inspection tools and the single
+`hos-handover_hos_handover` tool. It requests `verify=true`, checks that native
+OpenCode sends the exact verified MCP result back into the same turn, and then
+returns the active task's acceptance marker. The fixture checks the marker in
+the native terminal and records its hash. Stale generations, foreign terminals
+and projects, conflicting artifacts, and caller-supplied artifact roots fail
+closed. Herdr, HOS and OpenCode are real in this fixture. The provider response is
+scripted and carries no evidence of local model quality.
+
+The runtime role overlay registers a dedicated read-only MCP process. The
+adapter checks current generation and native activation, requires the root
+recorded in the terminal's launch arguments and the matching Git revision, and
+pins artifact verification to that checkout. The `verify=true` call needs the
+checkpoint's plan and artifact hashes to match. It repeats checkout and ownership
+checks before returning. The separate tool registration preserves the existing
+scope and approval paths for delegation.
+
+## Reserved Q8 model-participation benchmark
+
+Exercise the complete relay without touching an accelerator using the explicit
+CPU mode. Native activation, turn 0, the MCP read, and the reply all pass through
+the actual Herdr and OpenCode processes. This mode scripts the two upstream SSE
+responses and does not connect to Gufo.
+
+```bash
+python3 tests/fixtures/private_hos_q8_continuation.py --cpu-only \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+To qualify real model participation, use the already-owned, verified Q8/MTP
+text-only 256K one-slot managed Gufo invocation from an approved GPU qualification
+window. Run the command from the same foreground context that still holds both
+accelerator and experiment leases. Use its existing absolute `HOS_HOST_ENV`
+setting and actual invocation ID. A new `hos experiment` would drain the currently
+owned candidate. If the owner is a Python qualification fixture, pass the same
+inherited descriptors with `pass_fds=budget["lease_fds"](hos)` using the existing
+prefix-budget helper. Let the original owner perform service cleanup.
+
+```bash
+# Run inside the approved existing managed service owner's reserved command.
+invocation=$(systemctl --user show --value --property=InvocationID hos-gpu.service)
+python3 tests/fixtures/private_hos_q8_continuation.py \
+  --invocation "$invocation" --hc "$(command -v hc)" \
+  --opencode /absolute/path/to/real/opencode > /private/path/q8-takeover-result.json
+```
+
+The private native composition remains in Bubblewrap with private HOME, Herdr
+socket, and local activation fixtures. It has no accelerator nodes or host
+network. One private filesystem Unix socket bridges exactly the two approved
+primary Chat Completion requests to `127.0.0.1:18080`. It checks the fixed prompt,
+read-only tool set, text-only payload, and the sealed checkpoint's arrival in the
+second request. It checks the live managed invocation, launch profile, Gufo build,
+Q8 properties, and memory floor before and after each request. Upstream must select
+only the verified handover tool first and return the checkpoint's exact task
+acceptance reply second. The optional title stays local to the fixture. The
+relay makes no request retries and publishes only sealed evidence and hashes.
+`relay_requests` lists accepted upstream replies. `relay_attempts` retains both
+accepted and refused stages, including the failing phase and a fixed error code.
+A terminal response records the native finish reason and usage when supplied,
+frame and tool-call counts, visible and reasoning character counts, reply shape,
+and whether the marker appeared in the visible reply or only in reasoning.
+`exact_visible_receipt` and `extra_visible_text` distinguish the required reply
+from a reply that embeds it in additional text. Refusals still exit nonzero and
+write the JSON report. Neither the response body, model text, tool arguments,
+checkpoint, nor child stderr is included in these diagnostics.
+
+This path measures real model behavior after private native activation. The
+private readiness endpoint is synthetic and requests go to the reserved native
+Gufo endpoint through the relay. The separate production gateway-admission gate
+uses the following managed follow-up. Neither a CPU-only pass nor a relayed Q8
+pass closes that gateway gate.
+
+## Real managed Q8 follow-up
+
+Run this only in a dedicated benchmark window with the qualified Q8 HOS gateway
+profile already selected. Use a disposable project key and linked checkout, a
+private Herdr socket, and private HOME, OpenCode XDG paths and supervisor state.
+Retain the host's real `XDG_RUNTIME_DIR` for the gateway and accelerator leases.
+Use the actual OpenCode executable via the private PATH so the usual wrapper
+cannot redirect it to the regular OpenCode state. The native
+activation needs a free lane, so release any separate `hos experiment`
+reservation before activation. The managed gateway acquires the HOS GPU lease
+when the first request arrives. Keep the synthetic plan and approval artifact
+under the active checkout and pin their exact hashes and Git HEAD in a handover
+object using the same schema as the fixture.
+
+```bash
+# Set private to a fresh scratch directory and provide absolute paths for
+# real_opencode, real_hc and the approved qualified_host_env.
+export HOME="$private/home" HC_SOCKET="$private/herdr.sock"
+export HOS_HC="$real_hc" HOS_HOST_ENV="$qualified_host_env"
+export HOS_SUPERVISOR_STATE_DIR="$private/supervisor"
+export XDG_CONFIG_HOME="$private/config" XDG_DATA_HOME="$private/data"
+export XDG_STATE_HOME="$private/state" XDG_CACHE_HOME="$private/cache"
+mkdir -p "$HOME" "$private/bin" "$XDG_CONFIG_HOME/opencode" \
+  "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+cp config/opencode.json "$XDG_CONFIG_HOME/opencode/opencode.json"
+ln -s "$real_opencode" "$private/bin/opencode"
+export PATH="$private/bin:$PATH"
+export HOS_SUPERVISOR_POLICY=auto-failover
+"$real_hc" server start --json
+scripts/hos-supervisor --project "$project" init --holder codex:takeover-bench
+scripts/hos-supervisor --project "$project" handover-save --holder codex:takeover-bench \
+  --generation 1 --expect-sequence 0 < "$checkpoint"
+scripts/hos-supervisor --project "$project" signal --source codex --kind quota_exhausted \
+  --dedupe takeover-bench-first-turn
+scripts/hos-activate --project "$project" launch --source codex --cloud-holder codex:takeover-bench \
+  --generation 1 --local-holder takeover-bench-local --worktree "$checkout" > "$activation_receipt"
+terminal=$(jq -er 'select(.state == "active" and .generation == 2) | .terminal' "$activation_receipt")
+"$real_hc" send --json --if idle -- "$terminal" \
+  "Continue the approved work from the verified HOS checkpoint. Call the HOS handover tool with verify=true. Perform only the active task's read-only acceptance check and return its result."
+```
+
+Verify the selected managed Q8 model and request, first-turn receipt, the actual
+verified MCP call and acceptance marker in the new native OpenCode session,
+and fencing of generation 1. Check that the deferred task stayed untouched.
+Keep transcript and artifact material private and record only the evidence needed
+to score the trial. Close the private terminal and core after the turn and verify
+that the HOS agent slot and managed gateway lease release normally. The real
+Q8 continuation gate stays open until those checks pass on the host.

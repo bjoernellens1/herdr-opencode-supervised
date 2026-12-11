@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -13,6 +14,7 @@ import shutil
 import signal
 import socket
 import statistics
+import stat
 import subprocess as sp
 import sys
 import threading
@@ -27,6 +29,12 @@ LOGS = HOME / ".local/state/hos/jobs"
 ASSIGNMENTS = HOME / ".local/state/hos/assignments"
 METRICS = HOME / ".local/state/hos/metrics.jsonl"
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor")
+LOCAL_SUPERVISOR_ROLE = "local-supervisor"
+HANDOVER_MCP_SERVER = "hos-handover"
+HANDOVER_MCP_ACTION = f"{HANDOVER_MCP_SERVER}_hos_handover"
+SCOPED_MCP_SERVER = "hos-scope"
+SCOPED_MCP_ACTIONS = tuple(f"{SCOPED_MCP_SERVER}_{tool}"
+                           for tool in ("hos_spawn", "hos_send", "hos_cancel", "hos_rebind"))
 NPU_ROLES = {"explorer", "triage", "documenter", "light-editor"}
 PORTS = {"gpu": 18080, "npu": 18081}
 MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
@@ -50,8 +58,19 @@ GPU_CONTEXT_PROFILES = {
     524288: (48.0, 16384, 32000, 900000, 12),
     1048576: (64.0, 32768, 48000, 1200000, 24),
 }
+# Initial Q8 planning estimates include weights, full-context state, and runtime overhead.
+# Additional sessions reserve separate full-context state. Qualify against host measurements
+# before promotion. HOS_GPU_FOOTPRINT_GIB can raise the estimate for this host.
+GPU_Q8_BASE_GIB = {131072: 60.0, 262144: 66.0, 524288: 74.0, 1048576: 90.0}
+GPU_SESSION_EXTRA_GIB = {131072: 4.0, 262144: 8.0, 524288: 16.0, 1048576: 32.0}
+GPU_DRAFT_EXTRA_GIB = 2.0
+GPU_VISION_GIB_PER_SLOT = 4.0  # Initial allowance for projector weights and image encoding scratch.
+GPU_QUANTIZATIONS = ("q4", "q8")
+GPU_THINK_MODES = ("auto", "on", "off")
+GPU_SPECULATIVE_MODES = ("mtp", "off", "dflash2")
+GPU_MAX_SESSIONS = 8
 GPU_STEPS = {"implementer": 200, "tester": 160, "reviewer": 160, "explorer": 100,
-             "triage": 80, "documenter": 80, "light-editor": 60}
+             "triage": 80, "documenter": 80, "light-editor": 60, LOCAL_SUPERVISOR_ROLE: 300}
 # Role-specific GPU reasoning defaults: (effort, output_tokens)
 GPU_REASONING = {
     "implementer": ("medium", 16384),
@@ -61,6 +80,7 @@ GPU_REASONING = {
     "triage": ("xhigh", 32768),
     "documenter": ("medium", 16384),
     "light-editor": ("off", 8192),
+    LOCAL_SUPERVISOR_ROLE: ("xhigh", 32768),
 }
 VALID_EFFORTS = ("off", "low", "medium", "high", "xhigh")
 # HOS effort name -> value Gufo accepts in Chat Completions `reasoning_effort` (Gufo 0.41 server docs:
@@ -189,8 +209,9 @@ def run_child(argv, cwd=None, timeout=None, stdout=None, env=None, fds=(), stdin
             child.wait()
         raise
 
-def git(root, *args):
-    return sp.check_output(["git", "-C", str(root), *args], text=True, timeout=30).strip()
+def git(root, *args, clean_env=False):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")} if clean_env else None
+    return sp.check_output(["git", "-C", str(root), *args], env=env, text=True, timeout=30).strip()
 
 def make_worktree(repo, task, ref="HEAD"):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,62}", task):
@@ -217,12 +238,19 @@ def share_mode():
         return raw
     raise ValueError("HOS_SHARE must be 1 (all), gpu or npu")
 
-def require_shared_server(backend, profile):
-    """Shared mode never touches the server lifecycle; fail early and clearly when its owner has not started it."""
+def require_shared_owner(backend):
+    """Require a running, leased backend that is not reserved for an experiment."""
+    if preempt_requested(backend):
+        raise Busy(f"{backend} reserved for an experiment")
+    if lease_status(backend) != "held":
+        raise RuntimeError(f"HOS_SHARE: no current lease holder for {backend}")
     state = ctl("show", "-p", "ActiveState", "--value", unit(backend)).stdout.strip()
     if state != "active" or not port_open(backend):
         raise RuntimeError(f"HOS_SHARE: {unit(backend)} is not running (ActiveState={state}); a shared worker reuses "
                            "the running server — start it first (hos chat, or a lease-holding worker)")
+
+def require_shared_server(backend, profile):
+    require_shared_owner(backend)
     ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
 
 def worker_locks(stack, backend, role):
@@ -239,35 +267,49 @@ def worker_locks(stack, backend, role):
         for choice in choices:
             if choice == "npu" and role not in NPU_ROLES:
                 raise ValueError("Role not eligible for NPU")
+            if preempt_requested(choice):
+                continue
             with contextlib.ExitStack() as attempt:
                 try:
                     fds = acquire(attempt, [choice, "agent-" + choice])  # one local agent/worker per accelerator; GPU and NPU run side by side
                 except Busy:
                     continue
+                if preempt_requested(choice):
+                    continue
                 stack.enter_context(attempt.pop_all())
                 return choice, fds
         raise Busy("accelerators reserved; retry or choose a permitted role")
 
-def shared_registry():
-    """Live shared workers on this host: STATE/shared-<identity>.json records. Entries whose process is
-    gone (pid reuse guarded) are unlinked opportunistically, so a crashed shared worker cannot wedge a lane."""
+def _shared_registry():
+    """Read and prune registry entries while holding the shared-registry lock."""
     entries = []
     for path in sorted(STATE.glob("shared-*.json")):
         try:
             rec = json.loads(path.read_text())
-        except (OSError, ValueError):
-            rec = None
-        if isinstance(rec, dict) and holder_alive(rec):
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Cannot read shared worker record {path.name}") from exc
+        if (not isinstance(rec, dict) or type(rec.get("pid")) is not int or rec["pid"] <= 0
+                or not isinstance(rec.get("start"), str) or rec.get("backend") not in ("gpu", "npu")
+                or rec.get("name") != path.name[len("shared-"):-len(".json")]):
+            raise RuntimeError(f"Malformed shared worker record {path.name}")
+        if holder_alive(rec):
             entries.append(rec)
         else:
             path.unlink(missing_ok=True)
     return entries
 
+def shared_registry():
+    with contextlib.ExitStack() as stack:
+        acquire(stack, ["shared-registry"], wait=True)
+        return _shared_registry()
+
 def shared_active(backend):
-    return any(rec.get("backend") == backend for rec in shared_registry())
+    return any(rec["backend"] == backend for rec in shared_registry())
 
 def shared_names(backend):
-    return [rec["name"] for rec in shared_registry() if rec.get("backend") == backend]
+    return [rec["name"] for rec in shared_registry() if rec["backend"] == backend]
 
 def guard_exclusive_start(backend):
     """Refuse to stop/unload a server that shared workers are actively reusing."""
@@ -276,29 +318,66 @@ def guard_exclusive_start(backend):
         raise RuntimeError(f"shared workers active on {backend}: {', '.join(names)}; exclusive start refused")
 
 def shared_unregister(identity):
-    (STATE / f"shared-{identity}.json").unlink(missing_ok=True)
+    with contextlib.ExitStack() as stack:
+        acquire(stack, ["shared-registry"], wait=True)
+        (STATE / f"shared-{identity}.json").unlink(missing_ok=True)
+
+def shared_session_gib(env):
+    raw = env.get("HOS_SHARE_SESSION_GIB") or os.environ.get("HOS_SHARE_SESSION_GIB") or 2
+    try:
+        budget = float(raw)
+    except (TypeError, ValueError):
+        budget = -1
+    if not math.isfinite(budget) or budget < 0:
+        raise ValueError("HOS_SHARE_SESSION_GIB must be a nonnegative finite number")
+    return budget
+
+def shared_reservation_gib(entries, env):
+    """Sum the remaining host headroom reserved for live shared workers across both lanes."""
+    total = 0.0
+    for rec in entries:
+        budget = rec["reservation_gib"] if "reservation_gib" in rec else shared_session_gib(env)
+        if type(budget) not in (int, float) or not math.isfinite(budget) or budget < 0:
+            raise RuntimeError(f"Invalid memory reservation for shared worker {rec['name']}")
+        total += budget
+    return total
 
 def shared_attach(backend, args, model):
-    """Join the running {backend} server as a shared worker: reserve session memory, route through the
-    gateway (it passthroughs to the owner while the lease is held), then register. Last step registers,
-    so a refused admission or a gateway failure leaves no stale entry."""
+    """Reserve shared-session headroom and publish the registration as one operation."""
     env = host_env()
-    session_gib = float(env.get("HOS_SHARE_SESSION_GIB") or os.environ.get("HOS_SHARE_SESSION_GIB") or 2)
-    floor = mem_floor_gib(env)
-    free = mem_available_gib()
-    if free - session_gib < floor:
-        raise RuntimeError(f"Memory admission refused for shared session on {backend}: MemAvailable {free:.1f} GiB "
-                           f"- session {session_gib:.1f} GiB < floor {floor:.1f} GiB "
-                           "(HOS_SHARE_SESSION_GIB in host.env)")
-    ensure_gateway(backend)
+    session_gib, floor = shared_session_gib(env), mem_floor_gib(env)
     identity = getattr(args, "name", None) or (Path(args.log).stem if getattr(args, "log", None)
                                                else uuid.uuid4().hex[:12])
-    rec = {"name": identity, "backend": backend, "pid": os.getpid(), "start": proc_start(os.getpid()),
-           "model": model, "created": time.time()}
-    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = STATE / f"shared-{identity}.json.tmp"
-    tmp.write_text(json.dumps(rec))
-    os.replace(tmp, STATE / f"shared-{identity}.json")
+    if not re.fullmatch(r"[a-zA-Z0-9._-]{1,120}", identity):
+        raise ValueError("Invalid shared worker name")
+    with contextlib.ExitStack() as stack:
+        # Match the order of lane admission and model startup. Shared workers hold neither
+        # of these locks during inference, and never take the accelerator's own lease.
+        acquire(stack, ["admission", "model-start", "shared-registry"])
+        entries = _shared_registry()
+        if any(rec["name"] == identity for rec in entries):
+            raise Busy(f"shared worker {identity} is already registered")
+        reserved = shared_reservation_gib(entries, env)
+        free = mem_available_gib()
+        if free - reserved - session_gib < floor:
+            raise RuntimeError(f"Memory admission refused for shared session on {backend}: MemAvailable {free:.1f} GiB "
+                               f"- shared reservations {reserved:.1f} GiB - session {session_gib:.1f} GiB "
+                               f"< floor {floor:.1f} GiB (HOS_SHARE_SESSION_GIB in host.env)")
+        require_shared_owner(backend)
+        ensure_gateway(backend)
+        require_shared_owner(backend)
+        start = proc_start(os.getpid())
+        if start is None:
+            raise RuntimeError("Cannot establish shared worker process identity")
+        rec = {"name": identity, "backend": backend, "pid": os.getpid(), "start": start,
+               "model": model, "created": time.time(), "reservation_gib": session_gib}
+        path = STATE / f"shared-{identity}.json"
+        tmp = path.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(json.dumps(rec))
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
     return identity
 
 def mem_available_gib():
@@ -308,7 +387,10 @@ def mem_available_gib():
     raise RuntimeError("MemAvailable missing from /proc/meminfo")
 
 def mem_floor_gib(env):
-    return float(env.get("HOS_MEM_FLOOR_GIB") or DEFAULT_MEM_FLOOR_GIB)
+    floor = float(env.get("HOS_MEM_FLOOR_GIB") or DEFAULT_MEM_FLOOR_GIB)
+    if not math.isfinite(floor) or floor < 0:
+        raise ValueError("HOS_MEM_FLOOR_GIB must be a nonnegative finite number")
+    return floor
 
 def gpu_context(env):
     raw = env.get("HOS_GPU_CONTEXT") or "131072"
@@ -316,12 +398,107 @@ def gpu_context(env):
         raise ValueError("HOS_GPU_CONTEXT must be 131072, 262144, 524288 or 1048576")
     return int(raw)
 
+def gpu_quantization(env):
+    """Explicit quantization identity; q4 stays the default so existing hosts are unchanged."""
+    raw = env.get("HOS_GPU_QUANTIZATION") or "q4"
+    if raw not in GPU_QUANTIZATIONS:
+        raise ValueError("HOS_GPU_QUANTIZATION must be q4 or q8")
+    return raw
+
+def gpu_sessions(env):
+    """Server session slots (gufo --sessions); default 1 until multi-session admission is tested."""
+    raw = env.get("HOS_GPU_SESSIONS") or "1"
+    if not re.fullmatch(r"[0-9]{1,2}", raw) or not 1 <= int(raw) <= GPU_MAX_SESSIONS:
+        raise ValueError(f"HOS_GPU_SESSIONS must be 1..{GPU_MAX_SESSIONS}")
+    return int(raw)
+
+def gpu_think(env):
+    """Server thinking mode (gufo --think). auto retains the per-request role reasoning_effort."""
+    raw = env.get("HOS_GPU_THINK") or "auto"
+    if raw not in GPU_THINK_MODES:
+        raise ValueError("HOS_GPU_THINK must be auto, on or off")
+    return raw
+
+def gpu_stall_timeout_ms(env):
+    raw = env.get("HOS_GPU_STALL_TIMEOUT_MS") or "0"
+    if re.fullmatch(r"[0-9]{1,10}", raw):
+        value = int(raw)
+        if value == 0 or 60000 <= value <= 2147483647:
+            return value
+    raise ValueError("HOS_GPU_STALL_TIMEOUT_MS must be 0 (off) or an integer from 60000 to 2147483647")
+
+def gpu_speculative(env):
+    raw = env.get("GUFO_SPECULATIVE") or "mtp"
+    if raw not in GPU_SPECULATIVE_MODES:
+        raise ValueError("GUFO_SPECULATIVE must be mtp, off or dflash2")
+    return raw
+
+def gpu_vision(env):
+    raw = env.get("HOS_GPU_VISION") or "0"
+    if raw not in ("0", "1"):
+        raise ValueError("HOS_GPU_VISION must be 0 or 1")
+    if raw == "1" and gpu_quantization(env) != "q8":
+        raise ValueError("HOS_GPU_VISION=1 requires HOS_GPU_QUANTIZATION=q8")
+    return raw == "1"
+
+def gpu_vision_projector(env):
+    if not gpu_vision(env):
+        return None
+    relative = Path(env.get("GUFO_MMPROJ_REL") or "")
+    if relative.is_absolute() or ".." in relative.parts or relative.name != "mmproj-BF16.gguf":
+        raise ValueError("GUFO_MMPROJ_REL must name mmproj-BF16.gguf relative to GUFO_MODEL_DIR")
+    root = model_roots(env)[0]["gufo"].resolve()
+    try:
+        projector = (root / relative).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("GUFO_MMPROJ_REL refers to a missing or unreadable Vision projector") from exc
+    if not projector.is_relative_to(root) or not projector.is_file() or not os.access(projector, os.R_OK):
+        raise ValueError("GUFO_MMPROJ_REL must refer to a readable Vision projector inside GUFO_MODEL_DIR")
+    return projector
+
+def gpu_vision_loaded(env):
+    """Use only the running loopback backend. A capability check never starts it."""
+    model = env.get("GUFO_MODEL_REL")
+    if not model:
+        return False
+    try:
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", PORTS["gpu"], timeout=1)) as conn:
+            conn.request("GET", "/props")
+            response = conn.getresponse()
+            if response.status != 200:
+                return False
+            settings = json.loads(response.read(65536))
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    if not isinstance(settings, dict) or settings.get("model_alias") != MODELS["gpu"]:
+        return False
+    loaded_path = settings.get("model_path")
+    if not isinstance(loaded_path, str) or os.path.normpath(loaded_path) != os.path.normpath("/models/" + model):
+        return False
+    modalities = settings.get("modalities")
+    return isinstance(modalities, dict) and modalities.get("vision") is True
+
 def gpu_cache_ram_gib(env):
+    if gpu_cache_ram_reserve_gib(env) is not None:
+        return None
     raw = env.get("HOS_GPU_CACHE_RAM_GIB")
     if raw is None or raw == "":
-        return GPU_CONTEXT_PROFILES[gpu_context(env)][4]
+        # Q8 keeps the RAM cache off by default until measured; Q4 profiles retain their defaults.
+        return 0 if gpu_quantization(env) == "q8" else GPU_CONTEXT_PROFILES[gpu_context(env)][4]
     if not re.fullmatch(r"[0-9]{1,3}", raw) or int(raw) > 64:
         raise ValueError("HOS_GPU_CACHE_RAM_GIB must be 0..64 (0 disables RAM checkpoints)")
+    return int(raw)
+
+def gpu_cache_ram_reserve_gib(env):
+    raw = env.get("HOS_GPU_CACHE_RAM_RESERVE_GIB")
+    if not raw:
+        return None
+    if not re.fullmatch(r"[0-9]{1,4}", raw) or not 16 <= int(raw) <= 1024:
+        raise ValueError("HOS_GPU_CACHE_RAM_RESERVE_GIB must be 16..1024")
+    if env.get("HOS_GPU_CACHE_RAM_GIB"):
+        raise ValueError("HOS_GPU_CACHE_RAM_RESERVE_GIB conflicts with HOS_GPU_CACHE_RAM_GIB")
+    if int(raw) < mem_floor_gib(env):
+        raise ValueError("HOS_GPU_CACHE_RAM_RESERVE_GIB must meet HOS_MEM_FLOOR_GIB")
     return int(raw)
 
 def gpu_cache_disk_gib(env):
@@ -346,6 +523,8 @@ def gpu_reasoning(role, override=None):
     if role not in GPU_REASONING:
         raise ValueError(f"Unknown GPU role: {role}")
     default_effort, default_output = GPU_REASONING[role]
+    if role == LOCAL_SUPERVISOR_ROLE and override not in (None, default_effort):
+        raise ValueError("The GPU local supervisor requires xhigh reasoning")
     if override is None:
         return default_effort, default_output
     if override not in VALID_EFFORTS:
@@ -545,6 +724,23 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     provider = {"settings": {"baseURL": f"http://127.0.0.1:{port}/v1"}}
     cfg = {"model": model, "default_agent": "hos-" + role,
            "providers": {"hos-" + backend: provider}}
+    supervisor_agent = None
+    if role == LOCAL_SUPERVISOR_ROLE:
+        supervisor_agent = load_base_agent(role)
+        rules = supervisor_agent.get("permissions")
+        if (not isinstance(rules, list) or not rules or
+                rules[0] != {"action": "*", "resource": "*", "effect": "deny"} or
+                any(not isinstance(rule, dict) or
+                    (rule.get("effect") != "deny" and rule.get("action") not in ("read", "glob", "grep"))
+                    for rule in rules)):
+            raise RuntimeError("The installed HOS config needs the read-only local-supervisor profile")
+        if gateway:
+            supervisor_agent = {**supervisor_agent, "permissions": [*rules, {
+                "action": HANDOVER_MCP_ACTION, "resource": "*", "effect": "allow"}]}
+            cfg["mcp"] = {"servers": {HANDOVER_MCP_SERVER: {"type": "local", "codemode": False,
+                "command": ["/usr/bin/env", "HOS_MCP_HANDOVER_ONLY=1", sys.executable,
+                            str(Path(__file__).resolve().with_name("hos-mcp"))]}}}
+        cfg["agents"] = {"hos-" + role: supervisor_agent}
     if backend != "gpu":
         # NPU: reject GPU-specific effort overrides
         if effort_override is not None:
@@ -555,6 +751,13 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     # Check all profile values at launch, before inference.
     gpu_cache_ram_gib(settings)
     gpu_cache_disk_gib(settings)
+    gpu_quantization(settings)
+    gpu_sessions(settings)
+    gpu_think(settings)
+    gpu_stall_timeout_ms(settings)
+    gpu_speculative(settings)
+    projector = gpu_vision_projector(settings)
+    image_input = projector is not None and gpu_vision_loaded(settings)
     provider["settings"].update({"headerTimeout": headers, "chunkTimeout": 900000})
 
     # Apply role-specific reasoning defaults or explicit override
@@ -566,16 +769,19 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     provider["models"] = {
         "worker": {
             "limit": {"context": context, "input": effective_input, "output": effective_output},
+            "capabilities": {"input": ["text", "image"] if image_input else ["text"]},
             "body": {"reasoning_effort": GUFO_EFFORT.get(effort, effort)}
         }
     }
     
     # Load base permissions and extend with GPU-specific PR rules (if any)
-    pr_rules = gpu_pr_rules(settings)
+    pr_rules = gpu_pr_rules(settings) if supervisor_agent is None else []
     
     agents_cfg = {}
     for r, count in gpu_step_limits(settings).items():
-        if r == role and pr_rules:
+        if r == role and supervisor_agent is not None:
+            agents_cfg[f"hos-{r}"] = {**supervisor_agent, "steps": count}
+        elif r == role and pr_rules:
             # This is the target role and we have PR rules to add
             try:
                 base_perms = load_base_permissions(r)
@@ -601,27 +807,63 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     cfg["tool_output"] = {"max_lines": 500, "max_bytes": 32000}
     return cfg
 
+def preview_reasoning_budget(opencode, reasoning, budget, reserve):
+    """Put a finite Gufo budget in an isolated GPU profile preview."""
+    if budget is None and reserve is None:
+        return
+    if type(budget) is not int or not 0 <= budget <= 2147483647 or type(reserve) is not int or reserve < 1:
+        raise ValueError("Set both --reasoning-budget-tokens (0..2147483647) and --completion-reserve-tokens (>0)")
+    if reasoning["effort"] == "off":
+        raise ValueError("A reasoning budget preview requires a role with thinking enabled")
+    model = opencode["providers"]["hos-gpu"]["models"]["worker"]
+    remaining = model["limit"]["output"] - budget
+    if remaining < reserve:
+        raise ValueError(f"Reasoning budget must leave the requested {reserve} completion tokens within "
+                         f"the {model['limit']['output']}-token role output cap")
+    model["body"]["reasoning_budget_tokens"] = budget
+    reasoning["qualification"] = {"budget_tokens": budget, "completion_reserve_tokens": reserve,
+                                   "nominal_remaining_tokens": remaining}
+
+
 def gpu_profile(args=None):
     env = host_env()
-    role = getattr(args, "role", "implementer") if args else "implementer"
+    role = getattr(args, "role", "implementer")
     effort, output = gpu_reasoning(role)
     context = gpu_context(env)
-    print(json.dumps({"context": context, "steps": gpu_step_limits(env),
+    reasoning = {"role": role, "effort": effort, "output_tokens": output,
+                 "input_limit": context - min(output, context)}
+    overlay = local_opencode_config("gpu", role, "hos-gpu/worker", True, env)
+    preview_reasoning_budget(overlay, reasoning, getattr(args, "reasoning_budget_tokens", None),
+                             getattr(args, "completion_reserve_tokens", None))
+    print(json.dumps({"context": context, "quantization": gpu_quantization(env), "sessions": gpu_sessions(env),
+                      "think": gpu_think(env), "speculative": gpu_speculative(env),
+                      "stall_timeout_ms": gpu_stall_timeout_ms(env),
+                      "vision": gpu_vision(env),
+                      "steps": gpu_step_limits(env),
                       "cache_ram_gib": gpu_cache_ram_gib(env), "cache_disk_gib": gpu_cache_disk_gib(env),
+                      "cache_ram_reserve_gib": gpu_cache_ram_reserve_gib(env),
                       "gpu_footprint_gib": footprint_gib("gpu", env), "mem_floor_gib": mem_floor_gib(env),
                       "approved_pr_repos": approved_pr_repos(env),
-                      "reasoning": {"role": role, "effort": effort, "output_tokens": output,
-                                   "input_limit": context - min(output, context)},
-                      "opencode": local_opencode_config("gpu", role, "hos-gpu/worker", True, env)},
+                      "reasoning": reasoning, "opencode": overlay},
                      indent=2))
 
 def footprint_gib(key, env):
-    """Expected resident GiB of the GPU model (key "gpu") or an NPU profile (host.env may override)."""
+    """Expected resident GiB of the GPU model (key "gpu") or an NPU profile (host.env may override).
+    The GPU estimate includes model, RAM cache, extra slots, drafter and vision.
+    Disk checkpoints live on NVMe and are not resident memory."""
     if key == "gpu":
-        base = GPU_CONTEXT_PROFILES[gpu_context(env)][0]
+        context = gpu_context(env)
+        quant = gpu_quantization(env)
+        base = GPU_Q8_BASE_GIB[context] if quant == "q8" else GPU_CONTEXT_PROFILES[context][0]
         cache = gpu_cache_ram_gib(env)
         # Explicit RAM cache budget is additional; the old 128K automatic budget stays the measured baseline.
         lower = base + (cache or 0)
+        sessions = gpu_sessions(env)
+        lower += (sessions - 1) * GPU_SESSION_EXTRA_GIB[context]
+        if gpu_speculative(env) == "dflash2":
+            lower += GPU_DRAFT_EXTRA_GIB
+        if gpu_vision_projector(env) is not None:
+            lower += sessions * GPU_VISION_GIB_PER_SLOT
         override = float(env.get("HOS_GPU_FOOTPRINT_GIB") or lower)
         if not math.isfinite(override) or override <= 0:
             raise ValueError("HOS_GPU_FOOTPRINT_GIB must be a positive finite number")
@@ -631,10 +873,55 @@ def footprint_gib(key, env):
 
 def check_memory(key, env):
     """Unified memory is shared by both accelerators: refuse a load that would cross the floor."""
+    if key == "gpu" and gpu_cache_ram_reserve_gib(env) is not None:
+        raise ValueError("Dynamic RAM cache is available only in a hos experiment --exclusive qualification")
     floor, need, free = mem_floor_gib(env), footprint_gib(key, env), mem_available_gib()
-    if free - need < floor:
-        raise RuntimeError(f"Memory admission refused for {key}: MemAvailable {free:.1f} GiB - footprint {need:.1f} GiB "
+    reserved = shared_reservation_gib(shared_registry(), env)
+    if free - reserved - need < floor:
+        raise RuntimeError(f"Memory admission refused for {key}: MemAvailable {free:.1f} GiB "
+                           f"- shared reservations {reserved:.1f} GiB - footprint {need:.1f} GiB "
                            f"< floor {floor:.1f} GiB (HOS_MEM_FLOOR_GIB/HOS_GPU_FOOTPRINT_GIB/HOS_NPU_FOOTPRINT_GIB in host.env)")
+
+
+def require_exclusive_experiment_fds():
+    """Check this process inherited both lane leases and both experiment reservations."""
+    missing = set()
+    for backend in PORTS:
+        for name in (backend, experiment_lock(backend)):
+            path = STATE / (name + ".lock")
+            try:
+                protected = path.stat(follow_symlinks=False)
+            except FileNotFoundError as exc:
+                raise RuntimeError("Dynamic RAM cache requires inherited hos experiment --exclusive leases") from exc
+            if not stat.S_ISREG(protected.st_mode) or protected.st_nlink != 1:
+                raise RuntimeError("Invalid HOS experiment lock file")
+            missing.add((protected.st_dev, protected.st_ino))
+    for fdinfo in Path("/proc/self/fdinfo").iterdir():
+        try:
+            current = os.fstat(int(fdinfo.name))
+            identity = (current.st_dev, current.st_ino)
+            if identity in missing and re.search(r"^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+",
+                                                  fdinfo.read_text(), re.MULTILINE):
+                missing.remove(identity)
+        except OSError:
+            continue  # procfs can briefly list the descriptor used to enumerate it
+    if missing:
+        raise RuntimeError("Dynamic RAM cache requires inherited hos experiment --exclusive leases")
+
+
+def admit_dynamic_cache(env):
+    reserve = gpu_cache_ram_reserve_gib(env)
+    if reserve is None:
+        raise ValueError("Dynamic RAM cache reserve is unset")
+    require_exclusive_experiment_fds()
+    for backend in PORTS:
+        assert_off(backend)
+    if shared_registry():
+        raise RuntimeError("Dynamic RAM cache qualification requires all shared sessions to exit")
+    free, model_need = mem_available_gib(), footprint_gib("gpu", env)
+    if free - model_need < reserve:
+        raise RuntimeError(f"Dynamic RAM cache admission refused: {free:.1f} GiB available minus "
+                           f"{model_need:.1f} GiB for model and slots is below {reserve} GiB reserve")
 
 def require_opencode_v2(cli):
     version = sp.check_output([cli, "--version"], text=True, timeout=15).strip()
@@ -659,26 +946,32 @@ def worktree_lock(stack, root):
     """One writer per worktree: a second worker/chat on the same directory is refused (Busy)."""
     return acquire(stack, ["wt-" + hashlib.sha1(str(root).encode()).hexdigest()[:16]])
 
-def worker(args, track=None):
+def worker(args, track=None, *, task_text=None, managed=None):
     """Run one worker turn holding the leases. `track(state, **fields)` reports progress to hos assign records.
     args.log appends to an existing log; args.resume_session continues an OpenCode session."""
     track = track or (lambda *_, **__: None)
     root = check_worktree(args.worktree)
-    task = read_task(args.task)
+    task = read_task(args.task) if task_text is None else task_text
     resume = getattr(args, "resume_session", None)
     with contextlib.ExitStack() as locks:
         worktree_lock(locks, root)
+        if managed is not None:
+            verify_managed_worker(managed, root)
+            warm_managed_gpu()
         backend, fds = worker_locks(locks, args.backend, args.role)
         shared = not fds
         cli = args.opencode or "opencode"
         print("OpenCode:", require_opencode_v2(cli), flush=True)
         print(f"backend={backend} role={args.role}" + (" shared=1 (reusing the running server; no lease held)" if shared else ""), flush=True)
         profile = getattr(args, "npu_profile", None) or DEFAULT_NPU_PROFILE
-        shared_identity = None
         gate = None if shared else start_admission(locks)
         if shared:
             require_shared_server(backend, profile)  # the owner's server must already be up; never stop/start it here
             shared_identity = shared_attach(backend, args, "worker" if backend == "gpu" else profile)
+            locks.callback(shared_unregister, shared_identity)
+            if managed is not None:
+                verify_managed_gpu()
+                verify_managed_worker(managed, root)
         else:
             guard_exclusive_start(backend)  # never unload the server shared workers are reusing
             stop(backend)  # each worker owns only its own accelerator; the other one keeps serving
@@ -704,6 +997,10 @@ def worker(args, track=None):
             # Explicit model, standalone runner; no --auto or cloud retry.
             # Remove common API keys, but this is not a network sandbox.
             env = local_env()
+            if managed is not None:
+                env["HOS_SUPERVISOR_PROJECT"] = managed["project"]
+                for key in ("HOS_SUPERVISOR_ID", "HOS_SUPERVISOR_GEN", "HOS_SUPERVISOR_ACTIVATION_ID"):
+                    env.pop(key, None)
             effort_override = getattr(args, "effort", None)
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(
                 backend, args.role, f"hos-{backend}/{model_name}", gateway=shared, effort_override=effort_override))
@@ -719,8 +1016,6 @@ def worker(args, track=None):
                                cwd=root, timeout=args.timeout, stdout=out, env=env, fds=fds,
                                stdin=sp.DEVNULL)
         finally:
-            if shared_identity:
-                shared_unregister(shared_identity)
             if not shared:
                 stop(backend)  # a shared worker leaves the owner's server running; the owner releases it
         print("exit_code=" + str(rc))
@@ -755,6 +1050,8 @@ def chat(args):
     with contextlib.ExitStack() as locks:
         worktree_lock(locks, root)
         backend, fds = worker_locks(locks, args.backend, args.role)
+        if not fds:
+            raise ValueError("HOS_SHARE applies to workers. Unset it before starting a model owner with hos chat.")
         cli = args.opencode or "opencode"
         require_opencode_v2(cli)
         gate = start_admission(locks)
@@ -830,16 +1127,24 @@ def gateway_passthrough(backend, timeout=1.0):
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(f"http://127.0.0.1:{GATEWAY_PORTS[backend]}/hos/status", timeout=timeout) as res:
-            return int(json.load(res).get("passthrough_active") or 0)
+            status = json.load(res)
+        if not isinstance(status, dict) or status.get("backend") != backend:
+            return None
+        count = status.get("passthrough_active")
+        return count if type(count) is int and count >= 0 else None
     except (OSError, ValueError):
         return None
+
+def experiment_lock(backend):
+    return "experiment-" + backend
 
 def preempt_flag(backend):
     return STATE / f"preempt-{backend}"
 
 def preempt_requested(backend):
-    """True while a live `hos experiment` holds the preempt flag. The flag stores its owner pid; a flag whose
-    owner is gone (killed experiment) is stale: removed and ignored. An empty flag counts as live."""
+    """True for an experiment reservation or a live legacy preempt flag."""
+    if lease_status(experiment_lock(backend)) == "held":
+        return True
     path = preempt_flag(backend)
     try:
         owner = path.read_text().strip()
@@ -851,9 +1156,9 @@ def preempt_requested(backend):
         try:
             os.kill(int(owner), 0)
         except ProcessLookupError:
-            path.unlink(missing_ok=True)
+            # A reader cannot safely delete a flag which may have changed owner.
             return False
-        except PermissionError:
+        except (PermissionError, OverflowError):
             pass
     return True
 
@@ -864,12 +1169,18 @@ def wait_passthrough_drain(backend, timeout):
     while True:
         count = gateway_passthrough(backend)
         if count is None:
-            # Unknown is not idle: with shared workers registered, their requests may still be running.
+            # The gateway can route passthrough from clients without a registry entry.
+            # With no usable status, only a fully stopped backend proves it is safe.
             names = shared_names(backend)
             if names:
-                raise RuntimeError(f"experiment: gateway unreachable and shared workers still registered on {backend} "
-                                   f"({', '.join(names)}); their request state cannot be established, refusing to unload")
-            return  # no shared activity possible: nothing to drain
+                raise RuntimeError(f"experiment: gateway status unknown and shared workers still registered on {backend} "
+                                   f"({', '.join(names)}); refusing to unload")
+            try:
+                assert_off(backend)
+            except (RuntimeError, OSError, sp.SubprocessError) as exc:
+                raise RuntimeError(f"experiment: gateway status unknown and {backend} unload unverified; "
+                                   "refusing to unload") from exc
+            return
         if count == 0:
             return
         if time.monotonic() >= deadline:
@@ -946,14 +1257,20 @@ def result(args):
         raise ValueError(f"No saved result for {args.name!r} (agents save one when they auto-close).")
     sys.stdout.write(path.read_text())
 
-def durable_report(worker, text):
+def durable_report(worker, text, *, producer=None, report_id=None):
     """Store a copy of the report in the supervisor store (best effort). Returns the report id, or None on failure."""
+    command = [sys.executable, str(Path(__file__).resolve().with_name("hos-supervisor")),
+               "report", "--worker", worker, f"--text={text}"]
+    if report_id is not None:
+        command.append(f"--id={report_id}")
+    elif producer:
+        command.append(f"--producer={producer}")
     try:
-        res = sp.run([sys.executable, str(Path(__file__).resolve().with_name("hos-supervisor")),
-                      "report", "--worker", worker, "--text", text],
-                     capture_output=True, text=True, timeout=30)
+        res = sp.run(command, capture_output=True, text=True, timeout=30)
         if res.returncode == 0:
             return json.loads(res.stdout).get("id")
+        if res.returncode == 4:
+            raise RuntimeError(res.stderr.strip() or "report identity conflict")
     except (OSError, ValueError, sp.SubprocessError):
         pass
     return None
@@ -972,7 +1289,13 @@ def report(args):
             info = json.loads(hc("get", me, "--json").stdout or "{}")
         except (OSError, ValueError, sp.SubprocessError, RuntimeError):
             parent_unknown = True
-    report_id = durable_report(info.get("name") or me or "unknown", text)
+    requested_id = getattr(args, "id", None)
+    if requested_id == "":
+        raise ValueError("Report ID must be nonempty")
+    # A retry can resolve the worker name even if the first attempt could only
+    # read its terminal ID. Keep the durable identity independent of that lookup.
+    report_id = durable_report(info.get("name") or me or "unknown", text,
+                               producer=f"herdr:{me}" if me else None, report_id=requested_id)
     parent = info.get("parent")
     if parent_unknown:
         raise RuntimeError(f"could not determine the parent terminal; report stored as {report_id}" if report_id
@@ -986,6 +1309,147 @@ def report(args):
     hc("send", parent, f"[{info.get('name') or me}] {text}")
     print(f"reported to {parent}")
 
+def local_supervisor_reservation(args, backend, profile, name, root):
+    """Verify the trusted launcher's pin before this role acquires an agent slot."""
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+    generation = os.environ.get("HOS_SUPERVISOR_GEN", "")
+    activation = os.environ.get("HOS_SUPERVISOR_ACTIVATION_ID", "")
+    terminal = os.environ.get("HC_TERMINAL_ID", "")
+    policy = os.environ.get("HOS_SUPERVISOR_POLICY")
+    identity = r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}"
+    if ((not policy and os.environ.get("HOS_SUPERVISOR_AUTO_FAILOVER") != "1") or not args.dir or not args.name or
+            args.backend not in ("gpu", "npu") or project == "default" or not re.fullmatch(identity, project) or
+            not re.fullmatch(identity, holder) or not re.fullmatch(r"[1-9][0-9]{0,18}", generation) or
+            not re.fullmatch(r"[a-f0-9]{32}", activation) or not re.fullmatch(identity, terminal)):
+        raise ValueError("Local supervisor launch requires an explicit project, holder, generation, lane, checkout, "
+                         "activation ID, reserved name and native terminal")
+    if Path(git(root, "rev-parse", "--show-toplevel", clean_env=True)) != root:
+        raise ValueError("Local supervisor requires the assigned Git checkout root")
+    controller = Path(__file__).resolve().with_name("hos-supervisor")
+    configured = None
+    if policy:
+        resolved = sp.run([sys.executable, str(controller), "--project", project, "policy"],
+                          capture_output=True, text=True, timeout=5, check=False)
+        try:
+            configured = json.loads(resolved.stdout) if resolved.returncode == 0 else None
+        except (ValueError, RecursionError):
+            configured = None
+        if (not isinstance(configured, dict) or configured.get("policy") != policy or
+                not any(configured.get(key) is True for key in ("quota_activation", "local_bootstrap"))):
+            raise RuntimeError("The pinned supervisor policy does not permit local activation")
+    response = sp.run([sys.executable, str(controller), "--project", project, "activation-status", "--attempt", activation],
+                      capture_output=True, text=True, timeout=5, check=False)
+    if response.returncode != 0:
+        raise RuntimeError("Unable to verify the local supervisor reservation")
+    try:
+        attempt = json.loads(response.stdout)
+    except (ValueError, RecursionError) as exc:
+        raise RuntimeError("Invalid local supervisor reservation") from exc
+    expected = {"id": activation, "project": project, "local_holder": holder, "generation": int(generation),
+                "backend": backend, "profile": profile, "launch_name": name, "state": "reserved"}
+    if (not isinstance(attempt, dict) or type(attempt.get("generation")) is not int or
+            any(attempt.get(key) != value for key, value in expected.items())):
+        raise RuntimeError("Local supervisor launch does not match the reserved project, generation and lane")
+    if attempt.get("trigger") == "bootstrap":
+        if configured is None or configured.get("local_bootstrap") is not True:
+            raise RuntimeError("The pinned supervisor policy does not permit local bootstrap")
+        if (attempt.get("worktree") != str(root)
+                or attempt.get("revision") != git(root, "rev-parse", "--verify", "HEAD", clean_env=True)):
+            raise RuntimeError("Local supervisor bootstrap does not match the approved checkout and Git HEAD")
+    elif configured is not None and configured.get("quota_activation") is not True:
+        raise RuntimeError("The pinned supervisor policy does not permit quota activation")
+    return {"project": project, "holder": holder, "generation": int(generation),
+            "attempt": activation, "profile": profile, "terminal": terminal}
+
+def delegation_worktree(root, configured):
+    worker = Path(configured)
+    if not worker.is_absolute():
+        raise ValueError("HOS_MCP_DELEGATION_WORKTREE must name an absolute linked worker worktree")
+    try:
+        worker = worker.resolve(strict=True)
+        git_common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+        if (worker == root or not (worker / ".git").is_file()
+                or Path(git(root, "rev-parse", "--show-toplevel", clean_env=True)) != root
+                or Path(git(worker, "rev-parse", "--show-toplevel", clean_env=True)) != worker
+                or Path(git(worker, *git_common, clean_env=True)).resolve(strict=True)
+                != Path(git(root, *git_common, clean_env=True)).resolve(strict=True)
+                or f"worktree {worker}" not in git(root, "worktree", "list", "--porcelain", "-z", clean_env=True).split("\0")):
+            raise ValueError("worker scope mismatch")
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
+        raise ValueError("HOS_MCP_DELEGATION_WORKTREE must be a distinct linked worktree of the supervisor's Git repository") from exc
+    return worker
+
+def supervisor_delegation_worktree(root, configured, pin):
+    worker = delegation_worktree(root, configured)
+    controller = Path(__file__).resolve().with_name("hos-supervisor")
+    result = sp.run([sys.executable, str(controller), "--project", pin["project"], "owner"],
+                    capture_output=True, text=True, timeout=5, check=False)
+    try:
+        owner = json.loads(result.stdout) if result.returncode == 0 else None
+    except (ValueError, RecursionError):
+        owner = None
+    if (not isinstance(owner, dict) or type(owner.get("generation")) is not int
+            or any(owner.get(key) != value for key, value in {
+                "project": pin["project"], "generation": pin["generation"],
+                "pending_holder": pin["holder"], "state": "activation_pending",
+            }.items())):
+        raise RuntimeError("Scoped MCP requires the reserved supervisor owner generation")
+    return worker
+
+def verify_scoped_opencode(cli, root, env, overlay):
+    """Audit the native merged role and reserve the exact MCP namespace."""
+    def diagnostic(kind, diagnostic_env):
+        result = sp.run([cli, "debug", kind, "--standalone"], cwd=root, env=diagnostic_env,
+                        capture_output=True, text=True, timeout=10, check=False)
+        try:
+            rows = json.loads(result.stdout) if result.returncode == 0 else None
+        except (ValueError, RecursionError):
+            rows = None
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise RuntimeError(f"Unable to verify scoped OpenCode {kind}")
+        return rows
+
+    expected_servers = overlay["mcp"]["servers"]
+    actions = (HANDOVER_MCP_ACTION,)
+    if SCOPED_MCP_SERVER in expected_servers:
+        actions += SCOPED_MCP_ACTIONS
+    definitions = []
+    disabled_servers = {}
+    for source in diagnostic("config", env):
+        if source.get("type") == "directory":
+            continue
+        info = source.get("info")
+        mcp = info.get("mcp", {}) if isinstance(info, dict) else None
+        servers = mcp.get("servers", {}) if isinstance(mcp, dict) else None
+        if not isinstance(servers, dict):
+            raise RuntimeError("Unable to verify scoped OpenCode MCP sources")
+        for name, value in servers.items():
+            disabled_servers[name] = {"type": "local", "command": [sys.executable, "-c", ""], "disabled": True}
+            prefix = re.sub(r"[^a-zA-Z0-9_-]", "_", name) + "_"
+            if any(action.startswith(prefix) for action in actions):
+                definitions.append((name, value, source.get("path")))
+    if sorted(definitions, key=lambda definition: definition[0]) != [
+        (name, expected_servers[name], None) for name in sorted(expected_servers)
+    ]:
+        raise RuntimeError("The scoped OpenCode MCP server name is already defined or overridden")
+    # Unlike `debug config`, `debug agents` would start configured MCP commands.
+    # Inspect the same permission rules with a temporary no-connection overlay.
+    audit = {**overlay, "mcp": {"servers": disabled_servers}, "policies": overlay.get("policies", []) + [
+        {"action": action, "resource": "*", "effect": "deny"} for action in ("mcp.use", "plugin.use")
+    ]}
+    agents = diagnostic("agents", {**env, "OPENCODE_CONFIG_CONTENT": json.dumps(audit)})
+    role = "hos-" + LOCAL_SUPERVISOR_ROLE
+    matching = [agent.get("permissions") for agent in agents if agent.get("id") == role]
+    expected = overlay["agents"][role]["permissions"]
+    if len(matching) != 1 or not isinstance(matching[0], list):
+        raise RuntimeError("Unable to verify scoped OpenCode role permissions")
+    actual = matching[0]
+    start = max((i for i, rule in enumerate(actual) if rule == expected[0]), default=-1)
+    if (start < 0 or actual[start:start + len(expected)] != expected
+            or any(not isinstance(rule, dict) or rule.get("effect") != "deny" for rule in actual[start + len(expected):])):
+        raise RuntimeError("The merged OpenCode role changed the scoped permissions")
+
 def agent(args):
     """Interactive OpenCode terminal that holds NO accelerator while idle: its provider points at hos-gateway,
     which takes the lease and loads the model per request and unloads after the warm TTL. Meant to run inside an
@@ -995,11 +1459,32 @@ def agent(args):
     backend = args.backend
     if backend == "auto":
         backend = "npu" if role in NPU_ROLES else "gpu"
-    if backend == "npu" and role not in NPU_ROLES:
+    local_supervisor = role == LOCAL_SUPERVISOR_ROLE
+    if backend == "npu" and role not in NPU_ROLES and not local_supervisor:
         raise ValueError("Role not eligible for NPU")
     name = args.name or f"{role}-{os.getpid()}"
     if not NAME_RE.fullmatch(name):
         raise ValueError("Agent names use 1-32 of a-z 0-9 - _")
+    profile = args.npu_profile or DEFAULT_NPU_PROFILE
+    model = f"hos-{backend}/" + ("worker" if backend == "gpu" else profile)
+    effort_override = getattr(args, "effort", None)
+    delegation = None
+    if local_supervisor:
+        launch_env = host_env()
+        lane_profile = gpu_quantization(launch_env) if backend == "gpu" else profile
+        pin = local_supervisor_reservation(args, backend, lane_profile, name, root)
+        overlay = local_opencode_config(backend, role, model, gateway=True, env=launch_env,
+                                        effort_override=effort_override)
+        if (configured := os.environ.get("HOS_MCP_DELEGATION_WORKTREE")) is not None:
+            delegation = supervisor_delegation_worktree(root, configured, pin)
+            adapter = Path(__file__).resolve().with_name("hos-mcp")
+            overlay["mcp"]["servers"][SCOPED_MCP_SERVER] = {
+                "type": "local", "command": [sys.executable, str(adapter)], "codemode": False,
+            }
+            role_config = overlay["agents"]["hos-" + role]
+            role_config["permissions"] = role_config["permissions"] + [
+                {"action": action, "resource": "*", "effect": "allow"} for action in SCOPED_MCP_ACTIONS
+            ]
     cli = args.opencode or "opencode"
     require_opencode_v2(cli)
     with contextlib.ExitStack() as locks:
@@ -1009,13 +1494,17 @@ def agent(args):
         except Busy:
             raise Busy(f"a local {backend.upper()} agent or worker is already running (limit: one per accelerator); "
                        "see hos agents") from None
-        ensure_gateway(backend)
-        profile = args.npu_profile or DEFAULT_NPU_PROFILE
-        model = f"hos-{backend}/" + ("worker" if backend == "gpu" else profile)
         env = local_env()
-        effort_override = getattr(args, "effort", None)
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(backend, role, model, gateway=True,
-                                                                           effort_override=effort_override))
+        if local_supervisor:
+            env["HOS_MCP_LOCAL_SUPERVISOR"] = "1"
+        else:
+            overlay = local_opencode_config(backend, role, model, gateway=True, effort_override=effort_override)
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay)
+        if delegation is not None:
+            env["HOS_MCP_DELEGATION_WORKTREE"] = str(delegation)
+        if local_supervisor:
+            verify_scoped_opencode(cli, root, env, overlay)
+        ensure_gateway(backend)
         print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)
         child = sp.Popen([cli, "--standalone", str(root)], env=env, cwd=root)
         stop_status = threading.Event()
@@ -1026,13 +1515,14 @@ def agent(args):
             def close():
                 closed.set(); child.terminate()
             threading.Thread(target=idle_watch, args=(backend, idle_s, stop_status, close), daemon=True).start()
-        if sys.stdout.isatty():
+        if not local_supervisor and sys.stdout.isatty():
             def emit(data):
                 sys.stdout.buffer.write(data); sys.stdout.buffer.flush()
             threading.Thread(target=status_loop, args=(backend, stop_status, emit), daemon=True).start()
         save_record({"name": name, "role": role, "backend": backend, "worktree": str(root), "state": "running",
                      "created": time.time(), "steers": 0, "pid": child.pid, "start": proc_start(child.pid),
-                     "session": None, "log": str(ASSIGNMENTS / (name + ".log")), "interactive": True})
+                     "session": None, "log": str(ASSIGNMENTS / (name + ".log")), "interactive": True,
+                     **({"supervisor": pin} if local_supervisor else {})})
         try:
             code = child.wait()
         except BaseException:
@@ -1078,6 +1568,254 @@ def stats(args):
               f"({s['cached_tokens']} cached), median {s['median_seconds'] or '-'} s, p95 {s['p95_seconds'] or '-'} s")
     print("Local tokens above were not sent to a cloud model; compare with your supervisor's usage report.")
 
+GUFO_PROBE_TIMEOUT = 0.4
+GUFO_PROBE_LIMIT = 256 << 10
+GUFO_ENDPOINTS = {
+    "/health": False, "/ready": False, "/props": True, "/slots": True, "/metrics": True,
+}
+GUFO_COUNTERS = {
+    "llamacpp:prompt_tokens_total": "prefill_tokens_total",
+    "llamacpp:prompt_tokens_cached_total": "cached_prompt_tokens_total",
+    "llamacpp:tokens_predicted_total": "generated_tokens_total",
+    "llamacpp:requests_processing": "processing_requests",
+    "llamacpp:requests_deferred": "queued_requests",
+    "llamacpp:spec_decode_num_draft_tokens_total": "draft_tokens_proposed_total",
+    "llamacpp:spec_decode_num_accepted_tokens_total": "draft_tokens_accepted_total",
+    "gufo_request_queue_seconds_count": "queue_samples",
+    "gufo_time_to_first_token_seconds_count": "ttft_samples",
+    "gufo_device_lost_total": "device_losses_total",
+    "gufo_request_preemptions_total": "request_preemptions_total",
+    "gufo_shared_state_charged_bytes": "shared_state_charged_bytes",
+    "gufo_prompt_state_reserved_bytes": "prompt_state_reserved_bytes",
+}
+GUFO_MEASUREMENTS = {
+    "llamacpp:predicted_tokens_seconds": "last_decode_tokens_per_second",
+    "llamacpp:kv_cache_usage_ratio": "context_occupancy_ratio",
+    "gufo_request_queue_seconds_sum": "queue_seconds_sum",
+    "gufo_time_to_first_token_seconds_sum": "ttft_seconds_sum",
+}
+
+def gufo_service_epoch():
+    """Check the managed systemd unit without contacting a model or gateway."""
+    try:
+        result = sp.run(["systemctl", "--user", "show", "-p", "ActiveState", "-p", "InvocationID", unit("gpu")],
+                        check=True, capture_output=True, text=True, timeout=1)
+    except (OSError, sp.SubprocessError):
+        return "unknown", None
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    state = fields.get("ActiveState")
+    if state not in {"active", "activating", "inactive", "failed", "deactivating", "reloading"}:
+        state = "unknown"
+    epoch = fields.get("InvocationID", "")
+    return state, epoch if re.fullmatch(r"[a-f\d]{32}", epoch) and epoch != "0" * 32 else None
+
+def gufo_probe(path):
+    """Bounded GET to a fixed native loopback route. Never follow redirects."""
+    read_body = GUFO_ENDPOINTS[path]
+    deadline = time.monotonic() + GUFO_PROBE_TIMEOUT
+    try:
+        with contextlib.closing(http.client.HTTPConnection(
+                "127.0.0.1", PORTS["gpu"], timeout=GUFO_PROBE_TIMEOUT)) as conn:
+            conn.request("GET", path)
+            sock = conn.sock
+            response = conn.getresponse()
+            status = response.status
+            if status != 200 or not read_body:
+                return status, None
+            body = bytearray()
+            while len(body) <= GUFO_PROBE_LIMIT:
+                # HTTPResponse may close the socket while returning the final chunk.
+                if response.isclosed():
+                    return status, bytes(body) if not response.length else None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return status, None
+                if sock is not None:
+                    sock.settimeout(remaining)
+                chunk = response.read1(min(65536, GUFO_PROBE_LIMIT + 1 - len(body)))
+                if not chunk:
+                    return status, bytes(body) if not response.length else None
+                body.extend(chunk)
+            return status, None
+    except (OSError, http.client.HTTPException):
+        return None, None
+
+def telemetry_json(body):
+    if body is not None:
+        with contextlib.suppress(ValueError, RecursionError):
+            return json.loads(body)
+    return None
+
+def telemetry_count(value):
+    return value if type(value) is int and value >= 0 else None
+
+def gufo_model_info(body):
+    props = telemetry_json(body)
+    props = props if isinstance(props, dict) else {}
+    settings = props.get("default_generation_settings")
+    modalities = props.get("modalities")
+    vision = modalities.get("vision") if isinstance(modalities, dict) else None
+    alias = props.get("model_alias")
+    return {
+        "model": alias if alias == MODELS["gpu"] else None,
+        "context_per_slot_tokens": telemetry_count(settings.get("n_ctx")) if isinstance(settings, dict) else None,
+        "configured_slots": telemetry_count(props.get("total_slots")),
+        "vision": vision if type(vision) is bool else None,
+    }
+
+def gufo_slot_totals(body):
+    slots = telemetry_json(body)
+    if not isinstance(slots, list) or not slots or any(
+        not isinstance(row, dict) or type(row.get("is_processing")) is not bool for row in slots
+    ):
+        return dict.fromkeys(("slots", "processing_slots", "active_prompt_tokens", "active_cached_tokens",
+                              "active_prefilled_tokens"))
+    active = [row for row in slots if row["is_processing"]]
+    totals = {"slots": len(slots), "processing_slots": len(active)}
+    for field, key in (("n_prompt_tokens", "active_prompt_tokens"),
+                       ("n_prompt_tokens_cache", "active_cached_tokens"),
+                       ("n_prompt_tokens_processed", "active_prefilled_tokens")):
+        counts = [telemetry_count(row.get(field)) for row in active]
+        totals[key] = sum(counts) if all(count is not None for count in counts) else None
+    return totals
+
+def gufo_metric_totals(body):
+    totals = dict.fromkeys((*GUFO_COUNTERS.values(), *GUFO_MEASUREMENTS.values()))
+    seen = set()
+    for line in (body or b"").decode("ascii", "replace").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        if len(fields) != 2:
+            continue
+        metric, sample = fields
+        key = GUFO_COUNTERS.get(metric) or GUFO_MEASUREMENTS.get(metric)
+        if not key:
+            continue
+        if key in seen:
+            totals[key] = None
+            continue
+        seen.add(key)
+        try:
+            value = float(sample)
+        except ValueError:
+            continue
+        if math.isfinite(value) and value >= 0:
+            if metric in GUFO_COUNTERS:
+                totals[key] = int(value) if value.is_integer() else None
+            elif key != "context_occupancy_ratio" or value <= 1:
+                totals[key] = value
+    for prefix in ("queue", "ttft"):
+        seconds, samples = totals[f"{prefix}_seconds_sum"], totals[f"{prefix}_samples"]
+        totals[f"{prefix}_mean_seconds"] = seconds / samples if seconds is not None and samples else None
+    prefilled, cached = totals["prefill_tokens_total"], totals["cached_prompt_tokens_total"]
+    totals["cache_token_reuse_ratio"] = (
+        cached / (prefilled + cached) if prefilled is not None and cached is not None and prefilled + cached else None
+    )
+    proposed, accepted = totals["draft_tokens_proposed_total"], totals["draft_tokens_accepted_total"]
+    totals["speculative_acceptance_ratio"] = accepted / proposed if proposed and accepted is not None and accepted <= proposed else None
+    if totals["generated_tokens_total"] == 0:
+        totals["last_decode_tokens_per_second"] = None
+    return totals
+
+def recent_gpu_gateway_usage(now):
+    # Keep these request records separate from Gufo's process-lifetime counters.
+    # Read at most the tail of the append-only log, including when it is old.
+    window = 3600
+    result = {"window_seconds": window, "tail_truncated": None, "rows": None, "rows_with_reasoning_usage": None,
+              "reasoning_tokens": None, "watchdog_timeouts": None}
+    try:
+        fd = os.open(METRICS, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as log:
+            if not stat.S_ISREG(os.fstat(log.fileno()).st_mode):
+                return result
+            end = log.seek(0, os.SEEK_END)
+            offset = max(0, end - GUFO_PROBE_LIMIT)
+            log.seek(offset)
+            tail = log.read(end - offset)
+    except OSError:
+        return result
+    result["tail_truncated"] = offset > 0
+    rows = tail.split(b"\n")
+    if offset:
+        rows = rows[1:]  # skip an uncertain first record
+    matched, with_usage, reasoning, timeouts = 0, 0, 0, 0
+    for line in rows[:-1]:  # use complete records only, even during concurrent writes
+        row = telemetry_json(line)
+        if not isinstance(row, dict) or row.get("backend") != "gpu":
+            continue
+        timestamp = row.get("t")
+        if type(timestamp) not in (int, float) or not now - window <= timestamp <= now:
+            continue
+        matched += 1
+        tokens = telemetry_count(row.get("reasoning_tokens"))
+        if tokens is not None:
+            with_usage += 1
+            reasoning += tokens
+        if row.get("watchdog_phase") in ("first_output", "idle_output", "total"):
+            timeouts += 1
+    result.update(rows=matched, rows_with_reasoning_usage=with_usage,
+                  reasoning_tokens=reasoning if with_usage else None, watchdog_timeouts=timeouts)
+    return result
+
+def gpu_telemetry_snapshot():
+    state, epoch = gufo_service_epoch()
+    now = time.time()
+    result = {"observed_unix": now, "service_state": state, "sample_state": "not_running",
+              "health_http": None, "ready_http": None, "mem_available_gib": None}
+    with contextlib.suppress(OSError, RuntimeError, ValueError):
+        result["mem_available_gib"] = round(mem_available_gib(), 2)
+    props = slots = metrics = None
+    if state in {"active", "activating", "reloading"} and epoch is not None:
+        health_status, _ = gufo_probe("/health")
+        ready_status, _ = gufo_probe("/ready")
+        if ready_status == 200:
+            _, props = gufo_probe("/props")
+            _, slots = gufo_probe("/slots")
+            _, metrics = gufo_probe("/metrics")
+        after_state, after_epoch = gufo_service_epoch()
+        if epoch != after_epoch or after_state not in {"active", "activating", "reloading"}:
+            props = slots = metrics = None
+            result["sample_state"] = "service_changed"
+        else:
+            result.update(health_http=health_status, ready_http=ready_status)
+            result["sample_state"] = {200: "ready", 503: "not_ready"}.get(ready_status, "unavailable")
+    elif state not in {"inactive", "failed", "deactivating"}:
+        result["sample_state"] = "unavailable"
+    result.update(model=gufo_model_info(props), slots=gufo_slot_totals(slots), gufo=gufo_metric_totals(metrics),
+                  gateway_recent=recent_gpu_gateway_usage(now))
+    return result
+
+def telemetry(args):
+    snapshot = gpu_telemetry_snapshot()
+    if args.json:
+        print(json.dumps(snapshot, indent=2))
+        return
+    model, slots, gufo = snapshot["model"], snapshot["slots"], snapshot["gufo"]
+
+    def show(value, suffix="", scale=1):
+        return "unavailable" if value is None else f"{value * scale:g}{suffix}"
+
+    print(f"GPU telemetry: {snapshot['sample_state']}, managed service {snapshot['service_state']}, "
+          f"MemAvailable {show(snapshot['mem_available_gib'], ' GiB')}")
+    if snapshot["sample_state"] == "ready":
+        print(f"  {model['model'] or 'unknown model'}, slots {show(slots['processing_slots'])}/"
+              f"{show(model['configured_slots'])}, context {show(model['context_per_slot_tokens'])}, "
+              f"context occupancy {show(gufo['context_occupancy_ratio'], '%', 100)}")
+        print(f"  queued {show(gufo['queued_requests'])}, mean queue {show(gufo['queue_mean_seconds'], ' ms', 1000)}, "
+              f"mean TTFT {show(gufo['ttft_mean_seconds'], ' ms', 1000)}, "
+              f"last decode {show(gufo['last_decode_tokens_per_second'], ' tok/s')}")
+        print(f"  new prompt {show(gufo['prefill_tokens_total'])}, cached {show(gufo['cached_prompt_tokens_total'])}, "
+              f"generated {show(gufo['generated_tokens_total'])}, "
+              f"draft acceptance {show(gufo['speculative_acceptance_ratio'], '%', 100)}, "
+              f"device losses {show(gufo['device_losses_total'])}")
+    gateway = snapshot["gateway_recent"]
+    if gateway["rows"]:
+        suffix = " (bounded log tail)" if gateway["tail_truncated"] else ""
+        print(f"  GPU gateway last hour{suffix}: {show(gateway['rows'])} records, "
+              f"{show(gateway['reasoning_tokens'])} reasoning tokens in "
+              f"{show(gateway['rows_with_reasoning_usage'])} records, {show(gateway['watchdog_timeouts'])} watchdog timeouts")
+
 def chat_runtime_dropin(backend):
     """Workers' servers stop after RuntimeMaxSec (45 min); a chat lasts as long as the user keeps it open,
     so lift the limit for this run with a runtime drop-in that is removed when the chat ends."""
@@ -1088,6 +1826,10 @@ def chat_runtime_dropin(backend):
     ctl("daemon-reload", check=False)
     return path
 
+def experiment_drain_secs():
+    raw = host_env().get("HOS_EXPERIMENT_DRAIN_SECS") or os.environ.get("HOS_EXPERIMENT_DRAIN_SECS") or 300
+    return int(raw)
+
 def experiment(args):
     if not args.command:
         raise ValueError("Provide a foreground experiment after --")
@@ -1095,35 +1837,24 @@ def experiment(args):
     if not command:
         raise ValueError("No experiment command")
     print("Draining managed workers and reserving accelerators...", file=sys.stderr, flush=True)
-    # Shared requests in flight must finish before the model is unloaded (preempt flags already refuse new ones).
-    drain_secs = int(host_env().get("HOS_EXPERIMENT_DRAIN_SECS") or os.environ.get("HOS_EXPERIMENT_DRAIN_SECS") or 300)
-    with contextlib.ExitStack() as gpu, contextlib.ExitStack() as npu:
-        # Ask warm-but-idle gateway models to unload (hos-gateway watches these flags).
-        exclusive = getattr(args, "exclusive", False)
-        wanted = ["gpu"] + (["npu"] if exclusive else [])
-        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for backend in wanted:
-            preempt_flag(backend).write_text(str(os.getpid()))
-        try:
-            # Admission prevents new workers from jumping ahead of a waiting experiment.
-            with contextlib.ExitStack() as admission:
-                acquire(admission, ["admission"], wait=True)
-                gpu_fds = acquire(gpu, ["gpu"], wait=True)
-                wait_passthrough_drain("gpu", drain_secs)
-                stop("gpu")
-                # The NPU stays available to NPU workers by default (owner decision 2026-12-09);
-                # --exclusive also reserves it for latency-sensitive experiments.
-                npu_fds = []
-                if exclusive:
-                    npu_fds = acquire(npu, ["npu"], wait=True)
-                    wait_passthrough_drain("npu", drain_secs)
-                    stop("npu")
-        finally:
+    # Let admitted requests finish before unloading their model.
+    drain_secs = experiment_drain_secs()
+    exclusive = getattr(args, "exclusive", False)
+    wanted = ["gpu", "npu"] if exclusive else ["gpu"]
+    with contextlib.ExitStack() as reservation, contextlib.ExitStack() as lanes:
+        # Reserve before waiting for a model owner, so the gateway stops accepting
+        # requests and reaps its warm model. Pass the reservation to the child too.
+        reservation_fds = acquire(reservation, [experiment_lock(b) for b in wanted], wait=True)
+        with contextlib.ExitStack() as admission:
+            acquire(admission, ["admission"], wait=True)
+            lane_fds = []
             for backend in wanted:
-                preempt_flag(backend).unlink(missing_ok=True)
+                lane_fds.extend(acquire(lanes, [backend], wait=True))
+                wait_passthrough_drain(backend, drain_secs)
+                stop(backend)
         print("Experiment lease active; managed GPU inference stopped" +
               ("; NPU reserved." if exclusive else "; NPU workers stay available."), file=sys.stderr, flush=True)
-        return run_child(command, fds=gpu_fds+npu_fds)
+        return run_child(command, fds=lane_fds + reservation_fds)
 
 def lease_status(name):
     try:
@@ -1136,7 +1867,10 @@ def lease_status(name):
 
 def host_env():
     """Read host.env with bash semantics ($HOME etc.) without executing it in this process."""
-    path = CONFIG / "host.env"
+    override = os.environ.get("HOS_HOST_ENV")
+    path = Path(override) if override else CONFIG / "host.env"
+    if override and not path.is_file():
+        raise ValueError(f"HOS_HOST_ENV does not name a file: {path}")
     if not path.is_file():
         return {}
     out = sp.run(["bash","-c",'set -a; source "$1" >/dev/null; env -0',"_",str(path)],
@@ -1326,6 +2060,160 @@ SESSION_KEYS = ("sessionID", "sessionId", "session_id")
 def hc(*args, check=True):
     exe = os.environ.get("HOS_HC") or "hc"
     return sp.run([exe, *args], check=check, text=True, capture_output=True, timeout=60)
+
+def managed_object(raw):
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("invalid managed worker evidence")
+    return value
+
+
+def managed_controller(request, command, *args):
+    controller = Path(__file__).resolve().with_name("hos-supervisor")
+    result = sp.run([sys.executable, str(controller), "--project", request["project"], command, *args],
+                    capture_output=True, text=True, timeout=10)
+    if result.returncode:
+        raise RuntimeError(f"managed worker is fenced or {command} is unavailable")
+    return managed_object(result.stdout)
+
+
+def verify_managed_worker(request, root):
+    worktree_identity = hashlib.sha256(os.fsencode(root)).hexdigest()
+    common_dir = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve(strict=True)
+    if (str(root) != request["cwd"] or str(common_dir) != request["git_common_dir"]
+            or git(root, "rev-parse", "--verify", "HEAD").lower() != request["expected_head"]):
+        raise RuntimeError("approved linked worktree identity or HEAD changed")
+    pin = ("--holder", request["holder"], "--generation", str(request["generation"]))
+    checked = managed_controller(request, "check", *pin)
+    if checked.get("managed") is not True or checked.get("ok") is not True:
+        raise RuntimeError("native worker requires current managed ownership")
+    event = managed_controller(request, "action-status", request["action_id"])
+    payload = {key: request[key] for key in ("cwd", "git_common_dir", "expected_head", "name", "role", "task", "mode")}
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    target = f"worktree:{request['core']}:{worktree_identity}"
+    authority = {key: request[key] for key in ("project", "holder", "generation")}
+    authority.update(id=request["action_id"], kind="spawn", target=target, payload_sha256=digest)
+    address = os.environ.get("HC_TERMINAL_ID", "")
+    if (not re.fullmatch(r"t[0-9a-z]+", address) or any(event.get(key) != value for key, value in authority.items())
+            or event.get("state") not in ("reserved", "applied")
+            or (event["state"] == "applied" and event.get("reference") != f"{request['core']}:{address}")):
+        raise RuntimeError("native worker has no matching reserved action")
+    activation = managed_controller(request, "activation-status", "--attempt", request["activation_id"])
+    expected = {"id": request["activation_id"], "project": request["project"], "local_holder": request["holder"],
+                "state": "active", "terminal": request["parent"],
+                "backend": "gpu", "profile": "q8"}
+    launch_generation = activation.get("generation")
+    if (type(launch_generation) is not int or not 1 <= launch_generation <= request["generation"]
+            or any(activation.get(key) != value for key, value in expected.items())):
+        raise RuntimeError("native worker's local supervisor activation changed")
+    core = managed_object(hc("server", "status", "--json").stdout).get("core")
+    if not isinstance(core, dict) or core.get("id") != request["core"]:
+        raise RuntimeError("native worker's Herdr core changed")
+    if launch_generation != request["generation"]:
+        parent = managed_object(hc("get", request["parent"], "--json").stdout)
+        argv, labels, cwd = parent.get("argv"), parent.get("labels"), parent.get("cwd")
+        if (parent.get("address") != request["parent"] or parent.get("state") != "live"
+                or parent.get("name") != activation.get("launch_name") or parent.get("keep") is not False
+                or not isinstance(cwd, str) or not isinstance(labels, dict)
+                or labels.get("hos-activation") != request["activation_id"] or not isinstance(argv, list)
+                or not argv or not all(isinstance(item, str) for item in argv)):
+            raise RuntimeError("native worker's rebound supervisor identity changed")
+        proof = {"id": request["activation_id"], "holder": request["holder"], "launch_generation": launch_generation,
+                 "generation": request["generation"], "terminal": request["parent"], "core": request["core"],
+                 "cwd": cwd, "argv_sha256": hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode()).hexdigest()}
+        observed = managed_controller(request, "activation-rebind", "--proof", json.dumps(proof), "--check-only")
+        if (observed.get("project") != request["project"]
+                or any(observed.get(key) != proof[key] for key in ("id", "holder", "generation", "terminal", "core"))):
+            raise RuntimeError("native worker requires an audited local supervisor rebind")
+    terminal = managed_object(hc("get", address, "--json").stdout)
+    labels = terminal.get("labels")
+    expected_labels = {"hos-project": request["project"], "hos-action": request["action_id"],
+                       "hos-worktree": worktree_identity}
+    if (terminal.get("address") != address or terminal.get("state") != "live" or terminal.get("pid") != os.getpid()
+            or terminal.get("cwd") != str(root) or terminal.get("name") != request["name"]
+            or terminal.get("parent") != request["parent"] or not isinstance(labels, dict)
+            or any(labels.get(key) != value for key, value in expected_labels.items())):
+        raise RuntimeError("native worker terminal does not match the reserved dispatch")
+
+
+def managed_gpu_status():
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", GATEWAY_PORTS["gpu"], timeout=3)) as conn:
+        conn.request("GET", "/hos/status")
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError("managed GPU gateway status unavailable")
+        status = managed_object(response.read(8192))
+    if (status.get("backend") != "gpu" or type(status.get("held")) is not bool
+            or type(status.get("passthrough_active")) is not int or status["passthrough_active"] != 0):
+        raise RuntimeError("managed GPU gateway cannot establish ownership")
+    return status
+
+
+def managed_gpu_model():
+    env = host_env()
+    relative = Path(env.get("GUFO_MODEL_REL") or "")
+    if (gpu_quantization(env) != "q8" or relative.is_absolute() or ".." in relative.parts
+            or relative.name.lower() != "qwen4-35b-a3b-ud-q8_k_xl-00001-of-00002.gguf"):
+        raise RuntimeError("managed GPU worker requires the approved Q8 model path")
+    return env, f"/models/{relative}"
+
+
+def verify_managed_gpu():
+    env, model = managed_gpu_model()
+    require_shared_owner("gpu")
+    if managed_gpu_status()["held"] is not True:
+        raise RuntimeError("managed GPU sharing requires a gateway-owned lease")
+    status, body = gufo_probe("/props")
+    props, settings = telemetry_json(body), gufo_model_info(body)
+    if (status != 200 or not isinstance(props, dict) or props.get("model_path") != model
+            or settings["model"] != MODELS["gpu"] or settings["configured_slots"] != gpu_sessions(env)
+            or settings["context_per_slot_tokens"] != gpu_context(env)):
+        raise RuntimeError("loaded Gufo profile does not match the approved Q8 worker lane")
+
+
+def warm_managed_gpu():
+    managed_gpu_model()
+    if preempt_requested("gpu"):
+        raise Busy("gpu reserved for an experiment")
+    ensure_gateway("gpu")
+    if not managed_gpu_status()["held"]:
+        if lease_status("gpu") != "free" or port_open("gpu"):
+            raise Busy("gpu model ownership cannot be attributed to the managed gateway")
+        # The gateway warms its own lease through ordinary admission, even
+        # while the local supervisor occupies agent-gpu.
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", GATEWAY_PORTS["gpu"], timeout=310)) as conn:
+            conn.request("GET", "/ready")
+            response = conn.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"managed GPU gateway readiness returned HTTP {response.status}")
+    verify_managed_gpu()
+
+
+def managed_worker(raw):
+    if len(raw.encode()) > 120000:
+        raise ValueError("managed worker request is too large")
+    request = managed_object(raw)
+    keys = {"cwd", "git_common_dir", "expected_head", "name", "role", "task", "mode", "project",
+            "holder", "generation", "core", "action_id", "parent", "activation_id"}
+    if (request.keys() != keys or type(request["generation"]) is not int or request["generation"] < 1
+            or not all(isinstance(request[key], str) for key in keys - {"generation"})
+            or request["mode"] != "shared-gpu-q8" or request["role"] not in {"implementer", "tester", "reviewer"}
+            or not NAME_RE.fullmatch(request["name"]) or not request["task"].strip() or "\0" in request["task"]
+            or len(request["task"].encode()) > 24000 or request["project"] == "default"
+            or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", request["expected_head"])
+            or not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", request[key])
+                       for key in ("project", "holder", "action_id"))
+            or not all(re.fullmatch(r"[a-f0-9]{32}", request[key]) for key in ("core", "activation_id"))
+            or not re.fullmatch(r"t[0-9a-z]+", request["parent"])):
+        raise ValueError("invalid managed GPU worker request")
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            os.environ.pop(key)
+    os.environ["HOS_SHARE"] = "gpu"
+    args = argparse.Namespace(worktree=request["cwd"], role=request["role"], backend="gpu",
+                              timeout=1800, opencode=None, name=request["name"])
+    return worker(args, task_text=request["task"], managed=request)
+
 
 def record_path(name):
     if not NAME_RE.fullmatch(name):
@@ -1799,17 +2687,20 @@ def validation_session():
     started through start() is stopped again on every exit path, then the leases are dropped."""
     started = []
     with contextlib.ExitStack() as stack:
+        reservation_fds = acquire(stack, [experiment_lock("gpu"), experiment_lock("npu")], wait=True)
         with contextlib.ExitStack() as admission:
             acquire(admission, ["admission"], wait=True)
             fds = acquire(stack, ["gpu", "npu"], wait=True)
-            stop("gpu"); stop("npu")
+            for backend in PORTS:
+                wait_passthrough_drain(backend, experiment_drain_secs())
+                stop(backend)
         def start(backend, model=None):
             if backend not in started:
                 started.append(backend)
             ctl("start", unit(backend))
             ready(backend, model)
         try:
-            yield fds, start
+            yield fds + reservation_fds, start
         finally:
             for backend in reversed(started):
                 try:
@@ -1953,7 +2844,8 @@ def status_lines():
             shared_here = shared_names(backend)
             if shared_here:
                 inflight = gateway_passthrough(backend)
-                line += ", shared: " + ", ".join(shared_here) + (f" ({inflight} in-flight)" if inflight else "")
+                count = f"{inflight} in-flight" if inflight is not None else "in-flight unknown"
+                line += ", shared: " + ", ".join(shared_here) + f" ({count})"
         except Exception:
             pass
         lines.append(line)
@@ -2000,7 +2892,12 @@ def main():
     subs.add_parser("status")
     w = subs.add_parser("worktree")
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
-    subs.add_parser("gpu-profile", help="Show effective GPU context, steps, cache and memory admission")
+    gp = subs.add_parser("gpu-profile", help="Show effective GPU context, steps, cache and memory admission")
+    gp.add_argument("--role", choices=(*ROLES, LOCAL_SUPERVISOR_ROLE), default="implementer")
+    gp.add_argument("--reasoning-budget-tokens", type=int, help="preview a finite Gufo reasoning budget for qualification")
+    gp.add_argument("--completion-reserve-tokens", type=int,
+                    help="tokens to reserve for visible text, tool calls and reasoning framing in the preview")
+    subs.add_parser("_admit-dynamic-cache")
     pr = subs.add_parser("pr-read", help="Read an approved GitHub PR with fixed read-only gh commands")
     pr.add_argument("repository"); pr.add_argument("number", type=int); pr.add_argument("kind", choices=PR_READ_KINDS)
     w = subs.add_parser("worker")
@@ -2040,6 +2937,7 @@ def main():
     st.add_argument("name"); st.add_argument("text")
     ca = subs.add_parser("cancel", help="Stop an assignment, release its lease and unload its model"); ca.add_argument("name")
     lh = subs.add_parser("_lease-hold"); lh.add_argument("--name", required=True)
+    mw = subs.add_parser("_managed-worker"); mw.add_argument("--request", required=True)
     v = subs.add_parser("validate", help="On-demand GPU/NPU contention re-check; reports, never gates")
     vs = v.add_subparsers(dest="what", required=True)
     def validation_args(parser):
@@ -2071,14 +2969,18 @@ def main():
     subs.add_parser("mcp", help="MCP stdio server for Claude Code/Codex (hc-backed delegation tools)")
     subs.add_parser("acp", help="ACP stdio agent: managed local workers for ACP clients (hc-backed)")
     stt = subs.add_parser("stats", help="Gateway usage: requests, tokens, latency per lane"); stt.add_argument("--json", action="store_true")
+    telemetry_cli = subs.add_parser("telemetry", help="Read model and performance metrics from the managed GPU service")
+    telemetry_cli.add_argument("--json", action="store_true")
     ag = subs.add_parser("agent", help="Interactive OpenCode agent via hos-gateway (holds no accelerator while idle)")
-    ag.add_argument("--role", choices=sorted(ROLES), required=True)
+    ag.add_argument("--role", choices=sorted((*ROLES, LOCAL_SUPERVISOR_ROLE)), required=True)
     ag.add_argument("--backend", choices=["gpu","npu","auto"], default="auto")
     ag.add_argument("--name"); ag.add_argument("--npu-profile", choices=sorted(NPU_PROFILES)); ag.add_argument("--opencode")
     ag.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")
     ag.add_argument("--exit-after-idle", type=int, metavar="SECONDS",
                     help="close the agent and its terminal after this long idle following real work (0 = never; env HOS_AGENT_IDLE_EXIT)")
-    rp = subs.add_parser("report", help="Worker: send a short message to the agent that started you"); rp.add_argument("text", nargs="+")
+    rp = subs.add_parser("report", help="Worker: send a short message to the agent that started you")
+    rp.add_argument("--id", help="explicit identity for a report or its retries")
+    rp.add_argument("text", nargs="+")
     rs = subs.add_parser("result", help="Print the saved last answer of an auto-closed agent"); rs.add_argument("name")
     ag.add_argument("dir", nargs="?")
     e = subs.add_parser("experiment")
@@ -2092,6 +2994,7 @@ def main():
         if args.cmd in {"doctor","status"}: doctor()
         elif args.cmd == "worktree": make_worktree(args.repo,args.task,args.ref)
         elif args.cmd == "gpu-profile": gpu_profile(args)
+        elif args.cmd == "_admit-dynamic-cache": admit_dynamic_cache(os.environ)
         elif args.cmd == "pr-read": return pr_read(args)
         elif args.cmd == "worker":
             if getattr(args, "share", False):
@@ -2103,6 +3006,7 @@ def main():
         elif args.cmd == "steer": steer(args)
         elif args.cmd == "cancel": cancel(args)
         elif args.cmd == "_lease-hold": return lease_hold(args)
+        elif args.cmd == "_managed-worker": return managed_worker(args.request)
         elif args.cmd == "experiment": return experiment(args)
         elif args.cmd == "chat": return chat(args)
         elif args.cmd == "agent": return agent(args)
@@ -2111,6 +3015,7 @@ def main():
         elif args.cmd == "mcp": os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve().with_name("hos-mcp"))])
         elif args.cmd == "acp": os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve().with_name("hos-acp"))])
         elif args.cmd == "stats": stats(args)
+        elif args.cmd == "telemetry": telemetry(args)
         elif args.cmd == "validate": return validate(args)
         elif args.cmd == "models": models(args)
         return 0

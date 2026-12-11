@@ -1,0 +1,57 @@
+# Gufo rendered-input token count qualification
+
+Gufo v0.41.0 accepts the Chat Completions request body at
+`POST /v1/chat/completions/input_tokens`. Its response is JSON with
+`object: "response.input_tokens"` and an integer `input_tokens`, including when the request
+sets `stream: true`. The count includes the rendered message roles, system instructions,
+reasoning options, tool definitions and history, schema instructions and supported image
+tokens. It represents the full prompt before any cache reuse. Use Chat
+`usage.prompt_tokens` for the completion-side comparison. [Pinned Gufo server reference](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/server.md#openai-input-token-counts)
+
+The route can return a count larger than the loaded execution context. It returns 501 on a
+backend without chat counting support. Gufo's v0.41.0 API tests check that counting leaves
+slot state and generation-call counts unchanged and that tools and multimodal request options
+reach the count backend. [Pinned Gufo API tests](https://github.com/gufo-org/gufo/blob/v0.41.0/tests/serving/api/http_server_test.cpp#L718)
+
+## Fixture
+
+The Python probe uses four fixed synthetic requests covering messages, tools, a replayed tool
+call and result, and a JSON Schema response. Each pair sends identical request bytes first
+to the count route and then to Chat Completions. The client checks that the remaining
+context can cover the specified role generation reserve before making the companion request.
+The short completion has a separate 16-token cap. The report compares counts exactly,
+including on cache hits, and records the delta if they disagree.
+
+The probe requires terminal usage and the SSE `[DONE]` marker. Unsupported counts, malformed
+telemetry, missing or truncated stream usage, and an insufficient token budget fail the
+qualification. HTTP status and probe stage are preserved without logging request or error
+bodies. Fixture limits are 16 KiB per request, 256 KiB per response, and an explicit timeout.
+These limits belong to this short probe. Production body limits and large-image stress
+tests remain separate.
+
+```sh
+python3 -m unittest discover -s tests -p test_gufo_token_count.py -v
+```
+
+The tests use disposable localhost fake servers. They check exact request parity, optional
+cached-token telemetry, unsupported and error responses, token-count disagreement,
+context/headroom boundaries, malformed telemetry and bounded reads. They run without
+starting Gufo or using an accelerator.
+
+## Later live replay
+
+Run the probe inside the qualification window for an already-running, reserved Gufo backend.
+Use its actual port, loaded context, and the generation reserve and reasoning effort for the
+role being qualified. The following example matches a 512K medium-effort candidate with a
+16K output reserve.
+
+```sh
+python3 docs/bench/gufo-token-count.py --port 18080 --context 524288 \
+  --generation-reserve 16384 --reasoning-effort medium > /tmp/hos-q8-token-count.json
+```
+
+The probe performs at most four count requests and four short completions to its explicit
+loopback port, stopping at the first failed pair. It has no model or service lifecycle
+management. Native Q8 count parity is pending this replay. Gateway limits under pressure,
+long records, reasoning and tool budgets, structured-answer correctness and vision remain
+separate qualification gates.

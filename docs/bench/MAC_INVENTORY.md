@@ -1,0 +1,89 @@
+# MacBook inventory and qualification preflight
+
+This procedure records the inputs to `#mac-inventory` in the [HOS plan](../../PLAN.md#mac-node).
+The target is a MacBook Pro with M5 Pro and 24 GB unified memory. Check the actual chip,
+memory, and macOS build before choosing a runtime artifact. Apple sells multiple M5 Pro
+memory configurations. [Apple specifications](https://support.apple.com/en-ph/126318)
+
+## Record the authorized target
+
+Run the inventory from the HOS checkout on the approved Mac using an existing native
+arm64 Python. The helper calls stock macOS inventory commands and reads executable
+availability and visible Python package versions. It issues no network requests and
+starts no model, service, or third-party executable.
+
+```bash
+python3 -I -B docs/bench/mac-inventory.py --hos-revision "$(git rev-parse HEAD)" > mac-inventory.json
+python3 -I -B -m json.tool mac-inventory.json
+```
+
+The JSON contains hardware family and memory bytes, macOS version/build, the public HOS
+commit, executable availability as booleans, and version identifiers. It omits hostnames,
+serial numbers, account names, machine IDs, local paths, and raw command output. Review the
+JSON before attaching it to GitHub. Keep raw logs, if needed later, in the private run folder.
+
+Use the existing installation's reported versions for `hc`, OpenCode, oMLX, and llama.cpp.
+`hc -V`, `opencode --version`, and `llama-server --version` are version probes on those
+installed tools. For an oMLX app build, read the version in the existing bundle's Info pane.
+For a source Core ML runtime, use its reviewed public commit. Record the values with repeated
+`--runtime-version RUNTIME VERSION` options. Use the version identifier or numeric build
+number, such as `--runtime-version hc 0.1.23` or `--runtime-version llama-server 10210`.
+A tool on `PATH` or a Python package visible to this interpreter
+establishes availability only. Record the actual runtime's versions when its Python environment
+differs. Metal and Core ML are part of the recorded macOS build. ANE placement is a separate
+measurement. [oMLX install and runtime requirements](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/README.md#install)
+
+## Reviewed source pins
+
+Use these public revisions as review inputs. The later benchmark receipt should record
+the actual binary build, graph variant, selected files and verified SHA-256 values.
+
+| Candidate | Reviewed source |
+| --- | --- |
+| Qwen3.8-35B-A3B Distill 2-bit MLX | `19a2cbf35254f146df4eb5e1d8917cb9bcdabd7f`. [Conversion files](https://huggingface.co/nvythong/Qwen3.8-35B-A3B-Distill-mlx-2Bit/tree/19a2cbf35254f146df4eb5e1d8917cb9bcdabd7f) |
+| Qwen3.8-35B-A3B Distill Q2_K GGUF reference | `b1f9d1dcc3de8aa867669b0ab919384aeeb9b8d5`, `Qwen3.8-35B-A3B-Q2_K.gguf`, published SHA-256 `a738c481e78099626bc43a9d4e5e0478266ab7bab5a788225da61310a1dd24dc`. [File metadata](https://huggingface.co/empero-ai/Qwen3.8-35B-A3B-Distill-GGUF/blob/b1f9d1dcc3de8aa867669b0ab919384aeeb9b8d5/Qwen3.8-35B-A3B-Q2_K.gguf) |
+| Primary Core ML Qwen3.5-2B | `a5c0fe1d22f1bb00a19ff8e05d60d3fd07b30d74`, four-chunk model, compiled 2048-token limit documented. [Conversion card](https://huggingface.co/mlboydaisuke/qwen3.5-2B-CoreML/blob/a5c0fe1d22f1bb00a19ff8e05d60d3fd07b30d74/README.md) |
+| Gemma 4 E2B Core ML challenger | Main four-chunk graph `42673d74618367f8d90243a157b17db50ea29fdc`. Three-chunk `n1024` graph `b4a4eef77ce185d74b55f59be96bee840f53bb63`. [Conversion card](https://huggingface.co/mlboydaisuke/gemma-4-E2B-coreml/blob/42673d74618367f8d90243a157b17db50ea29fdc/README.md) |
+| LFM2.5-350M Core ML lightweight comparison | `383cd7f00f06bbd962d03068f3413f675999f9cc`. [Conversion card](https://huggingface.co/mlboydaisuke/lfm2.5-350m-coreml/blob/383cd7f00f06bbd962d03068f3413f675999f9cc/README.md) |
+| Runtime references | [oMLX release candidate](https://github.com/jundot/omlx/commit/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7), [llama.cpp build 10210](https://github.com/ggml-org/llama.cpp/releases/tag/b10210), [Core ML runtime snapshot](https://github.com/anubis770/coreml-llm/commit/930f45aa63490a0bf49e59fd1558254ec1d07cb7) |
+
+The published Q2_K repair benchmark used llama.cpp build 10210, 32K context, and one slot.
+It reported 28.6 seconds median and 6/6 repairs with reasoning off, then 64.0 seconds
+and 5/6 with reasoning on. In the separate vague-prompt case, the fast profile emitted a
+tool call in 6/12 attempts. Keep these conditions attached to the reference result.
+The published benchmark identifies the GGUF source and variant. Verify the chosen file
+hash before claiming an exact artifact match. [Pinned benchmark measurements](https://github.com/DG1001/local-agentic-coding-24gb/blob/345edc29b9030784bb941cbedc38c1d706dd2926/results/measurements.json)
+
+The pinned MLX config declares 2-bit groups of 64, 262144 nominal positions and one MTP
+layer. No tensor name in its index identifies an MTP head. Start the qualified comparison
+with speculation off until a compatible drafter is verified. Record oMLX's effective native
+kernel path and keep distributed inference disabled for the single-Mac measurement.
+[MLX config](https://huggingface.co/nvythong/Qwen3.8-35B-A3B-Distill-mlx-2Bit/blob/19a2cbf35254f146df4eb5e1d8917cb9bcdabd7f/config.json),
+[MLX tensor index](https://huggingface.co/nvythong/Qwen3.8-35B-A3B-Distill-mlx-2Bit/blob/19a2cbf35254f146df4eb5e1d8917cb9bcdabd7f/model.safetensors.index.json),
+[oMLX runtime and kernel notes](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/README.md)
+
+Gemma's card lists 1024 positions for `n1024` and 2048 for `main`. Both pinned configs
+declare 2048. Verify the loaded graph's actual limit before choosing the common prompt
+and generation budget. Use the vendor graph files needed for the selected mode. Published
+ANE throughput includes measurements from other devices and graph variants. Core ML's
+public `.cpuAndNeuralEngine` option admits CPU and ANE execution. Use platform profiling
+to establish placement on the Mac. [Gemma `n1024` config](https://huggingface.co/mlboydaisuke/gemma-4-E2B-coreml/blob/b4a4eef77ce185d74b55f59be96bee840f53bb63/model_config.json),
+[Gemma `main` config](https://huggingface.co/mlboydaisuke/gemma-4-E2B-coreml/blob/42673d74618367f8d90243a157b17db50ea29fdc/model_config.json),
+[Apple compute units](https://developer.apple.com/documentation/coreml/mlcomputeunits/cpuandneuralengine.md)
+
+## Next acceptance gates
+
+Prepare matched synthetic tasks and independent checks using the existing
+[HOS task suite](Q8_TASKS.md) and [paired evaluation method](../CONTEXT_EVAL.md).
+The authorized Mac run supplies the actual context, task acceptance, memory pressure,
+CPU and ANE placement, and concurrent GPU impact. Start GPU qualification at one 64K slot
+before testing 128K. Use the exact pinned artifact and a loopback service for that benchmark.
+Native Mac-to-Strix qualification requires the approved destination account, host key,
+compatible installed Herdr-core, and a destination-owned resource gate. [Herdr remote trust](https://github.com/herdrdev/herdr-core/blob/master/docs/security.md#remote-trust)
+
+The inventory helper has a short offline check using synthetic probes. It runs on Linux
+and needs neither a Mac nor a model.
+
+```bash
+python3 -B -m unittest discover -s tests -p test_mac_inventory.py
+```

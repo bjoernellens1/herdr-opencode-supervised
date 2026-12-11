@@ -162,6 +162,22 @@ matched the reviewed revision. Both original configuration checksums matched,
 managed units were unloaded. The selected profile was Q4/MTP at 128K with
 one slot. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48886674525)
 
+On 2026-12-11, `hos-install` deployed `023636d` after its offline suite passed.
+The sealed rollback inventory saved 40 regular files and four symlinks and
+recorded the new `bin/hos-quota-hook` entry as absent before installation.
+All 14 runtime scripts matched the merged revision. The host profile, isolated
+OpenCode configuration, Claude settings and Codex configuration matched their
+original checksums. `hos doctor` passed, both gateway routes were healthy and
+idle, and both managed backends were unloaded. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48890618456)
+
+PR #100 verified native Claude Code 2.1.345 `StopFailure` and `Stop` against a
+private scripted loopback provider. A scripted HTTP 429 exhausted the pinned
+session, and the next successful turn cleared that exact episode. After the
+PR #101 rollout, an invocation of `hos-quota-hook claude --pinned` by name
+confirmed that the installed command could record pinned exhaustion and clear
+its linked episode in a fresh private supervisor ledger. Authenticated provider
+transitions remain open. [PR #100](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/100) · [PR #101](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/101)
+
 A systemd preflight under `en_US.UTF-8` exposed a mismatch in queue limit
 validation. Bash accepted a non-ASCII digit in the locale-dependent regex
 range, then failed to parse it in arithmetic. The GPU launcher now checks

@@ -280,3 +280,9 @@ window. The final target retained 2,984 of 2,991 prompt tokens on fixed and
 2,991 on dynamic, so the capacity comparison was inconclusive. Minimum
 available RAM was 53.58 GiB on fixed and 50.11 GiB on dynamic. This load
 showed no meaningful target reuse loss on the 8 GiB fixed profile.
+The 8 GiB fixed candidate also passed the 16-turn installed OpenCode trial
+above. Keep that fixed candidate. An independent Q8/MTP SSD trial at the
+64 GiB cap restored 2,820 of 2,828 prompt tokens after a managed restart.
+It recorded a native disk hit and no budget eviction. Keep the 64 GiB SSD
+candidate and revisit 128 GiB if representative workloads show eviction that
+reduces reuse. This decision leaves the installed Q4/MTP profile intact.

@@ -121,6 +121,12 @@ three advancing frames extended a logical 1.0-second deadline to the first
 visible output at 2.2 seconds. The HTTP control without opt-in timed out. The
 fixture runs with loopback-only networking and no accelerator access.
 
+When `hos-install activate` stops at a repository, configuration, idle,
+snapshot, or test check, it reports the failed stage. A failed test run keeps
+a private diagnostic log in the selected rollback snapshot. The log retains
+test identifiers, exception classes, and repository-relative trace locations
+up to 64 KiB. Successful runs remove the temporary log.
+
 After PR #38, `hos-install` deployed merged `54478de` at an idle boundary
 using a sealed snapshot of 39 files and four symlinks. All 14 installed
 runtime scripts matched that commit. The host profile and isolated OpenCode

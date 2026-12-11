@@ -37,6 +37,13 @@ tools if cleanup is unverified. An active `hos experiment` reservation causes
 the gateway to refuse new requests, so run this test in the managed window
 after the experiment reservation releases.
 
+On 2026-12-11, the installed default Q4/MTP 128K one-slot profile passed.
+Two distinct connections returned exact markers from 18,138 and 19,339 prompt
+tokens in 5.758 and 11.943 s. The sampler observed one Gufo request processing
+and one queued while the gateway had two in flight. Minimum available RAM was
+70.43 GiB against a 16 GiB floor. The original gateway instance released the
+GPU lease and unloaded Gufo after its normal idle timeout.
+
 ## Native supervisor and worker baseline
 
 For the additional OpenCode baseline, use two disposable linked HOS worktrees
@@ -58,6 +65,27 @@ covers gateway ownership and serialization. This native baseline covers
 passthrough under a separate owner. The CPU lifecycle test covers a cancelled
 client, admission fencing and simulated owner loss without a second lease or
 replay.
+
+On 2026-12-11, installed HOS and OpenCode 2.5.1 completed the native baseline
+in two private linked worktrees and isolated OpenCode data directories. The
+reviewer and tester returned their distinct exact markers in separate native
+sessions. The gateway showed passthrough under the reviewer's original Gufo
+invocation. The sessions contained only their visible text replies and the
+worktrees stayed clean. The tester unregistered. The reviewer exited normally,
+both HOS locks released, and the GPU unit and temporary chat drop-in cleared.
+
+A follow-up sent SIGTERM to the exact disposable HOS tester while its process
+was registered and its request was in gateway passthrough. The tester exited
+130 and released the registration. The reviewer then returned the remembered
+marker in the same native OpenCode session under the original Gufo invocation
+and GPU lease. All test-owned resources released after the reviewer exited.
+
+A separate test stopped the owned Gufo invocation with a registered tester in
+passthrough. The tester produced no accepted reply and needed explicit
+cancellation. HOS cleared its request and registration before the benchmark
+started the replacement model. The same reviewer and locks survived. The
+reviewer recalled the exact marker in its original native session on the new
+Gufo invocation. The test cleaned up the replacement when the owner exited.
 
 ```bash
 python3 -B -m unittest discover -s tests -p test_managed_q4_sharing_probe.py -v

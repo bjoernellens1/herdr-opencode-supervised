@@ -4,9 +4,10 @@
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 from http.client import HTTPConnection, HTTPException
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.machinery
 import importlib.util
 import json
@@ -26,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 MODEL = "hos-qwen4"
 GUFO = ("127.0.0.1", 18080)
 ROUTE = "/v1/chat/completions"
+WIRE_LIMIT = 256 << 10
 PROJECTOR_SHA256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
 IMAGES = {
     "dashboard": ("6cc54d64c4ccd1966bc0162d94bce571e30b319e23244bce727f6c4fdfe458cf", (960, 540)),
@@ -209,6 +211,170 @@ def post(payload, timeout=90):
             clock.cancel()
 
 
+def load_wire_tools():
+    spec = importlib.util.spec_from_file_location("vision_chat_wire", HERE / "gufo-token-count.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+WIRE = load_wire_tools()
+
+
+def user_parts(content):
+    if isinstance(content, str):
+        return [content], []
+    texts, images = [], []
+    for part in content:
+        if part["type"] == "text":
+            texts.append(part["text"])
+        elif part["type"] == "image_url":
+            images.append(part["image_url"]["url"])
+        else:
+            raise ValueError("unsupported user part")
+    return texts, images
+
+
+def validate_chat(payload, expected):
+    cap = expected["max_completion_tokens"]
+    for key in ("max_tokens", "max_completion_tokens"):
+        if key in payload and (type(payload[key]) is not int or payload[key] != cap):
+            raise ValueError("unexpected effective token limit")
+    if not any(key in payload for key in ("max_tokens", "max_completion_tokens")):
+        raise ValueError("missing completion limit")
+    settings = ("temperature", "top_p", "top_k", "seed", "reasoning_effort", "response_format", "reasoning_budget_tokens")
+    if (payload.get("model") != MODEL or payload.get("stream") is not True
+            or payload.get("stream_options", {}).get("include_usage") is not True
+            or payload.get("tools") or any(payload.get(key) != expected.get(key) for key in settings)):
+        raise ValueError("unexpected chat settings")
+    messages = payload["messages"]
+    if not isinstance(messages, list) or not messages or messages[-1]["role"] != "user" or any(
+            row["role"] not in ("system", "developer", "user", "assistant") or row.get("tool_calls") for row in messages):
+        raise ValueError("unexpected chat history")
+    received = [user_parts(row["content"]) for row in messages if row["role"] == "user"]
+    sent = [user_parts(row["content"]) for row in expected["messages"] if row["role"] == "user"]
+    if received != sent:
+        raise ValueError("unexpected fixture prompts or attachments")
+
+
+def native_terminal(raw, cap, evidence):
+    content = []
+    finishes = ("stop", "length", "tool_calls", "content_filter", "function_call")
+    for event in WIRE.stream_events(raw):
+        usage = event.get("usage")
+        if usage is not None:
+            if evidence["completion_tokens"] is not None or not isinstance(usage, dict):
+                raise WIRE.ProbeFailure("native_usage_malformed")
+            prompt, completion, total = (usage.get(key) for key in ("prompt_tokens", "completion_tokens", "total_tokens"))
+            if any(type(value) is not int or value < 0 for value in (prompt, completion, total)) or (
+                    prompt + completion != total or completion > cap):
+                raise WIRE.ProbeFailure("native_usage_malformed")
+            evidence.update(prompt_tokens=prompt, completion_tokens=completion)
+        choices = event.get("choices", [])
+        if choices == []:
+            continue
+        if (not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict)
+                or type(choices[0].get("index")) is not int or choices[0]["index"] != 0
+                or evidence["finish_reason"] is not None):
+            raise WIRE.ProbeFailure("native_choice_malformed")
+        choice = choices[0]
+        delta = choice.get("delta", {})
+        text = delta.get("content")
+        if delta.get("tool_calls") or delta.get("function_call") or (text is not None and not isinstance(text, str)):
+            raise WIRE.ProbeFailure("native_delta_malformed")
+        if text:
+            content.append(text)
+        finish = choice.get("finish_reason")
+        if finish is not None:
+            evidence["finish_reason"] = finish if finish in finishes else "other"
+    evidence["stream_done"] = True
+    if evidence["finish_reason"] is None:
+        raise WIRE.ProbeFailure("native_finish_missing")
+    if evidence["completion_tokens"] is None:
+        raise WIRE.ProbeFailure("native_usage_missing")
+    text = "".join(content).strip()
+    evidence["visible_chars"] = len(text)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+class VisionChatRelay(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(5)
+        super().setup()
+
+    def log_message(self, *_):
+        pass
+
+    def send_body(self, status, content_type, body):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path != "/v1/models":
+            return self.send_error(404)
+        self.send_body(200, "application/json", json.dumps({"object": "list", "data": [{"id": MODEL, "object": "model"}]}).encode())
+
+    def do_POST(self):
+        turn, expected = self.server.evidence, self.server.expected
+        turn["attempted_posts"] += 1
+        if turn["attempted_posts"] != 1:
+            turn["duplicate_request"] = True
+            return self.send_error(409)
+        if self.path != ROUTE:
+            turn["error"] = "request_route_mismatch"
+            return self.send_error(404)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= WIRE_LIMIT:
+                raise ValueError("invalid request size")
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("incomplete request")
+            validate_chat(WIRE.decode(raw), expected)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, WIRE.ProbeFailure):
+            turn["error"] = "request_scope_mismatch"
+            return self.send_error(400)
+        turn.update(native_requests=1, request_sha256=hashlib.sha256(raw).hexdigest(),
+                    completion_cap=expected["max_completion_tokens"])
+        try:
+            result = WIRE.post(self.server.upstream_port, ROUTE, raw, 85, max_request=WIRE_LIMIT)
+        except WIRE.ProbeFailure as exc:
+            turn.update(error=exc.outcome, http_status=exc.status)
+            return self.send_error(502)
+        turn["http_status"] = 200
+        try:
+            self.server.reply_digest = native_terminal(result, expected["max_completion_tokens"], turn)
+        except WIRE.ProbeFailure as exc:
+            turn["error"] = exc.outcome
+            return self.send_error(502)
+        except (TypeError, AttributeError, RecursionError):
+            turn["error"] = "native_stream_malformed"
+            return self.send_error(502)
+        if turn["finish_reason"] != "stop":
+            turn["error"] = "native_finish_length" if turn["finish_reason"] == "length" else "native_finish_mismatch"
+        self.send_body(200, "text/event-stream", result)
+
+
+@contextmanager
+def vision_relay(port, expected):
+    with HTTPServer(("127.0.0.1", 0), VisionChatRelay) as server:
+        server.upstream_port, server.expected = port, expected
+        server.evidence = {"attempted_posts": 0, "native_requests": 0, "duplicate_request": False, "http_status": None,
+                           "finish_reason": None, "stream_done": False, "prompt_tokens": None, "completion_tokens": None,
+                           "error": None}
+        server.reply_digest = None
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
+        worker.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def opencode_receipt(raw, previous_session):
     if len(raw) > 256 << 10:
         raise ValueError("OpenCode receipt exceeds the fixture bound")
@@ -239,16 +405,24 @@ class OpenCodeSession:
             self.env["OPENCODE_DISABLE_" + feature] = "1"
 
     def reply(self, payload):
+        self.last_native = None
+        with vision_relay(self.port, payload) as relay:
+            self.last_native = relay.evidence
+            return self.request_relayed(payload, relay)
+
+    def request_relayed(self, payload, relay):
         model = {"modelID": MODEL, "name": "Private HOS vision qualification",
                  "capabilities": {"input": ["text", "image"], "output": ["text"], "tools": False},
                  "limit": {"context": 262144, "output": payload["max_completion_tokens"]},
                  "body": {key: payload[key] for key in (
-                     "reasoning_effort", "temperature", "top_p", "top_k", "seed", "response_format")}}
+                     "reasoning_effort", "temperature", "top_p", "top_k", "seed", "response_format", "reasoning_budget_tokens")
+                          if key in payload}}
+        model["body"]["stream_options"] = {"include_usage": True}
         config = {"model": "hos-gpu/worker", "small_model": "hos-gpu/worker", "default_agent": "vision-check",
                   "providers": {"hos-gpu": {"name": "Private HOS Gufo", "package": "@opencode/ai/providers/openai-compatible",
-                                           "settings": {"baseURL": f"http://127.0.0.1:{self.port}/v1", "apiKey": "local-unused"},
+                                           "settings": {"baseURL": f"http://127.0.0.1:{relay.server_port}/v1", "apiKey": "local-unused"},
                                            "models": {"worker": model}}},
-                  "agents": {"vision-check": {"mode": "primary", "steps": 1,
+                  "agents": {"vision-check": {"mode": "primary", "steps": 2,
                                               "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}},
                   "policies": [{"action": "provider.use", "resource": "*", "effect": "deny"},
                                {"action": "provider.use", "resource": "hos-gpu", "effect": "allow"}]}
@@ -269,9 +443,17 @@ class OpenCodeSession:
             prompt = content
         result = subprocess.run([*argv, "--", prompt], cwd=self.root, timeout=95, capture_output=True,
                                 env={**self.env, "OPENCODE_CONFIG_CONTENT": json.dumps(config)})
+        if relay.evidence["duplicate_request"] or relay.evidence["error"] or relay.evidence["native_requests"] != 1:
+            return None, None
         if result.returncode:
             return None, None
-        self.session, reply = opencode_receipt(result.stdout, self.session)
+        session, reply = opencode_receipt(result.stdout, self.session)
+        choice = reply["choices"][0]
+        visible_digest = hashlib.sha256(choice["message"]["content"].strip().encode()).hexdigest()
+        if choice["finish_reason"] != "stop" or visible_digest != relay.reply_digest:
+            relay.evidence["error"] = "opencode_native_reply_mismatch"
+            return None, None
+        self.session = session
         return None, reply
 
 
@@ -292,6 +474,9 @@ def run(hos, args, images, floor, opencode=None):
         if hos.gufo_service_epoch() != ("active", args.invocation) or sample_failed.is_set() or min(readings) < floor:
             raise RuntimeError("candidate or HOS memory floor check failed")
         payload = request(name, images, index)
+        budget = getattr(args, "reasoning_budget_tokens", None)
+        if budget is not None:
+            payload["reasoning_budget_tokens"] = budget
         if history is not None:
             payload["messages"] = [*history, *payload["messages"]]
         t0 = time.monotonic()
@@ -304,6 +489,13 @@ def run(hos, args, images, floor, opencode=None):
             status, reply, error = None, None, "transport_or_decode_error"
         result = {"case": name, "round": index + 1, "status": status, "error": error,
                   "wall_seconds": round(time.monotonic() - t0, 3), **score_response(name, reply)}
+        if opencode is not None:
+            native = opencode.last_native
+            result["native_chat"] = native
+            if native and native["duplicate_request"]:
+                result["error"] = "duplicate_opencode_request"
+            elif native and native["error"]:
+                result["error"] = native["error"]
         if history is not None:
             user = payload["messages"][-1]
             result.update(history_messages=len(history), new_images=len(user["content"]) - 1
@@ -361,7 +553,11 @@ def main(argv=None):
     parser.add_argument("--rounds", type=int, choices=range(1, 5))
     parser.add_argument("--sustained", action="store_true", help="run three image and text pairs in one 256K session")
     parser.add_argument("--opencode", type=Path, help="run the sustained workload with an absolute OpenCode V2 executable")
+    parser.add_argument("--reasoning-budget-tokens", type=int, help="cap reasoning only in this sustained benchmark")
     args = parser.parse_args(argv)
+    budget = args.reasoning_budget_tokens
+    if budget is not None and (not args.sustained or not 0 <= budget <= SAMPLING["max_completion_tokens"] - 128):
+        parser.error("--reasoning-budget-tokens requires --sustained and at least 128 remaining completion tokens")
     if args.live != bool(args.invocation) or (args.invocation and not re.fullmatch(r"[a-f0-9]{32}", args.invocation)):
         parser.error("--live requires the already-running managed service --invocation")
     if args.sustained and (args.context != 262144 or args.rounds is not None):
@@ -382,7 +578,9 @@ def main(argv=None):
         cases = {name: (CASES | FOLLOWUPS)[name][2] for pair in SUSTAINED_PAIRS for name in pair} if args.sustained else {
             name: case[2] for name, case in CASES.items()}
         result = {"executed": False, "sustained": args.sustained, "cases": cases}
-    sampling = SAMPLING if args.opencode is None else {**SAMPLING, "stream": True}
+    sampling = {**SAMPLING, "stream": args.opencode is not None}
+    if budget is not None:
+        sampling["reasoning_budget_tokens"] = budget
     print(json.dumps({"images": IMAGES, "sampling": sampling, **result}, indent=2))
     return 0 if result.get("passed", True) else 1
 

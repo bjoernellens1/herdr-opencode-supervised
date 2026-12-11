@@ -56,10 +56,24 @@ Run the DFlash2 arm under its own already-admitted service invocation, with
 `--speculative dflash2` and distinct output files. The OpenCode trial uses a
 private standalone session, the same sampled fixture, pinned file attachments,
 and a tool-denied loopback-only provider configuration. It scores completed
-visible text and checks the session ID on every turn. It reports client token
-counts when available and leaves HTTP status empty. Both arms request a JSON
-object from Gufo and score the same exact output contract. OpenCode streams its
-responses. Compare each transport between speculations using its own timing.
+visible text and checks the session ID on every turn. A disposable loopback
+relay forwards one verified Chat request per turn under the existing lease and
+refuses a second request before it reaches Gufo. Acceptance requires native
+`stop`, consistent usage, `[DONE]`, and the same visible reply in OpenCode.
+The report includes the first native result and counts of attempted and
+forwarded requests, even if OpenCode exits or retries. Native completion usage
+includes reasoning, while the client output token count is reported separately.
+Both arms request a JSON object and score the same exact output contract. The
+relay buffers bounded SSE for terminal validation, so the OpenCode duration
+covers the whole turn and does not measure TTFT.
+
+The fixture gives OpenCode room for its first normal response. Setting its
+agent to a single step injects a forced final-summary prompt into that first
+request, conflicting with the JSON check. The relay enforces the one-request
+limit independently. Add `--reasoning-budget-tokens 1024` to qualify the same
+six turns with a bounded reasoning phase while retaining the 2,048-token total
+cap. The option applies only to this fixture. Compare each transport and budget
+variant using its own evidence.
 
 This qualification measures a bounded warm session and reports elapsed time and
 observed memory. Projector overhead, concurrent sustained sessions and the 512K
@@ -74,4 +88,17 @@ constraint enabled, it passed the first two turns and hit the 2,048-token
 generation limit on the screenshot turn. A private follow-up held the completion
 limit at 2,048 and added a 1,024-token reasoning cap. Gufo recorded exactly
 three requests ending in `stop`. The first pair scored 5/5, and the screenshot
-scored 3/4, missing the active-count fact. The live harness gate remains open.
+scored 3/4, missing the active-count fact. The corrected OpenCode fixture
+removed the forced first-step summary. With the same reasoning cap and guard,
+MTP then scored 14/14 in 31.79 s across six native `stop` responses with one
+request per turn and matching visible text. Minimum available RAM was
+58.35 GiB. The matched DFlash2 OpenCode arm scored 14/14 in 30.95 s with the
+same guard and 58.34 GiB minimum available RAM. This qualifies the bounded
+one-slot OpenCode workload. The two-slot MTP follow-up occupied both slots with
+at least 54.27 GiB available. One session scored 14/14 and the other stopped
+on the screenshot JSON contract after a complete native reply. Under the
+matched two-slot DFlash2 profile, both sessions scored 14/14. Their elapsed
+times were 41.37 s and 32.92 s, with both slots observed processing and
+54.80 GiB minimum available RAM. Both managed services unloaded. This is one
+matched concurrent observation. Repeatability and larger vision profiles
+still require qualification.

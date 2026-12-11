@@ -68,6 +68,13 @@ O1 evidence, same-name project SessionStart context and the gateway pause across
 worker restart. Native observer queue recovery and real NPU contention, warm preemption
 and exclusive reservation remain separate gates.
 
+The [private native takeover fixture](bench/HOS_TAKEOVER_CONTINUATION.md) also
+checks the H2 revision boundary. It switches the activated disposable worktree
+to an unrelated commit with the same tree. The plan and artifact hashes
+still verify, while the managed MCP reader refuses to return the checkpoint.
+After restoring the approved HEAD, the same native OpenCode terminal receives
+the exact checkpoint and completes its first turn through the scripted provider.
+
 ### Restricted explorer tool policy (P1)
 
 ```bash

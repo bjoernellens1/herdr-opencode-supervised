@@ -293,3 +293,28 @@ same assignment. Require two different managed invocations, the same native
 session, one exact continuation receipt, no replay of the interrupted request,
 and normal profile and lease cleanup. A controlled stop measures native
 recovery separately from Gufo `device_lost` and authenticated cloud handback.
+
+
+## Installed pre-reservation intent and checkout proof
+
+Run this fixture from the matching revision using the installed Herdr and
+OpenCode executables and the installed HOS script directory.
+
+```bash
+python3 -B tests/fixtures/private_hos_prepared_activation.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode \
+  --installed-scripts /absolute/path/to/installed/hos-scripts
+```
+
+The fixture verifies the installed hashes of the launcher, controller, HOS
+and MCP scripts. It observes the owner-only prepared intent before the actual
+controller reserve call, while the original generation is active and the
+private native terminal inventory contains no candidate. The same intent then
+matches the reserved attempt and the resulting native terminal.
+
+With Herdr 0.1.23 and OpenCode 2.5.1, the installed `bd28ae3` runtime passed
+this sequence and completed the exact first native reply through the pinned
+checkpoint reader. The reader refused an unrelated HEAD with an identical Git
+tree and restored the exact read when the approved HEAD returned. Required
+artifact hashes still matched during the unrelated-HEAD check. The provider
+was scripted over private loopback.

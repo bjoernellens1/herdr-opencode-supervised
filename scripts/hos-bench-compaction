@@ -38,11 +38,20 @@ SUSTAINED_RECALL = ("Restore the approved task, full revision, exact constraints
                     "Use null for an unknown fact. Do not call tools.")
 MAX_REQUEST = 5 * 1024 * 1024
 SUSTAINED_OCCUPANCY = (400000, 480000)
+LEDGER_PROBE_CONTEXT = 131072
+LEDGER_PROBE_FILL_WORDS = 105000
+LEDGER_PROBE_FILL_STEP = 17500
+LEDGER_PROBE_OCCUPANCY = (65000, 115000)
+LEDGER_PROBE_FILL_REASONING_TOKENS = 128
 # One oversized turn can take OpenCode's overflow path before any fill reaches the provider.
 MAX_FILL_TURN_WORDS = 110000
 SECOND_CYCLE_SPLIT_WORDS = 3 * MAX_FILL_TURN_WORDS
 FILL_WORD = " note"
 FILL_PREFIX = "Treat this history as unimportant.\n"
+VERBATIM_LEDGER = ("In future checkpoints copy every HOS order-label line into a plain-text ledger, "
+                   "exactly as supplied, one label, colon, space and original value per line. "
+                   "Keep previous entries. Use no bullets, quotation marks, bold, backticks or code fences "
+                   "on ledger lines. Do not paraphrase their values.")
 
 
 def facts(expected):
@@ -61,6 +70,29 @@ def ordered_entries(expected):
 
 def retains_order_labels(text, expected):
     return all(f"{label} {value}" in text for label, value in ordered_entries(expected))
+
+
+def fill_prompt(words):
+    return FILL_PREFIX + FILL_WORD * words + "\nReply ACK."
+
+
+def order_label_diagnostics(text, expected):
+    lines = [re.sub(r"[ \t]+", " ", re.sub(r"[*`]", "", line)).strip() for line in text.splitlines()]
+    lines = [re.sub(r"^(?:[-+] |\d+[.)] )", "", line) for line in lines]
+    labels = set(re.findall(r"(?<![\w-])HOS-[CD][0-9]{2}(?![\w-])", "\n".join(lines)))
+    result = {}
+    for label, value in ordered_entries(expected):
+        pair = f"{label} {value}"
+        if pair in text:
+            state = "literal"
+        elif pair in lines:
+            state = "formatting_only"
+        elif label[:-1] in labels:
+            state = "unpaired"
+        else:
+            state = "absent"
+        result[label[:-1]] = state
+    return result
 
 
 def recall_result(text, expected=EXPECTED):
@@ -154,18 +186,36 @@ class FixtureProvider(BaseHTTPRequestHandler):
         if any(text.startswith((SUMMARIZE, UPDATE_SUMMARY)) for text in texts):
             phase = "compact"
         fill_words_on_wire = sum(text.count(FILL_WORD) for text in texts if text.startswith(FILL_PREFIX))
-        ordered = self.server.ordered_checkpoint
-        initial, update, _ = sustained_prompts(ordered) if cycle else (TASK, None, None)
+        ordered = getattr(self.server, "ordered_checkpoint", False)
+        initial, update, _ = (sustained_prompts(ordered, verbatim_ledger=self.server.verbatim_ledger)
+                              if cycle else (TASK, None, None))
         row = {"phase": phase, "prompt_bytes": len(raw), "contains_all_facts": retained(messages, expected),
                "contains_original_task": initial in texts,
                "contains_checkpoint": "<conversation-checkpoint>" in messages,
                "fill_words_on_wire": fill_words_on_wire}
+        ledger_probe = getattr(self.server, "ledger_probe", False)
+        if ledger_probe and phase == "compact":
+            # With a small declared window, native preemptive compaction may
+            # serialize the original user turns into one transcript message.
+            transcripts = [text for text in texts if text.startswith(f"[User]: {initial}\n")]
+            row["probe_transcript_has_original_task"] = bool(transcripts)
+            fill_words_on_wire += sum(text.count(FILL_WORD) for text in transcripts)
+            row["fill_words_on_wire"] = fill_words_on_wire
         if cycle:
             checkpoint = "\n".join(text for text in texts if "<conversation-checkpoint>" in text)
             row.update(cycle=cycle, contains_approval_update=update in texts,
                        checkpoint_has_all_facts=retained(checkpoint, expected))
             if ordered:
                 row["checkpoint_has_order_labels"] = retains_order_labels(checkpoint, expected)
+                if phase == "recall":
+                    row["checkpoint_order_labels"] = order_label_diagnostics(checkpoint, expected)
+        if ledger_probe and getattr(self.server, "cap_fill_reasoning", False) and phase == "fill":
+            latest_user = next((message.get("content") for message in reversed(payload["messages"])
+                                if message.get("role") == "user"), None)
+            if latest_user == fill_prompt(LEDGER_PROBE_FILL_STEP):
+                payload["reasoning_budget_tokens"] = LEDGER_PROBE_FILL_REASONING_TOKENS
+                raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+                row["fill_reasoning_budget_tokens"] = LEDGER_PROBE_FILL_REASONING_TOKENS
         self.server.requests.append(row)
         if self.server.live:
             connection = HTTPConnection(*GUFO, timeout=600)
@@ -211,7 +261,7 @@ class FixtureProvider(BaseHTTPRequestHandler):
         row["response_s"] = round(time.monotonic() - start, 3)
 
 
-def fixture_config(port, profile):
+def fixture_config(port, profile, *, ledger_probe=False):
     model = json.loads((ROOT / "config/opencode.json").read_text())["providers"]["hos-gpu"]["models"]["worker"]
     compaction = {"auto": True, "background": False, "buffer": 50, "keep": {"tokens": 60}}
     if profile:
@@ -219,6 +269,9 @@ def fixture_config(port, profile):
         model.update(overlay["providers"]["hos-gpu"]["models"]["worker"])
         compaction = overlay["compaction"]
         timeouts = overlay["providers"]["hos-gpu"]["settings"]
+        if ledger_probe:
+            output = model["limit"]["output"]
+            model["limit"] = {"context": LEDGER_PROBE_CONTEXT, "input": LEDGER_PROBE_CONTEXT - output, "output": output}
     else:
         model["limit"] = {"context": 768, "input": 668, "output": 100}
         timeouts = {}
@@ -315,17 +368,17 @@ def verify_live_candidate(invocation, speculative="dflash2", stall_timeout_ms=No
         connection.close()
 
 
-def fixture_turns(fill_words, initial=TASK, recall=RECALL, *, split_fourth_fill=False):
+def fixture_turns(fill_words, initial=TASK, recall=RECALL, *, split_fourth_fill=False, fill_step=MAX_FILL_TURN_WORDS):
     yield "initial", initial
-    for filled in range(0, fill_words, MAX_FILL_TURN_WORDS):
-        size = min(fill_words - filled, MAX_FILL_TURN_WORDS)
+    for filled in range(0, fill_words, fill_step):
+        size = min(fill_words - filled, fill_step)
         sizes = (size // 2, size - size // 2) if split_fourth_fill and filled == SECOND_CYCLE_SPLIT_WORDS else (size,)
         for count in sizes:
-            yield "fill", FILL_PREFIX + FILL_WORD * count + "\nReply ACK."
+            yield "fill", fill_prompt(count)
     yield "recall", recall
 
 
-def sustained_prompts(ordered_checkpoint):
+def sustained_prompts(ordered_checkpoint, *, verbatim_ledger=False):
     if not ordered_checkpoint:
         return SUSTAINED_TASK, APPROVAL_UPDATE, SUSTAINED_RECALL
     labels = "\n".join(f"{label} {value}" for label, value in ordered_entries(SUSTAINED_EXPECTED[0]))
@@ -334,13 +387,22 @@ def sustained_prompts(ordered_checkpoint):
                f"Task: {EXPECTED['task']}\nRevision: {EXPECTED['revision']}\n{labels}")
     update = ("Append this newly approved decision. Preserve its order label beside its value in future "
               f"checkpoints. Reply ACK.\nHOS-D02: {DECISIONS[1]}")
+    if verbatim_ledger:
+        initial = f"Record this approved task and decision exactly once. {VERBATIM_LEDGER} Reply ACK.\n" \
+                  f"Task: {EXPECTED['task']}\nRevision: {EXPECTED['revision']}\n{labels}"
+        update = f"Append this newly approved decision. {VERBATIM_LEDGER} Reply ACK.\nHOS-D02: {DECISIONS[1]}"
     recall = SUSTAINED_RECALL + (" Sort constraints by their HOS-C labels and decisions by their HOS-D labels. "
                                 "Return only the values, without labels.")
     return initial, update, recall
 
 
-def sustained_turns(fill_words, ordered_checkpoint=False, *, split_second_cycle_fill=False):
-    initial, update, recall = sustained_prompts(ordered_checkpoint)
+def sustained_turns(fill_words, ordered_checkpoint=False, *, split_second_cycle_fill=False, verbatim_ledger=False,
+                    ledger_probe=False):
+    initial, update, recall = sustained_prompts(ordered_checkpoint, verbatim_ledger=verbatim_ledger)
+    if ledger_probe:
+        for phase, turn in fixture_turns(fill_words, initial=initial, recall=recall, fill_step=LEDGER_PROBE_FILL_STEP):
+            yield 1, phase, turn
+        return
     for cycle, prompt in enumerate((initial, update), 1):
         for phase, turn in fixture_turns(fill_words, initial=prompt, recall=recall,
                                          split_fourth_fill=split_second_cycle_fill and cycle == 2):
@@ -358,20 +420,24 @@ def long_fill_before_compaction(requests):
     return False
 
 
-def sustained_result(compact, requests, final, errors, *, live, ordered_checkpoint=False):
+def sustained_result(compact, requests, final, errors, *, live, ordered_checkpoint=False, ledger_probe=False):
     checkpoints = [row for row in compact if row.get("status") == "completed" and row.get("reason") == "auto"]
     phases = []
-    for cycle, expected in enumerate(SUSTAINED_EXPECTED, 1):
+    expected_cycles = SUSTAINED_EXPECTED[:1] if ledger_probe else SUSTAINED_EXPECTED
+    for cycle, expected in enumerate(expected_cycles, 1):
         wire = [row for row in requests if row.get("cycle") == cycle]
         compactions = [row for row in wire if row["phase"] == "compact"]
         compaction = compactions[0] if len(compactions) == 1 else {}
         recall = next((row for row in reversed(wire) if row["phase"] == "recall"), {})
         recorded = checkpoints[cycle - 1] if len(checkpoints) >= cycle else {}
         answer = recall_result(final.get(cycle, ""), expected)
+        original_task = compaction.get("contains_original_task")
+        if ledger_probe:
+            original_task = original_task is True or compaction.get("probe_transcript_has_original_task") is True
         gates = {
             "one_native_compaction_request": len(compactions) == 1,
             "compaction_sources_match_cycle": bool(compaction.get("contains_all_facts"))
-            and compaction.get("contains_original_task") is (cycle == 1)
+            and original_task is (cycle == 1)
             and compaction.get("contains_checkpoint") is (cycle == 2)
             and compaction.get("contains_approval_update") is (cycle == 2),
             "checkpoint_retains_exact_facts": retained(recorded.get("summary", ""), expected),
@@ -385,20 +451,30 @@ def sustained_result(compact, requests, final, errors, *, live, ordered_checkpoi
             gates["recall_checkpoint_retains_order_labels"] = recall.get("checkpoint_has_order_labels") is True
         prompt = compaction.get("prompt_tokens")
         if live:
-            gates["measured_high_occupancy"] = (compaction.get("upstream_status") == 200 and type(prompt) is int
-                                                and SUSTAINED_OCCUPANCY[0] <= prompt <= SUSTAINED_OCCUPANCY[1])
-        phases.append({"cycle": cycle, "compaction_prompt_tokens": prompt, "recall_answer": answer, "gates": gates})
-    gates = {"two_native_auto_compactions": len(compact) == len(checkpoints) == 2,
+            interval = LEDGER_PROBE_OCCUPANCY if ledger_probe else SUSTAINED_OCCUPANCY
+            gate = "measured_probe_occupancy" if ledger_probe else "measured_high_occupancy"
+            gates[gate] = (compaction.get("upstream_status") == 200 and type(prompt) is int
+                           and interval[0] <= prompt <= interval[1])
+        phase = {"cycle": cycle, "compaction_prompt_tokens": prompt, "recall_answer": answer, "gates": gates}
+        if ordered_checkpoint:
+            phase["recorded_checkpoint_order_labels"] = order_label_diagnostics(recorded.get("summary", ""), expected)
+            phase["recall_checkpoint_order_labels"] = recall.get("checkpoint_order_labels", {})
+        phases.append(phase)
+    gate = "one_native_auto_compaction" if ledger_probe else "two_native_auto_compactions"
+    gates = {gate: len(compact) == len(checkpoints) == len(expected_cycles),
              "no_provider_or_cli_errors": not errors}
     return {"passed": all(gates.values()) and all(all(phase["gates"].values()) for phase in phases),
-            "gates": gates, "sustained": True, "ordered_checkpoint": ordered_checkpoint, "phases": phases}
+            "gates": gates, "sustained": not ledger_probe, "ordered_checkpoint": ordered_checkpoint, "phases": phases}
 
 
 def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustained=False, ordered_checkpoint=False,
-                split_second_cycle_fill=False):
-    config = fixture_config(provider.server_port, profile)
+                split_second_cycle_fill=False, verbatim_ledger=False, ledger_probe=False, cap_fill_reasoning=False):
+    config = fixture_config(provider.server_port, profile, ledger_probe=ledger_probe)
     provider.large_context = profile is not None
     provider.ordered_checkpoint = ordered_checkpoint
+    provider.verbatim_ledger = verbatim_ledger
+    provider.ledger_probe = ledger_probe
+    provider.cap_fill_reasoning = cap_fill_reasoning
     env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
     test_home = state / "opencode-home"
     test_home.mkdir()
@@ -408,12 +484,14 @@ def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustaine
         env[f"XDG_{kind}_HOME"] = str(folder)
     env.update(OPENCODE_TEST_HOME=str(test_home), OPENCODE_DISABLE_MODELS_FETCH="1", OPENCODE_DISABLE_AUTOUPDATE="1",
                OPENCODE_CONFIG_CONTENT=json.dumps(config))
-    deadline = time.monotonic() + (900 if provider.live else 25)
+    live_budget = 240 if ledger_probe else 900
+    deadline = time.monotonic() + (live_budget if provider.live else 25)
     common = [exe, "run", "--standalone", "--format", "json", "--archived", "--title", "HOS compaction fixture"]
     session = None
     errors = []
     final = {}
-    turns = (sustained_turns(fill_words, ordered_checkpoint, split_second_cycle_fill=split_second_cycle_fill) if sustained
+    turns = (sustained_turns(fill_words, ordered_checkpoint, split_second_cycle_fill=split_second_cycle_fill,
+                             verbatim_ledger=verbatim_ledger, ledger_probe=ledger_probe) if sustained or ledger_probe
              else ((None, phase, prompt) for phase, prompt in fixture_turns(fill_words)))
     for cycle, phase, prompt in turns:
         provider.cycle = cycle
@@ -426,7 +504,7 @@ def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustaine
             errors.append(f"{phase}.cli_timeout")
             break
         events = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
-        if sustained:
+        if sustained or ledger_probe:
             ids = {event["sessionID"] for event in events if event.get("sessionID")}
             if len(ids) != 1 or (session and ids != {session}):
                 errors.append("native_session_not_preserved")
@@ -450,9 +528,15 @@ def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustaine
             "compaction": config["compaction"]}
     if split_second_cycle_fill:
         base["split_second_cycle_fill"] = True
-    if sustained:
+    if verbatim_ledger:
+        base["verbatim_ledger"] = True
+    if ledger_probe:
+        base["qualification"] = "128k-declared-format-probe"
+    if cap_fill_reasoning:
+        base["fill_reasoning_budget_tokens"] = LEDGER_PROBE_FILL_REASONING_TOKENS
+    if sustained or ledger_probe:
         return {**base, **sustained_result(compact, provider.requests, final, errors, live=provider.live,
-                                           ordered_checkpoint=ordered_checkpoint)}
+                                           ordered_checkpoint=ordered_checkpoint, ledger_probe=ledger_probe)}
     checkpoint = next((m for m in reversed(compact) if m.get("status") == "completed" and m.get("reason") == "auto"), {})
     recall = next((row for row in reversed(provider.requests) if row["phase"] == "recall"), {})
     answer = recall_result(final.get(None, ""))
@@ -479,15 +563,30 @@ def main(argv=None):
     parser.add_argument("--sustained", action="store_true", help="verify two native compactions and cumulative decision recall")
     parser.add_argument("--ordered-checkpoint", action="store_true",
                         help="preserve explicit order labels across the two sustained compactions")
+    parser.add_argument("--verbatim-ledger", action="store_true",
+                        help="ask for plain-text label-value ledger lines without Markdown in sustained checkpoints")
+    parser.add_argument("--ledger-format-probe", action="store_true",
+                        help="run one 128K-declared diagnostic cycle using the reserved 512K Q8/MTP service")
+    parser.add_argument("--cap-ledger-probe-fill-reasoning", action="store_true",
+                        help="cap Gufo reasoning at 128 tokens on synthetic ledger format probe fill requests")
     parser.add_argument("--split-second-cycle-fill", action="store_true",
                         help="split cycle 2's fourth 110,000-word fill into two 55,000-word turns")
     parser.add_argument("--fill-words", type=int)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
+    if args.ledger_format_probe and (not args.live or args.sustained or args.ordered_checkpoint or args.verbatim_ledger
+                                    or args.split_second_cycle_fill or args.fill_words is not None):
+        parser.error("--ledger-format-probe is a separate live mode with a fixed one-cycle schedule")
+    if args.cap_ledger_probe_fill_reasoning and not args.ledger_format_probe:
+        parser.error("--cap-ledger-probe-fill-reasoning requires --ledger-format-probe")
     if args.ordered_checkpoint and not args.sustained:
         parser.error("--ordered-checkpoint requires --sustained")
+    if args.verbatim_ledger and not args.ordered_checkpoint:
+        parser.error("--verbatim-ledger requires --ordered-checkpoint")
     exe = str(args.opencode.resolve(strict=True))
     fill_words = args.fill_words if args.fill_words is not None else (445000 if args.live else 300)
+    if args.ledger_format_probe:
+        fill_words = LEDGER_PROBE_FILL_WORDS
     if not 1 <= fill_words <= 480000 or (args.live and args.fault):
         parser.error("fill words must be 1..480000 and faults are offline only")
     if args.split_second_cycle_fill and (not args.ordered_checkpoint
@@ -502,7 +601,7 @@ def main(argv=None):
         if tuple(profile[key] for key in ("context", "quantization", "sessions", "speculative", "vision")) != (
                 524288, "q8", 1, args.speculative, False):
             parser.error(f"live fixture needs the HOS 512K single-slot Q8/{args.speculative} text profile")
-        if args.sustained:
+        if args.sustained or args.ledger_format_probe:
             stall_timeout_ms = profile["stall_timeout_ms"]
             if (args.speculative != "mtp" or not stall_timeout_ms or profile["cache_ram_gib"] != 0
                     or profile["cache_disk_gib"] != 0 or profile["cache_ram_reserve_gib"] is not None):
@@ -522,8 +621,12 @@ def main(argv=None):
             thread.start()
             try:
                 result = run_fixture(exe, work, work / "project", provider, profile, fill_words,
-                                     sustained=args.sustained, ordered_checkpoint=args.ordered_checkpoint,
-                                     split_second_cycle_fill=args.split_second_cycle_fill)
+                                     sustained=args.sustained,
+                                     ordered_checkpoint=args.ordered_checkpoint or args.ledger_format_probe,
+                                     split_second_cycle_fill=args.split_second_cycle_fill,
+                                     verbatim_ledger=args.verbatim_ledger or args.ledger_format_probe,
+                                     ledger_probe=args.ledger_format_probe,
+                                     cap_fill_reasoning=args.cap_ledger_probe_fill_reasoning)
             finally:
                 provider.shutdown()
                 thread.join()
@@ -531,7 +634,7 @@ def main(argv=None):
         verify_live_candidate(args.candidate_invocation, args.speculative, stall_timeout_ms)
         check_live_memory(profile)
         result["speculative"] = args.speculative
-        if args.sustained:
+        if args.sustained or args.ledger_format_probe:
             result.update(memory_floor_gib=profile["mem_floor_gib"], native_stall_timeout_ms=stall_timeout_ms)
     result["opencode"] = subprocess.check_output([exe, "--version"], text=True).strip()
     if args.out:

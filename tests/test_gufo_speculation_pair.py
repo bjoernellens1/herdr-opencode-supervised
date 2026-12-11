@@ -150,10 +150,10 @@ private_canary 9
         respond = fixture.fake_frames
         received = []
 
-        def capture(payload, *args):
+        def capture(payload, *args, **kwargs):
             received.append({key: payload[key] for key in ("reasoning_effort", "reasoning_budget_tokens",
                                                             "max_completion_tokens", "max_tokens") if key in payload})
-            return respond(payload, *args)
+            return respond(payload, *args, **kwargs)
 
         binary = os.environ["HOS_TEST_OPENCODE"]
         with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), fixture.FixtureProvider) as server:

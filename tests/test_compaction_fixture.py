@@ -8,7 +8,8 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from urllib.request import Request, urlopen
 
 
 FIXTURE = Path(__file__).resolve().parents[1] / "scripts" / "hos-bench-compaction"
@@ -214,6 +215,104 @@ class FixtureQualification(unittest.TestCase):
         split_at = [position for position, row in enumerate(original) if row == (2, "fill", 110000)][3]
         self.assertEqual(schedule(True), original[:split_at] + [(2, "fill", 55000)] * 2 + original[split_at + 1:])
 
+    def test_verbatim_ledger_keeps_approval_values_and_recall_unchanged(self):
+        fixture = runpy.run_path(str(FIXTURE))
+        prompts = fixture["sustained_prompts"]
+        initial, update, recall = prompts(True, verbatim_ledger=True)
+        self.assertIn(fixture["VERBATIM_LEDGER"], initial)
+        self.assertIn(fixture["VERBATIM_LEDGER"], update)
+        self.assertTrue(fixture["retains_order_labels"](initial, fixture["SUSTAINED_EXPECTED"][0]))
+        self.assertIn("HOS-D02: " + fixture["DECISIONS"][1], update)
+        self.assertEqual(recall, prompts(True)[2])
+
+    def test_order_label_diagnostics_distinguish_formatting_swaps_and_missing(self):
+        fixture = runpy.run_path(str(FIXTURE))
+        expected = fixture["SUSTAINED_EXPECTED"][0]
+        first, second, third = expected["constraints"]
+        report = fixture["order_label_diagnostics"](
+            f"1. **HOS-C01:**\t`{first}`\n- HOS-C02: {third}\nHOS-C03: {second}\n{expected['decisions'][0]}",
+            expected,
+        )
+        self.assertEqual(report, {"HOS-C01": "formatting_only", "HOS-C02": "unpaired", "HOS-C03": "unpaired",
+                                  "HOS-D01": "absent"})
+
+    def test_probe_receipt_has_one_cycle_and_its_own_occupancy_gate(self):
+        fixture = runpy.run_path(str(FIXTURE))
+        expected = fixture["SUSTAINED_EXPECTED"][0]
+        summary = "\n".join(f"{label} {value}" for label, value in fixture["ordered_entries"](expected)) + "\n" + json.dumps(expected)
+        compact = [{"status": "completed", "reason": "auto", "summary": summary}]
+        requests = [
+            {"phase": "compact", "cycle": 1, "contains_all_facts": True, "contains_original_task": True,
+             "contains_checkpoint": False, "contains_approval_update": False, "prompt_tokens": 105000,
+             "upstream_status": 200},
+            {"phase": "recall", "cycle": 1, "checkpoint_has_all_facts": True,
+             "checkpoint_has_order_labels": True, "contains_original_task": False, "contains_approval_update": False},
+        ]
+        result = fixture["sustained_result"](compact, requests, {1: json.dumps(expected)}, [], live=True,
+                                               ordered_checkpoint=True, ledger_probe=True)
+        self.assertTrue(result["passed"])
+        self.assertFalse(result["sustained"])
+        self.assertEqual(len(result["phases"]), 1)
+        self.assertTrue(result["gates"]["one_native_auto_compaction"])
+        self.assertTrue(result["phases"][0]["gates"]["measured_probe_occupancy"])
+        self.assertNotIn("measured_high_occupancy", result["phases"][0]["gates"])
+        wrapped = {**requests[0], "contains_original_task": False, "probe_transcript_has_original_task": True,
+                   "prompt_tokens": 70115}
+        result = fixture["sustained_result"](compact, [wrapped, requests[1]], {1: json.dumps(expected)}, [],
+                                               live=True, ordered_checkpoint=True, ledger_probe=True)
+        self.assertTrue(result["passed"])
+        wrapped["probe_transcript_has_original_task"] = False
+        result = fixture["sustained_result"](compact, [wrapped, requests[1]], {1: json.dumps(expected)}, [],
+                                               live=True, ordered_checkpoint=True, ledger_probe=True)
+        self.assertFalse(result["phases"][0]["gates"]["compaction_sources_match_cycle"])
+
+    def test_fill_reasoning_cap_only_rewrites_exact_synthetic_probe_fill_wire(self):
+        fixture = runpy.run_path(str(FIXTURE))
+        handler = fixture["FixtureProvider"]
+        fill = {"role": "user", "content": fixture["fill_prompt"](fixture["LEDGER_PROBE_FILL_STEP"])}
+        control = {"role": "user", "content": "Ordinary native continuation"}
+        summary = {"role": "user", "content": fixture["SUMMARIZE"]}
+        cap = fixture["LEDGER_PROBE_FILL_REASONING_TOKENS"]
+        upstream = MagicMock()
+        connection = upstream.return_value
+        response = connection.getresponse.return_value.__enter__.return_value
+        response.status, response.readline.return_value = 200, b""
+        with fixture["ThreadingHTTPServer"](("127.0.0.1", 0), handler) as server:
+            server.live, server.requests, server.cycle = True, [], 1
+            server.ordered_checkpoint, server.verbatim_ledger = True, True
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                with patch.dict(handler.do_POST.__globals__, HTTPConnection=upstream):
+                    for probe, scoped, phase, messages, expected_phase, should_cap in (
+                        (True, True, "fill", [fill], "fill", True),
+                        (True, False, "fill", [fill], "fill", False),
+                        (False, True, "fill", [fill], "fill", False),
+                        (True, True, "fill", [fill, control], "fill", False),
+                        (True, True, "fill", [fill, summary], "compact", False),
+                        (True, True, "initial", [control], "initial", False),
+                        (True, True, "recall", [fill, control], "recall", False),
+                    ):
+                        with self.subTest(probe=probe, scoped=scoped, phase=phase, expected_phase=expected_phase):
+                            server.ledger_probe, server.cap_fill_reasoning, server.phase = probe, scoped, phase
+                            request_body = {"model": "hos-qwen4", "messages": messages, "reasoning_effort": "medium",
+                                            "reasoning_budget_tokens": 4096, "max_completion_tokens": 16384}
+                            raw = json.dumps(request_body, indent=2).encode()
+                            url = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+                            with urlopen(Request(url, data=raw), timeout=3) as reply:
+                                self.assertEqual(reply.status, 200)
+                            forwarded = connection.request.call_args.kwargs["body"]
+                            self.assertEqual(server.requests[-1]["phase"], expected_phase)
+                            if should_cap:
+                                self.assertEqual(json.loads(forwarded), {**request_body, "reasoning_budget_tokens": cap})
+                                self.assertEqual(server.requests[-1]["fill_reasoning_budget_tokens"], cap)
+                            else:
+                                self.assertEqual(forwarded, raw)
+                                self.assertNotIn("fill_reasoning_budget_tokens", server.requests[-1])
+            finally:
+                server.shutdown()
+                worker.join()
+
     @staticmethod
     def frames_with_checkpoint_carryover(fake_frames):
         long_reply_sent = False
@@ -238,11 +337,25 @@ class FixtureQualification(unittest.TestCase):
         return response
 
     def run_native_512k(self, *, sustained=False, ordered_checkpoint=False, split_second_cycle_fill=False,
-                        checkpoint_carryover=False):
+                        checkpoint_carryover=False, ledger_probe=False, damage_label_pairs=False,
+                        cap_fill_reasoning=False):
         fixture = runpy.run_path(str(FIXTURE))
         run = fixture["run_fixture"]
         scripted = ({"fake_frames": self.frames_with_checkpoint_carryover(fixture["fake_frames"])}
                     if checkpoint_carryover else {})
+        if damage_label_pairs:
+            def damage_response(payload, phase, fault, messages, usage, expected, **options):
+                frames = list(fixture["fake_frames"](payload, phase, fault, messages, usage, expected, **options))
+                if phase == "compact":
+                    delta = frames[0]["choices"][0]["delta"]
+                    delta["content"] = (delta["content"].replace("HOS-C01:", "**HOS-C01:**")
+                                        .replace("HOS-C02:", "fixture-placeholder:")
+                                        .replace("HOS-C03:", "HOS-C02:")
+                                        .replace("fixture-placeholder:", "HOS-C03:")
+                                        .replace("HOS-D01: ", ""))
+                return frames
+
+            scripted["fake_frames"] = damage_response
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
             projects = state / "project"
@@ -253,8 +366,12 @@ class FixtureQualification(unittest.TestCase):
                 thread.start()
                 try:
                     with patch.dict(run.__globals__, scripted):
-                        result = run(NATIVE, state, projects, provider, PROFILE_512K, 445000, sustained=sustained,
-                                     ordered_checkpoint=ordered_checkpoint, split_second_cycle_fill=split_second_cycle_fill)
+                        fill = fixture["LEDGER_PROBE_FILL_WORDS"] if ledger_probe else 445000
+                        result = run(NATIVE, state, projects, provider, PROFILE_512K, fill, sustained=sustained,
+                                     ordered_checkpoint=ordered_checkpoint or ledger_probe,
+                                     split_second_cycle_fill=split_second_cycle_fill,
+                                     verbatim_ledger=ledger_probe, ledger_probe=ledger_probe,
+                                     cap_fill_reasoning=cap_fill_reasoning)
                 finally:
                     provider.shutdown()
                     thread.join()
@@ -293,6 +410,32 @@ class FixtureQualification(unittest.TestCase):
         for phase in result["phases"]:
             self.assertTrue(phase["gates"]["recorded_checkpoint_retains_order_labels"])
             self.assertTrue(phase["gates"]["recall_checkpoint_retains_order_labels"])
+
+    @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
+    def test_native_short_probe_identifies_formatting_swaps_and_missing_labels(self):
+        exact = self.run_native_512k(ledger_probe=True, cap_fill_reasoning=True)
+        self.assertTrue(exact["passed"], exact)
+        self.assertEqual(exact["qualification"], "128k-declared-format-probe")
+        self.assertEqual(exact["limits"]["context"], 131072)
+        self.assertEqual(exact["compaction_count"], 1)
+        self.assertFalse(exact["sustained"])
+        self.assertTrue(any(row.get("probe_transcript_has_original_task") for row in exact["requests"]))
+        self.assertEqual(exact["fill_reasoning_budget_tokens"], 128)
+        capped = [row for row in exact["requests"] if "fill_reasoning_budget_tokens" in row]
+        self.assertTrue(capped)
+        self.assertTrue(all(row["phase"] == "fill" and row["fill_reasoning_budget_tokens"] == 128 for row in capped))
+        self.assertTrue(all(status == "literal" for status in exact["phases"][0]["recorded_checkpoint_order_labels"].values()))
+
+        damaged = self.run_native_512k(ledger_probe=True, damage_label_pairs=True)
+        self.assertFalse(damaged["passed"], damaged)
+        phase = damaged["phases"][0]
+        self.assertEqual(phase["recall_answer"]["status"], "exact")
+        self.assertTrue(phase["gates"]["checkpoint_retains_exact_facts"])
+        self.assertFalse(phase["gates"]["recorded_checkpoint_retains_order_labels"])
+        self.assertFalse(phase["gates"]["recall_checkpoint_retains_order_labels"])
+        statuses = {"HOS-C01": "formatting_only", "HOS-C02": "unpaired", "HOS-C03": "unpaired", "HOS-D01": "absent"}
+        self.assertEqual(phase["recorded_checkpoint_order_labels"], statuses)
+        self.assertEqual(phase["recall_checkpoint_order_labels"], statuses)
 
     @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
     def test_native_512k_split_retains_standalone_approval_with_checkpoint_carryover(self):

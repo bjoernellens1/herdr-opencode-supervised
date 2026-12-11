@@ -201,3 +201,48 @@ The reservation took 11 minutes 31.48 seconds. Minimum sampled available
 RAM was 37.43 GiB with a 16 GiB floor. Cleanup verified the original host
 profile digest, unloaded both managed units and released all six checked
 leases. The production selection remains Q4/MTP at 128K.
+
+### Verbatim ledger control
+
+Add `--verbatim-ledger` to the same reserved `--sustained
+--ordered-checkpoint --split-second-cycle-fill` run. The two approval turns
+ask for one verbatim plain-text ledger entry per line and forbid Markdown
+on those lines. The facts, recall prompt, fill schedule and acceptance
+gates stay the same.
+
+Ordered receipts now give one verdict per expected label for the stored
+summary and the forwarded recall checkpoint. `literal` meets the existing
+substring check. `formatting_only` identifies the same pair on one line
+after removing bullets, asterisks and backticks and normalizing
+horizontal whitespace. `unpaired` means the label is visible without a
+matched value. `absent` means the label was undetected. These verdicts
+record no checkpoint text. The strict literal gates still determine pass
+or fail. Older boolean-only receipts cannot distinguish these causes.
+
+For a shorter diagnostic, use the same managed one-slot Q8/MTP 512K
+service and reserve it through the same HOS experiment wrapper. Inside the
+reservation, pass the wrapper's attested invocation ID and keep its memory
+sampler running.
+
+```bash
+scripts/hos-bench-compaction --live --ledger-format-probe --speculative mtp \
+  --candidate-invocation "$invocation" --opencode /absolute/path/to/real/opencode \
+  --out /tmp/hos-q8-ledger-format.json
+```
+
+The probe declares 128K to OpenCode, leaves the model service at 512K and
+runs one cycle with six 17,500-word fills and a four-minute budget. Its
+receipt identifies the diagnostic and requires one native compaction at
+65,000–115,000 measured prompt tokens, exact label retention and exact
+checkpoint-only recall. If OpenCode compacts preemptively, the probe can
+verify the exact approval turn at the start of the compacted user
+transcript. The two-cycle 512K acceptance uses its own
+400,000–480,000 token bounds and requires a separate run.
+
+Add `--cap-ledger-probe-fill-reasoning` to isolate the time spent reasoning
+about synthetic `Reply ACK` fill turns. The loopback relay adds Gufo's
+`reasoning_budget_tokens: 128` only when the latest user message is the
+exact synthetic fill and the request is in the fill phase. The receipt
+records the requested cap overall and marks each modified fill request.
+Approval, compaction, recall and full-window requests retain their original
+bodies. This variant keeps the same short-probe acceptance gates.

@@ -196,6 +196,13 @@ python3 docs/bench/gufo-vision.py --live --invocation "$invocation" --context 26
   --opencode /absolute/path/to/real/opencode
 ```
 
+A private run with installed OpenCode 2.5.1 and a scripted provider observed
+both recalls overlap, verified count-to-generation body identity and matched
+all eight facts. The host attempt on 2026-12-11 stopped at admission with
+93.8 GiB available, an estimated 82.0 GiB footprint and a 16.0 GiB floor.
+The host profile digests matched, both managed backends were unloaded and
+the reservation was released. Live two-slot recall remains pending headroom.
+
 ### Counted visual recall at 300K–350K
 
 Select `--context 524288 --working-context` for one further Q8/MTP trial with

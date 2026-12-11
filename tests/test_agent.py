@@ -84,8 +84,11 @@ class Agent(unittest.TestCase):
         for backend, profile in (("gpu", "q8"), ("npu", "quality")):
             attempt = {"id": activation, "project": "hos", "local_holder": "local-qwen4", "generation": 8, "state": "reserved",
                        "profile": profile, "backend": backend, "launch_name": name}
+            settings = {"HOS_GPU_QUANTIZATION": "q8"}
+            if backend == "npu":
+                settings[hos.STRICT_SCOPED_SETTING] = "1"
             with self.subTest(backend=backend), patch.dict(os.environ, env, clear=True), \
-                 patch.object(hos, "host_env", return_value={"HOS_GPU_QUANTIZATION": "q8"}), \
+                 patch.object(hos, "host_env", return_value=settings), \
                  patch.object(hos, "git", return_value=self.tmp.name), \
                  patch.object(hos.sys.stdout, "isatty", return_value=True) as synthetic_status, \
                  patch.object(hos, "verify_scoped_opencode") as preflight, \
@@ -98,6 +101,8 @@ class Agent(unittest.TestCase):
             self.assertEqual(launch_env["HOS_MCP_LOCAL_SUPERVISOR"], "1")
             self.assertEqual(seen["agents"]["supervisor"], {**holder, "profile": profile})
             cfg = json.loads(launch_env["OPENCODE_CONFIG_CONTENT"])
+            self.assertNotIn("plugins", cfg)
+            self.assertNotIn(hos.STRICT_SCOPED_MANIFEST, launch_env)
             self.assertEqual(cfg["default_agent"], "hos-local-supervisor")
             self.assertEqual(cfg["agents"]["hos-local-supervisor"]["steps"], 300)
             preflight.assert_called_once()

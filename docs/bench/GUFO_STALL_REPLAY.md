@@ -154,14 +154,35 @@ Use an allowlisted timeline for an upstream report. Content tracing is unnecessa
 
 ## Distinguish cold prefill from a reproduced native stall
 
-For the cold control use arm `progress-control` and set `stall_cases=(cold-progress)`.
-Inspect the rendered count first through the same guarded native count endpoint.
-The offline pack has a 1.2 MB default cold request, with the size configurable. Aim
-for an actual cold prefill around 350K tokens within the loaded context. A completed
-request whose wall time exceeds 60 seconds with rising native prefill counts and
-the same invocation verifies that legitimate prefill can outlast the diagnostic
-watchdog threshold. Record the observed span if it finishes sooner. The protected
-production candidate remains the separate 300-second arm.
+Prepare a separate, private run directory for the positive control. Reuse the
+same reviewed Q4 model root and pinned image digest as the stall replay.
+
+```bash
+python3 docs/bench/gufo-stall-replay.py prepare --cold-prefill --out /private/q4-cold-prefill \
+  --models /absolute/path/to/local/hos/models \
+  --image 'ghcr.io/gufo-org/toolboxes/gufo-runtime:0.41.0@sha256:<approved-digest>'
+# After the existing accelerator owner releases both accelerators:
+scripts/hos experiment --exclusive -- python3 docs/bench/gufo-stall-replay.py \
+  run --out /private/q4-cold-prefill
+```
+
+The `progress-control` arm starts the managed Q4/MTP 512K candidate with one
+slot, RAM12, a private SSD64 cache cap and a 60-second native watchdog. It uses
+at most eight native token-count requests to find a synthetic input of
+210,000–222,000 rendered tokens. That band targets roughly 71–95 seconds of
+prefill using the observed Q4 rates. It sends the exact counted body once,
+with both cache reuse and persistence disabled and generation capped at 16
+tokens. The generation request has a 180-second ceiling.
+
+The result requires positive uncached token progress before and after 60 seconds,
+complete native prompt accounting with zero cached tokens, a first generated
+output after 60 seconds and a terminal stream without error. The same managed
+invocation and memory floor are checked after completion. A clean completion
+before the threshold leaves the control inconclusive. The calibration and
+summary keep counts, timings and request digests. Plan about two to three
+minutes including load and cleanup. The 300-second stall-reproduction arm
+and gateway request deadlines remain separate.
+[Q4 context timings](../CONTEXT_BENCH.md) · [Gufo 0.41 native prompt progress](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/server.md#prompt-progress)
 
 For a reproducible stall, require an admitted request with no advancing prefill
 or model output, and correlate its request ID with Gufo's native loss log and

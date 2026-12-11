@@ -90,15 +90,25 @@ def padded(body, message, target, turn):
     return body
 
 
+def fixture_settings():
+    tool = {"type": "function", "function": {"name": "fixture_record", "parameters": {
+        "type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}}
+    return {"model": "hos-qwen4", "tools": [tool], "tool_choice": "none", "reasoning_effort": "medium",
+            "temperature": 0, "seed": 0, "max_completion_tokens": 512, "stream": True,
+            "stream_options": {"include_usage": True}, "return_progress": True,
+            "cache_prompt": True, "cache_persist": True}
+
+
+def cold_progress_request(run_id, cold_bytes):
+    cold = {"role": "user", "content": f"Cold progress control {VERSION} {run_id}. "}
+    return padded({**fixture_settings(), "messages": [cold], "cache_prompt": False,
+                   "cache_persist": False, "max_completion_tokens": 16}, cold, cold_bytes, "cold")
+
+
 def synthetic_requests(run_id, cold_bytes, control):
     observed = historical_evidence()
     history = [{"role": "system", "content": f"{VERSION} {run_id}. Synthetic scope only. Reply briefly."}]
-    tool = {"type": "function", "function": {"name": "fixture_record", "parameters": {
-        "type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}}
-    settings = {"model": "hos-qwen4", "tools": [tool], "tool_choice": "none", "reasoning_effort": "medium",
-                "temperature": 0, "seed": 0, "max_completion_tokens": 512, "stream": True,
-                "stream_options": {"include_usage": True}, "return_progress": True,
-                "cache_prompt": True, "cache_persist": True}
+    settings = fixture_settings()
     for row in observed["requests"]:
         turn = row["request"]
         if turn == "r3":
@@ -121,10 +131,7 @@ def synthetic_requests(run_id, cold_bytes, control):
             body = {**body, "cache_prompt": False}
         yield turn, copy.deepcopy(body)
 
-    cold = {"role": "user", "content": f"Cold progress control {VERSION} {run_id}. "}
-    yield "cold-progress", padded({**settings, "messages": [cold], "cache_prompt": False,
-                                   "cache_persist": False, "max_completion_tokens": 16},
-                                  cold, cold_bytes, "cold")
+    yield "cold-progress", cold_progress_request(run_id, cold_bytes)
 
 
 def validate_runtime(arm, model_rel, argv, props):
@@ -192,10 +199,24 @@ def verify_arm(arm, invocation):
         raise ValueError("managed GPU service changed during preflight")
 
 
+def record_native_prefill(row, progress):
+    total, cache, processed, elapsed = (progress.get(key) for key in ("total", "cache", "processed", "time_ms"))
+    if (any(type(value) is not int for value in (total, cache, processed, elapsed))
+            or not (0 <= cache < processed <= total <= 524288) or not 0 <= elapsed < 2**53):
+        return
+    previous = row["native_prefill"]
+    if previous and (total != previous["total"] or cache != previous["cache"]
+                     or processed <= previous["processed"] or elapsed < previous["last_ms"]):
+        return
+    row["native_prefill"] = {"total": total, "cache": cache, "processed": processed,
+                             "first_ms": previous.get("first_ms", elapsed),
+                             "last_ms": elapsed, "updates": previous.get("updates", 0) + 1}
+
+
 def summarize_stream(stream, clock=time.monotonic):
     started = clock()
     row = {"complete": False, "heartbeats": 0, "prefill_updates": 0, "last_prefill_tokens": None,
-           "last_progress_s": None, "first_output_s": None, "error_code": None, "timings": {}}
+           "last_progress_s": None, "first_output_s": None, "error_code": None, "timings": {}, "native_prefill": {}}
     for raw in iter(lambda: stream.readline(MAX_STREAM_LINE + 1), b""):
         if len(raw) > MAX_STREAM_LINE:
             row["error_code"] = "oversized_stream_line"
@@ -222,6 +243,8 @@ def summarize_stream(stream, clock=time.monotonic):
         elapsed = round(clock() - started, 3)
         progress = event.get("prompt_progress")
         if isinstance(progress, dict):
+            if row["first_output_s"] is None and event.get("error") is None:
+                record_native_prefill(row, progress)
             processed = progress.get("processed")
             previous = row["last_prefill_tokens"]
             if type(processed) is int and processed >= 0 and (previous is None or processed > previous):

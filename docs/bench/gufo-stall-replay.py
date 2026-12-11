@@ -22,6 +22,11 @@ ROOT = Path(__file__).resolve().parents[2]
 PACK = runpy.run_path(str(Path(__file__).with_name("gufo-stall-pack.py")))
 UNIT = "hos-gpu.service"
 ARMS = ("watchdog", "watchdog-disk-off", "watchdog-mtp-off")
+PROGRESS_ARM = "progress-control"
+COLD_CASE = "cold-progress"
+# Historical one-slot Q4 prefills reached 2.95K tokens/s. This narrow band
+# targets about 71–95 seconds of cold prefill with a 60-second watchdog.
+COLD_TOKEN_WINDOW = (210000, 222000)
 MODEL = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
 PATH = re.compile(r"/[A-Za-z0-9_./-]+")
 INVOCATION = re.compile(r"[a-f0-9]{32}")
@@ -39,9 +44,11 @@ def write_json(path, value):
         print(json.dumps(value, indent=2, allow_nan=False), file=stream)
 
 
-def inputs(run_id):
+def inputs(run_id, *, cold_prefill=False):
+    if cold_prefill:
+        return {COLD_CASE: PACK["wire"](PACK["cold_progress_request"](run_id, 1200000))}
     return {case: PACK["wire"](body)
-            for case, body in PACK["synthetic_requests"](run_id, 1200000, "baseline") if case != "cold-progress"}
+            for case, body in PACK["synthetic_requests"](run_id, 1200000, "baseline") if case != COLD_CASE}
 
 
 def profile(model_root, image, arm, cache, mem_floor):
@@ -84,15 +91,18 @@ def check_inputs(root, image, models, run_id):
     return identity
 
 
-def prepare(root, image, models, run_id):
+def prepare(root, image, models, run_id, *, cold_prefill=False):
     identity = check_inputs(root, image, models, run_id)
     source = (ROOT / "scripts" / "gpu-server").read_text()
     stage_launcher(source, "hos-gufo-stall-preflight")
     root.mkdir(mode=0o700)
-    write_json(root / "plan.json", {"arms": list(ARMS), "run_id": run_id, "image": image,
-                                  "model_root": str(models), "launcher_sha256": digest(source.encode()),
-                                  "model_identity": identity,
-                                  "requests": {case: digest(body) for case, body in inputs(run_id).items()}})
+    requests = inputs(run_id, cold_prefill=cold_prefill)
+    plan = {"arms": [PROGRESS_ARM] if cold_prefill else list(ARMS), "run_id": run_id, "image": image,
+            "model_root": str(models), "launcher_sha256": digest(source.encode()), "model_identity": identity,
+            "requests": {case: digest(body) for case, body in requests.items()}}
+    if cold_prefill:
+        plan["cold_token_window"] = list(COLD_TOKEN_WINDOW)
+    write_json(root / "plan.json", plan)
 
 
 def control(*args):
@@ -225,7 +235,7 @@ def measure(case, raw, seconds):
             "sha256": digest(raw), "wall_s": round(time.monotonic() - started, 3), **row}
 
 
-def loss_evidence(invocation, request):
+def loss_evidence(invocation, request, stall_ms=300000):
     trace = subprocess.check_output(
         ["journalctl", "--user", "--no-pager", "-o", "cat", "-n", "500",
          "_SYSTEMD_INVOCATION_ID=" + invocation], text=True, timeout=10, stderr=subprocess.DEVNULL)
@@ -235,7 +245,7 @@ def loss_evidence(invocation, request):
         if "event=received " in line and "method=POST " in line and f"path={PACK['CHAT']} " in line:
             received = re.search(r"\brequest=(r[1-9][0-9]{0,11})\b", line)
             latest = received[1] if received else None
-        if "event=device_lost " in line and "scheduler made no progress for 300000 ms" in line:
+        if "event=device_lost " in line and f"scheduler made no progress for {stall_ms} ms" in line:
             watchdog = True
             matched = request is not None and request == latest
     final = service()
@@ -255,6 +265,54 @@ def recurred(rows, evidence):
             and evidence.get("state") in {"inactive", "failed"})
 
 
+def rendered_cold_prompt(raw):
+    transport = runpy.run_path(str(Path(__file__).with_name("gufo-token-count.py")))
+    try:
+        payload = transport["post"](18080, transport["COUNT_ROUTE"], raw, 10, max_request=PACK["MAX_COLD_BYTES"])
+        return transport["rendered_count"](payload)
+    except transport["ProbeFailure"] as exc:
+        raise ValueError(f"native cold prompt count failed: {exc.outcome}") from exc
+
+
+def calibrate_cold_prompt(run_id, count=rendered_cold_prompt):
+    low, high = 100000, PACK["MAX_COLD_BYTES"]
+    checks = []
+    for _ in range(8):
+        size = (low + high) // 2
+        raw = PACK["wire"](PACK["cold_progress_request"](run_id, size))
+        tokens = count(raw)
+        checks.append({"body_bytes": len(raw), "rendered_tokens": tokens})
+        if COLD_TOKEN_WINDOW[0] <= tokens <= COLD_TOKEN_WINDOW[1]:
+            return raw, {"rendered_tokens": tokens, "body_bytes": len(raw), "sha256": digest(raw), "checks": checks}
+        if tokens < COLD_TOKEN_WINDOW[0]:
+            low = size + 1
+        else:
+            high = size - 1
+        if low > high:
+            break
+    raise ValueError("could not calibrate the bounded cold prompt in eight native count checks")
+
+
+def cold_gates(row, tokens, same_invocation):
+    watchdog_ms = PACK["ARMS"][PROGRESS_ARM][3]
+    prefill = row["native_prefill"]
+    timing = row["timings"]
+    first_output = row["first_output_s"]
+    return {
+        "same_managed_invocation": same_invocation,
+        "cold_prompt_matches_count": (COLD_TOKEN_WINDOW[0] <= tokens <= COLD_TOKEN_WINDOW[1]
+                                      and timing.get("cache_n") == 0 and timing.get("prompt_n") == tokens
+                                      and prefill.get("cache") == 0 and prefill.get("total") == tokens
+                                      and prefill.get("processed") == tokens),
+        "native_progress_crosses_watchdog": (prefill.get("updates", 0) >= 2
+                                             and prefill["first_ms"] < watchdog_ms < prefill["last_ms"]),
+        "first_output_after_watchdog": first_output is not None and first_output > watchdog_ms / 1000,
+        "complete_generation": (row["status"] == 200 and row["request"] is not None and row["complete"]
+                                and row["error_code"] is None and row["curl_status"] == 0
+                                and 1 <= timing.get("predicted_n", 0) <= 16),
+    }
+
+
 def run_arm(hos, root, source, plan, arm, bodies, mem_floor):
     scratch = Path(tempfile.mkdtemp(prefix=arm + "-", dir=root))
     cache = scratch / "cache"
@@ -267,15 +325,21 @@ def run_arm(hos, root, source, plan, arm, bodies, mem_floor):
         hos["check_memory"]("gpu", settings)
         container = "hos-gufo-stall-" + scratch.name
         rows, evidence = [], {}
+        qualification = {}
         attempted = True
         with managed(hos, scratch, source, settings, container) as invocation:
             deadline = time.monotonic() + 1200
+            if arm == PROGRESS_ARM:
+                PACK["verify_arm"](arm, invocation)
+                raw, calibration = calibrate_cold_prompt(plan["run_id"])
+                write_json(root / f"{arm}-calibration.json", {"invocation": invocation, **calibration})
+                bodies = {COLD_CASE: raw}
             for case, body in bodies.items():
                 PACK["verify_arm"](arm, invocation)
                 remaining = int(deadline - time.monotonic())
                 if remaining < 1:
                     break
-                row = measure(case, body, min(520, remaining))
+                row = measure(case, body, min(180 if arm == PROGRESS_ARM else 520, remaining))
                 rows.append(row)
                 write_json(root / f"{arm}-{case}.json", {"invocation": invocation, **row})
                 if row["error_code"] is not None or not row["complete"] or row["curl_status"]:
@@ -284,11 +348,18 @@ def run_arm(hos, root, source, plan, arm, bodies, mem_floor):
                             if service().get("ActiveState") in {"inactive", "failed"}:
                                 break
                             time.sleep(1)
-                    evidence = loss_evidence(invocation, row["request"])
+                    evidence = loss_evidence(invocation, row["request"], PACK["ARMS"][arm][3])
                     break
+            if arm == PROGRESS_ARM and rows:
+                same_invocation = False
+                if rows[0]["complete"] and rows[0]["error_code"] is None and not rows[0]["curl_status"]:
+                    PACK["verify_arm"](arm, invocation)
+                    same_invocation = True
+                gates = cold_gates(rows[0], calibration["rendered_tokens"], same_invocation)
+                qualification = {"cold_progress_qualified": all(gates.values()), "gates": gates}
         outcome = {"arm": arm, "cases": len(rows), "completed": sum(
             bool(row["complete"] and row["error_code"] is None and not row["curl_status"]) for row in rows),
-            "matched_recurrence": recurred(rows, evidence), "service": evidence}
+            "matched_recurrence": recurred(rows, evidence), "service": evidence, **qualification}
         write_json(root / f"{arm}.json", outcome)
         return outcome
     finally:
@@ -304,16 +375,21 @@ def live(root):
     plan = json.loads((root / "plan.json").read_text())
     identity = check_inputs(root, plan["image"], Path(plan["model_root"]), plan["run_id"])
     source = (ROOT / "scripts" / "gpu-server").read_text()
-    bodies = inputs(plan["run_id"])
-    if (plan["launcher_sha256"] != digest(source.encode()) or plan["arms"] != list(ARMS)
+    cold_prefill = plan["arms"] == [PROGRESS_ARM]
+    arms = [PROGRESS_ARM] if cold_prefill else list(ARMS)
+    bodies = inputs(plan["run_id"], cold_prefill=cold_prefill)
+    if (plan["launcher_sha256"] != digest(source.encode()) or plan["arms"] != arms
             or plan["model_identity"] != identity
-            or plan["requests"] != {case: digest(body) for case, body in bodies.items()}):
+            or plan["requests"] != {case: digest(body) for case, body in bodies.items()}
+            or (cold_prefill and plan.get("cold_token_window") != list(COLD_TOKEN_WINDOW))):
         raise ValueError("prepared replay inputs changed")
     with (root / "run.started").open("x"):
         pass
     mem_floor = max(16, hos["mem_floor_gib"](hos["host_env"]()))
-    baseline = run_arm(hos, root, source, plan, ARMS[0], bodies, mem_floor)
+    baseline = run_arm(hos, root, source, plan, arms[0], bodies, mem_floor)
     print(json.dumps(baseline), flush=True)
+    if cold_prefill:
+        return 0 if baseline.get("cold_progress_qualified") else 1
     if baseline["matched_recurrence"]:
         valid = True
         for arm in ARMS[1:]:
@@ -335,14 +411,17 @@ def main():
     parser.add_argument("--image")
     parser.add_argument("--models", type=Path)
     parser.add_argument("--run-id", default="q4-stall-replay")
+    parser.add_argument("--cold-prefill", action="store_true", help="prepare a separate native cold-prefill control")
     args = parser.parse_args()
     root = args.out.resolve()
     try:
         if args.action == "prepare":
             if not args.image or args.models is None:
                 parser.error("prepare requires --image and --models")
-            prepare(root, args.image, args.models.resolve(strict=True), args.run_id)
+            prepare(root, args.image, args.models.resolve(strict=True), args.run_id, cold_prefill=args.cold_prefill)
             return 0
+        if args.cold_prefill:
+            parser.error("--cold-prefill applies to prepare; run uses the staged plan")
         if not PATH.fullmatch(str(root)) or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
             raise ValueError("replay requires a private prepared directory")
         signal.signal(signal.SIGTERM, interrupt)

@@ -31,6 +31,52 @@ checkpoint's plan and artifact hashes to match. It repeats checkout and ownershi
 checks before returning. The separate tool registration preserves the existing
 scope and approval paths for delegation.
 
+## Reserved Q8 model-participation benchmark
+
+Exercise the complete relay without touching an accelerator using the explicit
+CPU mode. Native activation, turn 0, the MCP read, and the reply all pass through
+the actual Herdr and OpenCode processes. This mode scripts the two upstream SSE
+responses and does not connect to Gufo.
+
+```bash
+python3 tests/fixtures/private_hos_q8_continuation.py --cpu-only \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+To qualify real model participation, use the already-owned, verified Q8/MTP
+text-only 256K one-slot managed Gufo invocation from an approved GPU qualification
+window. Run the command from the same foreground context that still holds both
+accelerator and experiment leases. Use its existing absolute `HOS_HOST_ENV`
+setting and actual invocation ID. A new `hos experiment` would drain the currently
+owned candidate. If the owner is a Python qualification fixture, pass the same
+inherited descriptors with `pass_fds=budget["lease_fds"](hos)` using the existing
+prefix-budget helper. Let the original owner perform service cleanup.
+
+```bash
+# Run inside the approved existing managed service owner's reserved command.
+invocation=$(systemctl --user show --value --property=InvocationID hos-gpu.service)
+python3 tests/fixtures/private_hos_q8_continuation.py \
+  --invocation "$invocation" --hc "$(command -v hc)" \
+  --opencode /absolute/path/to/real/opencode > /private/path/q8-takeover-result.json
+```
+
+The private native composition remains in Bubblewrap with private HOME, Herdr
+socket, and local activation fixtures. It has no accelerator nodes or host
+network. One private filesystem Unix socket bridges exactly the two approved
+primary Chat Completion requests to `127.0.0.1:18080`. It checks the fixed prompt,
+read-only tool set, text-only payload, and the sealed checkpoint's arrival in the
+second request. It checks the live managed invocation, launch profile, Gufo build,
+Q8 properties, and memory floor before and after each request. Upstream must select
+only the verified handover tool first and return the checkpoint's exact task
+acceptance reply second. The optional title stays local to the fixture. The
+relay makes no request retries and publishes only sealed evidence and hashes.
+
+This path measures real model behavior after private native activation. The
+private readiness endpoint is synthetic and requests go to the reserved native
+Gufo endpoint through the relay. The separate production gateway-admission gate
+uses the following managed follow-up. Neither a CPU-only pass nor a relayed Q8
+pass closes that gateway gate.
+
 ## Real managed Q8 follow-up
 
 Run this only in a dedicated benchmark window with the qualified Q8 HOS gateway

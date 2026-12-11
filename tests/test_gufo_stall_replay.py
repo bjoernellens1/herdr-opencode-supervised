@@ -26,14 +26,14 @@ class ManagedStallReplay(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
 
-    def prepare(self):
+    def prepare(self, **options):
         models = self.root / "models"
         for rel in (REPLAY["MODEL"], REPLAY["MODEL"].replace("00001-of", "00002-of")):
             shard = models / rel
             shard.parent.mkdir(parents=True, exist_ok=True)
             shard.write_bytes(b"synthetic stand-in")
         report = self.root / "report"
-        REPLAY["prepare"](report, IMAGE, models, "fixture")
+        REPLAY["prepare"](report, IMAGE, models, "fixture", **options)
         return report
 
     def test_prepare_is_offline_and_live_refuses_without_exclusive_leases(self):
@@ -48,6 +48,71 @@ class ManagedStallReplay(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("requires inherited hos experiment --exclusive leases", result.stderr)
         self.assertFalse((report / "run.started").exists())
+
+    def test_calibration_selects_the_exact_counted_body_within_fixed_workload_bounds(self):
+        requests = []
+
+        def count(body):
+            requests.append(body)
+            return len(body) // 4
+
+        raw, selected = REPLAY["calibrate_cold_prompt"]("fixture", count)
+        lower, upper = REPLAY["COLD_TOKEN_WINDOW"]
+        self.assertTrue(lower <= selected["rendered_tokens"] <= upper)
+        self.assertGreater(len(requests), 1)
+        self.assertLessEqual(len(requests), 8)
+        self.assertEqual(raw, requests[-1])
+        self.assertEqual(selected["sha256"], REPLAY["digest"](raw))
+        payload = json.loads(raw)
+        self.assertFalse(payload["cache_prompt"])
+        self.assertFalse(payload["cache_persist"])
+        self.assertTrue(payload["return_progress"])
+        self.assertEqual(payload["max_completion_tokens"], 16)
+        with self.assertRaisesRegex(ValueError, "eight native count checks"):
+            REPLAY["calibrate_cold_prompt"]("fixture", lambda _: 10)
+
+    def test_cold_gate_requires_native_work_across_interval_and_complete_cold_response(self):
+        tokens = 216000
+        native = {"cache": 0, "total": tokens, "processed": tokens, "first_ms": 191, "last_ms": 74000, "updates": 17}
+        timings = {"cache_n": 0, "prompt_n": tokens, "predicted_n": 13}
+        row = {"native_prefill": native, "timings": timings, "first_output_s": 74.2, "status": 200,
+               "request": "r3", "complete": True, "error_code": None, "curl_status": 0}
+        qualifies = REPLAY["cold_gates"]
+        self.assertTrue(all(qualifies(row, tokens, True).values()))
+        for bad in (
+                {**row, "native_prefill": {**native, "last_ms": 59999}},
+                {**row, "native_prefill": {**native, "first_ms": 61000}},
+                {**row, "native_prefill": {}},
+                {**row, "native_prefill": {**native, "processed": tokens - 100}},
+                {**row, "timings": {**timings, "cache_n": 1}},
+                {**row, "timings": {**timings, "prompt_n": tokens - 1}},
+                {**row, "timings": {**timings, "predicted_n": 0}},
+                {**row, "first_output_s": 59.9},
+                {**row, "complete": False},
+                {**row, "error_code": "device_lost"},
+        ):
+            with self.subTest(row=bad):
+                self.assertFalse(all(qualifies(bad, tokens, True).values()))
+        self.assertFalse(all(qualifies(row, tokens, False).values()))
+
+    def test_cold_plan_launches_only_the_positive_control(self):
+        report = self.prepare(cold_prefill=True)
+        plan = json.loads((report / "plan.json").read_text())
+        self.assertEqual(plan["arms"], [REPLAY["PROGRESS_ARM"]])
+        self.assertEqual(list(plan["requests"]), ["cold-progress"])
+        self.assertEqual(plan["cold_token_window"], list(REPLAY["COLD_TOKEN_WINDOW"]))
+        seen = []
+        hos = {"require_exclusive_experiment_fds": lambda: None, "host_env": lambda: {}, "mem_floor_gib": lambda _: 16}
+
+        def arm(_hos, _root, _source, _plan, name, *_args):
+            seen.append(name)
+            return {"cold_progress_qualified": False, "completed": 1, "matched_recurrence": True}
+
+        live = REPLAY["live"]
+        with patch.dict(live.__globals__, {"run_arm": arm}), patch.object(runpy, "run_path", return_value=hos), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(live(report), 1)
+        self.assertEqual(seen, [REPLAY["PROGRESS_ARM"]])
 
     def test_private_stage_and_profile_differences(self):
         profile = REPLAY["profile"]

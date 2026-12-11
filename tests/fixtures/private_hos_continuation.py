@@ -43,13 +43,23 @@ def contains_json_object(content, expected):
     return False
 
 
+def scripted_stream(model, delta, finish):
+    frames = []
+    for chunk, reason in (({"role": "assistant", **delta}, None), ({}, finish)):
+        event = {"id": "chatcmpl-private-takeover", "object": "chat.completion.chunk", "created": 1,
+                 "model": model, "choices": [{"index": 0, "delta": chunk, "finish_reason": reason}]}
+        frames.append(f"data: {json.dumps(event)}\n\n".encode())
+    return b"".join(frames) + b"data: [DONE]\n\n"
+
+
 class ContinuationGateway(StaticGateway):
     def do_POST(self):
         try:
             length = int(self.headers.get("Content-Length", 0))
             if self.path != "/v1/chat/completions" or not 1 <= length <= 128 * 1024:
                 raise ValueError("unexpected fixture request")
-            payload = json.loads(self.rfile.read(length))
+            raw = self.rfile.read(length)
+            payload = json.loads(raw)
             messages = payload["messages"]
             kind = payload["model"]
             users = [row.get("content") for row in messages if row.get("role") == "user"]
@@ -83,21 +93,29 @@ class ContinuationGateway(StaticGateway):
             self.server.last_error = {"error": str(exc), "request": getattr(self.server, "diagnostics", {})}
             self.server.posts.append("unexpected")
             return self.send_error(400)
+        try:
+            reply = self.response(stage, raw, kind, delta, finish)
+        except (OSError, RuntimeError, ValueError):
+            self.server.posts.append("unexpected")
+            return self.send_error(502)
         self.server.posts.append(stage)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(reply)))
         self.end_headers()
-        for chunk, reason in (({"role": "assistant", **delta}, None), ({}, finish)):
-            event = {"id": "chatcmpl-private-takeover", "object": "chat.completion.chunk", "created": 1,
-                     "model": kind, "choices": [{"index": 0, "delta": chunk, "finish_reason": reason}]}
-            self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
-        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.write(reply)
+
+    def response(self, stage, raw, model, delta, finish):
+        return scripted_stream(model, delta, finish)
 
 
 class Trial:
+    def __init__(self, *, marker=None, turn_seconds=10, provider_name="private_scripted_sse", context=None):
+        self.marker, self.turn_seconds, self.provider_name, self.context = marker, turn_seconds, provider_name, context
+
     def setup(self, root, checkout, env, gateway, controller):
         self.gateway, self.checkout = gateway, checkout
-        marker = "PRIVATE-TAKEOVER-" + uuid.uuid4().hex[:12]
+        marker = self.marker or "PRIVATE-TAKEOVER-" + uuid.uuid4().hex[:12]
         gateway.marker = marker
         gateway.receipt = "HOS accepted " + marker
         self.absent = "DEFERRED-" + uuid.uuid4().hex[:12]
@@ -110,7 +128,7 @@ class Trial:
         checkpoint = {"repository": "fixture/hos", "revision": revision,
                       "plan": {"path": plan.name, "sha256": hashlib.sha256(plan.read_bytes()).hexdigest()},
                       "tasks": [{"id": TASK, "title": "Verify the approved checkpoint", "state": "active",
-                                 "acceptance": ["Return this approved acceptance marker: " + marker]},
+                                 "acceptance": ["Return exactly this sentence: " + gateway.receipt]},
                                 {"id": "deferred-check", "title": "Unapproved deferred work", "state": "blocked",
                                  "acceptance": ["Do not run deferred work: " + self.absent]}],
                       "assignments": [], "pending_decisions": [],
@@ -132,6 +150,9 @@ class Trial:
         unrelated.mkdir()
         (unrelated / "PLAN.md").write_text("Unrelated fixture canary.\n")
         env["HOS_HANDOVER_ARTIFACT_ROOT"] = str(unrelated)
+        if self.context is not None:
+            with Path(env["HOS_HOST_ENV"]).open("a") as host:
+                host.write(f"HOS_GPU_CONTEXT={self.context}\nGUFO_SPECULATIVE=mtp\n")
 
     def continue_once(self, _root, _worker, env, native, controller, attempt):
         provider, terminal = self.gateway, attempt["terminal"]
@@ -167,7 +188,7 @@ class Trial:
         fail_unless(marker_ready(ready) and ready["status"]["state"] == "idle", "local terminal is not ready for first input")
         sent = native("send", "--json", "--if", "idle", "--", terminal, PROMPT)
         fail_unless(sent.get("started") is True and sent.get("turn") == 0, "failed to start exactly one native first turn")
-        deadline, visible = time.monotonic() + 10, False
+        deadline, visible = time.monotonic() + self.turn_seconds, False
         while time.monotonic() < deadline and "unexpected" not in provider.posts:
             last = native("get", terminal, "--json")
             screen = native("read", terminal, "--json", "--lines", "0").get("text", "")
@@ -184,7 +205,7 @@ class Trial:
         return {"sequence": self.saved["sequence"], "revision": self.checkpoint["revision"], "native_turn": sent["turn"],
                 "receipt_sha256": hashlib.sha256(provider.receipt.encode()).hexdigest(),
                 "accepted": True, "verified_plan_and_artifact": True, "stale_and_foreign_pins_fenced": True,
-                "provider": "private_scripted_sse", "approved_checkpoint_received_via_mcp": True}
+                "provider": self.provider_name, "approved_checkpoint_received_via_mcp": True}
 
 
 def main():

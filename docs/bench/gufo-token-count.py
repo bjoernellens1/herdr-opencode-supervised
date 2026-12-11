@@ -54,8 +54,8 @@ def interrupt(sock, expired):
         pass
 
 
-def post(port, route, payload, timeout, *, source_address=None):
-    if len(payload) > MAX_REQUEST:
+def post(port, route, payload, timeout, *, source_address=None, max_request=None):
+    if len(payload) > (MAX_REQUEST if max_request is None else max_request):
         raise ProbeFailure("request_too_large")
     connection = HTTPConnection("127.0.0.1", port, timeout=timeout, source_address=source_address)
     deadline = None

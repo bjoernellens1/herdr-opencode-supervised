@@ -105,3 +105,19 @@ class GufoStallPack(unittest.TestCase):
         self.assertIsNone(summary["last_progress_s"])
         self.assertEqual(summary["error_code"], "device_lost")
         self.assertNotIn("private", json.dumps(summary))
+
+    def test_native_prefill_high_water_uses_elapsed_time_from_advancing_valid_frames(self):
+        def progress(processed, elapsed, **fields):
+            return b"data: " + json.dumps({"prompt_progress": {
+                "total": 216000, "cache": 0, "processed": processed, "time_ms": elapsed, **fields,
+            }}).encode() + b"\n\n"
+
+        rows = (progress(0, 0), progress(1024, 410), progress(1024, 69000), progress(2048, 68000, cache=1024),
+                progress(216001, 71000), progress(216000, 74991),
+                b'data: {"choices":[{"delta":{"content":"synthetic private output"}}]}\n\n',
+                progress(216000, 95000), b"data: [DONE]\n\n")
+        result = PACK["summarize_stream"](io.BytesIO(b"".join(rows)))
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["native_prefill"], {"total": 216000, "cache": 0, "processed": 216000,
+                                                   "first_ms": 410, "last_ms": 74991, "updates": 2})
+        self.assertNotIn("synthetic private output", json.dumps(result))

@@ -12,4 +12,16 @@ The review used Agent Chat 0.1.20 at `708d89e5d71b5e1c3f7eaaeddd50145946c86a08` 
 
 Keep the managed session in the [native `hc` terminal](../CONTEXT.md#5-native-herdr-app-mods). The available HOS activation fixture already supplies a private core socket, owner and generation, and scripted provider. A U1 window test needs a disposable app home and display, an explicit fixture terminal and owner pin, and a reviewed path that keeps model switching, launch and quick approval out of the acceptance flow. The installed host has Xwayland but no Weston for the upstream headless sandbox. Then verify one UI Send and one UI Stop on the same live native session, one provider submission, and unchanged owner and provider routing. [Version-matched headless sandbox](https://github.com/herdrdev/herdr-app/blob/v0.1.21/scripts/sandbox) · [HOS private activation fixture](../../tests/fixtures/private_hos_activation.py)
 
+The installed OpenCode 2.5.1 interrupt endpoint takes a session ID and an
+optional resume flag. Its coordinator interrupts the execution active for
+that session at delivery time. An earlier status read leaves room for the
+turn to change. Native ACP cancellation is tied to a prompt owned by its own
+ACP instance. HOS Herdr workers run separate standalone instances, so that
+cancellation cannot address their in-flight turns. A managed Chat Stop
+needs an interruption operation that checks the expected execution as part
+of delivery to the verified worker instance.
+[Pinned interrupt contract](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/protocol/src/groups/session.ts#L802-L824) ·
+[Pinned ACP prompt cancellation](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/cli/src/acp/turn.ts#L427-L445) ·
+[Pinned standalone instance ownership](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/cli/src/services/standalone.ts#L17-L55)
+
 U1 remains open. The loader and helper tests did not send or interrupt any live session.

@@ -172,7 +172,38 @@ class FixtureQualification(unittest.TestCase):
         self.assertFalse(reduce(summaries[:1], requests, answers, [], live=True)["passed"])
         self.assertFalse(reduce(summaries, requests, {1: answers[1], 2: answers[1]}, [], live=True)["passed"])
 
-    def run_native_512k(self, *, sustained=False):
+    def test_sustained_order_control_requires_labels_in_storage_and_recall(self):
+        fixture = runpy.run_path(str(FIXTURE))
+        results = fixture["SUSTAINED_EXPECTED"]
+        initial, update, recall_prompt = fixture["sustained_prompts"](True)
+        self.assertTrue(fixture["retains_order_labels"](initial, results[0]))
+        self.assertIn("HOS-D02: " + results[1]["decisions"][1], update)
+        self.assertFalse(any(value in recall_prompt for value in fixture["facts"](results[1])))
+        answers = {cycle: json.dumps(expected) for cycle, expected in enumerate(results, 1)}
+        checkpoints = [{"status": "completed", "reason": "auto",
+                        "summary": "\n".join(f"{label} {value}" for label, value in fixture["ordered_entries"](expected))
+                        + "\n" + answers[cycle]} for cycle, expected in enumerate(results, 1)]
+        requests = []
+        for cycle in (1, 2):
+            requests.extend([
+                {"phase": "compact", "cycle": cycle, "contains_all_facts": True,
+                 "contains_original_task": cycle == 1, "contains_checkpoint": cycle == 2,
+                 "contains_approval_update": cycle == 2},
+                {"phase": "recall", "cycle": cycle, "checkpoint_has_all_facts": True,
+                 "checkpoint_has_order_labels": True, "contains_original_task": False,
+                 "contains_approval_update": False},
+            ])
+        reduce = fixture["sustained_result"]
+        self.assertTrue(reduce(checkpoints, requests, answers, [], live=False, ordered_checkpoint=True)["passed"])
+        without_labels = [checkpoints[0], {**checkpoints[1], "summary": answers[2]}]
+        report = reduce(without_labels, requests, answers, [], live=False, ordered_checkpoint=True)
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["phases"][1]["gates"]["checkpoint_retains_exact_facts"])
+        self.assertFalse(report["phases"][1]["gates"]["recorded_checkpoint_retains_order_labels"])
+        requests[-1]["checkpoint_has_order_labels"] = False
+        self.assertFalse(reduce(checkpoints, requests, answers, [], live=False, ordered_checkpoint=True)["passed"])
+
+    def run_native_512k(self, *, sustained=False, ordered_checkpoint=False):
         fixture = runpy.run_path(str(FIXTURE))
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -184,7 +215,7 @@ class FixtureQualification(unittest.TestCase):
                 thread.start()
                 try:
                     result = fixture["run_fixture"](NATIVE, state, projects, provider, PROFILE_512K, 445000,
-                                                    sustained=sustained)
+                                                    sustained=sustained, ordered_checkpoint=ordered_checkpoint)
                 finally:
                     provider.shutdown()
                     thread.join()
@@ -213,6 +244,16 @@ class FixtureQualification(unittest.TestCase):
         self.assertEqual([phase["recall_answer"]["facts_present"] for phase in result["phases"]], [6, 7])
         self.assertTrue(all(phase["compaction_prompt_tokens"] > 400000 for phase in result["phases"]))
         self.assertTrue(all("measured_high_occupancy" not in phase["gates"] for phase in result["phases"]))
+
+    @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
+    def test_native_512k_ordered_checkpoint_control(self):
+        result = self.run_native_512k(sustained=True, ordered_checkpoint=True)
+        self.assertTrue(result["passed"], result)
+        self.assertTrue(result["ordered_checkpoint"])
+        self.assertEqual(result["compaction_count"], 2)
+        for phase in result["phases"]:
+            self.assertTrue(phase["gates"]["recorded_checkpoint_retains_order_labels"])
+            self.assertTrue(phase["gates"]["recall_checkpoint_retains_order_labels"])
 
     @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
     def test_native_compaction_fixture(self):

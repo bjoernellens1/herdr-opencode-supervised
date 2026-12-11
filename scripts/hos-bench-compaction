@@ -52,6 +52,16 @@ def retained(text, expected=EXPECTED):
     return all(value in text for value in facts(expected))
 
 
+def ordered_entries(expected):
+    return [(f"HOS-{prefix}{index:02}:", value)
+            for field, prefix in (("constraints", "C"), ("decisions", "D"))
+            for index, value in enumerate(expected[field], 1)]
+
+
+def retains_order_labels(text, expected):
+    return all(f"{label} {value}" in text for label, value in ordered_entries(expected))
+
+
 def recall_result(text, expected=EXPECTED):
     details = {"facts_present": sum(value in text for value in facts(expected))}
     stripped = text.strip()
@@ -85,15 +95,18 @@ def recall_result(text, expected=EXPECTED):
             "unexpected_field_count": len(answer.keys() - expected.keys())}
 
 
-def fake_frames(payload, phase, fault, messages, usage, expected=EXPECTED):
+def fake_frames(payload, phase, fault, messages, usage, expected=EXPECTED, *, ordered_checkpoint=False):
     content = "ACK"
     decisions = [item for item in expected.get("decisions", ()) if item in messages]
     if phase == "compact":
+        entries = {value: f"{label} {value}" for label, value in ordered_entries(expected)} if ordered_checkpoint else {}
+        constraints = [item for item in expected["constraints"] if item in messages]
+        present = {value: entry for value, entry in entries.items() if entry in messages}
         revision = expected["revision"] if expected["revision"] in messages and fault != "drop-revision" else "(unknown)"
         content = (
             "## Objective\n- Recover the approved task.\n\n## Requirements\n"
-            + "\n".join(f"- {item}" for item in expected["constraints"] if item in messages)
-            + "\n\n## Decisions\n" + "\n".join(f"- {item}" for item in (decisions or ["(none)"]))
+            + "\n".join(f"- {present.get(item, item)}" for item in constraints)
+            + "\n\n## Decisions\n" + "\n".join(f"- {present.get(item, item)}" for item in (decisions or ["(none)"]))
             + "\n\n## Work State\n### Completed\n- (none)\n"
               "### Active\n- Recover the approved task.\n### Blocked\n- (none)\n\n"
               "## Next Move\n1. Report the task facts.\n\n## Relevant Files\n- (none)\n\n## Important Context\n"
@@ -140,14 +153,18 @@ class FixtureProvider(BaseHTTPRequestHandler):
         if any(text.startswith((SUMMARIZE, UPDATE_SUMMARY)) for text in texts):
             phase = "compact"
         fill_words_on_wire = sum(text.count(FILL_WORD) for text in texts if text.startswith(FILL_PREFIX))
+        ordered = self.server.ordered_checkpoint
+        initial, update, _ = sustained_prompts(ordered) if cycle else (TASK, None, None)
         row = {"phase": phase, "prompt_bytes": len(raw), "contains_all_facts": retained(messages, expected),
-               "contains_original_task": (SUSTAINED_TASK if cycle else TASK) in texts,
+               "contains_original_task": initial in texts,
                "contains_checkpoint": "<conversation-checkpoint>" in messages,
                "fill_words_on_wire": fill_words_on_wire}
         if cycle:
-            row.update(cycle=cycle, contains_approval_update=APPROVAL_UPDATE in texts,
-                       checkpoint_has_all_facts=retained("\n".join(text for text in texts
-                                                                   if "<conversation-checkpoint>" in text), expected))
+            checkpoint = "\n".join(text for text in texts if "<conversation-checkpoint>" in text)
+            row.update(cycle=cycle, contains_approval_update=update in texts,
+                       checkpoint_has_all_facts=retained(checkpoint, expected))
+            if ordered:
+                row["checkpoint_has_order_labels"] = retains_order_labels(checkpoint, expected)
         self.server.requests.append(row)
         if self.server.live:
             connection = HTTPConnection(*GUFO, timeout=600)
@@ -168,7 +185,7 @@ class FixtureProvider(BaseHTTPRequestHandler):
             else:
                 usage = 700 if phase == "fill" else 115
             lines = (f"data: {json.dumps(frame)}\n\n".encode() for frame in
-                     fake_frames(payload, phase, self.server.fault, messages, usage, expected))
+                     fake_frames(payload, phase, self.server.fault, messages, usage, expected, ordered_checkpoint=ordered))
             self.respond(lines, row, start, finish=True)
 
     def respond(self, lines, row, start, finish=False):
@@ -305,10 +322,25 @@ def fixture_turns(fill_words, initial=TASK, recall=RECALL):
     yield "recall", recall
 
 
-def sustained_turns(fill_words):
-    for cycle, initial in enumerate((SUSTAINED_TASK, APPROVAL_UPDATE), 1):
-        for phase, prompt in fixture_turns(fill_words, initial=initial, recall=SUSTAINED_RECALL):
-            yield cycle, phase, prompt
+def sustained_prompts(ordered_checkpoint):
+    if not ordered_checkpoint:
+        return SUSTAINED_TASK, APPROVAL_UPDATE, SUSTAINED_RECALL
+    labels = "\n".join(f"{label} {value}" for label, value in ordered_entries(SUSTAINED_EXPECTED[0]))
+    initial = ("Record this task and decision exactly once. Preserve each order label beside its exact "
+               "value in future checkpoints. Reply ACK.\n"
+               f"Task: {EXPECTED['task']}\nRevision: {EXPECTED['revision']}\n{labels}")
+    update = ("Append this newly approved decision. Preserve its order label beside its value in future "
+              f"checkpoints. Reply ACK.\nHOS-D02: {DECISIONS[1]}")
+    recall = SUSTAINED_RECALL + (" Sort constraints by their HOS-C labels and decisions by their HOS-D labels. "
+                                "Return only the values, without labels.")
+    return initial, update, recall
+
+
+def sustained_turns(fill_words, ordered_checkpoint=False):
+    initial, update, recall = sustained_prompts(ordered_checkpoint)
+    for cycle, prompt in enumerate((initial, update), 1):
+        for phase, turn in fixture_turns(fill_words, initial=prompt, recall=recall):
+            yield cycle, phase, turn
 
 
 def long_fill_before_compaction(requests):
@@ -322,7 +354,7 @@ def long_fill_before_compaction(requests):
     return False
 
 
-def sustained_result(compact, requests, final, errors, *, live):
+def sustained_result(compact, requests, final, errors, *, live, ordered_checkpoint=False):
     checkpoints = [row for row in compact if row.get("status") == "completed" and row.get("reason") == "auto"]
     phases = []
     for cycle, expected in enumerate(SUSTAINED_EXPECTED, 1):
@@ -344,6 +376,9 @@ def sustained_result(compact, requests, final, errors, *, live):
                                                                    and not recall.get("contains_approval_update")),
             "final_answer_matches": answer["status"] == "exact",
         }
+        if ordered_checkpoint:
+            gates["recorded_checkpoint_retains_order_labels"] = retains_order_labels(recorded.get("summary", ""), expected)
+            gates["recall_checkpoint_retains_order_labels"] = recall.get("checkpoint_has_order_labels") is True
         prompt = compaction.get("prompt_tokens")
         if live:
             gates["measured_high_occupancy"] = (compaction.get("upstream_status") == 200 and type(prompt) is int
@@ -352,12 +387,13 @@ def sustained_result(compact, requests, final, errors, *, live):
     gates = {"two_native_auto_compactions": len(compact) == len(checkpoints) == 2,
              "no_provider_or_cli_errors": not errors}
     return {"passed": all(gates.values()) and all(all(phase["gates"].values()) for phase in phases),
-            "gates": gates, "sustained": True, "phases": phases}
+            "gates": gates, "sustained": True, "ordered_checkpoint": ordered_checkpoint, "phases": phases}
 
 
-def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustained=False):
+def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustained=False, ordered_checkpoint=False):
     config = fixture_config(provider.server_port, profile)
     provider.large_context = profile is not None
+    provider.ordered_checkpoint = ordered_checkpoint
     env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
     test_home = state / "opencode-home"
     test_home.mkdir()
@@ -372,7 +408,8 @@ def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustaine
     session = None
     errors = []
     final = {}
-    turns = sustained_turns(fill_words) if sustained else ((None, phase, prompt) for phase, prompt in fixture_turns(fill_words))
+    turns = (sustained_turns(fill_words, ordered_checkpoint) if sustained
+             else ((None, phase, prompt) for phase, prompt in fixture_turns(fill_words)))
     for cycle, phase, prompt in turns:
         provider.cycle = cycle
         provider.phase = phase
@@ -407,7 +444,8 @@ def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustaine
             "compaction_count": len(compact), "limits": config["providers"]["hos-gpu"]["models"]["worker"]["limit"],
             "compaction": config["compaction"]}
     if sustained:
-        return {**base, **sustained_result(compact, provider.requests, final, errors, live=provider.live)}
+        return {**base, **sustained_result(compact, provider.requests, final, errors, live=provider.live,
+                                           ordered_checkpoint=ordered_checkpoint)}
     checkpoint = next((m for m in reversed(compact) if m.get("status") == "completed" and m.get("reason") == "auto"), {})
     recall = next((row for row in reversed(provider.requests) if row["phase"] == "recall"), {})
     answer = recall_result(final.get(None, ""))
@@ -432,9 +470,13 @@ def main(argv=None):
     parser.add_argument("--candidate-invocation", help="explicit pre-started hos-gpu.service InvocationID (live only)")
     parser.add_argument("--speculative", choices=("dflash2", "mtp"), default="dflash2", help="managed speculation mode (live only)")
     parser.add_argument("--sustained", action="store_true", help="verify two native compactions and cumulative decision recall")
+    parser.add_argument("--ordered-checkpoint", action="store_true",
+                        help="preserve explicit order labels across the two sustained compactions")
     parser.add_argument("--fill-words", type=int)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
+    if args.ordered_checkpoint and not args.sustained:
+        parser.error("--ordered-checkpoint requires --sustained")
     exe = str(args.opencode.resolve(strict=True))
     fill_words = args.fill_words if args.fill_words is not None else (445000 if args.live else 300)
     if not 1 <= fill_words <= 480000 or (args.live and args.fault):
@@ -467,7 +509,8 @@ def main(argv=None):
             thread = threading.Thread(target=provider.serve_forever)
             thread.start()
             try:
-                result = run_fixture(exe, work, work / "project", provider, profile, fill_words, sustained=args.sustained)
+                result = run_fixture(exe, work, work / "project", provider, profile, fill_words,
+                                     sustained=args.sustained, ordered_checkpoint=args.ordered_checkpoint)
             finally:
                 provider.shutdown()
                 thread.join()

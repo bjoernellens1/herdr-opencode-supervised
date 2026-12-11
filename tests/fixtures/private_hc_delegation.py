@@ -175,7 +175,7 @@ def wait_for(check, reason, seconds=10):
 
 
 def finish_across_partition(root, source_env, destination_env, native, screen, await_screen, controller, approval,
-                            qualified, parent, remote, expected_receipt, spec, applied):
+                            qualified, parent, remote, expected_receipt, spec, applied, observe):
     """Partition only the tunnel. Reconcile from the same authorized native worker and source ledger."""
     remote_id = remote["address"]
     path = {key: Path(value) for key, value in spec["partition"].items()}
@@ -197,6 +197,7 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
         fail_unless(disconnected.returncode != 0 and not Path(spec["evidence"]).exists()
                     and native(destination_env, "get", remote_id)["pid"] == remote["pid"],
                     "remote route was still reachable or the worker finished before partition")
+        observe(connected=False)
         replay = controller("action-reserve", *approval)
         fail_unless(replay["granted"] is False and replay["action"] == applied
                     and not (root / "approved-delegation.json").exists(),
@@ -226,6 +227,7 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
                 and native(source_env, "server", "status")["core"]["id"] == spec["source_core"]
                 and native(destination_env, "server", "status")["core"]["id"] == spec["destination_core"],
                 "the reconnected worker or either native core changed identity")
+    observe(connected=True)
     controller("action-reserve", *approval, expect=3)
     native(source_env, "send", qualified, "HOS-RETRY-PINNED-REPORT")
     receipt_attempts = wait_for(lambda: (rows if len(rows := callbacks()) == 2 else None),
@@ -239,6 +241,7 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
         "offline_callback_error": receipt_attempts[0]["error"], "callback_recovered": True,
         "duplicate_grant_refused": True, "stale_source_generation_fenced": True,
         "original_action_could_not_be_reapproved_after_transfer": True,
+        "overview_distinguished_worker_and_peer_loss": True,
     }
 
 
@@ -328,12 +331,31 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     expected = {"project": PROJECT, "action": ACTION, "head": approved, "sha256": sha(APPROVED_BYTES),
                 "core": destination_core, "terminal": remote_id}
     expected_receipt = f'RECEIVED source <hc from="{qualified}">HOS-RESULT-{sha(canonical(expected))[:16]}</hc>'
+
+    def observe(*, connected):
+        snapshot = json.loads(sp.check_output([sys.executable, "-B", str(SCRIPTS / "hos"), "status", "--remote-json"],
+                                              env=authority_env, timeout=5))
+        peer, = snapshot["peers"]
+        fail_unless(peer["name"] == "peer" and peer["core"] == destination_core and peer["resources"] is None,
+                    "remote overview lost the pinned peer or claimed unavailable resource readings")
+        if connected:
+            worker, = [item for item in peer["workers"] if item["address"] == qualified]
+            fail_unless(peer["connection"] == "connected" and peer["worker_inventory"] == "observed"
+                        and worker["state"] == "live" and worker["managed"] == {"project": PROJECT, "action": ACTION}
+                        and all("/" in row["address"] for row in peer["workers"]),
+                        "remote overview did not bind the exact worker to the applied source receipt")
+        else:
+            fail_unless(peer["connection"] != "connected" and peer["worker_inventory"] == "unavailable" and peer["workers"] == [],
+                        "remote overview classified a partition as an observed or idle remote worker")
+
+    if partition:
+        observe(connected=True)
     native(source_env, "send", qualified, "HOS-EXECUTE-PINNED")
     partition_evidence = {}
     if partition:
         pin, partition_evidence = finish_across_partition(root, source_env, destination_env, native, screen, await_screen,
                                                           controller, approval, qualified, parent, remote, expected_receipt,
-                                                          spec, applied)
+                                                          spec, applied, observe)
     else:
         await_screen(source_env, parent, expected_receipt)
     fail_unless(screen(source_env, parent).count(expected_receipt) == 1

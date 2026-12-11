@@ -72,3 +72,20 @@ acknowledged it under generation 2. Duplicate launches, stale approvals and
 reapproval of the already applied action were all refused. The fixture
 exercises a local native transport partition with a scripted worker. SSH,
 cross-machine host restart and production authority remain separate gates.
+
+## HOS peer overview
+
+`hos status` and `hos-dash` show the native connection state and up to 12
+observed live, machine-qualified terminals per peer. For a structured snapshot,
+run `hos status --remote-json`. The snapshot reads the existing core's Unix
+socket. `HC_SOCKET` selects an explicit socket when needed.
+
+A disconnected peer, or a peer without a confirmed live terminal observation,
+shows worker inventory as unavailable. Accelerator and memory telemetry also
+appear as unavailable. A worker shows a HOS project only when its native core,
+terminal, project and action labels, and checkout digest match an applied spawn
+in the local source store. [Herdr native inventory](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/api.rs#L277-L315)
+
+The private `--partition` run checks the overview before, during, and after the
+transport interruption. It connects the same verified worker to its applied
+receipt before and after the disconnect.

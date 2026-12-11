@@ -39,7 +39,8 @@ sessions=${HOS_GPU_SESSIONS:-1}
 [[ "$sessions" =~ ^[0-9]{1,2}$ ]] && (( 10#$sessions >= 1 && 10#$sessions <= 8 )) || { echo "HOS_GPU_SESSIONS must be 1..8" >&2; exit 2; }
 max_pending=""
 if [[ -v HOS_GPU_MAX_PENDING ]]; then
-  if [[ ! "$HOS_GPU_MAX_PENDING" =~ ^[0-9]{1,2}$ ]] ||
+  # Bash arithmetic accepts ASCII digits. A locale-sensitive range can match other digits.
+  if [[ ! "$HOS_GPU_MAX_PENDING" =~ ^[0123456789]{1,2}$ ]] ||
      (( 10#$HOS_GPU_MAX_PENDING < 1 || 10#$HOS_GPU_MAX_PENDING > 16 )); then
     echo "HOS_GPU_MAX_PENDING must be 1..16 when set" >&2
     exit 2

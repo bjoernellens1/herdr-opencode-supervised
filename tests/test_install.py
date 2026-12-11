@@ -232,6 +232,7 @@ class InstallRoundTrip(unittest.TestCase):
         ))
         result = self.run_cmd("activate", "--repo", str(repo), "--backup", str(backup))
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("activation snapshot verification", result.stderr)
         self.assertIn("missing activation target: lib/hos-activate", result.stderr)
         lib = self.tmp / "lib" / "hos"
         self.assertEqual(lib.read_text(), "old-hos\n")
@@ -258,13 +259,80 @@ class InstallRoundTrip(unittest.TestCase):
                 self.set_runtime(agents, status)
                 result = self.run_cmd("activate", "--repo", str(repo))
                 self.assertNotEqual(result.returncode, 0)
+                self.assertIn("activation initial idle check", result.stderr)
                 self.assertIn("refusing", result.stderr)
                 self.assertEqual((self.tmp / "lib" / "hos").read_text(), "old-hos\n")
                 self.assertFalse((self.tmp / "state" / "repair-backups").exists())
 
+    def test_bad_preflight_reports_stage_without_dumping_configuration(self):
+        repo = self.make_full_repo("cfgrepo")
+        config = self.tmp / "bad.json"
+        config.write_text('"credential-canary" broken JSON')
+        result = self.run_cmd("activate", "--repo", str(repo), "--config", str(config))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("activation configuration preflight", result.stderr)
+        self.assertNotIn("credential-canary", result.stderr)
+        repo = self.tmp / "unknown_repo"
+        result = self.run_cmd("activate", "--repo", str(repo))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("activation repository preflight", result.stderr)
+
+    def test_failed_tests_keep_one_private_bounded_diagnostic(self):
+        repo = self.make_full_repo("failrepo")
+        # Discovery includes new test fixtures without marking the tracked checkout dirty.
+        (repo / "tests/test_failure.py").write_text(
+            "import sys, unittest\n"
+            "class Failure(unittest.TestCase):\n"
+            "    def test_install_failure(self):\n"
+            "        sys.stderr.write('A' * 200000 + 'stdout-secret-canary\\n')\n"
+            "        for i in range(1000):\n"
+            "            with self.subTest(secret='subject-secret-canary', attempt=i):\n"
+            "                self.fail('credential-canary, host-state-canary')\n"
+        )
+        backup = self.tmp / "custom snapshot"
+        self.assertEqual(self.run_cmd("backup", "--repo", str(repo), "--backup", str(backup)).returncode, 0)
+        result = self.run_cmd("activate", "--repo", str(repo), "--backup", str(backup))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("activation tests", result.stderr)
+        self.assertIn("test suite failed (exit 1)", result.stderr)
+        log, = backup.glob("activation-tests.*.log")
+        self.assertIn(str(log), result.stderr)
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+        self.assertLessEqual(log.stat().st_size, 65536)
+        text = log.read_text()
+        self.assertIn("FAIL: test_install_failure (test_failure.Failure.test_install_failure)", text)
+        self.assertIn("tests/test_failure.py:7", text)
+        self.assertIn("AssertionError", text)
+        self.assertIn("diagnostic log truncated", text)
+        self.assertNotIn("-secret-canary", result.stdout + result.stderr + text)
+        self.assertNotIn("credential-canary", result.stdout + result.stderr + text)
+        self.assertNotIn("host-state-canary", result.stdout + result.stderr + text)
+        self.assertEqual((self.tmp / "lib/hos").read_text(), "old-hos\n")
+        self.assertFalse((self.tmp / "bin/hos").exists())
+        self.assertEqual(self.run_cmd("rollback", "--backup", str(backup)).returncode, 0)
+
+    def test_final_idle_failure_has_own_stage_and_no_host_output(self):
+        repo = self.make_full_repo("finalidle")
+        original = self.hos.read_text()
+        marker = self.tmp / "first status"
+        self.hos.write_text(original.replace("status) cat <<'STATUS'", f"""status)
+if [ -e '{marker}' ]; then
+  printf '%s\\n' 'HOST-STATE-CANARY'
+  exit 1
+fi
+touch '{marker}'
+cat <<'STATUS'"""))
+        result = self.run_cmd("activate", "--repo", str(repo))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("activation final idle check", result.stderr)
+        self.assertNotIn("HOST-STATE-CANARY", result.stdout + result.stderr)
+        self.assertFalse(list((self.tmp / "state/repair-backups").glob("*/activation-tests.*.log")))
+        self.assertEqual((self.tmp / "lib/hos").read_text(), "old-hos\n")
+
     def test_activate_installs_context_scripts_data_and_bin_links(self):
         repo = self.make_full_repo("ctxrepo")
         r = self.run_cmd("activate", "--repo", str(repo)); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(list((self.tmp / "state/repair-backups").glob("*/activation-tests.*.log")))
         lib, bindir = self.tmp / "lib", self.tmp / "bin"
         for n in ("hos-activate", "hos-context", "hos-context-eval"):
             self.assertTrue((lib / n).is_file(), n)

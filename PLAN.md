@@ -7,20 +7,21 @@ Snapshot: 2026-12-11, main 237e5ef, CI #123 green. PRs #24–26 merged. PR #27 (
 ## Integrated foundation {#foundation}
 files: [scripts/hos, scripts/hos-mcp, scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-gateway, config/**]
 - [x] Merge native context infrastructure, GPU autonomy and F1–F3 ownership/quota foundations {#foundation-merge}
-  evidence: PRs #24–26, main 237e5ef; CI #123.
+  tech: PRs #24–26, main 237e5ef; CI #123.
 - [x] Validate scoped PR retrieval, role reasoning requests and Q4 implementer/reviewer basics {#foundation-workers}
-  evidence: docs/VALIDATION.md; prior host records; scripts/hos and tests/test_pr_read.py.
+  tech: docs/VALIDATION.md; prior host records; scripts/hos and tests/test_pr_read.py.
 - [x] Retain shared accelerator execution and harden unknown-state experiment draining offline {#foundation-sharing}
-  evidence: 5da0a5b, 957096d; live behavior of hardened path remains open.
+  tech: 5da0a5b, 957096d; live behavior of hardened path remains open.
 
 ## Deployment and installer closure (P0) {#deploy}
 needs: [foundation]
 files: [scripts/install.sh, scripts/hos-install, scripts/opencode-wrapper.sh, herdr/templates/**, claude/**, codex/**, docs/SETUP.md]
 - [x] Review and consolidate PR #27 installer inventory improvements {#deploy-pr27}
   by: codex
-  tech: Reviewed 7097f3d and consolidated with PR #28 at 4399c59. Independently verified 338 tests and 1,156 subtests on the consolidated tree.
+  tech: Reviewed 7097f3d and consolidated with PR #28 at 4399c59. Independently verified 338 tests and 1,156 subtests on the consolidated tree. PR #27 merged as 4fbbd64 and PR #28 as c25bd11.
 - [~] Verify installed revision, clean checkout, leases and services; reconcile staged isolated config with canonical generator {#deploy-preflight}
   by: codex
+  tech: Seven runtime files match the integrated checkout, and the isolated config matches generator output with host offload settings. Activation waits for assigned workers to release both leases.
 - [ ] Deploy approved revision at idle maintenance boundary with verified backups and rollback {#deploy-activate}
 - [ ] Verify new service processes, checksums, provider routing, templates, skills and host-specific permissions {#deploy-verify}
 
@@ -30,12 +31,13 @@ Use existing installers. Preserve ~/.config/hos/host.env, ~/.config/hos/opencode
 needs: [foundation]
 files: [PLAN.md, docs/AGENTS.md, templates/**]
 - [x] Define canonical Agenttrail-compatible plan with stable IDs and dependencies {#plan-ui-file}
-  evidence: this PLAN.md.
+  tech: this PLAN.md.
 - [x] Audit the installed Agenttrail mod and verify its existing layout integration {#plan-ui-install}
   by: codex
   tech: Shipped mod files match upstream 3785d4e; pinned Agenttrail 0.4.1. The existing main-blueprint layout references the mod and herdr-app check passed.
 - [~] Demonstrate live status updates, actual worker assignments and focused repository view {#plan-ui-live}
   by: codex
+  tech: Loopback port 5331 serves this checkout. Agenttrail reports q8-config and plan-ui-local with their actual HOS worker names. Focused view and native event attribution are being checked.
 - [~] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
   by: agenttrail-audit
 
@@ -90,7 +92,7 @@ Keep --share/HOS_SHARE. Do not confuse multiple conversational clients with simu
 needs: [q8, watchdog, sharing]
 files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH.md, docs/bench/**]
 - [x] Preserve previous Q4 128K/512K retrieval, cache and agent-loop evidence {#context-q4}
-  evidence: docs/CONTEXT_BENCH.md, docs/VALIDATION.md, docs/bench/.
+  tech: docs/CONTEXT_BENCH.md, docs/VALIDATION.md, docs/bench/.
 - [ ] Validate Q8 256K at useful occupancy with one and then two slots {#context-256}
 - [ ] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
 - [ ] Validate warm and post-restart prefix caching; capture timings.cache_n where actually available {#context-cache}
@@ -103,7 +105,7 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
 needs: [deploy, sharing]
 files: [scripts/hos, scripts/hos-mcp, scripts/hos-acp, scripts/hos-mirror, herdr/**, docs/AGENTS.md]
 - [x] Preserve earlier four-profile NPU smoke and partial native delegation evidence {#native-earlier}
-  evidence: docs/VALIDATION.md and docs/AGENTS.md.
+  tech: docs/VALIDATION.md and docs/AGENTS.md.
 - [ ] Complete representative NPU light/balanced/fast/quality tasks, cache and continuation checks {#native-npu}
 - [ ] Validate GPU+NPU concurrent operation, memory admission and exclusive reservation {#native-hybrid}
 - [ ] Demonstrate Claude, Codex and local supervisors delegating native GPU/NPU workers {#native-delegation}

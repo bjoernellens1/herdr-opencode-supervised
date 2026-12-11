@@ -26,7 +26,6 @@ joins a run to an explicit plan task ID. With a plan loaded, its path filter als
 sibling worktrees. The source at `3785d4e` documents `TodoUpdate` for run-local todos, which
 still provides no mapping to a stable plan task ID. [Agenttrail ingest contract](https://github.com/sodiumsun/agenttrail/blob/3785d4e/docs/INGEST.md)
 
-The export supplies the missing data interface for a consumer that supports explicit task
-binding. The installed Map panel will continue showing the PLAN.md assignment label.
-Live session-to-task rendering requires upstream support for the binding and for the
-assignment worktree's scope.
+The export supplies a data interface with explicit task binding. The HOS board uses it to
+show verified OpenCode sessions in task details through the
+[pinned Agenttrail patch](AGENTTRAIL_NATIVE_ATTRIBUTION.md).

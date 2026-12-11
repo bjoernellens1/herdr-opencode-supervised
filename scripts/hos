@@ -14,6 +14,7 @@ import shutil
 import signal
 import socket
 import statistics
+import stat
 import subprocess as sp
 import sys
 import threading
@@ -1260,6 +1261,254 @@ def stats(args):
               f"({s['cached_tokens']} cached), median {s['median_seconds'] or '-'} s, p95 {s['p95_seconds'] or '-'} s")
     print("Local tokens above were not sent to a cloud model; compare with your supervisor's usage report.")
 
+GUFO_PROBE_TIMEOUT = 0.4
+GUFO_PROBE_LIMIT = 256 << 10
+GUFO_ENDPOINTS = {
+    "/health": False, "/ready": False, "/props": True, "/slots": True, "/metrics": True,
+}
+GUFO_COUNTERS = {
+    "llamacpp:prompt_tokens_total": "prefill_tokens_total",
+    "llamacpp:prompt_tokens_cached_total": "cached_prompt_tokens_total",
+    "llamacpp:tokens_predicted_total": "generated_tokens_total",
+    "llamacpp:requests_processing": "processing_requests",
+    "llamacpp:requests_deferred": "queued_requests",
+    "llamacpp:spec_decode_num_draft_tokens_total": "draft_tokens_proposed_total",
+    "llamacpp:spec_decode_num_accepted_tokens_total": "draft_tokens_accepted_total",
+    "gufo_request_queue_seconds_count": "queue_samples",
+    "gufo_time_to_first_token_seconds_count": "ttft_samples",
+    "gufo_device_lost_total": "device_losses_total",
+    "gufo_request_preemptions_total": "request_preemptions_total",
+    "gufo_shared_state_charged_bytes": "shared_state_charged_bytes",
+    "gufo_prompt_state_reserved_bytes": "prompt_state_reserved_bytes",
+}
+GUFO_MEASUREMENTS = {
+    "llamacpp:predicted_tokens_seconds": "last_decode_tokens_per_second",
+    "llamacpp:kv_cache_usage_ratio": "context_occupancy_ratio",
+    "gufo_request_queue_seconds_sum": "queue_seconds_sum",
+    "gufo_time_to_first_token_seconds_sum": "ttft_seconds_sum",
+}
+
+def gufo_service_epoch():
+    """Check the managed systemd unit without contacting a model or gateway."""
+    try:
+        result = sp.run(["systemctl", "--user", "show", "-p", "ActiveState", "-p", "InvocationID", unit("gpu")],
+                        check=True, capture_output=True, text=True, timeout=1)
+    except (OSError, sp.SubprocessError):
+        return "unknown", None
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    state = fields.get("ActiveState")
+    if state not in {"active", "activating", "inactive", "failed", "deactivating", "reloading"}:
+        state = "unknown"
+    epoch = fields.get("InvocationID", "")
+    return state, epoch if re.fullmatch(r"[a-f\d]{32}", epoch) and epoch != "0" * 32 else None
+
+def gufo_probe(path):
+    """Bounded GET to a fixed native loopback route. Never follow redirects."""
+    read_body = GUFO_ENDPOINTS[path]
+    deadline = time.monotonic() + GUFO_PROBE_TIMEOUT
+    try:
+        with contextlib.closing(http.client.HTTPConnection(
+                "127.0.0.1", PORTS["gpu"], timeout=GUFO_PROBE_TIMEOUT)) as conn:
+            conn.request("GET", path)
+            sock = conn.sock
+            response = conn.getresponse()
+            status = response.status
+            if status != 200 or not read_body:
+                return status, None
+            body = bytearray()
+            while len(body) <= GUFO_PROBE_LIMIT:
+                # HTTPResponse may close the socket while returning the final chunk.
+                if response.isclosed():
+                    return status, bytes(body) if not response.length else None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return status, None
+                if sock is not None:
+                    sock.settimeout(remaining)
+                chunk = response.read1(min(65536, GUFO_PROBE_LIMIT + 1 - len(body)))
+                if not chunk:
+                    return status, bytes(body) if not response.length else None
+                body.extend(chunk)
+            return status, None
+    except (OSError, http.client.HTTPException):
+        return None, None
+
+def telemetry_json(body):
+    if body is not None:
+        with contextlib.suppress(ValueError, RecursionError):
+            return json.loads(body)
+    return None
+
+def telemetry_count(value):
+    return value if type(value) is int and value >= 0 else None
+
+def gufo_model_info(body):
+    props = telemetry_json(body)
+    props = props if isinstance(props, dict) else {}
+    settings = props.get("default_generation_settings")
+    modalities = props.get("modalities")
+    vision = modalities.get("vision") if isinstance(modalities, dict) else None
+    alias = props.get("model_alias")
+    return {
+        "model": alias if alias == MODELS["gpu"] else None,
+        "context_per_slot_tokens": telemetry_count(settings.get("n_ctx")) if isinstance(settings, dict) else None,
+        "configured_slots": telemetry_count(props.get("total_slots")),
+        "vision": vision if type(vision) is bool else None,
+    }
+
+def gufo_slot_totals(body):
+    slots = telemetry_json(body)
+    if not isinstance(slots, list) or not slots or any(
+        not isinstance(row, dict) or type(row.get("is_processing")) is not bool for row in slots
+    ):
+        return dict.fromkeys(("slots", "processing_slots", "active_prompt_tokens", "active_cached_tokens",
+                              "active_prefilled_tokens"))
+    active = [row for row in slots if row["is_processing"]]
+    totals = {"slots": len(slots), "processing_slots": len(active)}
+    for field, key in (("n_prompt_tokens", "active_prompt_tokens"),
+                       ("n_prompt_tokens_cache", "active_cached_tokens"),
+                       ("n_prompt_tokens_processed", "active_prefilled_tokens")):
+        counts = [telemetry_count(row.get(field)) for row in active]
+        totals[key] = sum(counts) if all(count is not None for count in counts) else None
+    return totals
+
+def gufo_metric_totals(body):
+    totals = dict.fromkeys((*GUFO_COUNTERS.values(), *GUFO_MEASUREMENTS.values()))
+    seen = set()
+    for line in (body or b"").decode("ascii", "replace").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        if len(fields) != 2:
+            continue
+        metric, sample = fields
+        key = GUFO_COUNTERS.get(metric) or GUFO_MEASUREMENTS.get(metric)
+        if not key:
+            continue
+        if key in seen:
+            totals[key] = None
+            continue
+        seen.add(key)
+        try:
+            value = float(sample)
+        except ValueError:
+            continue
+        if math.isfinite(value) and value >= 0:
+            if metric in GUFO_COUNTERS:
+                totals[key] = int(value) if value.is_integer() else None
+            elif key != "context_occupancy_ratio" or value <= 1:
+                totals[key] = value
+    for prefix in ("queue", "ttft"):
+        seconds, samples = totals[f"{prefix}_seconds_sum"], totals[f"{prefix}_samples"]
+        totals[f"{prefix}_mean_seconds"] = seconds / samples if seconds is not None and samples else None
+    prefilled, cached = totals["prefill_tokens_total"], totals["cached_prompt_tokens_total"]
+    totals["cache_token_reuse_ratio"] = (
+        cached / (prefilled + cached) if prefilled is not None and cached is not None and prefilled + cached else None
+    )
+    proposed, accepted = totals["draft_tokens_proposed_total"], totals["draft_tokens_accepted_total"]
+    totals["speculative_acceptance_ratio"] = accepted / proposed if proposed and accepted is not None and accepted <= proposed else None
+    if totals["generated_tokens_total"] == 0:
+        totals["last_decode_tokens_per_second"] = None
+    return totals
+
+def recent_gpu_gateway_usage(now):
+    # Keep these request records separate from Gufo's process-lifetime counters.
+    # Read at most the tail of the append-only log, including when it is old.
+    window = 3600
+    result = {"window_seconds": window, "tail_truncated": None, "rows": None, "rows_with_reasoning_usage": None,
+              "reasoning_tokens": None, "watchdog_timeouts": None}
+    try:
+        fd = os.open(METRICS, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as log:
+            if not stat.S_ISREG(os.fstat(log.fileno()).st_mode):
+                return result
+            end = log.seek(0, os.SEEK_END)
+            offset = max(0, end - GUFO_PROBE_LIMIT)
+            log.seek(offset)
+            tail = log.read(end - offset)
+    except OSError:
+        return result
+    result["tail_truncated"] = offset > 0
+    rows = tail.split(b"\n")
+    if offset:
+        rows = rows[1:]  # skip an uncertain first record
+    matched, with_usage, reasoning, timeouts = 0, 0, 0, 0
+    for line in rows[:-1]:  # use complete records only, even during concurrent writes
+        row = telemetry_json(line)
+        if not isinstance(row, dict) or row.get("backend") != "gpu":
+            continue
+        timestamp = row.get("t")
+        if type(timestamp) not in (int, float) or not now - window <= timestamp <= now:
+            continue
+        matched += 1
+        tokens = telemetry_count(row.get("reasoning_tokens"))
+        if tokens is not None:
+            with_usage += 1
+            reasoning += tokens
+        if row.get("watchdog_phase") in ("first_output", "idle_output", "total"):
+            timeouts += 1
+    result.update(rows=matched, rows_with_reasoning_usage=with_usage,
+                  reasoning_tokens=reasoning if with_usage else None, watchdog_timeouts=timeouts)
+    return result
+
+def gpu_telemetry_snapshot():
+    state, epoch = gufo_service_epoch()
+    now = time.time()
+    result = {"observed_unix": now, "service_state": state, "sample_state": "not_running",
+              "health_http": None, "ready_http": None, "mem_available_gib": None}
+    with contextlib.suppress(OSError, RuntimeError, ValueError):
+        result["mem_available_gib"] = round(mem_available_gib(), 2)
+    props = slots = metrics = None
+    if state in {"active", "activating", "reloading"} and epoch is not None:
+        health_status, _ = gufo_probe("/health")
+        ready_status, _ = gufo_probe("/ready")
+        if ready_status == 200:
+            _, props = gufo_probe("/props")
+            _, slots = gufo_probe("/slots")
+            _, metrics = gufo_probe("/metrics")
+        after_state, after_epoch = gufo_service_epoch()
+        if epoch != after_epoch or after_state not in {"active", "activating", "reloading"}:
+            props = slots = metrics = None
+            result["sample_state"] = "service_changed"
+        else:
+            result.update(health_http=health_status, ready_http=ready_status)
+            result["sample_state"] = {200: "ready", 503: "not_ready"}.get(ready_status, "unavailable")
+    elif state not in {"inactive", "failed", "deactivating"}:
+        result["sample_state"] = "unavailable"
+    result.update(model=gufo_model_info(props), slots=gufo_slot_totals(slots), gufo=gufo_metric_totals(metrics),
+                  gateway_recent=recent_gpu_gateway_usage(now))
+    return result
+
+def telemetry(args):
+    snapshot = gpu_telemetry_snapshot()
+    if args.json:
+        print(json.dumps(snapshot, indent=2))
+        return
+    model, slots, gufo = snapshot["model"], snapshot["slots"], snapshot["gufo"]
+
+    def show(value, suffix="", scale=1):
+        return "unavailable" if value is None else f"{value * scale:g}{suffix}"
+
+    print(f"GPU telemetry: {snapshot['sample_state']}, managed service {snapshot['service_state']}, "
+          f"MemAvailable {show(snapshot['mem_available_gib'], ' GiB')}")
+    if snapshot["sample_state"] == "ready":
+        print(f"  {model['model'] or 'unknown model'}, slots {show(slots['processing_slots'])}/"
+              f"{show(model['configured_slots'])}, context {show(model['context_per_slot_tokens'])}, "
+              f"context occupancy {show(gufo['context_occupancy_ratio'], '%', 100)}")
+        print(f"  queued {show(gufo['queued_requests'])}, mean queue {show(gufo['queue_mean_seconds'], ' ms', 1000)}, "
+              f"mean TTFT {show(gufo['ttft_mean_seconds'], ' ms', 1000)}, "
+              f"last decode {show(gufo['last_decode_tokens_per_second'], ' tok/s')}")
+        print(f"  new prompt {show(gufo['prefill_tokens_total'])}, cached {show(gufo['cached_prompt_tokens_total'])}, "
+              f"generated {show(gufo['generated_tokens_total'])}, "
+              f"draft acceptance {show(gufo['speculative_acceptance_ratio'], '%', 100)}, "
+              f"device losses {show(gufo['device_losses_total'])}")
+    gateway = snapshot["gateway_recent"]
+    if gateway["rows"]:
+        suffix = " (bounded log tail)" if gateway["tail_truncated"] else ""
+        print(f"  GPU gateway last hour{suffix}: {show(gateway['rows'])} records, "
+              f"{show(gateway['reasoning_tokens'])} reasoning tokens in "
+              f"{show(gateway['rows_with_reasoning_usage'])} records, {show(gateway['watchdog_timeouts'])} watchdog timeouts")
+
 def chat_runtime_dropin(backend):
     """Workers' servers stop after RuntimeMaxSec (45 min); a chat lasts as long as the user keeps it open,
     so lift the limit for this run with a runtime drop-in that is removed when the chat ends."""
@@ -2253,6 +2502,8 @@ def main():
     subs.add_parser("mcp", help="MCP stdio server for Claude Code/Codex (hc-backed delegation tools)")
     subs.add_parser("acp", help="ACP stdio agent: managed local workers for ACP clients (hc-backed)")
     stt = subs.add_parser("stats", help="Gateway usage: requests, tokens, latency per lane"); stt.add_argument("--json", action="store_true")
+    telemetry_cli = subs.add_parser("telemetry", help="Read model and performance metrics from the managed GPU service")
+    telemetry_cli.add_argument("--json", action="store_true")
     ag = subs.add_parser("agent", help="Interactive OpenCode agent via hos-gateway (holds no accelerator while idle)")
     ag.add_argument("--role", choices=sorted(ROLES), required=True)
     ag.add_argument("--backend", choices=["gpu","npu","auto"], default="auto")
@@ -2293,6 +2544,7 @@ def main():
         elif args.cmd == "mcp": os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve().with_name("hos-mcp"))])
         elif args.cmd == "acp": os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve().with_name("hos-acp"))])
         elif args.cmd == "stats": stats(args)
+        elif args.cmd == "telemetry": telemetry(args)
         elif args.cmd == "validate": return validate(args)
         elif args.cmd == "models": models(args)
         return 0

@@ -62,16 +62,17 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
 - [~] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
   by: codex
-  tech: docs/bench/Q8_TASKS.md defines 12 matched tasks. All four short-input API arms passed. Twelve frozen fixtures materialized for the counterbalanced four-arm campaign. The first Q4/MTP group passed a repair, a review and an investigation in three fresh sessions. The remaining matched arms and paired scoring are open.
-- [~] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
+  tech: docs/bench/Q8_TASKS.md defines 12 matched tasks. All four short-input API arms passed. Twelve frozen fixtures materialized for the counterbalanced four-arm campaign. The first Q4/MTP group passed a repair, a review and an investigation in three fresh sessions. The remaining counterbalanced arms are running under hos-q4-q8-agent-benchmark.service in the prepared fixture workspace.
+- [x] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
   by: cloud-vision
-  tech: Verify mmproj-BF16.gguf against the pinned model revision and pass its validated path with --mmproj. Keep a text-only comparison arm and include projector memory in admission.
+  tech: Verified mmproj-BF16.gguf at source revision 3260a77. The opt-in profile validates the path, includes projector memory and cache identity, and loaded in both MTP and DFlash2 host trials.
   from: roadmap
-- [ ] Declare image input for the HOS OpenCode provider and verify image forwarding {#q8-vision-harness}
-  tech: Verify the installed OpenCode schema and end-to-end Gufo request. Expose text and image input only when the backend has loaded the projector. Use the equivalent text/image model declaration for any Pi integration.
+- [x] Declare image input for the HOS OpenCode provider and verify image forwarding {#q8-vision-harness}
+  by: cloud-vision
+  tech: The OpenCode provider advertised image input after live Gufo readiness confirmed the loaded projector. A real OpenCode file attachment returned the exact OCR marker.
   from: roadmap
 - [ ] Qualify Q8 visual tasks and enable vision by default after acceptance {#q8-vision-accept}
-  tech: Use HOS-owned screenshots, known OCR text, diagrams, plots and multi-image fixtures. Measure correctness, image-processing latency, cold/warm memory and stability under mixed text/image load. Compare the 256K one-slot candidate and the 512K two-slot target against the text baseline.
+  tech: Single- and two-image OCR passed in controlled 256K one-slot tests. Representative screenshots, diagrams and plots, sustained mixed loads, and the 512K two-slot comparison remain open.
   from: roadmap
 - [ ] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
 
@@ -102,9 +103,9 @@ files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, 
 - [x] Report the cache hits Gufo actually emits in chat completion timings {#watchdog-cache-telemetry}
   by: codex
   tech: Gateway parser tested with separate SSE usage and timings frames, real zero hits, and invalid or missing values. The NPU assignment was cancelled to release the lane for the smoke.
-- [~] Surface allowlisted native Gufo readiness, slot and performance metrics through existing HOS status/dashboard interfaces {#watchdog-metrics}
+- [x] Surface allowlisted native Gufo readiness, slot and performance metrics through existing HOS status/dashboard interfaces {#watchdog-metrics}
   by: cloud-vision
-  tech: Read /health, /ready, /props, /slots and /metrics only through trusted local monitoring. Report model identity, context/slot occupancy, queue/TTFT, prompt and cached tokens, decode speed, speculative acceptance, memory and recovery counters where actually available. Reconcile counters with existing gateway metrics; keep request attribution separate from aggregate counters. No raw prompts, tool arguments, slot text, private identifiers or trace files. Unknown/stale counters explicitly marked; poll without waking idle models. Reuse hos-dash/Herdr status, not a mandatory Grafana/Prometheus stack.
+  tech: Read /health, /ready, /props, /slots and /metrics only through trusted local monitoring. Report model identity, context/slot occupancy, queue/TTFT, prompt and cached tokens, decode speed, speculative acceptance, memory and recovery counters where actually available. Reconcile counters with existing gateway metrics; keep request attribution separate from aggregate counters. The hos telemetry command and dashboard report sanitized aggregates. A real benchmark sample verified readiness, occupancy, cache reuse, queue count, TTFT and available memory. Unit tests cover an inactive backend, restart during sampling and exclusion of private slot fields.
 
 Do offline work in parallel with deployment/model download. Existing 512K Q4 MTP + RAM12/disk64 incident: no tokens >12 minutes with keepalives after checkpoint publication. Do not automatically replay tool side effects or restart a shared server with live users. Use configurable bounds calibrated against genuine cold-prefill latency. Recovery must preserve partial edits and report uncertainty; no endless retries. Prior 128K vs 512K task comparison 337 vs 514 s at ~25–35K actual working context; not proof that allocated context alone caused slowdown.
 
@@ -135,7 +136,7 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: A single 151,293-token retrieval request passed in 57.0 s. Two simultaneous requests passed in 111.6 and 115.2 s, with a 52.9 GiB available-memory minimum. Sustained agent-loop tests remain open.
 - [~] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
   by: codex
-  tech: The single-slot Q8/DFlash2 direct API recovered all three markers at 454,477 prompt tokens in 200.5 s, with a 53.1 GiB minimum available RAM. OpenCode compaction and sustained agent-loop validation remain open.
+  tech: The single-slot Q8/DFlash2 direct API recovered all three markers at 454,477 prompt tokens in 200.5 s, with a 53.1 GiB minimum available RAM. OpenCode compaction and sustained agent-loop validation remain open. The 512K text-only two-slot attempt correctly refused admission at 107.2 GiB available with a 92 GiB estimate and 16 GiB floor.
 - [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.

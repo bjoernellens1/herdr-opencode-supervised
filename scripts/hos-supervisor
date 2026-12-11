@@ -82,6 +82,9 @@ CREATE TABLE IF NOT EXISTS cloud_session_enrollments(
     project TEXT NOT NULL, generation INTEGER NOT NULL, holder TEXT NOT NULL, id TEXT NOT NULL,
     sequence INTEGER NOT NULL, pins TEXT NOT NULL, session TEXT, transcript TEXT,
     PRIMARY KEY(project, generation));
+CREATE TABLE IF NOT EXISTS cloud_capture_publications(
+    project TEXT NOT NULL, generation INTEGER NOT NULL, enrollment TEXT NOT NULL, publication TEXT NOT NULL,
+    PRIMARY KEY(project, generation));
 CREATE TABLE IF NOT EXISTS managed_handbacks(
     project TEXT NOT NULL, generation INTEGER NOT NULL, activation_id TEXT NOT NULL,
     local_holder TEXT NOT NULL, cloud_holder TEXT NOT NULL, checkpoint_sequence INTEGER NOT NULL,
@@ -1147,6 +1150,24 @@ def cloud_directory(path):
     return [info.st_dev, info.st_ino]
 
 
+def open_bound_directory(root, identity=None):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if identity is None:
+        return os.open(root, flags)
+    directory = os.open("/", flags)
+    try:
+        for component in Path(root).parts[1:]:
+            child = os.open(component, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        info = os.fstat(directory)
+        if [info.st_dev, info.st_ino] != identity:
+            raise OSError("approved directory identity changed")
+        return os.dup(directory)
+    finally:
+        os.close(directory)
+
+
 def cloud_git(path):
     clean_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     command = ["git", "-C", str(path), "rev-parse", "--path-format=absolute",
@@ -1317,6 +1338,74 @@ def cmd_cloud_bind(args):
         result = cloud_enrollment_result(row)
     print(json.dumps(result))
     return EXIT_OK
+
+
+def cloud_capture_publication(db, args):
+    row = db.execute("SELECT enrollment, publication FROM cloud_capture_publications "
+                     "WHERE project=? AND generation=?", (args.project, args.generation)).fetchone()
+    return (row["enrollment"], json.loads(row["publication"])) if row is not None else None
+
+
+def prepare_cloud_capture(args):
+    cloud_scope(args)
+    if not re.fullmatch(r"[a-f0-9]{32}", args.enrollment):
+        raise Usage("cloud capture requires the enrollment receipt ID")
+    with closing(connect(args.project)) as db, db:
+        db.execute("BEGIN")
+        require_cloud_owner(db, args)
+        row = cloud_enrollment(db, args)
+        if (row is None or (row["id"], row["holder"]) != (args.enrollment, args.holder)
+                or not handover_match(row["session"], CLOUD_SESSION) or not handover_path(row["transcript"])):
+            raise Conflict("cloud capture requires an exact owner enrollment with a bound native path")
+        pins = json.loads(row["pins"])
+        if pins["source"] != args.source:
+            raise Conflict("cloud capture provider does not match the enrollment")
+        checkpoint, _ = cloud_checkpoint(db, args, row["sequence"], pins["task"], pins["assignment"])
+        return row, pins, checkpoint, cloud_capture_publication(db, args)
+
+
+def cloud_capture_result(args, row, pins, artifact_root, artifact_directory, projection, source_sha256):
+    if not handover_object(projection, "assignment evidence assistant_events"):
+        raise Conflict("invalid cloud capture projection")
+    expected = {"name": pins["assignment"], "task": pins["task"], "source": args.source, "session": row["session"]}
+    ref = projection["evidence"]
+    digest = ref["sha256"]
+    if (projection["assignment"] != expected or not handover_match(digest, HANDOVER_DIGEST)
+            or not handover_match(source_sha256, HANDOVER_DIGEST)
+            or ref != {"id": f"{args.source}-{digest[:24]}", "task": pins["task"], "kind": "transcript",
+                       "source": args.source, "path": f"{args.source}-{digest}.jsonl", "sha256": digest,
+                       "session": row["session"]}):
+        raise Conflict("cloud capture projection does not match the enrolled assignment")
+    result = {"enrollment": args.enrollment, "generation": row["generation"],
+              "checkpoint_sequence": row["sequence"], "source_sha256": source_sha256, **projection}
+    return {"artifact_root": str(artifact_root), "artifact_directory": artifact_directory, "receipt": result}
+
+
+def publish_cloud_capture(args, row, pins, checkpoint, publication):
+    receipt = publication["receipt"]
+    root = publication["artifact_root"]
+    metadata = artifact_check(root, receipt["evidence"], args.project,
+                              {"revision": pins["revision"], "assignments": [receipt["assignment"]]},
+                              source_sha256=receipt["source_sha256"], root_identity=publication["artifact_directory"])
+    if (metadata != {"status": "verified", "session": row["session"],
+                     "assistant_events": receipt["assistant_events"]}
+            or cloud_directory(Path(root)) != publication["artifact_directory"]):
+        raise Conflict("cloud capture artifact changed or does not verify")
+    with closing(connect(args.project)) as db, db:
+        if begin_cloud_write(db, args, checkpoint) != row:
+            raise Conflict("cloud enrollment changed during capture")
+        current = cloud_capture_publication(db, args)
+        candidate = (args.enrollment, publication)
+        if current is None:
+            db.execute("INSERT INTO cloud_capture_publications (project,generation,enrollment,publication) "
+                       "VALUES (?,?,?,?)", (args.project, args.generation, args.enrollment, json.dumps(publication)))
+            journal(db, args.project, "cloud_capture_published", {
+                "id": args.enrollment, "generation": args.generation, "sequence": row["sequence"],
+                "evidence_sha256": receipt["evidence"]["sha256"],
+            })
+        elif current != candidate:
+            raise Conflict("owner generation already published a different cloud capture")
+    return receipt
 
 
 def require_handback_checkpoint(db, args, local_holder):
@@ -1561,13 +1650,13 @@ def handover_read(project):
             "reports_truncated": len(reports) > HANDOVER_REPORTS}
 
 
-def artifact_bytes(root, path):
+def artifact_bytes(root, path, root_identity=None):
     if not root:
         return "unavailable", None
     directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = None
     try:
-        fd = os.open(root, directory)
+        fd = open_bound_directory(root, root_identity)
         parts = path.split("/")
         for component in parts[:-1]:
             child = os.open(component, directory, dir_fd=fd)
@@ -1633,7 +1722,7 @@ def transcript_metadata(raw, source, expected_session):
     return {"session": expected_session, "assistant_events": count} if sessions == {expected_session} else None
 
 
-def transcript_capture_binding(raw, ref, project, checkpoint):
+def transcript_capture_binding(raw, ref, project, checkpoint, source_sha256=None):
     """Validate the checkpoint anchors of the metadata projection made by HOS capture."""
     lines = [line for line in raw.splitlines() if line.strip()]
     header = handover_json(lines[0])
@@ -1656,6 +1745,9 @@ def transcript_capture_binding(raw, ref, project, checkpoint):
             or not handover_match(header.get("revision"), HANDOVER_REVISION)
             or not handover_match(header.get("source_sha256"), HANDOVER_DIGEST)):
         return "conflicting"
+    if source_sha256 is not None and (header.keys() != native_header.keys() | fields
+                                      or header["source_sha256"] != source_sha256):
+        return "conflicting"
     if any(handover_json(line) != marker for line in lines[1:]):
         return "conflicting"
     if header["revision"] != checkpoint["revision"]:
@@ -1663,8 +1755,8 @@ def transcript_capture_binding(raw, ref, project, checkpoint):
     return None
 
 
-def artifact_check(root, ref, project, checkpoint):
-    state, raw = artifact_bytes(root, ref["path"])
+def artifact_check(root, ref, project, checkpoint, *, source_sha256=None, root_identity=None):
+    state, raw = artifact_bytes(root, ref["path"], root_identity)
     if raw is None:
         return {"status": state}
     if hashlib.sha256(raw).hexdigest() != ref["sha256"]:
@@ -1675,7 +1767,7 @@ def artifact_check(root, ref, project, checkpoint):
             if metadata is None:
                 return {"status": "conflicting"}
             if ref["source"] in ("codex", "claude"):
-                status = transcript_capture_binding(raw, ref, project, checkpoint)
+                status = transcript_capture_binding(raw, ref, project, checkpoint, source_sha256)
                 if status is not None:
                     return {"status": status}
             return {"status": "verified", **metadata}

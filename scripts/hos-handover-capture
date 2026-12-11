@@ -33,8 +33,12 @@ def read_at(directory, name, limit, verify_first=None):
             verify_first(first)
         raw = first + stream.read(limit + 1 - len(first))
         after = os.fstat(stream.fileno())
-        if len(raw) > limit or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+
+        def identity(info):
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        if len(raw) > limit or identity(before) != identity(after) or identity(after) != identity(named):
             raise ValueError("evidence input changed during capture or exceeds its size limit")
         return raw
 
@@ -61,7 +65,7 @@ def native_log(state, name, path):
         os.close(directory)
 
 
-def codex_log(root, path, session, worktree, revision):
+def codex_log(root, path, session, worktree, revision, identity=None):
     if root is None or not root.is_absolute() or not path.is_relative_to(root):
         raise ValueError("Codex rollout requires an explicit absolute sessions root")
     parts = path.relative_to(root).parts
@@ -70,7 +74,7 @@ def codex_log(root, path, session, worktree, revision):
     match = rollout.fullmatch(parts[-1]) if len(parts) == 4 else None
     if match is None or match.groups() != parts[:3]:
         raise ValueError("recorded Codex rollout path does not match the recorded session")
-    directory = os.open(root, DIRECTORY)
+    directory = STORE["open_bound_directory"](root, identity)
     try:
         for component in parts[:3]:
             child = os.open(component, DIRECTORY, dir_fd=directory)
@@ -82,10 +86,10 @@ def codex_log(root, path, session, worktree, revision):
         os.close(directory)
 
 
-def claude_log(project_dir, path, session):
+def claude_log(project_dir, path, session, identity=None):
     if project_dir is None or not project_dir.is_absolute() or path != project_dir / f"{session}.jsonl":
         raise ValueError("Claude transcript requires the exact recorded file in its explicit absolute project directory")
-    directory = os.open(project_dir, DIRECTORY)
+    directory = STORE["open_bound_directory"](project_dir, identity)
     try:
         return read_at(directory, path.name, NATIVE_LOG_LIMIT)
     finally:
@@ -101,8 +105,8 @@ def git_revision(root):
     return result.stdout.strip()
 
 
-def put_artifact(root, name, data):
-    directory = os.open(root, DIRECTORY)
+def put_artifact(root, name, data, identity=None):
+    directory = STORE["open_bound_directory"](root, identity)
     temp = ".handover-" + uuid.uuid4().hex
     try:
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
@@ -191,6 +195,69 @@ def claude_metadata(raw, session, worktree):
     return count
 
 
+def project_metadata(source, session, binding, header, marker, count, source_sha256):
+    header = {**header, **binding, "source_sha256": source_sha256}
+    assistant = json.dumps(marker, separators=(",", ":")) + "\n"
+    first = json.dumps(header, separators=(",", ":"), sort_keys=True) + "\n"
+    if len(first) + count * len(assistant) > STORE["HANDOVER_ARTIFACT_BYTES"]:
+        raise ValueError("metadata projection exceeds the handover artifact bound")
+    data = (first + assistant * count).encode()
+    digest = hashlib.sha256(data).hexdigest()
+    return data, {
+        "assignment": {"name": binding["assignment"], "task": binding["task"], "source": source, "session": session},
+        "evidence": {"id": f"{source}-{digest[:24]}", "task": binding["task"], "kind": "transcript", "source": source,
+                     "path": f"{source}-{digest}.jsonl", "sha256": digest, "session": session},
+        "assistant_events": count,
+    }
+
+
+def cloud_metadata(source, session, worktree, revision, root, path, *, identity=None, expected_digest=None):
+    if source == "codex":
+        raw = codex_log(root, path, session, worktree, revision, identity)
+        count = codex_metadata(raw, worktree)
+        header = {"type": "session_meta", "payload": {"id": session}, "revision": revision}
+        marker = {"type": "response_item", "payload": {"type": "message", "role": "assistant"}}
+    else:
+        raw = claude_log(root, path, session, identity)
+        count = claude_metadata(raw, session, worktree)
+        header = {"type": "session", "sessionId": session, "revision": revision}
+        marker = {"type": "assistant", "sessionId": session}
+    digest = hashlib.sha256(raw).hexdigest()
+    if expected_digest is not None and digest != expected_digest:
+        raise ValueError("Claude transcript does not match the registered SHA-256")
+    return header, marker, count, digest
+
+
+def capture_enrolled(args):
+    row, pins, checkpoint, previous = STORE["prepare_cloud_capture"](args)
+    repo, worktree, native_root = (Path(pins[key]) for key in ("repo", "worktree", "provider_root"))
+    path = native_root / row["transcript"]
+    hook = {"transcript_path": str(path), "session_id": row["session"]}
+    verified, transcript = STORE["cloud_files"](pins, hook)
+    if any(pins[key] != value for key, value in verified.items()) or transcript != row["transcript"]:
+        raise ValueError("enrolled native path or Git identity changed")
+    plan_path = repo / "PLAN.md"
+    plan = PLAN["read_bounded"](plan_path, 256 * 1024)
+    if (hashlib.sha256(plan.encode()).hexdigest() != pins["plan_sha256"]
+            or PLAN["explicit_assignment"](plan, pins["task"]) != pins["assignment"]):
+        raise ValueError("PLAN.md no longer approves the enrolled assignment")
+    header, marker, count, source_sha256 = cloud_metadata(
+        args.source, row["session"], worktree, pins["revision"], native_root, path, identity=pins["directories"][2])
+    if STORE["cloud_files"](pins, hook) != (verified, transcript):
+        raise ValueError("enrolled native path or Git identity changed during capture")
+    binding = {"project": args.project, "task": pins["task"], "assignment": pins["assignment"]}
+    data, projection = project_metadata(args.source, row["session"], binding, header, marker, count, source_sha256)
+    root = STORE["cloud_absolute"](str(args.artifact_root))
+    artifact_directory = STORE["cloud_directory"](root)
+    publication = STORE["cloud_capture_result"](
+        args, row, pins, root, artifact_directory, projection, source_sha256)
+    if previous is None:
+        put_artifact(root, projection["evidence"]["path"], data, artifact_directory)
+    elif previous != (row["id"], publication):
+        raise STORE["Conflict"]("owner generation already published a different cloud capture")
+    return STORE["publish_cloud_capture"](args, row, pins, checkpoint, publication)
+
+
 def export(args):
     STORE["handover_scope"](args.project)
     task = args.task
@@ -237,61 +304,56 @@ def export(args):
             raise ValueError("native assignment must record the exact logical project and plan task")
         if not STORE["handover_match"](revision, STORE["HANDOVER_REVISION"]) or git_revision(worktree) != revision:
             raise ValueError("native assignment revision does not match its current worktree")
-    if source == "codex":
-        raw = codex_log(args.codex_sessions_root, Path(path), session, worktree, revision)
-        count = codex_metadata(raw, worktree)
-        header = {"type": "session_meta", "payload": {"id": session}, "revision": revision, **binding}
-        marker = {"type": "response_item", "payload": {"type": "message", "role": "assistant"}}
-    elif source == "claude":
-        # Native Claude rows carry a branch name. The trusted registration binds the exact bytes and Git SHA.
-        registered_digest = record.get("log_sha256")
-        if not STORE["handover_match"](registered_digest, STORE["HANDOVER_DIGEST"]):
+    if source in ("codex", "claude"):
+        expected_digest = record.get("log_sha256") if source == "claude" else None
+        if source == "claude" and not STORE["handover_match"](expected_digest, STORE["HANDOVER_DIGEST"]):
             raise ValueError("Claude assignment must record the SHA-256 of its native transcript")
-        raw = claude_log(args.claude_project_dir, Path(path), session)
-        if hashlib.sha256(raw).hexdigest() != registered_digest:
-            raise ValueError("Claude transcript does not match the registered SHA-256")
-        count = claude_metadata(raw, session, worktree)
-        header = {"type": "session", "sessionId": session, "revision": revision, **binding}
-        marker = {"type": "assistant", "sessionId": session}
+        root = args.codex_sessions_root if source == "codex" else args.claude_project_dir
+        header, marker, count, source_sha256 = cloud_metadata(
+            source, session, worktree, revision, root, Path(path), expected_digest=expected_digest)
     else:
         raw = native_log(state, name, Path(path))
         count = matching_metadata(raw, session)["assistant_events"]
-        header = {"type": "session", "sessionID": session, **binding}
+        header = {"type": "session", "sessionID": session}
         marker = {"type": "text", "sessionID": session}
+        source_sha256 = hashlib.sha256(raw).hexdigest()
     if source in ("codex", "claude") and git_revision(worktree) != revision:
         raise ValueError("native assignment worktree revision changed during capture")
     if record_bytes != assignment_record(state, name) or plan != PLAN["read_bounded"](plan_path, 256 * 1024):
         raise ValueError("plan or assignment changed during capture")
 
-    header["source_sha256"] = hashlib.sha256(raw).hexdigest()
-    assistant = json.dumps(marker, separators=(",", ":")) + "\n"
-    first = json.dumps(header, separators=(",", ":"), sort_keys=True) + "\n"
-    if len(first) + count * len(assistant) > STORE["HANDOVER_ARTIFACT_BYTES"]:
-        raise ValueError("metadata projection exceeds the handover artifact bound")
-    data = (first + assistant * count).encode()
-    digest = hashlib.sha256(data).hexdigest()
-    filename = f"{source}-{digest}.jsonl"
-    put_artifact(args.artifact_root, filename, data)
-    return {
-        "assignment": {"name": name, "task": task, "source": source, "session": session},
-        "evidence": {"id": f"{source}-{digest[:24]}", "task": task, "kind": "transcript", "source": source,
-                     "path": filename, "sha256": digest, "session": session},
-        "assistant_events": count,
-    }
+    data, projection = project_metadata(source, session, binding, header, marker, count, source_sha256)
+    put_artifact(args.artifact_root, projection["evidence"]["path"], data)
+    return projection
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, help="explicit logical supervisor project")
-    parser.add_argument("--repo", required=True, type=Path, help="worktree with the canonical PLAN.md")
-    parser.add_argument("--task", required=True, help="stable PLAN.md task ID")
+    parser.add_argument("--repo", type=Path, help="worktree with the canonical PLAN.md")
+    parser.add_argument("--task", help="stable PLAN.md task ID")
     parser.add_argument("--artifact-root", required=True, type=Path, help="existing handover evidence directory")
-    parser.add_argument("--hos-state", type=Path, default=Path.home() / ".local/state/hos")
+    parser.add_argument("--hos-state", type=Path)
     parser.add_argument("--codex-sessions-root", type=Path, help="explicit absolute root of the recorded Codex rollout")
     parser.add_argument("--claude-project-dir", type=Path, help="explicit absolute directory of the recorded Claude transcript")
+    parser.add_argument("--enrollment", help="capture only the exact transcript from this cloud enrollment receipt")
+    parser.add_argument("--holder")
+    parser.add_argument("--generation", type=int)
+    parser.add_argument("--source", choices=("codex", "claude"))
     args = parser.parse_args(argv)
+    authority = (args.holder, args.generation, args.source)
+    if args.enrollment is not None:
+        if None in authority or any(value is not None for value in (args.repo, args.task, args.hos_state,
+                                                                     args.codex_sessions_root, args.claude_project_dir)):
+            parser.error("enrolled capture requires --holder, --generation and --source and takes source paths from HOS")
+    else:
+        if not args.repo or not args.task or any(value is not None for value in authority):
+            parser.error("explicit capture requires --repo and --task")
+        args.hos_state = args.hos_state or Path.home() / ".local/state/hos"
     try:
-        result = export(args)
+        result = capture_enrolled(args) if args.enrollment is not None else export(args)
+    except (STORE["Fenced"], STORE["Conflict"]) as exc:
+        parser.exit(3 if isinstance(exc, STORE["Fenced"]) else 4, f"handover capture: {exc}\n")
     except (OSError, UnicodeError, subprocess.SubprocessError, RecursionError, json.JSONDecodeError):
         parser.exit(2, "handover capture: exact native evidence or metadata is unavailable or malformed\n")
     except (ValueError, STORE["Usage"]) as exc:

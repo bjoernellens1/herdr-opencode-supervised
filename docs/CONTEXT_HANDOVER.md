@@ -164,6 +164,24 @@ python3 -B tests/fixtures/private_cloud_session_lifecycle.py \
   --codex /absolute/path/to/codex --claude /absolute/path/to/claude
 ```
 
+After the launcher binds the exact session and path, capture its metadata
+under the same current owner and generation.
+
+```sh
+scripts/hos-handover-capture --project team-hos \
+  --enrollment "$enrollment" --holder "$holder" --generation "$generation" \
+  --source "$provider" --artifact-root /absolute/path/to/approved-evidence
+```
+
+The enrolled mode takes its source paths from the controller. It rechecks
+the approved plan task, assignment, Git revision, and provider directory. It
+publishes a metadata-only receipt bound to the exact session and checkpoint
+sequence. Identical retries reuse the receipt. The approved checkpoint can
+incorporate the evidence through its existing reviewed save flow.
+
+The private lifecycle fixture with `--publish-metadata` exercised both
+pinned native CLIs, including receipt publication and an identical retry.
+
 ### Capture metadata from a registered Claude Code session
 
 Use the same trusted registration fields with `source: claude` and include

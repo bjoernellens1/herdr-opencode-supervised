@@ -268,3 +268,114 @@ class CloudSessionEnrollment(SupBase):
         events = [entry["event"] for entry in self.run_cli("journal")]
         self.assertEqual(events.count("cloud_session_enrolled"), 1)
         self.assertEqual(events.count("cloud_session_bound"), 1)
+
+    def capture_command(self, receipt, source):
+        return ("--project", self.project, "--enrollment", receipt["id"], "--holder", source,
+                "--generation", str(receipt["generation"]), "--source", source,
+                "--artifact-root", str(self.state.parent))
+
+    def capture(self, receipt, source, *extra, expect=0):
+        binary = SUP.with_name("hos-handover-capture")
+        result = subprocess.run([str(binary), *self.capture_command(receipt, source), *extra],
+                                text=True, capture_output=True, env=self.env, timeout=10)
+        self.assertEqual(result.returncode, expect, result.stderr)
+        self.assertNotIn("private synthetic text", result.stdout + result.stderr)
+        return json.loads(result.stdout) if expect == 0 else result.stderr
+
+    def native_capture_fixture(self, source):
+        self.initialize(source)
+        receipt = self.enroll(source)
+        if source == "codex":
+            path = self.codex_path()
+            path.parent.mkdir(parents=True)
+            events = [
+                {"type": "session_meta", "payload": {"id": self.session, "cwd": str(self.worktree),
+                                                    "git": {"commit_hash": self.revision}}},
+                {"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                                                      "content": "private synthetic text"}},
+            ]
+        else:
+            path = self.provider_root / f"{self.session}.jsonl"
+            events = [{"type": "assistant", "sessionId": self.session, "cwd": str(self.worktree),
+                       "isSidechain": False, "message": "private synthetic text"}]
+        path.write_text("".join(json.dumps(row) + "\n" for row in events))
+        return self.bind(receipt, source, transcript_path=str(path)), path
+
+    def assert_bound_publication(self, source):
+        receipt, native = self.native_capture_fixture(source)
+        checkpoint = self.run_cli("handover-read")
+        result = self.capture(receipt, source)
+        self.assertEqual(result["enrollment"], receipt["id"])
+        self.assertEqual(result["generation"], 1)
+        self.assertEqual(result["checkpoint_sequence"], 1)
+        self.assertEqual(result["assistant_events"], 1)
+        self.assertEqual(result["assignment"], {"name": "proof-worker", "source": source, "task": "proof",
+                                                "session": self.session})
+        native_digest = hashlib.sha256(native.read_bytes()).hexdigest()
+        self.assertEqual(result["source_sha256"], native_digest)
+        artifact = self.state.parent / result["evidence"]["path"]
+        raw = artifact.read_bytes()
+        self.assertEqual(result["evidence"]["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(json.loads(raw.splitlines()[0])["source_sha256"], native_digest)
+        self.assertNotIn(b"private synthetic text", raw)
+        self.assertNotIn(str(native).encode(), raw + json.dumps(result).encode())
+        original_artifact = artifact.stat()
+        self.assertEqual(self.capture(receipt, source), result)
+        self.assertEqual(artifact.stat(), original_artifact)
+        with native.open("ab") as stream:
+            stream.write(native.read_bytes().splitlines()[-1] + b"\n")
+        self.capture(receipt, source, expect=4)
+        self.assertEqual(list(self.state.parent.glob(f"{source}-*.jsonl")), [artifact])
+        self.assertEqual(self.run_cli("handover-read"), checkpoint)
+        events = [entry["event"] for entry in self.run_cli("journal")]
+        self.assertEqual(events.count("cloud_capture_published"), 1)
+
+    def test_codex_publication_is_exact_metadata_only_and_retries_without_writes(self):
+        self.assert_bound_publication("codex")
+
+    def test_claude_publication_is_exact_metadata_only_and_retries_without_writes(self):
+        self.assert_bound_publication("claude")
+
+    def test_bound_publication_rejects_source_injection_and_unbound_or_substituted_path(self):
+        self.initialize()
+        receipt = self.enroll()
+        self.capture(receipt, "codex", expect=4)
+        self.capture(receipt, "codex", "--codex-sessions-root", str(self.repo), expect=2)
+        target = self.codex_path()
+        target.parent.mkdir(parents=True)
+        bound = self.bind(receipt, transcript_path=str(target))
+        sibling = target.with_name(self.codex_path("13-30-13").name)
+        sibling.write_text("private synthetic text")
+        self.capture(bound, "codex", expect=2)
+        target.symlink_to(sibling)
+        self.capture(bound, "codex", expect=4)
+        self.assertFalse(list(self.state.parent.glob("codex-*.jsonl")))
+
+    def test_bound_publication_requires_exact_plan_assignment_and_owner_checkpoint(self):
+        self.plan_path.write_bytes(self.plan.replace(b"proof-worker", b"different-assignment"))
+        self.checkpoint["plan"]["sha256"] = hashlib.sha256(self.plan_path.read_bytes()).hexdigest()
+        receipt, _ = self.native_capture_fixture("codex")
+        self.assertIn("PLAN.md no longer approves", self.capture(receipt, "codex", expect=2))
+        self.save(sequence=1)
+        self.capture(receipt, "codex", expect=4)
+        self.run_cli("transfer", "--to", "claude")
+        self.capture(receipt, "codex", expect=3)
+
+    def test_transfer_between_capture_and_receipt_never_publishes(self):
+        receipt, _ = self.native_capture_fixture("claude")
+        main = runpy.run_path(str(SUP.with_name("hos-handover-capture")))["main"]
+        namespace = main.__globals__["STORE"]
+        publish = namespace["publish_cloud_capture"]
+
+        def transfer_before_publication(*args):
+            self.run_cli("transfer", "--to", "codex")
+            return publish(*args)
+
+        with patch.dict("os.environ", self.env, clear=True), \
+                patch.dict(namespace, publish_cloud_capture=transfer_before_publication), \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            main(self.capture_command(receipt, "claude"))
+        self.assertEqual(caught.exception.code, 3)
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM cloud_capture_publications").fetchone()[0], 0)
+        self.assertNotIn("cloud_capture_published", [entry["event"] for entry in self.run_cli("journal")])

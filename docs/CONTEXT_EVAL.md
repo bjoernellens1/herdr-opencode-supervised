@@ -61,9 +61,29 @@ deferred requests remain visible through the context metrics reader. No observer
 process is started.
 
 These are CPU checks of the project boundary, durable context recovery and selected P1/R1
-controls. Live Explorer write, shell, network and accelerator denials, native observer
-process restart and queue recovery, and NPU contention, warm preemption and exclusive
-reservation tests remain separate gates.
+controls. [The pinned native observer fixture](bench/CLAUDE_MEM_OBSERVER.md) also checks
+O1 evidence, same-name project SessionStart context and the gateway pause across a native
+worker restart. Native observer queue recovery and real NPU contention, warm preemption
+and exclusive reservation remain separate gates.
+
+### Restricted explorer tool policy (P1)
+
+```bash
+python3 -B tests/fixtures/private_opencode_explorer_p1.py \
+  --opencode /home/bjoern/.npm-global/lib/node_modules/@opencode/cli/bin/opencode.exe
+```
+
+The fixture runs the installed native OpenCode V2.5.1 binary and the stock
+`hos-explorer` policy in a disposable workspace. Bubblewrap supplies an empty home,
+loopback-only networking and no accelerator devices. Both configured providers are
+redirected to a scripted server with a synthetic API key.
+
+Native read and `ls` control turns succeed. The write tool is unavailable, and native
+shell permission errors block redirection, `curl` to a fixture endpoint and
+`sw-gpu-run` before execution. No denied output file, network-canary request or
+accelerator stub process is observed. This qualifies the synthetic native P1
+tool boundary. Live model behavior, access from shell commands the role already
+allows, and actual accelerator isolation remain outside this fixture.
 
 ## Paired performance evaluation
 

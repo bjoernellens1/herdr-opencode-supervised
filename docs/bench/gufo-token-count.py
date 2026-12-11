@@ -121,8 +121,7 @@ def rendered_count(data):
     return token_count(value.get("input_tokens"))
 
 
-def completion_usage(data):
-    usage = None
+def stream_events(data):
     done = False
     for frame in data.replace(b"\r\n", b"\n").split(b"\n\n"):
         detail = b"\n".join(line[5:].lstrip(b" ") for line in frame.split(b"\n") if line.startswith(b"data:"))
@@ -136,12 +135,18 @@ def completion_usage(data):
         event = decode(detail)
         if event.get("error") is not None:
             raise ProbeFailure("stream_error")
+        yield event
+    if not done:
+        raise ProbeFailure("truncated_stream")
+
+
+def completion_usage(data):
+    usage = None
+    for event in stream_events(data):
         if event.get("usage") is not None:
             if usage is not None or not isinstance(event["usage"], dict):
                 raise ProbeFailure("malformed_telemetry")
             usage = event["usage"]
-    if not done:
-        raise ProbeFailure("truncated_stream")
     if usage is None:
         raise ProbeFailure("missing_usage")
     prompt = token_count(usage.get("prompt_tokens"))

@@ -455,3 +455,15 @@ worker running.
 ```bash
 python3 -B tests/fixtures/private_hos_spawn_recovery.py --hc "$(command -v hc)"
 ```
+
+The send recovery fixture uses the same private Herdr setup with an
+interactive scripted worker. It kills the MCP adapter after `hc send`
+confirms submission but before the receipt commits. A restarted adapter reads
+the reservation, and the worker records one exact input from the expected
+native terminal. The test verifies explicit reconciliation, generation-3
+claim and fencing of the old adapter.
+
+```bash
+python3 -B tests/fixtures/private_hos_send_recovery.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```

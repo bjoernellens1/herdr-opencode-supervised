@@ -144,6 +144,16 @@ and OpenCode configurations stayed byte-identical with Q4/MTP at 128K and one
 slot. The installed read-only Herdr overview observed an empty peer inventory.
 [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48866717100)
 
+On 2026-12-11, `hos-install` activated `c540210` after exact-head CI and
+the host offline suite passed. The sealed rollback snapshot recorded 44 saved
+entries. All 14 installed runtime scripts matched the revision, including the
+optional-memory handover fix. The host profile and isolated OpenCode config
+matched their original digests. Both gateway routes were healthy and idle,
+both managed backends were unloaded, and `hos doctor` passed. The installed
+selection remained Q4/MTP at 128K with one slot. The subsequent one-slot
+vision evidence changed only the benchmark, its tests and documentation.
+[Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48879038258)
+
 A systemd preflight under `en_US.UTF-8` exposed a mismatch in queue limit
 validation. Bash accepted a non-ASCII digit in the locale-dependent regex
 range, then failed to parse it in arithmetic. The GPU launcher now checks

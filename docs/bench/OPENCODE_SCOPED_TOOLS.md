@@ -140,5 +140,36 @@ completed in 53.53 seconds, released the GPU and agent leases, and restored the
 Q4/MTP profile byte-for-byte. The disposable worker's prior spawn receipt was
 seeded for this test.
 
+## Native rebind after an approved abort
+
+`--action rebind` starts the private native supervisor at generation 2. The
+fixture seals a checkpoint, stages a handback and explicitly approves its
+abort. The original OpenCode terminal then receives one turn asking it to
+invoke `hos_rebind` with the generation returned by the abort. The scoped
+adapter must bind generation 3 to the original activation, terminal and core.
+The probe checks one durable binding and audit event, the unchanged checkpoint,
+the former generation's fence and the exact visible reply derived from the
+receipt. The private controller uses synthetic quota signals for this sequence.
+
+```bash
+python3 -B tests/fixtures/private_hos_strict_q8.py --cpu --action rebind \
+  --turn-seconds 30 --hc "$(command -v hc)" --opencode /absolute/path/to/opencode-v2-executable
+```
+
+The CPU version uses the installed Herdr and OpenCode with scripted model
+responses. For a real model selection and receipt-handling check, use the
+managed command above with `--action rebind --turn-seconds 120` inside the same
+reserved, already selected 256K one-slot Q8/MTP window used for send. The caller
+verifies restoration of the original profile and the fixture verifies release
+of its GPU and agent leases.
+
+On 2026-12-11, installed HOS `3ebdee4` passed the managed rebind trial on
+Q8/MTP at 256K with one slot. The model selected `hos_rebind` and OpenCode
+displayed the exact committed result. The fixture recorded one rebind on the
+same terminal, native core and process. The checkpoint verified, generation 2
+was fenced and no other scoped action was observed. The wrapper completed in
+43.25 seconds, released the GPU and agent leases, and restored the original
+Q4/MTP profile byte-for-byte.
+
 The [OpenCode MCP permission documentation](https://opencode.ai/docs/mcp-servers/#permissions)
 describes direct tool action names and Code Mode configuration.

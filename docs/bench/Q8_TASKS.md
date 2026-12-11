@@ -34,14 +34,16 @@ the wall time of rejected trials as well.
 | Scope | Configuration | Accepted | Total wall | Wall per accept |
 | --- | --- | ---: | ---: | ---: |
 | 12-task finalist set | Q4/MTP | 10/12 | 1362.58 s | 136.26 s |
+| 12-task finalist set | Q8/MTP | 10/12 | 2057.33 s | 205.73 s |
 | 12-task finalist set | Q8/DFlash2 | 10/12 | 2345.11 s | 234.51 s |
 | 6-task diagnostic set | Q4/MTP | 6/6 | 749.12 s | 124.85 s |
 | 6-task diagnostic set | Q4/DFlash2 | 6/6 | 672.21 s | 112.04 s |
 | 6-task diagnostic set | Q8/MTP | 6/6 | 872.39 s | 145.40 s |
 | 6-task diagnostic set | Q8/DFlash2 | 6/6 | 1107.63 s | 184.61 s |
 
-Both finalists made unsupported inferences in E3 and S3. The installed default
-remains Q4/MTP. Each configuration ran only once per task.
+All three finalists failed E3 and S3. Q8/MTP took 12.3% less wall time than
+Q8/DFlash2 and 51.0% more than Q4/MTP. The installed default remains Q4/MTP.
+Each configuration ran only once per task.
 
 ### Q8 decode evidence for the diagnostic set
 
@@ -65,9 +67,10 @@ replay reproduced the workload-dependent ranking. [Native phase replay](Q8_SPECU
 
 ## Q8/MTP promotion supplement
 
-Run only the six tasks missing from the Q8/MTP diagnostic set. Use the same
-frozen source, prompts, Gufo image, model weights, role efforts, requested seed
-and 256K one-slot setup. Group `I1`, `R2` and `E3` in one reserved load and `R1`,
-`E2` and `S3` in a second. Preserve the original 36 scores and date the supplement
-separately. The combined 12-task Q8/MTP score spans two campaigns. Evaluate it
-against the existing Q4/MTP acceptance and time per accept before promotion.
+The December 11 supplement ran the six tasks missing from the Q8/MTP diagnostic
+set on the same frozen source, prompts, Gufo image, weights, efforts, requested
+seed and 256K one-slot setup. One reserved load covered `I1`, `R2` and `E3`. A
+second covered `R1`, `E2` and `S3`. Four passed. `E3` attributed an effect and a
+retry without sufficient evidence. `S3` proposed resuming a shared GPU job while
+the queued experiment's preemption flag still blocked admission. The combined
+12-task Q8/MTP score spans two campaigns, with the original 36 verdicts preserved.

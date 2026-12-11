@@ -97,11 +97,6 @@ def handle_claude(payload):
         expected, detail = exhaustion("claude")
         if expected is not None and detail.get("session_id") == session:
             signal("claude", "quota_recovered", f"ok|{expected}", {"session_id": session}, expected)
-    elif event == "Notification":
-        ntype = event_id(payload.get("notification_type"))
-        if ntype and ntype.startswith("quota_auto_resume_"):
-            signal("claude", "quota_exhausted", f"{session}|{ntype}",
-                   {"notification_type": ntype, "session_id": session})
 
 
 def number(value):

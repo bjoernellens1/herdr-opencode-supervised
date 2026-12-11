@@ -79,8 +79,9 @@ HOS_SUPERVISOR_PROJECT=project-name claude --settings /absolute/path/to/claude/q
 The overlay observes the native [Claude Code hook events](https://code.claude.com/docs/en/hooks).
 `StopFailure` records quota exhaustion for the documented rate-limit and billing errors, and
 records other recognized failure types as API errors. HOS discards provider error bodies and
-assistant text. The existing `quota_auto_resume_*` notification match remains available for
-clients that emit it.
+assistant text. Claude's `quota_auto_resume_fired`, `quota_auto_resume_stale` and
+`quota_auto_resume_disabled` notifications describe the end of an auto-continue wait.
+They leave the quota state unchanged while HOS awaits evidence from a turn.
 
 A successful main-agent `Stop` can recover the current Claude exhaustion only when it has a
 nonempty final response, has `stop_hook_active: false`, and comes from the same session.
@@ -127,8 +128,8 @@ one-second timeout. HOS omits provider payloads, paths and child error output fr
 Malformed inputs are ignored. Adapter evidence does not transfer ownership on its own.
 
 The installed Codex schema and Claude flag have been checked. The fixtures cover native message
-shapes, proxy sequencing and stale recovery. Authenticated account quota transitions and the
-interactive Claude quota-wait notification still require live qualification.
+shapes, proxy sequencing and stale recovery. Authenticated account quota transitions and
+behavior during an interactive Claude quota wait still require live qualification.
 
 ## Staged local activation (F4)
 

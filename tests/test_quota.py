@@ -3,6 +3,7 @@ function, and the hos-quota-hook adapters. All state goes to a temp dir via
 HOS_SUPERVISOR_STATE_DIR; no real hc, no network, CPU-only."""
 import importlib.machinery, importlib.util, json, os, sqlite3, subprocess, sys, tempfile, textwrap, time, unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -101,8 +102,7 @@ class QuotaBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name) / "state"
-        self.env = dict(os.environ, HOS_SUPERVISOR_STATE_DIR=str(self.state))
-        self.env.pop("HOS_SUPERVISOR_PROJECT", None)
+        self.env = {"PATH": os.environ.get("PATH", os.defpath), "HOS_SUPERVISOR_STATE_DIR": str(self.state)}
 
     def sup(self, *args, expect=0, env=None):
         res = subprocess.run([sys.executable, str(SUP), *args], capture_output=True, text=True,
@@ -235,14 +235,51 @@ class SignalLogCLI(QuotaBase):
         self.assertEqual(self.signal_rows(), [])
         self.assertEqual(self.quota_status("claude")["status"], "unknown")
 
-    def test_hook_claude_notification_quota_auto_resume(self):
-        self.hook("claude", json.dumps({"hook_event_name": "Notification", "session_id": "s1",
-                                        "notification_type": "quota_auto_resume_x"}))
-        self.assertEqual(self.quota_status("claude")["status"], "exhausted")
-        self.assertEqual(self.signal_rows()[0]["dedupe_key"], "s1|quota_auto_resume_x")
-        self.hook("claude", json.dumps({"hook_event_name": "Notification", "session_id": "s1",
-                                        "notification_type": "idle_again"}))
-        self.assertEqual(len(self.signal_rows()), 1)  # unrelated notification ignored
+    def test_claude_wait_ending_cannot_activate_or_clear_an_episode(self):
+        self.env.update(HOS_SUPERVISOR_PROJECT="adapter-fixture", HOS_SUPERVISOR_POLICY="auto-failover")
+        self.sup("init", "--holder", "claude:fixture")
+        plan = ("activation-plan", "--source", "claude", "--cloud-holder", "claude:fixture",
+                "--local-holder", "local-fixture", "--generation", "1",
+                "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')
+
+        def wait_ending():
+            for suffix in ("fired", "stale", "disabled"):
+                self.hook("claude", json.dumps({
+                    "hook_event_name": "Notification", "session_id": "s1",
+                    "notification_type": f"quota_auto_resume_{suffix}", "message": "Synthetic notification.",
+                }))
+
+        wait_ending()
+        self.hook("claude", json.dumps(CLAUDE_STOP))
+        self.assertEqual(self.signal_rows(), [])
+        self.assertEqual(self.sup_json(*plan)["reason"], "no_current_exhaustion")
+        failure = json.dumps({"hook_event_name": "StopFailure", "session_id": "s1", "error": "rate_limit",
+                              "last_assistant_message": "Synthetic error.", "error_details": "Synthetic provider body."})
+        self.hook("claude", failure)
+        self.hook("claude", failure)
+        exhausted = self.signal_rows()[0]
+        self.assertEqual(self.sup_json(*plan)["status"], "ready")
+        wait_ending()
+        self.hook("claude", json.dumps(dict(CLAUDE_STOP, session_id="unrelated")))
+        self.assertEqual([row["id"] for row in self.signal_rows()], [exhausted["id"]])
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("""
+                CREATE TRIGGER reject_fixture_recovery BEFORE INSERT ON signals
+                WHEN NEW.kind = 'quota_recovered'
+                BEGIN SELECT RAISE(ABORT, 'Synthetic store error.'); END
+            """)
+        diagnostic = "hos-quota-hook: claude signal failed (exit 1)\n"
+        result = self.hook("claude", json.dumps(CLAUDE_STOP), stderr=diagnostic)
+        self.assertEqual(result.stderr, diagnostic)
+        self.assertEqual([row["id"] for row in self.signal_rows()], [exhausted["id"]])
+        self.assertEqual(self.sup_json(*plan)["status"], "ready")
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("DROP TRIGGER reject_fixture_recovery")
+        self.hook("claude", json.dumps(CLAUDE_STOP))
+        self.hook("claude", json.dumps(CLAUDE_STOP))
+        wait_ending()
+        self.assertEqual([row["kind"] for row in self.signal_rows()], ["quota_exhausted", "quota_recovered"])
+        self.assertEqual(self.sup_json(*plan)["reason"], "no_current_exhaustion")
 
     def test_hook_claude_same_payload_twice_is_one_row(self):
         payload = json.dumps({"hook_event_name": "StopFailure", "session_id": "s1",
@@ -306,18 +343,6 @@ class SignalLogCLI(QuotaBase):
         self.assertEqual(len(exhausted), 2)
         self.assertEqual(exhausted[0]["dedupe_key"], "s1|rate_limit")
         self.assertNotEqual(exhausted[1]["dedupe_key"], exhausted[0]["dedupe_key"])
-        self.assertEqual(self.quota_status("claude")["status"], "exhausted")
-
-    def test_hook_claude_notification_reexhaust_after_recovery_inserts_new_row(self):
-        notif = json.dumps({"hook_event_name": "Notification", "session_id": "s1",
-                            "notification_type": "quota_auto_resume_x"})
-        self.hook("claude", notif)
-        self.assertEqual(self.quota_status("claude")["status"], "exhausted")
-        self.hook("claude", json.dumps(CLAUDE_STOP))
-        self.assertEqual(self.quota_status("claude")["status"], "ok")
-        self.hook("claude", notif)
-        exhausted = [r for r in self.signal_rows() if r["kind"] == "quota_exhausted"]
-        self.assertEqual(len(exhausted), 2)
         self.assertEqual(self.quota_status("claude")["status"], "exhausted")
 
     def test_hook_codex_reexhaust_after_recovery_inserts_new_row(self):
@@ -518,8 +543,10 @@ class SignalLogCLI(QuotaBase):
             assert read() == {"id": 1, "method": "account/rateLimits/read"}
             snapshot = {"limitId": "codex", "primary": {"usedPercent": 100, "resetsAt": 60},
                         "secondary": None, "rateLimitReachedType": None}
-            send({"method": "account/rateLimits/updated", "params": {"rateLimits": snapshot}})
             good = dict(snapshot, primary={"usedPercent": 1, "resetsAt": 60})
+            send({"method": "account/rateLimits/updated", "params": {"rateLimits": good}})
+            send({"method": "account/rateLimits/updated", "params": {"rateLimits": snapshot}})
+            send({"method": "account/rateLimits/updated", "params": {"rateLimits": snapshot}})
             send({"id": 1, "result": {"rateLimits": good}})
             send({"id": 23, "result": {"rateLimits": good}})
         """))

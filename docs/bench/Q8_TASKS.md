@@ -61,4 +61,13 @@ decode advantage for DFlash2 at roughly 8K–56K prompt depths. The HOS diagnost
 set uses reasoning, tool calls and different generated continuations across arms.
 The journal shows lower local decode throughput and more output tokens under
 DFlash2 in this workload. A same-input greedy control and a phase-timed agent
-replay can separate these effects. [Gufo 0.41.0 Qwen4 benchmarks](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/models/qwen4-35b-a3b/BENCHMARKS.md#dflash2-against-mtp-users-and-depth)
+replay reproduced the workload-dependent ranking. [Native phase replay](Q8_SPECULATION_PROBE.md) · [Gufo 0.41.0 Qwen4 benchmarks](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/models/qwen4-35b-a3b/BENCHMARKS.md#dflash2-against-mtp-users-and-depth)
+
+## Q8/MTP promotion supplement
+
+Run only the six tasks missing from the Q8/MTP diagnostic set. Use the same
+frozen source, prompts, Gufo image, model weights, role efforts, requested seed
+and 256K one-slot setup. Group `I1`, `R2` and `E3` in one reserved load and `R1`,
+`E2` and `S3` in a second. Preserve the original 36 scores and date the supplement
+separately. The combined 12-task Q8/MTP score spans two campaigns. Evaluate it
+against the existing Q4/MTP acceptance and time per accept before promotion.

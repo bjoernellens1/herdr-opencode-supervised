@@ -77,7 +77,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   from: roadmap
 - [~] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
   by: codex
-  tech: User direction favors Q8/MTP at 256K with one slot for agent work. Complete the six unrun Q8/MTP tasks from the original 12-task set, score all 12 against Q4/MTP, then verify the installed profile and rollback at an idle boundary. The 512K and two-slot profiles have their own acceptance gates.
+  tech: User direction favors Q8/MTP at 256K with one slot for agent work. The six-task supplement is running. A private installer preflight verified all 41 snapshot entries, the current Q4/MTP rollback profile, and the staged Q8/MTP profile with a 66 GiB footprint estimate and a 16 GiB safety floor. Activation requires the scored comparison and an idle boundary. The 512K and two-slot profiles have their own acceptance gates.
 
 Vision is the preferred Q8 default after host qualification, not a prerequisite for text-only deployment or failover. Qwen4 on Gufo 0.41.0 accepts images and produces text. Test text-only vs mixed image requests with DFlash2 and MTP; prefer locally provided data URLs/authorized local images, not arbitrary remote URL retrieval. Projector identity belongs in cache compatibility and measured admission. Verify actual provider image capability before advertising it. Keep role-specific reasoning in production. For the visual comparison use high effort and test Gufo's supported temperature 1.0, top_p 0.95 and top_k 20 settings. Image size, count and request limits, local image forwarding, and safe memory headroom need explicit coverage. Use HOS fixtures and leave reconstruction workloads outside this plan.
 
@@ -183,7 +183,9 @@ needs: [deploy, sharing]
 files: [scripts/hos, scripts/hos-mcp, scripts/hos-acp, scripts/hos-mirror, herdr/**, docs/AGENTS.md]
 - [x] Preserve earlier four-profile NPU smoke and partial native delegation evidence {#native-earlier}
   tech: docs/VALIDATION.md and docs/AGENTS.md.
-- [ ] Complete representative NPU light/balanced/fast/quality tasks, cache and continuation checks {#native-npu}
+- [~] Complete representative NPU light/balanced/fast/quality tasks, cache and continuation checks {#native-npu}
+  by: cloud-vision
+  tech: All four FastFlowLM models, the Inkling base dependency and matching OpenCode entries passed read-only preflight. Four private two-turn fixtures are staged. Ten CPU tests cover identity, admission, scoring and exact restoration of the runtime model selector. A reserved native run remains open.
 - [ ] Validate GPU+NPU concurrent operation, memory admission and exclusive reservation {#native-hybrid}
 - [~] Demonstrate Claude, Codex and local supervisors delegating native GPU/NPU workers {#native-delegation}
   by: cloud-sharing

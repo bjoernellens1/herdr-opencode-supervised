@@ -12,6 +12,7 @@ import importlib.util
 import json
 import math
 import os
+import select
 import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -424,10 +425,10 @@ class _WatchdogAborted(Exception):
         self.phase = phase
 
 class RequestWatchdog:
-    """Per-request progress watchdog for one accepted GPU generation POST (owned or passthrough).
+    """Per-request liveness and optional progress deadlines for a GPU generation POST.
 
-    A daemon thread watches this request only: on a breached deadline it records a body-free
-    metric and shuts down this request's own upstream socket so the blocked handler wakes. It
+    A daemon thread watches this request only: on a definitive downstream disconnect or a breached
+    deadline it shuts down this request's upstream socket so the blocked handler wakes. It
     never touches the lane lease, restarts the model, replays a request or signals any other
     connection. The first_output deadline bounds inactivity before the first meaningful output,
     including during native prompt progress. The idle_output deadline bounds the gap between
@@ -441,6 +442,8 @@ class RequestWatchdog:
         self.mutex = threading.Lock()
         self.done = False
         self.fired = None       # phase string once a deadline was breached
+        self.client_gone = False
+        self.client_poll = None
         self.sock = None        # this request's upstream socket, attached after connect
         self.streaming = None   # None until response headers are in
         self.first_seen = False
@@ -451,8 +454,16 @@ class RequestWatchdog:
     def start(self):
         threading.Thread(target=self._run, name="hos-gateway-watchdog", daemon=True).start()
 
+    def watch_client(self, sock):
+        # poll always reports ERR/HUP. Ignore readability and RDHUP: a client that
+        # finished writing can still be waiting for its HTTP response.
+        self.client_poll = select.poll()
+        self.client_poll.register(sock, 0)
+
     def attach(self, sock):
         with self.mutex:
+            if self.client_gone:
+                raise ConnectionAbortedError("downstream connection closed")
             if self.fired is not None:
                 raise _WatchdogAborted(self.fired)
             self.sock = sock
@@ -489,6 +500,11 @@ class RequestWatchdog:
         with self.mutex:
             return self.fired
 
+    @property
+    def cancelled(self):
+        with self.mutex:
+            return self.client_gone
+
     def _breach(self, now):
         elapsed = now - self.started
         total = self.config.get("total")
@@ -507,18 +523,23 @@ class RequestWatchdog:
             with self.mutex:
                 if self.done:
                     return
-                phase = self._breach(self.clock())
-                if phase is None:
+                self.client_gone = self.client_poll is not None and any(
+                    events & (select.POLLERR | select.POLLHUP) for _, events in self.client_poll.poll(0)
+                )
+                phase = None if self.client_gone else self._breach(self.clock())
+                if phase is None and not self.client_gone:
                     continue
                 self.fired = phase
-                elapsed = self.clock() - self.started
+                if phase is not None:
+                    elapsed = self.clock() - self.started
                 if self.sock is not None:
                     # Shut down only this request's socket, under the same lock stop() uses to
                     # clear the reference: a finished request can never be hit via a recycled fd.
                     with contextlib.suppress(OSError):
                         self.sock.shutdown(socket.SHUT_RDWR)
-            record_metric(self.hos, self.backend, elapsed, 504, {"watchdog_phase": phase},
-                          source=self.source)
+            if phase is not None:
+                record_metric(self.hos, self.backend, elapsed, 504, {"watchdog_phase": phase},
+                              source=self.source)
             return
 
 class Handler(BaseHTTPRequestHandler):
@@ -620,11 +641,12 @@ class Handler(BaseHTTPRequestHandler):
             tail = bytearray()
             timeout = 300 if source == "observer" else 3600
             route = (target or self.path).partition("?")[0]
-            config = self.watchdog_config
-            if config and self.command == "POST" and lane.backend == "gpu" and route in GENERATION_ROUTES:
+            config = self.watchdog_config or {}
+            if self.command == "POST" and lane.backend == "gpu" and route in GENERATION_ROUTES:
                 watchdog = RequestWatchdog(lane.hos, lane.backend, config, source)
                 connect_timeout = min(timeout, config.get("first_output", timeout), config.get("total", timeout))
                 conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=connect_timeout)
+                watchdog.watch_client(self.connection)
                 watchdog.start()
                 conn.connect()
                 watchdog.attach(conn.sock)
@@ -647,7 +669,7 @@ class Handler(BaseHTTPRequestHandler):
             prompt_route = None
             if res.status == 200 and prompt_progress_requested and route in PROMPT_PROGRESS_ROUTES:
                 prompt_route = route
-            parser = SSEProgress(prompt_route=prompt_route) if watchdog is not None and streaming else None
+            parser = SSEProgress(prompt_route=prompt_route) if watchdog is not None and streaming and config else None
             while chunk := res.read1(8192):
                 if parser is not None:
                     prior_prefill = parser.prefill_tokens
@@ -664,6 +686,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise http.client.IncompleteRead(b"", res.length)
             if watchdog is not None:
                 phase = watchdog.stop()
+                if watchdog.cancelled:
+                    self.close_connection = True
+                    return
                 if phase is not None:
                     raise _WatchdogAborted(phase)
             self.wfile.write(b"0\r\n\r\n")
@@ -675,6 +700,8 @@ class Handler(BaseHTTPRequestHandler):
             self._watchdog_abort(exc.phase, headers_sent, streaming)
         except (OSError, http.client.HTTPException):
             self.close_connection = True
+            if watchdog is not None and watchdog.cancelled:
+                return
             phase = watchdog.phase if watchdog is not None else None
             if phase is not None:
                 self._watchdog_abort(phase, headers_sent, streaming)

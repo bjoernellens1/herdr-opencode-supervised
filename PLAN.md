@@ -101,7 +101,9 @@ files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, 
 - [~] Test long prefill, reasoning/tool streaming, stalls, bounded cancel, shared-user protection and reservation interactions {#watchdog-tests}
   by: cloud-sharing
   tech: The real gateway handler passed two-client CPU fixtures for readiness, long prefill, reasoning and tool progress, deadlines, disconnect, owner loss and reservation refusal. The surviving stream completes once under the original lease. Native Gufo hardware and restart gates remain open.
-- [ ] Investigate historical Q4 512K stall; isolate cache and speculation; prepare upstream report if reproducible {#watchdog-root}
+- [~] Investigate historical Q4 512K stall; isolate cache and speculation; prepare upstream report if reproducible {#watchdog-root}
+  by: cloud-failover-signals
+  tech: The archived log shows eight completed Chat requests before r11 arrived with a 91,414-byte body. No completion or native loss event is recorded. The adjacent cache events lack request attribution. A guarded synthetic replay pack and CPU tests now cover exact body sizes, disk, speculation and context controls, and progress-only stream summaries. Reserved hardware replay remains open.
 - [ ] Validate recoverable native session/assignment failures on host {#watchdog-live}
 - [x] Report the cache hits Gufo actually emits in chat completion timings {#watchdog-cache-telemetry}
   by: codex

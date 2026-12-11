@@ -98,6 +98,63 @@ class ManagedHandback(SupBase):
         self.call("check", "--holder", self.local, "--generation", "2", expect=3)
         self.assertEqual(sum(r["event"] == "managed_handback_claimed" for r in self.call("journal")), 1)
 
+    def test_completed_handback_allows_exactly_one_fresh_exhaustion_activation(self):
+        first_attempt = self.attempt
+        self.call("report", "--worker", "reviewer", "--id", "first", "--text", "First review completed.")
+        self.save()
+        first_recovery = self.recover()
+        self.handback("handback-stage", recovery=first_recovery)
+        self.handback("handback-claim")
+        self.call("ack", "first", "--holder", self.cloud, "--generation", "3")
+
+        activation = ("--source", "codex", "--cloud-holder", self.cloud, "--local-holder", self.local, "--lanes",
+                      json.dumps({"gpu": {"state": "ready", "qualified": True, "profile": "q8"}}))
+        pin = ("--expect-holder", self.cloud, "--expect-generation")
+        self.assertEqual(self.call("activation-plan", *activation, "--generation", "3")["reason"],
+                         "no_current_exhaustion")
+        old = self.call("activation-reserve", *activation, "--generation", "3", "--signal-id", str(self.exhausted))
+        self.assertEqual((old["status"], old["attempt"]["id"]), ("already_attempted", first_attempt))
+        fresh = self.signal("codex", "quota_exhausted", "exhausted", *pin, "3")["id"]
+        self.assertGreater(fresh, first_recovery)
+        self.assertEqual(self.signal("codex", "quota_exhausted", "exhausted", *pin, "3"), {"duplicate": True})
+        self.assertEqual(self.signal("codex", "quota_exhausted", "old-holder", *pin, "1"), {"stale": True})
+        self.assertEqual(self.signal("codex", "quota_recovered", "old-recovery", "--expect-exhausted",
+                                     str(self.exhausted)), {"stale": True})
+        request = ("activation-reserve", *activation, "--signal-id", str(fresh), "--generation")
+        self.assertEqual(self.call(*request, "1")["reason"], "owner_changed")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda generation: self.call(*request, generation), ("3", "3")))
+        self.assertCountEqual([result["status"] for result in results], ["reserved", "already_attempted"])
+        second = results[0]["attempt"]
+        self.assertEqual({result["attempt"]["id"] for result in results}, {second["id"]})
+        self.assertNotEqual(second["id"], first_attempt)
+        self.assertEqual((second["signal_id"], second["cloud_generation"], second["generation"]), (fresh, 3, 4))
+
+        receipt = {key: second[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        self.call("activation-finalize", "--receipt", json.dumps(dict(receipt, outcome="ready", terminal="t10")))
+        self.assertEqual(self.owner(), ("active", self.local, 4))
+        self.call("report", "--worker", "reviewer", "--id", "latest", "--text", "Second review completed.")
+        self.call("ack", "latest", "--holder", self.local, "--generation", "2", expect=3)
+        self.call("ack", "latest", "--holder", self.cloud, "--generation", "3", expect=3)
+        self.checkpoint["pending_decisions"][0]["question"] = "Review the second rollout?"
+        self.save(generation=4, previous=1)
+        self.attempt = second["id"]
+        self.handback("handback-stage", generation=4, sequence=2, recovery=first_recovery, expect=4)
+        recovery = self.signal("codex", "quota_recovered", "fresh-recovery", "--expect-exhausted", str(fresh), *pin, "3")
+        self.handback("handback-stage", generation=4, sequence=2, recovery=recovery["id"])
+        self.handback("handback-claim", generation=4, sequence=2)
+        self.assertEqual(self.owner(), ("active", self.cloud, 5))
+        self.call("ack", "latest", "--holder", self.cloud, "--generation", "5")
+        after = self.call("handover-read")
+        self.assertEqual(after["handover"]["checkpoint"], self.checkpoint)
+        self.assertEqual(after["handover"]["sequence"], 2)
+        reports = {row["id"]: (row["generation"], row["acked_by"], row["acked_generation"])
+                   for row in after["reports"]}
+        self.assertEqual(reports, {"first": (2, self.cloud, 3), "latest": (4, self.cloud, 5)})
+        events = [row["event"] for row in self.call("journal")]
+        self.assertEqual(events.count("activation_reserved"), 2)
+        self.assertEqual(events.count("managed_handback_claimed"), 2)
+
     def test_rejects_unlinked_recovery_wrong_source_and_unapproved_checkpoint(self):
         linked = self.recover()
         self.handback("handback-stage", recovery=linked, expect=4)

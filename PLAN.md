@@ -33,7 +33,7 @@ Use existing installers. Preserve ~/.config/hos/host.env, ~/.config/hos/opencode
 
 ## Live plan overview (P0) {#plan-ui}
 needs: [foundation]
-files: [PLAN.md, docs/AGENTS.md, templates/**]
+files: [PLAN.md, docs/AGENTS.md, docs/AGENTTRAIL_ATTRIBUTION.md, scripts/hos-plan-attribution, templates/**]
 - [x] Define canonical Agenttrail-compatible plan with stable IDs and dependencies {#plan-ui-file}
   tech: this PLAN.md.
 - [x] Audit the installed Agenttrail mod and verify its existing layout integration {#plan-ui-install}
@@ -42,9 +42,9 @@ files: [PLAN.md, docs/AGENTS.md, templates/**]
 - [x] Demonstrate live plan updates, explicit worker assignments and repository selection {#plan-ui-live}
   by: codex
   tech: Loopback port 5331 serves this checkout. Agenttrail reports q8-config and plan-ui-local with their actual HOS worker names. The installed mod selected this repo over the original checkout in its focus resolver. The Production roadmap tab opens this checkout. The loopback daemon reloads atomic PLAN.md replacements through a local single-file polling fallback.
-- [ ] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
-  by: codex
-  tech: Local development assignments were cancelled on request. Host attribution remains open.
+- [~] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
+  by: cloud-failover-signals
+  tech: The read-only exporter verified q8-config through q8-profile-config to its recorded OpenCode session without reading transcripts. Agenttrail 0.4.1 lacks an explicit task ID in its hook and excludes sibling worktrees in plan mode. Live Map attribution remains open.
 
 Agenttrail is read-only. Source: https://herdr.dev/mods/sodiumsun/agenttrail--herdr--agenttrail/ and https://github.com/sodiumsun/agenttrail. Inspect upstream recipe; do not blindly run init or add duplicate task tracking. Native Claude/Codex log adapters do not imply native OpenCode task attribution. Update this plan at assignment start, completion and blockers; only supervisor closes gates after independent evidence. Keep local event and transcript data private.
 

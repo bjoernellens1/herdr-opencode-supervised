@@ -52,6 +52,19 @@ python3 docs/bench/gufo-token-count.py --port 18080 --context 524288 \
 
 The probe performs at most four count requests and four short completions to its explicit
 loopback port, stopping at the first failed pair. It has no model or service lifecycle
-management. Native Q8 count parity is pending this replay. Gateway limits under pressure,
-long records, reasoning and tool budgets, structured-answer correctness and vision remain
-separate qualification gates.
+management.
+
+A reserved managed Q8/MTP trial with the BF16 projector and one 256K slot matched the
+native count against completion usage for long text and synthetic visual inputs.
+
+| Request | Native count | Completion prompt tokens |
+| --- | ---: | ---: |
+| Long text | 110,034 | 110,034 |
+| One screenshot | 619 | 619 |
+| Screenshot and chart | 1,196 | 1,196 |
+| Reserve control | 240,034 | Skipped |
+
+Only 22,110 tokens remained for the reserve control, so the fixture refused to submit
+it against a 32,768-token reserve. The count used the same request bytes as each submitted
+completion. Use parity for this pinned Gufo build in qualification and explicit admission
+previews. Gateway admission policy and saturation behavior remain separate checks.

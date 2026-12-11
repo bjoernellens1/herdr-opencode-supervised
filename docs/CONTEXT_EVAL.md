@@ -268,6 +268,34 @@ with a scripted provider. The CLI imported 44 input and 7 output tokens from the
 second root turn, including 2 cached input tokens. It excluded the first turn's
 43 tokens. Both completions had `clientTurnId: null`.
 
+### Rehearse the matched Codex campaign
+
+Run the scripted campaign with Linux Bubblewrap, Python 3.12 or newer, the
+installed Codex 0.177.1 binary and a clone containing the frozen HOS revision.
+
+```bash
+python3 -B tests/fixtures/private_codex_context_campaign.py --codex "$(command -v codex)"
+```
+
+The fixture freezes 20 tasks with cold and warm pairs and visits each arm in the
+recorded order. Both arms use the same read-only checkout, reasoning effort and
+scripted provider. Cold runs use a fresh Codex home and submit the prompt bytes
+through `codex exec --json --output-last-message <result> -`. Warm runs start
+separate clean threads with identical synthetic history, shut down app-server,
+and resume the exact thread in a new app-server process before measuring the
+task turn. The loopback provider checks the submitted prompt and whether the
+expected history reached the measured request. The importer accounts for only
+the selected turn. The grader and strict evaluator check result identity,
+acceptance and complete pair coverage. Use `--pairs 2` for one cold and warm
+task pair smoke test. [Codex app-server stdio protocol](https://developers.openai.com/codex/app-server#protocol)
+
+The provider supplies scripted answers and usage. Bubblewrap exposes a
+read-only archive of the pinned checkout and scratch capture storage, with no
+host home, credentials, accelerator devices or external network. The summary
+contains coverage and synthetic counters. A measured comparison still needs an
+authorized inference provider, independently configured retrieval arms,
+identical approved seed data and the frozen timing protocol.
+
 Measure the direct root turn under the pinned model. The recorded usage is limited
 to responses for which Codex observed usage. Account for child-thread and background
 model work separately when the protocol permits it. Preserve incomplete or conflicting

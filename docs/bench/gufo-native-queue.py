@@ -75,20 +75,20 @@ def qualify(sample, submit=request):
             "minimum_available_gib": min(minimum_memory, final["memory"])}
 
 
-def native_sampler(hos, invocation, speculative="dflash2"):
+def native_sampler(hos, invocation, speculative="dflash2", context=CONTEXT):
     hos["require_exclusive_experiment_fds"]()
     settings = hos["host_env"]()
     if (hos["gpu_quantization"](settings) != "q8" or hos["gpu_sessions"](settings) != 2
-            or hos["gpu_context"](settings) != CONTEXT or hos["gpu_speculative"](settings) != speculative
+            or hos["gpu_context"](settings) != context or hos["gpu_speculative"](settings) != speculative
             or hos["gpu_vision"](settings)):
-        raise ValueError(f"queue probe requires the managed Q8 256K two-slot {speculative} text profile")
+        raise ValueError(f"queue probe requires the managed Q8 {context // 1024}K two-slot {speculative} text profile")
     fixture = runpy.run_path(str(ROOT / "scripts/hos-bench-compaction"))
     fixture["verify_managed_speculation"](invocation, speculative)
     status, body = hos["gufo_probe"]("/props")
     props = json.loads(body) if status == 200 and body is not None else None
     if not isinstance(props, dict):
         raise ValueError("the loaded model does not match the candidate profile")
-    fixture["validate_candidate_props"](props, context=CONTEXT, sessions=2, model_path=f"/models/{settings['GUFO_MODEL_REL']}")
+    fixture["validate_candidate_props"](props, context=context, sessions=2, model_path=f"/models/{settings['GUFO_MODEL_REL']}")
 
     def sample():
         if hos["gufo_service_epoch"]() != ("active", invocation):
@@ -97,7 +97,7 @@ def native_sampler(hos, invocation, speculative="dflash2"):
         slots, model = snapshot["slots"], snapshot["model"]
         memory = snapshot["mem_available_gib"]
         if (snapshot["sample_state"] != "ready" or slots["slots"] != 2
-                or model["context_per_slot_tokens"] != CONTEXT
+                or model["context_per_slot_tokens"] != context
                 or memory is None or memory < hos["mem_floor_gib"](settings)):
             raise ValueError("sample is not from a ready two-slot candidate above the memory floor")
         pending = snapshot["gufo"]["queued_requests"]
@@ -112,15 +112,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--invocation", required=True, help="active managed hos-gpu.service InvocationID")
     parser.add_argument("--speculative", choices=("dflash2", "mtp"), default="dflash2", help="managed speculation mode")
+    parser.add_argument("--context", type=int, choices=(CONTEXT, 524288), default=CONTEXT, help="expected context per slot")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-f0-9]{32}", args.invocation):
         parser.error("--invocation requires the managed service's 32-digit hexadecimal ID")
     try:
-        report = qualify(native_sampler(runpy.run_path(str(ROOT / "scripts" / "hos")), args.invocation, args.speculative))
+        hos = runpy.run_path(str(ROOT / "scripts" / "hos"))
+        report = qualify(native_sampler(hos, args.invocation, args.speculative, args.context))
     except (OSError, ValueError, RuntimeError, http.client.HTTPException, KeyError, IndexError, subprocess.SubprocessError) as exc:
         print(f"queue qualification: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps({"speculative": args.speculative, **report}, indent=2))
+    print(json.dumps({"speculative": args.speculative, "context_per_slot_tokens": args.context, **report}, indent=2))
     return 0 if report["passed"] else 1
 
 

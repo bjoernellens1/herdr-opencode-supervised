@@ -73,7 +73,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   from: roadmap
 - [~] Qualify Q8 visual tasks and enable vision by default after acceptance {#q8-vision-accept}
   by: cloud-vision
-  tech: In controlled 256K one-slot tests, MTP and DFlash2 each passed ten managed requests covering screenshots, diagrams, plots and mixed images. Minimum available host memory was 58.36 GiB for MTP and 60.09 GiB for DFlash2. Sustained mixed loads and the 512K two-slot comparison remain open.
+  tech: MTP and DFlash2 each passed ten controlled 256K one-slot requests covering screenshots, diagrams, plots and mixed images. Minimum available RAM was 58.36 GiB for MTP and 60.09 GiB for DFlash2. The 512K two-slot MTP vision dry run refused to launch with 107.0 GiB available, a 98.0 GiB profile estimate and the established 16.0 GiB floor. Sustained mixed loads and a safely admitted larger profile remain open.
   from: roadmap
 - [~] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
   by: codex
@@ -128,10 +128,12 @@ files: [scripts/hos, scripts/hos-gateway, tests/**, docs/RESOURCES.md]
 - [~] Test serialized requests, independent sessions, cancel, owner exit/crash and recovery {#sharing-lifecycle}
   by: cloud-sharing
   tech: The loopback gate confirmed independent admitted requests, isolated cancellation and owner loss without a second lease or replay. It used the real gateway and temporary HOS locks with a scripted backend. A managed live sharing window is still required.
-- [ ] Verify GPU-only and exclusive GPU/NPU reservations, drain, unknown-state refusal and stale registry recovery {#sharing-reserve}
+- [~] Verify GPU-only and exclusive GPU/NPU reservations, drain, unknown-state refusal and stale registry recovery {#sharing-reserve}
+  by: cloud-failover-signals
+  tech: The installed gateway returned 503 with Retry-After 30 on the reserved GPU lane in GPU-only mode and on both lanes in exclusive mode. The same gateway process survived, both managed backends stayed off and all locks released. CPU fixtures with real locks and a scripted backend verified accepted-stream drain, an existing NPU owner's lease, stale PID pruning and refusal on unknown state. Active managed model drain and real GPU/NPU overlap remain open.
 - [x] Validate Q8 two-session capacity and memory floor; queue excess clients {#sharing-q8}
   by: codex
-  tech: Managed Q8/DFlash2 and Q8/MTP at 256K each processed two 79,934-token prompts while a third client visibly queued. All three returned exact distinct markers and each queue drained. Minimum available RAM was 51.94 GiB with DFlash2 and 53.19 GiB with MTP. Native Gufo queueing passed on both tested profiles. HOS shared-gateway and NPU coexistence remain separate gates.
+  tech: Managed Q8/DFlash2 and Q8/MTP at 256K, and Q8/MTP text at 512K per slot, each processed two 79,934-token prompts while a third client visibly queued. All three returned exact distinct markers and each queue drained. Minimum available RAM was 51.94 and 53.19 GiB at 256K, and 52.11 GiB at 512K. Sustained near-limit use, the HOS shared gateway and NPU coexistence remain open.
 
 Keep --share/HOS_SHARE. Do not confuse multiple conversational clients with simultaneous decoding slots. Use existing gateway and leases, not a second scheduler. Serialize admission check + reservation/registration; account for reserved yet not materialized KV memory without double charging resident memory. Test compatible model/context identity, owner lifecycle, preemption races, session isolation and bounded 503/retry. Shared workers cannot take a reserved accelerator. Harmless HOS fixtures only.
 
@@ -147,7 +149,7 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: A single 151,293-token retrieval request passed in 57.0 s. Two simultaneous requests passed in 111.6 and 115.2 s, with a 52.9 GiB available-memory minimum. Sustained agent-loop tests remain open.
 - [x] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
   by: codex
-  tech: Q8/DFlash2 recovered three markers at 454,477 tokens, compacted at 443,275 and recalled all five facts with 50.78 GiB minimum available RAM. A Q8/MTP diagnostic run found all five facts in a fenced reply. With the bare JSON requirement explicit, Q8/MTP compacted at 441,878 and passed the same exact recall gate with 50.80 GiB minimum available. Both one-slot profiles have a passing scoped result. Sustained agent loops, output repeatability and two-slot 512K admission remain open.
+  tech: Q8/DFlash2 recovered three markers at 454,477 tokens, compacted at 443,275 and recalled all five facts with 50.78 GiB minimum available RAM. A Q8/MTP diagnostic run found all five facts in a fenced reply. With the bare JSON requirement explicit, Q8/MTP compacted at 441,878 and passed the same exact recall gate with 50.80 GiB minimum available. Two-slot MTP text passed the separate native queue check. Sustained agent loops, output repeatability and simultaneous near-limit contexts remain open.
 - [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
@@ -157,9 +159,9 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
 - [~] Compare fixed RAM caching with Gufo dynamic reserve and assess a larger SSD budget (P1) {#context-cache-budget}
   by: cloud-vision
   tech: Managed Q8/MTP at 256K with one slot passed all four cache evidence gates with the fixed 8 GiB cap and the dynamic 16 GiB reserve. Minimum available RAM was 60.64 and 60.04 GiB respectively. Both reused the same token counts with SSD off. A fresh 64 GiB SSD namespace restored 2,820 of 2,828 counted tokens across managed restart and returned the exact answer. Sustained resident pressure is still unmeasured. Test a larger cap only if representative workloads show relevant eviction.
-- [~] Verify native token counting for context admission (P1) {#context-token-count}
+- [x] Verify native token counting for context admission (P1) {#context-token-count}
   by: cloud-failover-signals
-  tech: Managed Q8/DFlash2 matched native count and terminal usage exactly for messages, tools, tool history and JSON Schema. Counts were 47, 189, 234 and 88 tokens. Long-input and vision qualification and a production admission decision remain open.
+  tech: Managed Q8/DFlash2 matched count and terminal usage for messages, tools, tool history and JSON Schema. Managed Q8/MTP matched 110,034 long text, 619 single-image and 1,196 two-image prompt tokens. Counting alone rejected the 240,034-token control for a 32,768-token reserve at 256K. Use the native count in qualification and explicit admission previews. Automatic gateway admission is a separate policy change.
 - [ ] Promote 512K default only after stable agent-loop, watchdog and memory gates; otherwise retain highest safe profile {#context-default}
 - [ ] Evaluate 1M optional profile after core acceptance, only with adequate memory {#context-1m}
 
@@ -219,7 +221,7 @@ files: [context/**, scripts/hos-context, scripts/hos-context-eval, docs/CONTEXT.
   tech: Two CPU fixtures exercise the real supervisor CLI, stdio MCP server and gateway. Same-name projects remain isolated, checkpoint and acknowledgement survive MCP process death, and observer controls persist across gateway recreation. Native observer lifecycle and accelerator checks remain open.
 - [~] Run >=20 paired real HOS tasks; report accepted-task token savings, recall quality, time and manual handover {#memory-eval}
   by: cloud-sharing
-  tech: Twenty pinned HOS source tasks cover navigation, triage, review and transfer with separate deterministic checks. The evaluator passed a synthetic 20-pair, 40-record campaign. Fresh imports preserve exact totals when the cache-write split is absent. Installed Codex 0.177.1 drove two private scripted turns. The importer scored the second root turn at 44 input and 7 output tokens, with a null client turn ID and no first-turn usage included. Actual cloud usage, accepted tasks and savings remain open.
+  tech: Twenty pinned HOS source tasks cover navigation, triage, review and transfer with separate deterministic checks. Installed Codex 0.177.1 completed the private scripted campaign with 40 matched condition pairs, 80 native records and 80 independent grades. The 40 warm runs each restarted app-server, resumed the exact thread, and excluded seed usage. Baseline and memory arms used the same scripted provider and inputs. The 80 real cloud trials and measured savings remain open.
 
 No private transcript uploads, cloud sync, unrelated project indexing or unrestricted worker MCP. Actual separate sessions and exact provenance; current source wins over stale memory. Target ~20% fewer cloud tokens per accepted task without loss of correctness; not a claimed result. Keep observer disabled until local-only and preemption tests pass.
 
@@ -251,9 +253,9 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-handover-capture, d
 - [~] Retrieve bounded verified context through native transcripts and optional memory; test absent/stale/conflicting memory {#handover-context}
   by: cloud-failover-signals
   tech: The OpenCode capture helper verifies the plan task, assignment, Git project and session before publishing a metadata-only evidence artifact. A private supervisor and MCP run preserved the exact checkpoint, report acknowledgement and fencing through activation and approved handback under missing, stale and conflicting supplemental memory. Live takeover, Claude/Codex capture and optional memory exports remain open.
-- [~] Demonstrate local takeover continuing approved work without manually pasted transcript {#handover-test}
+- [x] Demonstrate local takeover continuing approved work without manually pasted transcript {#handover-test}
   by: cloud-vision
-  tech: Private Herdr 0.1.23 and installed OpenCode 2.5.1 activated generation 2, fenced generation 1 and completed native turn 0 against a scripted provider. Real Q8/MTP selected the exact read-only tool and received the sealed checkpoint. Gufo tool_choice=none prevented further tool calls on the terminal request. The expected receipt appeared in reasoning alone, so the exact visible reply still failed. Real-model receipt acceptance and installed gateway admission remain open.
+  tech: Private Herdr 0.1.23 and installed OpenCode 2.5.1 activated generation 2 and fenced generation 1. In native turn 0, reserved real Q8/MTP requested the exact verified read-only MCP tool, read the approved active task from the sealed checkpoint and returned its exact visible ID with no further tools. The task ID was supplied only by the checkpoint. The private relay used the owned Gufo invocation. Installed gateway admission and authenticated cloud handback remain separate gates.
 
 Authoritative deterministic state must work without optional memory. Do not invent completion or repeat acknowledged work.
 

@@ -102,6 +102,8 @@ Create 20+ bounded tasks (navigation, mechanical edits, test creation, simple bu
 
 - 2026-12-11 Q8/DFlash2 two-slot native queue (`8ff7778`): At 256K with the managed service reserved by HOS, two 79,934-token requests made the slots busy. Gufo queued the third client's 45-token request. All three returned distinct exact markers in 57.255, 60.492 and 58.556 seconds respectively. The final processing and pending counters were both zero. Available RAM reached a minimum of 51.94 GiB. The probe connected directly to the reserved backend.
 
+- 2026-12-11 Q8/MTP two-slot 512K text queue. With 524,288 tokens configured per slot and caches disabled, two 79,934-token requests occupied both Gufo slots. The 45-token third request queued. All three returned distinct exact markers in 64.284, 68.582 and 66.263 seconds. Final processing and pending counters were zero. Minimum available RAM was 52.11 GiB against a 16 GiB floor. The reserved backend unloaded. A separate vision admission preview required 114 GiB available with the floor and refused to start at 107.0 GiB. The text run measured this queue load. Simultaneous near-limit prompts and sustained workloads still need qualification.
+
 ## Managed GPU and supervisor release preflight
 
 PR #29 merged at `3391c82`, with the same source tree as tested head `b08532f`.
@@ -115,8 +117,9 @@ Q8/MTP passed the controlled 256K two-slot queue, one-slot vision and SSD restar
 checks. Both Q8 modes passed a managed 512K one-slot OpenCode compaction trial.
 The MTP run with explicit bare JSON compacted at 441,878 tokens, retained all five
 facts and passed the exact reply gate with 50.80 GiB minimum available RAM. Two
-earlier MTP replies failed the exact format gate. Sustained workloads and two-slot
-512K remain separate acceptance checks. [Matched workload results](bench/Q8_TASKS.md)
+earlier MTP replies failed the exact format gate. The managed 512K two-slot text
+queue passed on MTP. Sustained workloads and simultaneous near-limit prompts
+remain acceptance checks. [Matched workload results](bench/Q8_TASKS.md)
 
 The installer sealed a private rollback inventory of 38 regular files, three
 links and two absent paths. Each saved entry matched the installed runtime before

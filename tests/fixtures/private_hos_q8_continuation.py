@@ -361,7 +361,8 @@ def inner(args):
     trial = Trial(marker=args.marker, turn_seconds=2 * UPSTREAM_SECONDS + 15,
                   provider_name=args.provider, context=CONTEXT)
     args.scoped = False
-    return probe(args, trial.continue_once, before_activation=trial.setup, gateway_handler=RelayGateway,
+    after_activation = trial.continue_and_handback if args.handback else trial.continue_once
+    return probe(args, after_activation, before_activation=trial.setup, gateway_handler=RelayGateway,
                  evidence_key="continuation", expect_model_turn=True)
 
 
@@ -418,7 +419,7 @@ def outer(args):
         marker = "PRIVATE-TAKEOVER-" + uuid.uuid4().hex[:12]
         receipt_contract = "legacy_marker"
     provider = "private_cpu_relay_sse" if args.cpu_only else "managed_gufo_q8_mtp_relay"
-    trial_config = {"provider": provider, "receipt_contract": receipt_contract,
+    trial_config = {"provider": provider, "receipt_contract": receipt_contract, "handback_requested": args.handback,
                     "terminal_tool_choice_none": args.terminal_tool_choice_none}
     baseline = None
     if args.baseline_result is not None:
@@ -441,6 +442,8 @@ def outer(args):
                        "--ro-bind", temp, str(SOCKET.parent), "--", sys.executable, str(Path(__file__).resolve()),
                        "--hc", args.hc, "--opencode", args.opencode, "--outside-netns", os.readlink("/proc/self/ns/net"),
                        "--marker", marker, "--provider", provider]
+            if args.handback:
+                command.append("--handback")
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
             thread.start()
             exit_code, native, native_error = None, None, None
@@ -462,6 +465,9 @@ def outer(args):
                 thread.join()
             passed = (native is not None and native.get("verified") is True and len(server.records) == len(STAGES)
                       and len(server.attempts) == len(STAGES) and all(row["status"] == "accepted" for row in server.attempts))
+            if passed and args.handback:
+                closure = native.get("continuation", {}).get("handback", {})
+                passed = closure.get("cloud_ack_committed") is True
             result = {"passed": passed, **trial_config, "production_gateway_admission_verified": False,
                       "managed_invocation": args.invocation, "relay_requests": server.records,
                       "relay_attempts": server.attempts, "native_child_exit_code": exit_code,
@@ -483,6 +489,8 @@ def main():
     parser.add_argument("--approved-task-id", action="store_true",
                         help="ask for a synthetic issue ID from the active checkpoint task")
     parser.add_argument("--baseline-result", type=Path, help="compare against a saved legacy fixture report")
+    parser.add_argument("--handback", action="store_true",
+                        help="continue the private native turn through simulated recovery and explicit cloud handback")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--marker", help=argparse.SUPPRESS)
     parser.add_argument("--provider", help=argparse.SUPPRESS)

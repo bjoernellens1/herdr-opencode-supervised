@@ -15,7 +15,7 @@ import uuid
 
 from native_opencode_readiness import is_prompt, marker_ready
 from private_hos_activation import CLOUD, LOCAL, PROJECT, SCRIPTS, StaticGateway, probe
-from private_hos_handback import body, fenced, rpc
+from private_hos_handback import body, fenced, handback, rpc
 from private_hos_recovery import fail_unless
 
 
@@ -232,6 +232,30 @@ class Trial:
                 "receipt_sha256": hashlib.sha256(provider.receipt.encode()).hexdigest(),
                 "accepted": True, "verified_plan_and_artifact": True, "stale_and_foreign_pins_fenced": True,
                 "provider": self.provider_name, "approved_checkpoint_received_via_mcp": True}
+
+
+    def continue_and_handback(self, root, worker, env, native, controller, attempt):
+        continuation = self.continue_once(root, worker, env, native, controller, attempt)
+        active, = (task for task in self.checkpoint["tasks"] if task["state"] == "active")
+        receipt = self.checkout / "native-continuation.json"
+        receipt.write_text(json.dumps({"task": active["id"], "sequence": continuation["sequence"],
+                                       "revision": continuation["revision"], "native_turn": continuation["native_turn"],
+                                       "receipt_sha256": continuation["receipt_sha256"]}, sort_keys=True))
+        proof = {"id": "native-continuation", "task": active["id"], "kind": "artifact", "source": "host",
+                 "path": receipt.name, "sha256": hashlib.sha256(receipt.read_bytes()).hexdigest(), "session": None}
+        checkpoint = {**self.checkpoint,
+                      "tasks": [{**task, "state": "accepted"} if task == active else task
+                                for task in self.checkpoint["tasks"]],
+                      "evidence": [*self.checkpoint["evidence"], proof],
+                      "pending_decisions": [{"id": "receipt-review", "task": active["id"],
+                                             "question": "Approve the follow-up review of the native receipt?"}]}
+        saved = controller("handover-save", "--holder", LOCAL, "--generation", str(attempt["generation"]),
+                           "--expect-sequence", str(continuation["sequence"]), data=json.dumps(checkpoint))
+        fail_unless(saved == {"sequence": continuation["sequence"] + 1, "holder": LOCAL,
+                              "generation": attempt["generation"]}, "local generation did not seal the native receipt")
+        continuation["handback"] = handback(root, worker, env, native, controller, attempt,
+                                            continued_checkpoint=(checkpoint, saved, self.checkout, proof["sha256"]))
+        return continuation
 
 
 def main():

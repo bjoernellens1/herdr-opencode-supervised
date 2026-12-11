@@ -39,6 +39,21 @@ class NativeQueueProbe(unittest.TestCase):
             hos["gufo_probe"].return_value = (200, json.dumps({**props, "modalities": {"vision": True}}))
             with self.assertRaisesRegex(ValueError, "pinned Q8 256K"):
                 PROBE["native_sampler"](hos, invocation, "mtp")
+            with self.assertRaisesRegex(ValueError, "Q8 512K two-slot"):
+                PROBE["native_sampler"](hos, invocation, "mtp", 524288)
+
+            hos["gpu_context"] = lambda _: 524288
+            hos["gufo_probe"].return_value = (200, json.dumps({
+                **props, "default_generation_settings": {"n_ctx": 524288},
+            }))
+            sample = PROBE["native_sampler"](hos, invocation, "mtp", 524288)
+            with self.assertRaisesRegex(ValueError, "ready two-slot candidate"):
+                sample()
+            sample_256k = hos["gpu_telemetry_snapshot"]
+            hos["gpu_telemetry_snapshot"] = lambda: {
+                **sample_256k(), "model": {"context_per_slot_tokens": 524288},
+            }
+            self.assertEqual(sample(), {"processing": 0, "pending": 0, "memory": 50.0})
 
     def test_completion_without_native_queue_evidence_cannot_pass(self):
         for expected in (True, False):

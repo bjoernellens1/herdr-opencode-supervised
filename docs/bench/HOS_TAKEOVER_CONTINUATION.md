@@ -150,6 +150,49 @@ Gufo endpoint through the relay. The separate production gateway-admission gate
 uses the following managed follow-up. Neither a CPU-only pass nor a relayed Q8
 pass closes that gateway gate.
 
+On 2026-12-11, the managed Q8/MTP trial with `--approved-task-id` and
+`--terminal-tool-choice-none` passed against HOS fixture source `90f2f44`.
+Herdr 0.1.23 and OpenCode 2.5.1 completed turn 0 under generation 2 after
+fencing generation 1. Gufo selected the verified read-only MCP tool and then
+returned the exact approved task ID in the visible final reply. The ID came
+from the sealed checkpoint. The terminal request ended with `stop` and no
+tool calls. The reserved service unloaded after the private relay run. Installed
+gateway admission remained outside this trial.
+
+## Native continuation through explicit handback
+
+The optional handback stage runs in the same disposable project after OpenCode
+finishes native turn 0 and the relay verifies its exact receipt. The fixture
+seals that receipt's digest with the original plan and approval evidence in a
+new checkpoint owned by local generation 2. It leaves one pending report tied
+to the new artifact and records synthetic recovery linked to the earlier
+synthetic exhaustion.
+
+The controller must refuse staging with the previous checkpoint sequence, fence
+both holders while the current checkpoint's handback is staged, and require
+approval before giving the original cloud holder generation 3. A private cloud
+adapter first tries its stale generation, then explicitly adopts generation 3,
+verifies the same plan and evidence, receives the same pending report with its
+original body and generation, and acknowledges it. The local acknowledgment and
+the old local action fence are also checked. The report's
+`native.continuation.handback` object carries the artifact and report hashes and
+the verified generation. The fixture discards the synthetic project state when
+it exits.
+
+```bash
+python3 tests/fixtures/private_hos_q8_continuation.py \
+  --cpu-only --approved-task-id --terminal-tool-choice-none --handback \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+For the reserved hardware trial, use the same command with `--invocation`
+instead of `--cpu-only` and the existing lease and pinned Q8 profile described
+above. That run exercises the two native Q8 requests and the same explicit HOS
+handback. In both modes, quota recovery is synthetic and cloud resumption is
+performed by the private MCP fixture. The cloud adapter makes no inference
+request and uses no production credentials. The separate production gateway
+acceptance still applies.
+
 ## Real managed Q8 follow-up
 
 Run this only in a dedicated benchmark window with the qualified Q8 HOS gateway

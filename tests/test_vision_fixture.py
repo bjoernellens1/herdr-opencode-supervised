@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
@@ -231,14 +232,104 @@ class VisionFixture(unittest.TestCase):
         self.assertEqual(relay.evidence["error"], "request_scope_mismatch")
         self.assertEqual(relay.evidence["native_requests"], 0)
 
+    def test_working_relay_counts_exact_native_body_and_refuses_parity_or_scope_errors(self):
+        seed, recall = bench.WORKING_CASES
+        ack = json.dumps(bench.WORKING_CASES[seed][2])
+        payload = bench.request(recall, bench.load_images(), 1)
+        payload["messages"] = [bench.request(seed, bench.load_images(), 0)["messages"][0],
+                               {"role": "assistant", "content": ack}, *payload["messages"]]
+        outgoing = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+        encoded = json.dumps(outgoing).encode()
+        self.assertGreater(len(encoded), bench.WIRE_LIMIT)
+        self.assertLess(len(encoded), bench.WORKING_WIRE_LIMIT)
+        self.assertEqual(outgoing["messages"][-1]["content"].count(" note"), 100000)
+        for count, native, status, error, calls in (
+                (101327, 101327, 200, None, 2),
+                (101327, 101328, 502, "working_context_count_mismatch", 2),
+                (94999, 101327, 400, "working_context_out_of_range", 1)):
+            with self.subTest(count=count, native=native):
+                count_body = json.dumps({"object": "response.input_tokens", "input_tokens": count}).encode()
+                stream = self.native_stream("stop", prompt=native)
+                with patch.object(bench.WIRE, "post", side_effect=[count_body, stream]) as upstream, \
+                        bench.vision_relay(18080, payload, count_context=262144) as relay:
+                    self.assertEqual(self.send_chat(relay.server_port, encoded)[0], status)
+                observed = [call.args[1:3] for call in upstream.call_args_list]
+                self.assertEqual(observed, [(bench.WIRE.COUNT_ROUTE, encoded), (bench.ROUTE, encoded)][:calls])
+                self.assertEqual(relay.evidence["error"], error)
+                self.assertEqual(relay.evidence["counted_prompt_tokens"], count)
+
+        for index, change in (
+                (0, {"role": "user", "content": outgoing["messages"][0]["content"][:1]}),
+                (1, {"role": "assistant", "content": ack, "reasoning_content": "Vision facts in prior reasoning"}),
+                (2, {"role": "user", "content": outgoing["messages"][0]["content"]})):
+            with self.subTest(index=index):
+                messages = list(outgoing["messages"])
+                messages[index] = change
+                with patch.object(bench.WIRE, "post") as upstream, \
+                        bench.vision_relay(18080, payload, count_context=262144) as relay:
+                    body = json.dumps({**outgoing, "messages": messages}).encode()
+                    self.assertEqual(self.send_chat(relay.server_port, body)[0], 400)
+                upstream.assert_not_called()
+                self.assertEqual(relay.evidence["error"], "request_scope_mismatch")
+
+    @unittest.skipUnless(os.environ.get("HOS_TEST_OPENCODE"), "set HOS_TEST_OPENCODE to a local OpenCode V2 executable")
+    def test_working_context_with_real_opencode_and_scripted_provider(self):
+        seen = []
+        args = SimpleNamespace(working_context=True, context=262144, slots=1, speculative="mtp",
+                               invocation="f" * 32, reasoning_budget_tokens=1024)
+        names = tuple(bench.WORKING_CASES)
+        runtime = bench.load_hos()
+        runtime.mem_available_gib = lambda: 60
+        runtime.gufo_service_epoch = lambda: ("active", args.invocation)
+        idle = {"/slots": b'[{"is_processing":false}]', "/metrics": b"llamacpp:requests_deferred 0\n"}
+        runtime.gufo_probe = lambda path: (200, idle[path])
+
+        class Capture(BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.path, raw))
+                is_seed = len(seen) == 1
+                if self.path == bench.WIRE.COUNT_ROUTE:
+                    content_type = "application/json"
+                    body = b'{"object":"response.input_tokens","input_tokens":101327}'
+                else:
+                    content_type = "text/event-stream"
+                    answer = json.dumps(bench.WORKING_CASES[names[0 if is_seed else 1]][2])
+                    body = VisionFixture.native_stream("stop", prompt=1196 if is_seed else 101327, answer=answer)
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with TemporaryDirectory() as state, ThreadingHTTPServer(("127.0.0.1", 0), Capture) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
+            worker.start()
+            try:
+                session = bench.OpenCodeSession(Path(os.environ["HOS_TEST_OPENCODE"]), Path(state), server.server_port, 262144)
+                result = bench.run(runtime, args, bench.load_images(), 16, session)
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertTrue(result["passed"], result)
+        self.assertEqual([path for path, _ in seen], [bench.ROUTE, bench.WIRE.COUNT_ROUTE, bench.ROUTE])
+        self.assertEqual(seen[1][1], seen[2][1])
+        self.assertEqual(result["initial_slots"], result["final_slots"])
+        self.assertEqual([(row["earned"], row["history_messages"], row["new_images"]) for row in result["results"]],
+                         [(1, 0, 2), (3, 2, 0)])
+
     @staticmethod
-    def native_stream(finish, *, done=True, completion=10, usage=True):
-        choices = [{"index": 0, "finish_reason": finish, "delta": {"content": "{}"}}]
+    def native_stream(finish, *, done=True, prompt=100, completion=10, usage=True, answer="{}"):
+        choices = [{"index": 0, "finish_reason": finish, "delta": {"content": answer}}]
         frames = [{"choices": choices}]
         if usage:
-            frames.append({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": completion,
-                                                    "total_tokens": 100 + completion}})
-        raw = b"".join(b"data: " + json.dumps(frame).encode() + b"\n\n" for frame in frames)
+            frames.append({"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
+                                                    "total_tokens": prompt + completion}})
+        metadata = {"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 1, "model": bench.MODEL}
+        raw = b"".join(b"data: " + json.dumps({**metadata, **frame}).encode() + b"\n\n" for frame in frames)
         return raw + (b"data: [DONE]\n\n" if done else b"")
 
     @staticmethod

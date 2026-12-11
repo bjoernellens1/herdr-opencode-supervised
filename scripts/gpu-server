@@ -7,6 +7,12 @@ case "$quant" in
   q4|q8) ;;
   *) echo "HOS_GPU_QUANTIZATION must be q4 or q8" >&2; exit 2 ;;
 esac
+vision=${HOS_GPU_VISION:-0}
+case "$vision" in
+  0) ;;
+  1) [[ "$quant" == q8 ]] || { echo "HOS_GPU_VISION=1 requires HOS_GPU_QUANTIZATION=q8" >&2; exit 2; } ;;
+  *) echo "HOS_GPU_VISION must be 0 or 1" >&2; exit 2 ;;
+esac
 sessions=${HOS_GPU_SESSIONS:-1}
 [[ "$sessions" =~ ^[0-9]{1,2}$ ]] && (( 10#$sessions >= 1 && 10#$sessions <= 8 )) || { echo "HOS_GPU_SESSIONS must be 1..8" >&2; exit 2; }
 think=${HOS_GPU_THINK:-auto}
@@ -60,6 +66,27 @@ case "$speculative" in
     ;;
   *) echo "Invalid speculative mode" >&2; exit 2 ;;
 esac
+if [[ "$vision" == 1 ]]; then
+  projector_rel=${GUFO_MMPROJ_REL:-}
+  if [[ "${projector_rel##*/}" != mmproj-BF16.gguf ]]; then
+    echo "GUFO_MMPROJ_REL must name mmproj-BF16.gguf relative to GUFO_MODEL_DIR" >&2
+    exit 2
+  fi
+  projector_abs=$(model_file "Vision projector" "$projector_rel")
+  model_paths+=("$projector_abs")
+  args+=(--mmproj "/models/$projector_rel")
+else
+  # Gufo 0.41 can load a projector beside the model or in its parent.
+  # Refuse that layout in text-only mode to preserve the memory estimate.
+  for directory in "$(dirname -- "$model_root/$GUFO_MODEL_REL")" "$(dirname -- "$model_abs")"; do
+    for candidate in "$directory/mmproj-BF16.gguf" "$(dirname -- "$directory")/mmproj-BF16.gguf"; do
+      if [[ "$candidate" == "$model_root/"* && ( -e "$candidate" || -L "$candidate" ) ]]; then
+        echo "HOS_GPU_VISION=0: move the auto-discovered projector to a separate directory: $candidate" >&2
+        exit 2
+      fi
+    done
+  done
+fi
 # Context and cache settings match hos.GPU_CONTEXT_PROFILES. Change only with all sessions/services idle.
 context=${HOS_GPU_CONTEXT:-131072}
 case "$context" in
@@ -81,7 +108,7 @@ if [[ -n "$ram" ]]; then
 fi
 [[ "$disk" =~ ^[0-9]{1,4}$ ]] && (( 10#$disk <= 1024 )) || { echo "Invalid disk cache budget" >&2; exit 2; }
 if (( 10#$disk > 0 )); then
-  # Track payload identity for every shard and drafter. Podman may update
+  # Track payload identity for every shard, drafter and projector. Podman may update
   # ctime when relabeling the mount, so ctime would break restart reuse.
   image_id=$(/usr/bin/podman image inspect --format '{{.Id}}' "$GUFO_IMAGE")
   identity=$(stat -Lc '%n:%d:%i:%s:%y' -- "${model_paths[@]}")

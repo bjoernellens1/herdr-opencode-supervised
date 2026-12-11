@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -56,6 +57,7 @@ GPU_CONTEXT_PROFILES = {
 GPU_Q8_BASE_GIB = {131072: 60.0, 262144: 66.0, 524288: 74.0, 1048576: 90.0}
 GPU_SESSION_EXTRA_GIB = {131072: 4.0, 262144: 8.0, 524288: 16.0, 1048576: 32.0}
 GPU_DRAFT_EXTRA_GIB = 2.0
+GPU_VISION_GIB_PER_SLOT = 4.0  # Initial allowance for projector weights and image encoding scratch.
 GPU_QUANTIZATIONS = ("q4", "q8")
 GPU_THINK_MODES = ("auto", "on", "off")
 GPU_SPECULATIVE_MODES = ("mtp", "off", "dflash2")
@@ -356,6 +358,51 @@ def gpu_speculative(env):
         raise ValueError("GUFO_SPECULATIVE must be mtp, off or dflash2")
     return raw
 
+def gpu_vision(env):
+    raw = env.get("HOS_GPU_VISION") or "0"
+    if raw not in ("0", "1"):
+        raise ValueError("HOS_GPU_VISION must be 0 or 1")
+    if raw == "1" and gpu_quantization(env) != "q8":
+        raise ValueError("HOS_GPU_VISION=1 requires HOS_GPU_QUANTIZATION=q8")
+    return raw == "1"
+
+def gpu_vision_projector(env):
+    if not gpu_vision(env):
+        return None
+    relative = Path(env.get("GUFO_MMPROJ_REL") or "")
+    if relative.is_absolute() or ".." in relative.parts or relative.name != "mmproj-BF16.gguf":
+        raise ValueError("GUFO_MMPROJ_REL must name mmproj-BF16.gguf relative to GUFO_MODEL_DIR")
+    root = model_roots(env)[0]["gufo"].resolve()
+    try:
+        projector = (root / relative).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("GUFO_MMPROJ_REL refers to a missing or unreadable Vision projector") from exc
+    if not projector.is_relative_to(root) or not projector.is_file() or not os.access(projector, os.R_OK):
+        raise ValueError("GUFO_MMPROJ_REL must refer to a readable Vision projector inside GUFO_MODEL_DIR")
+    return projector
+
+def gpu_vision_loaded(env):
+    """Use only the running loopback backend. A capability check never starts it."""
+    model = env.get("GUFO_MODEL_REL")
+    if not model:
+        return False
+    try:
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", PORTS["gpu"], timeout=1)) as conn:
+            conn.request("GET", "/props")
+            response = conn.getresponse()
+            if response.status != 200:
+                return False
+            settings = json.loads(response.read(65536))
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    if not isinstance(settings, dict) or settings.get("model_alias") != MODELS["gpu"]:
+        return False
+    loaded_path = settings.get("model_path")
+    if not isinstance(loaded_path, str) or os.path.normpath(loaded_path) != os.path.normpath("/models/" + model):
+        return False
+    modalities = settings.get("modalities")
+    return isinstance(modalities, dict) and modalities.get("vision") is True
+
 def gpu_cache_ram_gib(env):
     raw = env.get("HOS_GPU_CACHE_RAM_GIB")
     if raw is None or raw == "":
@@ -600,6 +647,8 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     gpu_sessions(settings)
     gpu_think(settings)
     gpu_speculative(settings)
+    projector = gpu_vision_projector(settings)
+    image_input = projector is not None and gpu_vision_loaded(settings)
     provider["settings"].update({"headerTimeout": headers, "chunkTimeout": 900000})
 
     # Apply role-specific reasoning defaults or explicit override
@@ -611,6 +660,7 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     provider["models"] = {
         "worker": {
             "limit": {"context": context, "input": effective_input, "output": effective_output},
+            "capabilities": {"input": ["text", "image"] if image_input else ["text"]},
             "body": {"reasoning_effort": GUFO_EFFORT.get(effort, effort)}
         }
     }
@@ -653,6 +703,7 @@ def gpu_profile(args=None):
     context = gpu_context(env)
     print(json.dumps({"context": context, "quantization": gpu_quantization(env), "sessions": gpu_sessions(env),
                       "think": gpu_think(env), "speculative": gpu_speculative(env),
+                      "vision": gpu_vision(env),
                       "steps": gpu_step_limits(env),
                       "cache_ram_gib": gpu_cache_ram_gib(env), "cache_disk_gib": gpu_cache_disk_gib(env),
                       "gpu_footprint_gib": footprint_gib("gpu", env), "mem_floor_gib": mem_floor_gib(env),
@@ -664,7 +715,7 @@ def gpu_profile(args=None):
 
 def footprint_gib(key, env):
     """Expected resident GiB of the GPU model (key "gpu") or an NPU profile (host.env may override).
-    The GPU estimate is explicit per configuration: quantization base + RAM cache + extra session slots + drafter.
+    The GPU estimate includes model, RAM cache, extra slots, drafter and vision.
     Disk checkpoints live on NVMe and are not resident memory."""
     if key == "gpu":
         context = gpu_context(env)
@@ -673,9 +724,12 @@ def footprint_gib(key, env):
         cache = gpu_cache_ram_gib(env)
         # Explicit RAM cache budget is additional; the old 128K automatic budget stays the measured baseline.
         lower = base + (cache or 0)
-        lower += (gpu_sessions(env) - 1) * GPU_SESSION_EXTRA_GIB[context]
+        sessions = gpu_sessions(env)
+        lower += (sessions - 1) * GPU_SESSION_EXTRA_GIB[context]
         if gpu_speculative(env) == "dflash2":
             lower += GPU_DRAFT_EXTRA_GIB
+        if gpu_vision_projector(env) is not None:
+            lower += sessions * GPU_VISION_GIB_PER_SLOT
         override = float(env.get("HOS_GPU_FOOTPRINT_GIB") or lower)
         if not math.isfinite(override) or override <= 0:
             raise ValueError("HOS_GPU_FOOTPRINT_GIB must be a positive finite number")

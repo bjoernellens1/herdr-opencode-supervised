@@ -71,6 +71,19 @@ Use the Gufo 0.41.0 image and verify the model files before testing. The candida
 
 At 256K, the initial admission estimate is 66 GiB for one Q8 slot, plus 2 GiB for DFlash2 and 8 GiB for each additional slot. Explicit RAM checkpoints add their configured budget. These are starting estimates. Host measurements determine the qualified operating profile. Keep the 16 GiB system floor and check the effect of NPU coexistence separately. Use the existing `hos experiment` reservation to measure candidate settings.
 
+### Q8 vision qualification profile
+
+For a controlled vision experiment, add these settings to the private Q8 profile:
+
+```bash
+HOS_GPU_VISION=1
+GUFO_MMPROJ_REL=qwen4-vision/mmproj-BF16.gguf
+```
+
+Use the [BF16 projector from the pinned Qwen4 GGUF revision](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3260a77d6f04ad2a5b227b1915b6a1d148140fad/mmproj-BF16.gguf). Verify its SHA-256 `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e` before use. Store the file in a separate directory within `GUFO_MODEL_DIR` so [Gufo's automatic discovery](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/server.md) cannot load it on the text-only profile. Keep that folder local while using vision, for example by adding `gufo/qwen4-vision` to `HOS_DAILY_MODELS`.
+
+The initial admission estimate adds 4 GiB per enabled vision slot for weights and image encoding scratch. Measure this allowance on the host. Persistent cache namespaces include the enabled projector's file identity. OpenCode advertises image input when the running Gufo backend reports the configured model and loaded vision support. A GPU `hos worker` or `hos chat` checks this after the backend starts. An on-demand `hos agent` started while Gufo is cold offers text input. Use `hos chat` when you need image input from the first turn.
+
 ## Autonomy policy
 
 See PERMISSIONS.md. All roles get more routine read-only shell and Git inspection. Implementer/tester additionally get normal CPU tooling: CMake/CTest/Ninja, Meson compile/test, Cargo nextest, offline uv, Make check/build, etc. Cached dependency builds are preferred (CARGO_NET_OFFLINE, PIP_NO_INDEX, UV_OFFLINE, npm offline). A needed dependency install is still a supervisor decision. CPU/build commands can execute arbitrary code; permissions and accelerator environment variables are not a security sandbox. Use trusted worktrees; no unreviewed code or production secrets. Do not use global shell allow, --auto, unrestricted GitHub API or sudo. Commit/push/merge, fetch, destructive operations, package installs, local accelerator launch and arbitrary network tools remain denied. Existing approved cluster offload remains available. Do not broaden policy merely to hide a genuinely unsafe request.

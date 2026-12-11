@@ -151,25 +151,96 @@ class QuantizationSessionsThink(unittest.TestCase):
         self.assertEqual((out["quantization"], out["sessions"], out["think"], out["speculative"]),
                          ("q8", 2, "on", "mtp"))
 
+class VisionProfile(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "models"
+        projector = self.root / "qwen4-vision/mmproj-BF16.gguf"
+        projector.parent.mkdir(parents=True)
+        projector.write_bytes(b"fixture")
+        self.env = {
+            "GUFO_MODEL_DIR": str(self.root),
+            "GUFO_MODEL_REL": "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+            "HOS_GPU_QUANTIZATION": "q8",
+            "HOS_GPU_VISION": "1",
+            "GUFO_MMPROJ_REL": "qwen4-vision/mmproj-BF16.gguf",
+        }
+
+    def test_projector_admission_is_opt_in_and_reserves_memory_per_slot(self):
+        for slots in ("1", "2"):
+            env = dict(self.env, HOS_GPU_SESSIONS=slots, GUFO_SPECULATIVE="dflash2")
+            text = hos.footprint_gib("gpu", dict(env, HOS_GPU_VISION="0"))
+            self.assertEqual(hos.footprint_gib("gpu", env), text + int(slots) * hos.GPU_VISION_GIB_PER_SLOT)
+            with patch.object(hos, "mem_available_gib", return_value=text + hos.DEFAULT_MEM_FLOOR_GIB):
+                with self.assertRaises(RuntimeError):
+                    hos.check_memory("gpu", env)
+        self.assertIsNone(hos.gpu_vision_projector(dict(self.env, HOS_GPU_VISION="0",
+                                                      GUFO_MMPROJ_REL="missing")))
+
+    def test_invalid_profiles_are_refused(self):
+        external = self.root.parent / "mmproj-BF16.gguf"
+        external.write_bytes(b"external fixture")
+        (self.root / "escaped").symlink_to(self.root.parent, target_is_directory=True)
+        for override in (
+            {"HOS_GPU_VISION": "yes"},
+            {"HOS_GPU_QUANTIZATION": "q4"},
+            {"GUFO_MMPROJ_REL": ""},
+            {"GUFO_MMPROJ_REL": "qwen4-vision/wrong-name.gguf"},
+            {"GUFO_MMPROJ_REL": "missing/mmproj-BF16.gguf"},
+            {"GUFO_MMPROJ_REL": "../mmproj-BF16.gguf"},
+            {"GUFO_MMPROJ_REL": "escaped/mmproj-BF16.gguf"},
+            {"GUFO_MMPROJ_REL": str(external)},
+        ):
+            with self.subTest(override), self.assertRaises(ValueError):
+                hos.footprint_gib("gpu", dict(self.env, **override))
+
+    def test_open_code_only_advertises_images_for_the_loaded_vision_model(self):
+        def modalities(env):
+            cfg = hos.local_opencode_config("gpu", "implementer", "hos-gpu/worker", env=env)
+            return cfg["providers"]["hos-gpu"]["models"]["worker"]["capabilities"]["input"]
+
+        model = "/models/" + self.env["GUFO_MODEL_REL"]
+        loaded = {"model_alias": hos.MODELS["gpu"], "model_path": model, "modalities": {"vision": True}}
+        with patch.object(hos.http.client, "HTTPConnection") as connector:
+            response = connector.return_value.getresponse.return_value
+            response.status = 200
+            for props in (None, {}, dict(loaded, model_alias="unrelated"),
+                          dict(loaded, model_path="/models/wrong.gguf"),
+                          dict(loaded, modalities={"vision": "true"}),
+                          dict(loaded, modalities={"vision": False})):
+                response.read.return_value = json.dumps(props).encode()
+                with self.subTest(props):
+                    self.assertEqual(modalities(self.env), ["text"])
+            response.read.return_value = json.dumps(loaded).encode()
+            self.assertEqual(modalities(self.env), ["text", "image"])
+            connector.assert_called_with("127.0.0.1", hos.PORTS["gpu"], timeout=1)
+            connector.return_value.request.assert_called_with("GET", "/props")
+            response.status = 503
+            self.assertEqual(modalities(self.env), ["text"])
+            connector.reset_mock()
+            self.assertEqual(modalities(dict(self.env, HOS_GPU_VISION="0")), ["text"])
+            connector.assert_not_called()
+
 
 class GpuServerValidation(unittest.TestCase):
-    """Hermetic checks of scripts/gpu-server input validation. Every case below exits before the podman
-    exec, so no accelerator or container runtime is touched; the valid-Q4 happy path is covered by bash -n
-    and review, never by launching the server here."""
+    """Run the launcher against an argv-only Podman stub."""
 
     SHARD1 = "qwen4-35b-a3b-UD-Q8_K_XL-00001-of-00002.gguf"
     SHARD2 = "qwen4-35b-a3b-UD-Q8_K_XL-00002-of-00002.gguf"
     Q4_SHARD1 = "qwen4-35b-a3b-UD-Q4_K_XL-00001-of-00002.gguf"
     Q4_SHARD2 = "qwen4-35b-a3b-UD-Q4_K_XL-00002-of-00002.gguf"
 
-    def run_script(self, model_rel, shards=(), extra_env=None, speculative="mtp", draft_rel=""):
+    def run_script(self, model_rel, shards=(), extra_env=None, speculative="mtp", draft_rel="", second_env=None):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             home, model_dir = root / "home", root / "models"
             (home / ".config" / "hos").mkdir(parents=True)
             (model_dir / "Daily").mkdir(parents=True)
             for name in shards:
-                (model_dir / "Daily" / name).write_bytes(b"x")
+                path = model_dir / "Daily" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"x")
             (home / ".config" / "hos" / "host.env").write_text(
                 f'GUFO_IMAGE="img:test"\nGUFO_MODEL_DIR="{model_dir}"\nGUFO_MODEL_REL="{model_rel}"\n'
                 f'GUFO_SPECULATIVE="{speculative}"\nGUFO_DRAFT_REL="{draft_rel}"\n')
@@ -178,8 +249,18 @@ class GpuServerValidation(unittest.TestCase):
                    if k != "HOS_HOST_ENV" and not k.startswith(("HOS_GPU_", "GUFO_"))}
             env.update({"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")})
             env.update(extra_env or {})
-            return subprocess.run(["bash", str(ROOT / "scripts" / "gpu-server")], env=env,
-                                  capture_output=True, text=True, timeout=30)
+            stub = root / "podman"
+            stub.write_text("#!/bin/sh\nif [ \"$1\" = image ]; then echo fixture-image; else printf '%s\\n' \"$@\"; fi\n")
+            stub.chmod(0o700)
+            launcher = root / "gpu-server"
+            launcher.write_text((ROOT / "scripts/gpu-server").read_text().replace("/usr/bin/podman", str(stub)))
+            command = ["bash", str(launcher)]
+            first = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
+            if second_env is None:
+                return first
+            second = subprocess.run(command, env=dict(env, **second_env),
+                                    capture_output=True, text=True, timeout=30)
+            return first, second
 
     def test_invalid_knobs_fail_closed(self):
         for extra, message in (({"HOS_GPU_QUANTIZATION": "q9"}, "q4 or q8"),
@@ -218,6 +299,28 @@ class GpuServerValidation(unittest.TestCase):
         res = self.run_script("Daily/" + self.Q4_SHARD1, (self.Q4_SHARD1, self.Q4_SHARD2), speculative="turbo")
         self.assertEqual(res.returncode, 2)
         self.assertIn("speculative", res.stderr)
+
+    def test_opt_in_launch_passes_explicit_projector(self):
+        shards = (self.SHARD1, self.SHARD2, "vision/mmproj-BF16.gguf")
+        env = {"HOS_GPU_QUANTIZATION": "q8", "GUFO_MMPROJ_REL": "Daily/vision/mmproj-BF16.gguf",
+               "HOS_GPU_CACHE_DISK_GIB": "1"}
+        text_only, vision = self.run_script("Daily/" + self.SHARD1, shards, env,
+                                           second_env={"HOS_GPU_VISION": "1"})
+        self.assertEqual(text_only.returncode, 0, text_only.stderr)
+        text_argv = text_only.stdout.splitlines()
+        self.assertNotIn("--mmproj", text_argv)
+        self.assertEqual(vision.returncode, 0, vision.stderr)
+        vision_argv = vision.stdout.splitlines()
+        self.assertEqual(vision_argv[vision_argv.index("--mmproj") + 1], "/models/Daily/vision/mmproj-BF16.gguf")
+        self.assertNotEqual(next(arg for arg in text_argv if arg.endswith(":/cache:Z")),
+                            next(arg for arg in vision_argv if arg.endswith(":/cache:Z")))
+
+    def test_text_profile_refuses_implicit_projector(self):
+        for sidecar in ("mmproj-BF16.gguf", "../mmproj-BF16.gguf"):
+            with self.subTest(sidecar):
+                res = self.run_script("Daily/" + self.Q4_SHARD1, (self.Q4_SHARD1, self.Q4_SHARD2, sidecar))
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("auto-discovered projector", res.stderr)
 
     def test_missing_model_fails_and_q4_profile_stays_usable(self):
         res = self.run_script("Daily/" + self.SHARD1, ())  # shard 1 itself absent

@@ -164,6 +164,17 @@ two-client run through the installed gateway requires a separately authorized ma
 sharing window. Record gateway passthrough counts and service identity through both
 requests in that window before counting it as live sharing evidence.
 
+For native queue qualification, load the 256K Q8/DFlash2 text profile with two slots in
+the existing managed experiment. The probe submits two synthetic marker requests. Once both
+slots are processing, it submits a third request and checks the native pending gauge.
+It requires three exact responses, a drained queue, and the configured memory floor.
+Initial memory and slot checks precede any request. Use the actual candidate invocation.
+
+```bash
+invocation=$(systemctl --user show hos-gpu.service --property=InvocationID --value)
+python3 docs/bench/gufo-native-queue.py --invocation "$invocation"
+```
+
 ## Autonomy policy
 
 See PERMISSIONS.md. All roles get more routine read-only shell and Git inspection. Implementer/tester additionally get normal CPU tooling: CMake/CTest/Ninja, Meson compile/test, Cargo nextest, offline uv, Make check/build, etc. Cached dependency builds are preferred (CARGO_NET_OFFLINE, PIP_NO_INDEX, UV_OFFLINE, npm offline). A needed dependency install is still a supervisor decision. CPU/build commands can execute arbitrary code; permissions and accelerator environment variables are not a security sandbox. Use trusted worktrees; no unreviewed code or production secrets. Do not use global shell allow, --auto, unrestricted GitHub API or sudo. Commit/push/merge, fetch, destructive operations, package installs, local accelerator launch and arbitrary network tools remain denied. Existing approved cluster offload remains available. Do not broaden policy merely to hide a genuinely unsafe request.

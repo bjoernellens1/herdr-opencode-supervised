@@ -273,3 +273,24 @@ an effect is pending, manual transfer, handback and staged local activation cann
 ownership. Other projects have independent reservations. An unexposed grant after a process
 failure can still require reconciliation. Direct `hc` and CLI operations outside the managed
 adapter remain outside this guarantee.
+
+### Offline recovery acceptance
+
+Run the process-death and contention fixtures with the standard library.
+
+```bash
+python3 -m unittest discover -s tests -p test_recovery_inject.py -v
+```
+
+The fixture runs the production MCP adapter and controller against a temporary store. It
+kills the dispatcher after a committed action reservation, then repeats the experiment
+after a simulated native delivery but before resolution. It checks that retries never
+deliver again, ownership stays interlocked, and an operator can resolve the action after
+the old dispatcher has exited and the expected effect has been inspected. The fake native
+call is synchronous in the killed process. A real Herdr timeout can leave queued work on the
+server, so real reconciliation must also verify that no later delivery can occur.
+
+The same fixtures inject a lost resolution reply, a lost report reply, death on both sides
+of an acknowledgement commit, and contention against a real SQLite writer. A report
+acknowledgement records receipt even when the action prompted by that report has no native
+effect yet. Duplicate report and acknowledgement retries preserve their original records.

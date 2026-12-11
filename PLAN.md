@@ -248,7 +248,9 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, tests/*
 - [x] Fix dedupe key collision and stable report identity; preserve schema migration and old history {#recovery-dedupe}
   by: cloud-sharing
   tech: The additive SQLite index distinguishes exhaustion by natural key and recovery epoch while retaining legacy signal rows. Terminal-linked report retries reuse the stored identity and acknowledgment. CPU tests cover history migration, simultaneous retries and stale recovery checks. External notifications can still repeat.
-- [ ] Test crashes at each transition, duplicate/lost notification, ack-before-action, DB failure/contention, restart and malformed signal {#recovery-inject}
+- [~] Test crashes at each transition, duplicate/lost notification, ack-before-action, DB failure/contention, restart and malformed signal {#recovery-inject}
+  by: cloud-sharing
+  tech: The acceptance fixture sends SIGKILL at reservation, simulated delivery and commit-reply boundaries. It verifies reconciliation after process quiescence, owner fencing, retry deduplication, report and ACK durability, and real SQLite writer contention. Actual native delivery and end-to-end recovery remain open.
 - [ ] Verify no lost durable reports or duplicate committed dispatch; document direct native/CLI actions outside managed fencing {#recovery-accept}
 
 At-least-once messaging with idempotent effects; do not promise exactly-once external actions without proof. Review F3 Stop/SessionStart recovery evidence and Codex manually-fed parser limitations before automatic transfer.

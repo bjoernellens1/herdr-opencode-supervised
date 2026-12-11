@@ -127,6 +127,12 @@ a private diagnostic log in the selected rollback snapshot. The log retains
 test identifiers, exception classes, and repository-relative trace locations
 up to 64 KiB. Successful runs remove the temporary log.
 
+A systemd preflight under `en_US.UTF-8` exposed a mismatch in queue limit
+validation. Bash accepted a non-ASCII digit in the locale-dependent regex
+range, then failed to parse it in arithmetic. The GPU launcher now checks
+explicit ASCII digits before arithmetic. The existing invalid-input and
+valid-limit tests pass under both `en_US.UTF-8` and `C.UTF-8`.
+
 After PR #38, `hos-install` deployed merged `54478de` at an idle boundary
 using a sealed snapshot of 39 files and four symlinks. All 14 installed
 runtime scripts matched that commit. The host profile and isolated OpenCode

@@ -133,6 +133,17 @@ source with owner-only permissions and stayed disabled by default. `hos doctor`
 passed, the gateway restarted at an idle boundary, and the original Q4/MTP
 128K one-slot profile stayed byte-identical. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48858960779)
 
+On 2026-12-11, installed main `3ebdee4` from a new sealed snapshot. The
+first deployment attempt stopped before installation when a publication retry
+read refreshed the artifact's access time. PR #62 corrected the test while
+preserving checks for file identity, ownership, permissions, size,
+modification time and exact bytes. The retry passed the installer preflight.
+All 14 runtime scripts matched the merged source, `hos doctor` passed, and the
+idle gateway restarted. Both managed backends were unloaded. The original host
+and OpenCode configurations stayed byte-identical with Q4/MTP at 128K and one
+slot. The installed read-only Herdr overview observed an empty peer inventory.
+[Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48866717100)
+
 A systemd preflight under `en_US.UTF-8` exposed a mismatch in queue limit
 validation. Bash accepted a non-ASCII digit in the locale-dependent regex
 range, then failed to parse it in arithmetic. The GPU launcher now checks

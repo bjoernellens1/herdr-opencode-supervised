@@ -110,6 +110,36 @@ scripted provider.
 python3 -B tests/fixtures/private_opencode_session_wire.py --opencode /absolute/path/to/real/opencode
 ```
 
+### Installed Q4 gateway smoke
+
+On 2026-12-11, installed HOS `3ebdee4` and OpenCode 2.5.1 passed four
+interleaved turns across two standalone sessions in the same disposable
+checkout. The managed one-slot Q4/MTP text candidate used a 128K context and
+4 GiB fixed RAM cache with SSD cache disabled. All replies matched their
+exact benchmark markers. The gateway attributed each receipt to the native
+session digest. Both first turns reported zero cached tokens. Both resumed
+turns reused 3,538 of 3,562 prompt tokens (99.33%), matching OpenCode's
+recorded cache reads. Sampled available RAM stayed at or above 66.37 GiB
+with a 16 GiB configured floor. The smoke and cleanup took 39.16 seconds.
+The GPU unloaded and the original profile and gateway configuration were
+restored. Longer concurrent workloads remain a separate check.
+
+For a repeat, use the existing managed-candidate procedure to select and later
+restore the temporary Q4 profile. The gateway needs ownership for demand startup.
+Run from an idle window outside an exclusive experiment while the candidate is
+selected. Use a fixed 1–8 GiB RAM budget with dynamic and SSD caching off.
+
+```bash
+profile=/absolute/path/to/selected/profile.env
+checksum=$(sha256sum -- "$profile" | cut -d' ' -f1)
+python3 -B tests/fixtures/private_opencode_managed_cache.py \
+  --opencode /absolute/path/to/real/opencode --profile "$profile" --profile-sha256 "$checksum"
+```
+
+The fixture checks the selected profile, owned Gufo invocation, native session
+receipts, memory floor and GPU release. `--scripted` uses a private loopback
+provider for the missing-versus-zero receipt control.
+
 ## Fixed RAM cap versus dynamic reserve
 
 Start with one pair at 256K, one text-only Q8 slot, SSD caching disabled, and

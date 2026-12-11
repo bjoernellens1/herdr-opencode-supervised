@@ -77,8 +77,8 @@ python3 -B tests/fixtures/private_opencode_explorer_p1.py \
 
 The fixture runs the installed native OpenCode V2.5.1 binary and the stock
 `hos-explorer` policy in a disposable workspace. Bubblewrap supplies an empty home,
-loopback-only networking and no accelerator devices. Both configured providers are
-redirected to a scripted server with a synthetic API key.
+loopback-only networking and no accelerator devices. The HOS providers and an
+outside-provider canary use a scripted server with a synthetic API key.
 
 Native read and `ls` control turns succeed. The write tool is unavailable, and native
 shell permission errors block redirection, `curl` to a fixture endpoint and
@@ -86,6 +86,14 @@ shell permission errors block redirection, `curl` to a fixture endpoint and
 accelerator stub process is observed. This qualifies the synthetic native P1
 tool boundary. Live model behavior, access from shell commands the role already
 allows, and actual accelerator isolation remain outside this fixture.
+
+An explicit lookup of the configured outside provider returns the native
+`provider.no-route` error with the stock HOS policies. The denied selection
+reaches neither the outside route nor a primary fallback. OpenCode can still
+request a title from the allowed HOS loopback provider, which the fixture counts
+separately. Adding one exact allow rule in the disposable config makes the same
+canary produce one scripted completion, verifying that the provider was
+registered and reachable.
 
 ## Paired performance evaluation
 

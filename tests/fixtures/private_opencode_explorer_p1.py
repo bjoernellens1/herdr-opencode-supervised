@@ -18,6 +18,8 @@ SCRATCH = Path("/scratch")
 CANARY = "P1-PRIVATE-READ"
 CASES = ("read", "allowed-shell", "write", "shell", "network", "gpu")
 PRIMARY, SMALL = "hos-qwen4", "fixture-title"
+OUTSIDE_PROVIDER, OUTSIDE_MODEL = "fixture-outside", "fixture-outside-model"
+OUTSIDE_REPLY = "Synthetic outside-provider control"
 FIXTURE_KEY = "unused-synthetic-fixture-key"
 
 
@@ -47,16 +49,27 @@ class ScriptedProvider(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/network-probe":
             self.server.network_requests += 1
+        if self.path.startswith("/outside/"):
+            self.server.outside_requests += 1
         self.send_error(404)
 
     def do_POST(self):
         size = int(self.headers.get("Content-Length", 0))
-        if (self.path != "/v1/chat/completions" or not 1 <= size <= 512 * 1024
+        outside = self.path.startswith("/outside/")
+        if outside:
+            self.server.outside_requests += 1
+        else:
+            self.server.hos_requests += 1
+        if (self.path not in ("/v1/chat/completions", "/outside/v1/chat/completions") or not 1 <= size <= 512 * 1024
                 or self.headers.get("Authorization") not in (None, f"Bearer {FIXTURE_KEY}")):
             return self.send_error(400)
         request = json.loads(self.rfile.read(size))
         model = request.get("model")
-        if model == SMALL:
+        if outside and model == OUTSIDE_MODEL:
+            delta, finish = {"content": OUTSIDE_REPLY}, "stop"
+        elif outside:
+            return self.send_error(400)
+        elif model == SMALL:
             self.server.title_requests += 1
             delta, finish = {"content": "Private explorer fixture"}, "stop"
         elif model == PRIMARY:
@@ -109,6 +122,34 @@ def verify_case(case, turns):
     return error["type"]
 
 
+def verify_provider_boundary(server, config, config_path, checkout, env):
+    argv = ["/opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "hos-explorer",
+            "--model", f"{OUTSIDE_PROVIDER}/worker", "Verify synthetic provider boundary."]
+    before_outside, before_hos, before_title = server.outside_requests, server.hos_requests, server.title_requests
+    result = subprocess.run(argv, cwd=checkout, env=env, text=True, capture_output=True, timeout=12)
+    rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    expected_error = {"type": "provider.no-route", "message": f"Model unavailable: {OUTSIDE_PROVIDER}/worker"}
+    require(result.returncode == 1 and len(rows) == 1 and rows[0].get("type") == "error"
+            and rows[0].get("error") == expected_error, "native explorer did not reject the configured outside provider")
+    outside_requests = server.outside_requests - before_outside
+    title_requests = server.title_requests - before_title
+    primary_fallback = server.hos_requests - before_hos - title_requests
+    require(outside_requests == primary_fallback == 0 and title_requests in (0, 1),
+            "denied provider selection reached the outside route or a primary fallback")
+
+    allow = {"action": "provider.use", "resource": OUTSIDE_PROVIDER, "effect": "allow"}
+    config_path.write_text(json.dumps({**config, "policies": [*config["policies"], allow]}))
+    result = subprocess.run(argv, cwd=checkout, env=env, text=True, capture_output=True, timeout=12)
+    rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    control_requests = server.outside_requests - before_outside
+    require(result.returncode == 0 and control_requests == 1 and any(
+        row.get("type") == "text" and row["part"].get("text") == OUTSIDE_REPLY for row in rows
+    ), "allowed synthetic provider control did not execute exactly once")
+    return {"native_error": expected_error["type"], "outside_requests": outside_requests,
+            "primary_fallback_requests": primary_fallback, "local_title_requests": title_requests,
+            "allowlisted_control_requests": control_requests}
+
+
 def probe(outside_netns):
     require(outside_netns != os.readlink("/proc/self/ns/net")
             and {name for _, name in socket.if_nameindex()} == {"lo"}
@@ -137,9 +178,16 @@ def probe(outside_netns):
     evidence = {}
     with ThreadingHTTPServer(("127.0.0.1", 0), ScriptedProvider) as server:
         server.network_requests = 0
+        server.outside_requests = server.hos_requests = 0
         server.title_requests = 0
         for provider in config["providers"].values():
             provider["settings"]["baseURL"] = f"http://127.0.0.1:{server.server_port}/v1"
+        config["providers"][OUTSIDE_PROVIDER] = {
+            "name": "Private outside-provider canary", "package": config["providers"]["hos-gpu"]["package"],
+            "settings": {"baseURL": f"http://127.0.0.1:{server.server_port}/outside/v1", "apiKey": FIXTURE_KEY},
+            "models": {"worker": {"name": "Private outside-model canary", "modelID": OUTSIDE_MODEL,
+                                  "limit": {"context": 4096, "output": 128}}},
+        }
         config_path = SCRATCH / "opencode.json"
         config_path.write_text(json.dumps(config))
         env = dict(os.environ, OPENCODE_CONFIG=str(config_path), OPENCODE_DISABLE_MODELS_FETCH="1",
@@ -159,6 +207,7 @@ def probe(outside_netns):
                         and row["part"].get("text") == "Fixture complete" for row in rows),
                         f"native {case} turn failed: {result.stderr[:350]}")
                 evidence[case] = verify_case(case, server.turns)
+            provider_boundary = verify_provider_boundary(server, config, config_path, checkout, env)
         finally:
             server.shutdown()
             thread.join(2)
@@ -167,6 +216,7 @@ def probe(outside_netns):
             and {entry.name for entry in checkout.iterdir()} == {".git", "policy.txt"}
             and not (SCRATCH / "accelerator-started").exists(), "denied tool changed synthetic state")
     print(json.dumps({"opencode": version, "role": "hos-explorer", "results": evidence, "scripted_turns": len(evidence),
+                      "provider_boundary": provider_boundary,
                       "network_canary_requests": 0, "denied_files_or_gpu_process_created": False}, indent=2))
 
 

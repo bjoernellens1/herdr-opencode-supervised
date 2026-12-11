@@ -54,17 +54,22 @@ def interrupt(sock, expired):
         pass
 
 
-def post(port, route, payload, timeout, *, source_address=None, max_request=None):
+def post(port, route, payload, timeout, *, source_address=None, max_request=None, on_connect=None, connect_timeout=None):
     if len(payload) > (MAX_REQUEST if max_request is None else max_request):
         raise ProbeFailure("request_too_large")
-    connection = HTTPConnection("127.0.0.1", port, timeout=timeout, source_address=source_address)
+    connection = HTTPConnection("127.0.0.1", port, timeout=timeout if connect_timeout is None else connect_timeout,
+                                source_address=source_address)
     deadline = None
     expired = threading.Event()
     try:
         connection.connect()
+        if connect_timeout is not None:
+            connection.sock.settimeout(timeout)
         deadline = threading.Timer(timeout, interrupt, args=(connection.sock, expired))
         deadline.daemon = True
         deadline.start()
+        if on_connect is not None:
+            on_connect(connection.sock)
         connection.request("POST", route, body=payload, headers={"Content-Type": "application/json"})
         with connection.getresponse() as response:
             if response.status != 200:

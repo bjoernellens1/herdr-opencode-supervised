@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Verify a pinned native Claude-Mem observer through a private HOS gateway."""
+
+import argparse
+import base64
+from contextlib import closing, contextmanager
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from threading import Thread
+import time
+from urllib.request import build_opener, ProxyHandler
+
+
+ROOT = Path("/scratch")
+SCRIPTS = Path("/hos/scripts")
+WORKER = ["/runtime/bun", "--no-install", "/bundle/scripts/worker-service.cjs"]
+WORKER_PORT, GATEWAY_PORT = 38273, 38274
+MODEL = "minicpm5:15b-a2.5b"
+MARKER = "ERROR fixture: router boundary regression; run_id=FIXTURE-R42"
+TITLE = "Router boundary regression"
+BUILD_LOG = ROOT / "alpha" / "project" / "build.log"
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def wait_for(check, message, seconds=8):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        result = check()
+        if result:
+            return result
+        time.sleep(.1)
+    raise RuntimeError(message)
+
+
+def invoke(argv, *, cwd=ROOT, env=None, data=None):
+    cmd = subprocess.run(argv, cwd=cwd, env=env, input=data, text=True, capture_output=True, timeout=5)
+    require(cmd.returncode == 0, f"{Path(argv[0]).name} fixture command failed ({cmd.returncode}): {cmd.stderr[:300]}")
+    return cmd.stdout
+
+
+@contextmanager
+def serve(handler, port=0):
+    with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": .025}, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(2)
+
+
+class ScriptedProvider(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        if self.path != "/v1/chat/completions" or not 1 <= size <= 512 * 1024:
+            return self.send_error(400)
+        payload = self.rfile.read(size)
+        body = json.loads(payload)
+        self.server.requests.append((body.get("model"), MARKER.encode() in payload, "Authorization" in self.headers))
+        text = (f"<observation><type>discovery</type><title>{TITLE}</title>"
+                f"<subtitle>Exact regression from build.log</subtitle><facts><fact>{MARKER}</fact></facts>"
+                f"<narrative>The synthetic build log records {MARKER}.</narrative>"
+                f"<concepts><concept>problem-solution</concept></concepts>"
+                f"<files_read><file>{BUILD_LOG}</file></files_read><files_modified></files_modified></observation>")
+        if body.get("stream") is True:
+            parts = [{"id": "fixture", "object": "chat.completion.chunk", "created": 0, "model": MODEL,
+                      "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                     for delta, finish in (({"role": "assistant", "content": text}, None), ({}, "stop"))]
+            output = ("".join("data: " + json.dumps(part) + "\n\n" for part in parts) + "data: [DONE]\n\n").encode()
+            content_type = "text/event-stream"
+        else:
+            output = json.dumps({"id": "fixture", "object": "chat.completion", "created": 0, "model": MODEL,
+                                 "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+                                              "finish_reason": "stop"}],
+                                 "usage": {"prompt_tokens": 12, "completion_tokens": 12, "total_tokens": 24}}).encode()
+            content_type = "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(output)))
+        self.end_headers()
+        self.wfile.write(output)
+
+
+def fixture_gateway(provider_port):
+    gateway = runpy.run_path(str(SCRIPTS / "hos-gateway"))
+    hos = gateway["load_hos"]()
+    hos.PORTS = {"npu": provider_port, "gpu": 1}
+    hos.STATE = ROOT / "hos-state"
+
+    def forbid_service(*args, **kwargs):
+        raise AssertionError("a private observer must not invoke a host service")
+
+    hos.ctl = forbid_service
+    lane = gateway["Lane"](hos, "npu")
+    lane.observer_profile = "balanced"
+    admitted = []
+
+    def proxy_scripted(model):
+        require(model == MODEL, "gateway tried to admit a different model")
+        admitted.append(model)
+        return False
+
+    lane.begin = proxy_scripted
+    lane.end = lambda _: None
+    handler = type("FixtureObserverGateway", (gateway["Handler"],),
+                   {"lane": lane, "log_message": lambda *_: None})
+    return hos, admitted, serve(handler, GATEWAY_PORT)
+
+
+def worker_json(path):
+    opener = build_opener(ProxyHandler({}))
+    with opener.open(f"http://127.0.0.1:{WORKER_PORT}" + path, timeout=.5) as response:
+        return json.load(response)
+
+
+@contextmanager
+def native_worker(env, expected_version):
+    log = ROOT / "claude-mem-worker.log"
+    with log.open("ab") as saved:
+        worker = subprocess.Popen([*WORKER, "--daemon"], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=saved, stderr=saved)
+
+        def ready():
+            if worker.poll() is not None:
+                raise RuntimeError("native Claude-Mem worker exited before health check")
+            try:
+                status = worker_json("/api/health")
+            except OSError:
+                return None
+            if status.get("initialized") and status.get("mcpReady"):
+                return status
+            return None
+
+        try:
+            health = wait_for(ready, "native worker did not become ready")
+            require((health["version"], health["ai"]["provider"], health["dependencies"]["degraded"])
+                    == (expected_version, "openai-compatible", False), "unexpected worker version or provider")
+            settings = worker_json("/api/settings")
+            expected = {"CLAUDE_MEM_PROVIDER": "openai-compatible", "CLAUDE_MEM_MEDIA_CAPTURE_ENABLED": "false",
+                        "CLAUDE_MEM_MEDIA_INFERENCE_ENABLED": "false", "CLAUDE_MEM_OBSERVER_ENABLED": "true",
+                        "CLAUDE_MEM_CHROMA_ENABLED": "false", "CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER": "off",
+                        "CLAUDE_MEM_WORKER_AUTOSTART": "false", "CLAUDE_MEM_TRANSCRIPTS_ENABLED": "false",
+                        "CLAUDE_MEM_SERVER_VECTOR_SEARCH": "false",
+                        "CLAUDE_MEM_OPENAI_COMPAT_BASE_URL": f"http://127.0.0.1:{GATEWAY_PORT}/observer/v1"}
+            require(all(str(settings.get(key)).lower() == value for key, value in expected.items()),
+                    "native worker effective settings conflict with the fixture")
+            yield worker.pid
+        except BaseException:
+            print(log.read_text(errors="replace")[-2400:], file=sys.stderr)
+            raise
+        finally:
+            if worker.poll() is None:
+                worker.terminate()
+                try:
+                    worker.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait(timeout=2)
+
+
+def run_hook(action, checkout, session, env, **payload):
+    data = {"session_id": session, "cwd": str(checkout), "transcript_path": str(ROOT / "unused.jsonl"), **payload}
+    return invoke([*WORKER, "hook", "claude-code", action], cwd=checkout, env=env, data=json.dumps(data))
+
+
+def observe(session, checkout, env):
+    run_hook("session-init", checkout, session, env, hook_event_name="UserPromptSubmit",
+             prompt="Diagnose the synthetic router regression.")
+    run_hook("observation", checkout, session, env, hook_event_name="PostToolUse", tool_name="Read",
+             tool_use_id=session + "-read", tool_input={"file_path": str(BUILD_LOG)},
+             tool_response={"content": BUILD_LOG.read_text()})
+
+
+def observations(data):
+    with closing(sqlite3.connect(f"{(data / 'claude-mem.db').as_uri()}?mode=ro", uri=True)) as db:
+        return db.execute("SELECT id, title, project, facts, files_read FROM observations ORDER BY id").fetchall()
+
+
+def probe(outside_netns, version):
+    require(outside_netns != os.readlink("/proc/self/ns/net")
+            and {name for _, name in socket.if_nameindex()} == {"lo"}
+            and Path.home() == ROOT / "home"
+            and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
+            "observer fixture requires private loopback, data and no accelerator nodes")
+    Path.home().mkdir()
+    runtime = {"bun": invoke(["/runtime/bun", "--version"]).strip(),
+               "node": invoke(["/runtime/node", "--version"]).strip().removeprefix("v")}
+    data = ROOT / "claude-mem"
+    data.mkdir()
+    alpha = BUILD_LOG.parent
+    beta = ROOT / "beta" / alpha.name
+    for name, checkout in (("alpha", alpha), ("beta", beta)):
+        checkout.mkdir(parents=True)
+        invoke(["git", "init", "-q"], cwd=checkout)
+        invoke(["git", "remote", "add", "origin", f"https://example.invalid/fixture/{name}.git"], cwd=checkout)
+    BUILD_LOG.write_text(f"synthetic trace\n{MARKER}\n")
+    settings = json.loads(Path("/fixture/claude-mem-settings.json").read_text())
+    settings.update(
+        CLAUDE_MEM_WORKER_HOST="127.0.0.1", CLAUDE_MEM_WORKER_PORT=str(WORKER_PORT),
+        CLAUDE_MEM_WORKER_AUTOSTART="false", CLAUDE_MEM_OBSERVER_ENABLED="true",
+        CLAUDE_MEM_CHROMA_ENABLED="false", CLAUDE_MEM_SERVER_VECTOR_SEARCH="false",
+        CLAUDE_MEM_TRANSCRIPTS_ENABLED="false", CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE="1",
+        CLAUDE_MEM_OPENAI_COMPAT_BASE_URL=f"http://127.0.0.1:{GATEWAY_PORT}/observer/v1",
+    )
+    (data / "settings.json").write_text(json.dumps(settings))
+    # v17.3.5 migrates an explicitly saved media-capture false to true on first boot.
+    env = dict(os.environ, CLAUDE_MEM_DATA_DIR=str(data), CLAUDE_MEM_TELEMETRY="false", DO_NOT_TRACK="1",
+               CLAUDE_MEM_MEDIA_CAPTURE_ENABLED="false", CLAUDE_MEM_MEDIA_INFERENCE_ENABLED="false")
+    with serve(ScriptedProvider) as provider:
+        provider.requests = []
+        hos, admitted, gateway = fixture_gateway(provider.server_port)
+        with gateway:
+            with native_worker(env, version) as first_pid:
+                observe("alpha-run", alpha, env)
+                rows = wait_for(lambda: observations(data), "native observation was not stored")
+                require(len(rows) == 1, "expected exactly one native observation")
+                record_id, title, project, facts, files = rows[0]
+                require((title, project) == (TITLE, "fixture/alpha") and MARKER in facts and str(BUILD_LOG) in files,
+                        "native observation does not preserve exact project, fact and source")
+                record = json.dumps(worker_json(f"/api/observation/{record_id}"))
+                require(MARKER in record and str(BUILD_LOG) in record
+                        and BUILD_LOG.read_text() == f"synthetic trace\n{MARKER}\n",
+                        "native lookup does not preserve the exact original O1 evidence")
+                for checkout, present in ((alpha, True), (beta, False)):
+                    output = run_hook("context", checkout, "readback-" + str(present), env,
+                                      hook_event_name="SessionStart", source="startup")
+                    require((TITLE in output) == present, "same-name project context isolation failed")
+                invoke([sys.executable, "-B", str(SCRIPTS / "hos-context"), "observer", "pause"])
+            require((hos.CONFIG / "context-observer.paused").is_file(), "native HOS pause marker was not created")
+            with native_worker(env, version) as restarted_pid:
+                require(restarted_pid != first_pid, "native worker did not restart")
+                observe("alpha-paused", alpha, env)
+
+                def gateway_deferred():
+                    metrics = [json.loads(line) for line in hos.METRICS.read_text().splitlines()]
+                    return any(row.get("source") == "observer" and row.get("status") == 503 for row in metrics)
+
+                wait_for(gateway_deferred, "restarted worker was not deferred by the actual HOS pause gate")
+                require(observations(data) == rows, "paused observation changed the native records")
+            require(provider.requests == [(MODEL, True, False)] and admitted == [MODEL],
+                    "unexpected upstream request or model admission during pause")
+            require(hos.lease_status("agent-npu") == "free", "observer leaked the private agent-slot lease")
+    print(json.dumps({"version": version, "runtime": runtime, "native_o1": True, "same_name_context_isolation": True,
+                      "gateway_pause_survived_worker_restart": True, "scripted_provider_requests": 1,
+                      "provider_authorization_header": False}, indent=2))
+
+
+def extract_verified(archive, destination, lock):
+    fd = os.open(archive, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_size == lock["archive_bytes"], "Claude-Mem archive size mismatch")
+        data = stream.read(lock["archive_bytes"] + 1)
+    sri = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
+    require(hashlib.sha256(data).hexdigest() == lock["sha256"] and sri == lock["npm_integrity"],
+            "Claude-Mem archive does not match the reviewed release")
+    verified = destination / lock["archive"]
+    verified.write_bytes(data)
+    with tarfile.open(verified, "r:gz") as bundle:
+        members = bundle.getmembers()
+        require(len(members) == lock["archive_files"]
+                and len({item.name for item in members}) == len(members)
+                and all(item.isfile() and item.name.startswith("package/") for item in members)
+                and sum(item.size for item in members) == lock["unpacked_bytes"], "unexpected Claude-Mem archive inventory")
+        bundle.extractall(destination, filter="data")
+    return destination / "package/plugin"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", type=Path, help="reviewed public claude-mem-17.3.5.tgz")
+    parser.add_argument("--bun", type=Path, help="absolute local Bun binary path")
+    parser.add_argument("--node", type=Path, help="absolute local Node binary path")
+    parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
+    parser.add_argument("--version", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.outside_netns:
+        probe(args.outside_netns, args.version)
+        return 0
+    if args.archive is None or any(path is None or not path.is_absolute() for path in (args.bun, args.node)):
+        parser.error("provide the archive and absolute paths to Bun and Node")
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        parser.error("Bubblewrap is required")
+    fixture = Path(__file__).resolve()
+    repository = fixture.parents[2]
+    lock = json.loads((repository / "docs/bench/claude-mem-observer.lock.json").read_text())
+    with tempfile.TemporaryDirectory(prefix="hos-claude-mem-observer-") as directory:
+        private = Path(directory)
+        bundle = extract_verified(args.archive, private, lock)
+        passwd = private / "passwd"
+        passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}::/scratch/home:/bin/sh\n")
+        argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
+                "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", str(ROOT),
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                "--symlink", "usr/lib64", "/lib64", "--ro-bind", str(passwd), "/etc/passwd",
+                "--ro-bind", str(bundle), "/bundle", "--ro-bind", str(fixture), "/fixture/observer.py",
+                "--ro-bind", str(repository / "context/claude-mem.json"), "/fixture/claude-mem-settings.json",
+                "--ro-bind", str(args.bun.resolve(strict=True)), "/runtime/bun",
+                "--ro-bind", str(args.node.resolve(strict=True)), "/runtime/node",
+                "--setenv", "LANG", "C.UTF-8", "--setenv", "PATH", "/runtime:/usr/bin:/bin",
+                "--setenv", "BUN_INSTALL_CACHE_DIR", "/scratch/bun-cache", "--chdir", str(ROOT)]
+        for script in ("hos", "hos-gateway", "hos-context"):
+            argv.extend(("--ro-bind", str(repository / "scripts" / script), str(SCRIPTS / script)))
+        argv.extend(("--", "/usr/bin/python3", "-B", "/fixture/observer.py", "--outside-netns",
+                     os.readlink("/proc/self/ns/net"), "--version", lock["version"]))
+        return subprocess.run(argv, timeout=50).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

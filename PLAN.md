@@ -215,7 +215,7 @@ files: [context/**, scripts/hos-context, scripts/hos-context-eval, docs/CONTEXT.
   tech: The pinned Memex v0.37.0 binary recovered six exact Claude, Codex and OpenCode records while separating two same-name fixture repositories. An isolated project corpus reconciled 257 tokens across native usage buckets. Live indexing and permission gates remain under memory-gates.
 - [~] Validate Claude-Mem local-only observer, NPU routing, isolation, pause and resource preemption before enabling {#memory-distill}
   by: cloud-failover-signals
-  tech: The real gateway honors a persisted pause after recreation and refuses disabled, paused and wrong-model requests before model admission. The native observer, NPU routing and resource preemption remain open.
+  tech: The pinned Claude-Mem v17.3.5 native worker and hook ran in a private loopback-only sandbox through the real HOS observer gateway. Pause survived worker restart and refused the next observation before a scripted provider call. Prior observations remained intact. Real NPU routing, resource preemption and explicit cross-project queries remain open.
 - [x] Validate scoped Graft MCP, source freshness and project isolation on a synthetic fixture {#memory-graft}
   by: codex
   tech: The G1 fixture recovered run to admit with exact file and line evidence, detected a stale index, refreshed the changed line, and kept a beta-only symbol out of alpha.
@@ -224,7 +224,7 @@ files: [context/**, scripts/hos-context, scripts/hos-context-eval, docs/CONTEXT.
   tech: Isolated RTK OSS v1.3.0 preserved exit status in four CPU comparisons. Search kept 25 of 60 required evidence rows, and generic test filtering omitted both expected failure markers. Git status and patch shortened by only 1 and 6 bytes. Keep broad hooks disabled. See docs/CONTEXT_EVAL.md for the measured fixture scope.
 - [~] Complete M1–M5, H1/H2, G1/O1, P1/R1, U1 fixture gates in docs/CONTEXT_EVAL.md {#memory-gates}
   by: cloud-failover-signals
-  tech: Two CPU fixtures exercise the real supervisor CLI, stdio MCP server and gateway. Same-name projects remain isolated, checkpoint and acknowledgement survive MCP process death, and observer controls persist across gateway recreation. Native observer lifecycle and accelerator checks remain open.
+  tech: Private fixtures exercise the real supervisor CLI, stdio MCP server and gateway. Checkpoints and acknowledgements survive MCP process death. The pinned Claude-Mem native O1 fixture retrieved the exact evidence and original source path. Same-name checkouts received distinct default session context, and pause survived native worker restart. Explicit observer query isolation, other harness hooks and accelerator checks remain open.
 - [~] Run >=20 paired real HOS tasks; report accepted-task token savings, recall quality, time and manual handover {#memory-eval}
   by: cloud-sharing
   tech: Twenty pinned HOS source tasks cover navigation, triage, review and transfer with separate deterministic checks. Installed Codex 0.177.1 completed the private scripted campaign with 40 matched condition pairs, 80 native records and 80 independent grades. The 40 warm runs each restarted app-server, resumed the exact thread, and excluded seed usage. Baseline and memory arms used the same scripted provider and inputs. The 80 real cloud trials and measured savings remain open.

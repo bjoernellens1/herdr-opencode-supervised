@@ -80,11 +80,124 @@ from a reply that embeds it in additional text. Refusals still exit nonzero and
 write the JSON report. Neither the response body, model text, tool arguments,
 checkpoint, nor child stderr is included in these diagnostics.
 
+### Controlled terminal tool choice
+
+The unchanged native diagnostic attempt completed the handover call. The
+terminal response attempted additional tools and contained the approved marker
+in reasoning only, so the exact visible receipt was refused. For the next
+controlled arm, leave OpenCode, generation fencing, the first request, the
+verified checkpoint and the final reply check as before. Set only Gufo's
+`tool_choice` to `none` on the second request after the fixture has matched the
+exact MCP checkpoint result. Gufo 0.41.0 keeps historical tool calls and blocks
+new native tool calls in the answer under this setting. Reasoning remains
+available. [Pinned Gufo tool semantics](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/server.md#chat-completions-adapter)
+
+```bash
+# Run inside the approved existing managed service owner's reserved command.
+invocation=$(systemctl --user show --value --property=InvocationID hos-gpu.service)
+python3 tests/fixtures/private_hos_q8_continuation.py \
+  --invocation "$invocation" --terminal-tool-choice-none \
+  --baseline-result /private/path/unchanged-q8-takeover-result.json \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode \
+  > /private/path/controlled-q8-takeover-result.json
+```
+
+The report records `source_request_sha256`, `forwarded_request_sha256` and
+`request_control` for each admitted stage. Stage 0 must have identical hashes
+and no changed fields. Stage 1 retains the tool declarations and conversation
+history. Its tool-choice setting is the only semantic change. The comparison
+includes the saved baseline digest and sanitized terminal results from both
+arms. Fresh runs use a fresh synthetic acceptance marker, so the comparison
+concerns the outcome and the proven one-field intervention, with separate body
+hashes for each run. This flag applies only to the fixture relay.
+
+### Approved task ID trial
+
+The controlled tool-choice trial produced no follow-up tool calls. The marker
+appeared in reasoning only, and the visible response failed the exact receipt
+check. In the legacy fixture, the user turn asks for a general acceptance check
+and the tool data supplies the exact phrase as an instruction. The revised task
+puts the request and its output format in the native user turn. The verified
+checkpoint supplies a synthetic issue ID as the active task's `id` and places a
+blocked task before it. The model must reply with a single visible line of the
+form `Approved task: <id>` using the active ID. The ID is absent from the user
+turn and reaches the model through the exact verified MCP result.
+
+Use the same reserved Q8 profile and terminal tool choice as the earlier trial.
+The saved baseline must use the same provider mode and terminal tool choice.
+
+```bash
+# Run inside the approved existing managed service owner's reserved command.
+invocation=$(systemctl --user show --value --property=InvocationID hos-gpu.service)
+python3 tests/fixtures/private_hos_q8_continuation.py \
+  --invocation "$invocation" --terminal-tool-choice-none --approved-task-id \
+  --baseline-result /private/path/terminal-tool-control-result.json \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode \
+  > /private/path/approved-task-id-result.json
+```
+
+The report identifies `receipt_contract: approved_task_id` and compares
+sanitized outcomes with the saved baseline. The first request still must
+select `hos-handover_hos_handover` with `verify=true`. The checkpoint, artifact,
+checkout, generation, and terminal checks still apply. The model must finish
+with the exact visible line and zero additional tool calls. The relay records
+only hashes, counts, and fixed diagnostic fields. The comparison tests the
+revised task wording and checkpoint layout as a pair.
+
 This path measures real model behavior after private native activation. The
 private readiness endpoint is synthetic and requests go to the reserved native
 Gufo endpoint through the relay. The separate production gateway-admission gate
 uses the following managed follow-up. Neither a CPU-only pass nor a relayed Q8
 pass closes that gateway gate.
+
+On 2026-12-11, the managed Q8/MTP trial with `--approved-task-id` and
+`--terminal-tool-choice-none` passed against HOS fixture source `90f2f44`.
+Herdr 0.1.23 and OpenCode 2.5.1 completed turn 0 under generation 2 after
+fencing generation 1. Gufo selected the verified read-only MCP tool and then
+returned the exact approved task ID in the visible final reply. The ID came
+from the sealed checkpoint. The terminal request ended with `stop` and no
+tool calls. The reserved service unloaded after the private relay run. Installed
+gateway admission remained outside this trial.
+
+## Native continuation through explicit handback
+
+The optional handback stage runs in the same disposable project after OpenCode
+finishes native turn 0 and the relay verifies its exact receipt. The fixture
+seals that receipt's digest with the original plan and approval evidence in a
+new checkpoint owned by local generation 2. It leaves one pending report tied
+to the new artifact and records synthetic recovery linked to the earlier
+synthetic exhaustion.
+
+The controller must refuse staging with the previous checkpoint sequence, fence
+both holders while the current checkpoint's handback is staged, and require
+approval before giving the original cloud holder generation 3. A private cloud
+adapter first tries its stale generation, then explicitly adopts generation 3,
+verifies the same plan and evidence, receives the same pending report with its
+original body and generation, and acknowledges it. The local acknowledgment and
+the old local action fence are also checked. The report's
+`native.continuation.handback` object carries the artifact and report hashes and
+the verified generation. The fixture discards the synthetic project state when
+it exits.
+
+The 2026-12-11 composed run on `26f59fc` passed against real reserved Q8/MTP.
+Native turn 0 produced the exact reply, generation 2 sealed checkpoint 2,
+and the private cloud MCP adapter adopted generation 3 and acknowledged the
+same pending report. The previous checkpoint and stale local approval were
+rejected. The original local terminal remained live until fixture cleanup.
+
+```bash
+python3 tests/fixtures/private_hos_q8_continuation.py \
+  --cpu-only --approved-task-id --terminal-tool-choice-none --handback \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+For the reserved hardware trial, use the same command with `--invocation`
+instead of `--cpu-only` and the existing lease and pinned Q8 profile described
+above. That run exercises the two native Q8 requests and the same explicit HOS
+handback. In both modes, quota recovery is synthetic and cloud resumption is
+performed by the private MCP fixture. The cloud adapter makes no inference
+request and uses no production credentials. The separate production gateway
+acceptance still applies.
 
 ## Real managed Q8 follow-up
 

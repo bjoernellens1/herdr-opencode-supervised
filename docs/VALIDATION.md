@@ -101,3 +101,33 @@ Create 20+ bounded tasks (navigation, mechanical edits, test creation, simple bu
 - 2026-12-11 Q8/DFlash2 one-slot 512K staged OpenCode V2.5.1 compaction (`8ff7778`): Managed Gufo served successful fills at 110,879, 221,422 and 331,714 prompt tokens, then summarized the conversation at 443,275 tokens. The native checkpoint retained all five task facts, and the final reply recovered them exactly using the checkpoint. Minimum available RAM was 50.78 GiB. The earlier monolithic-input run peaked at 1,491 observed prompt tokens. MTP and sustained work remain separate gates.
 
 - 2026-12-11 Q8/DFlash2 two-slot native queue (`8ff7778`): At 256K with the managed service reserved by HOS, two 79,934-token requests made the slots busy. Gufo queued the third client's 45-token request. All three returned distinct exact markers in 57.255, 60.492 and 58.556 seconds respectively. The final processing and pending counters were both zero. Available RAM reached a minimum of 51.94 GiB. The probe connected directly to the reserved backend.
+
+- 2026-12-11 Q8/MTP two-slot 512K text queue. With 524,288 tokens configured per slot and caches disabled, two 79,934-token requests occupied both Gufo slots. The 45-token third request queued. All three returned distinct exact markers in 64.284, 68.582 and 66.263 seconds. Final processing and pending counters were zero. Minimum available RAM was 52.11 GiB against a 16 GiB floor. The reserved backend unloaded. A separate vision admission preview required 114 GiB available with the floor and refused to start at 107.0 GiB. The text run measured this queue load. Simultaneous near-limit prompts and sustained workloads still need qualification.
+
+## Managed GPU and supervisor release preflight
+
+PR #29 merged at `3391c82`, with the same source tree as tested head `b08532f`.
+Both exact-head GitHub checks and merged main CI passed. The local suite ran 638
+tests with the installed OpenCode V2.5.1 enabled for native fixtures.
+[Merged PR](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/29) · [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48830461151)
+
+The scored workload had the same acceptance, 10/12, on Q4/MTP, Q8/MTP and
+Q8/DFlash2. Respective times per accepted task were 136.26, 205.73 and 234.51 s.
+Q8/MTP passed the controlled 256K two-slot queue, one-slot vision and SSD restart
+checks. Both Q8 modes passed a managed 512K one-slot OpenCode compaction trial.
+The MTP run with explicit bare JSON compacted at 441,878 tokens, retained all five
+facts and passed the exact reply gate with 50.80 GiB minimum available RAM. Two
+earlier MTP replies failed the exact format gate. The managed 512K two-slot text
+queue passed on MTP. Sustained workloads and simultaneous near-limit prompts
+remain acceptance checks. [Matched workload results](bench/Q8_TASKS.md)
+
+The installer sealed a private rollback inventory of 38 regular files, three
+links and two absent paths. Each saved entry matched the installed runtime before
+activation. It installed `3391c82` during an idle window and kept the host profile
+byte-identical. The V2 config adds only the read-only local supervisor role to the
+seven existing roles. `hos doctor` passed. Verified 14 installed runtime scripts,
+six systemd unit or timer files, the wrapper and V2 config. The idle gateway was
+restarted on the new runtime and both model routes responded with the GPU and NPU
+services unloaded. Q4/MTP at 128K with one slot remains the installed baseline.
+Cloud productivity, native GPU/NPU overlap, and complete failover and handback
+remain open.

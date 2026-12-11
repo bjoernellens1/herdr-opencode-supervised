@@ -59,21 +59,31 @@ def save_checkpoint(root, terminal, env, controller, local_pin):
     return checkpoint, saved, artifacts
 
 
-def handback(root, _worker, env, native, controller, attempt):
+def handback(root, _worker, env, native, controller, attempt, *, continued_checkpoint=None):
     terminal = native("get", attempt["terminal"], "--json")
     core = native("server", "status", "--json")["core"]["id"]
     local_generation = str(attempt["generation"])
     next_generation = attempt["generation"] + 1
     local_pin = ("--holder", LOCAL, "--generation", local_generation)
     acknowledged, pending = "fixture-acknowledged", "fixture-pending"
+    if continued_checkpoint is None:
+        checkpoint, saved, artifacts = save_checkpoint(root, terminal, env, controller, local_pin)
+        pending_body = "Follow-up requires review."
+    else:
+        checkpoint, saved, artifacts, sealed_receipt_sha256 = continued_checkpoint
+        pending_body = f"Follow-up requires review of native continuation artifact {sealed_receipt_sha256}."
     controller("report", "--id", acknowledged, "--worker", "fixture-worker", "--text", "First check verified.")
-    controller("report", "--id", pending, "--worker", "fixture-worker", "--text", "Follow-up requires review.")
+    controller("report", "--id", pending, "--worker", "fixture-worker", "--text", pending_body)
     controller("ack", acknowledged, *local_pin)
-    checkpoint, saved, artifacts = save_checkpoint(root, terminal, env, controller, local_pin)
+    pending_before = controller("inbox", "--unacked")
+    fail_unless(len(pending_before) == 1 and (pending_before[0]["id"], pending_before[0]["body"],
+                                            pending_before[0]["generation"]) == (pending, pending_body, attempt["generation"]),
+                "the local generation did not leave the exact pending report")
     before = controller("handover-context", "--artifact-root", str(artifacts))
     fail_unless(before["handover"]["checkpoint"] == checkpoint
                 and before["verification"] == {"plan": {"status": "verified"},
-                                               "evidence": {"native-readiness": {"status": "verified"}}},
+                                               "evidence": {item["id"]: {"status": "verified"}
+                                                            for item in checkpoint["evidence"]}},
                 "the checkpoint or its pinned evidence did not verify")
 
     recovery = controller("signal", "--source", attempt["source"], "--kind", "quota_recovered",
@@ -82,23 +92,42 @@ def handback(root, _worker, env, native, controller, attempt):
               "--checkpoint-sequence", str(saved["sequence"]))
     stale_action = "fixture-old-cancel-approval"
     cancel = ("hos_cancel", {"action_id": stale_action, "spawn_action_id": "undelivered-spawn"})
-    controller("action-approve", stale_action, *local_pin, "--kind", "cancel", "--target",
-               f"terminal:{core}:{terminal['address']}", "--payload-sha256", "a" * 64)
+    action = (stale_action, *local_pin, "--kind", "cancel", "--target",
+              f"terminal:{core}:{terminal['address']}", "--payload-sha256", "a" * 64)
+    controller("action-approve", *action)
     local = {**env, "HOS_SUPERVISOR_PROJECT": PROJECT, "HOS_SUPERVISOR_ID": LOCAL,
              "HOS_SUPERVISOR_GEN": local_generation, "HOS_MCP_LOCAL_SUPERVISOR": "1",
              "HC_TERMINAL_ID": terminal["address"], "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"]}
     cloud = {**env, "HOS_SUPERVISOR_PROJECT": PROJECT, "HOS_SUPERVISOR_ID": CLOUD,
              "HOS_SUPERVISOR_GEN": "1", "HOS_HANDOVER_ARTIFACT_ROOT": str(artifacts)}
+    local_reader = {**local, "HOS_MCP_HANDOVER_ONLY": "1"}
+    read_checkpoint = ("hos_handover", {"verify": True})
+    if continued_checkpoint is not None:
+        fail_unless(body(rpc(local_reader, read_checkpoint)[0]) == before,
+                    "the active native local scope did not verify its updated checkpoint")
     stage = ("handback-stage", *common, "--holder", LOCAL, "--recovery-signal", str(recovery["id"]),
              "--pending", "preserve")
+    def check_local_fenced():
+        if continued_checkpoint is None:
+            fail_unless(fenced(rpc(local, cancel)[0]), "the old scoped adapter could still dispatch its approval")
+        else:
+            # This native model turn has only the verified read tool. Check its
+            # fence and the same generation's direct ledger reservation fence.
+            fail_unless(fenced(rpc(local_reader, read_checkpoint)[0]), "the retired native scope could still read")
+            controller("action-reserve", *action, expect=3)
+
     controller(*stage, expect=2)
+    if continued_checkpoint is not None:
+        previous_stage = list(stage)
+        previous_stage[previous_stage.index("--checkpoint-sequence") + 1] = str(saved["sequence"] - 1)
+        controller(*previous_stage, "--approve", expect=4)
     staged = controller(*stage, "--approve")
     fail_unless(staged["owner"]["state"] == "managed_handback_pending" and staged["owner"]["pending_holder"] == CLOUD,
                 "approved staging did not freeze ownership for the original cloud holder")
     controller("check", *local_pin, expect=3)
     controller("check", "--holder", CLOUD, "--generation", str(next_generation), expect=3)
-    fail_unless(fenced(rpc(local, cancel)[0]) and rpc(cloud, ("hos_claim", {}))[0]["isError"],
-                "an adapter bypassed the staged handback fence")
+    check_local_fenced()
+    fail_unless(rpc(cloud, ("hos_claim", {}))[0]["isError"], "the cloud adapter bypassed the staged handback fence")
     controller("handback-claim", *common, "--holder", "codex:other", "--approve", expect=3)
     controller("handback-claim", *common, "--holder", CLOUD, expect=2)
     claimed = controller("handback-claim", *common, "--holder", CLOUD, "--approve")
@@ -116,7 +145,8 @@ def handback(root, _worker, env, native, controller, attempt):
     received = body(context)
     fail_unless(received["handover"] == before["handover"] and received["verification"] == before["verification"]
                 and received["reports"] == before["reports"], "checkpoint or report metadata changed across claim")
-    fail_unless([row["id"] for row in body(unacked)] == [pending] and body(fresh_ack) == {"id": pending, "acked": True},
+    fail_unless(body(unacked) == pending_before and body(fresh_ack) == {"id": pending, "acked": True}
+                and controller("inbox", "--unacked") == [],
                 "the new cloud generation could not continue the unacknowledged report")
     after = {row["id"]: row for row in controller("inbox")}
     fail_unless((after[acknowledged]["acked_by"], after[acknowledged]["acked_generation"]) == (LOCAL, attempt["generation"])
@@ -124,14 +154,20 @@ def handback(root, _worker, env, native, controller, attempt):
                 "durable acknowledgments were not preserved across holders")
 
     controller("check", *local_pin, expect=3)
-    fail_unless(fenced(rpc(local, cancel)[0]) and controller("action-status", stale_action)["state"] == "approved",
-                "the old generation could still dispatch its approval")
+    check_local_fenced()
+    fail_unless(controller("action-status", stale_action)["state"] == "approved",
+                "the old generation's approval changed despite the fence")
     live = native("get", terminal["address"], "--json")
     fail_unless(live["state"] == "live" and all(live[key] == terminal[key] for key in ("address", "pid", "argv", "labels"))
                 and native("server", "status", "--json")["core"]["id"] == core,
                 "the still-live supervisor terminal changed during handback")
     return {"checkpoint_sequence": saved["sequence"], "checkpoint_revision": checkpoint["revision"],
-            "artifacts_verified": True, "recovery_signal": recovery["id"], "original_cloud_holder": CLOUD,
+            "artifacts_verified": True, "recovery_signal": recovery["id"], "recovery_source": "synthetic_private_signal",
+            "cloud_resume_mode": "private_mcp_fixture", "original_cloud_holder": CLOUD,
+            "pending_report_sha256": hashlib.sha256(pending_body.encode()).hexdigest(),
+            **({"native_continuation_artifact_sha256": sealed_receipt_sha256, "old_checkpoint_stage_refused": True,
+                "native_checkpoint_tool_fenced": True}
+               if continued_checkpoint is not None else {}),
             "claimed_generation": next_generation, "both_fenced_while_staged": True,
             "cloud_adapter_adopted_generation": True, "local_ack_preserved": True, "cloud_ack_committed": True,
             "stale_local_approval_fenced": True, "same_local_terminal_still_live": True}

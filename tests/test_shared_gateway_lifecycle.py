@@ -1,12 +1,15 @@
 """Concurrent CPU-only tests of production gateway request and lease ownership."""
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import queue
 import socket
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -84,6 +87,25 @@ def running_server(handler):
             thread.join(timeout=2)
 
 
+def reservation_command(root):
+    """A harmless foreground child records the actual inherited lock descriptors."""
+    script = """import json, os, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+inherited = []
+for fd in Path("/proc/self/fd").iterdir():
+    try:
+        target = Path(os.readlink(fd))
+    except FileNotFoundError:
+        continue
+    if target.parent == root and target.suffix == ".lock":
+        inherited.append(target.stem)
+(root / "child-locks.json").write_text(json.dumps(sorted(inherited)))
+"""
+    return ["--", sys.executable, "-B", "-c", script, str(root)]
+
+
 class LifecycleFixture:
     def __init__(self, stack, root):
         self.hos = gw.load_hos()
@@ -130,7 +152,8 @@ class LifecycleFixture:
 
     def stop(self, backend):
         self.service_actions.append(("stop", backend))
-        self.service_state = "inactive"
+        if backend == "gpu":
+            self.service_state = "inactive"
 
     def ready(self, backend, _model=None):
         if backend != "gpu":
@@ -361,3 +384,98 @@ class SharedLifecycle(unittest.TestCase):
             self.wait_for(lambda: fixture.lane.status()["active"] == 0, "new owner request did not finish")
             fixture.elapsed = 150.0
             self.assertTrue(fixture.lane.reap())
+
+    def test_experiment_waits_for_owner_and_admitted_stream_before_launch(self):
+        for exclusive in (False, True):
+            with self.subTest(exclusive=exclusive), self.fixture() as (fixture, stack), \
+                    ThreadPoolExecutor(max_workers=1) as worker, \
+                    contextlib.ExitStack() as owner, contextlib.ExitStack() as npu_owner:
+                hos = fixture.hos
+                hos.host_env = lambda: {"HOS_EXPERIMENT_DRAIN_SECS": "3"}
+                npu = type("IdleNpuGateway", (gw.Handler,), {"lane": gw.Lane(hos, "npu")})
+                hos.GATEWAY_PORTS["npu"] = stack.enter_context(running_server(npu)).server_port
+                hos.acquire(owner, ["gpu", "agent-gpu"])
+                hos.acquire(npu_owner, ["npu", "agent-npu"])
+                fixture.service_state = "active"
+                client = fixture.request(stack, "survivor")
+                survivor = fixture.scripts["survivor"]
+                self.assertTrue(survivor.received.wait(2))
+                survivor.feed("headers", event({"content": "admitted before reservation"}))
+                response = stack.enter_context(client.getresponse())
+                self.assertIn("content", self.read_frame(response)["choices"][0]["delta"])
+
+                saw_drain = threading.Event()
+                read_status = hos.gateway_passthrough
+
+                def observe_drain(backend, *args, **kwargs):
+                    count = read_status(backend, *args, **kwargs)
+                    if backend == "gpu" and count == 1:
+                        saw_drain.set()
+                    return count
+
+                hos.gateway_passthrough = observe_drain
+                command = reservation_command(hos.STATE)
+                result = worker.submit(hos.experiment, SimpleNamespace(command=command, exclusive=exclusive))
+                self.wait_for(lambda: hos.preempt_requested("gpu") and hos.lease_status("admission") == "held",
+                              "experiment did not reserve before waiting for the owner")
+                self.assertEqual(hos.preempt_requested("npu"), exclusive)
+                with fixture.request(stack, "probe").getresponse() as blocked:
+                    self.assertEqual((blocked.status, blocked.getheader("Retry-After")), (503, "30"))
+                    self.assertIn("reserved for an experiment", blocked.read().decode())
+                self.assertFalse(saw_drain.is_set())
+                owner.close()
+                self.assertTrue(saw_drain.wait(2))
+                self.assertEqual(fixture.service_actions, [])
+                self.assertFalse(result.done())
+                survivor.feed(b"data: [DONE]\n\n", "finish")
+                self.assertIn(b"[DONE]", response.read())
+                if exclusive:
+                    self.wait_for(lambda: fixture.service_actions == [("stop", "gpu")],
+                                  "exclusive experiment did not drain GPU before waiting for NPU")
+                    self.assertFalse(result.done())
+                    npu_owner.close()
+                self.assertEqual(result.result(timeout=4), 0)
+                if not exclusive:
+                    self.assertEqual(hos.lease_status("npu"), "held")
+                    self.assertEqual(hos.lease_status("agent-npu"), "held")
+                    npu_owner.close()
+
+                lanes = ["gpu", "npu"] if exclusive else ["gpu"]
+                locks = [name for lane in lanes for name in (lane, hos.experiment_lock(lane))]
+                self.assertEqual(fixture.service_actions, [("stop", lane) for lane in lanes])
+                self.assertEqual(fixture.receipts, [PROMPTS["survivor"]])
+                self.assertEqual(json.loads((hos.STATE / "child-locks.json").read_text()), sorted(locks))
+                for lock in (*locks, "admission", "agent-gpu", "npu", "agent-npu"):
+                    self.assertEqual(hos.lease_status(lock), "free", lock)
+
+    def test_experiment_prunes_stale_registry_and_fails_closed_when_status_unknown(self):
+        with self.fixture() as (fixture, _):
+            hos = fixture.hos
+            hos.STATE.mkdir(mode=0o700)
+            for name, start in (("current", hos.proc_start(os.getpid())), ("stale", "0")):
+                row = {"backend": "gpu", "pid": os.getpid(), "start": start, "name": name}
+                (hos.STATE / f"shared-{name}.json").write_text(json.dumps(row))
+            args = SimpleNamespace(command=reservation_command(hos.STATE), exclusive=False)
+
+            def verify_unloaded(backend):
+                if fixture.service_state == "active":
+                    raise RuntimeError(f"{backend} fixture is still listening")
+
+            fixture.service_state = "active"
+            with patch.object(fixture.lane, "status", return_value={"backend": "gpu", "passthrough_active": False}), \
+                    patch.object(hos, "assert_off", side_effect=verify_unloaded) as verify:
+                with self.assertRaisesRegex(RuntimeError, r"status unknown.*still registered on gpu \(current\)"):
+                    hos.experiment(args)
+                verify.assert_not_called()
+                self.assertFalse((hos.STATE / "shared-stale.json").exists())
+                self.assertEqual(hos.shared_names("gpu"), ["current"])
+                hos.shared_unregister("current")
+                with self.assertRaisesRegex(RuntimeError, "status unknown.*unload unverified"):
+                    hos.experiment(args)
+                self.assertEqual(fixture.service_actions, [])
+                self.assertFalse((hos.STATE / "child-locks.json").exists())
+                for lock in ("gpu", "experiment-gpu", "admission"):
+                    self.assertEqual(hos.lease_status(lock), "free")
+                fixture.service_state = "inactive"
+                self.assertEqual(hos.experiment(args), 0)
+                self.assertEqual(fixture.service_actions, [("stop", "gpu")])

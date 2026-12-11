@@ -22,6 +22,22 @@ matching labels, name, PID and working directory. Running a read-only status que
 same route returned the exact destination core ID. The JSON reports these results with the
 disposable core IDs. [Herdr qualified addressing](https://github.com/herdrdev/herdr-core/blob/master/docs/machines.md#what-runs-where)
 
-Authenticated Mac-to-Strix transport, remote lifecycle and reverse peer reporting need
-separate qualification. Managed HOS delegation additionally needs destination identity and
-authority checks for the selected core, terminal and checkout. [Herdr remote trust](https://github.com/herdrdev/herdr-core/blob/master/docs/security.md#remote-trust)
+A send to `peer/t1` was read back exactly once from the destination and never appeared
+in the source's `t1`. Before a remote child was launched, the destination's reverse
+lookup of the source's qualified `t1` was denied. The source terminal then ran
+`hc run --bg --on peer` from inside its native terminal. The launched child was
+`peer/t2` and saw its parent as `<source-core-id>/t1`. The child resolved that route
+to the source terminal and sent a single test result to it over the original pipe.
+The source read the result with Herdr's `peer/t2` sender tag. The destination's local
+`t1` kept the same identity and received no callback.
+
+The reverse path in hc 0.1.23 uses the parent inferred from the native caller's terminal
+and socket. When supplied, `--parent t1` resolves on the destination. The source grants
+the connected destination core access to the originating terminal for native callback
+operations as part of the forwarded launch. The callback travels over that connection
+and needs a reachable source core. [Implicit parent resolution](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/api/run.rs#L116-L124), [Native callback grant](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/remote/run.rs#L15-L36), [Callback authorization](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/remote.rs#L628-L667)
+
+Real Mac-to-Strix qualification still requires authorized access to the destination's
+native peer endpoint, compatible installed cores and the intended project checkout.
+Managed HOS delegation additionally needs independent identity and authority checks for
+the selected core, terminal and checkout. [Herdr remote trust](https://github.com/herdrdev/herdr-core/blob/master/docs/security.md#remote-trust)

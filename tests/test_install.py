@@ -61,7 +61,10 @@ class InstallRoundTrip(unittest.TestCase):
         repo = self.tmp / name
         for d in ("scripts", "systemd", "tests", "context"):
             (repo / d).mkdir(parents=True)
-        for n in "hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval".split():
+        scripts = ("hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash "
+                   "hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval "
+                   "hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution")
+        for n in scripts.split():
             (repo / "scripts" / n).write_text("#!/bin/sh\necho NEW\n")
         (repo / "scripts" / "opencode-wrapper.sh").write_text("#!/bin/sh\necho NEW\n")
         plugin = repo / "opencode-plugins/hos-strict-scoped-gpu"
@@ -355,10 +358,11 @@ cat <<'STATUS'"""))
         self.assertEqual((self.tmp / "lib" / "context" / "extensions.json").read_text(), '{"ext": "local"}')
         self.assertEqual((self.tmp / "lib" / "context" / "claude-mem.json").read_text(), '{"mem": "repo"}')
 
-    def test_quota_hook_is_added_reinstalled_and_rolled_back_from_sealed_snapshots(self):
+    def test_additive_commands_are_reinstalled_and_rolled_back_from_sealed_snapshots(self):
         repo = self.make_full_repo("quota-hook-repo")
         hook = self.tmp / "bin/hos-quota-hook"
         target = self.tmp / "lib/hos-quota-hook"
+        resume, resume_target = self.tmp / "bin/hos-cloud-resume", self.tmp / "lib/hos-cloud-resume"
         other = self.tmp / "bin/local-hook"
         other.write_text("unrelated fixture\n")
         before, installed = self.tmp / "before", self.tmp / "installed"
@@ -366,17 +370,23 @@ cat <<'STATUS'"""))
             result = self.run_cmd("backup", "--repo", str(repo), "--backup", str(backup))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"{kind}\tbin/hos-quota-hook\t{hook}", (backup / "manifest.txt").read_text())
+            self.assertIn(f"{kind}\tbin/hos-cloud-resume\t{resume}", (backup / "manifest.txt").read_text())
             result = self.run_cmd("activate", "--repo", str(repo), "--backup", str(backup))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(hook.readlink(), target)
+            self.assertEqual(resume.readlink(), resume_target)
         hook.unlink()
+        resume.unlink()
         result = self.run_cmd("rollback", "--backup", str(installed))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(hook.readlink(), target)
+        self.assertEqual(resume.readlink(), resume_target)
         result = self.run_cmd("rollback", "--backup", str(before))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(os.path.lexists(hook))
         self.assertFalse(target.exists())
+        self.assertFalse(os.path.lexists(resume))
+        self.assertFalse(resume_target.exists())
         self.assertEqual(other.read_text(), "unrelated fixture\n")
 
     def test_quota_hook_preserves_manually_installed_file_and_dangling_link(self):
@@ -436,6 +446,7 @@ cat <<'STATUS'"""))
         self.assertFalse((self.tmp / "lib" / "hos-context").exists())
         self.assertFalse(os.path.lexists(self.tmp / "bin" / "hos-context"))
         self.assertFalse(os.path.lexists(self.tmp / "bin" / "hos-quota-hook"))
+        self.assertFalse(os.path.lexists(self.tmp / "bin" / "hos-cloud-resume"))
         self.assertFalse((self.tmp / "lib" / "context" / "extensions.json").exists())
         self.assertFalse((self.tmp / "lib" / "context" / "claude-mem.json").exists())
         # additive files installed before the failure must be removed by the rollback

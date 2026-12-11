@@ -40,11 +40,16 @@ class InstallShTest(unittest.TestCase):
         # runtime scripts
         for name in ("hos", "hos-gateway", "hos-supervisor", "hos-activate", "hos-quota-hook", "gpu-server",
                      "npu-server", "hos-mirror", "hos-dash", "hos-mcp", "hos-acp",
-                     "hos-transcript-follow", "hos-context", "hos-context-eval"):
+                     "hos-transcript-follow", "hos-context", "hos-context-eval", "hos-cloud-resume",
+                     "hos-cloud-session-hook", "hos-handover-capture", "hos-plan-attribution"):
             self.assertTrue((home / LIB / name).is_file(), name)
         self.assertTrue(os.access(home / LIB / "hos", os.X_OK))
         self.assertEqual((home / ".local/bin/hos-activate").resolve(), home / LIB / "hos-activate")
         self.assertEqual((home / ".local/bin/hos-quota-hook").readlink(), home / LIB / "hos-quota-hook")
+        self.assertEqual((home / ".local/bin/hos-cloud-resume").readlink(), home / LIB / "hos-cloud-resume")
+        resume_help = subprocess.run([home / ".local/bin/hos-cloud-resume", "--help"], env=self.env,
+                                     capture_output=True, text=True, timeout=5, check=True)
+        self.assertIn("--expect-sequence", resume_help.stdout)
         plugin = home / LIB / "hos-strict-scoped-gpu/index.js"
         self.assertEqual(plugin.read_bytes(), (ROOT / "opencode-plugins/hos-strict-scoped-gpu/index.js").read_bytes())
         self.assertEqual(plugin.stat().st_mode & 0o777, 0o600)
@@ -83,6 +88,9 @@ class InstallShTest(unittest.TestCase):
         hook.unlink()
         hook.write_text("#!/bin/sh\n# manual quota hook\n")
         hook.chmod(0o751)
+        resume = home / ".local/bin/hos-cloud-resume"
+        resume.unlink()
+        resume.symlink_to("manual-resume-target")
         r = self.run_install()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((home / ".local" / "bin" / "opencode").read_text(), "#!/bin/sh\n# user shim\n")
@@ -94,6 +102,7 @@ class InstallShTest(unittest.TestCase):
         self.assertFalse(hook.is_symlink())
         self.assertEqual(hook.read_text(), "#!/bin/sh\n# manual quota hook\n")
         self.assertEqual(hook.stat().st_mode & 0o777, 0o751)
+        self.assertEqual(resume.readlink(), Path("manual-resume-target"))
         self.assertIn("preserved", r.stdout)
 
         hook.unlink()

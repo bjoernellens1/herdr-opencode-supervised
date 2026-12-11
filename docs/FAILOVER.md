@@ -420,10 +420,10 @@ matches it against the current checkpoint's active assignment, and verifies the
 canonical Git checkout, plan digest and existing transcript path. It returns
 session and checkout metadata from a read-only controller check.
 
-Run the explicit operator launcher from the reviewed checkout after the claim.
+Run the installed operator launcher after the claim.
 
 ```bash
-HOS_SUPERVISOR_AUTO_FAILOVER=1 ./scripts/hos-cloud-resume --project my-project \
+HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-cloud-resume --project my-project \
   --approve --attempt "$activation_id" --holder claude:main \
   --generation 3 --expect-sequence 4 --artifact-root "$HOS_HANDOVER_ARTIFACT_ROOT"
 ```

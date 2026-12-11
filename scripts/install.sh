@@ -12,13 +12,18 @@ mkdir -p "$lib" "$HOME/.local/bin" "$HOME/.config/hos" "$HOME/.config/systemd/us
 [[ ! -L "$lib/$strict_plugin" ]] || { echo "HOS strict plugin directory cannot be a symbolic link." >&2; exit 1; }
 [[ -d "$lib/$strict_plugin" ]] || install -d -m 700 "$lib/$strict_plugin"
 install -m 600 "opencode-plugins/$strict_plugin/index.js" "$lib/$strict_plugin/index.js"
-install -m 755 scripts/hos scripts/hos-supervisor scripts/hos-activate scripts/hos-quota-hook scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-gateway scripts/hos-mcp scripts/hos-acp scripts/hos-transcript-follow scripts/hos-context scripts/hos-context-eval "$lib/"
+install -m 755 scripts/hos scripts/hos-supervisor scripts/hos-activate scripts/hos-quota-hook \
+  scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-gateway scripts/hos-mcp \
+  scripts/hos-acp scripts/hos-transcript-follow scripts/hos-context scripts/hos-context-eval \
+  scripts/hos-cloud-resume scripts/hos-cloud-session-hook scripts/hos-handover-capture scripts/hos-plan-attribution "$lib/"
 ln -sfn "$lib/hos" "$HOME/.local/bin/hos"
 ln -sfn "$lib/hos-activate" "$HOME/.local/bin/hos-activate"
-quota_hook="$HOME/.local/bin/hos-quota-hook"
-if [[ ! -e "$quota_hook" && ! -L "$quota_hook" ]]; then
-  ln -sT "$lib/hos-quota-hook" "$quota_hook"
-fi
+for name in hos-quota-hook hos-cloud-resume; do
+  entry="$HOME/.local/bin/$name"
+  if [[ ! -e "$entry" && ! -L "$entry" ]]; then
+    ln -sT "$lib/$name" "$entry"
+  fi
+done
 install -d -m 700 "$lib/context"
 install -m 600 context/extensions.json context/claude-mem.json "$lib/context/"
 ln -sfn "$lib/hos-context" "$HOME/.local/bin/hos-context"

@@ -17,7 +17,10 @@ HOST_ENV="${HOS_HOST_ENV:-$HOME/.config/hos/host.env}"
 TEMPLATES_DIR="${HOS_HERDR_TEMPLATES_DIR:-$HOME/.config/herdr-core/templates}"
 CLAUDE_CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 AGENTS_DIR="${HOS_AGENTS_DIR:-$HOME/.agents}"
-SCRIPTS=(hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval)
+SCRIPTS=(hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp
+         hos-acp hos-transcript-follow hos-context hos-context-eval
+         hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution)
+PRESERVED_COMMANDS=(hos-quota-hook hos-cloud-resume)
 STRICT_PLUGIN=hos-strict-scoped-gpu
 
 die() {
@@ -104,7 +107,7 @@ targets() {
   printf 'lib/%s.js\t%s\n' "$STRICT_PLUGIN" "$LIB_DIR/$STRICT_PLUGIN/index.js"
   printf 'bin/hos\t%s\n' "$BIN_DIR/hos"
   printf 'bin/hos-activate\t%s\n' "$BIN_DIR/hos-activate"
-  printf 'bin/hos-quota-hook\t%s\n' "$BIN_DIR/hos-quota-hook"
+  for s in "${PRESERVED_COMMANDS[@]}"; do printf 'bin/%s\t%s\n' "$s" "$BIN_DIR/$s"; done
   printf 'bin/opencode\t%s\n' "$BIN_DIR/opencode"
   printf 'bin/hos-context\t%s\n' "$BIN_DIR/hos-context"
   printf 'bin/hos-context-eval\t%s\n' "$BIN_DIR/hos-context-eval"
@@ -365,9 +368,11 @@ do_activate() {
   install -m 600 "$repo/opencode-plugins/$STRICT_PLUGIN/index.js" "$LIB_DIR/$STRICT_PLUGIN/index.js"
   ln -sfn "$LIB_DIR/hos" "$BIN_DIR/hos"
   ln -sfn "$LIB_DIR/hos-activate" "$BIN_DIR/hos-activate"
-  if [[ ! -e "$BIN_DIR/hos-quota-hook" && ! -L "$BIN_DIR/hos-quota-hook" ]]; then
-    ln -sT "$LIB_DIR/hos-quota-hook" "$BIN_DIR/hos-quota-hook"
-  fi
+  for s in "${PRESERVED_COMMANDS[@]}"; do
+    if [[ ! -e "$BIN_DIR/$s" && ! -L "$BIN_DIR/$s" ]]; then
+      ln -sT "$LIB_DIR/$s" "$BIN_DIR/$s"
+    fi
+  done
   ln -sfn "$LIB_DIR/hos-context" "$BIN_DIR/hos-context"
   ln -sfn "$LIB_DIR/hos-context-eval" "$BIN_DIR/hos-context-eval"
   install -m 755 "$repo/scripts/opencode-wrapper.sh" "$BIN_DIR/opencode"

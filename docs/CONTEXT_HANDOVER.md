@@ -127,6 +127,43 @@ supervisor verified its artifact at the captured revision and reported it stale
 after the checkpoint advanced. Automatic session registration and live cloud
 handback remain separate checks.
 
+### Enroll one cloud session for an approved assignment
+
+An operator can enroll a pending Codex or Claude assignment from the active
+owner's reviewed checkpoint before launching the native session. The checkpoint
+must name the active task and pending assignment. The launcher supplies the
+canonical plan checkout, session worktree, and exact provider directory. Use the
+full Git revision and digest saved in that checkpoint.
+
+```sh
+scripts/hos-supervisor --project team-hos cloud-session-enroll \
+  --holder "$holder" --generation "$generation" --source "$provider" \
+  --expect-sequence "$sequence" --task approved-task-id --assignment "$assignment" \
+  --repo "$plan_checkout" --worktree "$session_worktree" \
+  --provider-root "$provider_directory" --approve
+```
+
+A trusted launcher passes the returned ID to `cloud-session-bind` along with
+the same holder, generation and provider, and supplies the native lifecycle
+event on standard input. The first bind requires a fresh root startup. The
+same session can supply a late transcript path when it closes. The controller
+rechecks the exact owner and checkpoint before committing the binding. This
+operation records the local enrollment receipt. The explicit capture command
+publishes transcript metadata, and the checkpoint save retains its separate
+approval. Production hooks and provider authentication still require live
+qualification.
+
+The private lifecycle fixture uses installed Codex and Claude Code with
+scripted loopback providers. Both pinned versions emitted root SessionStart
+and SessionEnd events, and HOS bound the exact native session and path for
+each. Both paths were present at startup. The late path is covered by the
+separate deterministic regression.
+
+```sh
+python3 -B tests/fixtures/private_cloud_session_lifecycle.py \
+  --codex /absolute/path/to/codex --claude /absolute/path/to/claude
+```
+
 ### Capture metadata from a registered Claude Code session
 
 Use the same trusted registration fields with `source: claude` and include

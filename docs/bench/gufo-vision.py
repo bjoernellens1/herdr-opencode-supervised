@@ -30,6 +30,13 @@ ROUTE = "/v1/chat/completions"
 WIRE_LIMIT = 256 << 10
 WORKING_WIRE_LIMIT = 768 << 10
 WORKING_TOKEN_RANGE = (95000, 110000)
+HIGH_CONTEXT = 524288
+WORKING_PROFILES = {
+    262144: {"cases": ("working_image_seed", "working_visual_recall"), "token_range": WORKING_TOKEN_RANGE,
+             "wire_limit": WORKING_WIRE_LIMIT, "generation_timeout": 85, "client_timeout": 105},
+    HIGH_CONTEXT: {"cases": ("working_image_seed", "working_high_visual_recall"), "token_range": (300000, 350000),
+                   "wire_limit": 2 << 20, "generation_timeout": 360, "client_timeout": 405},
+}
 PROJECTOR_SHA256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
 IMAGES = {
     "dashboard": ("6cc54d64c4ccd1966bc0162d94bce571e30b319e23244bce727f6c4fdfe458cf", (960, 540)),
@@ -67,6 +74,11 @@ WORKING_CASES = {
     "working_visual_recall": ((), "Use the two earlier images. Give the dashboard receipt as receipt and the plotted "
                               "Warm latency in integer milliseconds as warm_ms. Give the audit_batch value from "
                               "the archive as batch.", {"receipt": "HOS-VS-27", "warm_ms": 300, "batch": "cobalt-693"}),
+    "working_high_visual_recall": ((), "Use the two earlier images. Give the dashboard receipt as receipt and the "
+                                    "plotted Warm latency in integer milliseconds as warm_ms. Give the distinct "
+                                    "audit_region and archive_batch values from the archive.",
+                                   {"receipt": "HOS-VS-27", "warm_ms": 300,
+                                    "audit_region": "amber-472", "archive_batch": "indigo-825"}),
 }
 SAMPLING = {"reasoning_effort": "high", "temperature": 1.0, "top_p": 0.95, "top_k": 20,
             "max_completion_tokens": 2048, "stream": False, "response_format": {"type": "json_object"}}
@@ -94,6 +106,10 @@ def request(name, images, index):
     if name == "working_visual_recall":
         chunk = " note" * 50000
         prompt = "[archive]" + chunk + "\naudit_batch=cobalt-693\n" + chunk + "\n[/archive]\n" + prompt
+    elif name == "working_high_visual_recall":
+        chunk = " note" * 80000
+        prompt = ("[archive]" + chunk + "\naudit_region=amber-472\n" + chunk * 2
+                  + "\narchive_batch=indigo-825\n" + chunk + "\n[/archive]\n" + prompt)
     content = [{"type": "text", "text": prompt}, *(images[key] for key in image_names)] if image_names else prompt
     payload = {"model": MODEL, "messages": [{"role": "user", "content": content}], "seed": 41731 + index, **SAMPLING}
     if name == "working_image_seed":
@@ -152,10 +168,14 @@ def validate_props(props, context, slots, model_path):
         raise ValueError("running Gufo properties do not match the pinned Q8 vision candidate")
 
 
-def validate_launch(argv, speculative, projector):
+def validate_launch(argv, speculative, projector, *, caches_disabled=False):
     for flag, value in ((b"--speculative", speculative.encode()), (b"--mmproj", projector.encode())):
         if argv.count(flag) != 1 or argv[argv.index(flag) + 1:argv.index(flag) + 2] != [value]:
             raise ValueError("managed GPU command does not match the configured vision and speculation profile")
+    if caches_disabled and (argv.count(b"--cache-ram-bytes") != 1
+                            or argv[argv.index(b"--cache-ram-bytes") + 1:][:1] != [b"off"]
+                            or any(flag in argv for flag in (b"--cache-ram-reserve-bytes", b"--cache-disk", b"--cache-disk-bytes"))):
+        raise ValueError("512K working-context vision requires disabled RAM and SSD checkpoints")
 
 
 def verify_candidate(hos, args):
@@ -179,6 +199,10 @@ def verify_candidate(hos, args):
     if (hos.gpu_quantization(env), hos.gpu_context(env), hos.gpu_sessions(env), hos.gpu_speculative(env)) != (
             "q8", args.context, args.slots, args.speculative):
         raise ValueError("private HOS profile does not match the requested Q8 arm")
+    high = args.working_context and args.context == HIGH_CONTEXT
+    if high and (hos.gpu_cache_ram_gib(env) != 0 or hos.gpu_cache_disk_gib(env) != 0
+                 or hos.gpu_cache_ram_reserve_gib(env) is not None):
+        raise ValueError("512K working-context vision requires disabled RAM and SSD checkpoints")
     projector = hos.gpu_vision_projector(env)
     if projector is None or projector.stat().st_size != 902822144:
         raise ValueError("candidate needs the verified Qwen4 BF16 projector")
@@ -186,7 +210,7 @@ def verify_candidate(hos, args):
         if hashlib.file_digest(stream, "sha256").hexdigest() != PROJECTOR_SHA256:
             raise ValueError("candidate projector SHA-256 does not match the verified Qwen4 BF16 file")
     validate_launch((process / "cmdline").read_bytes().split(b"\0"), args.speculative,
-                    "/models/" + env["GUFO_MMPROJ_REL"])
+                    "/models/" + env["GUFO_MMPROJ_REL"], caches_disabled=high)
     ready, _ = hos.gufo_probe("/ready")
     status, data = hos.gufo_probe("/props")
     if ready != 200 or status != 200 or data is None:
@@ -347,7 +371,8 @@ class VisionChatRelay(BaseHTTPRequestHandler):
     def do_POST(self):
         turn, expected = self.server.evidence, self.server.expected
         context = self.server.count_context
-        limit = WORKING_WIRE_LIMIT if context is not None else WIRE_LIMIT
+        working = WORKING_PROFILES.get(context)
+        limit = working["wire_limit"] if working else WIRE_LIMIT
         turn["attempted_posts"] += 1
         if turn["attempted_posts"] != 1:
             turn["duplicate_request"] = True
@@ -370,7 +395,7 @@ class VisionChatRelay(BaseHTTPRequestHandler):
             turn["error"] = "request_scope_mismatch"
             return self.send_error(400)
         cap = expected["max_completion_tokens"]
-        turn.update(request_sha256=hashlib.sha256(raw).hexdigest(), completion_cap=cap)
+        turn.update(request_sha256=hashlib.sha256(raw).hexdigest(), request_body_bytes=length, completion_cap=cap)
         if context is not None:
             try:
                 count = WIRE.rendered_count(WIRE.post(self.server.upstream_port, WIRE.COUNT_ROUTE, raw, 10,
@@ -379,12 +404,14 @@ class VisionChatRelay(BaseHTTPRequestHandler):
                 turn.update(error=exc.outcome, count_http_status=exc.status)
                 return self.send_error(502)
             turn.update(count_http_status=200, counted_prompt_tokens=count, context_headroom_tokens=context - count)
-            if not WORKING_TOKEN_RANGE[0] <= count <= WORKING_TOKEN_RANGE[1] or context - count < cap:
+            low, high = working["token_range"]
+            if not low <= count <= high or context - count < cap:
                 turn["error"] = "working_context_out_of_range"
                 return self.send_error(400)
         turn["native_requests"] = 1
         try:
-            result = WIRE.post(self.server.upstream_port, ROUTE, raw, 85, max_request=limit)
+            timeout = working["generation_timeout"] if working else 85
+            result = WIRE.post(self.server.upstream_port, ROUTE, raw, timeout, max_request=limit)
         except WIRE.ProbeFailure as exc:
             turn.update(error=exc.outcome, http_status=exc.status)
             return self.send_error(502)
@@ -407,6 +434,8 @@ class VisionChatRelay(BaseHTTPRequestHandler):
 
 @contextmanager
 def vision_relay(port, expected, *, count_context=None):
+    if count_context is not None and count_context not in WORKING_PROFILES:
+        raise ValueError("unsupported counted vision context")
     with HTTPServer(("127.0.0.1", 0), VisionChatRelay) as server:
         server.upstream_port, server.expected = port, expected
         server.count_context = count_context
@@ -442,9 +471,10 @@ def opencode_receipt(raw, previous_session):
 
 
 class OpenCodeSession:
-    def __init__(self, path, root, port, context):
+    def __init__(self, path, root, port, context, *, working_context=False):
         self.path, self.root, self.port, self.session = path, root, port, None
         self.context = context
+        self.high_occupancy = working_context and context == HIGH_CONTEXT
         self.env = {"PATH": "/usr/bin:/bin", "TERM": "dumb", "LANG": "C.UTF-8", "HOME": str(root / "home")}
         for name in ("CONFIG_HOME", "CACHE_HOME", "DATA_HOME", "STATE_HOME", "RUNTIME_DIR"):
             self.env["XDG_" + name] = str(root / name.lower())
@@ -460,6 +490,7 @@ class OpenCodeSession:
             return self.request_relayed(payload, relay)
 
     def request_relayed(self, payload, relay):
+        counted = WORKING_PROFILES.get(relay.count_context)
         model = {"modelID": MODEL, "name": "Private HOS vision qualification",
                  "capabilities": {"input": ["text", "image"], "output": ["text"], "tools": False},
                  "limit": {"context": self.context, "output": payload["max_completion_tokens"]},
@@ -467,14 +498,23 @@ class OpenCodeSession:
                      "reasoning_effort", "temperature", "top_p", "top_k", "seed", "response_format", "reasoning_budget_tokens")
                           if key in payload}}
         model["body"]["stream_options"] = {"include_usage": True}
+        settings = {"baseURL": f"http://127.0.0.1:{relay.server_port}/v1", "apiKey": "local-unused"}
+        if relay.count_context == HIGH_CONTEXT:
+            # The relay validates the complete stream before returning headers.
+            settings["headerTimeout"] = (counted["client_timeout"] - 15) * 1000
         config = {"model": "hos-gpu/worker", "small_model": "hos-gpu/worker", "default_agent": "vision-check",
                   "providers": {"hos-gpu": {"name": "Private HOS Gufo", "package": "@opencode/ai/providers/openai-compatible",
-                                           "settings": {"baseURL": f"http://127.0.0.1:{relay.server_port}/v1", "apiKey": "local-unused"},
+                                           "settings": settings,
                                            "models": {"worker": model}}},
                   "agents": {"vision-check": {"mode": "primary", "steps": 2,
                                               "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}},
                   "policies": [{"action": "provider.use", "resource": "*", "effect": "deny"},
                                {"action": "provider.use", "resource": "hos-gpu", "effect": "allow"}]}
+        if self.high_occupancy:
+            # Use the managed 512K compaction settings for the private session.
+            # The generic standalone defaults requested a summary at ~322K.
+            model["limit"]["input"] = self.context - payload["max_completion_tokens"]
+            config["compaction"] = {"auto": True, "background": False, "buffer": "15%", "keep": {"tokens": 32000}}
         argv = [str(self.path), "run", "--standalone", "--format", "json", "--title", "HOS Vision Qualification"]
         if self.session is not None:
             argv += ["--session", self.session]
@@ -491,11 +531,10 @@ class OpenCodeSession:
         else:
             prompt = content
         argv += ["--"]
-        counted = relay.count_context is not None
         if not counted:
             argv.append(prompt)
         result = subprocess.run(argv, input=prompt.encode() if counted else None, cwd=self.root,
-                                timeout=105 if counted else 95, capture_output=True,
+                                timeout=counted["client_timeout"] if counted else 95, capture_output=True,
                                 env={**self.env, "OPENCODE_CONFIG_CONTENT": json.dumps(config)})
         if relay.evidence["duplicate_request"] or relay.evidence["error"] or relay.evidence["native_requests"] != 1:
             return None, None
@@ -522,7 +561,7 @@ def working_slot_counts(hos):
 
 
 def run(hos, args, images, floor, opencode=None):
-    working = getattr(args, "working_context", False)
+    working = WORKING_PROFILES[args.context] if getattr(args, "working_context", False) else None
     readings = [hos.mem_available_gib()]
     done = threading.Event()
     sample_failed = threading.Event()
@@ -548,7 +587,7 @@ def run(hos, args, images, floor, opencode=None):
         try:
             if opencode is None:
                 status, reply = post(payload)
-            elif name == "working_visual_recall":
+            elif working and name == working["cases"][-1]:
                 status, reply = opencode.reply(payload, count_prompt=True)
             else:
                 status, reply = opencode.reply(payload)
@@ -586,7 +625,7 @@ def run(hos, args, images, floor, opencode=None):
                 initial_slots = working_slot_counts(hos)
                 if any(initial_slots.values()):
                     raise ValueError("working-context arm requires an idle backend")
-            names = WORKING_CASES if working else [name for pair in SUSTAINED_PAIRS for name in pair]
+            names = working["cases"] if working else [name for pair in SUSTAINED_PAIRS for name in pair]
             history = []
             for index, name in enumerate(names):
                 result = attempt(name, index, history)
@@ -614,14 +653,14 @@ def run(hos, args, images, floor, opencode=None):
     readings.append(hos.mem_available_gib())
     if hos.gufo_service_epoch() != ("active", args.invocation):
         raise RuntimeError("managed GPU service changed during the fixture")
-    expected_turns = len(WORKING_CASES) if working else len(SUSTAINED_PAIRS) * 2 if sustained else args.rounds * 5
+    expected_turns = len(working["cases"]) if working else len(SUSTAINED_PAIRS) * 2 if sustained else args.rounds * 5
     passed = len(results) == expected_turns and not sample_failed.is_set() and min(readings) >= floor and all(
         result["error"] is None and result["earned"] == result["possible"] for result in results)
     working_receipt = {}
     if working:
         passed = passed and not any(final_slots.values())
         working_receipt = {"working_context": True, "initial_slots": initial_slots, "final_slots": final_slots,
-                           "count_target_tokens": WORKING_TOKEN_RANGE}
+                           "count_target_tokens": working["token_range"]}
     return {"executed": True, "passed": passed, "invocation": args.invocation, "context": args.context,
             "slots": args.slots, "speculative": args.speculative, "minimum_host_mem_available_gib": min(readings),
             "memory_floor_gib": floor, "memory_sampling_failed": sample_failed.is_set(), "memory_samples": len(readings),
@@ -640,7 +679,8 @@ def main(argv=None):
     parser.add_argument("--rounds", type=int, choices=range(1, 5))
     sessions = parser.add_mutually_exclusive_group()
     sessions.add_argument("--sustained", action="store_true", help="run three image and text pairs in one session")
-    sessions.add_argument("--working-context", action="store_true", help="one counted 100K visual continuation at 256K MTP")
+    sessions.add_argument("--working-context", action="store_true",
+                          help="one counted visual continuation at 95–110K (256K MTP) or 300–350K (512K MTP)")
     parser.add_argument("--opencode", type=Path, help="absolute OpenCode V2 executable for a session workload")
     parser.add_argument("--reasoning-budget-tokens", type=int, help="cap reasoning in the selected session benchmark")
     args = parser.parse_args(argv)
@@ -654,9 +694,8 @@ def main(argv=None):
         parser.error("session workloads run once")
     if args.opencode is not None and (not args.live or not session_mode or not args.opencode.is_absolute()):
         parser.error("--opencode requires --live, a session workload and an absolute executable path")
-    if args.working_context and ((args.context, args.slots, args.speculative) != (262144, 1, "mtp")
-                                 or (args.live and args.opencode is None)):
-        parser.error("--working-context requires 256K one-slot MTP and uses OpenCode for live execution")
+    if args.working_context and ((args.slots, args.speculative) != (1, "mtp") or (args.live and args.opencode is None)):
+        parser.error("--working-context requires one-slot MTP and uses OpenCode for live execution")
     args.rounds = args.rounds or 2
     images = load_images()
     if args.live:
@@ -666,15 +705,17 @@ def main(argv=None):
             result = run(hos, args, images, floor)
         else:
             with tempfile.TemporaryDirectory(prefix="hos-vision-opencode-") as temp:
-                result = run(hos, args, images, floor, OpenCodeSession(args.opencode, Path(temp), GUFO[1], args.context))
+                session = OpenCodeSession(args.opencode, Path(temp), GUFO[1], args.context,
+                                          working_context=args.working_context)
+                result = run(hos, args, images, floor, session)
     else:
         selected = WORKING_CASES if args.working_context else CASES | FOLLOWUPS
         names = [name for pair in SUSTAINED_PAIRS for name in pair] if args.sustained else (
-            WORKING_CASES if args.working_context else CASES)
+            WORKING_PROFILES[args.context]["cases"] if args.working_context else CASES)
         cases = {name: selected[name][2] for name in names}
         result = {"executed": False, "sustained": args.sustained, "cases": cases}
         if args.working_context:
-            result.update(working_context=True, count_target_tokens=WORKING_TOKEN_RANGE)
+            result.update(working_context=True, count_target_tokens=WORKING_PROFILES[args.context]["token_range"])
     sampling = {**SAMPLING, "stream": args.opencode is not None}
     if args.working_context:
         sampling["image_seed_reasoning_effort"] = "none"

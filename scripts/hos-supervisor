@@ -2246,7 +2246,7 @@ def main(argv=None):
             s.add_argument("--enrollment", required=True, help="receipt supplied by the approved launcher")
     for command, purpose, sources in (
         ("cloud-session-resume-check", "verify the original native session of an approved quota handback", ("codex", "claude")),
-        ("cloud-session-resume-attest", "match a Claude resume hook on stdin to the approved quota handback", ("claude",)),
+        ("cloud-session-resume-attest", "match a native resume hook on stdin to the approved quota handback", ("codex", "claude")),
     ):
         s = sub.add_parser(command, help=purpose)
         s.add_argument("--holder", required=True)

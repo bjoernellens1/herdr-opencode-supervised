@@ -459,6 +459,28 @@ launcher. It also checks that preclaim, stale-attempt and noncanonical-root
 requests stop before the provider, and that the approved launch cleans up its
 private directory.
 
+For an explicitly approved Codex resume, use a fresh private launch directory
+and create a mode-0600 manifest from the Codex preflight metadata. Drop
+`original_generation` and add the absolute `state_dir` and a fresh 32-character
+hexadecimal `nonce`. `./scripts/hos-cloud-session-hook --resume-manifest PATH
+--codex-resume-settings` emits the fixed native resume hook override. Review
+that fixed command in Codex and pass the launch manifest through
+`HOS_CODEX_RESUME_MANIFEST`. Give the scoped MCP server the same launch path
+and nonce plus the approved project, holder, generation and state directory.
+The checkpoint and inbox tools advertise read-only behavior. Review and approve
+acknowledgment separately as a write.
+
+```bash
+python3 -B tests/fixtures/private_codex_attested_resume.py \
+  --codex /absolute/path/to/codex
+```
+
+The private native fixture runs Codex 0.177.1 with a trusted fixture hook and a
+scripted provider. A different existing thread reaches the provider and all
+three HOS tools refuse it. The approved thread keeps its original rollout,
+receives a nonce-bound attestation, verifies the checkpoint and pending report,
+and acknowledges that exact report after the separately scoped tool approval.
+
 Run the matching test with a worker still active in a separate linked worktree.
 
 ```bash

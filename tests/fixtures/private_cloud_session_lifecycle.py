@@ -171,6 +171,18 @@ def enroll(repo, worker, revision, source, transcript_root, adapter):
     return enrolled
 
 
+def verify_durable_path(source, transcript_root, receipt, session):
+    native_path, = transcript_root.rglob(f"*{session}.jsonl")
+    with closing(sqlite3.connect(ROOT / "supervisor" / "supervisor.db")) as db:
+        actual = db.execute("SELECT id, holder, generation, sequence, session, transcript "
+                            "FROM cloud_session_enrollments WHERE project=?",
+                            ("native-" + source,)).fetchone()
+    require(native_path.is_file() and actual == (receipt["id"], source, receipt["generation"], receipt["sequence"],
+                                                  session, str(native_path.relative_to(transcript_root))),
+            f"{source} durable enrollment does not match the receipt and native session path")
+    return native_path
+
+
 def verify(source, worker, transcript_root, receipt, session):
     hook_log = ROOT / f"{source}.hooks"
     events = [json.loads(line) for line in hook_log.read_text().splitlines()] if hook_log.is_file() else []
@@ -183,19 +195,12 @@ def verify(source, worker, transcript_root, receipt, session):
             f"{source} rejected or misattributed native root metadata: "
             + repr([(row["hook_event_name"], row["bind_code"], row["source"], row["transcript_path"] is None)
                     for row in events]))
-    native_path, = transcript_root.rglob(f"*{session}.jsonl")
-    require(native_path.is_file() and end["transcript_path"] == str(native_path)
+    native_path = verify_durable_path(source, transcript_root, receipt, session)
+    require(end["transcript_path"] == str(native_path)
             and start["transcript_path"] in (None, str(native_path))
             and start["result"]["path_bound"] == (start["transcript_path"] is not None)
             and end["result"]["path_bound"],
             f"{source} hook path does not match the independently observed native file location")
-    with closing(sqlite3.connect(ROOT / "supervisor" / "supervisor.db")) as db:
-        actual = db.execute("SELECT id, holder, generation, sequence, session, transcript "
-                            "FROM cloud_session_enrollments WHERE project=?",
-                            ("native-" + source,)).fetchone()
-    require(actual == (receipt["id"], source, receipt["generation"], receipt["sequence"],
-                       session, str(native_path.relative_to(transcript_root))),
-            f"{source} durable enrollment does not match the receipt and native session path")
     return {"startup_path_present": start["transcript_path"] is not None, "path_bound_at_start": start["result"]["path_bound"],
             "end_reason": end["reason"], "durable_path_matches": True, "events": list(EVENTS)}
 
@@ -228,7 +233,7 @@ def publish_metadata(source, enrollment, session, adapter):
     return result
 
 
-def probe(outside_netns, publish, adapter):
+def probe(outside_netns, publish, adapter, claude_per_launch=False):
     require_private_runtime(outside_netns)
     home = Path.home()
     home.mkdir()
@@ -278,19 +283,47 @@ stream_max_retries = 0
     claude = home / ".claude"
     transcript_root = claude / "projects" / "-scratch-worker"
     receipt = enroll(repo, worker, revision, "claude", transcript_root, adapter)
-    (claude / "settings.json").write_text(json.dumps(hook_settings("claude", adapter)))
+    approved_before = command(*supervisor_args("claude", "handover-read"))
+    settings_file = claude / "settings.json"
     session = str(uuid.uuid4())
-    with provider(FixtureMessages) as api:
+    if claude_per_launch:
+        manifest = ROOT / "manifests" / "claude.json"
+        flags = ("--settings", command(sys.executable, "-I", "-B", "/hos/scripts/hos-cloud-session-hook",
+                                       "--manifest", manifest, "--claude-settings", cwd=worker))
+    else:
+        settings_file.write_text(json.dumps(hook_settings("claude", adapter)))
+        flags = ()
+
+    class EnrolledMessages(FixtureMessages):
+        def do_POST(self):
+            with closing(sqlite3.connect(ROOT / "supervisor" / "supervisor.db")) as db:
+                row = db.execute("SELECT id, session FROM cloud_session_enrollments WHERE project=?",
+                                 ("native-claude",)).fetchone()
+            if row != (receipt["id"], session):
+                return self.send_error(409, "native startup enrollment was not bound before the model request")
+            return super().do_POST()
+
+    with provider(EnrolledMessages if claude_per_launch else FixtureMessages) as api:
         env = {**os.environ, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{api.server_port}",
                "ANTHROPIC_API_KEY": "synthetic-private-fixture-key", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
         response = json.loads(command("/claude", "-p", "--model", CLAUDE_MODEL, "--session-id", session,
                                       "--output-format", "json", "--tools", "", "--strict-mcp-config", "--mcp-config",
-                                      '{"mcpServers":{}}', "--setting-sources", "user", CLAUDE_PROMPT, cwd=worker, env=env))
+                                      '{"mcpServers":{}}', "--setting-sources", "user", *flags, CLAUDE_PROMPT, cwd=worker, env=env))
         require(api.requests == 1 and response.get("result") == CLAUDE_ANSWER and response.get("session_id") == session,
                 "Claude did not complete the exact scripted turn")
-    claude_result = verify("claude", worker, transcript_root, receipt, session)
+    if claude_per_launch:
+        verify_durable_path("claude", transcript_root, receipt, session)
+        require(not settings_file.exists() and not (worker / ".claude").exists()
+                and command(*supervisor_args("claude", "handover-read")) == approved_before,
+                "per-launch Claude hook wrote settings or changed the approved checkpoint")
+        claude_result = {"bound_before_provider_turn": True, "durable_path_matches": True,
+                         "launch_settings_only": True}
+    else:
+        claude_result = verify("claude", worker, transcript_root, receipt, session)
     if publish or adapter:
         claude_result.update(publish_metadata("claude", receipt, session, adapter))
+        if claude_per_launch:
+            claude_result.pop("hook_output_empty", None)
     print(json.dumps({codex_version: codex_result, claude_version: claude_result}, indent=2))
 
 
@@ -300,13 +333,16 @@ def main():
     parser.add_argument("--claude", type=Path)
     parser.add_argument("--publish-metadata", action="store_true", help="also capture the synthetic native logs")
     parser.add_argument("--adapter", action="store_true", help="run the owner-scoped adapter at native start and close")
+    parser.add_argument("--claude-per-launch", action="store_true", help="pass the adapter settings only to this Claude launch")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--hook", choices=("codex", "claude"), help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.claude_per_launch and not args.adapter:
+        parser.error("--claude-per-launch requires --adapter")
     if args.hook:
         return native_hook(args.hook, args.adapter)
     if args.outside_netns:
-        probe(args.outside_netns, args.publish_metadata, args.adapter)
+        probe(args.outside_netns, args.publish_metadata, args.adapter, args.claude_per_launch)
         return 0
     if any(path is None or not path.is_absolute() for path in (args.codex, args.claude)):
         parser.error("provide absolute paths to both pinned binaries")
@@ -345,6 +381,8 @@ def main():
             adapter = FIXTURE.parents[2] / "scripts" / "hos-cloud-session-hook"
             command_line[1:1] = ("--ro-bind", str(adapter), "/hos/scripts/hos-cloud-session-hook")
             command_line.append("--adapter")
+        if args.claude_per_launch:
+            command_line.append("--claude-per-launch")
         return subprocess.run(command_line, timeout=75).returncode
 
 

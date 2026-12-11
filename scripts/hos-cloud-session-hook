@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shlex
 import stat
 import subprocess
 import sys
@@ -194,13 +195,27 @@ def handle(manifest, event, deadline):
     return 0
 
 
+def claude_settings(manifest_path, manifest):
+    if manifest["provider"] != "claude" or Path.cwd() != manifest["worktree"]:
+        raise ValueError("settings require the enrolled Claude worktree")
+    command = shlex.join((sys.executable, "-I", "-B", str(HERE / "hos-cloud-session-hook"),
+                          "--manifest", manifest_path))
+    hook = {"type": "command", "command": command, "timeout": 3}
+    return {"hooks": {"SessionStart": [{"matcher": "startup", "hooks": [hook]}],
+                      "SessionEnd": [{"hooks": [hook]}]}}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--manifest", required=True, help="absolute owner-only enrollment manifest")
+    parser.add_argument("--claude-settings", action="store_true", help="emit inline settings for one Claude Code launch")
     args = parser.parse_args(argv)
     deadline = time.monotonic() + HOOK_SECONDS
     try:
         manifest = load_manifest(args.manifest)
+        if args.claude_settings:
+            print(json.dumps(claude_settings(args.manifest, manifest)))
+            return 0
         raw = sys.stdin.buffer.read(EVENT_BYTES + 1)
         if len(raw) > EVENT_BYTES:
             return 1

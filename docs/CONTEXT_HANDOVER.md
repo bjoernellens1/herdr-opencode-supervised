@@ -211,9 +211,33 @@ in the approved evidence directory. Review a proposal from that receipt
 before saving a checkpoint. The example leaves capture off. Keep the hook
 configuration scoped to that launch and worktree.
 
+For one Claude Code launch, generate the hook settings from the approved
+manifest while in the enrolled worktree. Pass the JSON to Claude Code's
+session-scoped settings flag. The command writes no settings files.
+[Claude Code per-session settings](https://code.claude.com/docs/en/settings#change-a-setting-for-one-session)
+
+```bash
+settings=$(python3 -I -B /absolute/path/to/hos/scripts/hos-cloud-session-hook \
+  --manifest /absolute/path/to/private-enrollment.json --claude-settings) &&
+  claude --settings "$settings"
+```
+
+In the private `--adapter --claude-per-launch` fixture, Claude Code 2.1.345
+bound the enrolled session before sending its scripted provider request.
+The close hook published the exact metadata receipt and left the approved
+checkpoint intact. No user or project settings files were created.
+
 Both pinned native CLIs passed the private `--adapter` lifecycle fixture.
 It verified empty hook output, an exact private receipt, and an unchanged
 approved checkpoint with a scripted loopback provider.
+
+Codex 0.177.1 also discovered per-launch SessionStart and SessionEnd hooks
+supplied as config overrides in a private loopback run. It listed both under
+the session-flags source with untrusted status, completed the scripted
+provider turn, and skipped both hooks. Existing private user settings and
+hooks stayed byte-identical. An enrolled Codex launch needs native review
+of the exact hook definitions before using those hooks.
+[Codex hook review and trust](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks)
 
 ### Capture metadata from a registered Claude Code session
 

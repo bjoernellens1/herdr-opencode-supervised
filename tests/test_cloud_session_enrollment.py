@@ -3,6 +3,7 @@ import io
 import json
 import os
 import runpy
+import shlex
 import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -515,6 +516,42 @@ class CloudSessionEnrollment(SupBase):
         alias.symlink_to(manifest.parent, target_is_directory=True)
         self.adapter(alias / manifest.name, expect=1)
         self.assertEqual(self.enroll(), receipt)
+
+    def test_claude_inline_settings_are_read_only_scoped_and_invoke_the_adapter(self):
+        self.initialize("claude")
+        receipt = self.enroll("claude")
+        manifest = self.hook_manifest(receipt, "claude")
+        named = manifest.rename(manifest.with_name("Claude owner '$settings'.json"))
+        adapter = SUP.with_name("hos-cloud-session-hook")
+
+        def settings(path, cwd, expect=0):
+            result = subprocess.run([str(adapter), "--manifest", str(path), "--claude-settings"], cwd=cwd,
+                                    input="settings mode does not read hook input", env=self.env, text=True,
+                                    capture_output=True, timeout=5)
+            self.assertEqual((result.returncode, result.stderr), (expect, ""))
+            if expect:
+                self.assertEqual(result.stdout, "")
+                return None
+            return json.loads(result.stdout)
+
+        config = settings(named, self.worktree)
+        settings(named, self.repo, expect=1)
+        settings(self.hook_manifest(receipt, "codex"), self.worktree, expect=1)
+        self.assertEqual(self.enroll("claude"), receipt)
+        self.assertEqual(set(config), {"hooks"})
+        self.assertEqual(set(config["hooks"]), {"SessionStart", "SessionEnd"})
+        start, = config["hooks"]["SessionStart"]
+        end, = config["hooks"]["SessionEnd"]
+        self.assertEqual(start["matcher"], "startup")
+        self.assertEqual(start["hooks"], end["hooks"])
+        command, = start["hooks"]
+        argv = shlex.split(command["command"])
+        self.assertEqual(argv[1:], ["-I", "-B", str(adapter), "--manifest", str(named)])
+        self.assertEqual((command["type"], command["timeout"]), ("command", 3))
+        result = subprocess.run(command["command"], shell=True, cwd=self.worktree, input=self.hook(), env=self.env,
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual(self.enroll("claude")["session"], self.session)
 
     def test_adapter_only_publishes_manifest_authorized_verified_close(self):
         receipt, native = self.native_capture_fixture("claude")

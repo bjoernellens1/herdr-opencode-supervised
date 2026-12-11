@@ -88,6 +88,7 @@ class Agent(unittest.TestCase):
                  patch.object(hos, "host_env", return_value={"HOS_GPU_QUANTIZATION": "q8"}), \
                  patch.object(hos, "git", return_value=self.tmp.name), \
                  patch.object(hos.sys.stdout, "isatty", return_value=True) as synthetic_status, \
+                 patch.object(hos, "verify_scoped_opencode") as preflight, \
                  patch.object(hos.sp, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(attempt))) as controller:
                 seen = self.run_agent(role="local-supervisor", name=name, backend=backend)
             synthetic_status.assert_not_called()
@@ -99,6 +100,8 @@ class Agent(unittest.TestCase):
             cfg = json.loads(launch_env["OPENCODE_CONFIG_CONTENT"])
             self.assertEqual(cfg["default_agent"], "hos-local-supervisor")
             self.assertEqual(cfg["agents"]["hos-local-supervisor"]["steps"], 300)
+            preflight.assert_called_once()
+            self.assertEqual(set(cfg["mcp"]["servers"]), {"hos-handover"})
             if backend == "gpu":
                 model = cfg["providers"]["hos-gpu"]["models"]["worker"]
                 self.assertEqual(model["body"]["reasoning_effort"], "xhigh")

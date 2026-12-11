@@ -66,7 +66,10 @@ class ScopedSupervisorOverlay(SupBase):
             data = [{"type": "document", "path": "user.json", "info": {"mcp": {"servers": servers}}},
                     {"type": "document", "info": overlay}]
         elif kind == "agents":
-            self.assertEqual(set(overlay["mcp"]["servers"]), {"unrelated", "hos-scope"})
+            expected_servers = {"unrelated", "hos-handover"}
+            if "HOS_MCP_DELEGATION_WORKTREE" in self.env:
+                expected_servers.add("hos-scope")
+            self.assertEqual(set(overlay["mcp"]["servers"]), expected_servers)
             self.assertTrue(all(server["disabled"] for server in overlay["mcp"]["servers"].values()))
             self.assertEqual(overlay["policies"][-2:], [
                 {"action": action, "resource": "*", "effect": "deny"} for action in ("mcp.use", "plugin.use")
@@ -104,10 +107,12 @@ class ScopedSupervisorOverlay(SupBase):
         self.assertEqual(env["HOS_MCP_DELEGATION_WORKTREE"], str(self.worker))
         config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
         server = {"type": "local", "command": [sys.executable, str(SCRIPTS / "hos-mcp")], "codemode": False}
-        self.assertEqual(config["mcp"], {"servers": {"hos-scope": server}})
+        self.assertEqual(set(config["mcp"]["servers"]), {"hos-handover", "hos-scope"})
+        self.assertEqual(config["mcp"]["servers"]["hos-scope"], server)
         rules = config["agents"]["hos-local-supervisor"]["permissions"]
         initial = hos.load_base_agent("local-supervisor")["permissions"]
-        actions = tuple(f"hos-scope_{tool}" for tool in ("hos_spawn", "hos_send", "hos_cancel", "hos_rebind"))
+        actions = ("hos-handover_hos_handover", *(f"hos-scope_{tool}"
+                    for tool in ("hos_spawn", "hos_send", "hos_cancel", "hos_rebind")))
         self.assertEqual(rules, initial + [dict(action=action, effect="allow", resource="*") for action in actions])
 
         messages = [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -119,14 +124,15 @@ class ScopedSupervisorOverlay(SupBase):
         self.assertTrue(blocked["isError"])
         self.assertIn("FENCED", blocked["content"][0]["text"])
 
-    def test_default_role_has_no_mcp_registration_or_preflight(self):
+    def test_default_local_role_preflights_only_read_only_handover(self):
         self.env.pop("HOS_MCP_DELEGATION_WORKTREE")
         self.assertEqual(self.run_agent(), 0)
-        self.assertEqual(self.preflights, [])
+        self.assertEqual(self.preflights, ["config", "agents"])
         config = json.loads(self.child_envs[0]["OPENCODE_CONFIG_CONTENT"])
-        self.assertNotIn("mcp", config)
+        self.assertEqual(set(config["mcp"]["servers"]), {"hos-handover"})
         self.assertEqual(config["agents"]["hos-local-supervisor"]["permissions"],
-                         hos.load_base_agent("local-supervisor")["permissions"])
+                         hos.load_base_agent("local-supervisor")["permissions"] + [
+                             {"action": "hos-handover_hos_handover", "effect": "allow", "resource": "*"}])
 
     def test_invalid_or_unregistered_worktrees_refuse_launch(self):
         outside = self.root / "outside"
@@ -154,11 +160,12 @@ class ScopedSupervisorOverlay(SupBase):
         self.assertEqual(self.preflights, [])
 
     def test_namespace_collision_and_merged_permission_widening_refuse_launch(self):
-        for name in ("hos-scope", "hos-scope_hos", "hos-scope.hos"):
+        names = ("hos-scope", "hos-scope_hos", "hos-scope.hos", "hos-handover", "hos-handover.hos")
+        for name in names:
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "already defined or overridden"):
                 self.colliding_server = name
                 self.run_agent()
-        self.assertEqual(self.preflights, ["config"] * 3)
+        self.assertEqual(self.preflights, ["config"] * len(names))
         self.colliding_server = None
         self.extra_rule = {"action": "shell", "resource": "*", "effect": "allow"}
         with self.assertRaisesRegex(RuntimeError, "changed the scoped permissions"):

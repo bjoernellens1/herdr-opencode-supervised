@@ -30,6 +30,8 @@ ASSIGNMENTS = HOME / ".local/state/hos/assignments"
 METRICS = HOME / ".local/state/hos/metrics.jsonl"
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor")
 LOCAL_SUPERVISOR_ROLE = "local-supervisor"
+HANDOVER_MCP_SERVER = "hos-handover"
+HANDOVER_MCP_ACTION = f"{HANDOVER_MCP_SERVER}_hos_handover"
 SCOPED_MCP_SERVER = "hos-scope"
 SCOPED_MCP_ACTIONS = tuple(f"{SCOPED_MCP_SERVER}_{tool}"
                            for tool in ("hos_spawn", "hos_send", "hos_cancel", "hos_rebind"))
@@ -734,8 +736,8 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
             raise RuntimeError("The installed HOS config needs the read-only local-supervisor profile")
         if gateway:
             supervisor_agent = {**supervisor_agent, "permissions": [*rules, {
-                "action": "hos-handover_hos_handover", "resource": "*", "effect": "allow"}]}
-            cfg["mcp"] = {"servers": {"hos-handover": {"type": "local", "codemode": False,
+                "action": HANDOVER_MCP_ACTION, "resource": "*", "effect": "allow"}]}
+            cfg["mcp"] = {"servers": {HANDOVER_MCP_SERVER: {"type": "local", "codemode": False,
                 "command": ["/usr/bin/env", "HOS_MCP_HANDOVER_ONLY=1", sys.executable,
                             str(Path(__file__).resolve().with_name("hos-mcp"))]}}}
         cfg["agents"] = {"hos-" + role: supervisor_agent}
@@ -1408,6 +1410,10 @@ def verify_scoped_opencode(cli, root, env, overlay):
             raise RuntimeError(f"Unable to verify scoped OpenCode {kind}")
         return rows
 
+    expected_servers = overlay["mcp"]["servers"]
+    actions = (HANDOVER_MCP_ACTION,)
+    if SCOPED_MCP_SERVER in expected_servers:
+        actions += SCOPED_MCP_ACTIONS
     definitions = []
     disabled_servers = {}
     for source in diagnostic("config", env):
@@ -1421,10 +1427,11 @@ def verify_scoped_opencode(cli, root, env, overlay):
         for name, value in servers.items():
             disabled_servers[name] = {"type": "local", "command": [sys.executable, "-c", ""], "disabled": True}
             prefix = re.sub(r"[^a-zA-Z0-9_-]", "_", name) + "_"
-            if any(action.startswith(prefix) for action in SCOPED_MCP_ACTIONS):
+            if any(action.startswith(prefix) for action in actions):
                 definitions.append((name, value, source.get("path")))
-    server = overlay["mcp"]["servers"][SCOPED_MCP_SERVER]
-    if definitions != [(SCOPED_MCP_SERVER, server, None)]:
+    if sorted(definitions, key=lambda definition: definition[0]) != [
+        (name, expected_servers[name], None) for name in sorted(expected_servers)
+    ]:
         raise RuntimeError("The scoped OpenCode MCP server name is already defined or overridden")
     # Unlike `debug config`, `debug agents` would start configured MCP commands.
     # Inspect the same permission rules with a temporary no-connection overlay.
@@ -1471,9 +1478,9 @@ def agent(args):
         if (configured := os.environ.get("HOS_MCP_DELEGATION_WORKTREE")) is not None:
             delegation = supervisor_delegation_worktree(root, configured, pin)
             adapter = Path(__file__).resolve().with_name("hos-mcp")
-            overlay["mcp"] = {"servers": {SCOPED_MCP_SERVER: {
+            overlay["mcp"]["servers"][SCOPED_MCP_SERVER] = {
                 "type": "local", "command": [sys.executable, str(adapter)], "codemode": False,
-            }}}
+            }
             role_config = overlay["agents"]["hos-" + role]
             role_config["permissions"] = role_config["permissions"] + [
                 {"action": action, "resource": "*", "effect": "allow"} for action in SCOPED_MCP_ACTIONS
@@ -1495,6 +1502,7 @@ def agent(args):
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay)
         if delegation is not None:
             env["HOS_MCP_DELEGATION_WORKTREE"] = str(delegation)
+        if local_supervisor:
             verify_scoped_opencode(cli, root, env, overlay)
         ensure_gateway(backend)
         print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)

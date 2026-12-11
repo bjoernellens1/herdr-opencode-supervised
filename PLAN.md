@@ -147,7 +147,7 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: A single 151,293-token retrieval request passed in 57.0 s. Two simultaneous requests passed in 111.6 and 115.2 s, with a 52.9 GiB available-memory minimum. Sustained agent-loop tests remain open.
 - [x] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
   by: codex
-  tech: Managed one-slot Q8/DFlash2 recovered three markers at 454,477 tokens. Native OpenCode V2.5.1 completed fills at 110,879, 221,422 and 331,714 tokens, compacted at 443,275, and recalled all five facts. Minimum available RAM was 50.78 GiB. A staged Q8/MTP profile now reuses the same fixture with live model and launch-argument verification. Sustained agent loops and two-slot 512K admission are separate gates.
+  tech: Managed one-slot Q8/DFlash2 recovered three markers at 454,477 tokens. Native OpenCode V2.5.1 compacted at 443,275 and recalled all five facts with 50.78 GiB minimum available RAM. Q8/MTP compacted at 442,933 and retained all five facts in the checkpoint and recall request, with 51.90 GiB minimum available. Its final answer missed the exact JSON acceptance gate. The one-slot DFlash2 result qualifies the tested profile. MTP recall, sustained agent loops and two-slot 512K admission remain open.
 - [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
@@ -251,7 +251,7 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-handover-capture, d
   tech: The OpenCode capture helper verifies the plan task, assignment, Git project and session before publishing a metadata-only evidence artifact. A private supervisor and MCP run preserved the exact checkpoint, report acknowledgement and fencing through activation and approved handback under missing, stale and conflicting supplemental memory. Live takeover, Claude/Codex capture and optional memory exports remain open.
 - [~] Demonstrate local takeover continuing approved work without manually pasted transcript {#handover-test}
   by: cloud-vision
-  tech: Private Herdr 0.1.23 and installed OpenCode 2.5.1 activated generation 2 and fenced generation 1. Native turn 0 used the dedicated read-only HOS MCP tool to consume the approved Git-bound checkpoint and returned the expected acceptance receipt. The fixture used a scripted provider. Actual Q8 continuation and installed gateway admission remain open.
+  tech: Private Herdr 0.1.23 and installed OpenCode 2.5.1 activated generation 2 and fenced generation 1. Native turn 0 used the dedicated read-only HOS MCP tool to consume the approved Git-bound checkpoint and returned the expected acceptance receipt. A native launch preflight verifies the handover and optional delegation namespaces together. The fixture used a scripted provider. Actual Q8 continuation and installed gateway admission remain open.
 
 Authoritative deterministic state must work without optional memory. Do not invent completion or repeat acknowledged work.
 

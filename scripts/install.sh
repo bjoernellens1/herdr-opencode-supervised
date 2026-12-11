@@ -14,6 +14,14 @@ install -d -m 700 "$lib/context"
 install -m 600 context/extensions.json context/claude-mem.json "$lib/context/"
 ln -sfn "$lib/hos-context" "$HOME/.local/bin/hos-context"
 ln -sfn "$lib/hos-context-eval" "$HOME/.local/bin/hos-context-eval"
+# Backend-aware OpenCode wrapper (routes `opencode --backend <gpu|npu>` through
+# hos agent). An existing ~/.local/bin/opencode is preserved; compare it with
+# scripts/opencode-wrapper.sh if this is not the HOS wrapper.
+if [[ -e "$HOME/.local/bin/opencode" ]]; then
+  echo "Existing ~/.local/bin/opencode preserved; review scripts/opencode-wrapper.sh if this is not the HOS wrapper."
+else
+  install -m 755 scripts/opencode-wrapper.sh "$HOME/.local/bin/opencode"
+fi
 # Shared context instructions are inert until invoked; never overwrite existing skills.
 for dest in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/shared-context" "$HOME/.agents/skills/shared-context"; do
   mkdir -p "$dest"
@@ -32,6 +40,15 @@ if [[ ! -e "$oc/opencode.json" && ! -e "$oc/opencode.jsonc" ]]; then
   install -m 600 config/opencode.json "$oc/opencode.json"
 else
   echo "Existing OpenCode config preserved. Review/merge config/opencode.json (including policies and roles) before running."
+fi
+# Isolated HOS OpenCode config: the wrapper and `hos agent` read
+# $XDG_CONFIG_HOME/opencode/opencode.json with XDG_CONFIG_HOME=~/.config/hos/opencode-v2.
+hos_oc="$HOME/.config/hos/opencode-v2/opencode"
+mkdir -p "$hos_oc"
+if [[ ! -e "$hos_oc/opencode.json" ]]; then
+  install -m 600 config/opencode.json "$hos_oc/opencode.json"
+else
+  echo "Existing HOS OpenCode config preserved. Review/merge config/opencode.json (including policies and roles) before running."
 fi
 if [[ ! -e "$skill/SKILL.md" ]]; then
   install -m 600 claude/skills/local-worker/SKILL.md "$skill/SKILL.md"

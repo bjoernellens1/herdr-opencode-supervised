@@ -5,6 +5,7 @@
 #   hos-install rollback [--backup DIR]                   restore the snapshot (latest if omitted)
 # Refuses to touch the runtime while any HOS agent or accelerator lease is active.
 # Host settings (host.env) are never replaced. opencode.json is replaced only with --config.
+# Herdr templates and supervisor skills are added only; existing files are preserved.
 set -euo pipefail
 
 LIB_DIR="${HOS_LIB_DIR:-$HOME/.local/lib/herdr-opencode-supervised}"
@@ -13,6 +14,9 @@ CONFIG_DIR="${HOS_OPENCODE_CONFIG_DIR:-$HOME/.config/hos/opencode-v2/opencode}"
 SYSTEMD_DIR="${HOS_SYSTEMD_DIR:-$HOME/.config/systemd/user}"
 STATE_DIR="${HOS_STATE_DIR:-$HOME/.local/state/hos}/repair-backups"
 HOST_ENV="${HOS_HOST_ENV:-$HOME/.config/hos/host.env}"
+TEMPLATES_DIR="${HOS_HERDR_TEMPLATES_DIR:-$HOME/.config/herdr-core/templates}"
+CLAUDE_CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+AGENTS_DIR="${HOS_AGENTS_DIR:-$HOME/.agents}"
 SCRIPTS=(hos hos-supervisor hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -51,7 +55,7 @@ require_idle() {
 
 # Every path activate may replace, "<backup-relative><TAB><live path>"
 targets() {
-  local s u
+  local s u t
   for s in "${SCRIPTS[@]}"; do printf 'lib/%s\t%s\n' "$s" "$LIB_DIR/$s"; done
   printf 'bin/hos\t%s\n' "$BIN_DIR/hos"
   printf 'bin/opencode\t%s\n' "$BIN_DIR/opencode"
@@ -62,6 +66,15 @@ targets() {
   printf 'context/claude-mem.json\t%s\n' "$LIB_DIR/context/claude-mem.json"
   printf 'config/opencode.json\t%s\n' "$CONFIG_DIR/opencode.json"
   printf 'config/host.env\t%s\n' "$HOST_ENV"   # reference copy only; never replaced
+  # Herdr agent templates and supervisor skills activate adds only; snapshot them
+  # so rollback removes files activate added and restores any the repo shipped.
+  for t in "$repo"/herdr/templates/*.md; do
+    [[ -e "$t" ]] && printf 'templates/%s\t%s\n' "$(basename "$t")" "$TEMPLATES_DIR/$(basename "$t")"
+  done
+  printf 'skills/claude-local-worker\t%s\n' "$CLAUDE_CFG/skills/local-worker/SKILL.md"
+  printf 'skills/agents-local-worker\t%s\n' "$AGENTS_DIR/skills/local-worker/SKILL.md"
+  printf 'skills/claude-shared-context\t%s\n' "$CLAUDE_CFG/skills/shared-context/SKILL.md"
+  printf 'skills/agents-shared-context\t%s\n' "$AGENTS_DIR/skills/shared-context/SKILL.md"
   # every unit activate installs, plus any hos-* unit already present
   { for u in "$repo"/systemd/*.service "$repo"/systemd/*.timer "$SYSTEMD_DIR"/hos-*.service "$SYSTEMD_DIR"/hos-*.timer; do
       [[ -e "$u" || -L "$u" ]] && basename "$u"; done; } | sort -u | while IFS= read -r u; do
@@ -107,6 +120,14 @@ restore_from() {
   [[ $bad == 0 ]]
 }
 
+# Additive install: never overwrite an existing file (install.sh's preserve pattern).
+put_skill() { # repo-relative SKILL.md path, absolute destination SKILL.md path
+  [[ -f "$repo/$1" ]] || return 0
+  if [[ -e "$2" ]]; then return 0; fi
+  install -d -m 700 "$(dirname "$2")"
+  install -m 600 "$repo/$1" "$2"
+}
+
 mutating=0; finished=0
 on_exit() {
   if (( mutating && ! finished )); then
@@ -138,6 +159,19 @@ do_activate() {
   local f; for f in extensions.json claude-mem.json; do
     [[ -e "$LIB_DIR/context/$f" ]] || install -m 600 "$repo/context/$f" "$LIB_DIR/context/$f"
   done
+  # Herdr agent templates (hc run <role> reads these): additive only, so new
+  # roles in a revision arrive while user-modified templates are preserved.
+  local t; mkdir -p "$TEMPLATES_DIR"
+  for t in "$repo"/herdr/templates/*.md; do
+    [[ -f "$t" ]] || continue
+    local base; base="$(basename "$t")"
+    [[ -e "$TEMPLATES_DIR/$base" ]] || install -m 644 "$t" "$TEMPLATES_DIR/$base"
+  done
+  # Supervisor skills (Claude/Codex local-worker, shared-context): additive only.
+  put_skill "claude/skills/local-worker/SKILL.md" "$CLAUDE_CFG/skills/local-worker/SKILL.md"
+  put_skill "codex/skills/local-worker/SKILL.md" "$AGENTS_DIR/skills/local-worker/SKILL.md"
+  put_skill "context/skills/shared-context/SKILL.md" "$CLAUDE_CFG/skills/shared-context/SKILL.md"
+  put_skill "context/skills/shared-context/SKILL.md" "$AGENTS_DIR/skills/shared-context/SKILL.md"
   local u; for u in "$repo"/systemd/*.service "$repo"/systemd/*.timer; do [[ -f "$u" ]] && install -m 644 "$u" "$SYSTEMD_DIR/"; done
   if [[ -n "$config" ]]; then install -m 600 "$config" "$CONFIG_DIR/opencode.json"
   else echo "opencode.json untouched (pass --config FILE to replace)"; fi

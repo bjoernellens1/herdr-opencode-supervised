@@ -153,6 +153,17 @@ publishes transcript metadata, and the checkpoint save retains its separate
 approval. Production hooks and provider authentication still require live
 qualification.
 
+The private lifecycle fixture uses installed Codex and Claude Code with
+scripted loopback providers. Both pinned versions emitted root SessionStart
+and SessionEnd events, and HOS bound the exact native session and path for
+each. Both paths were present at startup. The late path is covered by the
+separate deterministic regression.
+
+```sh
+python3 -B tests/fixtures/private_cloud_session_lifecycle.py \
+  --codex /absolute/path/to/codex --claude /absolute/path/to/claude
+```
+
 ### Capture metadata from a registered Claude Code session
 
 Use the same trusted registration fields with `source: claude` and include

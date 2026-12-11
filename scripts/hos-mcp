@@ -495,6 +495,56 @@ def t_handover(a):
         raise RuntimeError((res.stderr or "").strip() or f"handover failed (exit {res.returncode})")
     return res.stdout.strip()
 
+def native_handover_root(project, holder):
+    activation, native = local_native_activation(project, holder)
+    if GEN != activation["generation"]:
+        local_rebind(project, holder, activation, native, GEN, check_only=True)
+    argv = native.get("argv")
+    root = Path(native["cwd"])
+    if (native.get("name") != activation["launch_name"] or native.get("keep") is not False
+            or not isinstance(argv, list) or not argv or argv[-1] != str(root)
+            or not root.is_absolute() or root != root.resolve(strict=True)
+            or Path(git_value(root, "--show-toplevel")) != root):
+        raise RuntimeError("FENCED: local handover requires the activated Git checkout root")
+    return root
+
+
+def t_local_handover(args):
+    if not isinstance(args, dict) or args.keys() != {"verify"} or args["verify"] is not True:
+        raise ValueError("Local handover requires verify=true")
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+    if (os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1" or project == "default"
+            or not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder) or GEN is None):
+        raise RuntimeError("FENCED: local handover requires a pinned project, holder and generation")
+    require_current()
+    root = native_handover_root(project, holder)
+    revision = git_value(root, "--verify", "HEAD")
+    result = supervisor("handover-context", "--artifact-root", str(root))
+    if result.returncode:
+        raise RuntimeError("Verified local handover is unavailable")
+    receipt = json_object(result.stdout)
+    owner, handover = receipt.get("owner") or {}, receipt.get("handover") or {}
+    if (receipt.get("project") != project or (owner.get("holder"), owner.get("generation"), owner.get("state"))
+            != (holder, GEN, "active")):
+        raise RuntimeError("FENCED: the verified handover does not match the current project owner")
+    if not handover:
+        raise RuntimeError("No handover checkpoint is present for the activated project")
+    if handover.get("project") != project:
+        raise RuntimeError("FENCED: the checkpoint belongs to a different project")
+    checkpoint = handover.get("checkpoint") or {}
+    verification = receipt.get("verification") or {}
+    evidence = verification.get("evidence") or {}
+    if (checkpoint.get("revision") != revision or verification.get("plan") != {"status": "verified"}
+            or set(evidence) != {item["id"] for item in checkpoint.get("evidence", [])}
+            or any(item.get("status") != "verified" for item in evidence.values())):
+        raise RuntimeError("Local checkpoint revision, plan or evidence could not be verified in the activated checkout")
+    if native_handover_root(project, holder) != root or git_value(root, "--verify", "HEAD") != revision:
+        raise RuntimeError("FENCED: the native checkout changed during handover verification")
+    require_current()
+    return result.stdout.strip()
+
+
 def t_ack(a):
     sid = os.environ.get("HOS_SUPERVISOR_ID")
     if not sid:
@@ -565,6 +615,13 @@ SCOPED_TOOLS = {
 
 def active_tools():
     local = os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") == "1"
+    if os.environ.get("HOS_MCP_HANDOVER_ONLY") == "1":
+        project = os.environ.get("HOS_SUPERVISOR_PROJECT", "default")
+        holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+        if not local or project == "default" or not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder):
+            return {}
+        return {"hos_handover": ("Read the verified checkpoint for this native local supervisor's Git checkout.",
+                                 {"verify": {"type": "boolean", "enum": [True]}}, ["verify"], t_local_handover)}
     if os.environ.get("HOS_SUPERVISOR_ID") and os.environ.get("HOS_SUPERVISOR_PROJECT", "default") != "default":
         if local:
             tools = {"hos_rebind": LOCAL_REBIND}

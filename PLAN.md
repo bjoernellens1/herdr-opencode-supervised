@@ -2,7 +2,7 @@
 
 HOS only. Do not modify, review or benchmark SceneWeave. Native Herdr-core remains the orchestration foundation; reuse the current HOS gateway, leases, supervisor store, native sessions and context tools. This is the single active planning register; docs/VALIDATION.md and benchmark artifacts hold evidence, not a second roadmap.
 
-Snapshot, 2026-12-11. Main is 7fb4533 with PRs #1 and #24–28 merged. Draft PR #29 carries active Q8 qualification, the supervisor changes, and the Mac and remote roadmap from PR #31. Q4/MTP at 128K with one slot is the installed default. All 42 matched agent trials are scored, including the six-task Q8/MTP supplement. Q8/MTP and Q8/DFlash2 both passed controlled 256K one-slot vision checks. Production promotion and live supervisor transition gates remain open. Check the current revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced. [~] means active work, [!] a known blocker, and [ ] outstanding. Keep stable Agenttrail IDs and record the actual assignee, evidence and decisions as work proceeds.
+Snapshot, 2026-12-11. Main is e6ecc0c with Renovate onboarding and the checkout action update in PRs #1 and #32, following PRs #24–28. Draft PR #29 carries active Q8 qualification, the supervisor changes, and the Mac and remote roadmap from PR #31. Q4/MTP at 128K with one slot is the installed default. All 42 matched agent trials are scored, including the six-task Q8/MTP supplement. Q8/MTP and Q8/DFlash2 both passed controlled 256K one-slot vision checks. Production promotion and live supervisor transition gates remain open. Check the current revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced. [~] means active work, [!] a known blocker, and [ ] outstanding. Keep stable Agenttrail IDs and record the actual assignee, evidence and decisions as work proceeds.
 
 ## Integrated foundation {#foundation}
 files: [scripts/hos, scripts/hos-mcp, scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-gateway, config/**]
@@ -131,7 +131,7 @@ files: [scripts/hos, scripts/hos-gateway, tests/**, docs/RESOURCES.md]
 - [ ] Verify GPU-only and exclusive GPU/NPU reservations, drain, unknown-state refusal and stale registry recovery {#sharing-reserve}
 - [x] Validate Q8 two-session capacity and memory floor; queue excess clients {#sharing-q8}
   by: codex
-  tech: Managed Q8/DFlash2 at 256K processed two 79,934-token prompts while a third client was observed queued. All three returned exact distinct markers, the queue drained, and available RAM stayed at or above 51.94 GiB. This qualifies native Gufo queueing on the tested profile. The HOS shared-gateway and NPU coexistence gates are separate.
+  tech: Managed Q8/DFlash2 and Q8/MTP at 256K each processed two 79,934-token prompts while a third client visibly queued. All three returned exact distinct markers and each queue drained. Minimum available RAM was 51.94 GiB with DFlash2 and 53.19 GiB with MTP. Native Gufo queueing passed on both tested profiles. HOS shared-gateway and NPU coexistence remain separate gates.
 
 Keep --share/HOS_SHARE. Do not confuse multiple conversational clients with simultaneous decoding slots. Use existing gateway and leases, not a second scheduler. Serialize admission check + reservation/registration; account for reserved yet not materialized KV memory without double charging resident memory. Test compatible model/context identity, owner lifecycle, preemption races, session isolation and bounded 503/retry. Shared workers cannot take a reserved accelerator. Harmless HOS fixtures only.
 
@@ -156,7 +156,7 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: Managed Q8/MTP at 256K with one slot confirmed cold bypass, exact replay and cross-client prefix reuse with counted and identical requests in both cache arms. Both reused all 2,980 tokens on exact replay and 2,048 on the cross-client request. Isolated tool, schema, system and effort changes and sustained cache-aware agent turns still need live evidence.
 - [~] Compare fixed RAM caching with Gufo dynamic reserve and assess a larger SSD budget (P1) {#context-cache-budget}
   by: cloud-vision
-  tech: Managed Q8/MTP at 256K with one slot passed all four cache evidence gates with the fixed 8 GiB cap and the dynamic 16 GiB reserve. Minimum available RAM was 60.64 and 60.04 GiB respectively. Both reused the same token counts with SSD off. A 64 GiB SSD restart probe is staged with identical counted requests and a private namespace. Resident pressure and larger SSD sizing still need evidence.
+  tech: Managed Q8/MTP at 256K with one slot passed all four cache evidence gates with the fixed 8 GiB cap and the dynamic 16 GiB reserve. Minimum available RAM was 60.64 and 60.04 GiB respectively. Both reused the same token counts with SSD off. A fresh 64 GiB SSD namespace restored 2,820 of 2,828 counted tokens across managed restart and returned the exact answer. Sustained resident pressure is still unmeasured. Test a larger cap only if representative workloads show relevant eviction.
 - [~] Verify native token counting for context admission (P1) {#context-token-count}
   by: cloud-failover-signals
   tech: Managed Q8/DFlash2 matched native count and terminal usage exactly for messages, tools, tool history and JSON Schema. Counts were 47, 189, 234 and 88 tokens. Long-input and vision qualification and a production admission decision remain open.
@@ -249,7 +249,9 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-handover-capture, d
 - [~] Retrieve bounded verified context through native transcripts and optional memory; test absent/stale/conflicting memory {#handover-context}
   by: cloud-failover-signals
   tech: The OpenCode capture helper verifies the plan task, assignment, Git project and session before publishing a metadata-only evidence artifact. A private supervisor and MCP run preserved the exact checkpoint, report acknowledgement and fencing through activation and approved handback under missing, stale and conflicting supplemental memory. Live takeover, Claude/Codex capture and optional memory exports remain open.
-- [ ] Demonstrate local takeover continuing approved work without manually pasted transcript {#handover-test}
+- [~] Demonstrate local takeover continuing approved work without manually pasted transcript {#handover-test}
+  by: cloud-vision
+  tech: Private Herdr 0.1.23 and installed OpenCode 2.5.1 activated generation 2 and fenced generation 1. Native turn 0 used the dedicated read-only HOS MCP tool to consume the approved Git-bound checkpoint and returned the expected acceptance receipt. The fixture used a scripted provider. Actual Q8 continuation and installed gateway admission remain open.
 
 Authoritative deterministic state must work without optional memory. Do not invent completion or repeat acknowledged work.
 

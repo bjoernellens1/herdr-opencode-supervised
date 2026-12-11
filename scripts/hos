@@ -732,6 +732,12 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
                     (rule.get("effect") != "deny" and rule.get("action") not in ("read", "glob", "grep"))
                     for rule in rules)):
             raise RuntimeError("The installed HOS config needs the read-only local-supervisor profile")
+        if gateway:
+            supervisor_agent = {**supervisor_agent, "permissions": [*rules, {
+                "action": "hos-handover_hos_handover", "resource": "*", "effect": "allow"}]}
+            cfg["mcp"] = {"servers": {"hos-handover": {"type": "local", "codemode": False,
+                "command": ["/usr/bin/env", "HOS_MCP_HANDOVER_ONLY=1", sys.executable,
+                            str(Path(__file__).resolve().with_name("hos-mcp"))]}}}
         cfg["agents"] = {"hos-" + role: supervisor_agent}
     if backend != "gpu":
         # NPU: reject GPU-specific effort overrides

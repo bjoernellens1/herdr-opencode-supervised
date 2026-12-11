@@ -56,14 +56,15 @@ def load_launcher():
     return launcher
 
 
-def probe(args, after_activation=None, *, evidence_key="recovery"):
+def probe(args, after_activation=None, *, evidence_key="recovery", before_activation=None,
+          gateway_handler=StaticGateway, expect_model_turn=False):
     if (args.outside_netns == os.readlink("/proc/self/ns/net")
             or {name for _, name in socket.if_nameindex()} != {"lo"}
             or any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel"))):
         raise ValueError("activation fixture needs private loopback and no accelerator nodes")
     with tempfile.TemporaryDirectory(prefix="hos-activation-") as temporary, contextlib.ExitStack() as stack:
         root = Path(temporary)
-        gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 18090), StaticGateway))
+        gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 18090), gateway_handler))
         gateway.posts = []
         thread = threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": .02})
         thread.start()
@@ -104,13 +105,15 @@ def probe(args, after_activation=None, *, evidence_key="recovery"):
         if args.scoped:
             run("git", "worktree", "add", "--detach", str(worker))
             env[DELEGATION_SCOPE] = str(root / "invalid-inherited-scope")
+        controller("init", "--holder", CLOUD)
+        if before_activation is not None:
+            before_activation(root, checkout, env, gateway, controller)
         native("server", "start", "--json")
         if args.scoped:
             env[DELEGATION_SCOPE] = str(worker)
         if not Path(env["HC_SOCKET"]).is_socket():
             raise RuntimeError("Herdr did not bind the private fixture socket")
         stack.callback(native, "server", "stop", "--json")
-        controller("init", "--holder", CLOUD)
         controller("signal", "--source", "codex", "--kind", "quota_exhausted", "--dedupe", "fixture")
         with patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()) as out:
             launcher = load_launcher()
@@ -149,7 +152,8 @@ def probe(args, after_activation=None, *, evidence_key="recovery"):
                 result["verified"] &= result["scope_attested"]
             if result["verified"] and after_activation is not None:
                 result[evidence_key] = after_activation(root, worker, env, native, controller, attempt)
-                result["verified"] &= not gateway.posts
+                result["verified"] &= bool(gateway.posts) if expect_model_turn else not gateway.posts
+                result["synthetic_gateway_posts"] = list(gateway.posts)
         else:
             controller("check", "--holder", LOCAL, "--generation", "2", expect=3)
             result["local_fenced"] = True

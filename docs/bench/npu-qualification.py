@@ -20,6 +20,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = Path(__file__).with_name("NPU_TASKS.json")
+NPU_DEVICE = Path("/dev/accel/accel0")
 WARM_TASK = ('This is a continuation of your preceding task. Without any tool calls or edits, return only '
              'a JSON object with the continuation_key supplied in my previous message.')
 
@@ -47,6 +48,38 @@ def git(root, *args):
 def catalog(data):
     return {match[1]: {"installed": match[2] == "✅", "dependency": match[3]}
             for match in re.finditer(r"^\s*-\s+([-\w.:]+)\s+(✅|⏬)(?:\s+\(requires ([-\w.:]+)\))?\s*$", data, re.M)}
+
+
+def visible_npu_holders():
+    """Report only the holders that this unprivileged process can observe."""
+    device = str(NPU_DEVICE)
+    unavailable = {"device": device, "state": "unavailable", "holder_count": None}
+    try:
+        if not stat.S_ISCHR(NPU_DEVICE.stat().st_mode):
+            return {**unavailable, "reason": "not_character_device"}
+    except OSError:
+        return {**unavailable, "reason": "device_unavailable"}
+    try:
+        result = subprocess.run(["fuser", device], env={**os.environ, "LC_ALL": "C"},
+                                capture_output=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        return {**unavailable, "reason": "probe_timeout"}
+    except OSError:
+        return {**unavailable, "reason": "probe_unavailable"}
+    holders = result.stdout.split()
+    if result.returncode == 0 and holders and all(re.fullmatch(rb"[1-9][0-9]*", pid) for pid in holders):
+        return {"device": device, "state": "busy", "holder_count": len(set(holders))}
+    if result.returncode == 1 and not holders and not result.stderr.strip():
+        return {"device": device, "state": "no_visible_holders", "holder_count": 0}
+    return {**unavailable, "reason": "probe_error"}
+
+
+def require_npu_no_visible_holders():
+    observation = visible_npu_holders()
+    if observation["state"] == "busy":
+        raise RuntimeError(f"NPU trial refused: {observation['holder_count']} visible holder(s) of {observation['device']}")
+    if observation["state"] != "no_visible_holders":
+        raise RuntimeError(f"NPU trial refused: holder check unavailable for {observation['device']} ({observation['reason']})")
 
 
 def preflight(hos, manifest, config, installed_config=None, inventory=None):
@@ -251,6 +284,7 @@ def owned_npu_invocation(hos, model):
         hos.select_npu_model(model)
         if npu_invocation(hos) != (state, previous):
             raise RuntimeError("The managed NPU service changed before start")
+        require_npu_no_visible_holders()
         try:
             hos.ctl("start", hos.unit("npu"))
         finally:
@@ -285,6 +319,7 @@ def run_one(hos, profile, role, root, opencode, profile_info):
     if profile_info["model_listed_installed"] is not True or (profile_info["dependency"] and
             profile_info["dependency_listed_installed"] is not True):
         raise RuntimeError("Capture flm list and confirm the profile and all required local models")
+    require_npu_no_visible_holders()
     scratch, model = root / profile, hos.NPU_PROFILES[profile]
     checkout = scratch / "source"
     if (scratch / "native").exists() or not (scratch / "turn1.txt").is_file():
@@ -301,10 +336,6 @@ def run_one(hos, profile, role, root, opencode, profile_info):
     profiles["policies"] = [rule for rule in profiles["policies"]
                             if (rule.get("action"), rule.get("resource")) != ("provider.use", "hos-gpu")]
     state = scratch / "native"
-    state.mkdir(mode=0o700)
-    isolated = state / "config/opencode"
-    isolated.mkdir(mode=0o700, parents=True)
-    write_json(isolated / "opencode.json", profiles)
     env = {key: value for key, value in hos.local_env().items() if not key.startswith("OPENCODE_")}
     env.update({f"XDG_{key}_HOME": str(state / key.lower()) for key in ("CONFIG", "DATA", "STATE", "CACHE")})
     selected = f"hos-npu/{profile}"
@@ -318,6 +349,10 @@ def run_one(hos, profile, role, root, opencode, profile_info):
     hos.check_memory(profile, hos.host_env())
     session, evidence = None, []
     with owned_npu_invocation(hos, model) as epoch:
+        state.mkdir(mode=0o700)
+        isolated = state / "config/opencode"
+        isolated.mkdir(mode=0o700, parents=True)
+        write_json(isolated / "opencode.json", profiles)
         for turn in (1, 2):
             require_invocation(hos, epoch)
             path = state / f"turn{turn}.jsonl"
@@ -346,6 +381,7 @@ def main():
     parser.add_argument("--root", type=Path)
     parser.add_argument("--flm-list", type=Path, help="optional private capture of the read-only flm list command")
     parser.add_argument("--installed-config", type=Path, help="optional installed isolated OpenCode config")
+    parser.add_argument("--check-device", action="store_true", help="preflight: report unprivileged visible NPU holders")
     parser.add_argument("--observations", type=Path)
     parser.add_argument("--profile")
     parser.add_argument("--opencode", default="opencode")
@@ -354,10 +390,14 @@ def main():
         parser.error("--root is required")
     if args.action == "score" and args.observations is None:
         parser.error("--observations is required to score")
+    if args.check_device and args.action != "preflight":
+        parser.error("--check-device is for preflight")
     hos = load_script("npu_qualification_hos", ROOT / "scripts/hos")
     manifest, config = read_json(MANIFEST), read_json(ROOT / "config/opencode.json")
     info = preflight(hos, manifest, config, read_json(args.installed_config) if args.installed_config else None,
                      catalog(args.flm_list.read_text()) if args.flm_list else None)
+    if args.check_device:
+        info["device_holders"] = visible_npu_holders()
     if args.action == "prepare":
         prepare(args.root.resolve(), manifest)
     elif args.action == "run-one":

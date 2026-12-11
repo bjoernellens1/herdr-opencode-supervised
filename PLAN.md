@@ -194,7 +194,7 @@ files: [scripts/hos, scripts/hos-mcp, scripts/hos-acp, scripts/hos-mirror, herdr
   tech: docs/VALIDATION.md and docs/AGENTS.md.
 - [~] Complete representative NPU light/balanced/fast/quality tasks, cache and continuation checks {#native-npu}
   by: cloud-vision
-  tech: All four FastFlowLM models, the Inkling base dependency and matching OpenCode entries passed read-only preflight. Four private two-turn fixtures are staged. Ten CPU tests cover identity, admission, scoring and exact restoration of the runtime model selector. A reserved native run remains open.
+  tech: All four FastFlowLM models, the Inkling base dependency and matching OpenCode entries passed read-only preflight. Four private two-turn fixtures are staged. Ten CPU tests cover identity, admission, scoring and exact restoration of the runtime model selector. The staged runner checks visible holders of the physical NPU node before trial setup and again before startup. The read-only host check reported three visible holders. The reserved native run remains open.
 - [ ] Validate GPU+NPU concurrent operation, memory admission and exclusive reservation {#native-hybrid}
 - [~] Demonstrate Claude, Codex and local supervisors delegating native GPU/NPU workers {#native-delegation}
   by: cloud-sharing

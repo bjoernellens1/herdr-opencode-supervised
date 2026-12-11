@@ -17,6 +17,9 @@ import time
 
 
 SCHEDULE = ((0, "q8-mtp", "E1"), (1, "q8", "E1"), (2, "q8", "I3"), (3, "q8-mtp", "I3"))
+BUDGET_SCHEDULE = ((0, "q8-mtp", "I3"), (1, "q8-mtp", "I3"), (2, "q8-mtp", "R3"), (3, "q8-mtp", "R3"))
+BUDGET_ROLES = {"implementer": ("medium", 16384, 384, 4096), "reviewer": ("xhigh", 32768, 3072, 8192)}
+BUDGETED_BLOCKS = {1, 2}
 BACKEND_BUILD = "0.41.0 (06aea4c)"
 OPENCODE_VERSION = "opencode v2.5.1"
 GREEDY_RANGE = (8128, 8256)
@@ -84,7 +87,7 @@ def profiles(source):
     return result
 
 
-def prepare(source, target, control):
+def prepare(source, target, control, *, budget_eval=False):
     source, target = source.resolve(strict=True), target.resolve()
     if source.is_relative_to(target) or target.is_relative_to(source):
         raise ValueError("Probe directory must be separate from the frozen campaign")
@@ -96,7 +99,8 @@ def prepare(source, target, control):
     launcher = pinned_replace(launcher, 'bench="$HOME/.local/state/hos/benchmarks/q4-q8-agent-6c963df"',
                               'bench=$(cd -- "$(dirname -- "$0")" && pwd -P)')
     launcher = pinned_replace(launcher, '"$repo/scripts/hos"', '"$bench/hos-control"')
-    launcher = pinned_replace(launcher, "92-hos-agent-quality.conf", "93-hos-q8-phase-probe.conf")
+    dropin = "94-hos-q8-budget-probe.conf" if budget_eval else "93-hos-q8-phase-probe.conf"
+    launcher = pinned_replace(launcher, "92-hos-agent-quality.conf", dropin)
     launcher = pinned_replace(launcher, 'python "$bench/agent_trials.py" --block "$block" --arm "$arm"',
                               'python3 "$bench/probe.py" trial --root "$bench" --block "$block" --arm "$arm"')
     target.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -110,7 +114,9 @@ def prepare(source, target, control):
     shutil.copyfile(__file__, target / "probe.py")
     shutil.copyfile(Path(__file__).with_name("gufo-token-count.py"), target / "gufo-token-count.py")
     staged = {str(path.relative_to(target)): file_hash(path) for path in target.rglob("*") if path.is_file()}
-    write_json(target / "manifest.json", {"schedule": SCHEDULE, "source_commit": FROZEN_COMMIT, "staged": staged,
+    schedule = BUDGET_SCHEDULE if budget_eval else SCHEDULE
+    write_json(target / "manifest.json", {"schedule": schedule, "budget_eval": budget_eval,
+                                          "source_commit": FROZEN_COMMIT, "staged": staged,
                                           "inputs": {str(p.relative_to(source)): file_hash(p) for p in inputs + list(original_profiles)}})
 
 
@@ -261,8 +267,64 @@ def trial_path(root, block, arm, task):
     return root / "results" / f"block-{block}" / arm / task
 
 
-def run_trial(root, block, arm):
-    task = next((task for b, a, task in SCHEDULE if (b, a) == (block, arm)), None)
+def budget_config(hos, block, role):
+    effort, output, budget, reserve = BUDGET_ROLES[role]
+    original = hos.local_opencode_config
+    limit = budget if block in BUDGETED_BLOCKS else None
+
+    def configure(backend, actual_role, *args, **kwargs):
+        overlay = original(backend, actual_role, *args, **kwargs)
+        worker = overlay["providers"]["hos-gpu"]["models"]["worker"]
+        if ((backend, actual_role, worker["body"]["reasoning_effort"], worker["limit"]["output"]) !=
+                ("gpu", role, effort, output) or "reasoning_budget_tokens" in worker["body"]):
+            raise RuntimeError("The matched trial requires its original effort and output cap")
+        # Set the same explicit Chat cap in both arms. OpenCode's advertised model limit
+        # alone does not guarantee a max_completion_tokens field on the HTTP request.
+        worker["body"]["max_completion_tokens"] = output
+        if limit is not None:
+            hos.preview_reasoning_budget(overlay, {"effort": effort}, limit, reserve)
+        return overlay
+
+    hos.local_opencode_config = configure
+    return {"arm": "capped" if limit is not None else "control", "role": role,
+            "effort": effort, "output_cap": output, "reasoning_budget_tokens": limit, "visible_tool_reserve": reserve}
+
+
+def budget_completion(path, policy):
+    steps = []
+    with path.open() as stream:
+        for line in stream:
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                return {"steps": len(steps), "usage_complete": False, "completion_qualified": False}
+            if event.get("type") == "step_finish":
+                part = event.get("part")
+                tokens = part.get("tokens") if isinstance(part, dict) else None
+                if not isinstance(tokens, dict):
+                    return {"steps": len(steps) + 1, "usage_complete": False, "completion_qualified": False}
+                steps.append((part.get("reason"), tokens.get("reasoning"), tokens.get("output")))
+    available = bool(steps) and all(type(value) is int and value >= 0 for _, *counters in steps for value in counters)
+    if not available:
+        return {"steps": len(steps), "usage_complete": False, "completion_qualified": False}
+    generation, reasoning_limit = policy["output_cap"], policy["reasoning_budget_tokens"]
+    peak_reasoning = max(reasoning for _, reasoning, _ in steps)
+    finish_ok = (len(steps) > 1 and steps[-1][0] == "stop" and steps[-1][2] > 0
+                 and all(why == "tool-calls" for why, *_ in steps[:-1]))
+    return {"steps": len(steps), "usage_complete": True, "final_stop": steps[-1][0] == "stop",
+            "tool_call_steps": sum(why == "tool-calls" for why, *_ in steps),
+            "reasoning_tokens": sum(reasoning for _, reasoning, _ in steps),
+            "output_tokens": sum(output for _, _, output in steps), "peak_reasoning": peak_reasoning,
+            "completion_qualified": finish_ok
+            and all(reasoning + output <= generation for _, reasoning, output in steps)
+            and (reasoning_limit is None or peak_reasoning <= reasoning_limit + 8)}
+
+
+def run_trial(root, block, arm, *, budget_eval=False):
+    schedule = BUDGET_SCHEDULE if budget_eval else SCHEDULE
+    task = next((task for b, a, task in schedule if (b, a) == (block, arm)), None)
     if task is None:
         raise ValueError("Trial is outside the frozen schedule")
     source = load_script("speculation_agent_trials", root / "agent_trials.py")
@@ -279,6 +341,7 @@ def run_trial(root, block, arm):
     if env.get("GUFO_SPECULATIVE") != expected or any(env.get(k) != v for k, v in PROFILE.items()):
         raise RuntimeError("Host probe settings differ from the frozen profile")
     _, role, prompt = next(item for item in source.TASKS if item[0] == task)
+    policy = budget_config(hos, block, role) if budget_eval else None
     original_run, original_version_check = hos.run_child, hos.require_opencode_v2
     sample = {}
 
@@ -288,13 +351,15 @@ def run_trial(root, block, arm):
             raise RuntimeError("Wrong OpenCode version for this probe")
         return version
 
-    def timed_run(*args, **kwargs):
+    def timed_run(argv, *args, **kwargs):
         sample["before"] = measurement(hos)
         state, epoch = hos.gufo_service_epoch()
         sample["agent_epoch"] = epoch if state == "active" else None
+        if policy is not None:
+            argv = [*argv[:-1], "--archived", "--title", "HOS reasoning budget fixture", argv[-1]]
         started = time.monotonic()
         try:
-            return original_run(*args, **kwargs)
+            return original_run(argv, *args, **kwargs)
         finally:
             sample["cli_wall_seconds"] = round(time.monotonic() - started, 3)
             sample["after"] = measurement(hos)
@@ -307,14 +372,26 @@ def run_trial(root, block, arm):
     phase["cli_wall_seconds"] = sample["cli_wall_seconds"]
     path = trial_path(root, block, arm, task)
     write_json(path / "phase.json", phase)
-    write_json(path / "greedy.json", run_greedy(root, hos, sample["agent_epoch"]))
+    if policy is None:
+        write_json(path / "greedy.json", run_greedy(root, hos, sample["agent_epoch"]))
+    else:
+        completion = budget_completion(path / "native.jsonl", policy)
+        native = json.loads((path / "result.json").read_text())
+        reconciled = completion["steps"] == native["completed_requests"]
+        completion["request_count_agrees"] = reconciled
+        completion["completion_qualified"] &= (
+            reconciled and phase["same_provider_epoch"] and native["exit_status"] == 0
+            and native["native_sessions"] == 1 and native["error_events"] == 0 and native["tool_events"] > 0
+        )
+        write_json(path / "budget.json", {"policy": policy, "completion": completion})
 
 
-def report(root):
+def report(root, *, budget_eval=False):
     result = []
     input_path = root / "greedy-input.json"
     frozen = json.loads(input_path.read_text()) if input_path.is_file() else {}
-    for block, arm, task in SCHEDULE:
+    schedule = BUDGET_SCHEDULE if budget_eval else SCHEDULE
+    for block, arm, task in schedule:
         path = trial_path(root, block, arm, task)
         row = {"block": block, "arm": arm, "task": task}
         if (path / "result.json").is_file():
@@ -331,6 +408,9 @@ def report(root):
                 for key in ("request_sha256", "rendered_prompt_tokens")):
             raise ValueError("A recorded greedy control differs from the shared input")
         row["greedy_control"] = greedy
+        if budget_eval:
+            budget = path / "budget.json"
+            row["budget"] = json.loads(budget.read_text()) if budget.is_file() else None
         row["accepted"] = None
         if acceptance_path.is_file():
             decision = json.loads(acceptance_path.read_text()).get("accepted")
@@ -349,29 +429,39 @@ def main():
     parser.add_argument("--source", type=Path)
     parser.add_argument("--block", type=int)
     parser.add_argument("--arm")
+    parser.add_argument("--budget-eval", action="store_true", help="plan or prepare matched I3/R3 budget cases")
     parser.add_argument("--hos", type=Path, default=Path.home() / ".local/bin/hos")
     args = parser.parse_args()
     root = args.root.resolve()
+    if args.budget_eval and args.action not in ("plan", "prepare"):
+        parser.error("--budget-eval applies to plan or prepare; other actions use the staged plan")
     if args.action == "plan":
-        print(json.dumps({"schedule": SCHEDULE, "profile": PROFILE}, indent=2))
+        schedule = BUDGET_SCHEDULE if args.budget_eval else SCHEDULE
+        print(json.dumps({"schedule": schedule, "profile": PROFILE}, indent=2))
     elif args.action == "prepare":
         if args.source is None:
             parser.error("prepare requires --source")
-        prepare(args.source, root, Path(__file__).resolve().parents[2] / "scripts/hos")
+        prepare(args.source, root, Path(__file__).resolve().parents[2] / "scripts/hos", budget_eval=args.budget_eval)
     elif args.action == "run":
         if (root / "results").exists():
             parser.error("Use a fresh staged probe directory for a new run")
         manifest = json.loads((root / "manifest.json").read_text())
         if any(file_hash(root / name) != checksum for name, checksum in manifest["staged"].items()):
             parser.error("A staged probe input changed after preparation")
-        for block, arm, _ in SCHEDULE:
+        schedule = BUDGET_SCHEDULE if manifest.get("budget_eval") is True else SCHEDULE
+        if manifest["schedule"] != [list(row) for row in schedule]:
+            parser.error("Prepared schedule changed")
+        for block, arm, _ in schedule:
             subprocess.run([str(args.hos.resolve(strict=True)), "experiment", "--exclusive", "--",
                             str(root / "arm.sh"), str(block), arm], check=True)
         subprocess.run([sys.executable, str(root / "score_repairs.py")], check=True)
     elif args.action == "trial":
-        run_trial(root, args.block, args.arm)
+        manifest = json.loads((root / "manifest.json").read_text())
+        run_trial(root, args.block, args.arm, budget_eval=manifest.get("budget_eval") is True)
     else:
-        print(json.dumps(report(root), indent=2, allow_nan=False))
+        manifest_path = root / "manifest.json"
+        manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+        print(json.dumps(report(root, budget_eval=manifest.get("budget_eval") is True), indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

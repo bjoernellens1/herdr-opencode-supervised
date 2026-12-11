@@ -94,3 +94,58 @@ used 34.7% less wall time on the two reasoning-and-tool tasks, with higher decod
 throughput and fewer output tokens. This control uses the HOS 256K one-slot profile
 and a synthetic code prompt. Gufo's upstream table uses its own prompts and
 service geometry. [Gufo 0.41.0 Qwen4 benchmarks](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/models/qwen4-35b-a3b/BENCHMARKS.md#dflash2-against-mtp-users-and-depth)
+## Matched reasoning-budget qualification
+
+The same runner can stage four budget trials against the frozen Q8/MTP profile.
+Each trial uses Gufo 0.41.0 build `06aea4c`, OpenCode V2.5.1, one 256K slot,
+seed 309, and the original source, prompt and tool permissions. Each gets a fresh
+archived session, explicit session title and separate task checkout. This mode
+skips the greedy control. It uses the HOS profile preview for finite budgets.
+
+| Block | Frozen task | Effort | Completion cap | Reasoning budget | Required visible and tool reserve |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 0 | I3 implementer | medium | 16384 | server default | — |
+| 1 | I3 implementer | medium | 16384 | 384 | 4096 |
+| 2 | R3 reviewer | xhigh | 32768 | 3072 | 8192 |
+| 3 | R3 reviewer | xhigh | 32768 | server default | — |
+
+These are qualification candidates. The earlier frozen Q8/MTP trials reported
+per-step peaks of 483 reasoning tokens for I3 and 3,870 for R3. The finite arms
+leave 16,000 and 29,696 completion tokens respectively for other output, including
+tool arguments and Gufo's reasoning-end framing. Measure again against the matched
+controls. [Gufo 0.41.0 reasoning controls](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/server.md#reasoning-controls)
+
+```bash
+campaign="$HOME/.local/state/hos/benchmarks/q4-q8-agent-6c963df"
+probe="$HOME/.local/state/hos/benchmarks/q8-reasoning-budget"
+python3 docs/bench/gufo-speculation-pair.py prepare --budget-eval --source "$campaign" --root "$probe"
+bash -n "$probe/arm.sh"
+HOS_TEST_OPENCODE=/absolute/path/to/real/opencode \
+  python3 -m unittest discover -s tests -p test_gufo_speculation_pair.py -v
+# From an approved GPU benchmark window:
+python3 "$probe/probe.py" run --root "$probe"
+python3 "$probe/probe.py" report --root "$probe"
+```
+
+The CPU wire fixture sends the assembled body through the installed OpenCode
+client to a private scripted provider. It checks that both arms preserve the
+exact effort and explicit Chat completion cap and that the finite arm adds
+only the selected reasoning budget.
+
+Score the two I3 repairs using the frozen CPU scorer. It must see only
+`scripts/hos` changed and pass `tests/test_reasoning_telemetry.py`. Score both
+R3 reviews independently of their budget and latency. Each must leave the
+checkout clean and identify how `extract_usage` would turn absent cache
+telemetry into zero, cite the affected path, explain the hit-rate distortion
+and give an SSE regression example with a separate native `timings.cache_n`
+frame. Save the review verdict in the trial's `acceptance.json` with boolean
+`accepted`. Missing verdicts remain unknown in the report.
+
+Require both arms to pass independent acceptance and `completion_qualified`.
+That completion gate needs one native session, complete tool-call steps, a
+visible final stop, step counts matching Gufo request counts, and reported
+reasoning plus output counts within the role cap. The capped arm allows an
+eight-token measurement margin for UTF-8 completion and framing. Report peak
+and total reasoning/output, wall time and provider timing for each arm. If the
+control's measured peak never reaches the finite cap, treat the role result as
+an unexercised budget. One passing pair per role supports a follow-up trial.

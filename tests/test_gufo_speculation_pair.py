@@ -1,13 +1,15 @@
 import hashlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,6 +90,97 @@ private_canary 9
                          GUFO_IMAGE="fixture").items()))
             with self.assertRaisesRegex(ValueError, "differ beyond speculation"):
                 PROBE.profiles(source)
+
+    def test_budget_trials_change_only_the_preview_field_and_keep_role_limits(self):
+        order = {}
+        for block, arm, task in PROBE.BUDGET_SCHEDULE:
+            self.assertEqual(arm, "q8-mtp")
+            role = {"I3": "implementer", "R3": "reviewer"}[task]
+            hos = PROBE.load_script(f"budget_test_hos_{block}", ROOT / "scripts/hos")
+            policy = PROBE.budget_config(hos, block, role)
+            model = hos.local_opencode_config("gpu", role, "hos-gpu/worker", env={})[
+                "providers"]["hos-gpu"]["models"]["worker"]
+            order.setdefault(task, []).append((policy, model))
+        for task, entries in order.items():
+            with self.subTest(task=task):
+                self.assertEqual([policy["arm"] for policy, _ in entries],
+                                 ["control", "capped"] if task == "I3" else ["capped", "control"])
+                (finite, capped), (_, control) = sorted(entries, key=lambda pair: pair[0]["arm"])
+                budget = capped["body"].pop("reasoning_budget_tokens")
+                self.assertEqual(capped, control)
+                self.assertEqual(budget, finite["reasoning_budget_tokens"])
+                self.assertEqual(capped["body"]["max_completion_tokens"], finite["output_cap"])
+                self.assertGreaterEqual(finite["output_cap"] - budget, finite["visible_tool_reserve"])
+
+    def test_budget_usage_needs_tool_completion_a_visible_stop_and_reported_counters(self):
+        policy = {"output_cap": 16384, "reasoning_budget_tokens": 384}
+        steps = [("tool-calls", {"reasoning": 384, "output": 100}),
+                 ("stop", {"reasoning": 15, "output": 75})]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "native.jsonl"
+
+            def measure(rows):
+                path.write_text("\n".join(json.dumps({"type": "step_finish", "part": {
+                    "reason": reason, "tokens": counters, "message": "synthetic canary",
+                }}) for reason, counters in rows))
+                return PROBE.budget_completion(path, policy)
+
+            good = measure(steps)
+            self.assertTrue(good["completion_qualified"])
+            self.assertEqual((good["reasoning_tokens"], good["output_tokens"], good["tool_call_steps"]), (399, 175, 1))
+            self.assertNotIn("synthetic canary", json.dumps(good))
+            self.assertFalse(measure(steps[:-1])["completion_qualified"])
+            self.assertFalse(measure(steps[:-1] + [("length", steps[-1][1])])["completion_qualified"])
+            self.assertFalse(measure(steps[:-1] + [("stop", {"output": 20})])["usage_complete"])
+            self.assertFalse(measure([("tool-calls", {"reasoning": 393, "output": 10}), steps[1]])[
+                "completion_qualified"])
+
+    @unittest.skipUnless(os.environ.get("HOS_TEST_OPENCODE"), "set HOS_TEST_OPENCODE to the real V2 binary")
+    def test_native_opencode_wires_both_budget_pairs_to_private_provider(self):
+        fixture = PROBE.load_script("budget_mock_provider", ROOT / "scripts/hos-bench-compaction")
+        respond = fixture.fake_frames
+        received = []
+
+        def capture(payload, *args):
+            received.append({key: payload[key] for key in ("reasoning_effort", "reasoning_budget_tokens",
+                                                            "max_completion_tokens", "max_tokens") if key in payload})
+            return respond(payload, *args)
+
+        binary = os.environ["HOS_TEST_OPENCODE"]
+        with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), fixture.FixtureProvider) as server:
+            server.live, server.fault, server.requests, server.phase = False, None, [], "initial"
+            server.large_context = False
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
+            thread.start()
+            try:
+                with patch.object(fixture, "fake_frames", side_effect=capture):
+                    for block, _, task in PROBE.BUDGET_SCHEDULE:
+                        project = Path(temp) / str(block)
+                        project.mkdir()
+                        role = {"I3": "implementer", "R3": "reviewer"}[task]
+                        hos = PROBE.load_script(f"budget_wire_hos_{block}", ROOT / "scripts/hos")
+                        PROBE.budget_config(hos, block, role)
+                        overlay = hos.local_opencode_config("gpu", role, "hos-gpu/worker",
+                                                             env={"HOS_GPU_CONTEXT": "262144"})
+                        cfg = fixture.fixture_config(server.server_port, {"opencode": overlay})
+                        env = {f"XDG_{key}_HOME": str(project / key.lower())
+                               for key in ("CONFIG", "DATA", "CACHE", "STATE")}
+                        env.update(PATH=os.environ["PATH"], OPENCODE_CONFIG_CONTENT=json.dumps(cfg),
+                                   OPENCODE_TEST_HOME=str(project), OPENCODE_DISABLE_MODELS_FETCH="1",
+                                   OPENCODE_DISABLE_AUTOUPDATE="1")
+                        result = subprocess.run([binary, "run", "--standalone", "--archived", "--title",
+                                                 "Budget fixture", "--format", "json", "Reply ACK."],
+                                                cwd=project, env=env, capture_output=True, text=True, timeout=15)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(received, [
+            {"reasoning_effort": "medium", "max_completion_tokens": 16384},
+            {"reasoning_effort": "medium", "max_completion_tokens": 16384, "reasoning_budget_tokens": 384},
+            {"reasoning_effort": "xhigh", "max_completion_tokens": 32768, "reasoning_budget_tokens": 3072},
+            {"reasoning_effort": "xhigh", "max_completion_tokens": 32768},
+        ])
 
 
 def control_frames(prompt_tokens, *, content="def select_route(index, route):", generated=256,

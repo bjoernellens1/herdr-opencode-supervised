@@ -153,10 +153,10 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
 - [~] Qualify stable session prefixes and cache-aware context management (P0) {#context-prefix}
   by: cloud-vision
-  tech: The native fixture measures exact replay, a common prefix from two peer sockets, and isolated tool, schema, system and effort changes. The fixed/dynamic pair checks identical request bytes and native rendered counts against completion usage. CPU tests preserve missing counts and measured zero as distinct results. Live Q8 counters, backend peer identity and sustained cache-aware agent turns remain open.
+  tech: Managed Q8/MTP at 256K with one slot confirmed cold bypass, exact replay and cross-client prefix reuse with counted and identical requests in both cache arms. Both reused all 2,980 tokens on exact replay and 2,048 on the cross-client request. Isolated tool, schema, system and effort changes and sustained cache-aware agent turns still need live evidence.
 - [~] Compare fixed RAM caching with Gufo dynamic reserve and assess a larger SSD budget (P1) {#context-cache-budget}
   by: cloud-vision
-  tech: The frozen Q8/MTP pair holds the model, 256K context, one slot and SSD-off setting constant. Startup admission estimates 90 GiB for the fixed 8 GiB cap and 82 GiB for the dynamic 16 GiB reserve, including the common memory floor. Both arms sample free memory under HOS exclusive leases. Resident pressure, eviction, recovery and SSD sizing remain open.
+  tech: Managed Q8/MTP at 256K with one slot passed all four cache evidence gates with the fixed 8 GiB cap and the dynamic 16 GiB reserve. Minimum available RAM was 60.64 and 60.04 GiB respectively. Both reused the same token counts with SSD off. Retain the fixed candidate pending resident pressure, restart recovery and SSD sizing evidence.
 - [~] Verify native token counting for context admission (P1) {#context-token-count}
   by: cloud-failover-signals
   tech: Managed Q8/DFlash2 matched native count and terminal usage exactly for messages, tools, tool history and JSON Schema. Counts were 47, 189, 234 and 88 tokens. Long-input and vision qualification and a production admission decision remain open.
@@ -171,7 +171,7 @@ links: [activation, handover, watchdog]
 files: [scripts/hos, scripts/hos-gateway, scripts/hos-mcp, scripts/gen-opencode-config.py, tests/**, docs/GPU_PROFILES.md]
 - [~] Qualify optional per-request reasoning budgets without lowering established role effort {#structured-budget}
   by: cloud-failover-signals
-  tech: The GPU profile preview renders a finite Gufo budget only when it leaves the requested visible and tool-call reserve inside the existing role output cap. CPU tests cover invalid limits, disabled reasoning and unchanged launch defaults. Throughput, request feedback and workload quality still need live qualification.
+  tech: The GPU profile preview enforces visible-output reserves within established role caps. A staged Q8/MTP 256K one-slot fixture compares medium implementer and XHigh reviewer with and without finite budgets. Installed OpenCode sent the expected fields to a private fixture provider. Live completion, request timing and independent task scores remain the acceptance gates.
 - [~] Qualify native constrained function arguments and JSON Schema outputs in actual HOS workflows {#structured-tools}
   by: cloud-failover-signals
   tech: Managed Q8/DFlash2 produced strictly validated function arguments and JSON Schema output for the fixture's HOS spawn proposals. An unsupported field returned HTTP 400. Separate CPU fixtures verify ownership, revision and approval. Native OpenCode workflow acceptance remains open.

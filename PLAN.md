@@ -16,10 +16,11 @@ files: [scripts/hos, scripts/hos-mcp, scripts/hos-supervisor, scripts/hos-quota-
 ## Deployment and installer closure (P0) {#deploy}
 needs: [foundation]
 files: [scripts/install.sh, scripts/hos-install, scripts/opencode-wrapper.sh, herdr/templates/**, claude/**, codex/**, docs/SETUP.md]
-- [~] Review and finish PR #27 installer inventory improvements {#deploy-pr27}
-  evidence: PR #27 at 7097f3d; CI #125 green; 338 tests reported. Review changes and merge only with authorized policy.
-- [ ] Verify installed revision, clean checkout, leases and services; reconcile staged isolated config with canonical generator {#deploy-preflight}
-  from: roadmap
+- [x] Review and consolidate PR #27 installer inventory improvements {#deploy-pr27}
+  by: codex
+  tech: Reviewed 7097f3d and consolidated with PR #28 at 4399c59. Independently verified 338 tests and 1,156 subtests on the consolidated tree.
+- [~] Verify installed revision, clean checkout, leases and services; reconcile staged isolated config with canonical generator {#deploy-preflight}
+  by: codex
 - [ ] Deploy approved revision at idle maintenance boundary with verified backups and rollback {#deploy-activate}
 - [ ] Verify new service processes, checksums, provider routing, templates, skills and host-specific permissions {#deploy-verify}
 
@@ -30,17 +31,24 @@ needs: [foundation]
 files: [PLAN.md, docs/AGENTS.md, templates/**]
 - [x] Define canonical Agenttrail-compatible plan with stable IDs and dependencies {#plan-ui-file}
   evidence: this PLAN.md.
-- [ ] Read Herdr app instructions and audit/pin Agenttrail mod before adding it to the existing layout {#plan-ui-install}
-- [ ] Demonstrate live status updates, actual worker assignments and focused repository view {#plan-ui-live}
-- [ ] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
+- [x] Audit the installed Agenttrail mod and verify its existing layout integration {#plan-ui-install}
+  by: codex
+  tech: Shipped mod files match upstream 3785d4e; pinned Agenttrail 0.4.1. The existing main-blueprint layout references the mod and herdr-app check passed.
+- [~] Demonstrate live status updates, actual worker assignments and focused repository view {#plan-ui-live}
+  by: codex
+- [~] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
+  by: agenttrail-audit
 
 Agenttrail is read-only. Source: https://herdr.dev/mods/sodiumsun/agenttrail--herdr--agenttrail/ and https://github.com/sodiumsun/agenttrail. Inspect upstream recipe; do not blindly run init or add duplicate task tracking. Native Claude/Codex log adapters do not imply native OpenCode task attribution. Update this plan at assignment start, completion and blockers; only supervisor closes gates after independent evidence. Keep local event and transcript data private.
 
 ## Qwen4 Q8 migration (P0) {#q8}
 needs: [deploy]
 files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.example, config/opencode.json, tests/test_gpu_profiles.py, docs/GPU_PROFILES.md, docs/CONTEXT_BENCH.md, docs/bench/**]
-- [ ] Pin exact UD-Q8_K_XL shards and matching DFlash2 drafter; preserve Q4 fallback and check disk budget {#q8-weights}
-- [ ] Make model identity, quantization, session count, reasoning default, sampling and cache namespace explicit in managed configuration {#q8-config}
+- [~] Pin exact UD-Q8_K_XL shards and matching DFlash2 drafter; preserve Q4 fallback and check disk budget {#q8-weights}
+  by: codex
+  tech: Download and SHA-256 verification in progress. Pinned upstream weights 3260a77 and drafter 66d7eb4.
+- [~] Make model identity, quantization, session count, reasoning default, sampling and cache namespace explicit in managed configuration {#q8-config}
+  by: q8-profile-config
 - [ ] Establish Q8 256K one-session admission and smoke; measure cold/warm memory and complete unload {#q8-smoke}
 - [ ] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks; validate real thinking/tool calls {#q8-quality}
 - [ ] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
@@ -169,7 +177,7 @@ files: [docs/VALIDATION.md, docs/bench/**, PLAN.md]
 1M is optional and not a production blocker. Use focused PRs and independent reviews. No scientific workloads. Protect unrelated live jobs. Measure first-attempt acceptance, review precision, wall time, generated/reasoning tokens, cache reuse, tool calls, denials, interventions and cloud usage where observable. Missing metric is unknown, not zero.
 
 ## decisions
-- 2026-12-11: PR #26 merged; PR #27 installer follow-up is the current open HOS implementation PR.
+- 2026-12-11: Consolidated PRs #27 and #28 in the isolated production checkout. This checkout carries the canonical plan. The existing main checkout has a locally drafted plan and validation notes.
 - 2026-12-11: User prefers Qwen4 UD-Q8_K_XL; target DFlash2, 256K initial, 512K after quality/memory/stability gates. Preserve Q4 fallback; do not carry over Q4 estimates as Q8 measurements.
 - 2026-12-11: Shared GPU execution is mandatory; one loaded server with capacity-based admission, including serialized service when needed.
 - 2026-12-11: Agenttrail reads this plan; no competing task tracker. Update task states with evidence, actual agent names and revision references.

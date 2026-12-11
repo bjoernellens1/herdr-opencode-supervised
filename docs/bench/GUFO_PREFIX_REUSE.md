@@ -50,8 +50,31 @@ python3 docs/bench/gufo-prefix-reuse.py --port 18080 --run-id q8-prefix-001 \
   > /tmp/hos-q8-prefix-001.json
 ```
 
-Native Q8 measurements, production proxy identity checks, sustained agent-turn reuse
-and cache behavior under contention remain pending.
+Native Q8/MTP at 256K with an 8 GiB RAM budget completed all 12 counted cases.
+Exact replay reused 2,981 tokens. The separate client reused 2,048 tokens. In
+this fixture, changing the tool description or system text reused zero,
+changing the schema reused 2,048, and changing medium to high effort reused
+2,981. Production proxy identity and cache behavior under contention remain open.
+
+## Interleaved native OpenCode sessions
+
+On 2026-12-11, a reserved Q8/MTP service with one 256K slot, an 8 GiB RAM
+budget and SSD caching off served two isolated OpenCode V2.5.1 sessions. The
+fixture alternated four turns per session. Every reply matched the expected
+acknowledgment or that session's own synthetic marker. The two cold requests
+reported zero reuse. The six warm requests reported 10,089–10,470 cached
+tokens, equal to 99.62–99.64% of their prompts. The lowest available memory
+was 54.84 GiB against a 16 GiB floor. Mean cold time to first visible text was
+7.697 s and median warm time was 0.979 s. The warm prompts had different
+conversation histories and this timing comparison is observational.
+
+The first scorer used a 16-token limit from the raw prefix fixture and
+rejected these agent responses. The private evidence includes an independent
+rescore of the Gufo completion usage against both sessions' stored cache
+totals. The reserved service unloaded. Two follow-up runs stopped on exact
+reply failures, one on the first acknowledgment and one on turn five after
+three verified warm cache hits. Exact task repeatability and production
+gateway behavior remain open.
 
 ## Fixed RAM cap versus dynamic reserve
 

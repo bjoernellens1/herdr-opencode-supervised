@@ -179,6 +179,12 @@ the old local action fence are also checked. The report's
 the verified generation. The fixture discards the synthetic project state when
 it exits.
 
+The 2026-12-11 composed run on `26f59fc` passed against real reserved Q8/MTP.
+Native turn 0 produced the exact reply, generation 2 sealed checkpoint 2,
+and the private cloud MCP adapter adopted generation 3 and acknowledged the
+same pending report. The previous checkpoint and stale local approval were
+rejected. The original local terminal remained live until fixture cleanup.
+
 ```bash
 python3 tests/fixtures/private_hos_q8_continuation.py \
   --cpu-only --approved-task-id --terminal-tool-choice-none --handback \

@@ -270,7 +270,7 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, docs/FA
   tech: CPU fixtures cover explicit checkpoint approval, one claim by the original cloud holder and abort to a fresh local generation. Audited rebind checks the original terminal and contiguous abort history together with current ownership. Live continuation and local harness permission verification remain open.
 - [~] Test cloud auto-resume, stale actions, repeat exhaustion and explicit handback; automate only after acceptance {#handback-test}
   by: cloud-sharing
-  tech: A private installed Herdr/OpenCode run preserved the verified checkpoint and report acknowledgment through explicit handback. The original cloud holder alone claimed generation 3, its adapter adopted that generation before acknowledging the pending report, and the original local supervisor stayed live with stale actions fenced. Authenticated cloud continuation, automatic resume and repeat exhaustion remain open.
+  tech: Real managed Q8/MTP completed native turn 0 through the private relay. Local generation 2 sealed the exact receipt and pending report, and the original cloud fixture holder claimed generation 3 and acknowledged that report. The live local terminal stayed up and stale actions were fenced. Recovery was simulated. Authenticated cloud continuation, automatic resume and repeat exhaustion remain open.
 
 ## F7 fencing and restart recovery (P1) {#recovery}
 needs: [handback]

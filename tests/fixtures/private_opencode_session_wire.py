@@ -65,15 +65,15 @@ class CacheProvider(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def turn(opencode, checkout, env, session):
+def turn(opencode, checkout, env, session, *, prompt=PROMPT, reply=REPLY, timeout=15):
     command = [opencode, "run", "--standalone", "--format", "json", "--archived", "--title", "Private cache session",
-               *(["--session", session] if session else []), PROMPT]
-    result = subprocess.run(command, cwd=checkout, env=env, capture_output=True, text=True, timeout=15, check=True)
+               *(["--session", session] if session else []), prompt]
+    result = subprocess.run(command, cwd=checkout, env=env, capture_output=True, text=True, timeout=timeout, check=True)
     events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
     session_ids = {row["sessionID"] for row in events if row.get("sessionID")}
     visible = "".join(row["part"]["text"] for row in events if row["type"] == "text")
     stops = [row["part"] for row in events if row["type"] == "step_finish"]
-    fail_unless(len(session_ids) == 1 and len(stops) == 1 and stops[0]["reason"] == "stop" and visible == REPLY,
+    fail_unless(len(session_ids) == 1 and len(stops) == 1 and stops[0]["reason"] == "stop" and visible == reply,
                 "the native CLI did not expose one completed session turn")
     return session_ids.pop(), stops[0]["tokens"]["cache"]["read"]
 

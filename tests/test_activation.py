@@ -1,9 +1,17 @@
 import json
+import select
+import signal
 import sqlite3
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from test_supervisor import SupBase
+
+
+RECOVERY_CHILD = Path(__file__).with_name("fixtures") / "recovery_process.py"
 
 
 class ActivationController(SupBase):
@@ -103,6 +111,51 @@ class ActivationController(SupBase):
         active = self.call("activation-finalize", "--receipt", receipt)
         self.assertEqual((active["state"], active["terminal"]), ("active", "terminal-1"))
         self.assertEqual(self.call("activation-finalize", "--receipt", receipt), active)
+        self.verify_owner("local-supervisor", 2)
+        self.call("check", "--holder", "local-supervisor", "--generation", "2")
+        self.call("check", "--holder", "codex:default", "--generation", "1", expect=3)
+
+    def test_finalize_recovers_exact_result_after_commit_before_reply_sigkill(self):
+        attempt = self.reserve(self.signal("lost-finalize-reply"))["attempt"]
+        self.verify_owner("codex:default", 2, "activation_pending", "local-supervisor")
+        finalize = ("activation-finalize", "--receipt", self.outcome(attempt, "ready", "terminal-1"))
+        status = ("activation-status", "--attempt", attempt["id"])
+        command = [sys.executable, "-B", "-u", str(RECOVERY_CHILD), "after-commit", str(self.state.parent),
+                   "--project", self.project, *finalize]
+        with subprocess.Popen(command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as process:
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 10)[0],
+                                "finalize did not enter the post-commit boundary")
+                line = process.stdout.readline()
+                if not line and process.poll() is not None:
+                    self.fail(f"finalize exited before the post-commit boundary: {process.stderr.read()}")
+                boundary = json.loads(line)
+                self.assertEqual(boundary["boundary"], "after-commit")
+                self.verify_owner("local-supervisor", 2)
+                committed = self.call(*status)
+                self.assertEqual(committed, boundary["value"])
+                self.assertEqual((committed["state"], committed["generation"], committed["terminal"]),
+                                 ("active", 2, "terminal-1"))
+                process.kill()
+                self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+                self.assertEqual(process.stdout.read(), "")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=5)
+
+        journal = self.call("journal", "--tail", "100")
+        self.assertEqual([json.loads(row["detail"]) for row in journal if row["event"] == "activation_active"],
+                         [{"id": attempt["id"], "generation": 2, "terminal": "terminal-1", "reason": None}])
+        self.verify_owner("local-supervisor", 2)
+        self.assertEqual(self.call(*status), committed)
+        self.assertEqual(self.call(*finalize), committed)
+        changed = self.outcome(attempt, "ready", "terminal-2")
+        result = self.sup("--project", self.project, "activation-finalize", "--receipt", changed, expect=4)
+        self.assertIn("different terminal outcome", result.stderr)
+        self.assertEqual(self.call(*status), committed)
+        self.assertEqual(self.call("journal", "--tail", "100"), journal)
         self.verify_owner("local-supervisor", 2)
         self.call("check", "--holder", "local-supervisor", "--generation", "2")
         self.call("check", "--holder", "codex:default", "--generation", "1", expect=3)

@@ -73,7 +73,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   from: roadmap
 - [~] Qualify Q8 visual tasks and enable vision by default after acceptance {#q8-vision-accept}
   by: cloud-vision
-  tech: Both one-slot 256K native and OpenCode arms passed the six-turn fixture. At 256K with two slots, both DFlash2 OpenCode sessions passed 14/14 and one of two MTP sessions passed. At 512K with one slot, MTP passed ten native requests and all 28 facts in 37.36 s, with 55.82 GiB minimum available RAM. The 512K two-slot MTP vision preview failed admission at 107.0 GiB available against 114 GiB required. Harness qualification at 512K, repeatability and larger profiles remain open.
+  tech: Both one-slot 256K native and OpenCode arms passed the six-turn fixture. At 256K with two slots, both DFlash2 OpenCode sessions passed 14/14 and one of two MTP sessions passed. At 512K with one slot, MTP passed ten native requests and both fresh six-turn OpenCode sessions, scoring 14/14 in each session at 38.34 s and 33.02 s, with at least 55.28 GiB available. The 512K two-slot MTP vision preview failed admission at 107.0 GiB available against 114 GiB required. Sustained higher occupancy, two-slot repeatability and production selection remain open.
   from: roadmap
 - [~] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
   by: codex

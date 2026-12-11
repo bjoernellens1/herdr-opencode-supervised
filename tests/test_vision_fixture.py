@@ -180,11 +180,12 @@ class VisionFixture(unittest.TestCase):
         payload = bench.request("mixed", bench.load_images(), 0)
         with TemporaryDirectory() as temporary, patch.object(bench.subprocess, "run") as execute:
             execute.return_value.returncode = 1
-            native = bench.OpenCodeSession(Path("/opencode-fixture"), Path(temporary), 18080)
+            native = bench.OpenCodeSession(Path("/opencode-fixture"), Path(temporary), 18080, 524288)
             self.assertEqual(native.reply(payload), (None, None))
             command, = execute.call_args.args
             config = json.loads(execute.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
             model = config["providers"]["hos-gpu"]["models"]["worker"]
+            self.assertEqual(model["limit"]["context"], 524288)
             self.assertEqual(model["body"]["response_format"], payload["response_format"])
             self.assertEqual(model["body"]["seed"], payload["seed"])
             self.assertEqual(model["body"]["stream_options"], {"include_usage": True})

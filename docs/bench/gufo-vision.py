@@ -394,8 +394,9 @@ def opencode_receipt(raw, previous_session):
 
 
 class OpenCodeSession:
-    def __init__(self, path, root, port):
+    def __init__(self, path, root, port, context):
         self.path, self.root, self.port, self.session = path, root, port, None
+        self.context = context
         self.env = {"PATH": "/usr/bin:/bin", "TERM": "dumb", "LANG": "C.UTF-8", "HOME": str(root / "home")}
         for name in ("CONFIG_HOME", "CACHE_HOME", "DATA_HOME", "STATE_HOME", "RUNTIME_DIR"):
             self.env["XDG_" + name] = str(root / name.lower())
@@ -413,7 +414,7 @@ class OpenCodeSession:
     def request_relayed(self, payload, relay):
         model = {"modelID": MODEL, "name": "Private HOS vision qualification",
                  "capabilities": {"input": ["text", "image"], "output": ["text"], "tools": False},
-                 "limit": {"context": 262144, "output": payload["max_completion_tokens"]},
+                 "limit": {"context": self.context, "output": payload["max_completion_tokens"]},
                  "body": {key: payload[key] for key in (
                      "reasoning_effort", "temperature", "top_p", "top_k", "seed", "response_format", "reasoning_budget_tokens")
                           if key in payload}}
@@ -551,7 +552,7 @@ def main(argv=None):
     parser.add_argument("--slots", type=int, choices=(1, 2), default=1)
     parser.add_argument("--speculative", choices=("dflash2", "mtp"), default="dflash2")
     parser.add_argument("--rounds", type=int, choices=range(1, 5))
-    parser.add_argument("--sustained", action="store_true", help="run three image and text pairs in one 256K session")
+    parser.add_argument("--sustained", action="store_true", help="run three image and text pairs in one session")
     parser.add_argument("--opencode", type=Path, help="run the sustained workload with an absolute OpenCode V2 executable")
     parser.add_argument("--reasoning-budget-tokens", type=int, help="cap reasoning only in this sustained benchmark")
     args = parser.parse_args(argv)
@@ -560,8 +561,8 @@ def main(argv=None):
         parser.error("--reasoning-budget-tokens requires --sustained and at least 128 remaining completion tokens")
     if args.live != bool(args.invocation) or (args.invocation and not re.fullmatch(r"[a-f0-9]{32}", args.invocation)):
         parser.error("--live requires the already-running managed service --invocation")
-    if args.sustained and (args.context != 262144 or args.rounds is not None):
-        parser.error("--sustained uses one fixed six-turn 256K workload")
+    if args.sustained and args.rounds is not None:
+        parser.error("--sustained uses one fixed six-turn workload")
     if args.opencode is not None and (not args.live or not args.sustained or not args.opencode.is_absolute()):
         parser.error("--opencode requires --live, --sustained and an absolute executable path")
     args.rounds = args.rounds or 2
@@ -573,7 +574,7 @@ def main(argv=None):
             result = run(hos, args, images, floor)
         else:
             with tempfile.TemporaryDirectory(prefix="hos-vision-opencode-") as temp:
-                result = run(hos, args, images, floor, OpenCodeSession(args.opencode, Path(temp), GUFO[1]))
+                result = run(hos, args, images, floor, OpenCodeSession(args.opencode, Path(temp), GUFO[1], args.context))
     else:
         cases = {name: (CASES | FOLLOWUPS)[name][2] for pair in SUSTAINED_PAIRS for name in pair} if args.sustained else {
             name: case[2] for name, case in CASES.items()}

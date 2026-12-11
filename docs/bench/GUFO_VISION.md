@@ -217,3 +217,17 @@ The wrapper owns active floor monitoring and shutdown. Retain the result only
 with verified model, port, drop-in and lease cleanup and the original profile
 hash. The offline OpenCode test exercises the same inputs and path with
 scripted token and reply data. Live quality and memory remain to be measured.
+
+The reserved 512K one-slot Q8/MTP working-context test passed on 2026-12-11.
+OpenCode 2.5.1 acknowledged the two image attachments, then returned all four
+exact fields from those images and the two buried text markers in the same
+session without new attachments. Gufo's count and terminal usage both reported
+321,676 prompt tokens for the recall turn. Each turn reached Gufo once and
+completed normally. The two turns took 148.50 seconds. The reservation and
+cleanup took 160.22 seconds.
+
+The minimum sampled available memory was 38.53 GiB against the 16 GiB floor.
+The queue was empty before the test and after both turns. The managed backends
+unloaded, the original profile digest matched, and the leases released. This
+result qualifies the bounded one-slot high-occupancy workload. Two-slot
+vision and production selection still require their own gates.

@@ -10,8 +10,8 @@ import re
 import statistics
 import sys
 
-COUNTS = ("input_uncached", "cache_read", "cache_write", "output", "retries",
-          "evidence_correct", "evidence_total", "manual_handover_tokens")
+RUN_COUNTS = ("input_uncached", "cache_read", "cache_write", "output", "retries", "manual_handover_tokens")
+COUNTS = RUN_COUNTS + ("evidence_correct", "evidence_total")
 IDENTITY = ("task", "replicate", "supervisor", "model", "revision")
 PAIR_IDENTITY = IDENTITY + ("cold_or_warm",)
 REQUIRED = set(COUNTS + PAIR_IDENTITY + ("arm", "accepted", "wall_s", "usage_source"))
@@ -39,7 +39,7 @@ def pair_key(row):
     return tuple(row[k] for k in PAIR_IDENTITY)
 
 
-def evaluate_campaign(campaign, runs, reviews, baseline):
+def campaign_pairs(campaign, baseline):
     if (not isinstance(campaign, dict) or type(campaign.get("schema_version")) is not int
             or campaign["schema_version"] != 1 or not digest(campaign.get("protocol_sha256"))):
         raise ValueError("Invalid campaign schema or protocol digest")
@@ -70,6 +70,11 @@ def evaluate_campaign(campaign, runs, reviews, baseline):
         pairs[key] = spec
     if len(tasks) < CAMPAIGN_TASKS:
         raise ValueError(f"Campaign requires at least {CAMPAIGN_TASKS} distinct frozen tasks")
+    return arms, pairs, tasks
+
+
+def evaluate_campaign(campaign, runs, reviews, baseline):
+    arms, pairs, tasks = campaign_pairs(campaign, baseline)
 
     verdicts = {}
     for review in reviews:
@@ -122,21 +127,40 @@ def valid(row):
         raise ValueError("Blank evaluation arm or usage source")
     if type(row["accepted"]) is not bool:
         raise ValueError("Invalid acceptance")
-    for k in COUNTS:
-        if type(row[k]) is not int or row[k] < 0:
-            raise ValueError("Counts must be non-negative integers (unknown is not zero): " + k)
+    validate_metrics(row, COUNTS)
     if row["evidence_correct"] > row["evidence_total"]:
         raise ValueError("Evidence numerator exceeds denominator")
+    return row
+
+
+def validate_metrics(row, fields):
+    for k in fields:
+        if k in ("input_uncached", "cache_write") and row[k] is None:
+            continue  # Validated together against the native input total below.
+        if type(row[k]) is not int or row[k] < 0:
+            raise ValueError("Counts must be non-negative integers (unknown is not zero): " + k)
+    input_total(row)
     if (type(row["wall_s"]) not in (int, float) or not math.isfinite(row["wall_s"])
             or row["wall_s"] <= 0):
         raise ValueError("Invalid elapsed time")
-    return row
 
 def input_total(row):
-    return sum(row[k] for k in ("input_uncached", "cache_read", "cache_write"))
+    uncached, read, write = (row[key] for key in ("input_uncached", "cache_read", "cache_write"))
+    reported = row.get("input_total")
+    if uncached is None or write is None:
+        if uncached is not None or write is not None or type(reported) is not int or reported < read:
+            raise ValueError("Unknown cache writes require unknown uncached input and an exact native input total")
+        return reported
+    computed = uncached + read + write
+    if "input_total" in row and (type(reported) is not int or reported != computed):
+        raise ValueError("Native input total differs from its reported buckets")
+    return computed
 
 def aggregate(rows):
-    out = {k: sum(row[k] for row in rows) for k in COUNTS}
+    out = {}
+    for key in COUNTS:
+        values = [row[key] for row in rows]
+        out[key] = None if None in values else sum(values)
     out["runs"] = len(rows)
     out["accepted"] = sum(row["accepted"] for row in rows)
     out["input_total"] = sum(input_total(row) for row in rows)
@@ -193,6 +217,97 @@ def read_jsonl(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
+def read_campaign(path, expected_digest):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise ValueError("Campaign digest differs from the pre-recorded digest")
+    return json.loads(raw)
+
+
+def unique_fields(items):
+    mapping = dict(items)
+    if len(mapping) != len(items):
+        raise ValueError("Duplicate JSON field")
+    return mapping
+
+
+def codex_receipt(raw, result):
+    """Extract exact non-overlapping counters for one completed exec turn."""
+    boundaries = collections.defaultdict(list)
+    message = None
+    for line, raw_line in enumerate(raw.splitlines(), 1):
+        if not raw_line.strip():
+            continue
+        try:
+            event = json.loads(raw_line, object_pairs_hook=unique_fields)
+        except ValueError as exc:
+            raise ValueError(f"Malformed or duplicate Codex receipt field on line {line}") from exc
+        if not isinstance(event, dict) or not text(event.get("type")):
+            raise ValueError(f"Missing Codex event type on line {line}")
+        kind = event["type"]
+        if kind in ("thread.started", "turn.started", "turn.completed", "turn.failed"):
+            boundaries[kind].append((line, event))
+        if kind == "item.completed":
+            item = event.get("item")
+            if not isinstance(item, dict):
+                raise ValueError(f"Malformed Codex item on line {line}")
+            if item.get("type") == "agent_message" and item.get("phase") in (None, "final_answer"):
+                message = line, item.get("text")
+    required = ("thread.started", "turn.started", "turn.completed")
+    if any(len(boundaries[kind]) != 1 for kind in required) or boundaries["turn.failed"]:
+        raise ValueError("Expected one successful Codex turn and one usage receipt")
+    (thread_line, thread), (start_line, _), (usage_line, completion) = (boundaries[kind][0] for kind in required)
+    if (not text(thread.get("thread_id")) or message is None or not text(message[1])
+            or not thread_line < start_line < message[0] < usage_line):
+        raise ValueError("Codex receipt lacks an ordered native final message")
+    final = message[1].encode("utf-8")
+    if result not in (final, final + b"\n"):
+        raise ValueError("Result artifact differs from the native final message")
+    usage = completion.get("usage")
+    buckets = ("input_tokens", "cached_input_tokens", "output_tokens")
+    if not isinstance(usage, dict) or any(type(usage.get(key)) is not int or usage[key] < 0 for key in buckets):
+        raise ValueError("Codex usage buckets are missing or invalid (unknown is not zero)")
+    total, read, output = (usage[key] for key in buckets)
+    write = usage.get("cache_write_input_tokens")
+    if "cache_write_input_tokens" in usage and (type(write) is not int or write < 0):
+        raise ValueError("Codex cache-write counter is invalid")
+    if read > total or (write is not None and read + write > total) or not total or not output:
+        raise ValueError("Codex usage counters are inconsistent with a completed response")
+    if "reasoning_output_tokens" in usage:
+        reasoning = usage["reasoning_output_tokens"]
+        if type(reasoning) is not int or not 0 <= reasoning <= output:
+            raise ValueError("Codex reasoning tokens exceed the reported output")
+    uncached = total - read - write if write is not None else None
+    return {"input_total": total, "input_uncached": uncached, "cache_read": read,
+            "cache_write": write, "output": output}, usage_line
+
+
+def ingest_codex(campaign, receipt, capture, prompt, result, baseline):
+    arms, pairs, _ = campaign_pairs(campaign, baseline)
+    fields = PAIR_IDENTITY + ("run_id", "arm", "position", "wall_s", "retries", "manual_handover_tokens")
+    if not isinstance(capture, dict) or set(capture) != set(fields) | {"exit_code", "receipt_sha256"}:
+        raise ValueError("Codex capture requires the exact recorded identities and measured counters")
+    row = {key: capture[key] for key in fields}
+    validate_identity(row)
+    spec = pairs.get(pair_key(row))
+    if spec is None or not text(row["arm"]) or row["arm"] not in arms or not text(row["run_id"]):
+        raise ValueError("Codex capture does not identify a frozen campaign run")
+    if row["cold_or_warm"] == "warm":
+        raise ValueError("Warm continuation needs per-turn usage evidence; Codex exec can report cumulative thread totals")
+    row["prompt_sha256"] = hashlib.sha256(prompt).hexdigest()
+    if (type(row["position"]) is not int or row["position"] != spec["order"].index(row["arm"]) + 1
+            or row["prompt_sha256"] != spec["prompt_sha256"]):
+        raise ValueError("Codex capture differs from the frozen prompt or arm order")
+    receipt_sha256 = hashlib.sha256(receipt).hexdigest()
+    if type(capture["exit_code"]) is not int or capture["exit_code"] != 0 or capture["receipt_sha256"] != receipt_sha256:
+        raise ValueError("Codex capture did not record a successful process with this exact receipt")
+    usage, line = codex_receipt(receipt, result)
+    row.update(usage, usage_source=f"codex-exec-json:sha256:{receipt_sha256}#line={line}",
+               result_sha256=hashlib.sha256(result).hexdigest())
+    validate_metrics(row, RUN_COUNTS)
+    return row
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("jsonl", type=Path)
@@ -200,23 +315,34 @@ def main():
     p.add_argument("--campaign", type=Path, help="frozen campaign manifest JSON")
     p.add_argument("--campaign-sha256", help="manifest digest recorded before execution")
     p.add_argument("--acceptance", type=Path, help="separate independent acceptance receipts JSONL")
+    p.add_argument("--ingest-codex", type=Path, metavar="CAPTURE", help="use JSONL as a saved Codex exec receipt")
+    p.add_argument("--prompt", type=Path, help="exact prompt artifact used in the captured run")
+    p.add_argument("--result", type=Path, help="raw final result artifact used by the independent checker")
     args = p.parse_args()
     campaign_options = (args.campaign, args.campaign_sha256, args.acceptance)
-    if any(campaign_options) and not all(campaign_options):
+    if args.ingest_codex:
+        if not all((args.campaign, args.campaign_sha256, args.prompt, args.result)) or args.acceptance:
+            p.error("Codex ingestion requires --campaign, --campaign-sha256, --prompt and --result")
+    elif args.prompt or args.result:
+        p.error("--prompt and --result require --ingest-codex")
+    elif any(campaign_options) and not all(campaign_options):
         p.error("--campaign, --campaign-sha256 and --acceptance must be supplied together")
     try:
+        if args.ingest_codex:
+            row = ingest_codex(read_campaign(args.campaign, args.campaign_sha256), args.jsonl.read_bytes(),
+                               json.loads(args.ingest_codex.read_bytes(), object_pairs_hook=unique_fields),
+                               args.prompt.read_bytes(), args.result.read_bytes(), args.baseline)
+            print(json.dumps(row, allow_nan=False))
+            return 0
         if args.campaign:
-            raw_manifest = args.campaign.read_bytes()
-            if hashlib.sha256(raw_manifest).hexdigest() != args.campaign_sha256:
-                raise ValueError("Campaign digest differs from the pre-recorded digest")
-            report = evaluate_campaign(json.loads(raw_manifest), read_jsonl(args.jsonl),
+            report = evaluate_campaign(read_campaign(args.campaign, args.campaign_sha256), read_jsonl(args.jsonl),
                                        read_jsonl(args.acceptance), args.baseline)
             report["campaign"]["manifest_sha256"] = args.campaign_sha256
         else:
             report = evaluate(read_jsonl(args.jsonl), args.baseline)
         print(json.dumps(report, indent=2, allow_nan=False))
         return 0
-    except (ValueError, OSError, TypeError, KeyError) as exc:
+    except (ValueError, OSError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         print("INVALID:", exc, file=sys.stderr)
         return 1
 

@@ -175,6 +175,51 @@ for audit. A whole missing pair invalidates the campaign score. Preserve setup
 and usage failures in a separate coverage report until all required run counters
 can be established.
 
+### Import a saved Codex receipt
+
+Save one native `codex exec --json` stream per run, the exact submitted prompt and
+the raw final response used for review. The importer hashes the result after
+checking it matches the last native final message. A single terminal newline is
+allowed. Keep the receipt and artifacts private. The installed Codex CLI 0.177.1
+serializes the cache-write field in `turn.completed`. Earlier versions can emit
+exact input, cached input and output totals without that field. [Codex 0.177.1 event schema](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/exec/src/exec_events.rs#L56-L68), [Codex 0.121.0 event schema](https://github.com/openai/codex/blob/rust-v0.121.0/codex-rs/exec/src/exec_events.rs#L55-L63)
+
+Use this importer for cold runs in fresh threads. Codex CLI 0.177.1 emits the
+latest cumulative thread usage, and a resumed thread can restore earlier usage.
+Warm continuation needs separately verified per-turn accounting. [Codex 0.177.1 JSONL event processor](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L115-L126), [Codex 0.177.1 session restore](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/core/src/session/mod.rs#L1773-L1781)
+
+Record the observed task, replicate, supervisor, model, Git revision, cache state,
+arm and position with the run ID. Use the measured subprocess duration as `wall_s`
+and record the exit code, exact receipt SHA-256, retry count and manual handover
+tokens. The run counters must cover the same invocation as the receipt.
+
+```json
+{
+  "task": "navigation-vision", "replicate": 1, "supervisor": "codex", "model": "PINNED_MODEL",
+  "revision": "FULL_STARTING_GIT_SHA", "cold_or_warm": "cold", "arm": "baseline", "position": 1,
+  "run_id": "navigation-vision-baseline", "wall_s": 12.5, "retries": 0, "manual_handover_tokens": 0,
+  "exit_code": 0, "receipt_sha256": "SHA256_OF_NATIVE_JSONL"
+}
+```
+
+```bash
+hos-context-eval /private/path/native.jsonl --ingest-codex /private/path/capture.json \
+  --campaign /private/path/manifest.json --campaign-sha256 "$recorded_manifest_sha256" \
+  --prompt /private/path/prompt.txt --result /private/path/final.json >> /private/path/runs.jsonl
+```
+
+Import checks the observed metadata and prompt against the frozen manifest. It
+counts cache reads and writes once by subtracting both from native total input,
+and takes output directly from the native receipt. If the receipt omits cache
+writes, `cache_write` and `input_uncached` stay unknown for that run and its arm
+aggregate. Exact input and output totals still contribute to token volume and
+tokens per accepted task. A reported zero reflects the CLI counter. Codex can
+serialize zero when an upstream response omits cache-write details. [Codex 0.177.1 usage conversion](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/codex-api/src/sse/responses.rs#L114-L145), [Codex 0.177.1 cache-usage test](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/codex-api/src/sse/responses.rs#L863-L886)
+
+Missing total usage, invalid duration, duplicate usage and failed or incomplete
+streams yield no row. Record those runs in the coverage report. The importer runs
+offline, and the separate reviewer receipt records task acceptance.
+
 Read `relative_cloud_tokens_per_accepted_reduction_pct` alongside acceptance,
 evidence recall, wall time and manual handover. This percentage compares total
 observed cloud spend per accepted task, including failed attempts. It is unknown

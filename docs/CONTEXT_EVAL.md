@@ -63,6 +63,34 @@ checkout after checking Git identity. This evidence covers explicit handoff
 with scripted providers. Automatic memory injection and live model qualification
 remain separate.
 
+### Native Codex and OpenCode handoffs (M2 and M3)
+
+```bash
+python3 -B tests/fixtures/private_cross_harness_memory.py --gate M2 \
+  --codex /absolute/path/to/codex --opencode /absolute/path/to/opencode \
+  --memex /absolute/path/to/verified/memex
+python3 -B tests/fixtures/private_cross_harness_memory.py --gate M3 \
+  --claude /absolute/path/to/claude --opencode /absolute/path/to/opencode \
+  --memex /absolute/path/to/verified/memex
+```
+
+In M2 a fresh Codex 0.177.1 turn records an explicit alpha decision in its
+native rollout. Pinned Memex recovers the exact record and source path. A fresh
+OpenCode 2.5.1 session uses one scoped HOS inbox call and returns the decision
+with the original session, file and record ID. The first provider request
+contains the task alone and recall data arrives through the inbox response.
+
+In M3 native OpenCode reads the alpha observation and emits the same text.
+HOS validates the original assignment log, session ID and hashes of the log
+and exact record. A fresh Claude 2.1.345 session retrieves the approved
+observation through one scoped HOS inbox call. The native OpenCode database
+contains matching text in `session_part`. Memex 0.37.0 returned one record
+from that session and zero hits for the exact assistant observation. The HOS
+native log supplies the verified evidence for M3. Direct assistant-text import
+from the OpenCode V2 database remains open.
+
+Both fixtures use private scripted providers and separate native sessions.
+
 ### Scoped context and observer controls
 
 ```sh

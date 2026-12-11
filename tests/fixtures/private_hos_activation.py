@@ -56,7 +56,7 @@ def load_launcher():
     return launcher
 
 
-def probe(args, after_activation=None):
+def probe(args, after_activation=None, *, evidence_key="recovery"):
     if (args.outside_netns == os.readlink("/proc/self/ns/net")
             or {name for _, name in socket.if_nameindex()} != {"lo"}
             or any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel"))):
@@ -80,8 +80,9 @@ def probe(args, after_activation=None):
         repository, checkout = root / "repo", root / "worktree"
         repository.mkdir()
 
-        def run(exe, *argv, expect=0):
-            result = sp.run([exe, *argv], env=env, cwd=repository, capture_output=True, text=True, timeout=12)
+        def run(exe, *argv, expect=0, data=None):
+            result = sp.run([exe, *argv], env=env, cwd=repository, input=data,
+                            capture_output=True, text=True, timeout=12)
             if result.returncode != expect:
                 raise RuntimeError(f"private command {Path(exe).name} {argv[0]} returned {result.returncode}: "
                                    f"{result.stderr.strip()[:500]}")
@@ -90,9 +91,9 @@ def probe(args, after_activation=None):
         def native(*argv):
             return json.loads(run(args.hc, *argv).stdout)
 
-        def controller(command, *argv, expect=0):
+        def controller(command, *argv, expect=0, data=None):
             result = run(sys.executable, str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, command, *argv,
-                         expect=expect)
+                         expect=expect, data=data)
             return json.loads(result.stdout) if result.stdout else None
 
         run("git", "init", "-q")
@@ -147,7 +148,7 @@ def probe(args, after_activation=None):
                                             and bindings == [f"{DELEGATION_SCOPE}={worker}"])
                 result["verified"] &= result["scope_attested"]
             if result["verified"] and after_activation is not None:
-                result["recovery"] = after_activation(root, worker, env, native, controller, attempt)
+                result[evidence_key] = after_activation(root, worker, env, native, controller, attempt)
                 result["verified"] &= not gateway.posts
         else:
             controller("check", "--holder", LOCAL, "--generation", "2", expect=3)

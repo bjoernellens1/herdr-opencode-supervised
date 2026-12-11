@@ -310,6 +310,25 @@ The existing manual commands still support legacy handbacks. Once managed handba
 the approved claim or abort closes it. This workflow requires explicit operator approval and
 does not start or resume a cloud agent.
 
+### Private handback check
+
+```bash
+python3 tests/fixtures/private_hos_handback.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+The fixture starts the installed binaries in a private namespace, activates a supervisor
+on a synthetic lane, verifies a checkpoint against its Git revision and saved artifacts,
+and records synthetic recovery linked to the original exhaustion. Staging fences both
+holders. Only the original cloud identity can claim the next generation with approval.
+Its MCP adapter adopts that generation, reads the verified checkpoint and preserves the
+local holder's report acknowledgment while acknowledging the remaining report.
+
+The original OpenCode terminal stays live, and its generation and prior action approval
+stay fenced. The gateway records zero inference requests. This verifies the controller
+and native terminal behavior with a synthetic cloud identity. Live cloud authentication,
+automatic session resume and a second exhaustion episode remain separate checks.
+
 ### Escalation after a proactive local-first bootstrap
 
 For a verified proactive bootstrap, stage with `--cloud-holder` instead of `--recovery-signal`.

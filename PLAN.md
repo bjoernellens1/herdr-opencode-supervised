@@ -77,7 +77,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   from: roadmap
 - [~] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
   by: codex
-  tech: User direction favors Q8/MTP at 256K with one slot for agent work. The six-task supplement is running. A private installer preflight verified all 41 snapshot entries, the current Q4/MTP rollback profile, and the staged Q8/MTP profile with a 66 GiB footprint estimate and a 16 GiB safety floor. Activation requires the scored comparison and an idle boundary. The 512K and two-slot profiles have their own acceptance gates.
+  tech: User direction favors Q8/MTP at 256K with one slot for agent work. The six-task supplement is running. A private installer preflight verified all 41 snapshot entries, the current Q4/MTP rollback profile, and the staged Q8/MTP profile with a 66 GiB footprint estimate and a 16 GiB safety floor. Installed OpenCode accepted the generated configuration, which adds only the local-supervisor role. Activation requires the scored comparison and an idle boundary. The 512K and two-slot profiles have their own acceptance gates.
 
 Vision is the preferred Q8 default after host qualification, not a prerequisite for text-only deployment or failover. Qwen4 on Gufo 0.41.0 accepts images and produces text. Test text-only vs mixed image requests with DFlash2 and MTP; prefer locally provided data URLs/authorized local images, not arbitrary remote URL retrieval. Projector identity belongs in cache compatibility and measured admission. Verify actual provider image capability before advertising it. Keep role-specific reasoning in production. For the visual comparison use high effort and test Gufo's supported temperature 1.0, top_p 0.95 and top_k 20 settings. Image size, count and request limits, local image forwarding, and safe memory headroom need explicit coverage. Use HOS fixtures and leave reconstruction workloads outside this plan.
 
@@ -261,7 +261,9 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, docs/FA
 - [~] Checkpoint decisions and pending workers; claim new generation only after approved transfer {#handback-transfer}
   by: cloud-sharing
   tech: CPU fixtures cover explicit checkpoint approval, one claim by the original cloud holder and abort to a fresh local generation. Audited rebind checks the original terminal and contiguous abort history together with current ownership. Live continuation and local harness permission verification remain open.
-- [ ] Test cloud auto-resume, stale actions, repeat exhaustion and explicit handback; automate only after acceptance {#handback-test}
+- [~] Test cloud auto-resume, stale actions, repeat exhaustion and explicit handback; automate only after acceptance {#handback-test}
+  by: cloud-sharing
+  tech: A private installed Herdr/OpenCode run preserved the verified checkpoint and report acknowledgment through explicit handback. The original cloud holder alone claimed generation 3, its adapter adopted that generation before acknowledging the pending report, and the original local supervisor stayed live with stale actions fenced. Authenticated cloud continuation, automatic resume and repeat exhaustion remain open.
 
 ## F7 fencing and restart recovery (P1) {#recovery}
 needs: [handback]

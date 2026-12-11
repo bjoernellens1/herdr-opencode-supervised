@@ -57,3 +57,18 @@ Moving the destination fixture's HEAD made the next request fail before any
 second execution. The worker's reverse lookup of the unrelated same-address
 terminal was denied. Real cross-machine transport, production remote action
 authority and destination model admission require separate verification.
+
+## Peer loss and reconnect fixture
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" --partition
+```
+
+After one approved worker started, the fixture severed the disposable byte
+pipe. The worker completed once and the offline native callback returned
+`unavailable`. Reconnecting the same cores preserved the worker, address and
+parent route. The retry reached the source once and the authoritative store
+acknowledged it under generation 2. Duplicate launches, stale approvals and
+reapproval of the already applied action were all refused. The fixture
+exercises a local native transport partition with a scripted worker. SSH,
+cross-machine host restart and production authority remain separate gates.

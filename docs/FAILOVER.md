@@ -371,6 +371,23 @@ message and durably acknowledges both the generation-2 and generation-3 worker
 reports. The checkout stays at the approved revision. This test exercises
 interactive native workers with a synthetic cloud identity and no inference.
 
+The composed recovery variant starts with the same running worker and a
+pending report. The private gateway watchdog closes one scripted stalled
+request, and the fixture rejects the subsequent harness retry. A fresh
+gateway process on the same endpoint accepts the same supervisor's next
+native turn. That turn preserves the exact worker and pending report.
+Approved generation 3 continues the worker once, acknowledges both reports
+and fences the retired holder.
+
+```bash
+python3 -B tests/fixtures/private_hos_gateway_recovery_chain.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+The fixture uses real Herdr, OpenCode, and the private gateway handler with
+scripted inference and a synthetic cloud holder. Installed Gufo device-loss
+and authenticated provider recovery require their own qualification.
+
 ### Escalation after a proactive local-first bootstrap
 
 For a verified proactive bootstrap, stage with `--cloud-holder` instead of `--recovery-signal`.

@@ -75,13 +75,15 @@ Disk cache opt-in (default off) uses a private, persistent ~/.cache/hos/gufo/<mo
 
 ## Q8 candidate
 
-Start qualification with these settings in a private host profile. Keep the existing Q4 profile for normal HOS work while the candidate is evaluated.
+Start with the 256K one-slot Q8/MTP candidate in a private host profile.
+Q8/MTP matched Q8/DFlash2 at 10 of 12 accepted tasks and took 12.3% less wall
+time. Q4/MTP also accepted 10 of 12 and remains the production default. Q8/MTP
+took 51.0% more wall time per accepted task than Q4/MTP. [Matched HOS tasks](bench/Q8_TASKS.md)
 
 ```bash
 HOS_GPU_QUANTIZATION=q8
 GUFO_MODEL_REL=UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
-GUFO_DRAFT_REL=qwen4-dflash2/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf
-GUFO_SPECULATIVE=dflash2
+GUFO_SPECULATIVE=mtp
 HOS_GPU_CONTEXT=262144
 HOS_GPU_SESSIONS=1
 HOS_GPU_THINK=auto
@@ -89,7 +91,13 @@ HOS_GPU_CACHE_RAM_GIB=0
 HOS_GPU_CACHE_DISK_GIB=0
 ```
 
-Use the Gufo 0.41.0 image and verify the model files before testing. The candidate uses [Qwen4 GGUF revision 3260a77](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q8_K_XL) and the [DFlash2 drafter revision 66d7eb4](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/tree/66d7eb473e4a26ce6331e7cf78a2551b439e341a). Paths are relative to the mounted model directory. Pin the first shard and install both siblings together. For the MTP comparison set `GUFO_SPECULATIVE=mtp`.
+Use the Gufo 0.41.0 image and verify both language-model shards before
+testing. Model paths are relative to the mounted directory. Set
+`GUFO_MODEL_REL` to the first shard. [Pinned Qwen4 GGUF revision 3260a77](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q8_K_XL)
+
+For the DFlash2 comparison arm, set `GUFO_SPECULATIVE=dflash2` and
+`GUFO_DRAFT_REL=qwen4-dflash2/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf`.
+[Pinned DFlash2 drafter revision 66d7eb4](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/tree/66d7eb473e4a26ce6331e7cf78a2551b439e341a)
 
 At 256K, the initial admission estimate is 66 GiB for one Q8 slot, plus 2 GiB for DFlash2 and 8 GiB for each additional slot. Explicit RAM checkpoints add their configured budget. These are starting estimates. Host measurements determine the qualified operating profile. Keep the 16 GiB system floor and check the effect of NPU coexistence separately. Use the existing `hos experiment` reservation to measure candidate settings.
 

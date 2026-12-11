@@ -183,3 +183,21 @@ and 335,516 scripted prompt tokens and lacked the standalone approval
 message in cycle 2. The split schedule compacted at 444,377 and 465,758
 scripted tokens and preserved the standalone approval. Both exact recalls
 passed. The scripted contrast establishes harness behavior for those inputs.
+
+The reserved live split-fill run used OpenCode 2.5.1 and one Q8/MTP 512K
+slot with RAM and SSD checkpoints disabled. The two native compactions
+received 447,801 and 450,761 prompt tokens and passed the source checks,
+including the standalone approval update in cycle 2. Both checkpoints
+retained every required fact, both recalls used checkpoint facts only,
+and both responses matched the exact JSON. There were no CLI or provider
+errors.
+
+The ordered representation check could not verify every literal label-value
+pair in either stored checkpoint or recall request. This is a separate
+finding from exact recall. The receipt contains the label checks and fact
+verdicts. The full ordered qualification remains open.
+
+The reservation took 11 minutes 31.48 seconds. Minimum sampled available
+RAM was 37.43 GiB with a 16 GiB floor. Cleanup verified the original host
+profile digest, unloaded both managed units and released all six checked
+leases. The production selection remains Q4/MTP at 128K.

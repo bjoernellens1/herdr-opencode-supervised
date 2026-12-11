@@ -281,8 +281,8 @@ WATCHDOG_ENV = {
     "HOS_GATEWAY_WATCHDOG_IDLE_OUTPUT": "idle_output",
     "HOS_GATEWAY_WATCHDOG_TOTAL": "total",
 }
-GENERATION_ROUTES = {"/v1/chat/completions", "/v1/completions", "/v1/responses",
-                     "/v1/messages", "/completion"}
+PROMPT_PROGRESS_ROUTES = {"/v1/chat/completions", "/v1/completions", "/v1/responses"}
+GENERATION_ROUTES = PROMPT_PROGRESS_ROUTES | {"/v1/messages", "/completion"}
 RESPONSES_DELTAS = {"response.output_text.delta", "response.reasoning_text.delta",
                     "response.reasoning_summary_text.delta", "response.function_call_arguments.delta"}
 
@@ -353,10 +353,15 @@ class SSEProgress:
     keeping parsing memory bounded regardless of what the upstream sends."""
 
     MAX_LINE = 1 << 20  # 1 MiB
+    MAX_PROMPT_TOKENS = 1 << 20  # largest managed GPU context
 
-    def __init__(self):
+    def __init__(self, *, prompt_route=None):
         self.pending = bytearray()
         self.discarding = False
+        self.prompt_route = prompt_route
+        self.prompt_identity = None
+        self.prompt_time_ms = 0
+        self.prefill_tokens = 0
 
     def feed(self, chunk):
         progressed = False
@@ -383,9 +388,32 @@ class SSEProgress:
             return False
         try:
             frame = json.loads(payload)
-        except ValueError:
+        except (ValueError, RecursionError):
             return False  # malformed frame: ignored
-        return sse_frame_progress(frame)
+        if sse_frame_progress(frame):
+            return True
+        if self.prompt_route is not None and isinstance(frame, dict) and frame.get("error") is None:
+            kind = "response.in_progress" if self.prompt_route == "/v1/responses" else None
+            if frame.get("type") == kind:
+                self._prompt_progress(frame.get("prompt_progress"))
+        return False
+
+    def _prompt_progress(self, progress):
+        if not isinstance(progress, dict):
+            return
+        total, cache, processed, elapsed = (progress.get(key) for key in ("total", "cache", "processed", "time_ms"))
+        if (any(type(value) is not int for value in (total, cache, processed, elapsed))
+                or not (0 <= cache <= processed <= total <= self.MAX_PROMPT_TOKENS)
+                or total == 0 or not self.prompt_time_ms <= elapsed < 2**53):
+            return
+        identity = (total, cache)
+        if self.prompt_identity is not None and identity != self.prompt_identity:
+            return
+        self.prompt_identity = identity
+        # Gufo's admission notification can count existing cache without doing prefill.
+        if processed - cache > self.prefill_tokens:
+            self.prefill_tokens = processed - cache
+            self.prompt_time_ms = elapsed
 
 class _WatchdogAborted(Exception):
     """Internal: the request watchdog cut this request's own upstream connection."""
@@ -400,9 +428,9 @@ class RequestWatchdog:
     A daemon thread watches this request only: on a breached deadline it records a body-free
     metric and shuts down this request's own upstream socket so the blocked handler wakes. It
     never touches the lane lease, restarts the model, replays a request or signals any other
-    connection. Deadlines (seconds, from watchdog_deadlines): first_output bounds prefill and
-    time to the first meaningful output; idle_output bounds the gap between meaningful outputs
-    (comment keepalives never reset it); total bounds the whole request. Non-stream responses
+    connection. The first_output deadline bounds inactivity before the first meaningful output,
+    including during native prompt progress. The idle_output deadline bounds the gap between
+    meaningful outputs. The total deadline bounds the whole request. Non-stream responses
     are allowed to complete within first_output and total; idle_output does not apply to them."""
 
     def __init__(self, hos, backend, config, source="agent", clock=time.monotonic, poll=0.05):
@@ -415,6 +443,7 @@ class RequestWatchdog:
         self.sock = None        # this request's upstream socket, attached after connect
         self.streaming = None   # None until response headers are in
         self.first_seen = False
+        self.last_prefill = self.started
         self.last_progress = self.started
         self.stop_event = threading.Event()
 
@@ -436,6 +465,13 @@ class RequestWatchdog:
         with self.mutex:
             self.first_seen = True
             self.last_progress = self.clock()
+
+    def mark_prefill(self):
+        """Refresh pre-output inactivity from observed prompt work."""
+        with self.mutex:
+            now = self.clock()
+            if self.streaming and not self.first_seen and not self.done and self.fired is None and self._breach(now) is None:
+                self.last_prefill = now
 
     def stop(self):
         """Handler-side teardown. Once it returns, the watchdog can never touch the socket
@@ -459,7 +495,7 @@ class RequestWatchdog:
             return "total"
         if not self.first_seen:
             first = self.config.get("first_output")
-            return "first_output" if first is not None and elapsed >= first else None
+            return "first_output" if first is not None and now - self.last_prefill >= first else None
         idle = self.config.get("idle_output")
         if self.streaming and idle is not None and now - self.last_progress >= idle:
             return "idle_output"
@@ -558,9 +594,14 @@ class Handler(BaseHTTPRequestHandler):
     def proxy(self, data, target=None, source="agent"):
         lane = self.lane
         model_id = None
+        prompt_progress_requested = False
         if data:
-            with contextlib.suppress(ValueError, AttributeError):
-                model_id = json.loads(data).get("model")
+            with contextlib.suppress(ValueError):
+                request = json.loads(data)
+                if isinstance(request, dict):
+                    model_id = request.get("model")
+                    prompt_progress_requested = request.get("return_progress") is True
+                del request
         try:
             passthrough = lane.begin(model_id)
         except Unavailable as exc:
@@ -600,10 +641,17 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header(key, value)
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
-            parser = SSEProgress() if watchdog is not None and streaming else None
+            prompt_route = None
+            if res.status == 200 and prompt_progress_requested and route in PROMPT_PROGRESS_ROUTES:
+                prompt_route = route
+            parser = SSEProgress(prompt_route=prompt_route) if watchdog is not None and streaming else None
             while chunk := res.read1(8192):
-                if parser is not None and parser.feed(chunk):
-                    watchdog.mark()
+                if parser is not None:
+                    prior_prefill = parser.prefill_tokens
+                    if parser.feed(chunk):
+                        watchdog.mark()
+                    elif parser.prefill_tokens > prior_prefill:
+                        watchdog.mark_prefill()
                 tail += chunk
                 del tail[:-262144]
                 self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")

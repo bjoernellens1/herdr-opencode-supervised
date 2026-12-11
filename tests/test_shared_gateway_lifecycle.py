@@ -151,11 +151,11 @@ class LifecycleFixture:
             if self.lane.held:
                 self.lane._release()
 
-    def request(self, stack, name):
+    def request(self, stack, name, **options):
         connection = stack.enter_context(contextlib.closing(
             http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=4),
         ))
-        body = json.dumps({"model": "hos-qwen4", "stream": True,
+        body = json.dumps({"model": "hos-qwen4", "stream": True, **options,
                            "messages": [{"role": "user", "content": PROMPTS[name]}]})
         connection.request("POST", "/v1/chat/completions", body=body,
                            headers={"Content-Type": "application/json"})
@@ -261,6 +261,47 @@ class SharedLifecycle(unittest.TestCase):
             fixture.elapsed = 150.0
             self.assertTrue(fixture.lane.reap())
             self.assertEqual(fixture.hos.lease_status("gpu"), "free")
+
+    def test_native_prefill_extends_opted_in_request_until_first_output(self):
+        with self.fixture() as (fixture, stack), contextlib.ExitStack() as owner:
+            fixture.hos.acquire(owner, ["gpu", "agent-gpu"])
+            fixture.service_state = "active"
+            enabled = fixture.request(stack, "survivor", return_progress=True)
+            disabled = fixture.request(stack, "slow")
+            slow, survivor = (fixture.scripts[name] for name in ("slow", "survivor"))
+            self.assertTrue(slow.received.wait(2))
+            self.assertTrue(survivor.received.wait(2))
+            slow.feed("headers")
+            survivor.feed("headers")
+            opted = stack.enter_context(enabled.getresponse())
+            ordinary = stack.enter_context(disabled.getresponse())
+
+            def progress(script, response, processed, ms):
+                wire = {"prompt_progress": {"total": 128, "cache": 32, "processed": processed, "time_ms": ms}}
+                script.feed(b"data: " + json.dumps(wire).encode() + b"\n\n")
+                self.assertEqual(self.read_frame(response), wire)
+
+            fixture.elapsed = 4.0
+            progress(slow, ordinary, 64, 4000)
+            progress(survivor, opted, 64, 4000)
+            fixture.elapsed = 5.5
+            with self.assertRaises(http.client.IncompleteRead) as interrupted:
+                ordinary.read()
+            self.assertIn(b'"phase": "first_output"', interrupted.exception.partial)
+            fixture.elapsed = 7.0
+            progress(survivor, opted, 64, 7000)  # duplicate prefill passes through as data
+            fixture.elapsed = 8.0
+            survivor.feed(event({"reasoning_content": "generation began"}))
+            self.assertIn("reasoning_content", self.read_frame(opted)["choices"][0]["delta"])
+            fixture.elapsed = 11.0
+            progress(survivor, opted, 96, 11000)  # late prefill cannot reset decode idle
+            fixture.elapsed = 12.5
+            with self.assertRaises(http.client.IncompleteRead) as interrupted:
+                opted.read()
+            self.assertIn(b'"phase": "idle_output"', interrupted.exception.partial)
+            self.wait_for(lambda: fixture.lane.status()["passthrough_active"] == 0, "requests did not detach")
+            self.assertEqual(fixture.hos.lease_status("gpu"), "held")
+            self.assertEqual(fixture.service_actions, [])
 
     def test_downstream_cancel_does_not_interrupt_the_other_stream(self):
         with self.fixture() as (fixture, stack), contextlib.ExitStack() as owner:

@@ -128,6 +128,62 @@ class WatchdogTests(unittest.TestCase):
         self.assertTrue(parser.feed(b'data: {"type":"response.output_text.delta","delta":"token"}\n'))
         self.assertFalse(parser.feed(b'data: {"type":"unrecognized","delta":"metadata only"}\n'))
 
+    def test_native_prefill_records_only_new_uncached_work(self):
+        parser = gw.SSEProgress(prompt_route="/v1/chat/completions")
+
+        def frame(**changes):
+            return b"data: " + json.dumps({"prompt_progress": {
+                "total": 4096, "cache": 1024, "processed": 2048, "time_ms": 850, **changes,
+            }}).encode() + b"\n\n"
+
+        self.assertFalse(parser.feed(frame(processed=1024, time_ms=0)))
+        self.assertEqual(parser.prefill_tokens, 0)
+        first = frame()
+        self.assertFalse(parser.feed(first[:31]))
+        self.assertEqual(parser.prefill_tokens, 0)
+        self.assertFalse(parser.feed(first[31:]))
+        self.assertEqual(parser.prefill_tokens, 1024)
+        for invalid in (
+                frame(time_ms=900), frame(processed=1800), frame(processed=4097), frame(processed=True),
+                frame(processed=3000, time_ms=800), frame(processed=3000, total=4097),
+                frame(processed=3000, cache=512), frame(processed=3000, time_ms="900"),
+                frame(processed=3000, total=2**31), b": keepalive\n\n",
+                b'data: {"error":{},"prompt_progress":{"total":4096,"cache":1024,"processed":3000,"time_ms":900}}\n\n'):
+            with self.subTest(frame=invalid):
+                self.assertFalse(parser.feed(invalid))
+                self.assertEqual(parser.prefill_tokens, 1024)
+        self.assertFalse(parser.feed(frame(processed=3072, time_ms=900)))
+        self.assertEqual(parser.prefill_tokens, 2048)
+        untracked = gw.SSEProgress()
+        untracked.feed(frame())
+        self.assertEqual(untracked.prefill_tokens, 0)
+        responses = gw.SSEProgress(prompt_route="/v1/responses")
+        responses.feed(b'data: {"type":"response.in_progress","response":{}}\n\n')
+        self.assertEqual(responses.prefill_tokens, 0)
+        responses.feed(frame().replace(b'"prompt_progress"', b'"type":"response.in_progress","prompt_progress"', 1))
+        self.assertEqual(responses.prefill_tokens, 1024)
+
+    def test_native_prefill_never_resurrects_timeout_or_extends_total_deadline(self):
+        now = [0]
+        watchdog = gw.RequestWatchdog(None, "gpu", {"first_output": 5, "idle_output": 2, "total": 13},
+                                      clock=lambda: now[0])
+        watchdog.set_streaming(True)
+        for moment in (4, 8, 12):
+            now[0] = moment
+            watchdog.mark_prefill()
+            self.assertFalse(watchdog.first_seen)
+            self.assertIsNone(watchdog._breach(moment))
+        now[0] = 13
+        watchdog.mark_prefill()
+        self.assertEqual(watchdog._breach(now[0]), "total")
+        self.assertEqual(watchdog.last_prefill, 12)
+        now[0] = 0
+        expired = gw.RequestWatchdog(None, "gpu", {"first_output": 5}, clock=lambda: now[0])
+        expired.set_streaming(True)
+        now[0] = 5
+        expired.mark_prefill()
+        self.assertEqual(expired._breach(now[0]), "first_output")
+
     def test_passthrough_timeout_keeps_owner_lease_and_next_request(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as owner:
             hos = gw.load_hos()

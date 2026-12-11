@@ -172,8 +172,9 @@ files: [scripts/hos, scripts/hos-gateway, scripts/hos-mcp, scripts/gen-opencode-
 - [~] Qualify native constrained function arguments and JSON Schema outputs in actual HOS workflows {#structured-tools}
   by: cloud-failover-signals
   tech: Managed Q8/DFlash2 produced strictly validated function arguments and JSON Schema output for the fixture's HOS spawn proposals. An unsupported field returned HTTP 400. Separate CPU fixtures verify ownership, revision and approval. Native OpenCode workflow acceptance remains open.
-- [ ] Validate request/response sizes, progress and unsupported-field behavior {#structured-limits}
-  tech: Align gateway and backend body/response limits with real long-context and image requests. 32 MiB request / 8 MiB response are test candidates only, not blanket defaults. Test bounded 400/413/429/503, streaming truncation and malformed inputs, with no private body logging.
+- [~] Validate request/response sizes, progress and unsupported-field behavior {#structured-limits}
+  by: cloud-failover-signals
+  tech: Private HTTP tests verified bounded 400 for incomplete uploads, 413 at the existing observer ceiling and unmistakably incomplete downstream framing for a truncated upstream response. A generated 550 KB image-bearing request passed intact. Native backend size, queue saturation and production alignment remain open.
 
 ## Heterogeneous inference and native Herdr lifecycle (P1) {#native}
 needs: [deploy, sharing]

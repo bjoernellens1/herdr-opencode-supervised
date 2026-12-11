@@ -523,12 +523,15 @@ class Handler(BaseHTTPRequestHandler):
         observer = self.path.startswith(OBSERVER_PREFIX + "/")
         try:
             length = int(self.headers.get("Content-Length") or 0)
-            if length < 0 or (observer and not 0 < length <= 524288):
-                raise ValueError("invalid observer request size")
-        except ValueError as exc:
-            self.close_connection = True
-            return self.reply(400, {"error": {"message": str(exc)}})
+        except ValueError:
+            return self.reject_body(400, "invalid request size")
+        if length < 0 or (observer and not length):
+            return self.reject_body(400, "invalid request size")
+        if observer and length > 524288:
+            return self.reject_body(413, "observer request exceeds size limit")
         data = self.rfile.read(length) if length else b""
+        if len(data) != length:
+            return self.reject_body(400, "incomplete request body")
         if not observer:
             return self.proxy(data)
         if self.path != OBSERVER_PREFIX + "/v1/chat/completions":
@@ -547,6 +550,10 @@ class Handler(BaseHTTPRequestHandler):
         except Unavailable as exc:
             record_metric(lane.hos, lane.backend, time.monotonic() - started, 503, {}, source="observer")
             return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
+
+    def reject_body(self, status, message):
+        self.close_connection = True
+        return self.reply(status, {"error": {"message": message}}, [("Connection", "close")])
 
     def proxy(self, data, target=None, source="agent"):
         lane = self.lane
@@ -601,6 +608,9 @@ class Handler(BaseHTTPRequestHandler):
                 del tail[:-262144]
                 self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
                 self.wfile.flush()
+            # read1() can return EOF without throwing when Content-Length bytes remain.
+            if res.length:
+                raise http.client.IncompleteRead(b"", res.length)
             if watchdog is not None:
                 phase = watchdog.stop()
                 if phase is not None:

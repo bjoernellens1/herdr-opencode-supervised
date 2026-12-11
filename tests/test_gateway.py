@@ -1,7 +1,9 @@
 import importlib.machinery, importlib.util, json, tempfile, threading, time, unittest, types
-from http.client import HTTPConnection
+from contextlib import closing
+from http.client import HTTPConnection, HTTPResponse, IncompleteRead
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import socket
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -207,13 +209,15 @@ class ObserverTests(Base):
     def test_http_observer_endpoint(self):
         up = HTTPServer(("127.0.0.1", 0), Upstream)
         threading.Thread(target=up.serve_forever, daemon=True).start()
+        self.addCleanup(up.server_close)
         self.addCleanup(up.shutdown)
         self.hos.PORTS = {"gpu":1, "npu":up.server_address[1]}
         lane = self.lane("npu"); lane.observer_profile = "balanced"
         server = gw.ThreadingHTTPServer(("127.0.0.1", 0), type("Observer", (gw.Handler,), {"lane":lane}))
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        c = HTTPConnection("127.0.0.1", server.server_address[1])
+        c = HTTPConnection("127.0.0.1", server.server_address[1], timeout=2)
         self.addCleanup(c.close)
         c.request("GET", "/observer/v1/models")
         response = c.getresponse()
@@ -245,6 +249,15 @@ class ObserverTests(Base):
             time.sleep(.02)
         self.assertEqual(self.hos.lease_status("agent-npu"), "free")
         self.assertEqual(json.loads(self.hos.METRICS.read_text().splitlines()[-1])["source"], "observer")
+        # Send only headers to prove the observer refuses the declared excess before reading it.
+        c.putrequest("POST", "/observer/v1/chat/completions")
+        c.putheader("Content-Length", str(524288 + 1))
+        c.endheaders()
+        with c.getresponse() as response:
+            self.assertEqual(response.status, 413)
+            self.assertEqual(response.getheader("Connection"), "close")
+            self.assertLess(len(response.read()), 512)
+        self.assertEqual(self.hos.lease_status("agent-npu"), "free")
 
 class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -255,6 +268,64 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
 
 class ProxyTests(Base):
+    def test_http_framing_keeps_long_vision_and_preserves_partial_failure(self):
+        frame = b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+
+        class FramedUpstream(Upstream):
+            def do_POST(self):
+                if self.path != "/v1/completions":
+                    return super().do_POST()
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(frame) + 32))
+                self.end_headers()
+                self.wfile.write(frame)
+
+        def listen(server):
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True).start()
+            return server.server_port
+
+        upstream = listen(HTTPServer(("127.0.0.1", 0), FramedUpstream))
+        self.hos.PORTS = {"gpu": upstream}
+        lane = self.lane()
+        handler = type("FramingGateway", (gw.Handler,), {"lane": lane})
+        proxy = listen(gw.ThreadingHTTPServer(("127.0.0.1", 0), handler))
+        address = ("127.0.0.1", proxy)
+
+        with self.subTest(case="truncated request"), closing(socket.create_connection(address, timeout=2)) as sock:
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 15\r\n\r\n{}")
+            sock.shutdown(socket.SHUT_WR)
+            with HTTPResponse(sock) as response:
+                response.begin()
+                self.assertEqual(response.status, 400)
+                self.assertEqual(response.getheader("Connection"), "close")
+                self.assertLess(len(response.read()), 512)
+            self.assertEqual(self.events, [])
+
+        with self.subTest(case="truncated upstream"), closing(HTTPConnection(*address, timeout=2)) as client:
+            client.request("POST", "/v1/completions", body=b"{}")
+            with client.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                with self.assertRaises(IncompleteRead) as truncated:
+                    response.read()
+                self.assertEqual(truncated.exception.partial, frame)
+            self.assertFalse(self.hos.METRICS.exists())
+
+        with self.subTest(case="long vision request"), closing(HTTPConnection(*address, timeout=2)) as client:
+            image = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+                     "AAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==")
+            payload = {"model": "hos-qwen4", "messages": [{"role": "user", "content": [
+                {"type": "text", "text": " note" * 110000}, {"type": "image_url", "image_url": {"url": image}},
+            ]}]}
+            client.request("POST", "/v1/chat/completions", body=json.dumps(payload),
+                           headers={"Content-Type": "application/json"})
+            with client.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(response.read())["echo"], payload)
+
     def test_proxy_forwards_and_503s_when_reserved(self):
         up = HTTPServer(("127.0.0.1", 0), Upstream); threading.Thread(target=up.serve_forever, daemon=True).start()
         self.addCleanup(up.shutdown)

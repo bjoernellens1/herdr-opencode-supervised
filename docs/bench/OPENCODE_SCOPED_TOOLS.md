@@ -110,5 +110,35 @@ python3 -B tests/fixtures/private_hos_strict_q8.py --approved-managed-window \
 The installed run released the GPU and agent leases and restored the original
 Q4/MTP profile byte-for-byte. The default strict setting remained off.
 
+## Approved native send
+
+`--action send` uses the same strict wire and managed gateway checks with a
+private scripted interactive worker. It seeds the worker's observed spawn
+receipt. The supervisor makes one approved `hos_send` call with a harmless
+marker. The worker must receive the exact marker once from the native supervisor,
+and the durable receipt must identify that target and delivery turn. The final
+OpenCode response must display the verified result.
+
+```bash
+python3 -B tests/fixtures/private_hos_strict_q8.py --cpu --action send \
+  --turn-seconds 30 --hc "$(command -v hc)" --opencode /absolute/path/to/opencode-v2-executable
+```
+
+For the managed Q8 trial, use the existing reserved candidate-selection wrapper.
+Run the installed-gateway command above with `--action send --turn-seconds 120`
+and its selected profile digest. Require the fixture's GPU and agent lease-release
+receipt, then restore and verify the original profile through the wrapper's
+cleanup. The worker uses a scripted process during both versions of this test.
+
+On 2026-12-11, installed HOS `3ebdee4` passed the managed send trial on
+Q8/MTP at 256K with one slot. Both primary OpenCode requests carried all four
+strict scoped tool schemas. The model selected `hos_send`, the approved worker
+received one marker on native turn 0, and the ledger kept one applied action with
+the correct target and exact payload digest. OpenCode displayed the verified
+receipt. The probe observed zero other native or durable effects. The wrapper
+completed in 53.53 seconds, released the GPU and agent leases, and restored the
+Q4/MTP profile byte-for-byte. The disposable worker's prior spawn receipt was
+seeded for this test.
+
 The [OpenCode MCP permission documentation](https://opencode.ai/docs/mcp-servers/#permissions)
 describes direct tool action names and Code Mode configuration.

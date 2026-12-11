@@ -403,6 +403,22 @@ The fixture rejects a preclaim acknowledgment, an unapproved claim and an unknow
 session. The approved checkpoint remains intact. Authenticated provider recovery and
 automatic launch still need separate qualification.
 
+For a claimed quota handback, the operator can verify the original enrolled
+native session and approved checkout before considering a resume.
+
+```bash
+HOS_SUPERVISOR_AUTO_FAILOVER=1 ./scripts/hos-supervisor --project my-project \
+  cloud-session-resume-check --approve --attempt "$activation_id" \
+  --holder claude:main --source claude --generation 3 --expect-sequence 4
+```
+
+Use the generation returned by the claim and the checkpoint sequence approved
+at staging. The check derives the native ID from the original cloud enrollment,
+matches it against the current checkpoint's active assignment, and verifies the
+canonical Git checkout, plan digest and existing transcript path. It reads no
+transcript body and returns session and checkout metadata without editing the
+ledger. Launch-time binding and MCP authorization remain separate gates.
+
 Run the matching test with a worker still active in a separate linked worktree.
 
 ```bash

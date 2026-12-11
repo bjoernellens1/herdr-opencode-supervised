@@ -194,12 +194,16 @@ files: [context/**, scripts/hos-context, scripts/hos-context-eval, docs/CONTEXT.
 - [x] Pin reviewed Memex; prove exact transcript search and usage accounting {#memory-memex}
   by: cloud-vision
   tech: The pinned Memex v0.37.0 binary recovered six exact Claude, Codex and OpenCode records while separating two same-name fixture repositories. An isolated project corpus reconciled 257 tokens across native usage buckets. Live indexing and permission gates remain under memory-gates.
-- [ ] Validate Claude-Mem local-only observer, NPU routing, isolation, pause and resource preemption before enabling {#memory-distill}
+- [~] Validate Claude-Mem local-only observer, NPU routing, isolation, pause and resource preemption before enabling {#memory-distill}
+  by: cloud-failover-signals
+  tech: The real gateway honors a persisted pause after recreation and refuses disabled, paused and wrong-model requests before model admission. The native observer, NPU routing and resource preemption remain open.
 - [x] Validate scoped Graft MCP, source freshness and project isolation on a synthetic fixture {#memory-graft}
   by: codex
   tech: The G1 fixture recovered run to admit with exact file and line evidence, detected a stale index, refreshed the changed line, and kept a beta-only symbol out of alpha.
 - [ ] Evaluate RTK and optional context tools incrementally; adopt only measured useful additions {#memory-reduce}
-- [ ] Complete M1–M5, H1/H2, G1/O1, P1/R1, U1 fixture gates in docs/CONTEXT_EVAL.md {#memory-gates}
+- [~] Complete M1–M5, H1/H2, G1/O1, P1/R1, U1 fixture gates in docs/CONTEXT_EVAL.md {#memory-gates}
+  by: cloud-failover-signals
+  tech: Two CPU fixtures exercise the real supervisor CLI, stdio MCP server and gateway. Same-name projects remain isolated, checkpoint and acknowledgement survive MCP process death, and observer controls persist across gateway recreation. Native observer lifecycle and accelerator checks remain open.
 - [ ] Run >=20 paired real HOS tasks; report accepted-task token savings, recall quality, time and manual handover {#memory-eval}
 
 No private transcript uploads, cloud sync, unrelated project indexing or unrestricted worker MCP. Actual separate sessions and exact provenance; current source wins over stale memory. Target ~20% fewer cloud tokens per accepted task without loss of correctness; not a claimed result. Keep observer disabled until local-only and preemption tests pass.

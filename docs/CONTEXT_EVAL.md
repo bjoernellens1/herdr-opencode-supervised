@@ -39,6 +39,32 @@ Run `python3 context/eval/verify_memex.py --binary /path/to/verified/memex` to r
 
 For cross-agent tests use real separate sessions (and inspect native hook logs), not a single conversation pretending to transfer. Wait for recorded observations using upstream queue status, bound the timeout and record dropped/backlogged events. Test with synthetic facts before enabling capture on real history. Check exact transcript retrieval and distillation separately; memory absence is not proof the indexing daemon failed. Do not mark a retrieval pass if the answer came from rereading policy.txt rather than the seeded memory. Then explicitly validate the retrieved fact against current source. For the stale test, record the old and new commits.
 
+### Scoped context and observer controls
+
+```sh
+python3 -m unittest discover -s tests -p test_context_boundaries.py -v
+```
+
+The fixture exercises the actual supervisor CLI and stdio MCP server over a private store.
+It seeds the two same-basename Git projects with different revisions, canaries and memory
+artifacts, plus the same report ID. The managed MCP server refuses the other project's linked
+checkout before invoking Herdr, refuses an attempt to override the handover project, and marks
+the other artifact root's evidence as conflicting. After the acknowledging MCP process is killed,
+a fresh process recovers the original checkpoint and acknowledgement. The other project's report
+remains unacknowledged, and the previous holder is fenced after transfer.
+
+The observer fixture starts disposable gateway handlers over a private configuration and
+metrics directory. A pause written with the context CLI is respected by a newly created
+gateway handler. Disabled and paused requests return 503 with retry guidance, and the
+wrong model returns 400. Each refusal precedes model admission and service control. The
+deferred requests remain visible through the context metrics reader. No observer or model
+process is started.
+
+These are CPU checks of the project boundary, durable context recovery and selected P1/R1
+controls. Live Explorer write, shell, network and accelerator denials, native observer
+process restart and queue recovery, and NPU contention, warm preemption and exclusive
+reservation tests remain separate gates.
+
 ## Paired performance evaluation
 
 Use at least 20 real bounded tasks with independent acceptance checks (repository navigation, log triage, test failure analysis, small implementation and cross-harness handovers). Use isolated identical Git starting revisions and evaluation profiles; never share candidate-generated memory or tool indexes with baseline except the predefined history corpus. HOS local delegation stays identical across arms. Pin supervisor model/effort, HOS and upstream versions, prompt, task constraints, worker profiles, cache condition and hardware. Counterbalance order, repeat at least three times for timing-sensitive comparisons. Distinguish cold fresh sessions and warm continuation. A missing metric is unknown, not zero.

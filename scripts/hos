@@ -1083,7 +1083,7 @@ def chat(args):
                          "session": None, "log": str(ASSIGNMENTS / (name + ".log")), "chat": True})
             code = child.wait()
             if load_record(name).get("state") == "running":
-                update_record(name, state="done", finished=time.time())
+                update_record(name, state="done" if code == 0 else "failed", rc=code, finished=time.time())
             return code
         finally:
             stop(backend)

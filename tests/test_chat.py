@@ -1,5 +1,6 @@
 import argparse, json, importlib.machinery, importlib.util, os, tempfile, unittest
 from pathlib import Path
+import signal
 from unittest.mock import patch
 
 loader = importlib.machinery.SourceFileLoader("hos_chat", str(Path(__file__).resolve().parents[1] / "scripts/hos"))
@@ -11,7 +12,7 @@ class Chat(unittest.TestCase):
         for name, value in (("STATE", Path(self.tmp.name)), ("ASSIGNMENTS", Path(self.tmp.name) / "assignments")):
             p = patch.object(hos, name, value); p.start(); self.addCleanup(p.stop)
 
-    def run_chat(self, **kw):
+    def run_chat(self, *, child_rc=0, **kw):
         args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role=None, npu_profile=None, opencode=None)
         vars(args).update(kw)
         calls = []
@@ -24,13 +25,13 @@ class Chat(unittest.TestCase):
             def wait(self):
                 rec = hos.load_record("chat-" + calls[-1][2]["model"].split("/")[0][4:])
                 test.assertEqual(hos.effective_state(rec), "running")  # visible to hos agents / hos cancel
-                return 0
+                return child_rc
         with patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "stop") as stop, \
              patch.object(hos, "check_memory"), patch.object(hos, "require_local_gpu_model"), patch.object(hos, "select_npu_model"), \
              patch.object(hos, "ctl"), patch.object(hos, "ready"), patch.object(hos, "host_env", return_value={}), \
              patch.object(hos.sp, "Popen", FakeChild), \
              patch.object(hos, "chat_runtime_dropin", return_value=Path(self.tmp.name) / "dropin.conf"):
-            self.assertEqual(hos.chat(args), 0)
+            self.assertEqual(hos.chat(args), child_rc)
         return calls, stop
 
     def test_gpu_chat_uses_worker_model_and_releases(self):
@@ -46,6 +47,13 @@ class Chat(unittest.TestCase):
         self.assertEqual([c.args[0] for c in stop.call_args_list], ["gpu", "gpu"])
         self.assertEqual(hos.lease_status("gpu"), "free")
         self.assertEqual(hos.load_record("chat-gpu")["state"], "done")
+
+    def test_signalled_owner_records_failure_and_releases_lane(self):
+        self.run_chat(child_rc=-signal.SIGKILL)
+        record = hos.load_record("chat-gpu")
+        self.assertEqual((record["state"], record["rc"]), ("failed", -signal.SIGKILL))
+        self.assertEqual(hos.lease_status("gpu"), "free")
+        self.assertEqual(hos.lease_status("agent-gpu"), "free")
 
     def test_auto_light_role_prefers_npu_profile(self):
         calls, _ = self.run_chat(backend="auto", role="explorer", npu_profile="quality")

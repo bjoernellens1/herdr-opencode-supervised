@@ -87,6 +87,14 @@ started the replacement model. The same reviewer and locks survived. The
 reviewer recalled the exact marker in its original native session on the new
 Gufo invocation. The test cleaned up the replacement when the owner exited.
 
+A final trial killed the disposable reviewer's exact OpenCode process while
+the tester had a request in passthrough. The benchmark cancelled the tester,
+then checked that the HOS wrapper exited nonzero and both locks, the GPU
+service and the chat drop-in cleared. The installed control recorded `done`.
+The candidate replay recorded `failed` with `rc=-9`. An explicit HOS relaunch
+reattached to the original OpenCode session, recalled its exact marker on a
+new Gufo invocation, and exited normally.
+
 ```bash
 python3 -B -m unittest discover -s tests -p test_managed_q4_sharing_probe.py -v
 python3 -B -m unittest discover -s tests -p test_shared_gateway_lifecycle.py -v

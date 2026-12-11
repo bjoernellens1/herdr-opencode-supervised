@@ -174,16 +174,15 @@ def scoped_worktree(project_root, expected_head):
     return str(worktree), str(common_dir)
 
 
-def scoped_parent(project, holder, generation):
-    if os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1":
-        return Path(os.environ.get("HOS_MCP_PROJECT_ROOT", "")), None, None
+def local_native_activation(project, holder):
     attempt = os.environ.get("HOS_SUPERVISOR_ACTIVATION_ID", "")
     terminal = os.environ.get("HC_TERMINAL_ID", "")
+    generation = os.environ.get("HOS_SUPERVISOR_GEN", "")
     if (not re.fullmatch(r"[a-f0-9]{32}", attempt) or not TERMINAL.fullmatch(terminal) or
-            os.environ.get("HOS_SUPERVISOR_GEN") != str(generation)):
+            not re.fullmatch(r"[1-9][0-9]{0,18}", generation)):
         raise RuntimeError("FENCED: local supervisor requires a pinned activation, generation and terminal")
     row = project_action(project, "activation-status", "--attempt", attempt)
-    expected = {"id": attempt, "project": project, "local_holder": holder, "generation": generation,
+    expected = {"id": attempt, "project": project, "local_holder": holder, "generation": int(generation),
                 "state": "active", "terminal": terminal}
     if any(row.get(key) != value for key, value in expected.items()):
         raise RuntimeError("FENCED: local supervisor is not the active pinned terminal")
@@ -192,7 +191,16 @@ def scoped_parent(project, holder, generation):
     if (native.get("address") != terminal or native.get("state") != "live" or not isinstance(labels, dict) or
             labels.get("hos-activation") != attempt or not isinstance(native.get("cwd"), str)):
         raise RuntimeError("FENCED: native supervisor terminal does not match the activation")
-    return Path(native["cwd"]), terminal, row
+    return row, native
+
+
+def scoped_parent(project, holder, generation):
+    if os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1":
+        return Path(os.environ.get("HOS_MCP_PROJECT_ROOT", "")), None, None
+    row, native = local_native_activation(project, holder)
+    if generation != row["generation"]:
+        local_rebind(project, holder, row, native, generation, check_only=True)
+    return Path(native["cwd"]), native["address"], row
 
 
 def native_core():
@@ -200,6 +208,40 @@ def native_core():
     if not isinstance(core, dict) or not isinstance(core.get("id"), str) or not re.fullmatch(r"[a-f0-9]{32}", core["id"]):
         raise RuntimeError("Herdr server identity unavailable")
     return core["id"]
+
+
+def local_rebind(project, holder, activation, native, generation, *, check_only=False):
+    argv = native.get("argv")
+    if (native.get("name") != activation.get("launch_name") or native.get("keep") is not False
+            or not isinstance(argv, list) or not argv or not all(isinstance(item, str) for item in argv)):
+        raise RuntimeError("FENCED: native supervisor rebind requires the original terminal command")
+    core = native_core()
+    proof = {"id": activation["id"], "holder": holder, "launch_generation": activation["generation"],
+             "generation": generation, "terminal": native["address"], "core": core, "cwd": native["cwd"],
+             "argv_sha256": hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode()).hexdigest()}
+    flags = ("--check-only",) if check_only else ()
+    result = project_action(project, "activation-rebind", "--proof", json.dumps(proof), *flags)
+    expected = {key: proof[key] for key in ("id", "holder", "generation", "terminal", "core")}
+    if result.get("project") != project or any(result.get(key) != value for key, value in expected.items()):
+        raise RuntimeError("FENCED: invalid local rebind result")
+    return result
+
+
+def t_local_rebind(args):
+    """Adopt only the active generation reached by aborting this native activation's handback."""
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+    if (os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1" or project == "default"
+            or not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder)):
+        raise RuntimeError("FENCED: rebind requires a scoped local supervisor")
+    if (not isinstance(args, dict) or args.keys() != {"generation"}
+            or type(args["generation"]) is not int or not 1 <= args["generation"] <= 2**63 - 1):
+        raise ValueError("local rebind requires the positive owner generation returned by handback-abort")
+    activation, native = local_native_activation(project, holder)
+    result = local_rebind(project, holder, activation, native, args["generation"])
+    global GEN
+    GEN = result["generation"]
+    return json.dumps(result)
 
 
 def t_scoped_spawn(a):
@@ -505,6 +547,8 @@ SCOPED_SPAWN_FIELDS = {"action_id": STR, "role": {"type": "string", "enum": list
                        "name": STR, "task": STR, "expected_head": STR}
 SCOPED_CANCEL_FIELDS = {"action_id": STR, "spawn_action_id": STR}
 SCOPED_SEND_FIELDS = {"action_id": STR, "spawn_action_id": STR, "text": STR}
+LOCAL_REBIND = ("Adopt the new local generation after an approved handback abort.",
+                {"generation": {"type": "integer"}}, ["generation"], t_local_rebind)
 SCOPED_TOOLS = {
     "hos_spawn": ("Start one preapproved worker on this project's configured worktree.", SCOPED_SPAWN_FIELDS,
                   list(SCOPED_SPAWN_FIELDS), t_scoped_spawn),
@@ -523,8 +567,10 @@ def active_tools():
     local = os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") == "1"
     if os.environ.get("HOS_SUPERVISOR_ID") and os.environ.get("HOS_SUPERVISOR_PROJECT", "default") != "default":
         if local:
-            return {name: SCOPED_TOOLS[name] for name in ("hos_spawn", "hos_cancel", "hos_send")} \
-                if os.environ.get("HOS_MCP_DELEGATION_WORKTREE") else {}
+            tools = {"hos_rebind": LOCAL_REBIND}
+            if os.environ.get("HOS_MCP_DELEGATION_WORKTREE"):
+                tools.update((name, SCOPED_TOOLS[name]) for name in ("hos_spawn", "hos_cancel", "hos_send"))
+            return tools
         return SCOPED_TOOLS
     return {} if local else TOOLS
 

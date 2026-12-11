@@ -1963,13 +1963,31 @@ def verify_managed_worker(request, root):
         raise RuntimeError("native worker has no matching reserved action")
     activation = managed_controller(request, "activation-status", "--attempt", request["activation_id"])
     expected = {"id": request["activation_id"], "project": request["project"], "local_holder": request["holder"],
-                "generation": request["generation"], "state": "active", "terminal": request["parent"],
+                "state": "active", "terminal": request["parent"],
                 "backend": "gpu", "profile": "q8"}
-    if any(activation.get(key) != value for key, value in expected.items()):
+    launch_generation = activation.get("generation")
+    if (type(launch_generation) is not int or not 1 <= launch_generation <= request["generation"]
+            or any(activation.get(key) != value for key, value in expected.items())):
         raise RuntimeError("native worker's local supervisor activation changed")
     core = managed_object(hc("server", "status", "--json").stdout).get("core")
     if not isinstance(core, dict) or core.get("id") != request["core"]:
         raise RuntimeError("native worker's Herdr core changed")
+    if launch_generation != request["generation"]:
+        parent = managed_object(hc("get", request["parent"], "--json").stdout)
+        argv, labels, cwd = parent.get("argv"), parent.get("labels"), parent.get("cwd")
+        if (parent.get("address") != request["parent"] or parent.get("state") != "live"
+                or parent.get("name") != activation.get("launch_name") or parent.get("keep") is not False
+                or not isinstance(cwd, str) or not isinstance(labels, dict)
+                or labels.get("hos-activation") != request["activation_id"] or not isinstance(argv, list)
+                or not argv or not all(isinstance(item, str) for item in argv)):
+            raise RuntimeError("native worker's rebound supervisor identity changed")
+        proof = {"id": request["activation_id"], "holder": request["holder"], "launch_generation": launch_generation,
+                 "generation": request["generation"], "terminal": request["parent"], "core": request["core"],
+                 "cwd": cwd, "argv_sha256": hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode()).hexdigest()}
+        observed = managed_controller(request, "activation-rebind", "--proof", json.dumps(proof), "--check-only")
+        if (observed.get("project") != request["project"]
+                or any(observed.get(key) != proof[key] for key in ("id", "holder", "generation", "terminal", "core"))):
+            raise RuntimeError("native worker requires an audited local supervisor rebind")
     terminal = managed_object(hc("get", address, "--json").stdout)
     labels = terminal.get("labels")
     expected_labels = {"hos-project": request["project"], "hos-action": request["action_id"],

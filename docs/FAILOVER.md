@@ -233,9 +233,13 @@ Only the original cloud holder can claim. Claim rechecks the approved checkpoint
 before granting the next generation. The cloud MCP session then uses `hos_claim` to adopt it.
 If quota evidence changes or expires, use `handback-abort` with the same attempt, local
 generation and checkpoint sequence, the local holder ID, and explicit approval. Abort restores
-local ownership at a newer generation. The original OpenCode session keeps its old launch pin
-and stays fenced for scoped delegation until HOS has a qualified rebind path. An operator can
-save an updated checkpoint for the newer generation before staging again.
+local ownership at a newer generation. In the original supervisor's project-scoped MCP
+session, call `hos_rebind` with the returned `generation`. The deployment must permit this tool
+for the local session. The adapter checks the live native terminal
+against the stored launch core, address, checkout and command. The controller checks the current
+owner and every intervening approved abort in one transaction, then writes a rebind audit entry.
+Earlier action approvals remain tied to their old generations. Save an updated checkpoint
+before staging again.
 
 The existing manual commands still support legacy handbacks. Once managed handback is staged,
 the approved claim or abort closes it. This workflow requires explicit operator approval and

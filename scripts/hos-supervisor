@@ -77,6 +77,10 @@ CREATE TABLE IF NOT EXISTS managed_handbacks(
     local_holder TEXT NOT NULL, cloud_holder TEXT NOT NULL, checkpoint_sequence INTEGER NOT NULL,
     recovery_id INTEGER NOT NULL, state TEXT NOT NULL, updated REAL NOT NULL,
     PRIMARY KEY(project, generation));
+CREATE TABLE IF NOT EXISTS activation_rebinds(
+    project TEXT NOT NULL, activation_id TEXT NOT NULL, generation INTEGER NOT NULL,
+    terminal TEXT NOT NULL, core TEXT NOT NULL, created REAL NOT NULL,
+    PRIMARY KEY(project, activation_id, generation));
 CREATE TABLE IF NOT EXISTS supervisor_actions(
     project TEXT NOT NULL, id TEXT NOT NULL, holder TEXT NOT NULL, generation INTEGER NOT NULL,
     kind TEXT NOT NULL, target TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
@@ -1116,6 +1120,81 @@ def cmd_managed_handback(args):
     return EXIT_OK
 
 
+def require_rebind_launch(project, activation, proof):
+    path = os.path.join(state_dir(), "launches", activation["id"] + ".json")
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("launch intent is not a regular file")
+            data = stream.read(32769)
+        if len(data) > 32768:
+            raise ValueError("unbounded launch intent")
+        launch = handover_json(data)
+    except (OSError, ValueError, RecursionError):
+        raise Fenced("FENCED: original native launch evidence is unavailable") from None
+    expected = {key: activation[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+    expected.update(project=project, phase="submitted", core=proof["core"], root=proof["cwd"])
+    if not isinstance(launch, dict) or any(launch.get(key) != value for key, value in expected.items()):
+        raise Fenced("FENCED: new native evidence does not match the original launch")
+    argv = launch.get("argv")
+    if (launch.get("terminal") not in (None, proof["terminal"]) or not isinstance(argv, list)
+            or not argv or not all(isinstance(item, str) for item in argv)
+            or hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode()).hexdigest() != proof["argv_sha256"]):
+        raise Fenced("FENCED: original native terminal command changed")
+
+
+def cmd_activation_rebind(args):
+    activation_scope(args)
+    proof = activation_object(args.proof, "native rebind proof")
+    fields = {"id", "holder", "launch_generation", "generation", "terminal", "core", "cwd", "argv_sha256"}
+    if (proof.keys() != fields or not handover_match(proof["holder"], IDENTITY)
+            or not all(isinstance(proof[key], str) and re.fullmatch(r"[a-f0-9]{32}", proof[key])
+                       for key in ("id", "core"))
+            or not isinstance(proof["terminal"], str) or not re.fullmatch(r"t[0-9a-z]+", proof["terminal"])
+            or not isinstance(proof["cwd"], str) or not os.path.isabs(proof["cwd"])
+            or not handover_match(proof["argv_sha256"], HANDOVER_DIGEST)
+            or not all(type(proof[key]) is int for key in ("generation", "launch_generation"))
+            or not 1 <= proof["launch_generation"] < proof["generation"] <= 2**63 - 1):
+        raise Usage("invalid native rebind proof")
+    with connect(args.project) as db:
+        db.execute("BEGIN" if args.check_only else "BEGIN IMMEDIATE")
+        owner = require_current(db, args.project, proof["holder"], proof["generation"])
+        activation = db.execute(
+            "SELECT * FROM activations WHERE project=? AND id=? AND local_holder=? "
+            "AND generation=? AND terminal=? AND state='active'",
+            (args.project, proof["id"], proof["holder"], proof["launch_generation"], proof["terminal"]),
+        ).fetchone()
+        if owner is None or activation is None:
+            raise Fenced("FENCED: no matching active owner and original local activation")
+        aborted = db.execute(
+            "SELECT COUNT(*) FROM managed_handbacks WHERE project=? AND activation_id=? AND local_holder=? "
+            "AND cloud_holder=? AND generation>=? AND generation<? AND state='aborted'",
+            (args.project, proof["id"], proof["holder"], activation["cloud_holder"],
+             proof["launch_generation"], proof["generation"]),
+        ).fetchone()[0]
+        if aborted != proof["generation"] - proof["launch_generation"]:
+            raise Fenced("FENCED: generation did not advance solely through approved handback aborts")
+        require_rebind_launch(args.project, activation, proof)
+        key = (args.project, proof["id"], proof["generation"])
+        row = db.execute("SELECT terminal, core FROM activation_rebinds WHERE project=? AND activation_id=? "
+                         "AND generation=?", key).fetchone()
+        native = (proof["terminal"], proof["core"])
+        if row is None:
+            if args.check_only:
+                raise Fenced("FENCED: local supervisor has no audited rebind at this generation")
+            db.execute("INSERT INTO activation_rebinds VALUES (?,?,?,?,?,?)", (*key, *native, time.time()))
+            journal(db, args.project, "local_supervisor_rebound",
+                    {"activation_id": proof["id"], "holder": proof["holder"], "terminal": proof["terminal"],
+                     "core": proof["core"], "launch_generation": proof["launch_generation"],
+                     "generation": proof["generation"]})
+        elif tuple(row) != native:
+            raise Fenced("FENCED: rebind belongs to a different native terminal")
+        result = {"project": args.project, "id": proof["id"], "holder": proof["holder"],
+                  "generation": proof["generation"], "terminal": proof["terminal"], "core": proof["core"]}
+    print(json.dumps(result))
+    return EXIT_OK
+
+
 def handover_redact(row, *keys):
     result = dict(row)
     for key in keys:
@@ -1421,6 +1500,9 @@ def main(argv=None):
         s.add_argument("--lanes", required=True, help="trusted runtime admission snapshot for the approved lane")
         if command == "bootstrap-reserve":
             s.add_argument("--approve", required=True, action="store_true", help="approve the pinned checkout and lane")
+    s = sub.add_parser("activation-rebind", help="audit or verify an aborted-handback rebind")
+    s.add_argument("--proof", required=True, help="native identity proof from the project-scoped adapter")
+    s.add_argument("--check-only", action="store_true", help="require an existing audit record")
     s = sub.add_parser("handover-save", help="save a fenced checkpoint from JSON on stdin")
     s.add_argument("--holder", required=True)
     s.add_argument("--generation", type=int, required=True)
@@ -1469,7 +1551,8 @@ def main(argv=None):
                 "quota-status": cmd_quota_status, "activation-plan": cmd_activation_plan,
                 "activation-reserve": cmd_activation_reserve, "activation-status": cmd_activation_status,
                 "bootstrap-plan": cmd_bootstrap, "bootstrap-reserve": cmd_bootstrap,
-                "activation-finalize": cmd_activation_finalize, "handover-save": cmd_handover_save,
+                "activation-finalize": cmd_activation_finalize, "activation-rebind": cmd_activation_rebind,
+                "handover-save": cmd_handover_save,
                 "handover-read": cmd_handover_read, "handover-context": cmd_handover_read,
                 "handback-stage": cmd_managed_handback, "handback-claim": cmd_managed_handback,
                 "handback-abort": cmd_managed_handback,

@@ -34,6 +34,7 @@ class ManagedSharedWorker(ShareBase):
         self.host = {"GUFO_MODEL_REL": self.rel, "HOS_GPU_QUANTIZATION": "q8", "HOS_GPU_CONTEXT": "262144"}
         self.gateway_owns = False
         self.attempted_cold_ready = []
+        self.rebound = False
         os.environ["HC_TERMINAL_ID"] = "t42"
 
     def fake_git(self, _root, *args):
@@ -48,11 +49,21 @@ class ManagedSharedWorker(ShareBase):
             return {"managed": True, "ok": True}
         if command == "action-status":
             return self.action
+        if command == "activation-rebind":
+            self.assertEqual((_args[0], _args[2]), ("--proof", "--check-only"))
+            if not self.rebound:
+                raise RuntimeError("no audited rebind")
+            proof = json.loads(_args[1])
+            self.assertEqual((proof["launch_generation"], proof["generation"], proof["terminal"]), (2, 3, "t7"))
+            return dict(project="test-scope", **{key: proof[key] for key in ("id", "holder", "generation", "terminal", "core")})
         return {"id": self.activation, "project": "test-scope", "local_holder": "local-supervisor", "generation": 2,
-                "state": "active", "terminal": "t7", "backend": "gpu", "profile": "q8"}
+                "state": "active", "terminal": "t7", "backend": "gpu", "profile": "q8", "launch_name": "local-native"}
 
     def fake_hc(self, *args):
         data = {"core": {"id": self.core}} if args[0] == "server" else self.terminal
+        if args[:2] == ("get", "t7"):
+            data = {"address": "t7", "name": "local-native", "keep": False, "state": "live", "cwd": str(self.root),
+                    "labels": {"hos-activation": self.activation}, "argv": ["hos", "agent"]}
         return SimpleNamespace(stdout=json.dumps(data))
 
     def fake_connection(self, gateway_locks):
@@ -135,4 +146,17 @@ class ManagedSharedWorker(ShareBase):
             with self.assertRaisesRegex(RuntimeError, "loaded Gufo profile"):
                 hos.managed_worker(json.dumps(self.request))
             self.assertEqual(hos.shared_names("gpu"), [])
+            stop.assert_not_called()
+
+    def test_worker_generation_requires_the_parent_rebind_audit(self):
+        self.request["generation"] = 3
+        self.action["generation"] = 3
+        with contextlib.ExitStack() as stack:
+            hos.acquire(stack, ["agent-gpu"])
+            stop = self.shared_fixture(stack, lambda *_args, **_kwargs: 0)
+            with self.assertRaisesRegex(RuntimeError, "no audited rebind"):
+                hos.managed_worker(json.dumps(self.request))
+            self.assertEqual(self.attempted_cold_ready, [])
+            self.rebound = True
+            self.assertEqual(hos.managed_worker(json.dumps(self.request)), 0)
             stop.assert_not_called()

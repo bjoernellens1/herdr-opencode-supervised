@@ -234,7 +234,7 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, docs/FA
   tech: The managed transition requires fresh quota recovery from the original cloud source, linked to exhaustion by compare-and-check. Staging and pending action checks share one transaction. Live provider recovery remains open.
 - [~] Checkpoint decisions and pending workers; claim new generation only after approved transfer {#handback-transfer}
   by: cloud-sharing
-  tech: CPU fixtures cover explicit checkpoint approval, one claim by the original cloud holder, and abort to a fresh local generation. Live session continuation and an audited local rebind after abort remain open.
+  tech: CPU fixtures cover explicit checkpoint approval, one claim by the original cloud holder and abort to a fresh local generation. Audited rebind checks the original terminal and contiguous abort history together with current ownership. Live continuation and local harness permission verification remain open.
 - [ ] Test cloud auto-resume, stale actions, repeat exhaustion and explicit handback; automate only after acceptance {#handback-test}
 
 ## F7 fencing and restart recovery (P1) {#recovery}

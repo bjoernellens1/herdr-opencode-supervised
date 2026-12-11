@@ -38,6 +38,22 @@ def retained(text):
     return all(value in text for value in FACTS)
 
 
+def recall_result(text):
+    details = {"facts_present": sum(value in text for value in FACTS)}
+    stripped = text.strip()
+    if not stripped:
+        return {**details, "status": "empty"}
+    try:
+        answer = json.loads(stripped)
+    except ValueError:
+        return {**details, "status": "code_fence" if stripped.startswith("```") else "invalid_json"}
+    if not isinstance(answer, dict):
+        return {**details, "status": "non_object"}
+    return {**details, "status": "exact" if answer == EXPECTED else "mismatch",
+            "mismatched_fields": [field for field, value in EXPECTED.items() if answer.get(field) != value],
+            "unexpected_field_count": len(answer.keys() - EXPECTED.keys())}
+
+
 def fake_frames(payload, phase, fault, messages, usage):
     content = "ACK"
     if phase == "compact":
@@ -298,21 +314,19 @@ def run_fixture(exe, state, projects, provider, profile, fill_words):
             compact = [m for m in json.loads(exported.stdout)["messages"] if m["type"] == "compaction"]
     checkpoint = next((m for m in reversed(compact) if m.get("status") == "completed" and m.get("reason") == "auto"), {})
     recall = next((row for row in reversed(provider.requests) if row["phase"] == "recall"), {})
-    try:
-        exact = json.loads(final) == EXPECTED
-    except ValueError:
-        exact = False
+    answer = recall_result(final)
     gates = {
         "native_auto_compaction": bool(checkpoint),
         "checkpoint_retains_exact_facts": retained(checkpoint.get("summary", "")),
         "recall_uses_checkpoint": bool(recall.get("contains_checkpoint") and not recall.get("contains_original_task")),
         "recall_request_retains_exact_facts": bool(recall.get("contains_all_facts")),
-        "final_answer_matches": exact,
+        "final_answer_matches": answer["status"] == "exact",
         "no_provider_or_cli_errors": not errors,
     }
     if provider.live:
         gates["real_prompt_above_100k"] = long_fill_before_compaction(provider.requests)
     return {"mode": "live" if provider.live else "offline", "passed": all(gates.values()), "gates": gates,
+            "recall_answer": answer,
             "errors": errors, "requests": provider.requests, "compaction_count": len(compact),
             "limits": config["providers"]["hos-gpu"]["models"]["worker"]["limit"], "compaction": config["compaction"]}
 

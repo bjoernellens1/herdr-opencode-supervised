@@ -16,6 +16,17 @@ NATIVE = os.environ.get("HOS_TEST_OPENCODE")
 
 
 class FixtureQualification(unittest.TestCase):
+    def test_recall_diagnostics_distinguish_format_and_content_without_recording_text(self):
+        fixture = runpy.run_path(str(FIXTURE))
+        score, expected = fixture["recall_result"], fixture["EXPECTED"]
+        exact = json.dumps(expected)
+        self.assertEqual(score(exact)["status"], "exact")
+        self.assertEqual(score(f"```json\n{exact}\n```"), {"facts_present": 5, "status": "code_fence"})
+        self.assertEqual(score(" ")["status"], "empty")
+        mismatch = score(json.dumps({**expected, "revision": "fake-revision", "additional": "private value"}))
+        self.assertEqual(mismatch, {"facts_present": 4, "status": "mismatch",
+                                    "mismatched_fields": ["revision"], "unexpected_field_count": 1})
+
     def test_experiment_lease_requires_both_inherited_lock_files(self):
         verify = runpy.run_path(str(FIXTURE))["verify_experiment_lease"]
         with tempfile.TemporaryDirectory() as runtime, patch.dict(os.environ, XDG_RUNTIME_DIR=runtime):

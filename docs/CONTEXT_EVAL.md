@@ -82,6 +82,25 @@ Use a complete pairing per arm set; run smaller separate comparison files rather
 
 Use Memex native usage and provider-native reports/transcripts for cloud counters. Reconcile non-overlapping categories: Anthropic uncached input, cache creation, cache read, output; for providers that include cached input in total, subtract it once to derive uncached input. Cache creation only if separately reported; do not double count. Token usage is not subscription cost. If the required counters cannot be established, leave that run outside the numeric paired file with reason in failure/coverage report; do not silently drop it. Include all comparable failed tasks, retries and review time, not only successes. Do not use HOS local-token count as a proxy for cloud-token savings.
 
+### RTK evidence-fidelity screen
+
+The December 11 screen used the checksum-verified RTK OSS v1.3.0 Linux binary
+and a disposable repository with network isolation. It compared raw and filtered
+stdout plus stderr bytes while checking exact evidence markers and exit codes.
+[Pinned upstream release](https://github.com/rtk-ai/rtk/releases/tag/v1.3.0)
+
+| Fixture | Raw bytes | Filtered bytes | Required evidence retained | Exit status |
+| --- | ---: | ---: | ---: | ---: |
+| `git status --short` | 66 | 65 | 4/4 paths | 0 both |
+| `git diff -- planner.py` | 185 | 179 | 2/2 changed lines | 0 both |
+| `rg -n generation_record evidence.txt` | 2,271 | 1,034 | 25/60 matches | 0 both |
+| Failing unittest via `rtk test` | 709 | 184 | 0/2 failure markers | 1 both |
+
+Retain raw search and failure output for evidence. Keep broad RTK hooks disabled
+until a narrower scope shows both material savings and preserved evidence. These
+are tool-output bytes on synthetic fixtures. The remaining paired campaign measures
+model tokens and accepted tasks.
+
 ## Freeze and score the 20-task campaign
 
 The checked-in task set covers five tasks each for navigation, failure triage, review and transfer.

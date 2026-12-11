@@ -97,7 +97,7 @@ links: [q8, sharing]
 files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, tests/**, docs/bench/**, docs/VALIDATION.md]
 - [~] Qualify Gufo's native --stall-timeout-ms and device_lost recovery through the existing managed GPU service {#watchdog-native}
   by: cloud-failover-signals
-  tech: The 300000 ms managed replay now stages private cache and container identity under HOS exclusive leases. CPU tests check the invocation guard, cleanup ownership and corroboration of device_lost with exit 75. A cold-prefill control, shared-client behavior and real hardware recovery remain open.
+  tech: The managed replay stages private cache and container identity under HOS exclusive leases and checks native device_lost evidence against exit 75. The native Q4 progress control completed an uncached 213,686-token request with first output at 78.04 s under a 60 s stall watchdog, using the same invocation throughout. Shared-client behavior and actual device-loss recovery remain open.
 - [x] Implement GPU gateway request deadlines and meaningful-progress detection {#watchdog-impl}
   by: gateway-watchdog
   tech: The local worker produced the gateway patch. The supervisor integrated an independently tested version after the assignment timed out. Loopback fixtures cover initial-output, stream-idle and total deadlines, plus continued service through a shared owner. Qualify native queue/prefill telemetry and managed recovery under the related host gates.
@@ -211,7 +211,9 @@ files: [context/**, scripts/hos-context, scripts/hos-context-eval, docs/CONTEXT.
 - [x] Validate scoped Graft MCP, source freshness and project isolation on a synthetic fixture {#memory-graft}
   by: codex
   tech: The G1 fixture recovered run to admit with exact file and line evidence, detected a stale index, refreshed the changed line, and kept a beta-only symbol out of alpha.
-- [ ] Evaluate RTK and optional context tools incrementally; adopt only measured useful additions {#memory-reduce}
+- [~] Evaluate RTK and optional context tools incrementally; adopt only measured useful additions {#memory-reduce}
+  by: codex
+  tech: Isolated RTK OSS v1.3.0 preserved exit status in four CPU comparisons. Search kept 25 of 60 required evidence rows, and generic test filtering omitted both expected failure markers. Git status and patch shortened by only 1 and 6 bytes. Keep broad hooks disabled. See docs/CONTEXT_EVAL.md for the measured fixture scope.
 - [~] Complete M1–M5, H1/H2, G1/O1, P1/R1, U1 fixture gates in docs/CONTEXT_EVAL.md {#memory-gates}
   by: cloud-failover-signals
   tech: Two CPU fixtures exercise the real supervisor CLI, stdio MCP server and gateway. Same-name projects remain isolated, checkpoint and acknowledgement survive MCP process death, and observer controls persist across gateway recreation. Native observer lifecycle and accelerator checks remain open.
@@ -251,7 +253,7 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-handover-capture, d
   tech: The OpenCode capture helper verifies the plan task, assignment, Git project and session before publishing a metadata-only evidence artifact. A private supervisor and MCP run preserved the exact checkpoint, report acknowledgement and fencing through activation and approved handback under missing, stale and conflicting supplemental memory. Live takeover, Claude/Codex capture and optional memory exports remain open.
 - [~] Demonstrate local takeover continuing approved work without manually pasted transcript {#handover-test}
   by: cloud-vision
-  tech: Private Herdr 0.1.23 and installed OpenCode 2.5.1 activated generation 2 and fenced generation 1. Native turn 0 used the dedicated read-only HOS MCP tool to consume the approved Git-bound checkpoint and returned the expected acceptance receipt. A native launch preflight verifies the handover and optional delegation namespaces together. The fixture used a scripted provider. Actual Q8 continuation and installed gateway admission remain open.
+  tech: Private Herdr 0.1.23 and installed OpenCode 2.5.1 activated generation 2, fenced generation 1 and completed native turn 0 against a scripted provider. The native preflight verifies the handover and optional delegation namespaces together. A reserved Q8/MTP relay selected the exact verified read-only tool and received the sealed checkpoint on the second request. The final response failed strict relay validation. Real-model receipt acceptance and installed gateway admission remain open.
 
 Authoritative deterministic state must work without optional memory. Do not invent completion or repeat acknowledged work.
 

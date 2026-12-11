@@ -57,12 +57,18 @@ Run the DFlash2 arm under its own already-admitted service invocation, with
 private standalone session, the same sampled fixture, pinned file attachments,
 and a tool-denied loopback-only provider configuration. It scores completed
 visible text and checks the session ID on every turn. It reports client token
-counts when available and leaves HTTP status empty. The direct arm requests a
-JSON object from Gufo. OpenCode uses streaming and the same exact output
-contract in the prompt. Compare each transport between speculations without
-combining their timing measurements.
+counts when available and leaves HTTP status empty. Both arms request a JSON
+object from Gufo and score the same exact output contract. OpenCode streams its
+responses. Compare each transport between speculations using its own timing.
 
 This qualification measures a bounded warm session and reports elapsed time and
 observed memory. Projector overhead, concurrent sustained sessions and the 512K
 two-slot vision gate need their own measurements. Vision stays opt-in until the
 deployment checks are satisfied.
+
+On 2026-12-11, both native 256K one-slot arms scored 14/14 facts over all six
+turns. MTP took 28.11 s and reached 60.13 GiB minimum available RAM. DFlash2
+took 25.24 s and reached 57.95 GiB. Each arm ran once with a 16 GiB floor.
+OpenCode on MTP initially failed the exact JSON check. With the Gufo JSON
+constraint enabled, it passed the first two turns and hit the 2,048-token
+generation limit on the screenshot turn. The live harness gate remains open.

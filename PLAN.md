@@ -73,7 +73,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   from: roadmap
 - [~] Qualify Q8 visual tasks and enable vision by default after acceptance {#q8-vision-accept}
   by: cloud-vision
-  tech: MTP and DFlash2 each passed ten controlled 256K one-slot requests covering screenshots, diagrams, plots and mixed images. Minimum available RAM was 58.36 GiB for MTP and 60.09 GiB for DFlash2. The 512K two-slot MTP vision dry run refused to launch with 107.0 GiB available, a 98.0 GiB profile estimate and the established 16.0 GiB floor. Sustained mixed loads and a safely admitted larger profile remain open.
+  tech: MTP and DFlash2 each passed ten controlled 256K one-slot requests and all 14 facts across a six-turn native image and text session. The sessions took 28.11 and 25.24 s with 60.13 and 57.95 GiB minimum available RAM respectively. OpenCode's unconstrained MTP attempt missed the exact JSON contract. With JSON mode, it passed the first pair and reached the generation limit on the next image turn. The 512K two-slot MTP vision preview refused to start with 107.0 GiB available, a 98.0 GiB profile estimate and the 16.0 GiB floor. Harness repeatability, concurrency and larger-profile qualification remain open.
   from: roadmap
 - [~] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
   by: codex

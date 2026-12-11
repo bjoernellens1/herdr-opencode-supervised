@@ -242,7 +242,8 @@ class OpenCodeSession:
         model = {"modelID": MODEL, "name": "Private HOS vision qualification",
                  "capabilities": {"input": ["text", "image"], "output": ["text"], "tools": False},
                  "limit": {"context": 262144, "output": payload["max_completion_tokens"]},
-                 "body": {key: payload[key] for key in ("reasoning_effort", "temperature", "top_p", "top_k", "seed")}}
+                 "body": {key: payload[key] for key in (
+                     "reasoning_effort", "temperature", "top_p", "top_k", "seed", "response_format")}}
         config = {"model": "hos-gpu/worker", "small_model": "hos-gpu/worker", "default_agent": "vision-check",
                   "providers": {"hos-gpu": {"name": "Private HOS Gufo", "package": "@opencode/ai/providers/openai-compatible",
                                            "settings": {"baseURL": f"http://127.0.0.1:{self.port}/v1", "apiKey": "local-unused"},
@@ -381,7 +382,7 @@ def main(argv=None):
         cases = {name: (CASES | FOLLOWUPS)[name][2] for pair in SUSTAINED_PAIRS for name in pair} if args.sustained else {
             name: case[2] for name, case in CASES.items()}
         result = {"executed": False, "sustained": args.sustained, "cases": cases}
-    sampling = SAMPLING if args.opencode is None else {**SAMPLING, "stream": True, "response_format": None}
+    sampling = SAMPLING if args.opencode is None else {**SAMPLING, "stream": True}
     print(json.dumps({"images": IMAGES, "sampling": sampling, **result}, indent=2))
     return 0 if result.get("passed", True) else 1
 

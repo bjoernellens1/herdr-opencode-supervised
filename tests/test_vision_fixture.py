@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace
 import unittest
@@ -173,3 +174,16 @@ class VisionFixture(unittest.TestCase):
             bench.opencode_receipt(packet(events), "another_session")
         with self.assertRaises(ValueError):
             bench.opencode_receipt(packet([events[0], {**events[1], "type": "tool_use"}, events[2]]), session)
+
+    def test_opencode_uses_native_json_constraint_with_pinned_attachments(self):
+        payload = bench.request("mixed", bench.load_images(), 0)
+        with TemporaryDirectory() as temporary, patch.object(bench.subprocess, "run") as execute:
+            execute.return_value.returncode = 1
+            native = bench.OpenCodeSession(Path("/opencode-fixture"), Path(temporary), 18080)
+            self.assertEqual(native.reply(payload), (None, None))
+            command, = execute.call_args.args
+            config = json.loads(execute.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+            model = config["providers"]["hos-gpu"]["models"]["worker"]
+            self.assertEqual(model["body"]["response_format"], payload["response_format"])
+            self.assertEqual(model["body"]["seed"], payload["seed"])
+            self.assertEqual(command.count("--file"), 2)

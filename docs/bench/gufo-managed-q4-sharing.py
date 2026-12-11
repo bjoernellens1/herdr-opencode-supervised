@@ -12,6 +12,8 @@ import re
 import runpy
 import shlex
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -23,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CONTEXT = 131072
 MODEL = "hos-qwen4"
 Q4_SHARD = "qwen4-35b-a3b-ud-q4_k_xl-00001-of-00002.gguf"
+CHAT_PATH = "/v1/chat/completions"
 
 
 def require(condition, message):
@@ -54,19 +57,22 @@ def request(port, path, *, payload=None, timeout=4):
         return bytes(data)
 
 
-def marker_request(port, marker):
+def marker_payload(marker, records):
     lane_name = marker.split("-")[2]
-    filler = "".join(f"{lane_name} archive record {ind}: meadow folded canvas slate.\n" for ind in range(1200))
-    probe = {"model": MODEL, "max_tokens": 32, "reasoning_effort": "none", "temperature": 0, "cache_prompt": False,
-             "cache_persist": False, "stream": False, "messages": [{"role": "user", "content":
-                 f"Remember verification marker {marker}.\n{filler}\nReturn the verification marker alone."}]}
+    filler = "".join(f"{lane_name} archive record {ind}: meadow folded canvas slate.\n" for ind in range(records))
+    return {"model": MODEL, "max_tokens": 32, "reasoning_effort": "none", "temperature": 0, "cache_prompt": False,
+            "cache_persist": False, "stream": False, "messages": [{"role": "user", "content":
+                f"Remember verification marker {marker}.\n{filler}\nReturn the verification marker alone."}]}
+
+
+def marker_request(port, marker, *, records=1200, minimum_tokens=1001):
     started = time.monotonic()
-    answer = json.loads(request(port, "/v1/chat/completions", payload=probe, timeout=120))
+    answer = json.loads(request(port, CHAT_PATH, payload=marker_payload(marker, records), timeout=120))
     choices = answer["choices"]
     visible = choices[0]["message"].get("content")
     used = answer["usage"]["prompt_tokens"]
     require(len(choices) == 1 and choices[0]["finish_reason"] == "stop" and isinstance(visible, str)
-            and visible.strip() == marker and type(used) is int and used > 1000,
+            and visible.strip() == marker and type(used) is int and used >= minimum_tokens,
             "a client did not receive its exact distinct marker after meaningful prefill")
     return {"marker": marker, "prompt_tokens": used, "seconds": round(time.monotonic() - started, 3)}
 
@@ -106,6 +112,68 @@ def measure_pair(sample, submit, nonce):
         raise RuntimeError("requests or native queue did not drain")
     require(overlapping_queue, "did not observe two gateway requests with one native processing and one queued")
     return {"results": results, "shared_queue_observed": True, "minimum_available_gib": round(min_memory, 3)}
+
+
+def measure_pending_cancel(sample, port, nonce, *, transition_timeout=8, verify_overflow=False):
+    """Use one native task ID to distinguish removal from admission of the waiter."""
+    baseline = sample()
+    require((baseline["active"], baseline["pending"], baseline["processing"]) == (0, 0, 0),
+            "pending cancellation requires an idle managed model")
+    min_memory = baseline["memory"]
+
+    def wait_for(active, pending, processing, message, *, holder=None, task=None):
+        nonlocal min_memory
+        deadline = time.monotonic() + transition_timeout
+        while time.monotonic() < deadline:
+            row = sample()
+            min_memory = min(min_memory, row["memory"])
+            require(row["active"] <= 2 and row["pending"] <= 1 and row["processing"] <= 1,
+                    "unanticipated traffic during the native cancellation probe")
+            if holder is not None and holder.done():
+                holder.result()  # Surface any request failure rather than a misleading timing failure.
+                raise RuntimeError(message + ": original request already completed")
+            if task is not None and row["processing"] == 1:
+                require(row["task_id"] == task, "the active native task changed during cancellation")
+            if (row["active"], row["pending"], row["processing"]) == (active, pending, processing):
+                return row
+            time.sleep(0.05)
+        raise RuntimeError(message)
+
+    holder_marker = f"HOS-Q4-HOLDER-{nonce}"
+    waiter_marker = f"HOS-Q4-WAITER-{nonce}"
+    replacement_marker = f"HOS-Q4-REPLACEMENT-{nonce}"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        holder = pool.submit(marker_request, port, holder_marker, records=2400)
+        running = wait_for(1, 0, 1, "did not observe the original request processing", holder=holder)
+        task = running["task_id"]
+        require(type(task) is int and task >= 0, "Gufo did not report the active native task ID")
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=transition_timeout)) as waiter:
+            waiter.connect()
+            waiter.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            waiter.request("POST", CHAT_PATH, body=json.dumps(marker_payload(waiter_marker, 4)).encode(),
+                           headers={"Content-Type": "application/json"})
+            wait_for(2, 1, 1, "did not observe the waiting request in Gufo's queue", holder=holder, task=task)
+            if verify_overflow:
+                with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=transition_timeout)) as overflow:
+                    payload = marker_payload(f"HOS-Q4-OVERFLOW-{nonce}", 4)
+                    overflow.request("POST", CHAT_PATH, body=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+                    reply = overflow.getresponse()
+                    require(reply.status == 429, f"one-slot queue overflow returned HTTP {reply.status}")
+                    data = json.loads(reply.read(4096))
+                    require(isinstance(data.get("error"), dict), "one-slot queue overflow did not return a native error")
+                wait_for(2, 1, 1, "overflow changed the native holder or waiter", holder=holder, task=task)
+            cancelled = time.monotonic()
+        wait_for(1, 0, 1, "queued request did not detach while the original task was processing", holder=holder, task=task)
+        cancel_seconds = round(time.monotonic() - cancelled, 3)
+        replacement = marker_request(port, replacement_marker, records=4, minimum_tokens=1)
+        original = holder.result()
+    wait_for(0, 0, 0, "requests or native queue did not drain after replacement")
+    return {"results": {"holder": original, "replacement": replacement},
+            "native_pending_cancellation": {"task_id": task, "pending_before": 1, "pending_after": 0,
+                                            "holder_processing": True, "seconds": cancel_seconds},
+            **({"native_queue_overflow_status": 429} if verify_overflow else {}),
+            "minimum_available_gib": round(min_memory, 3)}
 
 
 def release(sample, gpu_epoch, assert_off, gateway_epoch, initial_gateway, owned_invocation, timeout):
@@ -181,7 +249,7 @@ def verify_gpu_process(gpu, invocation, process_env, argv, home, override, relat
         for flag, value in expected.items()), "the running GPU process arguments differ from the frozen Q4 profile")
 
 
-def live_probe(requested):
+def live_probe(requested, cancel_pending=False, verify_overflow=False):
     hos = runpy.run_path(str(ROOT / "scripts/hos"))
     gateway_port = hos["GATEWAY_PORTS"]["gpu"]
     gpu_epoch = hos["gufo_service_epoch"]
@@ -219,6 +287,9 @@ def live_probe(requested):
     os.environ["HOS_HOST_ENV"] = str(profile)
     os.environ.pop("HOS_WARM_TTL", None)
     env = hos["host_env"]()
+    if verify_overflow:
+        require(cancel_pending and requested is not None and override is not None and hos["gpu_max_pending"](env) == 1,
+                "the overflow trial needs an explicitly selected private profile with HOS_GPU_MAX_PENDING=1")
     relative = Path(env.get("GUFO_MODEL_REL") or "")
     require((hos["gpu_quantization"](env), hos["gpu_context"](env), hos["gpu_sessions"](env),
              hos["gpu_speculative"](env), hos["gpu_vision"](env)) == ("q4", CONTEXT, 1, "mtp", False)
@@ -252,6 +323,9 @@ def live_probe(requested):
                     "the managed GPU invocation changed before verification")
             argv = os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes()).rstrip("\0").split("\0")
             verify_gpu_process(gpu, invocation, process_environment(pid), argv, home, override, relative)
+            if verify_overflow:
+                require([arg for option, arg in zip(argv, argv[1:]) if option == "--max-pending"] == ["1"],
+                        "the managed GPU invocation did not attest exactly one pending request")
             require(gpu_epoch() == ("active", invocation), "the managed GPU invocation changed after verification")
             code, raw = hos["gufo_probe"]("/props")
             props = hos["telemetry_json"](raw)
@@ -272,15 +346,23 @@ def live_probe(requested):
                 pending = hos["gufo_metric_totals"](metrics)["queued_requests"]
                 slot = hos["gufo_slot_totals"](slots)
                 require(observed["held"] and mem >= floor and (m_code, s_code) == (200, 200)
-                        and slot["slots"] == 1 and type(pending) is int, "managed sampler lost ownership, memory or slot proof")
-                return {"active": observed["active"], "pending": pending, "processing": slot["processing_slots"],
-                        "memory": mem}
+                        and slot["slots"] == 1 and type(pending) is int,
+                        f"managed sampler lost proof (held={observed['held']}, memory={mem:.2f} GiB, "
+                        f"metrics_status={m_code}, slots_status={s_code}, slots={slot['slots']}, pending={pending})")
+                counts = {"active": observed["active"], "pending": pending, "processing": slot["processing_slots"],
+                          "memory": mem}
+                if cancel_pending and counts["processing"] == 1:
+                    counts["task_id"] = hos["telemetry_json"](slots)[0].get("id_task")
+                return counts
 
             with ExitStack() as worker:
                 attached = hos["shared_attach"]("gpu", SimpleNamespace(name=name), "worker")
                 worker.callback(hos["shared_unregister"], attached)
                 require(attached == name and hos["shared_names"]("gpu") == [name], "expected exactly one probe registration")
-                result = measure_pair(sample, lambda marker: marker_request(gateway_port, marker), nonce)
+                if cancel_pending:
+                    result = measure_pending_cancel(sample, gateway_port, nonce, verify_overflow=verify_overflow)
+                else:
+                    result = measure_pair(sample, lambda marker: marker_request(gateway_port, marker), nonce)
             require(not hos["shared_active"]("gpu"), "shared worker registration remains after the probe")
         finally:
             # Release the registration before waiting. The gateway owns the model and unloads through its normal TTL.
@@ -299,6 +381,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--approved-managed-window", action="store_true", help="confirm a dedicated live HOS benchmark window")
     parser.add_argument("--profile", type=Path, help="optionally assert the absolute profile path selected by both units")
+    parser.add_argument("--cancel-pending", action="store_true", help="qualify cancellation of one queued request")
+    parser.add_argument("--verify-overflow", action="store_true", help="also require 429 from a private one-request queue")
     args = parser.parse_args()
     if not args.approved_managed_window or (args.profile is not None and not args.profile.is_absolute()):
         parser.error("requires an approved managed window and an absolute --profile when supplied")
@@ -309,7 +393,7 @@ def main():
     signal.signal(signal.SIGHUP, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        report = live_probe(args.profile)
+        report = live_probe(args.profile, args.cancel_pending, args.verify_overflow)
     except KeyboardInterrupt:
         print("managed Q4 probe interrupted", file=sys.stderr)
         return 130

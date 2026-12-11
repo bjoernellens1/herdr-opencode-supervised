@@ -394,6 +394,38 @@ class GpuServerValidation(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertIn(name, result.stderr)
 
+    def test_native_pending_limit_is_opt_in(self):
+        name, option = "HOS_GPU_MAX_PENDING", "--max-pending"
+        for raw, expected in ((None, None), ("1", 1), ("01", 1), ("16", 16)):
+            with self.subTest(raw=raw):
+                env = {} if raw is None else {name: raw}
+                result = self.run_script("Daily/" + self.Q4_SHARD1, (self.Q4_SHARD1, self.Q4_SHARD2), env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                argv = result.stdout.splitlines()
+                if expected is None:
+                    self.assertNotIn(option, argv)
+                else:
+                    self.assertEqual(argv.count(option), 1)
+                    self.assertGreater(argv.index(option), argv.index("llm"))
+                    self.assertEqual(argv[argv.index(option) + 1], str(expected))
+                self.assertNotIn("--max-pending-per-client", argv)
+                self.assertNotIn("--request-timeout-ms", argv)
+                with patch.object(hos, "host_env", return_value=env), contextlib.redirect_stdout(io.StringIO()) as out:
+                    hos.gpu_profile()
+                self.assertEqual(json.loads(out.getvalue())["max_pending"], expected)
+
+    def test_invalid_native_pending_limit_fails_before_container_launch(self):
+        name = "HOS_GPU_MAX_PENDING"
+        for raw in ("", "0", "00", "17", "-1", "+1", " 1", "1\n", "1.0", "off", "١", "18446744073709551616"):
+            with self.subTest(raw=raw):
+                env = {name: raw}
+                with patch.object(hos, "host_env", return_value=env), self.assertRaisesRegex(ValueError, name):
+                    hos.gpu_profile()
+                result = self.run_script("Daily/" + self.Q4_SHARD1, (self.Q4_SHARD1, self.Q4_SHARD2), env)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(name, result.stderr)
+
     def test_q8_requires_q8_weights_and_all_shards(self):
         res = self.run_script("Daily/" + self.Q4_SHARD1, (self.Q4_SHARD1, self.Q4_SHARD2),
                               {"HOS_GPU_QUANTIZATION": "q8"})

@@ -1,12 +1,16 @@
 """CPU checks for the managed Q4 sharing acceptance driver."""
 import importlib.util
+from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
+import socket
 import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+from test_shared_gateway_lifecycle import running_server
 
 
 path = Path(__file__).resolve().parents[1] / "docs/bench/gufo-managed-q4-sharing.py"
@@ -17,6 +21,64 @@ spec.loader.exec_module(probe)
 
 def snapshot(active=0, pending=0, processing=0, memory=80):
     return {"active": active, "pending": pending, "processing": processing, "memory": memory}
+
+
+class ScriptedQueue(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        marker = data["messages"][0]["content"].splitlines()[0].split()[-1].removesuffix(".")
+        role = marker.split("-")[2]
+        state = self.server.state
+        with state.lock:
+            state.receipts.append(role)
+            if role == "OVERFLOW":
+                assert state.active == 2 and state.pending == 1 and state.task_id == 17
+                body = b'{"error":{"message":"queue full"}}'
+                self.send_response(429)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            state.active += 1
+            if role == "HOLDER":
+                state.task_id = 17
+            elif role == "WAITER":
+                state.pending = 1
+
+        if role == "WAITER":
+            try:
+                self.connection.settimeout(2)
+                self.connection.recv(1, socket.MSG_PEEK)
+            except ConnectionResetError:
+                with state.lock:
+                    state.reset = True
+                    state.active -= 1
+                    state.pending = 0
+                    if state.swap_task:
+                        state.task_id = 18  # An idle gauge alone cannot distinguish removal from admission.
+            except TimeoutError:
+                pass
+            return
+
+        if role == "REPLACEMENT":
+            state.release_holder.set()
+            state.holder_done.wait(1)
+        else:
+            state.release_holder.wait(1)
+        with state.lock:
+            state.active -= 1
+            if role == "HOLDER":
+                state.task_id = None
+                state.holder_done.set()
+        body = json.dumps({"choices": [{"message": {"content": marker}, "finish_reason": "stop"}],
+                           "usage": {"prompt_tokens": 30_000 if role == "HOLDER" else 25}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 class ManagedQ4SharingProbeTest(unittest.TestCase):
@@ -54,6 +116,38 @@ class ManagedQ4SharingProbeTest(unittest.TestCase):
     def test_fast_success_without_observed_overlap_stays_unqualified(self):
         with self.assertRaisesRegex(RuntimeError, "did not observe two gateway requests"):
             probe.measure_pair(snapshot, lambda marker: {"marker": marker}, "SYNTHETIC")
+
+    def test_pending_cancel_requires_reset_and_the_same_active_native_task(self):
+        for swap_task, verify_overflow in ((False, False), (True, False), (False, True)):
+            with self.subTest(swap_task=swap_task, verify_overflow=verify_overflow), running_server(ScriptedQueue) as server:
+                state = server.state = SimpleNamespace(lock=threading.Lock(), release_holder=threading.Event(),
+                                                       holder_done=threading.Event(),
+                                                       active=0, pending=0, task_id=None, receipts=[], reset=False,
+                                                       swap_task=swap_task)
+
+                def sample():
+                    with state.lock:
+                        return {**snapshot(state.active, state.pending, int(state.task_id is not None)),
+                                "task_id": state.task_id}
+
+                def exercise():
+                    return probe.measure_pending_cancel(sample, server.server_port, "SYNTHETIC", transition_timeout=0.8,
+                                                        verify_overflow=verify_overflow)
+
+                if swap_task:
+                    with self.assertRaisesRegex(RuntimeError, "active native task changed"):
+                        exercise()
+                    self.assertEqual(state.receipts, ["HOLDER", "WAITER"])
+                else:
+                    result = exercise()
+                    cancel = result["native_pending_cancellation"]
+                    self.assertEqual((cancel["task_id"], cancel["pending_before"], cancel["pending_after"]), (17, 1, 0))
+                    self.assertTrue(cancel["holder_processing"])
+                    expected = ["HOLDER", "WAITER"] + (["OVERFLOW"] if verify_overflow else []) + ["REPLACEMENT"]
+                    self.assertEqual(state.receipts, expected)
+                    self.assertEqual(result.get("native_queue_overflow_status"), 429 if verify_overflow else None)
+                    self.assertEqual(set(result["results"]), {"holder", "replacement"})
+                self.assertTrue(state.reset, "native fixture did not receive a TCP reset")
 
     def test_mismatched_response_fails_marker_or_stop_gate(self):
         response = {"choices": [{"message": {"content": "HOS-Q4-WORKER-SYNTHETIC"}, "finish_reason": "stop"}],

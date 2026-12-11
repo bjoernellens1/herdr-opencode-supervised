@@ -128,6 +128,11 @@ base64-encoded images. Larger requests receive HTTP 413 before the gateway reads
 the body or requests model admission. This matches the managed Gufo 0.41.0
 body limit. [Gufo 0.41 CLI reference](https://gufo.blog/docs/0.41.0/cli#serving)
 
+A private qualification profile can set `HOS_GPU_MAX_PENDING` from `1` to
+`16` to pass an explicit positive `--max-pending` limit to Gufo. Leaving the
+setting unset uses the native default and reports `max_pending: null` in
+`hos gpu-profile`.
+
 ### Native GPU stall detection
 
 `HOS_GPU_STALL_TIMEOUT_MS` defaults to `0` (off). Set `300000` in a private qualification profile to pass `--stall-timeout-ms 300000` to Gufo. HOS accepts enabled values from `60000` through `2147483647` milliseconds. Verify the configured value with `hos gpu-profile`. [Gufo 0.41 CLI reference](https://gufo.blog/docs/0.41.0/cli)

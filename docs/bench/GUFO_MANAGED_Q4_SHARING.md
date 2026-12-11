@@ -37,12 +37,60 @@ tools if cleanup is unverified. An active `hos experiment` reservation causes
 the gateway to refuse new requests, so run this test in the managed window
 after the experiment reservation releases.
 
+## Native pending cancellation
+
+Run this arm with a gateway build that propagates client resets. It uses the
+same one-slot profile, lease and cleanup checks as the sharing probe.
+
+```bash
+python3 -B docs/bench/gufo-managed-q4-sharing.py --approved-managed-window --cancel-pending \
+  > /private/path/q4-pending-cancel.json
+```
+
+The probe starts one marked request with 2,400 short synthetic records and
+waits for its native task ID. A separate short request must appear in Gufo's
+pending count before the probe resets that client's TCP connection. Passing
+requires the pending count to fall from one to zero, the gateway's active
+count to fall from two to one, and the original task ID to stay in the
+processing slot at that point. The original request and a short replacement
+must then return their exact markers. The probe issues no retries, uses the
+configured native queue limit and never has more than two clients in flight.
+If the original finishes before cancellation is observed, the trial is
+inconclusive. [Gufo 0.41.0 slot and queue telemetry](https://gufo.blog/docs/0.41.0/server#metrics)
+
+For overflow qualification, select a private managed profile with
+`HOS_GPU_MAX_PENDING=1` in both units. Pass its exact absolute path to the
+benchmark. It verifies the native launch flag before requiring HTTP 429 on
+a third request while the original task and existing waiter stay in place.
+
+```bash
+python3 -B docs/bench/gufo-managed-q4-sharing.py --approved-managed-window \
+  --profile /absolute/path/to/private-profile.env --cancel-pending --verify-overflow
+```
+
+## Installed Q4 evidence
+
 On 2026-12-11, the installed default Q4/MTP 128K one-slot profile passed.
 Two distinct connections returned exact markers from 18,138 and 19,339 prompt
 tokens in 5.758 and 11.943 s. The sampler observed one Gufo request processing
 and one queued while the gateway had two in flight. Minimum available RAM was
 70.43 GiB against a 16 GiB floor. The original gateway instance released the
 GPU lease and unloaded Gufo after its normal idle timeout.
+
+After the gateway update to `17f575c`, the installed `--cancel-pending` trial
+observed Gufo's queue go from one pending request to zero in 4.485 s after a
+client reset. The same 37,339-token task was still processing on the original
+native task ID. It returned its exact marker, and a 111-token replacement
+also completed. Minimum available RAM was 65.65 GiB. The GPU unloaded after
+the idle window.
+
+On the same managed invocation, an exact 8,388,608-byte synthetic Chat
+request returned HTTP 200 and Gufo's exact requested reply. A declaration
+one byte larger returned HTTP 413 before the client sent any body. The
+default-queue saturation step subsequently lost sampler telemetry during
+the burst, so overflow status remains unqualified. A separate diagnostic
+received HTTP 503 from Gufo's `/metrics` and `/slots` under the same burst,
+with the gateway still holding the GPU and 65.61 GiB available.
 
 A GPU-only reservation also drained a live 48,441-token request through the
 installed gateway. A later request received HTTP 503 with `Retry-After: 30`.

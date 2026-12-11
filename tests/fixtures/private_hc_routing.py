@@ -151,7 +151,11 @@ def probe(args):
         # The installed hc generates the destination shell line. Run it verbatim
         # with the other scratch environment and leave its transport bytes alone.
         via = root / "peer-via.py"
-        via.write_text("import os, sys\n" + f"os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {destination_env!r})\n")
+        if args.partition:
+            from private_hc_delegation import install_partition_peer
+            install_partition_peer(via, destination_env)
+        else:
+            via.write_text("import os, sys\n" + f"os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {destination_env!r})\n")
         via_command = shlex.join([sys.executable, str(via)])
         native(source_env, "machine", "add", "--name", "peer", "--via", via_command,
                "--session", destination_env["HC_SESSION"])
@@ -187,7 +191,7 @@ def probe(args):
         if args.delegation:
             from private_hc_delegation import delegation
             return delegation(root, source_env, destination_env, source_core, destination_core, left, right,
-                              run, native, collision, screen, await_screen)
+                              run, native, collision, screen, await_screen, partition=args.partition)
 
         native(source_env, "send", left, "HOS-START-CHILD")
         launched = await_screen(source_env, left, "CHILD ADDRESS ")
@@ -228,10 +232,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True, help="absolute path to the installed Herdr-core executable")
     parser.add_argument("--delegation", action="store_true", help="exercise one revision-pinned disposable remote worker")
+    parser.add_argument("--partition", action="store_true", help="disconnect the private pipe during approved delegation")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not Path(args.hc).is_absolute():
         parser.error("use an absolute installed hc path")
+    if args.partition:
+        args.delegation = True
     if args.outside_netns is None:
         bwrap = shutil.which("bwrap")
         if not bwrap:
@@ -242,6 +249,8 @@ def main():
                 "--outside-netns", os.readlink("/proc/self/ns/net")]
         if args.delegation:
             argv.append("--delegation")
+        if args.partition:
+            argv.append("--partition")
         return subprocess.run(argv, timeout=50).returncode
     print(json.dumps(probe(args), indent=2))
     return 0

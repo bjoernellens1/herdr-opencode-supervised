@@ -27,6 +27,7 @@ import re
 import subprocess as sp
 import sys
 import termios
+import time
 
 spec = json.loads(sys.argv[1])
 
@@ -72,10 +73,40 @@ settings[3] &= ~termios.ECHO
 termios.tcsetattr(sys.stdin, termios.TCSANOW, settings)
 print('\033]7501;state=idle:app=revision-fixture\033\\', end='', flush=True)
 print('PINNED-READY ' + spec['revision'], flush=True)
+partition = spec.get('partition')
+pending = None
+
+def callback(evidence):
+    result = sp.run(['hc', '--json', 'send', parent, 'HOS-RESULT-' + sha(evidence)[:16], '--if', 'idle'],
+                    capture_output=True, text=True, timeout=8)
+    if not partition:
+        result.check_returncode()
+        return
+    error = json.loads(result.stderr).get('error', {}) if result.stderr.strip().startswith('{') else {}
+    with open(partition['callbacks'], 'a') as log:
+        log.write(json.dumps({'rc': result.returncode, 'error': error.get('kind')}) + '\n')
+        log.flush()
+        os.fsync(log.fileno())
+    print('PINNED-CALLBACK-DONE', flush=True)
+
 for line in sys.stdin:
-    if line.rstrip('\r\n') != 'HOS-EXECUTE-PINNED':
+    command = line.rstrip('\r\n')
+    if command == 'HOS-RETRY-PINNED-REPORT' and partition and pending is not None:
+        callback(pending)
+        continue
+    if command != 'HOS-EXECUTE-PINNED':
         continue
     verify_checkout()
+    if partition:
+        if pending is not None:
+            raise RuntimeError('the already executed private task cannot execute again')
+        Path(partition['started']).touch()
+        deadline = time.monotonic() + 20
+        while not Path(partition['finish']).is_file():
+            if time.monotonic() >= deadline:
+                raise RuntimeError('the private finish gate did not open')
+            time.sleep(.025)
+        verify_checkout()
     result = sp.check_output(['git', 'show', spec['revision'] + ':' + spec['task']], timeout=5)
     receipt = {'project': spec['project'], 'action': spec['action'], 'head': spec['revision'], 'sha256': sha(result),
                'core': spec['destination_core'], 'terminal': terminal['address']}
@@ -84,9 +115,41 @@ for line in sys.stdin:
         stream.write(evidence + b'\n')
         stream.flush()
         os.fsync(stream.fileno())
-    hc('send', parent, 'HOS-RESULT-' + sha(evidence)[:16], '--if', 'idle')
+    pending = evidence
+    callback(evidence)
 raise RuntimeError('the private worker lost input before the drift check')
 '''
+
+
+def install_partition_peer(path, destination_env):
+    """Use the native byte pipe verbatim, but allow terminating the owned relay."""
+    stop = str(path.with_name("partition-peer"))
+    lost = str(path.with_name("partition-observed"))
+    path.write_text(f"""import contextlib, os, select, signal, subprocess, sys
+from pathlib import Path
+
+stop, lost = Path({stop!r}), Path({lost!r})
+if stop.exists():
+    sys.exit(75)
+peer = subprocess.Popen(['/bin/sh', '-c', sys.argv[-1]], env={destination_env!r},
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+routes = {{0: peer.stdin.fileno(), peer.stdout.fileno(): 1}}
+try:
+    while not stop.exists():
+        ready, _, _ = select.select(list(routes), [], [], .025)
+        for handle in ready:
+            data = memoryview(os.read(handle, 4096))
+            if not data:
+                sys.exit(0)
+            while data:
+                data = data[os.write(routes[handle], data):]
+    lost.touch()
+    sys.exit(75)
+finally:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(peer.pid, signal.SIGTERM)
+    peer.wait(timeout=3)
+""")
 
 
 def sha(raw):
@@ -101,8 +164,86 @@ def git(env, path, *args):
     return sp.check_output(["git", "-C", path, *args], env=env, text=True, timeout=8).strip()
 
 
+def wait_for(check, reason, seconds=10):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(.025)
+    raise RuntimeError(reason)
+
+
+def finish_across_partition(root, source_env, destination_env, native, screen, await_screen, controller, approval,
+                            qualified, parent, remote, expected_receipt, spec, applied):
+    """Partition only the tunnel. Reconcile from the same authorized native worker and source ledger."""
+    remote_id = remote["address"]
+    path = {key: Path(value) for key, value in spec["partition"].items()}
+    stop = root / "partition-peer"
+    source_hc = Path(source_env["HOME"]).parent / "bin/hc"
+
+    def routed_worker():
+        return sp.run([source_hc, "--json", "get", qualified], cwd=source_env["HOME"], env=source_env,
+                      capture_output=True, text=True, timeout=8)
+
+    def callbacks():
+        return [json.loads(row) for row in path["callbacks"].read_text().splitlines()] if path["callbacks"].is_file() else []
+
+    wait_for(path["started"].is_file, "the approved worker did not start before partition")
+    try:
+        stop.touch()
+        wait_for((root / "partition-observed").is_file, "the active byte pipe never observed the partition")
+        disconnected = routed_worker()
+        fail_unless(disconnected.returncode != 0 and not Path(spec["evidence"]).exists()
+                    and native(destination_env, "get", remote_id)["pid"] == remote["pid"],
+                    "remote route was still reachable or the worker finished before partition")
+        replay = controller("action-reserve", *approval)
+        fail_unless(replay["granted"] is False and replay["action"] == applied
+                    and not (root / "approved-delegation.json").exists(),
+                    "retry of the already granted action received a second delivery grant")
+        successor = "codex:private-remote-successor"
+        owner = controller("transfer", "--to", successor)
+        fail_unless((owner["holder"], owner["generation"]) == (successor, 2), "source owner did not advance to generation 2")
+        new_pin = ("--holder", successor, "--generation", "2")
+        controller("action-reserve", *approval, expect=3)
+        controller("action-approve", approval[0], *new_pin, *approval[5:], expect=4)
+        path["finish"].touch()
+        offline = wait_for(callbacks, "offline worker never attempted the native callback", seconds=12)
+        fail_unless(len(offline) == 1 and offline[0]["rc"] != 0 and not controller("inbox")
+                    and expected_receipt not in screen(source_env, parent)
+                    and Path(spec["evidence"]).is_file(),
+                    "the authorized effect or expected loss of its native callback did not occur offline")
+    finally:
+        stop.unlink(missing_ok=True)
+
+    def reconnected():
+        result = routed_worker()
+        return json.loads(result.stdout) if result.returncode == 0 else None
+
+    routed = wait_for(reconnected, "the source route did not reconnect", seconds=15)
+    fail_unless(routed["address"] == qualified and routed["state"] == "live"
+                and all(remote[key] == routed[key] for key in ("pid", "cwd", "labels", "argv"))
+                and native(source_env, "server", "status")["core"]["id"] == spec["source_core"]
+                and native(destination_env, "server", "status")["core"]["id"] == spec["destination_core"],
+                "the reconnected worker or either native core changed identity")
+    controller("action-reserve", *approval, expect=3)
+    native(source_env, "send", qualified, "HOS-RETRY-PINNED-REPORT")
+    receipt_attempts = wait_for(lambda: (rows if len(rows := callbacks()) == 2 else None),
+                                "the original worker did not retry its callback after reconnection", seconds=12)
+    fail_unless(receipt_attempts[-1]["rc"] == 0,
+                f"native parent grant could not deliver after reconnection: {receipt_attempts[-1]}")
+    fail_unless(await_screen(source_env, parent, expected_receipt).count(expected_receipt) == 1,
+                "the reconnected native callback did not reach precisely its original parent")
+    return new_pin, {
+        "peer_loss_observed": True, "same_worker_reconnected": True, "completed_while_disconnected": True,
+        "offline_callback_error": receipt_attempts[0]["error"], "callback_recovered": True,
+        "duplicate_grant_refused": True, "stale_source_generation_fenced": True,
+        "original_action_could_not_be_reapproved_after_transfer": True,
+    }
+
+
 def delegation(root, source_env, destination_env, source_core, destination_core, parent, destination_peer,
-               run, native, collision, screen, await_screen):
+               run, native, collision, screen, await_screen, *, partition=False):
     source_repo = Path(source_env["HOME"]) / "repository"
     remote_repo = Path(destination_env["HOME"]) / "repository"
     checkout = remote_repo.parent / "linked-worktree"
@@ -133,10 +274,11 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     supervisor_state = Path(source_env["XDG_STATE_HOME"]) / "supervisor"
     authority_env = {**source_env, "HOS_SUPERVISOR_STATE_DIR": str(supervisor_state), "HOS_SUPERVISOR_POLICY": "cloud-only"}
 
-    def controller(*args):
-        result = sp.check_output([sys.executable, "-B", str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, *args],
-                                 env=authority_env, text=True, timeout=8)
-        return json.loads(result) if result else None
+    def controller(*args, expect=0):
+        result = sp.run([sys.executable, "-B", str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, *args],
+                        env=authority_env, text=True, capture_output=True, timeout=8)
+        fail_unless(result.returncode == expect, f"source controller {args[0]} returned {result.returncode}: {result.stderr[:250]}")
+        return json.loads(result.stdout) if result.stdout else None
 
     controller("init", "--holder", OWNER)
     pin = ("--holder", OWNER, "--generation", "1")
@@ -146,6 +288,8 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     spec = {"project": PROJECT, "action": ACTION, "labels": labels, "source_core": source_core, "parent": parent,
             "destination_core": destination_core, "checkout": str(checkout), "git_common_dir": remote_common,
             "origin": ORIGIN, "lineage": approved, "revision": approved, "task": TASK_PATH, "evidence": str(evidence)}
+    if partition:
+        spec["partition"] = {key: str(remote_repo.parent / f"partition-{key}") for key in ("started", "finish", "callbacks")}
     digest = sha(canonical(spec))
     approval = (ACTION, *pin, "--kind", "spawn", "--target", f"worktree:{destination_core}:{worktree_identity}",
                 "--payload-sha256", digest)
@@ -185,8 +329,15 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                 "core": destination_core, "terminal": remote_id}
     expected_receipt = f'RECEIVED source <hc from="{qualified}">HOS-RESULT-{sha(canonical(expected))[:16]}</hc>'
     native(source_env, "send", qualified, "HOS-EXECUTE-PINNED")
-    source_screen = await_screen(source_env, parent, expected_receipt)
-    fail_unless(source_screen.count(expected_receipt) == 1 and evidence.read_bytes().splitlines() == [canonical(expected)],
+    partition_evidence = {}
+    if partition:
+        pin, partition_evidence = finish_across_partition(root, source_env, destination_env, native, screen, await_screen,
+                                                          controller, approval, qualified, parent, remote, expected_receipt,
+                                                          spec, applied)
+    else:
+        await_screen(source_env, parent, expected_receipt)
+    fail_unless(screen(source_env, parent).count(expected_receipt) == 1
+                and evidence.read_bytes().splitlines() == [canonical(expected)],
                 "the remote result did not match the same approved checkout and originating parent")
     controller("check", *pin)
     report_args = ("report", "--worker", "private-pinned-worker", "--producer", f"fixture:{reference}:{ACTION}",
@@ -217,7 +368,7 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                 and "HOS-EXECUTE-PINNED" not in screen(source_env, sentinel)
                 and "HOS-RESULT-" not in screen(destination_env, destination_peer), "remote action affected a same-address peer")
     stored, = controller("inbox")
-    fail_unless(stored["id"] == report["id"] and stored["acked_by"] == OWNER and stored["acked_generation"] == 1
+    fail_unless(stored["id"] == report["id"] and stored["acked_by"] == pin[1] and stored["acked_generation"] == int(pin[3])
                 and controller("inbox", "--unacked") == [] and controller("action-status", ACTION) == applied
                 and not any(Path(destination_env["HOME"]).parent.rglob("supervisor.db")),
                 "the acknowledgement and launch receipt did not survive source-store reopen")
@@ -225,7 +376,7 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     return {"hc": run(source_env, "-V"), "source_core": source_core, "destination_core": destination_core,
             "project": PROJECT, "native_worker": qualified, "source_terminal_with_same_id": sentinel,
             "approved_revision": approved, "refused_revision": drifted, "destination_effects": 1,
-            "source_parent_replies": 1, "durable_source_report_id": report["id"], "report_ack_generation": 1,
+            "source_parent_replies": 1, "durable_source_report_id": report["id"], "report_ack_generation": int(pin[3]),
             "collision_isolated": True, "reverse_access_to_same_address_peer_denied": True,
             "destination_revision_refused_before_execution": True,
-            "transport": "private local byte pipe", "worker": "scripted CPU", "verified": True}
+            "transport": "private local byte pipe", "worker": "scripted CPU", "verified": True, **partition_evidence}

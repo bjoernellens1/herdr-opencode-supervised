@@ -23,9 +23,28 @@ BUSY or an early failure shows up as state `busy`/`failed` in `hos agents` (the 
 
 ## Steering and persistent sessions
 
-OpenCode 2.x `run` has no way to inject a message into a running turn (`opencode run --help`: only `--session`, `--continue`, `--fork`; the `--standalone` server HOS uses is private and has no known port), so `hos steer` is **cancel + resume**: stop the worker (lease released, model unloaded), then start a new `_lease-hold` turn with `opencode run --session SESSION_ID` and the new text prefixed by "continue your previous session; this supersedes earlier instructions". The session id is read from the worker's JSON event log; if the worker has not produced output yet, steer reports that. The interrupted tool call of the old turn is lost, files already written stay. The log is appended, so `hos logs NAME` shows the whole history.
+For a live interactive assignment, `hos steer` sends input to the existing
+native Herdr terminal. For a headless assignment, it stops a live worker and
+starts a new turn with `opencode run --session SESSION_ID` and the new task
+text. A finished headless assignment starts the follow-up directly. Both
+headless paths need the persisted OpenCode session ID. If the worker has not
+reported one, `hos steer` refuses the follow-up. The new headless turn uses the
+same role permissions and the assignment's timeout. `hos logs NAME` shows the
+appended history.
 
-On a finished assignment `hos steer` is a follow-up turn in the same OpenCode session (a persistent worker session: context is kept, the lease and model are re-acquired for each turn, never held while idle). Each turn has the usual 1800 s timeout and the same role permissions.
+Before resuming an interrupted assignment, preserve the current diff and
+inspect the worker log, the durable report and any action receipt. An interrupted
+call may already have changed files or submitted an external action. A missing
+reply leaves the outcome uncertain. Reconcile the observed effect before
+approving another attempt. The managed cancellation and send paths use the
+[controller's receipt and generation checks](FAILOVER.md).
+
+An experiment reserves its lane before waiting for admitted requests to drain.
+The foreground command inherits that reservation and the accelerator lease.
+Wait for the experiment to release the lane and verify fresh admission before
+starting a follow-up. For `--share`, also verify a compatible ready owner and
+valid gateway status. A worker exit or vanished legacy preempt flag alone does
+not establish that an experiment is finished. [Reservations](RESOURCES.md)
 
 ## Not covered
 

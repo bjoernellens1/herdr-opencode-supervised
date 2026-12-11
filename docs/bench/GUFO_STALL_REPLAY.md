@@ -67,6 +67,40 @@ cache state. Record non-reproduction and aborts as well as recurrent stalls.
 
 ## Reserved managed replay
 
+Stage the managed campaign without opening the GPU service or taking a lease.
+
+```bash
+python3 docs/bench/gufo-stall-replay.py prepare --out /private/q4-stall-replay \
+  --models /absolute/path/to/local/hos/models \
+  --image 'ghcr.io/gufo-org/toolboxes/gufo-runtime:0.41.0@sha256:<approved-digest>'
+# After the benchmark window is available:
+scripts/hos experiment --exclusive -- python3 docs/bench/gufo-stall-replay.py \
+  run --out /private/q4-stall-replay
+```
+
+Use the approved, locally present image and original Q4 shards. The launcher checks
+normal memory admission, the exclusive lease, the private runtime drop-in and the
+running managed invocation. It verifies the native profile before each request.
+The first arm uses the historical 512K MTP, RAM12 and SSD64 settings with a 300-second
+native watchdog. Each arm gets its own fresh cache directory and container identity.
+The 64 GiB cache cap is Gufo's budget. Use a private filesystem path with at least
+65 GiB available. The managed service uses the original launcher with two staged
+substitutions for the cache root and container name.
+
+The launcher records request size and digest, HTTP status, native request ID,
+progress counts and native loss/exit evidence. The two comparisons keep the
+watchdog enabled and run only if the baseline's r11 request matches the native
+scheduler timeout and exit 75, with all eight earlier requests completed. Completed
+replay without a recurrence and inconclusive failure leave the comparisons off.
+Each arm has a 20-minute request budget and a 520-second per-request limit.
+The launcher removes only its verified drop-in and scratch tree after the managed
+invocation is released. If ownership cannot be verified or the launcher is forcibly
+terminated, it retains scratch state for inspection. The drop-in requires an open
+file descriptor owned by the launcher, so an abandoned drop-in refuses to start
+the candidate.
+
+The following manual procedure supports separate controls outside the managed campaign.
+
 After other benchmarks release the accelerators, use `hos experiment --exclusive`
 with the approved absolute `HOS_HOST_ENV` of the selected arm. Start the candidate
 through the existing managed `hos-gpu.service` in that reservation and complete

@@ -26,6 +26,8 @@ ARMS = {
     "mtp-off": (524288, "off", 64, 0),
     "128k": (131072, "mtp", 64, 0),
     "watchdog": (524288, "mtp", 64, 300000),
+    "watchdog-disk-off": (524288, "mtp", 0, 300000),
+    "watchdog-mtp-off": (524288, "off", 64, 300000),
     "progress-control": (524288, "mtp", 64, 60000),
 }
 CACHE_FIELDS = {

@@ -95,8 +95,9 @@ Sources: https://gufo.blog/docs/0.41.0/models/qwen4-35b-a3b ; https://gufo.blog/
 needs: [foundation]
 links: [q8, sharing]
 files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, tests/**, docs/bench/**, docs/VALIDATION.md]
-- [ ] Qualify Gufo's native --stall-timeout-ms and device_lost recovery through the existing managed GPU service {#watchdog-native}
-  tech: The managed server accepts the opt-in HOS_GPU_STALL_TIMEOUT_MS setting. CPU tests cover argument validation and preservation of externally owned shared service state after device_lost. Qualify 300000 ms with long prefill, two shared clients and native exit 75 on the host. Keep restart limits and resource ownership authoritative.
+- [~] Qualify Gufo's native --stall-timeout-ms and device_lost recovery through the existing managed GPU service {#watchdog-native}
+  by: cloud-failover-signals
+  tech: The 300000 ms managed replay now stages private cache and container identity under HOS exclusive leases. CPU tests check the invocation guard, cleanup ownership and corroboration of device_lost with exit 75. A cold-prefill control, shared-client behavior and real hardware recovery remain open.
 - [x] Implement GPU gateway request deadlines and meaningful-progress detection {#watchdog-impl}
   by: gateway-watchdog
   tech: The local worker produced the gateway patch. The supervisor integrated an independently tested version after the assignment timed out. Loopback fixtures cover initial-output, stream-idle and total deadlines, plus continued service through a shared owner. Qualify native queue/prefill telemetry and managed recovery under the related host gates.
@@ -105,7 +106,7 @@ files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, 
   tech: The real gateway handler passed two-client CPU fixtures for readiness, long prefill, reasoning and tool progress, deadlines, disconnect, owner loss and reservation refusal. The surviving stream completes once under the original lease. Native Gufo hardware and restart gates remain open.
 - [~] Investigate historical Q4 512K stall; isolate cache and speculation; prepare upstream report if reproducible {#watchdog-root}
   by: cloud-failover-signals
-  tech: The archived log shows eight completed Chat requests before r11 arrived with a 91,414-byte body. No completion or native loss event is recorded. The adjacent cache events lack request attribution. A guarded synthetic replay pack and CPU tests now cover exact body sizes, disk, speculation and context controls, and progress-only stream summaries. Reserved hardware replay remains open.
+  tech: The archived log shows eight completed Chat requests before r11 arrived with a 91,414-byte body. No completion or native loss event is recorded. The managed replay's dry preflight pinned both Q4 shards and nine synthetic requests. Disk-off and MTP-off runs require correlated native watchdog evidence from the first hardware run. Reserved hardware replay remains open.
 - [ ] Validate recoverable native session/assignment failures on host {#watchdog-live}
 - [x] Report the cache hits Gufo actually emits in chat completion timings {#watchdog-cache-telemetry}
   by: codex

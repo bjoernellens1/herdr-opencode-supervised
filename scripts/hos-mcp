@@ -11,7 +11,7 @@ server startup from the owner row, but only when this server is the current hold
 consequential tool refuses with a FENCED message until hos_claim succeeds). If HOS_SUPERVISOR_ID is
 unset the server is UNMANAGED: nothing is fenced and no supervisor call is made.
 Explicit managed projects use approved, worktree-scoped spawn reservations. The legacy implicit/default
-project retains its check-only interface. Explicit Claude resume mode verifies a private launch attestation
+project retains its check-only interface. Explicit cloud resume mode verifies a private launch attestation
 before each checkpoint, inbox, or acknowledgment call."""
 import hashlib
 import json
@@ -31,6 +31,8 @@ GPU_ROLES = {"implementer", "tester", "reviewer"}
 RESUME_MANIFEST_ENV = "HOS_MCP_CLOUD_RESUME_MANIFEST"
 RESUME_NONCE_ENV = "HOS_MCP_CLOUD_RESUME_NONCE"
 RESUME_TOOLS = ("hos_handover", "hos_inbox", "hos_ack")
+RESUME_READS = {"hos_handover", "hos_inbox"}
+READ_ONLY_ANNOTATIONS = {"readOnlyHint": True, "idempotentHint": True, "destructiveHint": False, "openWorldHint": False}
 RESUME_FIELDS = {"project", "holder", "provider", "generation", "attempt", "checkpoint_sequence",
                  "nonce", "session", "enrollment", "worktree", "revision"}
 
@@ -584,12 +586,12 @@ def resume_environment():
     path = Path(os.environ.get(RESUME_MANIFEST_ENV, ""))
     provider, separator, label = holder.partition(":")
     if (project == "default" or not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder)
-            or provider != "claude" or (separator and not IDENTITY.fullmatch(label))
+            or provider not in ("claude", "codex") or (separator and not IDENTITY.fullmatch(label))
             or not re.fullmatch(r"[1-9][0-9]{0,18}", generation)
             or not 3 <= int(generation) <= 2**63 - 1 or not re.fullmatch(r"[a-f0-9]{32}", nonce)
             or not path.is_absolute() or ".." in path.parts or not path.name):
-        raise ValueError("Invalid Claude resume environment")
-    return path, {"project": project, "holder": holder, "provider": "claude", "generation": int(generation),
+        raise ValueError("Invalid cloud resume environment")
+    return path, {"project": project, "holder": holder, "provider": provider, "generation": int(generation),
                   "nonce": nonce}
 
 
@@ -619,8 +621,10 @@ def private_resume_json(directory, name):
 
 def require_resume_attestation():
     """The native hook may arrive after tools/list, so verify its receipt on every call."""
+    provider = "cloud"
     try:
         path, scope = resume_environment()
+        provider = scope["provider"].title()
         if path.parent.resolve(strict=True) != path.parent:
             raise ValueError("Resume directory contains a symbolic link")
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -651,7 +655,7 @@ def require_resume_attestation():
                 or git_value(worktree, "--verify", "HEAD") != manifest["revision"]):
             raise ValueError("Resume receipt has a different Git checkout")
     except (ValueError, KeyError, TypeError, RecursionError, OSError, sp.SubprocessError) as exc:
-        raise RuntimeError("FENCED: Claude resume lacks a valid attestation for this launch") from exc
+        raise RuntimeError(f"FENCED: {provider} resume lacks a valid attestation for this launch") from exc
     return receipt
 
 
@@ -676,7 +680,7 @@ def call_resume_tool(name, arguments):
         command = ("ack", *scope, "--", report_id)
     result = supervisor("--project", receipt["project"], *command)
     if result.returncode:
-        raise RuntimeError("FENCED: Claude resume ownership or approved checkpoint check failed")
+        raise RuntimeError(f"FENCED: {receipt['provider'].title()} resume ownership or approved checkpoint check failed")
     if name == "hos_handover":
         require_verified_handover(json_object(result.stdout), receipt["project"], receipt["holder"],
                                   receipt["generation"], receipt["revision"])
@@ -740,13 +744,13 @@ def active_tools():
     local = os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") == "1"
     if resume_mode():
         try:
-            resume_environment()
+            _, scope = resume_environment()
         except ValueError:
             return {}
         if local:
             return {}
         tools = {name: SCOPED_TOOLS[name] for name in RESUME_TOOLS}
-        tools["hos_handover"] = ("Read the verified checkpoint approved for this resumed Claude launch.",
+        tools["hos_handover"] = (f"Read the verified checkpoint approved for this resumed {scope['provider'].title()} launch.",
                                  {"verify": {"type": "boolean", "enum": [True]}}, ["verify"], t_handover)
         return tools
     if os.environ.get("HOS_MCP_HANDOVER_ONLY") == "1":
@@ -775,8 +779,15 @@ def handle(msg):
         return {}
     tools = active_tools()
     if method == "tools/list":
-        return {"tools": [{"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r}}
-                          for n, (d, p, r, _) in tools.items()]}
+        listed = []
+        resuming = resume_mode()
+        for name, (description, properties, required, _) in tools.items():
+            spec = {"name": name, "description": description,
+                    "inputSchema": {"type": "object", "properties": properties, "required": required}}
+            if resuming and name in RESUME_READS:
+                spec["annotations"] = READ_ONLY_ANNOTATIONS
+            listed.append(spec)
+        return {"tools": listed}
     if method == "tools/call":
         params = msg["params"]
         tool = tools.get(params.get("name"))

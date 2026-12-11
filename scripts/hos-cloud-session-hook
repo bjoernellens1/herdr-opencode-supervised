@@ -12,7 +12,9 @@ Do not install this command as an account-wide or repository-wide hook.
 
 For an explicitly approved Claude resume, pass --resume-manifest with the
 private launch manifest. --claude-resume-settings emits one inline SessionStart
-resume hook. The hook publishes the controller's scoped attestation without
+resume hook. For Codex, --codex-resume-settings emits a fixed hook override
+whose reviewed command uses the per-launch HOS_CODEX_RESUME_MANIFEST path.
+The resume hook publishes the controller's scoped attestation without
 authorizing a tool call or modifying Claude settings.
 """
 
@@ -35,6 +37,7 @@ MANIFEST_BYTES = 4096
 EVENT_BYTES = 16 * 1024
 HOOK_SECONDS = 2.5
 CODEX_MANIFEST_ENV = "HOS_CODEX_SESSION_MANIFEST"
+CODEX_RESUME_MANIFEST_ENV = "HOS_CODEX_RESUME_MANIFEST"
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 ENROLLMENT = re.compile(r"[a-f0-9]{32}")
@@ -150,7 +153,7 @@ def private_directory(directory):
 
 
 @contextmanager
-def load_resume_manifest(path):
+def load_resume_manifest(path, *, provider="claude"):
     with open_directory(path.parent, trusted=True) as directory:
         private_directory(directory)
         raw, original = read_owner_file(directory, path.name, MANIFEST_BYTES)
@@ -161,7 +164,7 @@ def load_resume_manifest(path):
                 or type(manifest["checkpoint_sequence"]) is not int
                 or not 1 <= manifest["checkpoint_sequence"] <= 2**63 - 1):
             raise ValueError("invalid resume manifest fields")
-        validate_scope(manifest, ("claude",), 3)
+        validate_scope(manifest, (provider,), 3)
         yield manifest, directory, original
 
 
@@ -301,11 +304,14 @@ def claude_settings(manifest_path, manifest, *, resume=False):
     return {"hooks": hooks}
 
 
-def codex_settings(manifest):
+def codex_settings(manifest, *, resume=False):
     if manifest["provider"] != "codex" or Path.cwd() != manifest["worktree"]:
         raise ValueError("settings require the enrolled Codex worktree")
-    command = shlex.join((sys.executable, "-I", "-B", str(HERE / "hos-cloud-session-hook"), "--codex-manifest-env"))
+    flag = "--codex-resume-manifest-env" if resume else "--codex-manifest-env"
+    command = shlex.join((sys.executable, "-I", "-B", str(HERE / "hos-cloud-session-hook"), flag))
     hook = '{type="command", command=' + json.dumps(command, ensure_ascii=False) + ", timeout=3}"
+    if resume:
+        return (f'hooks.SessionStart=[{{matcher="resume", hooks=[{hook}]}}]',)
     return (f'hooks.SessionStart=[{{matcher="startup", hooks=[{hook}]}}]',
             f"hooks.SessionEnd=[{{hooks=[{hook}]}}]")
 
@@ -316,25 +322,35 @@ def main(argv=None):
     manifest_source.add_argument("--manifest", help="absolute owner-only enrollment manifest")
     manifest_source.add_argument("--codex-manifest-env", action="store_true",
                                  help=f"read the manifest path from {CODEX_MANIFEST_ENV}")
-    manifest_source.add_argument("--resume-manifest", help="explicit absolute owner-only Claude resume manifest")
+    manifest_source.add_argument("--resume-manifest", help="explicit absolute owner-only resume manifest")
+    manifest_source.add_argument("--codex-resume-manifest-env", action="store_true",
+                                 help=f"read the resume manifest path from {CODEX_RESUME_MANIFEST_ENV}")
     settings = parser.add_mutually_exclusive_group()
     settings.add_argument("--claude-settings", action="store_true", help="emit inline settings for one Claude Code launch")
     settings.add_argument("--codex-settings", action="store_true", help="emit two config overrides for one Codex launch")
     settings.add_argument("--claude-resume-settings", action="store_true", help="emit settings for one explicit Claude resume")
+    settings.add_argument("--codex-resume-settings", action="store_true", help="emit the fixed hook override for a Codex resume")
     args = parser.parse_args(argv)
     if not args.manifest and (args.claude_settings or args.codex_settings):
         parser.error("settings require an explicit --manifest")
-    if args.claude_resume_settings and not args.resume_manifest:
-        parser.error("Claude resume settings require an explicit --resume-manifest")
+    if (args.claude_resume_settings or args.codex_resume_settings) and not args.resume_manifest:
+        parser.error("resume settings require an explicit --resume-manifest")
     deadline = time.monotonic() + HOOK_SECONDS
     try:
-        if args.resume_manifest:
-            path = canonical_path(args.resume_manifest)
-            with load_resume_manifest(path) as (manifest, directory, original):
-                if args.claude_resume_settings:
+        if args.resume_manifest or args.codex_resume_manifest_env:
+            path_value = os.environ.get(CODEX_RESUME_MANIFEST_ENV) if args.codex_resume_manifest_env else args.resume_manifest
+            if path_value is None:
+                return 0
+            path = canonical_path(path_value)
+            provider = "codex" if args.codex_resume_settings or args.codex_resume_manifest_env else "claude"
+            with load_resume_manifest(path, provider=provider) as (manifest, directory, original):
+                if args.claude_resume_settings or args.codex_resume_settings:
                     if os.path.lexists(path.parent / RESUME_ARTIFACT):
                         raise ValueError("resume settings require a fresh launch directory")
-                    print(json.dumps(claude_settings(str(path), manifest, resume=True)))
+                    if args.codex_resume_settings:
+                        print("\n".join(codex_settings(manifest, resume=True)))
+                    else:
+                        print(json.dumps(claude_settings(str(path), manifest, resume=True)))
                     return 0
                 raw = sys.stdin.buffer.read(EVENT_BYTES + 1)
                 if len(raw) > EVENT_BYTES:

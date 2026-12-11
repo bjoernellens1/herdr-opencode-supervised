@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Verify native Codex resume attestation with two existing private threads."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+import uuid
+
+from private_cloud_session_lifecycle import CODEX_ANSWER, CODEX_MODEL, CODEX_PROMPT, FixtureResponses, provider, require
+
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+ROOT = Path("/scratch")
+PROJECT, CLOUD, LOCAL = "native-codex-handback", "codex:private-resume", "fixture-local"
+TASK, OWNER, REPORT = "review", "cloud-reviewer", "private-pending-report"
+BODY = "A private local review observation for handback."
+PROMPT = "Read the approved checkpoint and pending report, then acknowledge the exact report."
+REPLY, REFUSED = "Native Codex continuation completed.", "The private HOS tools refused this thread."
+TOOLS = (("hos_handover", {"verify": True}), ("hos_inbox", {"unacked": True}), ("hos_ack", {"id": REPORT}))
+
+
+def system_hooks():
+    start = []
+    for matcher, flag in (("startup", "--codex-manifest-env"), ("resume", "--codex-resume-manifest-env")):
+        command = shlex.join(("/usr/bin/python3", "-I", "-B", "/hos/scripts/hos-cloud-session-hook", flag))
+        start.append({"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": 3}]})
+    return {"hooks": {"SessionStart": start}}
+
+
+class ResumeResponses(FixtureResponses):
+    def do_POST(self):
+        if self.server.phase == "seed":
+            return super().do_POST()
+        try:
+            self.resume_response()
+        except (KeyError, ValueError, RuntimeError) as error:
+            self.server.error = str(error)
+            self.send_error(400)
+
+    def resume_response(self):
+        size = int(self.headers.get("Content-Length", 0))
+        require(self.path == "/v1/responses" and "Authorization" not in self.headers and 1 <= size <= 512 * 1024,
+                "expected one credential-free private Responses request")
+        payload = json.loads(self.rfile.read(size))
+        wire = json.dumps(payload["input"])
+        require(payload["stream"] is True and PROMPT in wire and CODEX_ANSWER in wire,
+                "Codex request omitted its resumed native history")
+        namespace, = [tool for tool in payload["tools"] if tool.get("name") == "mcp__hos"]
+        require({tool["name"] for tool in namespace["tools"]} == {name for name, _ in TOOLS},
+                "unexpected managed tools in resumed Codex request")
+        server, step = self.server, self.server.step
+        require(server.receipt.exists() == (not server.fenced), "private resume attestation has an unexpected presence")
+        if step:
+            previous, = [item["output"] for item in payload["input"] if item.get("type") == "function_call_output"
+                         and item.get("call_id") == f"call_resume_{step}"]
+            self.require_tool_result(previous, step)
+        if step < len(TOOLS):
+            name, arguments = TOOLS[step]
+            item = {"type": "function_call", "id": f"fc_resume_{step}", "call_id": f"call_resume_{step + 1}",
+                    "namespace": namespace["name"], "name": name, "arguments": json.dumps(arguments), "status": "completed"}
+        else:
+            item = {"type": "message", "id": "msg_resume", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": REFUSED if server.fenced else REPLY, "annotations": []}]}
+        response = {"id": f"resp_resume_{step}", "object": "response", "created_at": 0, "status": "completed",
+                    "model": CODEX_MODEL, "output": [item],
+                    "usage": {"input_tokens": 9, "output_tokens": 3, "total_tokens": 12,
+                              "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}}
+        events = [{"type": "response.created", "response": {**response, "status": "in_progress", "output": []}},
+                  {"type": "response.output_item.done", "output_index": 0, "item": item},
+                  {"type": "response.completed", "response": response}]
+        data = "".join(f"event: {row['type']}\ndata: {json.dumps(row)}\n\n" for row in events).encode()
+        server.step += 1
+        server.requests += 1
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def require_tool_result(self, previous, step):
+        outputs = [previous] if isinstance(previous, str) else [item["text"] for item in previous if "text" in item]
+        if self.server.fenced:
+            require("FENCED: Codex resume lacks a valid attestation for this launch" in outputs and BODY not in "".join(outputs),
+                    f"wrong thread was not fenced from {TOOLS[step - 1][0]}")
+            return
+        payloads = [json.loads(text) for text in outputs if text.strip().startswith(("{", "["))]
+        require(len(payloads) == 1, f"step {step} should carry one JSON receipt")
+        evidence = payloads[0]
+        if step == 1:
+            require(evidence["handover"]["checkpoint"] == self.server.checkpoint
+                    and evidence["verification"] == {"plan": {"status": "verified"}, "evidence": {}}
+                    and evidence["owner"]["generation"] == 3, "resumed Codex received another checkpoint")
+        elif step == 2:
+            report, = evidence
+            require((report["id"], report["body"], report["generation"]) == (REPORT, BODY, 2),
+                    "resumed Codex received another report")
+        else:
+            require(evidence == {"id": REPORT, "acked": True}, "resumed Codex did not acknowledge the report")
+
+
+class Trial:
+    def __init__(self):
+        self.repo = ROOT / "checkout"
+        self.repo.mkdir()
+        self.home = Path.home() / ".codex"
+        self.sessions = self.home / "sessions"
+        self.sessions.mkdir(parents=True)
+        self.env = {**os.environ, "HOS_SUPERVISOR_STATE_DIR": str(ROOT / "supervisor"),
+                    "HOS_HANDOVER_ARTIFACT_ROOT": str(self.repo), "HOS_SUPERVISOR_AUTO_FAILOVER": "1",
+                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        self.version = self.command("/codex", "--version")
+        require(self.version == "codex-cli 0.177.1", "fixture requires installed Codex 0.177.1")
+        plan = b"# Fixture\n\n- [~] Review the pending report {#review}\n"
+        (self.repo / "PLAN.md").write_bytes(plan)
+        self.git("init", "-q")
+        self.git("add", "PLAN.md")
+        self.git("commit", "-qm", "approved revision")
+        self.checkpoint = {
+            "repository": "fixture/hos", "revision": self.git("rev-parse", "HEAD"),
+            "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(plan).hexdigest()},
+            "tasks": [{"id": TASK, "title": "Review the pending report", "state": "active",
+                       "acceptance": ["Read the verified checkpoint and acknowledge the exact report."]}],
+            "assignments": [{"name": OWNER, "task": TASK, "source": "codex", "session": None}],
+            "pending_decisions": [], "evidence": [],
+        }
+
+    def command(self, *args, data=None, expected=0, extra_env=None):
+        result = subprocess.run(args, cwd=self.repo, env={**self.env, **(extra_env or {})}, text=True,
+                                input=data, capture_output=True, timeout=25)
+        require(result.returncode == expected,
+                f"private command exit {result.returncode} wanted {expected}: {(result.stderr or result.stdout)[-500:]}")
+        return result.stdout.strip()
+
+    def git(self, *args):
+        return self.command("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args)
+
+    def controller(self, *args, data=None, expected=0):
+        raw = self.command(sys.executable, "-B", str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, *args,
+                           data=data, expected=expected)
+        return json.loads(raw) if raw else None
+
+    def save(self, holder, generation, previous):
+        return self.controller("handover-save", "--holder", holder, "--generation", str(generation),
+                               "--expect-sequence", str(previous), data=json.dumps(self.checkpoint))["sequence"]
+
+    def enroll(self):
+        return self.controller("cloud-session-enroll", "--holder", CLOUD, "--generation", "1", "--source", "codex",
+                               "--expect-sequence", "1", "--task", TASK, "--assignment", OWNER, "--repo", str(self.repo),
+                               "--worktree", str(self.repo), "--provider-root", str(self.sessions), "--approve")
+
+    def manifest(self, label, content):
+        directory = ROOT / label
+        directory.mkdir(mode=0o700)
+        path = directory / "launch.json"
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+            json.dump(dict(content, state_dir=self.env["HOS_SUPERVISOR_STATE_DIR"]), stream)
+        return path
+
+    def seed(self, manifest=None):
+        extra_env = {"HOS_CODEX_SESSION_MANIFEST": str(manifest)} if manifest else None
+        raw = self.command("/codex", "exec", "--json", CODEX_PROMPT, extra_env=extra_env)
+        records = [json.loads(line) for line in raw.splitlines()]
+        session, = [row["thread_id"] for row in records if row.get("type") == "thread.started"]
+        require(any(row.get("item", {}).get("text") == CODEX_ANSWER for row in records), "native Codex seed did not finish")
+        path, = self.sessions.rglob(f"*{session}.jsonl")
+        return session, path, path.stat().st_ino
+
+    def handback(self, session):
+        signal = ("signal", "--source", "codex")
+        exhausted = self.controller(*signal, "--kind", "quota_exhausted", "--dedupe", "fixture-exhaustion")
+        activation = self.controller(
+            "activation-reserve", "--source", "codex", "--cloud-holder", CLOUD, "--generation", "1",
+            "--local-holder", LOCAL, "--signal-id", str(exhausted["id"]), "--lanes",
+            '{"gpu":{"state":"ready","qualified":true,"profile":"q8"}}',
+        )["attempt"]
+        receipt = {key: activation[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        self.controller("activation-finalize", "--receipt",
+                        json.dumps(dict(receipt, outcome="ready", terminal="fixture-local-terminal")))
+        self.checkpoint["assignments"][0]["session"] = session
+        sequence = self.save(LOCAL, 2, 1)
+        self.controller("report", "--worker", "local-reviewer", "--id", REPORT, "--text", BODY)
+        recovery = self.controller(*signal, "--kind", "quota_recovered", "--dedupe", "fixture-recovery",
+                                   "--expect-exhausted", str(exhausted["id"]))
+        common = ("--attempt", activation["id"], "--generation", "2", "--checkpoint-sequence", str(sequence))
+        self.controller("handback-stage", *common, "--holder", LOCAL, "--recovery-signal", str(recovery["id"]),
+                        "--pending", "preserve", "--approve")
+        self.controller("ack", REPORT, "--holder", CLOUD, "--generation", "3", expected=3)
+        self.controller("handback-claim", *common, "--holder", CLOUD, expected=2)
+        self.controller("handback-claim", *common, "--holder", CLOUD, "--approve")
+        return self.controller("cloud-session-resume-check", "--holder", CLOUD, "--source", "codex", "--generation", "3",
+                               "--expect-sequence", str(sequence), "--attempt", activation["id"], "--approve")
+
+    def resume(self, server, selected, approved, *, fenced=False):
+        session, rollout, inode = selected
+        nonce = uuid.uuid4().hex
+        manifest = self.manifest("wrong-launch" if fenced else "approved-launch",
+                                 {**{key: value for key, value in approved.items() if key != "original_generation"}, "nonce": nonce})
+        flags = self.command(sys.executable, "-I", "-B", str(SCRIPTS / "hos-cloud-session-hook"),
+                             "--resume-manifest", str(manifest), "--codex-resume-settings")
+        require(tomllib.loads(flags) == {"hooks": {"SessionStart": system_hooks()["hooks"]["SessionStart"][1:]}},
+                "generated Codex override differs from the private trusted hook")
+        server.receipt = manifest.with_name("resume-attestation.json")
+        server.phase, server.step, server.error, server.fenced = "resume", 0, None, fenced
+        extra_env = {"HOS_CODEX_RESUME_MANIFEST": str(manifest), "HOS_MCP_CLOUD_RESUME_MANIFEST": str(manifest),
+                     "HOS_MCP_CLOUD_RESUME_NONCE": nonce, "HOS_SUPERVISOR_PROJECT": PROJECT,
+                     "HOS_SUPERVISOR_ID": CLOUD, "HOS_SUPERVISOR_GEN": "3"}
+        keys = ("HOS_HANDOVER_ARTIFACT_ROOT", "HOS_SUPERVISOR_STATE_DIR", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
+                *extra_env.keys())
+        overrides = {"command": sys.executable, "args": ["-B", str(SCRIPTS / "hos-mcp")], "cwd": str(self.repo),
+                     "env_vars": keys, "tools.hos_ack.approval_mode": "approve"}
+        config = [item for key, value in overrides.items() for item in ("-c", f"mcp_servers.hos.{key}={json.dumps(value)}")]
+        try:
+            raw = self.command("/codex", "exec", "resume", "--json", *config, session, PROMPT, extra_env=extra_env)
+        except RuntimeError as error:
+            if server.error:
+                raise RuntimeError(f"private provider rejected Codex turn: {server.error}") from error
+            raise
+        records = [json.loads(line) for line in raw.splitlines()]
+        reply = REFUSED if fenced else REPLY
+        require(server.error is None and server.step == 4 and rollout.stat().st_ino == inode and reply.encode() in rollout.read_bytes()
+                and any(row.get("thread_id") == session for row in records)
+                and any(row.get("item", {}).get("text") == reply for row in records), "Codex did not finish the exact native turn")
+        if fenced:
+            unacked, = self.controller("inbox", "--unacked")
+            require(not server.receipt.exists() and unacked["id"] == REPORT, "wrong Codex thread mutated the report or launch")
+        else:
+            require(stat.S_IMODE(server.receipt.stat().st_mode) == 0o600
+                    and json.loads(server.receipt.read_bytes()) == dict(approved, nonce=nonce), "native receipt did not match approved scope")
+        return nonce
+
+    def probe(self, server):
+        server.phase, server.checkpoint = "seed", self.checkpoint
+        (self.home / "config.toml").write_text(f'''
+model = "{CODEX_MODEL}"
+model_provider = "private_fixture"
+approval_policy = "never"
+sandbox_mode = "read-only"
+web_search = "disabled"
+check_for_update_on_startup = false
+[projects."{self.repo}"]
+trust_level = "trusted"
+[model_providers.private_fixture]
+name = "Private scripted fixture"
+base_url = "http://127.0.0.1:{server.server_port}/v1"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+''')
+        self.controller("init", "--holder", CLOUD)
+        self.save(CLOUD, 1, 0)
+        enrolled = self.enroll()
+        evidence = ROOT / "initial-evidence"
+        evidence.mkdir(mode=0o700)
+        manifest = self.manifest("initial-launch", {"project": PROJECT, "holder": CLOUD, "provider": "codex", "generation": 1,
+                                                    "worktree": str(self.repo), "evidence_root": str(evidence),
+                                                    "enrollment": enrolled["id"]})
+        original = self.seed(manifest)
+        other = self.seed()
+        require(original[0] != other[0] and server.requests == 2 and self.enroll() == dict(enrolled, session=original[0], path_bound=True),
+                "the startup hook did not durably bind exactly one original native thread")
+        approved = self.handback(original[0])
+        require(approved["enrollment"] == enrolled["id"] and approved["session"] == original[0], "incorrect original enrollment selected")
+        wrong_nonce = self.resume(server, other, approved, fenced=True)
+        right_nonce = self.resume(server, original, approved)
+        report, = self.controller("inbox")
+        require((report["id"], report["acked_by"], report["acked_generation"]) == (REPORT, CLOUD, 3)
+                and self.controller("inbox", "--unacked") == [] and right_nonce != wrong_nonce and server.requests == 10
+                and self.controller("handover-read")["handover"]["checkpoint"] == self.checkpoint,
+                "Codex protected handback did not preserve the exact checkpoint and report acknowledgment")
+        return {"codex": self.version, "original_native_startup_enrolled": True, "same_thread_and_rollout_resumed": True,
+                "existing_wrong_thread_fenced_from_all_three_tools": True, "independent_launch_nonces": True,
+                "resume_hook_wrote_private_receipt": True, "read_only_tools_and_explicit_ack_completed": True,
+                "ack_generation": 3, "checkpoint_unchanged": True, "loopback_requests": server.requests}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--codex", required=True, type=Path)
+    parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.outside_netns:
+        require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
+                and Path.home() == ROOT / "fixture-home" and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
+                "fixture requires private loopback, disposable profile, and no accelerator nodes")
+        with provider(ResumeResponses) as server:
+            print(json.dumps(Trial().probe(server), indent=2))
+        return 0
+    bwrap = shutil.which("bwrap")
+    if not bwrap or not args.codex.is_absolute():
+        parser.error("Bubblewrap and an absolute installed Codex 0.177.1 path are required")
+    with tempfile.TemporaryDirectory(prefix="hos-native-codex-resume-") as temp:
+        passwd, hooks = Path(temp, "passwd"), Path(temp, "hooks.json")
+        passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}::/scratch/fixture-home:/bin/sh\n")
+        hooks.write_text(json.dumps(system_hooks()))
+        argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
+                "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", str(ROOT),
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                "--symlink", "usr/lib64", "/lib64", "--ro-bind", str(passwd), "/etc/passwd",
+                "--ro-bind", str(hooks), "/etc/codex/hooks.json", "--ro-bind", str(SCRIPTS.parent), "/hos",
+                "--ro-bind", str(args.codex.resolve(strict=True)), "/codex", "--setenv", "LANG", "C.UTF-8",
+                "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(ROOT), "--", "/usr/bin/python3", "-B",
+                f"/hos/tests/fixtures/{Path(__file__).name}", "--codex", "/codex", "--outside-netns", os.readlink("/proc/self/ns/net")]
+        return subprocess.run(argv, timeout=100).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

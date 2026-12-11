@@ -62,7 +62,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
 - [~] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
   by: codex
-  tech: docs/bench/Q8_TASKS.md defines 12 matched tasks. All four short-input API arms passed. Twelve frozen fixtures materialized for the counterbalanced four-arm campaign. The first Q4/MTP group passed a repair, a review and an investigation in three fresh sessions. The remaining counterbalanced arms are running under hos-q4-q8-agent-benchmark.service in the prepared fixture workspace.
+  tech: docs/bench/Q8_TASKS.md defines 12 matched tasks. All four short-input API arms passed. Twelve frozen fixtures materialized for the counterbalanced four-arm campaign. The first Q4/MTP group completed three fresh sessions. Two were accepted, and the investigation inferred a retry and fault domain that the fixture could not establish. The remaining counterbalanced arms are running under hos-q4-q8-agent-benchmark.service in the prepared fixture workspace.
 - [x] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
   by: cloud-vision
   tech: Verified mmproj-BF16.gguf at source revision 3260a77. The opt-in profile validates the path, includes projector memory and cache identity, and loaded in both MTP and DFlash2 host trials.

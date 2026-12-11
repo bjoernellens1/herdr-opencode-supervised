@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Export session metadata from the OpenCode log bound to an explicit HOS plan task."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import subprocess
+import uuid
+
+
+HERE = Path(__file__).resolve().parent
+PLAN = runpy.run_path(str(HERE / "hos-plan-attribution"))
+STORE = runpy.run_path(str(HERE / "hos-supervisor"))
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+READ = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+NATIVE_LOG_LIMIT = 2 * 1024 * 1024
+
+
+def read_at(directory, name, limit):
+    fd = os.open(name, READ, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+            raise ValueError("evidence input must be a bounded regular file")
+        raw = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        if len(raw) > limit or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError("evidence input changed during capture or exceeds its size limit")
+        return raw
+
+
+def assignment_record(state, name):
+    directory = os.open(state / "assignments", DIRECTORY)
+    try:
+        return read_at(directory, name + ".json", 32 * 1024)
+    finally:
+        os.close(directory)
+
+
+def native_log(state, name, path):
+    if path.parent == state / "jobs" and re.fullmatch(re.escape(name) + r"-[a-f0-9]{8}\.log", path.name):
+        root = state / "jobs"
+    elif path.parent == state / "assignments" and path.name == name + ".log":
+        root = state / "assignments"
+    else:
+        raise ValueError("assignment log is outside its sanctioned HOS location")
+    directory = os.open(root, DIRECTORY)
+    try:
+        return read_at(directory, path.name, NATIVE_LOG_LIMIT)
+    finally:
+        os.close(directory)
+
+
+def put_artifact(root, name, data):
+    directory = os.open(root, DIRECTORY)
+    temp = ".handover-" + uuid.uuid4().hex
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+            except FileExistsError:
+                if read_at(directory, name, len(data)) != data:
+                    raise ValueError("content-addressed evidence destination conflicts with this capture")
+            os.fsync(directory)
+        finally:
+            os.unlink(temp, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
+def matching_metadata(raw, session):
+    metadata = STORE["transcript_metadata"](raw, "opencode", session)
+    if metadata is None:
+        raise ValueError("native log does not have one matching OpenCode session")
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        record = STORE["handover_json"](line)
+        if record.get("type") == "text":
+            bound = any(holder.get(key) == session for holder in (record, record.get("part"))
+                        if isinstance(holder, dict) for key in ("sessionID", "sessionId", "session_id"))
+            if not bound:
+                raise ValueError("native log has an assistant event without the recorded session identity")
+    return metadata
+
+
+def export(args):
+    STORE["handover_scope"](args.project)
+    task = args.task
+    if not PLAN["TASK_ID"].fullmatch(task) or not STORE["handover_match"](task, STORE["IDENTITY"]):
+        raise ValueError("capture requires an explicit PLAN.md task ID")
+    repo = args.repo.resolve(strict=True)
+    identity = PLAN["repository_identity"](repo)
+    plan_path = repo / "PLAN.md"
+    plan = PLAN["read_bounded"](plan_path, 256 * 1024)
+    name = PLAN["explicit_assignment"](plan, task)
+    if not STORE["handover_match"](name, STORE["IDENTITY"]):
+        raise ValueError("plan assignment name cannot be recorded in handover")
+    state = args.hos_state.resolve(strict=True)
+    record_bytes = assignment_record(state, name)
+    record = STORE["handover_json"](record_bytes)
+    if not isinstance(record, dict) or record.get("name") != name:
+        raise ValueError("assignment metadata does not match the plan owner")
+    scope = record.get("supervisor")
+    stored_project = record.get("project")
+    if (stored_project is not None and stored_project != args.project
+            or isinstance(scope, dict) and scope.get("project") != args.project):
+        raise ValueError("assignment metadata belongs to a different logical project")
+    working = record.get("worktree")
+    if not isinstance(working, str) or not Path(working).is_absolute():
+        raise ValueError("assignment worktree is missing")
+    if identity != PLAN["repository_identity"](Path(working).resolve(strict=True)):
+        raise ValueError("assignment worktree belongs to another Git project")
+    session = record.get("session")
+    if not isinstance(session, str) or not PLAN["SESSION_ID"].fullmatch(session):
+        raise ValueError("assignment has no recorded OpenCode session")
+    path = record.get("log")
+    if not isinstance(path, str):
+        raise ValueError("assignment has no recorded native log")
+    raw = native_log(state, name, Path(path))
+    metadata = matching_metadata(raw, session)
+    if record_bytes != assignment_record(state, name) or plan != PLAN["read_bounded"](plan_path, 256 * 1024):
+        raise ValueError("plan or assignment changed during capture")
+
+    header = {"type": "session", "sessionID": session, "project": args.project, "task": task,
+              "assignment": name, "source_sha256": hashlib.sha256(raw).hexdigest()}
+    assistant = json.dumps({"type": "text", "sessionID": session}, separators=(",", ":")) + "\n"
+    count = metadata["assistant_events"]
+    first = json.dumps(header, separators=(",", ":"), sort_keys=True) + "\n"
+    if len(first) + count * len(assistant) > STORE["HANDOVER_ARTIFACT_BYTES"]:
+        raise ValueError("metadata projection exceeds the handover artifact bound")
+    data = (first + assistant * count).encode()
+    digest = hashlib.sha256(data).hexdigest()
+    filename = f"opencode-{digest}.jsonl"
+    put_artifact(args.artifact_root, filename, data)
+    return {
+        "assignment": {"name": name, "task": task, "source": "opencode", "session": session},
+        "evidence": {"id": f"opencode-{digest[:24]}", "task": task, "kind": "transcript", "source": "opencode",
+                     "path": filename, "sha256": digest, "session": session},
+        "assistant_events": count,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", required=True, help="explicit logical supervisor project")
+    parser.add_argument("--repo", required=True, type=Path, help="worktree with the canonical PLAN.md")
+    parser.add_argument("--task", required=True, help="stable PLAN.md task ID")
+    parser.add_argument("--artifact-root", required=True, type=Path, help="existing handover evidence directory")
+    parser.add_argument("--hos-state", type=Path, default=Path.home() / ".local/state/hos")
+    args = parser.parse_args(argv)
+    try:
+        result = export(args)
+    except (OSError, UnicodeError, subprocess.SubprocessError, RecursionError, json.JSONDecodeError):
+        parser.exit(2, "handover capture: exact native evidence or metadata is unavailable or malformed\n")
+    except (ValueError, STORE["Usage"]) as exc:
+        parser.exit(2, f"handover capture: {exc}\n")
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

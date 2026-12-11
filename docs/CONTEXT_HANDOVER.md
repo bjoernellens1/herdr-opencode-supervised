@@ -80,6 +80,30 @@ the same `project`, `repository`, `revision`, `source` and `task`. The reader ve
 and digest and reports `missing`, `stale`, `conflicting`, `oversized`, `unavailable` or
 `verified` as applicable. It does not inject memory prose or change approved task state.
 
-CPU fixtures verify the checkpoint and evidence boundary. Native transcript capture,
-optional memory export wiring and an actual takeover that continues approved work remain
-separate qualification steps.
+### Capture metadata from a named OpenCode assignment
+
+Run the helper from the HOS checkout with an existing evidence directory. The canonical
+plan task needs a unique stable ID and an explicit `by:` entry naming the HOS assignment.
+
+```sh
+scripts/hos-handover-capture --project team-hos --repo /path/to/hos-plan-worktree \
+  --task approved-task-id --artifact-root /path/to/approved-evidence
+```
+
+The helper checks the assignment belongs to the same Git project, verifies any recorded
+logical project, and reads only the named assignment's registered HOS JSONL log. Each assistant
+event must carry the recorded OpenCode session ID. Missing, ambiguous, changing, oversized,
+symlinked or mixed-session evidence fails capture. A session must already be recorded in HOS
+assignment metadata. The helper does not search for an interactive session whose record has
+no native log.
+
+The private, content-addressed file records session and task identity, the source-byte hash
+and assistant-event markers. Assistant prose, user messages, tool arguments and absolute log
+paths stay out of both the file and command output. The emitted `assignment` and `evidence`
+objects can be added to the approved checkpoint. Save it with `handover-save` and use the same
+artifact directory for `handover-context`, which verifies the exported file's digest and
+session metadata. The capture leaves owner and checkpoint state to the fenced save.
+
+CPU fixtures verify this workflow with disposable Git worktrees and native OpenCode event
+shapes. Live capture, Claude and Codex session selection, optional memory export wiring and an
+actual takeover that continues approved work remain separate qualification steps.

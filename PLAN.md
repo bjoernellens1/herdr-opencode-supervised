@@ -2,7 +2,7 @@
 
 HOS only. Do not modify, review or benchmark SceneWeave. Native Herdr-core remains the orchestration foundation; reuse the current HOS gateway, leases, supervisor store, native sessions and context tools. This is the single active planning register; docs/VALIDATION.md and benchmark artifacts hold evidence, not a second roadmap.
 
-Snapshot: 2026-12-11, main 237e5ef, CI #123 green. PRs #24–26 merged. PR #27 (7097f3d, CI #125 green) is open. It reports 338 passing tests and 1156 subtests. Check actual remote/local revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced, not that an entire feature is production-ready; [~] means active work, [!] a known blocker, [ ] outstanding. Stable IDs are for Agenttrail. Supervisors update status, by: (actual agent name), evidence and decisions as work proceeds. Do not fabricate assignments or mark tasks done on code presence alone.
+Snapshot: 2026-12-11, main c25bd11; PRs #24–28 merged. Active Q8 qualification PR #29 at 71be750 (CI #132 green; 348 tests and 1175 subtests reported). Q4/MTP one-slot remains the production baseline; Q8 256K one-slot live qualification is not yet complete. Check actual remote/local revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced, not that an entire feature is production-ready; [~] means active work, [!] a known blocker, [ ] outstanding. Stable IDs are for Agenttrail. Supervisors update status, by: (actual agent name), evidence and decisions as work proceeds. Do not fabricate assignments or mark tasks done on code presence alone.
 
 ## Integrated foundation {#foundation}
 files: [scripts/hos, scripts/hos-mcp, scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-gateway, config/**]
@@ -68,11 +68,11 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   from: roadmap
 - [ ] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
 
-Vision is the preferred Q8 default after host qualification. Qwen4 on Gufo 0.41.0 accepts images and produces text. Keep role-specific reasoning in production. For the visual comparison use high effort and test Gufo's supported temperature 1.0, top_p 0.95 and top_k 20 settings. Image size, count and request limits, local image forwarding, and safe memory headroom need explicit coverage. Use HOS fixtures and leave reconstruction workloads outside this plan.
+Vision is the preferred Q8 default after host qualification, not a prerequisite for text-only deployment or failover. Qwen4 on Gufo 0.41.0 accepts images and produces text. Test text-only vs mixed image requests with DFlash2 and MTP; prefer locally provided data URLs/authorized local images, not arbitrary remote URL retrieval. Projector identity belongs in cache compatibility and measured admission. Verify actual provider image capability before advertising it. Keep role-specific reasoning in production. For the visual comparison use high effort and test Gufo's supported temperature 1.0, top_p 0.95 and top_k 20 settings. Image size, count and request limits, local image forwarding, and safe memory headroom need explicit coverage. Use HOS fixtures and leave reconstruction workloads outside this plan.
 
 User direction: prioritize quality with Q8, 256K initial capacity, 512K production target, 1M optional. Gufo v0.41.0 remains the pinned starting runtime. Official install: gufo model install qwen4-35b-a3b-q8; use actual first shard and printed drafter path, verify all files and revisions. Use managed Podman GPU service (not a second unmanaged server), GUFO_MODEL_REL, GUFO_DRAFT_REL and GUFO_SPECULATIVE=dflash2. Inspect actual image help and GGUF metadata first. Add validated session-count setting (proposed HOS_GPU_SESSIONS, default 1 until admission tested); do not change provider identity/role permissions or NPU profiles accidentally.
 
-Current server hardcodes --sessions 1 and --think off; align fallback/default with native --think auto or supported on/medium configuration after request-level tests. Preserve implementer/explorer/documenter medium, tester high, reviewer/triage xhigh, light-editor off (wire value none). Compare actual request fields, not TUI labels. Thinking sampling candidate: temperature 1, top_p .95, top_k 20, min_p 0, presence_penalty 0, repetition penalty 1. Non-thinking candidate: temperature .7, top_p .8, top_k 20, min_p 0, presence_penalty 1.5, repetition penalty 1. Map only supported Gufo/OpenCode fields; confirm outbound requests. Keep existing role output limits initially (8–32K), test larger budgets as independent changes rather than automatically allocating Qwen's maximum suggested outputs.
+PR #29 adds validated HOS_GPU_SESSIONS (1..8), HOS_GPU_THINK (auto/on/off), quantization-aware admission and checkpoint isolation. Keep one slot until measured capacity allows more, and qualify the native auto default and explicit thinking-off requests. Do not reimplement the candidate profile. Preserve implementer/explorer/documenter medium, tester high, reviewer/triage xhigh, light-editor off (wire value none). Compare actual request fields, not TUI labels. Thinking sampling candidate: temperature 1, top_p .95, top_k 20, min_p 0, presence_penalty 0, repetition penalty 1. Non-thinking candidate: temperature .7, top_p .8, top_k 20, min_p 0, presence_penalty 1.5, repetition penalty 1. Map only supported Gufo/OpenCode fields; confirm outbound requests. Keep existing role output limits initially (8–32K), test larger budgets as independent changes rather than automatically allocating Qwen's maximum suggested outputs.
 
 Gufo docs estimate Q8 disk ~63 GB, Q4 ~37 GB, not runtime residency. FP16 main-attention K/V calculation ~20 KiB/token (10 layers, 2 KV heads, head dim 256); excludes sparse indexer, recurrent states, draft, allocator and cache overhead. Never use Q4 footprint estimates as Q8 proof. Measure actual unified memory, GTT/VRAM, process RSS/PSS, MemAvailable, allocated sessions, RAM cache and NPU coexistence. Maintain >=16 GiB configured free-memory floor and conservative measured safety margin. Profile-specific admission must account for model, context, session count, drafter, RAM cache and pending reservations; refuse invalid/unknown settings. Namespace checkpoints by verified weight/drafter identity, runtime, context and incompatible settings; no reuse across Q4/Q8 or incompatible model changes.
 
@@ -84,12 +84,17 @@ Sources: https://gufo.blog/docs/0.41.0/models/qwen4-35b-a3b ; https://gufo.blog/
 needs: [foundation]
 links: [q8, sharing]
 files: [scripts/hos-gateway, scripts/hos, tests/**, docs/bench/**, docs/VALIDATION.md]
-- [ ] Implement meaningful-progress watchdog (first token, no-generation-progress, total deadline), excluding keepalives {#watchdog-impl}
+- [ ] Qualify Gufo's native --stall-timeout-ms and device_lost recovery through the existing managed GPU service {#watchdog-native}
+  tech: Start with a controlled opt-in 300000 ms candidate, never a proven default. Native detection can terminate the entire model server (exit 75); test with both shared clients and long prefill. Keep restart limits and resource ownership authoritative; no independent always-restart loop.
+- [ ] Implement only the missing request-level meaningful-progress watchdog (queue, first token, no-generation-progress, total deadline), excluding keepalives {#watchdog-impl}
+  tech: Use return_progress where supported to distinguish genuine prefill progress from a stalled stream. Use native request deadlines where useful. Avoid duplicating native GPU-level detection; missing telemetry is unknown.
 - [ ] Test long prefill, reasoning/tool streaming, stalls, bounded cancel, shared-user protection and reservation interactions {#watchdog-tests}
 - [ ] Investigate historical Q4 512K stall; isolate cache and speculation; prepare upstream report if reproducible {#watchdog-root}
 - [ ] Validate recoverable native session/assignment failures on host {#watchdog-live}
 - [~] Report the cache hits Gufo actually emits in chat completion timings {#watchdog-cache-telemetry}
   by: gateway-cache-usage
+- [ ] Surface allowlisted native Gufo readiness, slot and performance metrics through existing HOS status/dashboard interfaces {#watchdog-metrics}
+  tech: Read /health, /ready, /props, /slots and /metrics only through trusted local monitoring. Report model identity, context/slot occupancy, queue/TTFT, prompt and cached tokens, decode speed, speculative acceptance, memory and recovery counters where actually available. Reconcile counters with existing gateway metrics; keep request attribution separate from aggregate counters. No raw prompts, tool arguments, slot text, private identifiers or trace files. Unknown/stale counters explicitly marked; poll without waking idle models. Reuse hos-dash/Herdr status, not a mandatory Grafana/Prometheus stack.
 
 Do offline work in parallel with deployment/model download. Existing 512K Q4 MTP + RAM12/disk64 incident: no tokens >12 minutes with keepalives after checkpoint publication. Do not automatically replay tool side effects or restart a shared server with live users. Use configurable bounds calibrated against genuine cold-prefill latency. Recovery must preserve partial edits and report uncertainty; no endless retries. Prior 128K vs 512K task comparison 337 vs 514 s at ~25–35K actual working context; not proof that allocated context alone caused slowdown.
 
@@ -105,6 +110,8 @@ files: [scripts/hos, scripts/hos-gateway, tests/**, docs/RESOURCES.md]
 
 Keep --share/HOS_SHARE. Do not confuse multiple conversational clients with simultaneous decoding slots. Use existing gateway and leases, not a second scheduler. Serialize admission check + reservation/registration; account for reserved yet not materialized KV memory without double charging resident memory. Test compatible model/context identity, owner lifecycle, preemption races, session isolation and bounded 503/retry. Shared workers cannot take a reserved accelerator. Harmless HOS fixtures only.
 
+Use Gufo's native waiting queue while HOS does not yet have a proven bounded request queue. Evaluate small --max-pending values and retry semantics. Do not set --max-pending 0 unless a verified HOS admission/queue path handles 429, fairness, cancellation, deadlines and preemption without replaying partially streamed actions. Benchmark aggregate accepted tasks/hour and per-agent latency (one versus two slots), not just aggregate decode speed. Additional slots remain experimental. Distinguish logical agent sessions from physical inference slots.
+
 ## Long-context production profile (P1) {#context}
 needs: [q8, watchdog, sharing]
 files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH.md, docs/bench/**]
@@ -113,10 +120,27 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
 - [ ] Validate Q8 256K at useful occupancy with one and then two slots {#context-256}
 - [ ] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
 - [ ] Validate warm and post-restart prefix caching; capture timings.cache_n where actually available {#context-cache}
+- [ ] Qualify stable session prefixes and cache-aware context management {#context-prefix}
+  tech: Keep role, reasoning effort, system prefix, tool definitions/order and response schema stable within each native session. Append evidence and task updates rather than rewrite history; preserve appropriate thinking items per API. Correctness, permission changes and required compaction override cache optimization. Test exact same-session reuse, cross-agent common prefixes and controlled invalidation; measure actual prompt_n/cache_n rather than assume hits.
+- [ ] Compare bounded fixed RAM cache with Gufo dynamic reserve; qualify 64 GiB SSD cache before evaluating 128 GiB {#context-cache-budget}
+  tech: Q8 candidate initially cache-off for isolation; then measure fixed RAM limits, private SSD restoration, eviction and pressure recovery. --cache-ram-reserve-bytes is free-memory headroom, not a cache size; the dynamic mode removes the default 32 GiB cap. Evaluate 16 GiB or a larger headroom if NPU/admission needs it. Never assume cache reclaim releases model weights, projector, active KV or draft allocations. Retain fixed cap as fallback; avoid double counting or unbounded growth, and verify memory-floor protection under simultaneous admission. Disk checkpoints private, model/project compatible and never synchronized. Use cache_prompt/cache_persist controls only where supported and appropriate.
+- [ ] Verify native token-count and progress endpoints for accurate context admission {#context-token-count}
+  tech: Prefer rendered-message counting (/v1/chat/completions/input_tokens or matching API) over raw /tokenize for tool schemas, history and images. Compare count with actual usage; avoid per-turn duplicate expensive work or model wakeups. Reserve final/tool output headroom.
 - [ ] Promote 512K default only after stable agent-loop, watchdog and memory gates; otherwise retain highest safe profile {#context-default}
 - [ ] Evaluate 1M optional profile after core acceptance, only with adequate memory {#context-1m}
 
-256K initial, 512K target, Q4/128K rollback. Proposed soft working target 128–256K, review at 256K, compaction near 384K, hard ceiling near 448K for 512K with 64K reserved generation. Derive actual thresholds from supported OpenCode V2 limits and measured role output budgets; do not invent schema fields. Test retained task/revision/constraints and avoided repeated searches. Compare prefill, TTFT, decode, total wall time, cache hit tokens, memory, compaction loss and large tool output. 64 GiB private disk-cache candidate only after disabled-cache baseline and recovery tests.
+256K initial, 512K target, Q4/128K rollback. Proposed soft working target 128–256K, review at 256K, compaction near 384K, hard ceiling near 448K for 512K with 64K reserved generation. Derive actual thresholds from supported OpenCode V2 limits and measured role output budgets; do not invent schema fields. Test retained task/revision/constraints and avoided repeated searches. Compare prefill, TTFT, decode, total wall time, cache hit tokens, memory, compaction loss and large tool output. 64 GiB private disk-cache candidate only after disabled-cache baseline and recovery tests. Evaluate 128 GiB only if measured eviction/restore benefits justify NVMe consumption.
+
+## Structured reasoning and tool reliability (P1) {#structured}
+needs: [foundation, q8]
+links: [activation, handover, watchdog]
+files: [scripts/hos, scripts/hos-gateway, scripts/hos-mcp, scripts/gen-opencode-config.py, tests/**, docs/GPU_PROFILES.md]
+- [ ] Qualify optional per-request reasoning budgets without lowering established role effort {#structured-budget}
+  tech: Gufo supports reasoning_budget_tokens (Chat/Responses), thinking.budget_tokens (Messages) and a server default. Compare actual provider-reported reasoning with total output, correctness and runtime; reserve final answer/tool-call tokens inside existing output cap. Do not impose a universal 32768 reasoning budget on smaller output caps or set 64K before enlarging and qualifying the total generation limit. Keep effort stable in resumed sessions, preserve off -> none and role defaults. Evaluate caps on bounded routing, implementation and hard review tasks; reject truncated calls or quality regression.
+- [ ] Qualify native constrained function arguments and JSON Schema outputs in actual HOS workflows {#structured-tools}
+  tech: Use strict:true only on supported schemas when the actual harness passes it; retain ordinary auto tool selection. Reserve required/named tool_choice for explicitly bounded actions. Use structured responses for selected machine-consumed dispatch proposals, report metadata and review verdicts; preserve human-readable evidence and existing durable inbox. Validate schemas, truncation, semantic authorization, exact revision and ownership independently before side effects. No duplicate planner or silent replay; unsupported schema -> clear bounded failure.
+- [ ] Validate request/response sizes, progress and unsupported-field behavior {#structured-limits}
+  tech: Align gateway and backend body/response limits with real long-context and image requests. 32 MiB request / 8 MiB response are test candidates only, not blanket defaults. Test bounded 400/413/429/503, streaming truncation and malformed inputs, with no private body logging.
 
 ## Heterogeneous inference and native Herdr lifecycle (P1) {#native}
 needs: [deploy, sharing]
@@ -187,8 +211,18 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, config/**, docs/SUPERVISION.md]
 - [ ] Add explicit cloud-only, auto-failover, local-first and local-only policies with enforced authority boundaries {#local-first-policy}
 - [ ] Compare matched cloud-first/local-first HOS work; escalate difficult decisions without abandoning local continuity {#local-first-eval}
 
+## Optional protocol and semantic retrieval experiments (P2) {#optional-runtime}
+needs: [native, memory]
+files: [scripts/hos-gateway, scripts/hos-context, context/**, docs/CONTEXT_EVAL.md]
+- [ ] Evaluate local native API compatibility only for a concrete missing workflow {#optional-api}
+  tech: OpenCode remains primary local harness. Gufo supports Chat Completions, Responses and Messages, but hosted tools and server-managed continuation differ. For Pi/Qwen Code or local Claude/Codex API experiments, use isolated profiles, no cloud credentials/fallback, loopback gateway only, managed leases, tool/session/streaming/vision and permission tests. Do not replace the proven runtime or install multiple harnesses as a release gate. Never impersonate a hosted provider or route cloud accounts into the local server.
+- [ ] Evaluate local embeddings/reranking only if exact retrieval and graph/lexical search leave a measured gap {#optional-retrieval}
+  tech: Compare retrieval accuracy, freshness, latency, context reduction and memory against Memex/Graft baseline. Prefer CPU/NPU or on-demand admitted services when supported; Gufo serves one model per process, so extra services must respect existing leases. Do not add a second GPU scheduler/llama-swap or duplicate memory DB. Defer media generation, ASR/TTS and unrelated alternative model services.
+
+These are optional experiments and do not gate production acceptance.
+
 ## Production acceptance (P2) {#acceptance}
-needs: [context, native, memory, recovery, local-first, plan-ui]
+needs: [context, native, memory, recovery, local-first, plan-ui, structured]
 files: [docs/VALIDATION.md, docs/bench/**, PLAN.md]
 - [ ] Demonstrate end-to-end delegation, durable reports, simulated quota exhaustion, local takeover, reservation, stall recovery, cloud handback and restart {#acceptance-e2e}
 - [ ] Publish verified settings, rollback, CI, measured productivity and remaining limitations {#acceptance-report}
@@ -201,3 +235,5 @@ files: [docs/VALIDATION.md, docs/bench/**, PLAN.md]
 - 2026-12-11: Shared GPU execution is mandatory; one loaded server with capacity-based admission, including serialized service when needed.
 - 2026-12-11: Agenttrail reads this plan; no competing task tracker. Update task states with evidence, actual agent names and revision references.
 - 2026-12-11: HOS only. Offline development can run in parallel with host tests, but deployment and GPU profile changes require idle maintenance boundaries.
+
+- 2026-12-11: Gufo feature review: prioritize native cache reuse, bounded admission/queue, stall detection and lightweight metrics. Qualify reasoning budgets and constrained outputs selectively. Keep additional model services/harnesses optional. Upstream reference: https://gufo.blog/docs/0.41.0/cli ; https://gufo.blog/docs/0.41.0/cache ; https://gufo.blog/docs/0.41.0/server ; https://gufo.blog/docs/0.41.0/models/qwen4-35b-a3b .

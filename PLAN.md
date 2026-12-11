@@ -136,7 +136,7 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: A single 151,293-token retrieval request passed in 57.0 s. Two simultaneous requests passed in 111.6 and 115.2 s, with a 52.9 GiB available-memory minimum. Sustained agent-loop tests remain open.
 - [~] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
   by: codex
-  tech: The single-slot Q8/DFlash2 direct API recovered all three markers at 454,477 prompt tokens in 200.5 s, with a 53.1 GiB minimum available RAM. OpenCode compaction and sustained agent-loop validation remain open. The 512K text-only two-slot attempt correctly refused admission at 107.2 GiB available with a 92 GiB estimate and 16 GiB floor.
+  tech: The single-slot Q8/DFlash2 direct API recovered all three markers at 454,477 prompt tokens in 200.5 s, with a 53.1 GiB minimum available RAM. With a fake provider, actual OpenCode V2 auto-compaction retained five exact task facts and rejected the loss and malformed-summary cases. Live 512K model compaction and sustained agent loops remain open. The 512K two-slot attempt refused admission at 107.2 GiB available with a 92 GiB estimate and 16 GiB floor.
 - [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.

@@ -41,6 +41,27 @@ class FixtureQualification(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "pinned Q8 512K"):
                 verify({**props, **fields})
 
+    def test_managed_invocation_needs_the_requested_effective_speculation(self):
+        verify = runpy.run_path(str(FIXTURE))["verify_managed_speculation"]
+        invocation = "a" * 32
+        profile = "/private/candidate.env"
+        unit = f"ActiveState=active\nInvocationID={invocation}\nMainPID=101\n"
+        mtp = b"podman\0--speculative\0mtp\0"
+        dflash = b"podman\0--speculative\0dflash2\0--dflash-model\0/models/drafter.gguf\0"
+        for expected, argv, valid in (
+                ("mtp", mtp, True), ("dflash2", dflash, True), ("mtp", dflash, False),
+                ("dflash2", mtp, False), ("mtp", mtp + b"--speculative\0mtp\0", False),
+                ("mtp", mtp + b"--dflash-model\0/models/drafter.gguf\0", False),
+                ("dflash2", b"podman\0--speculative\0dflash2\0", False)):
+            with self.subTest(expected=expected, argv=argv), patch.dict(os.environ, HOS_HOST_ENV=profile), \
+                    patch.object(subprocess, "check_output", return_value=unit), \
+                    patch.object(Path, "read_bytes", side_effect=[os.fsencode(f"HOS_HOST_ENV={profile}\0"), argv]):
+                if valid:
+                    verify(invocation, expected)
+                else:
+                    with self.assertRaisesRegex(ValueError, "requested .* speculation"):
+                        verify(invocation, expected)
+
     def test_long_prompt_must_be_measured_on_successful_fill_before_compaction(self):
         qualifies = runpy.run_path(str(FIXTURE))["long_fill_before_compaction"]
         fill = {"phase": "fill", "upstream_status": 200, "prompt_tokens": 110001}

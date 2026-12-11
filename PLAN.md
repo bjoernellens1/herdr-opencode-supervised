@@ -147,7 +147,7 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: A single 151,293-token retrieval request passed in 57.0 s. Two simultaneous requests passed in 111.6 and 115.2 s, with a 52.9 GiB available-memory minimum. Sustained agent-loop tests remain open.
 - [x] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
   by: codex
-  tech: Managed one-slot Q8/DFlash2 recovered three markers at 454,477 tokens. Native OpenCode V2.5.1 completed fills at 110,879, 221,422 and 331,714 tokens, compacted at 443,275, and correctly recalled all five facts from the checkpoint. Minimum available RAM was 50.78 GiB during compaction. The result qualifies the tested one-slot profile. Sustained agent loops, the MTP profile and two-slot 512K admission are separate gates.
+  tech: Managed one-slot Q8/DFlash2 recovered three markers at 454,477 tokens. Native OpenCode V2.5.1 completed fills at 110,879, 221,422 and 331,714 tokens, compacted at 443,275, and recalled all five facts. Minimum available RAM was 50.78 GiB. A staged Q8/MTP profile now reuses the same fixture with live model and launch-argument verification. Sustained agent loops and two-slot 512K admission are separate gates.
 - [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
@@ -156,7 +156,7 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: Managed Q8/MTP at 256K with one slot confirmed cold bypass, exact replay and cross-client prefix reuse with counted and identical requests in both cache arms. Both reused all 2,980 tokens on exact replay and 2,048 on the cross-client request. Isolated tool, schema, system and effort changes and sustained cache-aware agent turns still need live evidence.
 - [~] Compare fixed RAM caching with Gufo dynamic reserve and assess a larger SSD budget (P1) {#context-cache-budget}
   by: cloud-vision
-  tech: Managed Q8/MTP at 256K with one slot passed all four cache evidence gates with the fixed 8 GiB cap and the dynamic 16 GiB reserve. Minimum available RAM was 60.64 and 60.04 GiB respectively. Both reused the same token counts with SSD off. Retain the fixed candidate pending resident pressure, restart recovery and SSD sizing evidence.
+  tech: Managed Q8/MTP at 256K with one slot passed all four cache evidence gates with the fixed 8 GiB cap and the dynamic 16 GiB reserve. Minimum available RAM was 60.64 and 60.04 GiB respectively. Both reused the same token counts with SSD off. A 64 GiB SSD restart probe is staged with identical counted requests and a private namespace. Resident pressure and larger SSD sizing still need evidence.
 - [~] Verify native token counting for context admission (P1) {#context-token-count}
   by: cloud-failover-signals
   tech: Managed Q8/DFlash2 matched native count and terminal usage exactly for messages, tools, tool history and JSON Schema. Counts were 47, 189, 234 and 88 tokens. Long-input and vision qualification and a production admission decision remain open.

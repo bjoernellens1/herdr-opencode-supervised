@@ -164,8 +164,11 @@ two-client run through the installed gateway requires a separately authorized ma
 sharing window. Record gateway passthrough counts and service identity through both
 requests in that window before counting it as live sharing evidence.
 
-For native queue qualification, load the 256K Q8/DFlash2 text profile with two slots in
-the existing managed experiment. The probe submits two synthetic marker requests. Once both
+For native queue qualification, load a 256K Q8 text profile with two slots using the same
+absolute `HOS_HOST_ENV` for the managed unit and probe in the existing exclusive experiment.
+The default probe mode is DFlash2. For MTP, set `GUFO_SPECULATIVE=mtp` in the private profile
+and add `--speculative mtp` to the invocation below. The probe checks the actual managed
+launch argument. It submits two synthetic marker requests. Once both
 slots are processing, it submits a third request and checks the native pending gauge.
 It requires three exact responses, a drained queue, and the configured memory floor.
 Initial memory and slot checks precede any request. Use the actual candidate invocation.

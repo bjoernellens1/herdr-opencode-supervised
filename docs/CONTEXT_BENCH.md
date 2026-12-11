@@ -43,9 +43,11 @@ latencies describe the fixture. They carry no model-performance evidence.
 
 ### Reserved 512K GPU run
 
-After other benchmarks release the GPU, use the existing private 512K Q8/DFlash2 candidate host
-configuration with one session and vision disabled. Keep its tested role-specific reasoning and
-set the candidate's cache policy explicitly. In the reserved HOS experiment shell, pre-start the
+After other benchmarks release the GPU, use a private 512K Q8 candidate host configuration
+with one session and vision disabled. DFlash2 is the default probe mode. For a matched MTP run,
+set `GUFO_SPECULATIVE=mtp` in the candidate profile and pass `--speculative mtp` to the probe.
+Keep the tested role-specific reasoning and set the candidate's cache policy explicitly.
+In the reserved HOS experiment shell, pre-start the
 candidate with the managed `hos-gpu.service` and the same absolute `HOS_HOST_ENV` available to the
 service and fixture. Wait until it is ready, then record its current invocation and run the test.
 
@@ -59,15 +61,15 @@ scripts/hos-bench-compaction --live --candidate-invocation "$candidate_invocatio
 ```
 
 The fixture verifies the inherited GPU and experiment leases, the live invocation ID, the
-candidate's service environment, its reported Gufo properties and the HOS memory floor. It
+candidate's service environment, actual speculation argument, reported Gufo properties and the HOS memory floor. It
 repeats candidate and floor checks at the end. Service setup and teardown are owned by the
 surrounding experiment. Keep the reservation until candidate cleanup completes.
 
 The live path reads the configured model limits and compaction settings from
 `hos gpu-profile --role implementer`. It forwards only the fixture's loopback inference
-requests to the reserved Gufo server. The first turn establishes the facts, the second
-adds synthetic history, and the third requires native automatic compaction and exact
-recall. The default 445,000 filler words are input units. Check the provider's actual prompt
+requests to the reserved Gufo server. The first turn establishes the facts, successive
+bounded turns add synthetic history, and the final turn requires exact recall. The default
+445,000 filler words are input units. Check the provider's actual prompt
 tokens in the report. If the context stays below compaction or exceeds the supported
 limit, record that attempt and adjust `--fill-words` on a separate reserved run.
 

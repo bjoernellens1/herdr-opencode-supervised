@@ -5,9 +5,10 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
-import os
 from pathlib import Path
+import re
 import runpy
+import subprocess
 import sys
 import time
 
@@ -74,16 +75,20 @@ def qualify(sample, submit=request):
             "minimum_available_gib": min(minimum_memory, final["memory"])}
 
 
-def native_sampler(hos, invocation):
+def native_sampler(hos, invocation, speculative="dflash2"):
     hos["require_exclusive_experiment_fds"]()
     settings = hos["host_env"]()
     if (hos["gpu_quantization"](settings) != "q8" or hos["gpu_sessions"](settings) != 2
-            or hos["gpu_context"](settings) != CONTEXT or hos["gpu_speculative"](settings) != "dflash2"):
-        raise ValueError("queue probe requires the managed Q8 256K two-slot DFlash2 profile")
+            or hos["gpu_context"](settings) != CONTEXT or hos["gpu_speculative"](settings) != speculative
+            or hos["gpu_vision"](settings)):
+        raise ValueError(f"queue probe requires the managed Q8 256K two-slot {speculative} text profile")
+    fixture = runpy.run_path(str(ROOT / "scripts/hos-bench-compaction"))
+    fixture["verify_managed_speculation"](invocation, speculative)
     status, body = hos["gufo_probe"]("/props")
     props = json.loads(body) if status == 200 and body is not None else None
-    if not isinstance(props, dict) or props.get("model_path") != f"/models/{settings['GUFO_MODEL_REL']}":
+    if not isinstance(props, dict):
         raise ValueError("the loaded model does not match the candidate profile")
+    fixture["validate_candidate_props"](props, context=CONTEXT, sessions=2, model_path=f"/models/{settings['GUFO_MODEL_REL']}")
 
     def sample():
         if hos["gufo_service_epoch"]() != ("active", invocation):
@@ -106,13 +111,16 @@ def native_sampler(hos, invocation):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--invocation", required=True, help="active managed hos-gpu.service InvocationID")
+    parser.add_argument("--speculative", choices=("dflash2", "mtp"), default="dflash2", help="managed speculation mode")
     args = parser.parse_args()
+    if not re.fullmatch(r"[a-f0-9]{32}", args.invocation):
+        parser.error("--invocation requires the managed service's 32-digit hexadecimal ID")
     try:
-        report = qualify(native_sampler(runpy.run_path(str(ROOT / "scripts" / "hos")), args.invocation))
-    except (OSError, ValueError, RuntimeError, http.client.HTTPException, KeyError, IndexError) as exc:
+        report = qualify(native_sampler(runpy.run_path(str(ROOT / "scripts" / "hos")), args.invocation, args.speculative))
+    except (OSError, ValueError, RuntimeError, http.client.HTTPException, KeyError, IndexError, subprocess.SubprocessError) as exc:
         print(f"queue qualification: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(report, indent=2))
+    print(json.dumps({"speculative": args.speculative, **report}, indent=2))
     return 0 if report["passed"] else 1
 
 

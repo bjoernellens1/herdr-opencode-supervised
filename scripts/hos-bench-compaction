@@ -185,20 +185,23 @@ def check_live_memory(profile):
         raise ValueError(f"the running candidate is below the HOS {needed:g} GiB floor ({available:.1f} GiB available)")
 
 
-def validate_candidate_props(props):
+def validate_candidate_props(props, *, context=524288, sessions=1, model_path=None):
     settings = props.get("default_generation_settings") or {}
     modalities = props.get("modalities") or {}
-    if (props.get("model_alias") != "hos-qwen4" or props.get("total_slots") != 1
-            or settings.get("n_ctx") != 524288 or modalities.get("vision") is not False
+    if (props.get("model_alias") != "hos-qwen4" or type(props.get("total_slots")) is not int
+            or props["total_slots"] != sessions or not isinstance(settings, dict) or settings.get("n_ctx") != context
+            or not isinstance(modalities, dict) or modalities.get("vision") is not False
             or "UD-Q8_K_XL" not in str(props.get("model_path", ""))
+            or (model_path is not None and props.get("model_path") != model_path)
             or "0.41.0" not in str(props.get("build_info", ""))):
-        raise ValueError("running Gufo properties do not match the pinned Q8 512K text-only candidate")
+        raise ValueError(f"running Gufo properties do not match the pinned Q8 {context // 1024}K text-only candidate")
 
 
-def verify_live_candidate(invocation):
+def verify_managed_speculation(invocation, speculative):
+    """Verify the effective argument of the reserved managed Gufo invocation."""
     requested = os.environ.get("HOS_HOST_ENV")
     if not requested or not Path(requested).is_absolute():
-        raise ValueError("live compaction requires the absolute HOS_HOST_ENV of the managed candidate")
+        raise ValueError("live qualification requires the absolute HOS_HOST_ENV of the managed candidate")
     command = ["systemctl", "--user", "show", "hos-gpu.service",
                "--property=ActiveState,InvocationID,MainPID"]
     text = subprocess.check_output(command, text=True, timeout=10)
@@ -206,8 +209,18 @@ def verify_live_candidate(invocation):
     pid = int(runtime.get("MainPID", "0"))
     if runtime.get("ActiveState") != "active" or runtime.get("InvocationID") != invocation or pid <= 0:
         raise ValueError("the specified managed GPU service invocation is not active")
-    if ("HOS_HOST_ENV=" + requested).encode() not in (Path(f"/proc/{pid}/environ").read_bytes().split(b"\x00")):
+    process = Path(f"/proc/{pid}")
+    if os.fsencode("HOS_HOST_ENV=" + requested) not in (process / "environ").read_bytes().split(b"\0"):
         raise ValueError("the managed GPU invocation did not start with the requested HOS_HOST_ENV")
+    argv = [os.fsdecode(arg) for arg in (process / "cmdline").read_bytes().split(b"\0")]
+    modes = [value for flag, value in zip(argv, argv[1:]) if flag == "--speculative"]
+    if (modes != [speculative]
+            or argv.count("--dflash-model") != int(speculative == "dflash2")):
+        raise ValueError(f"managed GPU launch does not use the requested {speculative} speculation")
+
+
+def verify_live_candidate(invocation, speculative="dflash2"):
+    verify_managed_speculation(invocation, speculative)
     connection = HTTPConnection(*GUFO, timeout=5)
     try:
         connection.request("GET", "/props")
@@ -310,6 +323,7 @@ def main(argv=None):
     parser.add_argument("--fault", choices=("drop-revision", "bad-template"))
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--candidate-invocation", help="explicit pre-started hos-gpu.service InvocationID (live only)")
+    parser.add_argument("--speculative", choices=("dflash2", "mtp"), default="dflash2", help="managed speculation mode (live only)")
     parser.add_argument("--fill-words", type=int)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
@@ -323,12 +337,12 @@ def main(argv=None):
         verify_experiment_lease()
         profile = json.loads(subprocess.check_output([ROOT / "scripts/hos", "gpu-profile", "--role", "implementer"]))
         if tuple(profile[key] for key in ("context", "quantization", "sessions", "speculative", "vision")) != (
-                524288, "q8", 1, "dflash2", False):
-            parser.error("live fixture needs the HOS 512K single-slot Q8/DFlash2 text profile")
+                524288, "q8", 1, args.speculative, False):
+            parser.error(f"live fixture needs the HOS 512K single-slot Q8/{args.speculative} text profile")
         check_live_memory(profile)
-        verify_live_candidate(args.candidate_invocation)
-    elif args.candidate_invocation:
-        parser.error("--candidate-invocation is for live qualification")
+        verify_live_candidate(args.candidate_invocation, args.speculative)
+    elif args.candidate_invocation or args.speculative != "dflash2":
+        parser.error("--candidate-invocation and --speculative are for live qualification")
     else:
         profile = None
     with tempfile.TemporaryDirectory(prefix="hos-compaction-") as directory:
@@ -344,8 +358,9 @@ def main(argv=None):
                 provider.shutdown()
                 thread.join()
     if args.live:
-        verify_live_candidate(args.candidate_invocation)
+        verify_live_candidate(args.candidate_invocation, args.speculative)
         check_live_memory(profile)
+        result["speculative"] = args.speculative
     result["opencode"] = subprocess.check_output([exe, "--version"], text=True).strip()
     if args.out:
         args.out.write_text(json.dumps(result, indent=2) + "\n")

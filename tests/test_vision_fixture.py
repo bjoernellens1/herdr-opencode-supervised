@@ -1,5 +1,6 @@
 import base64
 from contextlib import redirect_stdout
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
@@ -186,4 +187,65 @@ class VisionFixture(unittest.TestCase):
             model = config["providers"]["hos-gpu"]["models"]["worker"]
             self.assertEqual(model["body"]["response_format"], payload["response_format"])
             self.assertEqual(model["body"]["seed"], payload["seed"])
+            self.assertEqual(model["body"]["stream_options"], {"include_usage": True})
+            self.assertEqual(config["agents"]["vision-check"]["steps"], 2)
             self.assertEqual(command.count("--file"), 2)
+
+    def test_vision_relay_records_stop_length_and_missing_terminal_separately(self):
+        expected = {**bench.request("mixed", bench.load_images(), 0), "reasoning_budget_tokens": 1024}
+        outgoing = {**expected, "stream": True, "stream_options": {"include_usage": True}}
+        encoded = json.dumps(outgoing).encode()
+        for finish, done, usage, expected_error in (
+                ("stop", True, True, None), ("length", True, True, "native_finish_length"),
+                ("stop", False, True, "truncated_stream"), (None, True, True, "native_finish_missing"),
+                ("stop", True, False, "native_usage_missing")):
+            with self.subTest(finish=finish, done=done, usage=usage):
+                output = 2048 if finish == "length" else 10
+                raw = self.native_stream(finish, done=done, completion=output, usage=usage)
+                with patch.object(bench.WIRE, "post", return_value=raw) as upstream, bench.vision_relay(18080, expected) as relay:
+                    status, delivered = self.send_chat(relay.server_port, encoded)
+                    retry, _ = self.send_chat(relay.server_port, encoded)
+                    self.assertEqual(retry, 409)
+                upstream.assert_called_once_with(18080, bench.ROUTE, encoded, 85, max_request=bench.WIRE_LIMIT)
+                report = relay.evidence
+                self.assertEqual((report["attempted_posts"], report["native_requests"]), (2, 1))
+                self.assertTrue(report["duplicate_request"])
+                self.assertEqual(report["finish_reason"], finish)
+                self.assertEqual(report["stream_done"], done)
+                self.assertEqual(report["error"], expected_error)
+                if finish is not None and done and usage:
+                    self.assertEqual(delivered, raw)
+                    self.assertEqual((report["completion_tokens"], status), (output, 200))
+                else:
+                    self.assertEqual(status, 502)
+
+    def test_relay_refuses_unmatched_history_without_opening_native_connection(self):
+        expected = bench.request("mixed", bench.load_images(), 0)
+        changed = {**expected, "stream": True, "stream_options": {"include_usage": True},
+                   "messages": [*expected["messages"], {"role": "assistant", "content": "Unapproved fixture suffix"}]}
+        with patch.object(bench.WIRE, "post") as upstream, bench.vision_relay(18080, expected) as relay:
+            status, _ = self.send_chat(relay.server_port, json.dumps(changed).encode())
+        upstream.assert_not_called()
+        self.assertEqual(status, 400)
+        self.assertEqual(relay.evidence["error"], "request_scope_mismatch")
+        self.assertEqual(relay.evidence["native_requests"], 0)
+
+    @staticmethod
+    def native_stream(finish, *, done=True, completion=10, usage=True):
+        choices = [{"index": 0, "finish_reason": finish, "delta": {"content": "{}"}}]
+        frames = [{"choices": choices}]
+        if usage:
+            frames.append({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": completion,
+                                                    "total_tokens": 100 + completion}})
+        raw = b"".join(b"data: " + json.dumps(frame).encode() + b"\n\n" for frame in frames)
+        return raw + (b"data: [DONE]\n\n" if done else b"")
+
+    @staticmethod
+    def send_chat(port, raw):
+        connection = HTTPConnection("127.0.0.1", port, timeout=1)
+        try:
+            connection.request("POST", bench.ROUTE, body=raw, headers={"Content-Type": "application/json"})
+            reply = connection.getresponse()
+            return reply.status, reply.read()
+        finally:
+            connection.close()

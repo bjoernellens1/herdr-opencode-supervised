@@ -2,7 +2,7 @@
 
 HOS only. Do not modify, review or benchmark SceneWeave. Native Herdr-core remains the orchestration foundation; reuse the current HOS gateway, leases, supervisor store, native sessions and context tools. This is the single active planning register; docs/VALIDATION.md and benchmark artifacts hold evidence, not a second roadmap.
 
-Snapshot, 2026-12-11. Main is 11a55f9 after merging PR #34. The installed runtime is 3391c82 from PR #29 with Q4/MTP at 128K and one slot. All 42 matched agent trials are scored. Q8/MTP and Q8/DFlash2 passed controlled 256K one-slot vision checks, and Q8/MTP passed the 512K two-slot text queue check. Live Q8 checkpoint continuation and private simulated handback passed. Model promotion, sustained workloads, and authenticated supervisor transitions remain open. Check the current revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced. [~] means active work, [!] a known blocker, and [ ] outstanding. Keep stable Agenttrail IDs and record the actual assignee, evidence and decisions as work proceeds.
+Snapshot, 2026-12-11. Main is 9e8da38 after merging PR #35. The installed runtime is 3391c82 from PR #29 with Q4/MTP at 128K and one slot. All 42 matched agent trials are scored. The installed Q4 gateway and native shared-worker baseline passed. Q8/MTP and Q8/DFlash2 passed controlled 256K one-slot vision checks, and Q8/MTP passed the 512K two-slot text queue check. Live Q8 checkpoint continuation and private simulated handback passed. Model promotion, sustained workloads, and authenticated supervisor transitions remain open. Check the current revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced. [~] means active work, [!] a known blocker, and [ ] outstanding. Keep stable Agenttrail IDs and record the actual assignee, evidence and decisions as work proceeds.
 
 ## Integrated foundation {#foundation}
 files: [scripts/hos, scripts/hos-mcp, scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-gateway, config/**]
@@ -73,7 +73,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   from: roadmap
 - [~] Qualify Q8 visual tasks and enable vision by default after acceptance {#q8-vision-accept}
   by: cloud-vision
-  tech: MTP and DFlash2 each passed ten controlled 256K one-slot requests and all 14 facts across a six-turn native image and text session. The sessions took 28.11 and 25.24 s with 60.13 and 57.95 GiB minimum available RAM respectively. JSON-constrained OpenCode passed the first MTP image/text pair, then hit the generation limit. A 1,024-token reasoning-budget diagnostic completed the screenshot turn but missed its active-count fact. The 512K two-slot MTP vision preview refused to start with 107.0 GiB available, a 98.0 GiB profile estimate and the 16.0 GiB floor. Harness accuracy, concurrency and larger-profile qualification remain open.
+  tech: MTP and DFlash2 each passed all 14 facts across a six-turn native 256K one-slot session. With a 1,024-token reasoning cap and one-request guard, OpenCode passed both one-slot arms in 31.79 and 30.95 s. Both DFlash2 256K slots were concurrently active and both OpenCode sessions passed 14/14, with 54.80 GiB minimum available RAM. MTP occupied both slots with 54.27 GiB available but only one session passed. The 512K two-slot MTP vision preview failed admission at 107.0 GiB available against 114 GiB required. Repeatability, MTP concurrent accuracy and larger profiles remain open.
   from: roadmap
 - [~] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
   by: codex
@@ -109,7 +109,7 @@ files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, 
   tech: The archived log shows eight completed Chat requests before r11 arrived with a 91,414-byte body. In the reserved managed Q4 512K MTP replay with RAM12, SSD64 and the native 300 s watchdog, all nine synthetic requests completed, including r11 in 6.86 s with first output at 0.29 s. There was no correlated device-loss event, so the conditional cache and speculation controls did not run. The historical stall remains unexplained.
 - [~] Validate recoverable native session/assignment failures on host {#watchdog-live}
   by: cloud-failover-signals
-  tech: The real HOS assignment wrapper was killed in a CPU fixture while its scripted OpenCode child held inherited GPU and agent-slot locks. Listing marked the wrapper lost, cancellation preserved the held lane and recovered the session ID, and explicit continuation after child exit resumed the same session and preserved its partial file. Live Herdr signal delivery and managed model recovery remain open.
+  tech: CPU fixtures verified inherited locks after wrapper loss and explicit same-session continuation after child exit. In a live Q4 test the owned Gufo invocation stopped with a tester request in passthrough. The tester needed explicit cancellation and produced no accepted reply. The original reviewer held both locks. After an explicit model restart it recalled the marker in the same native OpenCode session with a new Gufo invocation. Live Herdr owner-process loss and automatic assignment recovery remain open.
 - [x] Report the cache hits Gufo actually emits in chat completion timings {#watchdog-cache-telemetry}
   by: codex
   tech: Gateway parser tested with separate SSE usage and timings frames, real zero hits, and invalid or missing values. The NPU assignment was cancelled to release the lane for the smoke.
@@ -123,15 +123,15 @@ Do offline work in parallel with deployment/model download. Existing 512K Q4 MTP
 needs: [deploy]
 links: [q8, watchdog]
 files: [scripts/hos, scripts/hos-gateway, tests/**, docs/RESOURCES.md]
-- [~] Validate Q4 supervisor + worker baseline on hardened shared path {#sharing-baseline}
+- [x] Validate Q4 supervisor + worker baseline on hardened shared path {#sharing-baseline}
   by: codex
-  tech: The guarded Q4 gateway probe verifies the installed profile, native GPU invocation, two serialized client requests and normal unload. CPU fixtures cover wrong-profile and reservation refusal. The live gateway check and two native OpenCode roles have separate acceptance evidence.
+  tech: The installed Q4/MTP 128K one-slot gateway served both distinct exact markers while one native request processed and one queued. The same gateway unloaded Gufo and released its lease. A live `hos chat` reviewer and `hos worker --share` tester both returned exact markers in separate OpenCode 2.5.1 sessions. Gateway passthrough was observed, the worker unregistered, and the original reviewer invocation survived until orderly exit. Both locks released and the transient chat drop-in was removed.
 - [x] Close aggregate admission/registration races and validate malformed/missing status as unknown {#sharing-races}
   by: cloud-sharing
   tech: The integrated CPU tests cover serialized reservations, shared-registration cleanup, strict gateway counters and reservation ownership. Live shared-lane lifecycle remains a separate gate.
 - [~] Test serialized requests, independent sessions, cancel, owner exit/crash and recovery {#sharing-lifecycle}
   by: cloud-sharing
-  tech: The loopback gate confirmed independent admitted requests, isolated cancellation and owner loss without a second lease or replay. It used the real gateway and temporary HOS locks with a scripted backend. A managed live sharing window is still required.
+  tech: Installed Q4 serialized requests and separate native sessions passed. Cancelling an admitted shared tester cleared its registration and the reviewer's same session and Gufo invocation survived. A second live test stopped the owned model during tester passthrough, cancelled the unsuccessful tester, restarted Gufo and resumed the same reviewer session under the original lock. CPU loopback covers abrupt owner loss without a second lease or replay. Live owner-process crash recovery remains open.
 - [~] Verify GPU-only and exclusive GPU/NPU reservations, drain, unknown-state refusal and stale registry recovery {#sharing-reserve}
   by: cloud-failover-signals
   tech: The installed gateway returned 503 with Retry-After 30 on the reserved GPU lane in GPU-only mode and on both lanes in exclusive mode. The same gateway process survived, both managed backends stayed off and all locks released. CPU fixtures with real locks and a scripted backend verified accepted-stream drain, an existing NPU owner's lease, stale PID pruning and refusal on unknown state. Active managed model drain and real GPU/NPU overlap remain open.

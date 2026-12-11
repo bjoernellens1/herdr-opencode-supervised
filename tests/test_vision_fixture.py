@@ -1,5 +1,5 @@
 import base64
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -48,6 +48,21 @@ class VisionFixture(unittest.TestCase):
         b = bench.request("mixed", images, 1)["messages"][0]["content"]
         self.assertEqual(a[0], b[0])
         self.assertEqual(a[1:], b[:0:-1])
+
+    def test_dual_context_manifest_requires_distinct_batch_markers_and_256k(self):
+        with redirect_stdout(io.StringIO()) as out, patch.object(bench, "load_hos") as runtime:
+            self.assertEqual(bench.main(["--working-context", "--slots", "2", "--speculative", "mtp"]), 0)
+        runtime.assert_not_called()
+        cases = json.loads(out.getvalue())["cases"]
+        first, second = "working_visual_recall", bench.DUAL_RECALL
+        for case, other in ((first, second), (second, first)):
+            prompt = bench.request(case, {}, 1)["messages"][0]["content"]
+            self.assertEqual(prompt.count(cases[case]["batch"]), 1)
+            self.assertNotIn(cases[other]["batch"], prompt)
+            wrong_reply = json.dumps(cases[other])
+            self.assertFalse(bench.score(wrong_reply, cases[case])["facts"]["batch"])
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            bench.main(["--working-context", "--context", "524288", "--slots", "2", "--speculative", "mtp"])
 
     def test_exact_facts_reject_duplicate_keys_extra_keys_and_wrong_types(self):
         expected = {"active": 1, "status": "READY"}
@@ -320,6 +335,87 @@ class VisionFixture(unittest.TestCase):
         for context, counted in ((262144, 101327), (bench.HIGH_CONTEXT, 321658)):
             with self.subTest(context=context):
                 self.check_working_context(context, counted)
+
+    @unittest.skipUnless(os.environ.get("HOS_TEST_OPENCODE"), "set HOS_TEST_OPENCODE to a local OpenCode V2 executable")
+    def test_dual_counted_recall_observes_two_native_slots_and_checks_each_session(self):
+        counted = 101327
+        context = 262144
+        recall_cases = ("working_visual_recall", bench.DUAL_RECALL)
+        args = SimpleNamespace(working_context=True, context=context, slots=2, speculative="mtp",
+                               invocation="f" * 32, reasoning_budget_tokens=1024)
+        runtime = bench.load_hos()
+        runtime.mem_available_gib = lambda: 60
+        runtime.gufo_service_epoch = lambda: ("active", args.invocation)
+        lock, sampled = threading.Lock(), threading.Event()
+        active = 0
+        counted_bodies = set()
+        recall_bodies = set()
+
+        def telemetry(path):
+            if path == "/metrics":
+                return 200, b"llamacpp:requests_deferred 0\n"
+            with lock:
+                if active == 2:
+                    sampled.set()
+                return 200, json.dumps([{"is_processing": i < active} for i in range(2)]).encode()
+
+        runtime.gufo_probe = telemetry
+
+        class Capture(BaseHTTPRequestHandler):
+            def do_POST(self):
+                nonlocal active
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                recall = next((name for name in recall_cases if bench.WORKING_CASES[name][2]["batch"].encode() in raw), None)
+                if self.path == bench.WIRE.COUNT_ROUTE:
+                    counted_bodies.add(raw)
+                    content_type = "application/json"
+                    body = json.dumps({"object": "response.input_tokens", "input_tokens": counted}).encode()
+                else:
+                    if recall:
+                        recall_bodies.add(raw)
+                        with lock:
+                            active += 1
+                        try:
+                            if not sampled.wait(5):
+                                self.send_error(504)
+                                return
+                        finally:
+                            with lock:
+                                active -= 1
+                    answer = json.dumps(bench.WORKING_CASES[recall or "working_image_seed"][2])
+                    content_type = "text/event-stream"
+                    body = VisionFixture.native_stream("stop", prompt=counted if recall else 1196, answer=answer)
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with TemporaryDirectory() as state, ThreadingHTTPServer(("127.0.0.1", 0), Capture) as server:
+            sessions = []
+            for name in ("first", "second"):
+                root = Path(state, name)
+                root.mkdir()
+                sessions.append(bench.OpenCodeSession(Path(os.environ["HOS_TEST_OPENCODE"]), root, server.server_port,
+                                                      context, working_context=True))
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
+            worker.start()
+            try:
+                result = bench.run(runtime, args, bench.load_images(), 16, sessions[0], peer=sessions[1])
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertTrue(result["passed"], result)
+        self.assertTrue(result["distinct_sessions"])
+        self.assertEqual(result["peak_processing_slots"], 2)
+        self.assertEqual(result["initial_slots"], result["final_slots"])
+        self.assertEqual(counted_bodies, recall_bodies)
+        self.assertEqual(len(recall_bodies), 2)
+        self.assertEqual([(row["session"], row["earned"]) for row in result["results"]], [(1, 1), (2, 1), (1, 3), (2, 3)])
+        self.assertEqual([row["case"] for row in result["results"][-2:]], list(recall_cases))
 
     def check_working_context(self, context, counted):
         seen = []

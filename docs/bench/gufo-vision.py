@@ -67,13 +67,16 @@ FOLLOWUPS = {
                           "and give the combined string as route_status.", {"route_status": "Gateway/READY"}),
 }
 SUSTAINED_PAIRS = (("mixed", "mixed_followup"), ("screenshot", "screenshot_followup"), ("diagram", "diagram_followup"))
+DUAL_RECALL = "working_peer_visual_recall"
+WORKING_RECALL_QUESTION = ("Use the two earlier images. Give the dashboard receipt as receipt and the plotted "
+                           "Warm latency in integer milliseconds as warm_ms. Give the audit_batch value from "
+                           "the archive as batch.")
 WORKING_CASES = {
     "working_image_seed": (("dashboard", "latency"), "Keep these two images available for the next turn. Set status to "
                            "the exact string acknowledged. Do not transcribe or describe either image.",
                            {"status": "acknowledged"}),
-    "working_visual_recall": ((), "Use the two earlier images. Give the dashboard receipt as receipt and the plotted "
-                              "Warm latency in integer milliseconds as warm_ms. Give the audit_batch value from "
-                              "the archive as batch.", {"receipt": "HOS-VS-27", "warm_ms": 300, "batch": "cobalt-693"}),
+    "working_visual_recall": ((), WORKING_RECALL_QUESTION, {"receipt": "HOS-VS-27", "warm_ms": 300, "batch": "cobalt-693"}),
+    DUAL_RECALL: ((), WORKING_RECALL_QUESTION, {"receipt": "HOS-VS-27", "warm_ms": 300, "batch": "vermilion-408"}),
     "working_high_visual_recall": ((), "Use the two earlier images. Give the dashboard receipt as receipt and the "
                                     "plotted Warm latency in integer milliseconds as warm_ms. Give the distinct "
                                     "audit_region and archive_batch values from the archive.",
@@ -103,9 +106,9 @@ def request(name, images, index):
         image_names = tuple(reversed(image_names))
     prompt = (question + " Only use the provided evidence. Return one JSON object with exactly these keys: "
               + ", ".join(expected) + ". Use label capitalization as shown, integers without units, and null if unknown.")
-    if name == "working_visual_recall":
+    if name in ("working_visual_recall", DUAL_RECALL):
         chunk = " note" * 50000
-        prompt = "[archive]" + chunk + "\naudit_batch=cobalt-693\n" + chunk + "\n[/archive]\n" + prompt
+        prompt = "[archive]" + chunk + f"\naudit_batch={expected['batch']}\n" + chunk + "\n[/archive]\n" + prompt
     elif name == "working_high_visual_recall":
         chunk = " note" * 80000
         prompt = ("[archive]" + chunk + "\naudit_region=amber-472\n" + chunk * 2
@@ -550,30 +553,35 @@ class OpenCodeSession:
         return None, reply
 
 
-def working_slot_counts(hos):
+def working_slot_counts(hos, expected_slots=1):
     slot_status, slot_body = hos.gufo_probe("/slots")
     metric_status, metric_body = hos.gufo_probe("/metrics")
     slots, metrics = hos.gufo_slot_totals(slot_body), hos.gufo_metric_totals(metric_body)
-    if ((slot_status, metric_status) != (200, 200) or slots["slots"] != 1
+    if ((slot_status, metric_status) != (200, 200) or slots["slots"] != expected_slots
             or slots["processing_slots"] is None or metrics["queued_requests"] is None):
-        raise ValueError("working-context arm requires one slot and native queue telemetry")
+        raise ValueError("working-context arm requires matching slot and native queue telemetry")
     return {"processing": slots["processing_slots"], "queued": metrics["queued_requests"]}
 
 
-def run(hos, args, images, floor, opencode=None):
+def run(hos, args, images, floor, opencode=None, *, peer=None):
     working = WORKING_PROFILES[args.context] if getattr(args, "working_context", False) else None
+    concurrent = peer is not None
     readings = [hos.mem_available_gib()]
     done = threading.Event()
+    recalling = threading.Event()
     sample_failed = threading.Event()
+    processing = []
 
     def sample():
         try:
             while not done.wait(0.25):
                 readings.append(hos.mem_available_gib())
+                if recalling.is_set():
+                    processing.append(working_slot_counts(hos, args.slots)["processing"])
         except (OSError, ValueError, RuntimeError):
             sample_failed.set()
 
-    def attempt(name, index, history=None):
+    def attempt(name, index, history=None, session=None):
         readings.append(hos.mem_available_gib())
         if hos.gufo_service_epoch() != ("active", args.invocation) or sample_failed.is_set() or min(readings) < floor:
             raise RuntimeError("candidate or HOS memory floor check failed")
@@ -585,21 +593,21 @@ def run(hos, args, images, floor, opencode=None):
             payload["messages"] = [*history, *payload["messages"]]
         t0 = time.monotonic()
         try:
-            if opencode is None:
+            if session is None:
                 status, reply = post(payload)
-            elif working and name == working["cases"][-1]:
-                status, reply = opencode.reply(payload, count_prompt=True)
+            elif working and name in (working["cases"][-1], DUAL_RECALL):
+                status, reply = session.reply(payload, count_prompt=True)
             else:
-                status, reply = opencode.reply(payload)
-            delivered = reply is not None and (status == 200 or opencode is not None)
-            failure = "invalid_http_response" if opencode is None else "no_completed_reply"
+                status, reply = session.reply(payload)
+            delivered = reply is not None and (status == 200 or session is not None)
+            failure = "invalid_http_response" if session is None else "no_completed_reply"
             error = None if delivered else failure
         except (OSError, HTTPException, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError):
             status, reply, error = None, None, "transport_or_decode_error"
         result = {"case": name, "round": index + 1, "status": status, "error": error,
                   "wall_seconds": round(time.monotonic() - t0, 3), **score_response(name, reply)}
-        if opencode is not None:
-            native = opencode.last_native
+        if session is not None:
+            native = session.last_native
             result["native_chat"] = native
             if native and native["duplicate_request"]:
                 result["error"] = "duplicate_opencode_request"
@@ -620,24 +628,35 @@ def run(hos, args, images, floor, opencode=None):
     initial_slots = final_slots = None
     try:
         results = []
-        if working or sustained:
-            if working:
-                initial_slots = working_slot_counts(hos)
-                if any(initial_slots.values()):
-                    raise ValueError("working-context arm requires an idle backend")
+        if working:
+            initial_slots = working_slot_counts(hos, args.slots)
+            if any(initial_slots.values()):
+                raise ValueError("working-context arm requires an idle backend")
+        if concurrent:
+            histories = ([], [])
+            clients = (opencode, peer)
+            seed, recall = working["cases"]
+            for label, (session, history) in enumerate(zip(clients, histories), 1):
+                result = attempt(seed, label - 1, history, session)
+                results.append({**result, "session": label})
+                if result["error"] is not None or result["earned"] != result["possible"]:
+                    break
+            if len(results) == 2 and all(row["error"] is None and row["earned"] == row["possible"] for row in results):
+                recalling.set()
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = [pool.submit(attempt, name, 1, history, session)
+                               for name, history, session in zip((recall, DUAL_RECALL), histories, clients)]
+                    results.extend({**future.result(), "session": label}
+                                   for label, future in enumerate(futures, 1))
+                recalling.clear()
+        elif working or sustained:
             names = working["cases"] if working else [name for pair in SUSTAINED_PAIRS for name in pair]
             history = []
             for index, name in enumerate(names):
-                result = attempt(name, index, history)
+                result = attempt(name, index, history, opencode)
                 results.append(result)
                 if result["error"] is not None or result["earned"] != result["possible"]:
                     break
-            if working:
-                deadline = time.monotonic() + 5
-                final_slots = working_slot_counts(hos)
-                while any(final_slots.values()) and time.monotonic() < deadline:
-                    time.sleep(.25)
-                    final_slots = working_slot_counts(hos)
         else:
             for index in range(args.rounds):
                 results.extend(attempt(name, index) for name in ("screenshot", "diagram", "plot"))
@@ -647,6 +666,12 @@ def run(hos, args, images, floor, opencode=None):
                         results.extend(future.result() for future in futures)
                 else:
                     results.extend(attempt(name, index) for name in ("text", "mixed"))
+        if working:
+            deadline = time.monotonic() + 5
+            final_slots = working_slot_counts(hos, args.slots)
+            while any(final_slots.values()) and time.monotonic() < deadline:
+                time.sleep(.25)
+                final_slots = working_slot_counts(hos, args.slots)
     finally:
         done.set()
         sampler.join()
@@ -654,6 +679,8 @@ def run(hos, args, images, floor, opencode=None):
     if hos.gufo_service_epoch() != ("active", args.invocation):
         raise RuntimeError("managed GPU service changed during the fixture")
     expected_turns = len(working["cases"]) if working else len(SUSTAINED_PAIRS) * 2 if sustained else args.rounds * 5
+    if concurrent:
+        expected_turns *= 2
     passed = len(results) == expected_turns and not sample_failed.is_set() and min(readings) >= floor and all(
         result["error"] is None and result["earned"] == result["possible"] for result in results)
     working_receipt = {}
@@ -661,6 +688,11 @@ def run(hos, args, images, floor, opencode=None):
         passed = passed and not any(final_slots.values())
         working_receipt = {"working_context": True, "initial_slots": initial_slots, "final_slots": final_slots,
                            "count_target_tokens": working["token_range"]}
+    if concurrent:
+        distinct = bool(opencode.session and peer.session and opencode.session != peer.session)
+        peak_processing = max(processing, default=0)
+        passed = passed and distinct and peak_processing == 2
+        working_receipt.update(distinct_sessions=distinct, peak_processing_slots=peak_processing)
     return {"executed": True, "passed": passed, "invocation": args.invocation, "context": args.context,
             "slots": args.slots, "speculative": args.speculative, "minimum_host_mem_available_gib": min(readings),
             "memory_floor_gib": floor, "memory_sampling_failed": sample_failed.is_set(), "memory_samples": len(readings),
@@ -680,7 +712,7 @@ def main(argv=None):
     sessions = parser.add_mutually_exclusive_group()
     sessions.add_argument("--sustained", action="store_true", help="run three image and text pairs in one session")
     sessions.add_argument("--working-context", action="store_true",
-                          help="one counted visual continuation at 95–110K (256K MTP) or 300–350K (512K MTP)")
+                          help="counted visual continuations at 95–110K (256K MTP) or 300–350K (512K MTP)")
     parser.add_argument("--opencode", type=Path, help="absolute OpenCode V2 executable for a session workload")
     parser.add_argument("--reasoning-budget-tokens", type=int, help="cap reasoning in the selected session benchmark")
     args = parser.parse_args(argv)
@@ -694,8 +726,10 @@ def main(argv=None):
         parser.error("session workloads run once")
     if args.opencode is not None and (not args.live or not session_mode or not args.opencode.is_absolute()):
         parser.error("--opencode requires --live, a session workload and an absolute executable path")
-    if args.working_context and ((args.slots, args.speculative) != (1, "mtp") or (args.live and args.opencode is None)):
-        parser.error("--working-context requires one-slot MTP and uses OpenCode for live execution")
+    dual = args.working_context and args.slots == 2
+    if args.working_context and (args.speculative != "mtp" or (dual and args.context != 262144)
+                                 or (args.live and args.opencode is None)):
+        parser.error("--working-context requires MTP and OpenCode for live execution; two slots require 256K")
     args.rounds = args.rounds or 2
     images = load_images()
     if args.live:
@@ -707,11 +741,18 @@ def main(argv=None):
             with tempfile.TemporaryDirectory(prefix="hos-vision-opencode-") as temp:
                 session = OpenCodeSession(args.opencode, Path(temp), GUFO[1], args.context,
                                           working_context=args.working_context)
-                result = run(hos, args, images, floor, session)
+                peer = None
+                if dual:
+                    peer_root = Path(temp, "peer")
+                    peer_root.mkdir(mode=0o700)
+                    peer = OpenCodeSession(args.opencode, peer_root, GUFO[1], args.context, working_context=True)
+                result = run(hos, args, images, floor, session, peer=peer)
     else:
         selected = WORKING_CASES if args.working_context else CASES | FOLLOWUPS
         names = [name for pair in SUSTAINED_PAIRS for name in pair] if args.sustained else (
             WORKING_PROFILES[args.context]["cases"] if args.working_context else CASES)
+        if dual:
+            names = (*names, DUAL_RECALL)
         cases = {name: selected[name][2] for name in names}
         result = {"executed": False, "sustained": args.sustained, "cases": cases}
         if args.working_context:

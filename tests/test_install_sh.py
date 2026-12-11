@@ -5,7 +5,7 @@ Both installers must leave a working host: the backend-aware OpenCode wrapper, t
 HOS OpenCode config (~/.config/hos/opencode-v2/opencode/opencode.json, what the wrapper and
 `hos agent` read), herdr templates and supervisor skills.
 """
-import os, subprocess, tempfile, unittest
+import json, os, subprocess, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +44,7 @@ class InstallShTest(unittest.TestCase):
             self.assertTrue((home / LIB / name).is_file(), name)
         self.assertTrue(os.access(home / LIB / "hos", os.X_OK))
         self.assertEqual((home / ".local/bin/hos-activate").resolve(), home / LIB / "hos-activate")
+        self.assertEqual((home / ".local/bin/hos-quota-hook").readlink(), home / LIB / "hos-quota-hook")
         plugin = home / LIB / "hos-strict-scoped-gpu/index.js"
         self.assertEqual(plugin.read_bytes(), (ROOT / "opencode-plugins/hos-strict-scoped-gpu/index.js").read_bytes())
         self.assertEqual(plugin.stat().st_mode & 0o777, 0o600)
@@ -78,6 +79,10 @@ class InstallShTest(unittest.TestCase):
         iso = home / ".config" / "hos" / "opencode-v2" / "opencode" / "opencode.json"
         iso.write_text('{"user": true}')
         (home / ".config" / "hos" / "host.env").write_text("SECRET=kept\n")
+        hook = home / ".local/bin/hos-quota-hook"
+        hook.unlink()
+        hook.write_text("#!/bin/sh\n# manual quota hook\n")
+        hook.chmod(0o751)
         r = self.run_install()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((home / ".local" / "bin" / "opencode").read_text(), "#!/bin/sh\n# user shim\n")
@@ -86,7 +91,35 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual((home / ".claude" / "skills" / "local-worker" / "SKILL.md").read_text(), "user skill\n")
         self.assertEqual(iso.read_text(), '{"user": true}')
         self.assertEqual((home / ".config" / "hos" / "host.env").read_text(), "SECRET=kept\n")
+        self.assertFalse(hook.is_symlink())
+        self.assertEqual(hook.read_text(), "#!/bin/sh\n# manual quota hook\n")
+        self.assertEqual(hook.stat().st_mode & 0o777, 0o751)
         self.assertIn("preserved", r.stdout)
+
+        hook.unlink()
+        hook.symlink_to("manual-hook-target")
+        r = self.run_install()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(hook.readlink(), Path("manual-hook-target"))
+
+    def test_installed_quota_hook_on_path_reaches_its_private_supervisor(self):
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        supervisor = self.home / LIB / "hos-supervisor"
+        env = dict(self.env, PATH=f"{self.home / '.local/bin'}:{self.env['PATH']}",
+                   HOS_SUPERVISOR_STATE_DIR=str(self.tmp / "quota-state"), HOS_SUPERVISOR_PROJECT="installer-fixture",
+                   HOS_SUPERVISOR_ID="claude:fixture", HOS_SUPERVISOR_GEN="1")
+        subprocess.run([supervisor, "init", "--holder", "claude:fixture"], env=env, check=True, capture_output=True)
+        event = {"hook_event_name": "StopFailure", "session_id": "installer-fixture", "error": "rate_limit"}
+        hook = subprocess.run(["hos-quota-hook", "claude", "--pinned"], env=env, input=json.dumps(event),
+                              check=True, capture_output=True, text=True, timeout=5)
+        self.assertEqual((hook.stdout, hook.stderr), ("", ""))
+        raw = subprocess.check_output([supervisor, "quota-status", "--source", "claude", "--include-signal"],
+                                      env=env, text=True, timeout=5)
+        state = json.loads(raw)
+        self.assertEqual((state["status"], state["owner_pin"], state["detail"]),
+                         ("exhausted", {"holder": "claude:fixture", "generation": 1},
+                          {"error": "rate_limit", "session_id": "installer-fixture"}))
 
 
 if __name__ == "__main__":

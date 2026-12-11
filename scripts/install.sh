@@ -15,6 +15,10 @@ install -m 600 "opencode-plugins/$strict_plugin/index.js" "$lib/$strict_plugin/i
 install -m 755 scripts/hos scripts/hos-supervisor scripts/hos-activate scripts/hos-quota-hook scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-gateway scripts/hos-mcp scripts/hos-acp scripts/hos-transcript-follow scripts/hos-context scripts/hos-context-eval "$lib/"
 ln -sfn "$lib/hos" "$HOME/.local/bin/hos"
 ln -sfn "$lib/hos-activate" "$HOME/.local/bin/hos-activate"
+quota_hook="$HOME/.local/bin/hos-quota-hook"
+if [[ ! -e "$quota_hook" && ! -L "$quota_hook" ]]; then
+  ln -sT "$lib/hos-quota-hook" "$quota_hook"
+fi
 install -d -m 700 "$lib/context"
 install -m 600 context/extensions.json context/claude-mem.json "$lib/context/"
 ln -sfn "$lib/hos-context" "$HOME/.local/bin/hos-context"

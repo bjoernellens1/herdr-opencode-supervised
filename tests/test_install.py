@@ -355,6 +355,59 @@ cat <<'STATUS'"""))
         self.assertEqual((self.tmp / "lib" / "context" / "extensions.json").read_text(), '{"ext": "local"}')
         self.assertEqual((self.tmp / "lib" / "context" / "claude-mem.json").read_text(), '{"mem": "repo"}')
 
+    def test_quota_hook_is_added_reinstalled_and_rolled_back_from_sealed_snapshots(self):
+        repo = self.make_full_repo("quota-hook-repo")
+        hook = self.tmp / "bin/hos-quota-hook"
+        target = self.tmp / "lib/hos-quota-hook"
+        other = self.tmp / "bin/local-hook"
+        other.write_text("unrelated fixture\n")
+        before, installed = self.tmp / "before", self.tmp / "installed"
+        for backup, kind in ((before, "ABSENT"), (installed, "SYMLINK")):
+            result = self.run_cmd("backup", "--repo", str(repo), "--backup", str(backup))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"{kind}\tbin/hos-quota-hook\t{hook}", (backup / "manifest.txt").read_text())
+            result = self.run_cmd("activate", "--repo", str(repo), "--backup", str(backup))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(hook.readlink(), target)
+        hook.unlink()
+        result = self.run_cmd("rollback", "--backup", str(installed))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(hook.readlink(), target)
+        result = self.run_cmd("rollback", "--backup", str(before))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(os.path.lexists(hook))
+        self.assertFalse(target.exists())
+        self.assertEqual(other.read_text(), "unrelated fixture\n")
+
+    def test_quota_hook_preserves_manually_installed_file_and_dangling_link(self):
+        repo = self.make_full_repo("quota-hook-preserve-repo")
+        hook = self.tmp / "bin/hos-quota-hook"
+        for kind in ("FILE", "SYMLINK"):
+            with self.subTest(kind=kind):
+                hook.unlink(missing_ok=True)
+                if kind == "FILE":
+                    hook.write_text("#!/bin/sh\n# manual hook\n")
+                    hook.chmod(0o751)
+                else:
+                    hook.symlink_to("manual-hook-target")
+                backup = self.tmp / kind
+                result = self.run_cmd("backup", "--repo", str(repo), "--backup", str(backup))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"{kind}\tbin/hos-quota-hook\t{hook}", (backup / "manifest.txt").read_text())
+                original = hook.lstat()
+                result = self.run_cmd("activate", "--repo", str(repo), "--backup", str(backup))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((hook.lstat().st_ino, hook.lstat().st_mtime_ns), (original.st_ino, original.st_mtime_ns))
+                hook.unlink()
+                result = self.run_cmd("rollback", "--backup", str(backup))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if kind == "FILE":
+                    self.assertFalse(hook.is_symlink())
+                    self.assertEqual(hook.read_text(), "#!/bin/sh\n# manual hook\n")
+                    self.assertEqual(stat.S_IMODE(hook.stat().st_mode), 0o751)
+                else:
+                    self.assertEqual(hook.readlink(), Path("manual-hook-target"))
+
     def test_context_roundtrip_second_activate_rollback_restores_state(self):
         repo = self.make_full_repo("ctxrepo3")
         lib, bindir = self.tmp / "lib", self.tmp / "bin"
@@ -382,6 +435,7 @@ cat <<'STATUS'"""))
         self.assertFalse((self.tmp / "lib" / "gpu-server").exists())
         self.assertFalse((self.tmp / "lib" / "hos-context").exists())
         self.assertFalse(os.path.lexists(self.tmp / "bin" / "hos-context"))
+        self.assertFalse(os.path.lexists(self.tmp / "bin" / "hos-quota-hook"))
         self.assertFalse((self.tmp / "lib" / "context" / "extensions.json").exists())
         self.assertFalse((self.tmp / "lib" / "context" / "claude-mem.json").exists())
         # additive files installed before the failure must be removed by the rollback

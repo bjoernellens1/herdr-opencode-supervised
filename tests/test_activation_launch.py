@@ -7,6 +7,8 @@ import io
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -15,6 +17,7 @@ from unittest.mock import patch
 from test_supervisor import SupBase
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "hos-activate"
+RECOVERY_CHILD = Path(__file__).with_name("fixtures") / "recovery_process.py"
 loader = importlib.machinery.SourceFileLoader("hos_activate_test", str(SCRIPT))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 launcher = importlib.util.module_from_spec(spec)
@@ -299,6 +302,116 @@ class NativeActivation(SupBase):
         active = self.command("reconcile", "--attempt", result["id"])
         self.assertEqual(active["state"], "active")
         self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+
+    def test_lost_reserve_reply_keeps_prepared_intent_for_verified_rollback(self):
+        controller = launcher.controller
+        reservations = []
+
+        def reserve_and_lose_reply(project, command, *args):
+            if command != "activation-reserve":
+                return controller(project, command, *args)
+            attempt_id = args[args.index("--attempt-id") + 1]
+            intent = json.loads(self.intent_path({"id": attempt_id}).read_text())
+            self.assertEqual((intent["id"], intent["phase"], intent["core"], intent["root"], intent["terminal"]),
+                             (attempt_id, "prepared", self.core, str(self.root), None))
+            invoke = [sys.executable, "-B", "-u", str(RECOVERY_CHILD), "after-commit", str(self.root),
+                      "--project", project, command, *args]
+            with subprocess.Popen(invoke, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    self.assertTrue(select.select([process.stdout], [], [], 10)[0],
+                                    "reservation did not reach its post-commit boundary")
+                    line = process.stdout.readline()
+                    self.assertTrue(line, "reservation exited before the post-commit boundary")
+                    boundary = json.loads(line)
+                    self.assertEqual(boundary["boundary"], "after-commit")
+                    self.assertEqual(boundary["value"]["status"], "reserved")
+                    committed = boundary["value"]["attempt"]
+                    self.assertEqual({key: committed[key] for key in launcher.IDENTITY},
+                                     {key: intent[key] for key in launcher.IDENTITY})
+                    reservations.append((args, committed))
+                    process.kill()
+                    self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+                    self.assertEqual(process.stdout.read(), "")
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate(timeout=5)
+            raise RuntimeError("reservation controller exited before its reply")
+
+        with patch.object(launcher, "controller", side_effect=reserve_and_lose_reply):
+            self.assertIn("controller exited before its reply", self.start(status=1))
+        (args, attempt), = reservations
+        self.assertEqual(self.call("activation-status", "--attempt", attempt["id"]), attempt)
+        self.assertEqual(self.call("activation-reserve", *args), {"status": "already_attempted", "attempt": attempt})
+        self.assertEqual(self.start(), {"status": "idle", "reason": "activation_pending"})
+        self.assertEqual(self.call("owner")["state"], "activation_pending")
+        for holder, generation in (("codex:main", "1"), ("local-supervisor", "2")):
+            self.sup("--project", self.project, "check", "--holder", holder, "--generation", generation, expect=3)
+        self.assertEqual([row["event"] for row in self.call("journal")].count("activation_reserved"), 1)
+        self.assertEqual(json.loads(self.intent_path(attempt).read_text())["phase"], "prepared")
+
+        previous_core, self.core = self.core, "different-core"
+        self.assertEqual(self.command("reconcile", "--attempt", attempt["id"])["state"], "needs_reconciliation")
+        self.assertEqual(self.call("owner")["state"], "activation_pending")
+        self.core = previous_core
+        self.assertEqual(self.command("reconcile", "--attempt", attempt["id"])["state"], "rolled_back")
+        owner = self.call("owner")
+        self.assertEqual((owner["holder"], owner["generation"], owner["state"]), ("codex:main", 3, "active"))
+        self.assertIsNone(self.candidate)
+        self.assertFalse(self.record.exists())
+        self.assertFalse({"run", "kill"}.intersection(call[0] for call in self.calls))
+
+    def test_conflicting_reservation_reply_cannot_submit_native_launch(self):
+        controller = launcher.controller
+
+        def reserve_with_conflicting_reply(project, command, *args):
+            result = controller(project, command, *args)
+            if command == "activation-reserve":
+                result["attempt"]["launch_name"] = "unapproved-name"
+            return result
+
+        with patch.object(launcher, "controller", side_effect=reserve_with_conflicting_reply):
+            self.assertIn("does not match the prepared launch intent", self.start(status=1))
+        attempt = self.call("activation-status")
+        self.assertEqual(json.loads(self.intent_path(attempt).read_text())["phase"], "prepared")
+        self.assertEqual(self.call("owner")["state"], "activation_pending")
+        self.assertFalse({"run", "kill"}.intersection(call[0] for call in self.calls))
+
+    def test_unrecognized_reservation_status_retains_prepared_intent(self):
+        controller = launcher.controller
+
+        def reserve_with_unrecognized_status(project, command, *args):
+            result = controller(project, command, *args)
+            return {"status": "unrecognized"} if command == "activation-reserve" else result
+
+        with patch.object(launcher, "controller", side_effect=reserve_with_unrecognized_status):
+            self.assertIn("prepared launch intent retained", self.start(status=1))
+        attempt = self.call("activation-status")
+        self.assertEqual(json.loads(self.intent_path(attempt).read_text())["phase"], "prepared")
+        self.assertEqual(self.call("owner")["state"], "activation_pending")
+        self.assertFalse({"run", "kill"}.intersection(call[0] for call in self.calls))
+
+    def test_prepared_attempt_id_cannot_be_reused_across_reservation_tables(self):
+        project = self.project
+        signal_id = self.call("quota-status", "--source", "codex")["signal_id"]
+        attempt_id = "a" * 32
+        lanes = json.dumps({"gpu": {"state": "ready", "qualified": True, "profile": "q8"}})
+        quota = self.call("activation-reserve", "--source", "codex", "--cloud-holder", "codex:main",
+                          "--generation", "1", "--local-holder", "local-supervisor", "--lanes", lanes,
+                          "--signal-id", str(signal_id), "--attempt-id", attempt_id)
+        self.assertEqual((quota["status"], quota["attempt"]["id"]), ("reserved", attempt_id))
+
+        self.project = "local-bootstrap"
+        self.env["HOS_SUPERVISOR_POLICY"] = "local-only"
+        failure = self.sup("--project", self.project, "bootstrap-reserve", "--request-id", "approved",
+                           "--generation", "0", "--local-holder", "local-supervisor", "--lanes", lanes,
+                           "--worktree", str(self.root), "--revision", self.bootstrap_revision, "--backend", "gpu",
+                           "--profile", "q8", "--approve", "--attempt-id", attempt_id, expect=4)
+        self.assertIn("attempt ID is already in use", failure.stderr)
+        self.assertEqual(self.call("activation-status"), None)
+        self.sup("--project", self.project, "owner", expect=2)
+        self.assertEqual(self.sup_json("--project", project, "activation-status", "--attempt", attempt_id), quota["attempt"])
 
     def test_scoped_cancel_rolls_back_after_finished_and_released(self):
         self.app = "hos"

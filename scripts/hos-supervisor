@@ -744,6 +744,20 @@ def activation_attempt(row):
     return attempt
 
 
+def reservation_attempt_id(value):
+    if not re.fullmatch(r"[a-f0-9]{32}", value):
+        raise argparse.ArgumentTypeError("reservation attempt ID must be 32 lowercase hexadecimal characters")
+    return value
+
+
+def new_activation_id(db, requested):
+    attempt_id = requested or uuid.uuid4().hex
+    if db.execute("SELECT id FROM activations WHERE id=? UNION ALL SELECT id FROM local_bootstraps WHERE id=?",
+                  (attempt_id, attempt_id)).fetchone():
+        raise Conflict("reservation attempt ID is already in use")
+    return attempt_id
+
+
 def activation_provider(holder):
     provider, separator, label = holder.partition(":")
     if provider in ("claude", "codex") and (not separator or IDENTITY.fullmatch(label)):
@@ -810,7 +824,7 @@ def cmd_activation_reserve(args):
             now = time.time()
             decision = activation_decision(db, args, lane, reason, now, args.signal_id)
             if decision["status"] == "ready":
-                attempt_id = uuid.uuid4().hex
+                attempt_id = new_activation_id(db, args.attempt_id)
                 generation = args.generation + 1
                 db.execute(
                     "INSERT INTO activations (id, project, signal_id, source, cloud_holder, cloud_generation, "
@@ -893,7 +907,8 @@ def cmd_bootstrap(args):
             elif not reserve:
                 decision = {"status": "ready", "backend": args.backend, "profile": args.profile}
             else:
-                attempt_id, now, generation = uuid.uuid4().hex, time.time(), args.generation + 1
+                attempt_id = new_activation_id(db, args.attempt_id)
+                now, generation = time.time(), args.generation + 1
                 db.execute("INSERT INTO local_bootstraps (id, project, request_id, previous_holder, previous_generation, "
                            "local_holder, worktree, revision, backend, profile, generation, state, created, updated) "
                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)",
@@ -2036,6 +2051,7 @@ def main(argv=None):
         s.add_argument("--lanes", required=True, help="trusted preflight JSON for gpu/npu lanes")
         if command == "activation-reserve":
             s.add_argument("--signal-id", required=True, type=int, help="exhaustion ID from activation-plan")
+            s.add_argument("--attempt-id", type=reservation_attempt_id, help="prepared launcher attempt ID")
     s = sub.add_parser("activation-status", help="inspect the latest or a named staged activation")
     s.add_argument("--attempt", help="inspect this activation ID")
     s = sub.add_parser("activation-finalize", help="reconcile a trusted launch outcome")
@@ -2053,6 +2069,7 @@ def main(argv=None):
         s.add_argument("--lanes", required=True, help="trusted runtime admission snapshot for the approved lane")
         if command == "bootstrap-reserve":
             s.add_argument("--approve", required=True, action="store_true", help="approve the pinned checkout and lane")
+            s.add_argument("--attempt-id", type=reservation_attempt_id, help="prepared launcher attempt ID")
     s = sub.add_parser("activation-rebind", help="audit or verify an aborted-handback rebind")
     s.add_argument("--proof", required=True, help="native identity proof from the project-scoped adapter")
     s.add_argument("--check-only", action="store_true", help="require an existing audit record")

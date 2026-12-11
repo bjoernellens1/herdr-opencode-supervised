@@ -106,6 +106,13 @@ Create 20+ bounded tasks (navigation, mechanical edits, test creation, simple bu
 
 ## Managed GPU and supervisor release preflight
 
+After PR #38, `hos-install` deployed merged `54478de` at an idle boundary
+using a sealed snapshot of 39 files and four symlinks. All 14 installed
+runtime scripts matched that commit. The host profile and isolated OpenCode
+configuration matched the snapshot byte-for-byte, with Q4/MTP, 128K and one
+slot still selected. `hos doctor` succeeded. The restarted gateway answered
+on both routes with the managed GPU and NPU units unloaded. [Merged main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48842256920)
+
 PR #29 merged at `3391c82`, with the same source tree as tested head `b08532f`.
 Both exact-head GitHub checks and merged main CI passed. The local suite ran 638
 tests with the installed OpenCode V2.5.1 enabled for native fixtures.

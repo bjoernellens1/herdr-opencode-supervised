@@ -61,11 +61,12 @@ def fixture_cases(model, run_id):
         yield f"change_{name}", "a", changed
 
 
-def read_native_timings(data):
+def read_native_timings(data, *, cache_details=False):
     usage = WIRE["completion_usage"](data)
     timings = dict.fromkeys(TIMINGS)
     finish = None
     native_ttft = None
+    evidence = {}
     for event in WIRE["stream_events"](data):
         choices = event.get("choices", [])
         if not isinstance(choices, list):
@@ -81,6 +82,13 @@ def read_native_timings(data):
         reported_ttft = gufo.get("ttft_ms") if isinstance(gufo, dict) else None
         if type(reported_ttft) in (int, float) and math.isfinite(reported_ttft) and reported_ttft >= 0:
             native_ttft = reported_ttft
+        if cache_details and isinstance(gufo, dict):
+            for key, expected_type in (("cache_restore_bytes", int), ("cache_disk_hit", bool)):
+                value = gufo.get(key)
+                if type(value) is expected_type and (expected_type is bool or value >= 0):
+                    if key in evidence and evidence[key] != value:
+                        raise FAIL("conflicting_timings")
+                    evidence[key] = value
         terminal = details is not None or bool(reasons)
         if not terminal or "timings" not in event:
             continue
@@ -102,14 +110,14 @@ def read_native_timings(data):
             usage["cached_tokens"] is not None and cached != usage["cached_tokens"])):
         raise FAIL("conflicting_timings")
     delta = cached + processed - total if cached is not None and processed is not None else None
-    return {**timings, "prompt_tokens": total, "accounting_delta": delta, "native_ttft_ms": native_ttft}
+    return {**timings, "prompt_tokens": total, "accounting_delta": delta, "native_ttft_ms": native_ttft, **evidence}
 
 
 def wire(body):
     return json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
 
 
-def measure(port, timeout, name, client, body, counts=None):
+def measure(port, timeout, name, client, body, counts=None, *, cache_details=False):
     raw = wire(body)
     peer = CLIENTS[client]
     row = {"case": name, "client": client, "source_address": peer,
@@ -124,7 +132,7 @@ def measure(port, timeout, name, client, body, counts=None):
         started = time.monotonic()
         data = WIRE["post"](port, WIRE["CHAT_ROUTE"], raw, timeout, source_address=(peer, 0))
         row["elapsed_s"] = round(time.monotonic() - started, 3)
-        row.update(read_native_timings(data))
+        row.update(read_native_timings(data, cache_details=cache_details))
         if counts is not None and row["prompt_tokens"] != counts[raw]:
             row["status"] = "rendered_count_mismatch"
         else:

@@ -131,6 +131,24 @@ response that covers the episode's windows, honors the reset times reported by t
 and explicitly sets `ordinaryUsageAllowed: true`. The store compares the exhaustion ID again
 when writing recovery. [Codex 0.177.1 account protocol](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
 
+### Codex account attribution check
+
+For a qualification run, provide the existing trusted local socket and an
+independently verified owner-only JSON file containing `userId` and
+`workspaceAccountId`. Use the Codex 0.177.1 protocol. This probe requests
+cached session metadata and prints only its match status. [Pinned account session schema](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
+
+```sh
+python3 -B tests/fixtures/codex_account_binding.py \
+  --socket /absolute/trusted.sock --expected-scope-file /private/expected-scope.json
+```
+
+Add `--check-quota` to request one authenticated quota snapshot. The probe
+requires a matching quota workspace and the same active login immediately
+before and after the read. It leaves HOS state untouched. This verifies
+account attribution at the time of the check. Natural quota transitions and
+ownership changes still require their own evidence.
+
 ### Signal writes and recovery guard
 
 `hos-supervisor signal --expect-exhausted ID` records a recovery only if that exhaustion remains the

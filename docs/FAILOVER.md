@@ -201,7 +201,30 @@ HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-activate --project my-project reconcile \
 A lost launch response followed by an empty inventory leaves both holders fenced because Herdr
 may still fulfill the request. Inspect the same Herdr server and preserve its terminal history
 until reconciliation finishes. CPU fixtures cover launch, retry, and rollback. Validate the
-installed OpenCode build's native status and the live Herdr connection before enabling failover.
+live Herdr connection and installed HOS runtime before enabling failover.
+
+### Isolated OpenCode startup check
+
+The probe runs the installed binaries inside Bubblewrap with private loopback, scratch
+HOME/XDG paths, a new Herdr socket and a minimal device filesystem. The loopback provider
+returns static SSE. Use the actual OpenCode binary path in place of any HOS wrapper.
+
+```bash
+python3 tests/fixtures/native_opencode_readiness.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+In the tested `hc 0.1.23` and `OpenCode v2.5.1` installation, the live terminal first
+showed `reported: false` and a null status. It then reported `app: opencode` and
+`state: idle` with zero provider POSTs. A single `hc send --if idle` returned a receipt
+with `started: true`, `status: idle` and `turn: 0`. The provider received the exact
+synthetic input once on the primary model and one auxiliary small-model request.
+The primary reply appeared in the terminal.
+
+This qualifies the installed binaries' native startup marker and interactive dispatch in
+the fixture. The HOS role, qualified GPU lane, production service and ownership transition
+still need their own integrated acceptance. The probe fails when the native marker is
+absent, and a missing marker leaves the real launcher fenced.
 
 ## Approved cloud handback (F6)
 

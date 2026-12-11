@@ -166,3 +166,16 @@ python3 docs/bench/gufo-vision.py --working-context --speculative mtp
 HOS_TEST_OPENCODE=/absolute/path/to/real/opencode \
   python3 -m unittest discover -s tests -p test_vision_fixture.py
 ```
+
+On 2026-12-11, installed OpenCode 2.5.1 passed the working-context vision
+trial on managed Q8/MTP at 256K with one slot. The first turn acknowledged two
+pinned synthetic images. The second had no new attachments and returned
+both image facts and the archive marker exactly. Gufo counted 101,658 prompt
+tokens on the forwarded body, and terminal completion usage matched that
+count. Both turns used exactly one native generation request and completed
+with `stop` and `[DONE]`. The two turns took 48.60 s in the fixture, and the
+reserved run plus cleanup took 61.13 s. Available RAM stayed above 42.36 GiB
+with a 16 GiB floor. The native slot and queue returned to idle, the managed
+backends unloaded, and the leases released. The original host profile hash
+matched. Wider vision workloads and the production profile selection remain
+open.

@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import re
 import runpy
+import time
 
 
 WIRE = runpy.run_path(str(Path(__file__).with_name("gufo-token-count.py")))
@@ -64,6 +65,7 @@ def read_native_timings(data):
     usage = WIRE["completion_usage"](data)
     timings = dict.fromkeys(TIMINGS)
     finish = None
+    native_ttft = None
     for event in WIRE["stream_events"](data):
         choices = event.get("choices", [])
         if not isinstance(choices, list):
@@ -74,7 +76,12 @@ def read_native_timings(data):
             if finish is not None or len(reasons) != 1 or reasons[0] not in ("stop", "length", "tool_calls"):
                 raise FAIL("malformed_telemetry")
             finish = reasons[0]
-        terminal = event.get("usage") is not None or bool(reasons)
+        details = event.get("usage")
+        gufo = details.get("gufo") if isinstance(details, dict) else None
+        reported_ttft = gufo.get("ttft_ms") if isinstance(gufo, dict) else None
+        if type(reported_ttft) in (int, float) and math.isfinite(reported_ttft) and reported_ttft >= 0:
+            native_ttft = reported_ttft
+        terminal = details is not None or bool(reasons)
         if not terminal or "timings" not in event:
             continue
         value = event["timings"]
@@ -95,19 +102,33 @@ def read_native_timings(data):
             usage["cached_tokens"] is not None and cached != usage["cached_tokens"])):
         raise FAIL("conflicting_timings")
     delta = cached + processed - total if cached is not None and processed is not None else None
-    return {**timings, "prompt_tokens": total, "accounting_delta": delta}
+    return {**timings, "prompt_tokens": total, "accounting_delta": delta, "native_ttft_ms": native_ttft}
 
 
-def measure(port, timeout, name, client, body):
-    raw = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+def wire(body):
+    return json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def measure(port, timeout, name, client, body, counts=None):
+    raw = wire(body)
     peer = CLIENTS[client]
     row = {"case": name, "client": client, "source_address": peer,
            "request_sha256": hashlib.sha256(raw).hexdigest(),
            **dict.fromkeys((*TIMINGS, "prompt_tokens", "accounting_delta"))}
     try:
+        if counts is not None:
+            if raw not in counts:
+                count_data = WIRE["post"](port, WIRE["COUNT_ROUTE"], raw, timeout, source_address=(peer, 0))
+                counts[raw] = WIRE["rendered_count"](count_data)
+            row["rendered_input_tokens"] = counts[raw]
+        started = time.monotonic()
         data = WIRE["post"](port, WIRE["CHAT_ROUTE"], raw, timeout, source_address=(peer, 0))
+        row["elapsed_s"] = round(time.monotonic() - started, 3)
         row.update(read_native_timings(data))
-        row["status"] = "measured" if all(row[key] is not None for key in TIMINGS) else "missing_timings"
+        if counts is not None and row["prompt_tokens"] != counts[raw]:
+            row["status"] = "rendered_count_mismatch"
+        else:
+            row["status"] = "measured" if all(row[key] is not None for key in TIMINGS) else "missing_timings"
     except FAIL as exc:
         row["status"] = exc.outcome
         if exc.status is not None:
@@ -130,20 +151,16 @@ def compare(rows):
     return comparisons
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, required=True, help="already-running qualification backend on 127.0.0.1")
-    parser.add_argument("--run-id", required=True, help="unique synthetic fixture ID within the loaded server")
-    parser.add_argument("--model", default="hos-qwen4")
-    parser.add_argument("--timeout", type=float, default=20)
-    args = parser.parse_args(argv)
-    if not (1 <= args.port <= 65535 and math.isfinite(args.timeout) and 0.1 <= args.timeout <= 60
-            and re.fullmatch(r"[a-zA-Z0-9-]{1,48}", args.run_id)):
-        parser.error("require a valid port, timeout in [0.1, 60], and alphanumeric/hyphen run ID (1..48)")
-    cases = tuple(fixture_cases(args.model, args.run_id))
+def run_cases(port, timeout, model, run_id, *, counted=False, core_only=False, before_request=None):
+    cases = tuple(fixture_cases(model, run_id))
+    if core_only:
+        cases = cases[:4]
     rows = []
+    counts = {} if counted else None
     for name, client, body in cases:
-        row = measure(args.port, args.timeout, name, client, body)
+        if before_request is not None:
+            before_request()
+        row = measure(port, timeout, name, client, body, counts)
         rows.append(row)
         if row["status"] != "measured":
             break
@@ -160,9 +177,25 @@ def main(argv=None):
             if key == "cross_client_prefix_reuse":
                 gates[key] = gates[key] and row["prompt_n"] > 0
     passed = all(value is True for value in gates.values())
-    print(json.dumps({"fixture": FIXTURE, "run_id": args.run_id, "passed": passed, "gates": gates,
-                      "cases": rows, "comparisons": compare(rows)}, indent=2))
-    return 0 if passed else 1
+    return {"fixture": FIXTURE, "run_id": run_id, "passed": passed, "gates": gates,
+            "cases": rows, "comparisons": compare(rows)[:2] if core_only else compare(rows)}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, required=True, help="already-running qualification backend on 127.0.0.1")
+    parser.add_argument("--run-id", required=True, help="unique synthetic fixture ID within the loaded server")
+    parser.add_argument("--model", default="hos-qwen4")
+    parser.add_argument("--timeout", type=float, default=20)
+    parser.add_argument("--counted", action="store_true", help="verify the native rendered token count for each unique body")
+    parser.add_argument("--core-only", action="store_true", help="limit to bypass, exact replay and shared-prefix controls")
+    args = parser.parse_args(argv)
+    if not (1 <= args.port <= 65535 and math.isfinite(args.timeout) and 0.1 <= args.timeout <= 60
+            and re.fullmatch(r"[a-zA-Z0-9-]{1,48}", args.run_id)):
+        parser.error("require a valid port, timeout in [0.1, 60], and alphanumeric/hyphen run ID (1..48)")
+    report = run_cases(args.port, args.timeout, args.model, args.run_id, counted=args.counted, core_only=args.core_only)
+    print(json.dumps(report, indent=2))
+    return 0 if report["passed"] else 1
 
 
 if __name__ == "__main__":

@@ -152,11 +152,11 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   by: codex
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
 - [~] Qualify stable session prefixes and cache-aware context management (P0) {#context-prefix}
-  by: cloud-failover-signals
-  tech: The native timing fixture measures exact replay, a common prefix from two peer sockets, and isolated tool, schema, system and effort changes. CPU tests preserve missing counts and measurable zero as distinct results. Live Q8 counters, backend peer identity and sustained cache-aware agent turns remain open.
+  by: cloud-vision
+  tech: The native fixture measures exact replay, a common prefix from two peer sockets, and isolated tool, schema, system and effort changes. The fixed/dynamic pair checks identical request bytes and native rendered counts against completion usage. CPU tests preserve missing counts and measured zero as distinct results. Live Q8 counters, backend peer identity and sustained cache-aware agent turns remain open.
 - [~] Compare fixed RAM caching with Gufo dynamic reserve and assess a larger SSD budget (P1) {#context-cache-budget}
   by: cloud-vision
-  tech: The native reserve can run under both inherited accelerator and experiment leases after CPU-tested model-plus-reserve admission. Managed cache defaults keep their fixed policy. Live pressure, eviction and recovery comparisons against the fixed cap and the SSD sizing decision remain open.
+  tech: The frozen Q8/MTP pair holds the model, 256K context, one slot and SSD-off setting constant. Startup admission estimates 90 GiB for the fixed 8 GiB cap and 82 GiB for the dynamic 16 GiB reserve, including the common memory floor. Both arms sample free memory under HOS exclusive leases. Resident pressure, eviction, recovery and SSD sizing remain open.
 - [~] Verify native token counting for context admission (P1) {#context-token-count}
   by: cloud-failover-signals
   tech: Managed Q8/DFlash2 matched native count and terminal usage exactly for messages, tools, tool history and JSON Schema. Counts were 47, 189, 234 and 88 tokens. Long-input and vision qualification and a production admission decision remain open.

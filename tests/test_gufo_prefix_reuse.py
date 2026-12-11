@@ -14,7 +14,7 @@ FAIL = BENCH["FAIL"]
 MISSING = object()
 
 
-def stream(cache, prompt, *, terminal=MISSING, cached_usage=None, total=100, done=True):
+def stream(cache, prompt, *, terminal=MISSING, cached_usage=None, total=100, done=True, ttft=None):
     observed = {}
     if cache is not None:
         observed["cache_n"] = cache
@@ -26,6 +26,8 @@ def stream(cache, prompt, *, terminal=MISSING, cached_usage=None, total=100, don
     usage = {"prompt_tokens": total, "completion_tokens": 2, "total_tokens": total + 2}
     if cached_usage is not None:
         usage["prompt_tokens_details"] = {"cached_tokens": cached_usage}
+    if ttft is not None:
+        usage["gufo"] = {"ttft_ms": ttft}
     frames = [{"choices": [{"delta": {"content": "private generated text"}}],
                "timings": {"cache_n": 999, "prompt_n": 999}}, finish,
               {"choices": [], "usage": usage, "timings": observed}]
@@ -39,11 +41,16 @@ class FixtureBackend(BaseHTTPRequestHandler):
 
     def do_POST(self):
         raw = self.rfile.read(int(self.headers["Content-Length"]))
-        index = len(self.server.requests)
         self.server.requests.append((self.client_address[0], self.path, raw, self.headers.get("X-Forwarded-For")))
-        body = self.server.replies[index]
+        if self.path == "/v1/chat/completions/input_tokens":
+            body = json.dumps({"object": "response.input_tokens", "input_tokens": self.server.count}).encode()
+            content_type = "application/json"
+        else:
+            body = self.server.replies[self.server.generation_calls]
+            self.server.generation_calls += 1
+            content_type = "text/event-stream"
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         try:
@@ -56,6 +63,8 @@ class PrefixQualification(unittest.TestCase):
     def setUp(self):
         self.backend = ThreadingHTTPServer(("127.0.0.1", 0), FixtureBackend)
         self.backend.requests = []
+        self.backend.generation_calls = 0
+        self.backend.count = 100
         measurements = [(0, 100), (93, 7), (95, 5), (86, 14), (94, 6), (50, 50),
                         (97, 3), (10, 90), (97, 3), (0, 100), (97, 3), (92, 8)]
         self.backend.replies = [stream(cache, prompt, terminal={"cache_n": cache, "prompt_n": prompt},
@@ -66,9 +75,9 @@ class PrefixQualification(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(self.backend.shutdown)
 
-    def qualify(self, expected):
+    def qualify(self, expected, *args):
         with redirect_stdout(io.StringIO()) as capture:
-            status = BENCH["main"](["--port", str(self.backend.server_port), "--run-id", "fixture-001"])
+            status = BENCH["main"](["--port", str(self.backend.server_port), "--run-id", "fixture-001", *args])
         self.assertEqual(status, expected)
         self.assertNotIn("private generated text", capture.getvalue())
         return json.loads(capture.getvalue())
@@ -124,3 +133,21 @@ class PrefixQualification(unittest.TestCase):
         self.assertTrue(result["gates"]["complete_measurements"])
         self.assertFalse(result["gates"]["cross_client_prefix_reuse"])
         self.assertEqual(result["cases"][3]["cache_n"], 0)
+
+    def test_native_count_reuses_exact_body_and_limits_to_core_controls(self):
+        self.backend.replies[0] = stream(0, 100, cached_usage=0, ttft=22.3)
+        result = self.qualify(0, "--counted", "--core-only")
+        count = [body for _, path, body, _ in self.backend.requests if path.endswith("/input_tokens")]
+        chat = [body for _, path, body, _ in self.backend.requests if path.endswith("/completions")]
+        self.assertEqual(len(chat), 4)
+        self.assertEqual(count, [chat[0], chat[1], chat[3]])
+        self.assertEqual(chat[1], chat[2])
+        self.assertEqual([row["rendered_input_tokens"] for row in result["cases"]], [100] * 4)
+        self.assertEqual(result["cases"][0]["native_ttft_ms"], 22.3)
+        self.assertIsNone(result["cases"][1]["native_ttft_ms"])
+
+    def test_count_mismatch_stops_before_warm_replay(self):
+        self.backend.count = 101
+        result = self.qualify(1, "--counted", "--core-only")
+        self.assertEqual(self.backend.generation_calls, 1)
+        self.assertEqual(result["cases"][0]["status"], "rendered_count_mismatch")

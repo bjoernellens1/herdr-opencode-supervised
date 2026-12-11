@@ -52,3 +52,56 @@ python3 docs/bench/gufo-prefix-reuse.py --port 18080 --run-id q8-prefix-001 \
 
 Native Q8 measurements, production proxy identity checks, sustained agent-turn reuse
 and cache behavior under contention remain pending.
+
+## Fixed RAM cap versus dynamic reserve
+
+Start with one pair at 256K, one text-only Q8 slot, SSD caching disabled, and
+identical request bytes. The fixed arm caps RAM checkpoints at 8 GiB. The dynamic
+arm uses Gufo's available-memory reserve with a starting target of 16 GiB. The
+reserve permits the capacity to vary with available host RAM. The floor applies to
+both arms. Use `--floor-gib` to raise it to match a higher configured floor.
+MTP is the default frozen candidate. Use `--speculative dflash2` for a separate pair
+with DFlash2 held constant. [Gufo 0.41 RAM cache modes](https://gufo.blog/docs/0.41.0/cache#ram)
+
+Dry preparation only reads the frozen profile files and writes a new private
+pair directory. It records the request hashes and the exact start-memory
+requirements derived from HOS admission. The current model, context and cache
+estimates require 90 GiB fixed and 82 GiB dynamic under MTP, or 92 GiB and 84 GiB
+under DFlash2, when the common floor is 16 GiB.
+
+```bash
+umask 077
+campaign="$HOME/.local/state/hos/benchmarks/q4-q8-agent-6c963df"
+pair="$HOME/.local/state/hos/benchmarks/q8-mtp-prefix-budget-001"
+python3 docs/bench/gufo-prefix-budget.py prepare --campaign "$campaign" \
+  --root "$pair" --run-id q8-mtp-prefix-budget-001 --speculative mtp
+```
+
+Once other accelerator work has finished, start each arm in a separate exclusive
+HOS reservation with a fresh foreground server. On hosts where Gufo needs a
+qualified `CONTAINERS_CONF_OVERRIDE`, export the same established value for both
+arms. The launcher checks the inherited reservations and startup admission. It
+samples host `MemAvailable` every 250 ms and stops its owned foreground process if
+sampling fails or observes a value below the floor. It verifies cleanup before
+publishing a usable arm report. Run the second arm after the first command exits.
+
+```bash
+hos experiment --exclusive -- python3 docs/bench/gufo-prefix-budget.py run-arm \
+  --root "$pair" --arm fixed
+hos experiment --exclusive -- python3 docs/bench/gufo-prefix-budget.py run-arm \
+  --root "$pair" --arm dynamic
+python3 docs/bench/gufo-prefix-budget.py compare --root "$pair" > "$pair/comparison.json"
+```
+
+Each arm runs four requests from the existing fixture: cold bypass, prime,
+byte-identical replay, and the same prefix with a changed final user message.
+Before generating from each unique request body, the native `/input_tokens`
+endpoint measures the rendered prompt. The terminal stream must agree with that
+count. The two arms must agree on each request hash and count. The native cache
+and prefill counters supply the observed reuse. The comparator refuses an arm
+with cached tokens in its cold bypass or an unverified floor. It retains a warm
+or shared prefix miss as a measured result. It reports per-case wall time and
+native TTFT differences when Gufo provides TTFT. Native peer attribution and
+capacity or eviction under controlled memory pressure still need separate
+qualification. Keep SSD off in this pair and size persistent SSD separately from
+post-restart reuse and footprint evidence. [Gufo rendered-token API](https://gufo.blog/docs/0.41.0/server#endpoints)

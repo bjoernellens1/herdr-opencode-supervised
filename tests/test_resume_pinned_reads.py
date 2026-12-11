@@ -1,0 +1,130 @@
+import hashlib
+import io
+import json
+import os
+import runpy
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing, redirect_stdout
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from test_supervisor import SUP, SupBase
+
+
+class ResumePinnedReads(SupBase):
+    project = "resume-reads"
+    holder = "claude:resume"
+    readers = ("inbox", "handover-read", "handover-context")
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.state.parent / "checkout"
+        self.root.mkdir()
+        plan = b"# approved plan\n"
+        (self.root / "PLAN.md").write_bytes(plan)
+        self.checkpoint = {
+            "repository": "fixture/hos", "revision": "a" * 40,
+            "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(plan).hexdigest()},
+            "tasks": [], "assignments": [], "pending_decisions": [], "evidence": [],
+        }
+
+    def call(self, *args, expect=0):
+        result = self.sup("--project", self.project, *args, expect=expect)
+        if expect:
+            self.assertFalse(result.stdout)
+            return result.stderr
+        return json.loads(result.stdout)
+
+    def pins(self, generation=1, sequence=1):
+        return ("--holder", self.holder, "--generation", str(generation), "--expect-sequence", str(sequence))
+
+    def save(self, previous):
+        command = (sys.executable, str(SUP), "--project", self.project, "handover-save", *self.pins(sequence=previous))
+        result = subprocess.run(command, input=json.dumps(self.checkpoint), text=True, capture_output=True,
+                                env=self.env, check=True, timeout=10)
+        self.assertEqual(json.loads(result.stdout)["sequence"], previous + 1)
+
+    def report(self):
+        self.call("report", "--id", f"{self.project}-report", "--worker", "reviewer", "--text", "original report")
+
+    def initialize(self):
+        self.call("init", "--holder", self.holder)
+        self.save(0)
+        self.report()
+
+    def test_exact_scope_checks_all_three_reads_and_ack(self):
+        self.initialize()
+        before = (self.state / "supervisor.db").read_bytes()
+        reports = self.call("inbox", "--unacked", *self.pins())
+        self.assertEqual([report["body"] for report in reports], ["original report"])
+        self.assertEqual(self.call("handover-read", *self.pins())["handover"]["checkpoint"], self.checkpoint)
+        context = self.call("handover-context", "--artifact-root", str(self.root), *self.pins())
+        self.assertEqual(context["verification"], {"plan": {"status": "verified"}, "evidence": {}})
+        self.assertEqual((self.state / "supervisor.db").read_bytes(), before)
+        report_id = reports[0]["id"]
+        self.assertEqual(self.call("ack", report_id, *self.pins()), {"id": report_id, "acked": True})
+        self.assertEqual(self.call("ack", report_id, *self.pins()), {"id": report_id, "already_acked": True})
+        self.assertEqual(self.call("inbox", "--unacked", *self.pins()), [])
+
+    def test_stale_owner_or_changed_checkpoint_denies_payload_and_does_not_ack(self):
+        self.initialize()
+        report_id = f"{self.project}-report"
+        operations = [(name,) for name in self.readers] + [("ack", report_id)]
+        for operation in operations:
+            self.assertIn("FENCED", self.call(*operation, *self.pins(generation=2), expect=3))
+        self.save(1)
+        for operation in operations:
+            self.assertIn("checkpoint sequence", self.call(*operation, *self.pins(), expect=4))
+        self.call("handback", "--to", "codex:next")
+        for operation in operations:
+            self.assertIn("FENCED", self.call(*operation, *self.pins(sequence=2), expect=3))
+        self.assertIsNone(self.call("inbox")[0]["acked_by"])
+
+    def test_partial_scope_and_missing_owner_are_rejected_without_changing_legacy_access(self):
+        self.report()
+        report_id = f"{self.project}-report"
+        holder, generation, sequence = (self.pins()[index:index + 2] for index in (0, 2, 4))
+        for command in self.readers:
+            for partial in (holder, generation, sequence, holder + generation, holder + sequence, generation + sequence):
+                with self.subTest(command=command, partial=partial):
+                    self.call(command, *partial, expect=2)
+            self.assertIn("active project owner", self.call(command, *self.pins(), expect=3))
+        self.assertIn("active project owner", self.call("ack", report_id, *self.pins(), expect=3))
+        self.assertIsNone(self.call("handover-read")["owner"])
+        self.assertEqual(self.call("inbox")[0]["body"], "original report")
+        self.assertEqual(self.call("ack", report_id, *holder, *generation), {"id": report_id, "acked": True})
+
+    def test_pinned_payload_shares_the_snapshot_with_owner_and_checkpoint_check(self):
+        controller = runpy.run_path(str(SUP))
+        check = controller["require_checkpoint_scope"]
+        state = self.state / "supervisor.db"
+        for command in ("cmd_inbox", "cmd_handover_read"):
+            self.project = command
+            self.initialize()
+            with closing(sqlite3.connect(state)) as setup:
+                self.assertEqual(setup.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+
+            def transfer_after_check(db, project, scope):
+                owner = check(db, project, scope)
+                with closing(sqlite3.connect(state, timeout=2)) as writer, writer:
+                    writer.execute("UPDATE owner SET holder='codex:next', generation=2 WHERE project=?", (project,))
+                    writer.execute("UPDATE handovers SET sequence=2 WHERE project=?", (project,))
+                    writer.execute("UPDATE reports SET body='new owner only' WHERE project=?", (project,))
+                return owner
+
+            handler = controller[command]
+            args = SimpleNamespace(project=self.project, holder=self.holder, generation=1, expect_sequence=1,
+                                   unacked=False, cmd="handover-read")
+            output = io.StringIO()
+            with patch.dict(os.environ, self.env, clear=True), redirect_stdout(output), \
+                    patch.dict(handler.__globals__, require_checkpoint_scope=transfer_after_check):
+                self.assertEqual(handler(args), 0)
+            result = json.loads(output.getvalue())
+            if command == "cmd_inbox":
+                self.assertEqual(result[0]["body"], "original report")
+            else:
+                self.assertEqual(result["owner"]["holder"], self.holder)
+                self.assertEqual(result["handover"]["sequence"], 1)
+            self.call(args.cmd if command == "cmd_handover_read" else "inbox", *self.pins(), expect=3)

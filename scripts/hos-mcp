@@ -11,11 +11,13 @@ server startup from the owner row, but only when this server is the current hold
 consequential tool refuses with a FENCED message until hos_claim succeeds). If HOS_SUPERVISOR_ID is
 unset the server is UNMANAGED: nothing is fenced and no supervisor call is made.
 Explicit managed projects use approved, worktree-scoped spawn reservations. The legacy implicit/default
-project retains its check-only interface."""
+project retains its check-only interface. Explicit Claude resume mode verifies a private launch attestation
+before each checkpoint, inbox, or acknowledgment call."""
 import hashlib
 import json
 import os
 import re
+import stat
 import subprocess as sp
 import sys
 from pathlib import Path
@@ -26,6 +28,11 @@ TERMINAL = re.compile(r"t[0-9a-z]+")
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "local-chat")
 WORKER_ROLES = tuple(role for role in ROLES if role != "local-chat")
 GPU_ROLES = {"implementer", "tester", "reviewer"}
+RESUME_MANIFEST_ENV = "HOS_MCP_CLOUD_RESUME_MANIFEST"
+RESUME_NONCE_ENV = "HOS_MCP_CLOUD_RESUME_NONCE"
+RESUME_TOOLS = ("hos_handover", "hos_inbox", "hos_ack")
+RESUME_FIELDS = {"project", "holder", "provider", "generation", "attempt", "checkpoint_sequence",
+                 "nonce", "session", "enrollment", "worktree", "revision"}
 
 def hc(*args, timeout=60):
     exe = os.environ.get("HOS_HC") or "hc"
@@ -561,6 +568,112 @@ def t_ack(a):
         raise RuntimeError((res.stderr or "").strip() or f"ack failed (exit {res.returncode})")
     return res.stdout.strip()
 
+
+def resume_mode():
+    return RESUME_MANIFEST_ENV in os.environ or RESUME_NONCE_ENV in os.environ
+
+
+def resume_environment():
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+    generation = os.environ.get("HOS_SUPERVISOR_GEN", "")
+    nonce = os.environ.get(RESUME_NONCE_ENV, "")
+    path = Path(os.environ.get(RESUME_MANIFEST_ENV, ""))
+    if (project == "default" or not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder)
+            or not holder.startswith("claude:") or not re.fullmatch(r"[1-9][0-9]{0,18}", generation)
+            or not 3 <= int(generation) <= 2**63 - 1 or not re.fullmatch(r"[a-f0-9]{32}", nonce)
+            or not path.is_absolute() or ".." in path.parts or not path.name):
+        raise ValueError("Invalid Claude resume environment")
+    return path, {"project": project, "holder": holder, "provider": "claude", "generation": int(generation),
+                  "nonce": nonce}
+
+
+def private_resume_json(directory, name):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate resume fields")
+        return result
+
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode)
+                or stat.S_IMODE(info.st_mode) != 0o600 or not 1 <= info.st_size <= 16384):
+            raise ValueError("Invalid private resume file")
+        raw = stream.read(16385)
+        after = os.fstat(stream.fileno())
+        if len(raw) != info.st_size or after.st_mtime_ns != info.st_mtime_ns:
+            raise ValueError("Private resume file changed")
+    result = json.loads(raw, object_pairs_hook=unique)
+    if not isinstance(result, dict):
+        raise ValueError("Invalid private resume object")
+    return result
+
+
+def require_resume_attestation():
+    """The native hook may arrive after tools/list, so verify its receipt on every call."""
+    try:
+        path, scope = resume_environment()
+        if path.parent.resolve(strict=True) != path.parent:
+            raise ValueError("Resume directory contains a symbolic link")
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(directory)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError("Resume directory is not private")
+            manifest = private_resume_json(directory, path.name)
+            receipt = private_resume_json(directory, "resume-attestation.json")
+        finally:
+            os.close(directory)
+        if (set(manifest) != RESUME_FIELDS | {"state_dir"}
+                or set(receipt) != RESUME_FIELDS | {"original_generation"}
+                or any(manifest[key] != value for key, value in scope.items())
+                or any(receipt[key] != manifest[key] for key in RESUME_FIELDS)
+                or type(receipt["generation"]) is not int or type(manifest["generation"]) is not int
+                or type(receipt["original_generation"]) is not int
+                or not 1 <= receipt["original_generation"] < receipt["generation"]
+                or type(receipt["checkpoint_sequence"]) is not int or type(manifest["checkpoint_sequence"]) is not int
+                or not 1 <= receipt["checkpoint_sequence"] <= 2**63 - 1):
+            raise ValueError("Resume receipt does not match launch scope")
+        state = os.environ.get("HOS_SUPERVISOR_STATE_DIR", "")
+        if not Path(state).is_absolute() or manifest["state_dir"] != state:
+            raise ValueError("Resume receipt has a different supervisor state directory")
+        worktree = Path.cwd()
+        if (manifest["worktree"] != str(worktree) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", manifest["revision"])
+                or git_value(worktree, "--show-toplevel") != str(worktree)
+                or git_value(worktree, "--verify", "HEAD") != manifest["revision"]):
+            raise ValueError("Resume receipt has a different Git checkout")
+    except (ValueError, KeyError, TypeError, RecursionError, OSError, sp.SubprocessError) as exc:
+        raise RuntimeError("FENCED: Claude resume lacks a valid attestation for this launch") from exc
+    return receipt
+
+
+def call_resume_tool(name, arguments):
+    receipt = require_resume_attestation()
+    scope = ("--holder", receipt["holder"], "--generation", str(receipt["generation"]),
+             "--expect-sequence", str(receipt["checkpoint_sequence"]))
+    if not isinstance(arguments, dict):
+        raise ValueError("Expected an object for the resumed tool")
+    if name == "hos_handover":
+        if set(arguments) != {"verify"} or arguments["verify"] is not True:
+            raise ValueError("Resumed handover requires verify=true")
+        command = ("handover-context", *scope)
+    elif name == "hos_inbox":
+        if arguments.keys() - {"unacked"} or type(arguments.get("unacked", False)) is not bool:
+            raise ValueError("Resumed inbox accepts only an unacked boolean")
+        command = ("inbox", *scope, *(["--unacked"] if arguments.get("unacked") else []))
+    else:
+        report_id = arguments.get("id")
+        if set(arguments) != {"id"} or not isinstance(report_id, str) or not 1 <= len(report_id) <= 512:
+            raise ValueError("Resumed acknowledgment requires one report ID")
+        command = ("ack", *scope, "--", report_id)
+    result = supervisor("--project", receipt["project"], *command)
+    if result.returncode:
+        raise RuntimeError("FENCED: Claude resume ownership or approved checkpoint check failed")
+    return result.stdout.strip()
+
+
 def t_claim(a):
     sid = os.environ.get("HOS_SUPERVISOR_ID")
     if not sid:
@@ -616,6 +729,17 @@ SCOPED_TOOLS = {
 
 def active_tools():
     local = os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") == "1"
+    if resume_mode():
+        try:
+            resume_environment()
+        except ValueError:
+            return {}
+        if local:
+            return {}
+        tools = {name: SCOPED_TOOLS[name] for name in RESUME_TOOLS}
+        tools["hos_handover"] = ("Read the verified checkpoint approved for this resumed Claude launch.",
+                                 {"verify": {"type": "boolean", "enum": [True]}}, ["verify"], t_handover)
+        return tools
     if os.environ.get("HOS_MCP_HANDOVER_ONLY") == "1":
         project = os.environ.get("HOS_SUPERVISOR_PROJECT", "default")
         holder = os.environ.get("HOS_SUPERVISOR_ID", "")
@@ -650,7 +774,12 @@ def handle(msg):
         if not tool:
             raise KeyError("unknown tool")
         try:
-            text, err = tool[3](params.get("arguments") or {}), False
+            arguments = params.get("arguments")
+            if resume_mode():
+                text = call_resume_tool(params["name"], {} if arguments is None else arguments)
+            else:
+                text = tool[3](arguments or {})
+            err = False
         except (ValueError, RuntimeError, OSError, sp.SubprocessError) as exc:
             text, err = str(exc), True
         return {"content": [{"type": "text", "text": text}], "isError": err}
@@ -659,7 +788,7 @@ def handle(msg):
     raise KeyError("method not found: " + str(method))
 
 def main():
-    if os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1" or active_tools():
+    if not resume_mode() and (os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1" or active_tools()):
         adopt_generation()
     for line in sys.stdin:
         if not line.strip():

@@ -99,6 +99,64 @@ terminated, it retains scratch state for inspection. The drop-in requires an ope
 file descriptor owned by the launcher, so an abandoned drop-in refuses to start
 the candidate.
 
+### Synthetic historical token and queue shape
+
+The first guarded byte-size replay completed all nine requests. Its final
+request measured 21,714 prompt tokens, including 21,108 reused tokens. The
+historical adjacent cache lines show a 25,874-token target and 25,500 tokens
+selected for reuse. The archived r4 also queued behind r3 for 1,602.6 ms.
+
+Use a new private run directory to stage a token-count approximation with the
+same managed profile and leases. Preparation uses the archived counters and
+local model file identities. It sends no requests.
+
+```bash
+python3 docs/bench/gufo-stall-replay.py prepare --historical-shape \
+  --out /private/q4-stall-shape --models /absolute/path/to/local/hos/models \
+  --image 'ghcr.io/gufo-org/toolboxes/gufo-runtime:0.41.0@sha256:<approved-digest>' \
+  --run-id q4-stall-shape
+# During a separately reserved run:
+scripts/hos experiment --exclusive -- python3 docs/bench/gufo-stall-replay.py \
+  run --out /private/q4-stall-shape
+```
+
+In the reserved run, Gufo counts synthetic rendered input before generation.
+Eight count requests per turn bound the calibration. The target tolerance is
+the greater of 24 tokens and 0.5%. Synthetic body sizes can differ from the
+archive. The two initial requests use separate prefixes and 20-second
+request ceilings. The second follows observed processing of the first.
+Measure one processing and one pending native request, then a drained queue
+before the remaining turns. Missing overlap leaves the trial inconclusive.
+
+Each terminal `cache_n + prompt_n` is compared with the native pre-count.
+Cache reuse must be within 64 tokens of the cold targets, and within 512
+tokens of the warm targets, to qualify the synthetic shape. The final target
+is derived from adjacent logs with no request ID. If r11 stalls, the first
+eight completed turns establish the observed prefix history. The report
+preserves missing final cache measurements. The original request bytes,
+generated history and persisted cache state are unavailable.
+
+The disk-off and MTP-off controls still require the correlated native
+`device_lost`, watchdog timeout and exit 75 on the staged baseline with a
+qualified overlap and prior prefix history. The controls then use the exact
+calibrated request bytes with separate private cache directories. The report
+keeps expected and observed counters, request digests and service evidence.
+
+On 2026-12-11, the managed synthetic replay completed all nine requests and
+qualified the one-processing, one-pending overlap and its subsequent drain.
+All nine counted prompt sizes and reuse frontiers met their tolerances. The
+final request counted 25,915 prompt tokens, reused 25,236 against the 25,500
+target, started output after 0.308 s and completed after 5.872 s. Gufo showed
+no correlated device loss. Neither conditional comparison ran. The whole
+reservation lasted 56.638 s. Both managed units were inactive afterward,
+the private container and drop-in were removed, the four checked leases were
+free, and the original profile digest was unchanged.
+
+The preceding attempt stopped before sending requests because systemd exposed
+the main PID before its staged environment was readable. The verified private
+invocation was cleaned up. The retry pinned the first fresh invocation and
+waited for the exact staged environment before admitting requests.
+
 The following manual procedure supports separate controls outside the managed campaign.
 
 After other benchmarks release the accelerators, use `hos experiment --exclusive`

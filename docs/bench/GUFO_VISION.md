@@ -117,3 +117,52 @@ GPU invocation and took 38.34 s and 33.02 s. The minimum available memory was
 55.28 GiB. The GPU unloaded after the reservation. These sessions qualify the
 512K configuration with the bounded fixture. High context occupancy and the
 two-slot vision profile still require separate evidence.
+
+### Counted visual recall at 100K
+
+The opt-in `--working-context` arm runs once with Q8/MTP, one 256K slot, the
+verified BF16 projector and a private OpenCode session. The first turn
+attaches the pinned dashboard and latency plot and requires a fixed
+acknowledgement with reasoning disabled. The second turn adds a synthetic
+archive with 100,000 repetitions and a unique audit value in the middle.
+The same session must report the dashboard receipt, the Warm latency, and
+that audit value. The relay requires both original images in the first
+turn's history, only the acknowledgement in the prior assistant turn, and
+no attachments on the second turn.
+
+The relay sends the same second-turn body to
+`/v1/chat/completions/input_tokens` and `/v1/chat/completions`. It allows
+generation only with 95,000–110,000 rendered tokens and room for the
+2,048-token completion cap. The count must equal Gufo's terminal prompt
+usage. Both turns must stop with exact JSON and agree with OpenCode's
+completed visible text. The runner requires an empty native slot and queue
+before and after the trial, one unchanged service invocation, and sampled
+memory above the existing HOS floor.
+
+Use the [private vision profile](../GPU_PROFILES.md#q8-vision-qualification-profile)
+with MTP and RAM and SSD checkpoints disabled. Run this from the owner
+command of an existing exclusive experiment after the managed candidate
+is ready.
+
+```bash
+invocation=$(systemctl --user show --value --property=InvocationID hos-gpu.service)
+timeout --signal=TERM --kill-after=5s 240s python3 docs/bench/gufo-vision.py --live \
+  --invocation "$invocation" --context 262144 --slots 1 --speculative mtp \
+  --working-context --reasoning-budget-tokens 1024 --opencode /absolute/path/to/real/opencode \
+  > /private/path/vision-q8-mtp-opencode-working-context.json
+```
+
+Budget about one to two minutes once Gufo is ready. Have the experiment
+owner stop and verify unload of its invocation and release the accelerator
+leases after the receipt is written. One run covers the combined long
+text and image-history path at this occupancy.
+
+The offline manifest and the optional installed OpenCode rehearsal use the
+same synthetic inputs. The rehearsal scripts the count and model response
+and checks the actual private session and loopback forwarding.
+
+```bash
+python3 docs/bench/gufo-vision.py --working-context --speculative mtp
+HOS_TEST_OPENCODE=/absolute/path/to/real/opencode \
+  python3 -m unittest discover -s tests -p test_vision_fixture.py
+```

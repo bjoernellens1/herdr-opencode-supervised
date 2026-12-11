@@ -2,6 +2,7 @@ import base64
 import hashlib
 import importlib.machinery, importlib.util, json, tempfile, threading, time, unittest, types
 from contextlib import closing
+from email.message import Message
 from http.client import HTTPConnection, HTTPResponse, IncompleteRead
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -272,6 +273,26 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
 
 class ProxyTests(Base):
+    def test_native_session_attribution_requires_one_agreeing_value_per_header(self):
+        native = "ses_0123456789ABCDEFGHIJKLMNop"
+        aliases = ("X-Opencode-Session", "X-Opencode-Session-Id", "X-Session-Affinity", "X-Session-Id")
+
+        def capture(values):
+            headers = Message()
+            for name, value in values:
+                headers[name] = value
+            return gw.reported_opencode_session_sha256(headers)
+
+        valid = [(name, native) for name in aliases]
+        self.assertEqual(capture(valid), hashlib.sha256(native.encode("ascii")).hexdigest())
+        invalid_ids = ("thread_123456789012", "ses_123", "ses_" + "X" * 65,
+                       native + "\t", native + "," + native, native + "Ç")
+        bad = ([], valid[:-1], [*valid, (aliases[0], native)], [*valid[:-1], (aliases[-1], native + "X")],
+               *([(name, value) for name in aliases] for value in invalid_ids))
+        for index, headers in enumerate(bad):
+            with self.subTest(case=index):
+                self.assertIsNone(capture(headers))
+
     def test_gpu_request_limit_preserves_exact_boundary_and_npu_forwarding(self):
         class DigestUpstream(Upstream):
             def do_POST(self):

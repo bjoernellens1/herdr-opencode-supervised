@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,7 +17,45 @@ PROBE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PROBE)
 
 
+class VisibleNpuHoldersTests(unittest.TestCase):
+    def test_device_probe_distinguishes_busy_empty_and_failed(self):
+        device = Path("/dev/null")
+        for code, stdout, stderr, state, count in (
+                (0, b" 17 21 21", b"/dev/null: mm\n", "busy", 2),
+                (1, b"", b"", "no_visible_holders", 0),
+                (1, b"", b"cannot stat", "unavailable", None),
+                (2, b"", b"", "unavailable", None),
+                (0, b"", b"", "unavailable", None),
+                (0, b"unexpected", b"", "unavailable", None)):
+            with self.subTest(state=state, stdout=stdout, stderr=stderr), \
+                    patch.object(PROBE, "NPU_DEVICE", device), patch.object(PROBE.subprocess, "run") as run:
+                run.return_value = SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr)
+                result = PROBE.visible_npu_holders()
+                self.assertEqual((result["state"], result["holder_count"]), (state, count))
+                self.assertEqual(run.call_args.args, (["fuser", str(device)],))
+                self.assertEqual(run.call_args.kwargs["timeout"], 5)
+                self.assertNotIn("pids", result)
+
+    def test_missing_device_and_probe_failure_never_look_empty(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(PROBE, "NPU_DEVICE", Path(temp) / "missing"), \
+                patch.object(PROBE.subprocess, "run") as run:
+            self.assertEqual(PROBE.visible_npu_holders()["reason"], "device_unavailable")
+            run.assert_not_called()
+        with patch.object(PROBE, "NPU_DEVICE", Path("/dev/null")), patch.object(PROBE.subprocess, "run") as run:
+            for error, reason in ((FileNotFoundError(), "probe_unavailable"),
+                                  (subprocess.TimeoutExpired("fuser", 5), "probe_timeout")):
+                with self.subTest(reason=reason):
+                    run.side_effect = error
+                    result = PROBE.visible_npu_holders()
+                    self.assertEqual((result["state"], result["reason"]), ("unavailable", reason))
+
+
 class NpuQualificationTests(unittest.TestCase):
+    def setUp(self):
+        self.clear = {"device": str(PROBE.NPU_DEVICE), "state": "no_visible_holders", "holder_count": 0}
+        self.holders = self.enterContext(patch.object(PROBE, "visible_npu_holders", return_value=self.clear))
+
     def test_preflight_validates_installed_profiles_and_model_dependency(self):
         hos = PROBE.load_script("npu_qualification_test_hos", ROOT / "scripts/hos")
         manifest, config = PROBE.read_json(PROBE.MANIFEST), PROBE.read_json(ROOT / "config/opencode.json")
@@ -87,6 +125,39 @@ class NpuQualificationTests(unittest.TestCase):
                           {"model_listed_installed": True, "dependency": "inkling-2:mini",
                            "dependency_listed_installed": False})
         host.ctl.assert_not_called()
+
+    def test_holder_guards_leave_trial_unused_and_restore_selection(self):
+        manifest = PROBE.read_json(PROBE.MANIFEST)
+        busy = {**self.clear, "state": "busy", "holder_count": 2}
+        unavailable = {**self.clear, "state": "unavailable", "holder_count": None, "reason": "probe_error"}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "run"
+            with redirect_stdout(io.StringIO()):
+                PROBE.prepare(root, manifest)
+            for name, observations, error in (("initial", [busy], "2 visible holder"),
+                                              ("recheck-busy", [self.clear, busy], "2 visible holder"),
+                                              ("recheck-unavailable", [self.clear, unavailable], "holder check unavailable")):
+                with self.subTest(name=name):
+                    host, _ = self.managed_host(Path(temp) / name)
+                    host.NPU_PROFILES = {"quality": "qwen4:35b-a3b"}
+                    host.local_env.return_value = {}
+                    host.local_opencode_config.return_value = {"model": "hos-npu/quality"}
+                    selection = host.STATE / "npu.env"
+                    selection.write_bytes(b"FLM_MODEL=qwen3.5:4b\r\n")
+                    selection.chmod(0o640)
+                    self.holders.reset_mock(side_effect=True)
+                    self.holders.side_effect = observations
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        PROBE.run_one(host, "quality", "explorer", root, "opencode",
+                                      {"model_listed_installed": True, "dependency": None})
+                    self.assertEqual(self.holders.call_count, len(observations))
+                    self.assertEqual(host.select_npu_model.call_count, len(observations) - 1)
+                    self.assertFalse(any(call.args[0] != "show" for call in host.ctl.call_args_list))
+                    host.run_child.assert_not_called()
+                    host.stop.assert_not_called()
+                    self.assertFalse((root / "quality/native").exists())
+                    self.assertEqual(selection.read_bytes(), b"FLM_MODEL=qwen3.5:4b\r\n")
+                    self.assertEqual(selection.stat().st_mode & 0o777, 0o640)
 
     def test_cache_distinguishes_explicit_zero_and_missing(self):
         self.assertEqual(PROBE.cache_evidence({"cached_tokens": 0, "prompt_tokens": 19,
@@ -164,6 +235,7 @@ class NpuQualificationTests(unittest.TestCase):
         isolated = PROBE.read_json(root / "quality/native/config/opencode/opencode.json")
         self.assertEqual(list(isolated["providers"]), ["hos-npu"])
         self.assertEqual({row["service_epoch"] for row in result["turns"]}, {"a" * 32})
+        self.assertEqual(self.holders.call_count, 2)
         host.require_exclusive_experiment_fds.assert_called_once()
         host.select_npu_model.assert_called_once_with("qwen4:35b-a3b")
         host.ready.assert_called_once_with("npu", "qwen4:35b-a3b")

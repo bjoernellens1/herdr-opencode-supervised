@@ -29,6 +29,7 @@ umask 077
 run_dir=$(mktemp -d /tmp/hos-npu-qualification-XXXXXX)
 flm list > "$run_dir/flm-list.txt"
 python3 docs/bench/npu-qualification.py preflight \
+  --check-device \
   --flm-list "$run_dir/flm-list.txt" \
   --installed-config "$HOME/.config/hos/opencode-v2/opencode/opencode.json"
 python3 docs/bench/npu-qualification.py prepare --root "$run_dir/trials"
@@ -40,6 +41,13 @@ model entries matched the repository settings. The managed unit was inactive and
 its device node was present. A libcurl version-info warning appeared on catalog
 and version commands, which succeeded. These checks do not establish device
 availability or model readiness for a live trial.
+
+The optional `--check-device` preflight reports the unprivileged `fuser`
+observation for `/dev/accel/accel0`. It returns a visible holder count for
+`busy`, zero for `no_visible_holders`, or a reason for `unavailable`. It omits
+process IDs. The probe may miss holders outside its process visibility.
+Check the availability of the hardware and coordinate unrelated workloads
+before reserving a benchmark window.
 
 ## Native benchmark phase
 
@@ -53,7 +61,10 @@ checks the exact invocation before stopping the owned service, including when
 startup or readiness fails. An unexpected replacement invocation causes the trial
 to fail and is left running. The original managed runtime model selection is
 restored with its prior bytes and permissions, or removed if it was absent. No
-pull is issued.
+pull is issued. Each trial requires a usable `fuser` probe and refuses
+visible holders before writing trial state. It repeats the check immediately
+before starting the managed service. If the second check refuses the launch,
+the runner restores its model selection and leaves the prepared trial unused.
 
 ```bash
 for profile in light balanced fast quality; do

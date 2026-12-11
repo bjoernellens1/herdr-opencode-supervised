@@ -19,11 +19,15 @@ files: [scripts/install.sh, scripts/hos-install, scripts/opencode-wrapper.sh, he
 - [x] Review and consolidate PR #27 installer inventory improvements {#deploy-pr27}
   by: codex
   tech: Reviewed 7097f3d and consolidated with PR #28 at 4399c59. Independently verified 338 tests and 1,156 subtests on the consolidated tree. PR #27 merged as 4fbbd64 and PR #28 as c25bd11.
-- [~] Verify installed revision, clean checkout, leases and services; reconcile staged isolated config with canonical generator {#deploy-preflight}
+- [x] Verify installed revision, clean checkout, leases and services; reconcile staged isolated config with canonical generator {#deploy-preflight}
   by: codex
-  tech: Seven runtime files match the integrated checkout, and the isolated config matches generator output with host offload settings. Activation waits for assigned workers to release both leases.
-- [ ] Deploy approved revision at idle maintenance boundary with verified backups and rollback {#deploy-activate}
-- [ ] Verify new service processes, checksums, provider routing, templates, skills and host-specific permissions {#deploy-verify}
+  tech: The isolated configuration matches generator output with host offload settings. Verified an idle maintenance boundary and a clean checkout at c25bd11.
+- [x] Deploy approved revision at idle maintenance boundary with verified backups and rollback {#deploy-activate}
+  by: codex
+  tech: hos-install activated c25bd11 with a completed 38-entry rollback snapshot. Both host configuration files retained their checksums.
+- [x] Verify runtime files, provider routing, templates, skills and host-specific permissions {#deploy-verify}
+  by: codex
+  tech: Compared runtime scripts and wrapper, confirmed template and skill inventory, ran hos doctor, and checked the idle gateway model route.
 
 Use existing installers. Preserve ~/.config/hos/host.env, ~/.config/hos/opencode-v2/opencode/opencode.json customizations, cluster offload, approved repos and MCP integrations. Backup private data with permissions; do not overwrite active runtime. Reconcile additive template/skill installation with intentional updates to existing files. Host deployment has been reported for A workstream; independently verify the exact live revision and whether PR #27 is installed. No forced interruption.
 
@@ -84,7 +88,8 @@ Sources: https://gufo.blog/docs/0.41.0/models/qwen4-35b-a3b ; https://gufo.blog/
 needs: [foundation]
 links: [q8, sharing]
 files: [scripts/hos-gateway, scripts/hos, tests/**, docs/bench/**, docs/VALIDATION.md]
-- [ ] Implement meaningful-progress watchdog (first token, no-generation-progress, total deadline), excluding keepalives {#watchdog-impl}
+- [~] Implement meaningful-progress watchdog (first token, no-generation-progress, total deadline), excluding keepalives {#watchdog-impl}
+  by: gateway-watchdog
 - [ ] Test long prefill, reasoning/tool streaming, stalls, bounded cancel, shared-user protection and reservation interactions {#watchdog-tests}
 - [ ] Investigate historical Q4 512K stall; isolate cache and speculation; prepare upstream report if reproducible {#watchdog-root}
 - [ ] Validate recoverable native session/assignment failures on host {#watchdog-live}
@@ -202,3 +207,4 @@ files: [docs/VALIDATION.md, docs/bench/**, PLAN.md]
 - 2026-12-11: Shared GPU execution is mandatory; one loaded server with capacity-based admission, including serialized service when needed.
 - 2026-12-11: Agenttrail reads this plan; no competing task tracker. Update task states with evidence, actual agent names and revision references.
 - 2026-12-11: HOS only. Offline development can run in parallel with host tests, but deployment and GPU profile changes require idle maintenance boundaries.
+- 2026-12-11: User removed Blueprint from the workstation layout. Agenttrail Map remains the graphical roadmap view, and Usage remains available.

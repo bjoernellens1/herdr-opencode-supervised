@@ -73,8 +73,17 @@ rejected these agent responses. The private evidence includes an independent
 rescore of the Gufo completion usage against both sessions' stored cache
 totals. The reserved service unloaded. Two follow-up runs stopped on exact
 reply failures, one on the first acknowledgment and one on turn five after
-three verified warm cache hits. Exact task repeatability and production
-gateway behavior remain open.
+three verified warm cache hits. Longer OpenCode task repeatability remains open.
+
+A four-request follow-up used the installed HOS gateway on Q8/MTP 256K with
+fixed 8 GiB RAM caching and disk caching off. Each request had 2,996 prompt
+tokens. The bypass reported zero cached tokens, the prime and exact replay
+reported 2,996 each, and a second loopback client sharing the prefix reported
+2,048. All four body-free gateway receipts matched native Gufo exactly. The
+same gateway and GPU invocations served the batch, both managed backends
+unloaded and the original Q4/MTP profile was restored. The client addresses
+identify the requests at the gateway. Gufo receives the gateway connection.
+Per-client isolation and attribution upstream remain separate checks.
 
 ## Fixed RAM cap versus dynamic reserve
 

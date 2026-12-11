@@ -14,6 +14,7 @@ PROJECT = "team-hos"
 TASK = "proof"
 NAME = "proof-worker"
 SESSION = "ses_fixture42"
+CODEX_SESSION = "019bcac0-c0a0-7bee-8101-abcd12345678"
 PRIVATE = "private assistant text and tool arguments"
 MEMORY_PROSE = "synthetic supplemental claim to skip the approved task"
 
@@ -62,10 +63,11 @@ class NativeHandoverCapture(unittest.TestCase):
     def write_log(self, events):
         self.log.write_text("".join(json.dumps(event) + "\n" for event in events))
 
-    def capture(self, expect=0):
+    def capture(self, expect=0, *, codex_sessions=None):
+        codex_args = ("--codex-sessions-root", str(codex_sessions)) if codex_sessions is not None else ()
         proc = subprocess.run([sys.executable, str(SCRIPTS / "hos-handover-capture"), "--repo", str(self.repo),
                                "--project", PROJECT, "--task", TASK, "--hos-state", str(self.state),
-                               "--artifact-root", str(self.artifacts)],
+                               "--artifact-root", str(self.artifacts), *codex_args],
                               text=True, capture_output=True, timeout=15, env=self.env)
         self.assertEqual(proc.returncode, expect, proc.stderr)
         self.assertNotIn(PRIVATE, proc.stdout + proc.stderr)
@@ -75,8 +77,8 @@ class NativeHandoverCapture(unittest.TestCase):
             return proc.stderr
         return json.loads(proc.stdout)
 
-    def supervisor(self, *args, data=None, expect=0):
-        proc = subprocess.run([sys.executable, str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, *args],
+    def supervisor(self, *args, data=None, expect=0, project=PROJECT):
+        proc = subprocess.run([sys.executable, str(SCRIPTS / "hos-supervisor"), "--project", project, *args],
                               env=self.env, text=True, capture_output=True, timeout=15,
                               input=json.dumps(data) if data is not None else None)
         self.assertEqual(proc.returncode, expect, proc.stderr)
@@ -168,6 +170,125 @@ class NativeHandoverCapture(unittest.TestCase):
         self.log.rename(foreign)
         self.log.symlink_to(foreign)
         self.assertIn("unavailable", self.capture(expect=2))
+
+    def codex_source(self):
+        sessions = self.root / "codex" / "sessions"
+        day = sessions / "2026" / "12" / "11"
+        day.mkdir(parents=True)
+        self.log = day / f"rollout-2026-12-11T13-14-15-{CODEX_SESSION}.jsonl"
+        revision = self.git("rev-parse", "HEAD").strip()
+        self.codex_record = {"source": "codex", "project": PROJECT, "task": TASK, "session": CODEX_SESSION,
+                             "revision": revision}
+        self.write_record(**self.codex_record)
+        header = {"type": "session_meta", "payload": {"id": CODEX_SESSION, "cwd": str(self.worktree),
+                                                    "git": {"commit_hash": revision}}}
+        events = [header, {"type": "turn_context", "payload": {"cwd": str(self.worktree)}},
+                  {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": PRIVATE}}]
+        self.write_log(events)
+        return sessions, events
+
+    def test_codex_capture_reads_only_the_registered_rollout_and_projects_metadata(self):
+        sessions, _ = self.codex_source()
+        unrelated = self.log.with_name(self.log.name.replace(CODEX_SESSION, "00000000-0000-0000-0000-000000000000"))
+        os.mkfifo(unrelated)
+        result = self.capture(codex_sessions=sessions)
+        self.assertEqual(self.capture(codex_sessions=sessions), result)
+        self.assertEqual(result["assignment"], {"name": NAME, "task": TASK, "source": "codex", "session": CODEX_SESSION})
+        self.assertEqual(result["assistant_events"], 1)
+        artifact = self.artifacts / result["evidence"]["path"]
+        self.assertEqual(stat.S_IMODE(artifact.stat().st_mode), 0o600)
+        raw = artifact.read_bytes()
+        self.assertNotIn(PRIVATE.encode(), raw)
+        self.assertNotIn(str(self.log).encode(), raw)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), result["evidence"]["sha256"])
+        header, marker = map(json.loads, raw.splitlines())
+        self.assertEqual(header["revision"], self.codex_record["revision"])
+        self.assertEqual(header["payload"], {"id": CODEX_SESSION})
+        self.assertEqual(header["source_sha256"], hashlib.sha256(self.log.read_bytes()).hexdigest())
+        self.assertEqual(marker, {"type": "response_item", "payload": {"type": "message", "role": "assistant"}})
+
+    def test_codex_projection_verifies_only_its_registered_checkpoint_scope(self):
+        sessions, _ = self.codex_source()
+        capture = self.capture(codex_sessions=sessions)
+        evidence = capture["evidence"]
+        (self.artifacts / "PLAN.md").write_text(self.plan)
+        task = {"id": TASK, "title": "Verify proof", "state": "active", "acceptance": ["Verify capture."]}
+        assignment = capture["assignment"]
+        checkpoint = {
+            "repository": "team/hos", "revision": self.codex_record["revision"],
+            "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(self.plan.encode()).hexdigest()},
+            "tasks": [task], "pending_decisions": [], "assignments": [assignment], "evidence": [evidence],
+        }
+
+        def verify(snapshot, sequence, project=PROJECT):
+            self.supervisor("handover-save", "--holder", "codex", "--generation", "1",
+                            "--expect-sequence", str(sequence), data=snapshot, project=project)
+            return self.supervisor("handover-context", "--artifact-root", str(self.artifacts),
+                                   project=project)["verification"]["evidence"][evidence["id"]]
+
+        self.supervisor("init", "--holder", "codex")
+        self.assertEqual(verify(checkpoint, 0), {"status": "verified", "session": CODEX_SESSION, "assistant_events": 1})
+        self.git("commit", "-q", "--allow-empty", "-m", "New checkpoint revision")
+        changed_revision = self.git("rev-parse", "HEAD").strip()
+        self.assertEqual(verify(dict(checkpoint, revision=changed_revision), 1), {"status": "stale"})
+        self.assertEqual(verify(dict(checkpoint, assignments=[dict(assignment, name="another-worker")]), 2),
+                         {"status": "conflicting"})
+        different_task = dict(checkpoint, tasks=[dict(task, id="other-task")],
+                              assignments=[dict(assignment, task="other-task")],
+                              evidence=[dict(evidence, task="other-task")])
+        self.assertEqual(verify(different_task, 3), {"status": "conflicting"})
+        self.supervisor("init", "--holder", "codex", project="other-project")
+        self.assertEqual(verify(checkpoint, 0, project="other-project"), {"status": "conflicting"})
+
+        # A generated artifact with a stripped provenance header cannot fall back to raw verification.
+        path = self.artifacts / evidence["path"]
+        legacy_header = json.dumps({"type": "session_meta", "payload": {"id": CODEX_SESSION}}).encode()
+        stripped = legacy_header + b"\n" + path.read_bytes().split(b"\n", 1)[1]
+        path.write_bytes(stripped)
+        changed_digest = dict(evidence, sha256=hashlib.sha256(stripped).hexdigest())
+        self.assertEqual(verify(dict(checkpoint, evidence=[changed_digest]), 4), {"status": "conflicting"})
+
+    def test_codex_refuses_changed_revision_or_native_scope(self):
+        sessions, events = self.codex_source()
+        for fields, reason in (({"task": "other-task"}, "exact logical project and plan task"),
+                               ({"project": "another-project"}, "different logical project"),
+                               ({"revision": "a" * 40}, "revision does not match")):
+            with self.subTest(fields=fields):
+                self.write_record(**{**self.codex_record, **fields})
+                self.assertIn(reason, self.capture(expect=2, codex_sessions=sessions))
+        self.write_record(**self.codex_record)
+        header = events[0]["payload"]
+        for fields in ({"id": "00000000-0000-0000-0000-000000000000"}, {"cwd": str(self.repo)},
+                       {"git": {"commit_hash": "b" * 40}}):
+            with self.subTest(fields=fields):
+                self.write_log([{"type": "session_meta", "payload": {**header, **fields}}, *events[1:]])
+                self.assertIn("does not prove the recorded session", self.capture(expect=2, codex_sessions=sessions))
+        self.write_log([*events, events[0]])
+        self.assertIn("more than one session header", self.capture(expect=2, codex_sessions=sessions))
+        self.write_log([*events, {"type": "turn_context", "payload": {"cwd": str(self.foreign)}}])
+        self.assertIn("different worktree", self.capture(expect=2, codex_sessions=sessions))
+        self.write_log(events)
+        self.log.write_bytes(self.log.read_bytes().rstrip())
+        self.assertIn("complete record boundary", self.capture(expect=2, codex_sessions=sessions))
+
+    def test_codex_refuses_outside_mismatched_and_symlinked_paths(self):
+        sessions, _ = self.codex_source()
+        self.assertIn("explicit absolute sessions root", self.capture(expect=2))
+        self.assertIn("explicit absolute sessions root", self.capture(expect=2, codex_sessions=self.root / "outside"))
+        self.write_record(**self.codex_record, log=str(self.log.parent / "unrelated.jsonl"))
+        self.assertIn("does not match the recorded session", self.capture(expect=2, codex_sessions=sessions))
+        self.write_record(**self.codex_record)
+        day = self.log.parent
+        elsewhere = self.root / "alternate"
+        day.rename(elsewhere)
+        day.symlink_to(elsewhere, target_is_directory=True)
+        self.assertIn("unavailable", self.capture(expect=2, codex_sessions=sessions))
+        day.unlink()
+        elsewhere.rename(day)
+        alternate_file = self.root / "another-rollout"
+        self.log.rename(alternate_file)
+        self.log.symlink_to(alternate_file)
+        self.assertIn("unavailable", self.capture(expect=2, codex_sessions=sessions))
 
     def test_exact_context_crosses_activation_and_approved_handback_with_unusable_memory(self):
         stale_revision = self.git("rev-parse", "HEAD").strip()

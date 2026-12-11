@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export session metadata from the OpenCode log bound to an explicit HOS plan task."""
+"""Export session metadata from an OpenCode or Codex log bound to a HOS plan task."""
 
 import argparse
 import hashlib
@@ -19,15 +19,19 @@ STORE = runpy.run_path(str(HERE / "hos-supervisor"))
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 READ = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
 NATIVE_LOG_LIMIT = 2 * 1024 * 1024
+CODEX_SESSION = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 
 
-def read_at(directory, name, limit):
+def read_at(directory, name, limit, verify_first=None):
     fd = os.open(name, READ, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
             raise ValueError("evidence input must be a bounded regular file")
-        raw = stream.read(limit + 1)
+        first = stream.readline(limit + 1) if verify_first is not None else b""
+        if verify_first is not None:
+            verify_first(first)
+        raw = first + stream.read(limit + 1 - len(first))
         after = os.fstat(stream.fileno())
         if len(raw) > limit or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
                 after.st_size, after.st_mtime_ns, after.st_ctime_ns):
@@ -55,6 +59,36 @@ def native_log(state, name, path):
         return read_at(directory, path.name, NATIVE_LOG_LIMIT)
     finally:
         os.close(directory)
+
+
+def codex_log(root, path, session, worktree, revision):
+    if root is None or not root.is_absolute() or not path.is_relative_to(root):
+        raise ValueError("Codex rollout requires an explicit absolute sessions root")
+    parts = path.relative_to(root).parts
+    rollout = re.compile(r"rollout-([0-9]{4})-([0-9]{2})-([0-9]{2})T"
+                         r"[0-9]{2}-[0-9]{2}-[0-9]{2}-" + re.escape(session) + r"\.jsonl")
+    match = rollout.fullmatch(parts[-1]) if len(parts) == 4 else None
+    if match is None or match.groups() != parts[:3]:
+        raise ValueError("recorded Codex rollout path does not match the recorded session")
+    directory = os.open(root, DIRECTORY)
+    try:
+        for component in parts[:3]:
+            child = os.open(component, DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return read_at(directory, parts[-1], NATIVE_LOG_LIMIT,
+                       lambda first: codex_header(first, session, worktree, revision))
+    finally:
+        os.close(directory)
+
+
+def git_revision(root):
+    clean_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    result = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "HEAD"], capture_output=True,
+                            text=True, env=clean_env, timeout=5)
+    if result.returncode:
+        raise ValueError("assignment Git revision is unavailable")
+    return result.stdout.strip()
 
 
 def put_artifact(root, name, data):
@@ -95,6 +129,35 @@ def matching_metadata(raw, session):
     return metadata
 
 
+def codex_header(first, session, worktree, revision):
+    row = STORE["handover_json"](first)
+    payload = row.get("payload") if isinstance(row, dict) and row.get("type") == "session_meta" else None
+    git = payload.get("git") if isinstance(payload, dict) else None
+    if (not isinstance(payload, dict) or payload.get("id") != session or payload.get("cwd") != str(worktree)
+            or not isinstance(git, dict) or git.get("commit_hash") != revision):
+        raise ValueError("Codex rollout does not prove the recorded session, worktree and Git revision")
+
+
+def codex_metadata(raw, worktree):
+    if not raw.endswith(b"\n"):
+        raise ValueError("Codex rollout does not end at a complete record boundary")
+    count = 0
+    for line in raw.splitlines()[1:]:
+        if not line.strip():
+            continue
+        row = STORE["handover_json"](line)
+        if (not isinstance(row, dict) or not isinstance(row.get("type"), str)
+                or not isinstance(row.get("payload"), dict)):
+            raise ValueError("Codex rollout contains a malformed native event")
+        kind, payload = row.get("type"), row["payload"]
+        if kind == "session_meta":
+            raise ValueError("Codex rollout contains more than one session header")
+        if kind == "turn_context" and payload.get("cwd", str(worktree)) != str(worktree):
+            raise ValueError("Codex rollout contains a turn from a different worktree")
+        count += kind == "response_item" and payload.get("type") == "message" and payload.get("role") == "assistant"
+    return count
+
+
 def export(args):
     STORE["handover_scope"](args.project)
     task = args.task
@@ -120,33 +183,52 @@ def export(args):
     working = record.get("worktree")
     if not isinstance(working, str) or not Path(working).is_absolute():
         raise ValueError("assignment worktree is missing")
-    if identity != PLAN["repository_identity"](Path(working).resolve(strict=True)):
+    worktree = Path(working).resolve(strict=True)
+    if identity != PLAN["repository_identity"](worktree):
         raise ValueError("assignment worktree belongs to another Git project")
+    source = record.get("source", "opencode")
+    if source not in ("opencode", "codex"):
+        raise ValueError("assignment transcript source is unsupported")
     session = record.get("session")
-    if not isinstance(session, str) or not PLAN["SESSION_ID"].fullmatch(session):
-        raise ValueError("assignment has no recorded OpenCode session")
+    pattern = CODEX_SESSION if source == "codex" else PLAN["SESSION_ID"]
+    if not isinstance(session, str) or not pattern.fullmatch(session):
+        raise ValueError(f"assignment has no recorded {'Codex' if source == 'codex' else 'OpenCode'} session")
     path = record.get("log")
     if not isinstance(path, str):
         raise ValueError("assignment has no recorded native log")
-    raw = native_log(state, name, Path(path))
-    metadata = matching_metadata(raw, session)
+    binding = {"project": args.project, "task": task, "assignment": name}
+    if source == "codex":
+        revision = record.get("revision")
+        if stored_project != args.project or record.get("task") != task:
+            raise ValueError("Codex assignment must record the exact logical project and plan task")
+        if not STORE["handover_match"](revision, STORE["HANDOVER_REVISION"]) or git_revision(worktree) != revision:
+            raise ValueError("Codex assignment revision does not match its current worktree")
+        raw = codex_log(args.codex_sessions_root, Path(path), session, worktree, revision)
+        count = codex_metadata(raw, worktree)
+        if git_revision(worktree) != revision:
+            raise ValueError("Codex worktree revision changed during capture")
+        header = {"type": "session_meta", "payload": {"id": session}, "revision": revision, **binding}
+        marker = {"type": "response_item", "payload": {"type": "message", "role": "assistant"}}
+    else:
+        raw = native_log(state, name, Path(path))
+        count = matching_metadata(raw, session)["assistant_events"]
+        header = {"type": "session", "sessionID": session, **binding}
+        marker = {"type": "text", "sessionID": session}
     if record_bytes != assignment_record(state, name) or plan != PLAN["read_bounded"](plan_path, 256 * 1024):
         raise ValueError("plan or assignment changed during capture")
 
-    header = {"type": "session", "sessionID": session, "project": args.project, "task": task,
-              "assignment": name, "source_sha256": hashlib.sha256(raw).hexdigest()}
-    assistant = json.dumps({"type": "text", "sessionID": session}, separators=(",", ":")) + "\n"
-    count = metadata["assistant_events"]
+    header["source_sha256"] = hashlib.sha256(raw).hexdigest()
+    assistant = json.dumps(marker, separators=(",", ":")) + "\n"
     first = json.dumps(header, separators=(",", ":"), sort_keys=True) + "\n"
     if len(first) + count * len(assistant) > STORE["HANDOVER_ARTIFACT_BYTES"]:
         raise ValueError("metadata projection exceeds the handover artifact bound")
     data = (first + assistant * count).encode()
     digest = hashlib.sha256(data).hexdigest()
-    filename = f"opencode-{digest}.jsonl"
+    filename = f"{source}-{digest}.jsonl"
     put_artifact(args.artifact_root, filename, data)
     return {
-        "assignment": {"name": name, "task": task, "source": "opencode", "session": session},
-        "evidence": {"id": f"opencode-{digest[:24]}", "task": task, "kind": "transcript", "source": "opencode",
+        "assignment": {"name": name, "task": task, "source": source, "session": session},
+        "evidence": {"id": f"{source}-{digest[:24]}", "task": task, "kind": "transcript", "source": source,
                      "path": filename, "sha256": digest, "session": session},
         "assistant_events": count,
     }
@@ -159,6 +241,7 @@ def main(argv=None):
     parser.add_argument("--task", required=True, help="stable PLAN.md task ID")
     parser.add_argument("--artifact-root", required=True, type=Path, help="existing handover evidence directory")
     parser.add_argument("--hos-state", type=Path, default=Path.home() / ".local/state/hos")
+    parser.add_argument("--codex-sessions-root", type=Path, help="explicit absolute root of the recorded Codex rollout")
     args = parser.parse_args(argv)
     try:
         result = export(args)

@@ -1403,6 +1403,30 @@ def transcript_metadata(raw, source, expected_session):
     return {"session": expected_session, "assistant_events": count} if sessions == {expected_session} else None
 
 
+def codex_capture_binding(raw, ref, project, checkpoint):
+    """Validate the checkpoint anchors of the metadata projection made by HOS capture."""
+    lines = [line for line in raw.splitlines() if line.strip()]
+    header = handover_json(lines[0])
+    fields = {"project", "task", "assignment", "revision", "source_sha256"}
+    filename = ref["path"].rsplit("/", 1)[-1]
+    generated = re.fullmatch(r"codex-[0-9a-f]{64}\.jsonl", filename) or bool(fields.intersection(header))
+    if not generated:
+        return None
+    expected = {"name": header.get("assignment"), "task": ref["task"], "source": "codex", "session": ref["session"]}
+    if (header.get("type") != "session_meta" or header.get("payload") != {"id": ref["session"]}
+            or header.get("project") != project or header.get("task") != ref["task"]
+            or expected not in checkpoint["assignments"]
+            or not handover_match(header.get("revision"), HANDOVER_REVISION)
+            or not handover_match(header.get("source_sha256"), HANDOVER_DIGEST)):
+        return "conflicting"
+    marker = {"type": "response_item", "payload": {"type": "message", "role": "assistant"}}
+    if any(handover_json(line) != marker for line in lines[1:]):
+        return "conflicting"
+    if header["revision"] != checkpoint["revision"]:
+        return "stale"
+    return None
+
+
 def artifact_check(root, ref, project, checkpoint):
     state, raw = artifact_bytes(root, ref["path"])
     if raw is None:
@@ -1412,7 +1436,13 @@ def artifact_check(root, ref, project, checkpoint):
     try:
         if ref.get("kind") == "transcript":
             metadata = transcript_metadata(raw, ref["source"], ref["session"])
-            return {"status": "verified", **metadata} if metadata is not None else {"status": "conflicting"}
+            if metadata is None:
+                return {"status": "conflicting"}
+            if ref["source"] == "codex":
+                status = codex_capture_binding(raw, ref, project, checkpoint)
+                if status is not None:
+                    return {"status": status}
+            return {"status": "verified", **metadata}
         if ref.get("kind") == "memory":
             payload = handover_json(raw)
             if (not isinstance(payload, dict) or payload.get("project") != project

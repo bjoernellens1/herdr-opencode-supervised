@@ -260,15 +260,16 @@ class RelayTerminalControlTests(unittest.TestCase):
                         if malformed_terminal:
                             self.assertEqual(transfer(path, 1, encoded(0)), 1)
                             self.assertEqual(transfer(path, 1, terminal), 1)
-                            self.assertEqual(server.attempts[-1]["error_code"], "request_handover_unaccepted")
                         else:
                             self.assertEqual(transfer(path, 1, terminal), 0)
                             self.assertEqual(transfer(path, 1, terminal), 1)
-                            self.assertEqual(server.attempts[-1]["error_code"], "request_stage_mismatch")
                             self.assertEqual(json.loads(forwarded[1][1]), {**json.loads(terminal), "tool_choice": "none"})
                     finally:
                         server.shutdown()
                         thread.join()
+                # The relay publishes its audit attempt after sending the reply frame.
+                expected_error = "request_handover_unaccepted" if malformed_terminal else "request_stage_mismatch"
+                self.assertEqual(server.attempts[-1]["error_code"], expected_error)
                 self.assertEqual(forwarded[0], (0, first))
                 self.assertEqual(len(forwarded), 1 if malformed_terminal else 2)
 

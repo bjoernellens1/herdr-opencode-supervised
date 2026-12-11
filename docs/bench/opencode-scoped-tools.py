@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,8 @@ HOLDER = "local-fixture"
 CORE = "c" * 32
 TASK = "Submit this synthetic review checkpoint."
 ACTION = {"action_id": "approve-send", "spawn_action_id": "seed-spawn", "text": TASK}
+CHAT = "/v1/chat/completions"
+WIRE_LIMIT = 512 << 10
 
 
 def overlay(port, rogue):
@@ -131,19 +134,93 @@ def prepare(root):
     return env, project
 
 
+def managed_schemas(env):
+    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/hos-mcp")], input=request,
+                            env=env, capture_output=True, text=True, timeout=10, check=True)
+    rows = json.loads(result.stdout)["result"]["tools"]
+    schemas = {f"{SERVER}_{row['name']}": row["inputSchema"] for row in rows}
+    if len(rows) != len(schemas) or set(schemas) != set(TOOLS) or any(
+            schema.get("type") != "object" or set(schema["properties"]) != set(schema["required"])
+            or any(prop.get("type") not in ("string", "integer") for prop in schema["properties"].values())
+            for schema in schemas.values()):
+        raise ValueError("unexpected managed tool schemas")
+    return schemas
+
+
+def install_fixture_hook(root, port, schemas):
+    """Use the built-in V2 hook only in a disposable OpenCode fixture profile."""
+    plugin = root / "fixture-strict-wire"
+    plugin.mkdir()
+    script = r"""import { Plugin } from "@opencode/plugin";
+
+const schemas = __SCHEMAS__;
+const route = __ROUTE__;
+const canonical = value => {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
+  }
+  return value;
+};
+
+export default Plugin.define({
+  id: "hos.fixture.strict-wire",
+  async setup(ctx) {
+    await ctx.session.hook("http.request", async event => {
+      if (event.kind !== "primary" || event.agent !== "hos-local-supervisor" ||
+          event.request.method !== "POST" || event.request.url !== route) return;
+      const body = await event.request.clone().json();
+      if (body.model !== "hos-qwen4" || body.stream !== true || !Array.isArray(body.tools)) {
+        throw new Error("request outside the scoped strict fixture");
+      }
+      const seen = new Set();
+      for (const spec of body.tools) {
+        const fn = spec.function;
+        if (!fn || !Object.hasOwn(schemas, fn.name)) continue;
+        if (spec.type !== "function" || seen.has(fn.name) ||
+            JSON.stringify(canonical(fn.parameters)) !== JSON.stringify(canonical(schemas[fn.name]))) {
+          throw new Error("managed tool schema differs from the fixture MCP schema");
+        }
+        seen.add(fn.name);
+        fn.strict = true;
+        fn.parameters = { ...fn.parameters, additionalProperties: false };
+      }
+      if (seen.size !== Object.keys(schemas).length) throw new Error("managed tool declarations missing");
+      const headers = new Headers(event.request.headers);
+      headers.delete("content-length");
+      event.request = new Request(event.request, { headers, body: JSON.stringify(body) });
+    }, { providerID: "hos-gpu" });
+  },
+});
+"""
+    (plugin / "index.js").write_text(script.replace("__SCHEMAS__", json.dumps(schemas))
+                                    .replace("__ROUTE__", json.dumps(f"http://127.0.0.1:{port}{CHAT}")))
+    return str(plugin)
+
+
 class FakeProvider(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
-        if self.path != "/v1/chat/completions" or not 1 <= length <= 512 << 10:
+        if self.path != CHAT or not 1 <= length <= WIRE_LIMIT:
             self.send_error(400)
             return
         payload = json.loads(self.rfile.read(length))
         tool_results = [message.get("content") for message in payload["messages"] if message.get("role") == "tool"]
         advertised = [item["function"]["name"] for item in payload.get("tools", []) if "function" in item]
-        self.server.observations.append({"offered": advertised, "tool_results": tool_results})
+        actual = {tool["function"]["name"]: tool["function"] for tool in payload.get("tools", [])
+                  if tool.get("function", {}).get("name") in TOOLS}
+        strict = {name: declaration.get("strict") for name, declaration in actual.items()}
+        self.server.observations.append({"offered": advertised, "tool_results": tool_results, "strict": strict})
+        if getattr(self.server, "strict_schemas", None):
+            if (actual.keys() != self.server.strict_schemas.keys()
+                    or any(actual[name].get("strict") is not True
+                           or actual[name]["parameters"] != {**schema, "additionalProperties": False}
+                           for name, schema in self.server.strict_schemas.items())):
+                return self.send_error(400)
         if len(self.server.observations) == 1:
             name, args = self.server.call
             delta = {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_hos_fixture", "type": "function",
@@ -176,7 +253,7 @@ def provider():
             thread.join()
 
 
-def exercise(binary, root):
+def exercise(binary, root, *, strict_wire_fixture=False):
     env, project = prepare(root)
     version = subprocess.check_output([binary, "--version"], env=env, text=True, timeout=5).strip()
     if not re.fullmatch(r"opencode v2\.\d+\.\d+", version):
@@ -192,10 +269,15 @@ def exercise(binary, root):
     )
     evidence = {}
     with provider() as server:
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay(server.server_port, rogue))
+        config = overlay(server.server_port, rogue)
+        if strict_wire_fixture:
+            server.strict_schemas = managed_schemas(env)
+            config["plugins"] = [install_fixture_hook(root, server.server_port, server.strict_schemas)]
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
         for case, tool, args, overrides, expected in cases:
             server.call, server.observations = (tool, args), []
             command = [binary, "run", "--standalone", "--model", "hos-gpu/worker", "--agent", ROLE, "--format", "json",
+                       "--title", "HOS scoped permission fixture",
                        f"HOS scoped permission fixture {case}."]
             result = subprocess.run(command, cwd=project, env=dict(env, **overrides), capture_output=True,
                                     text=True, timeout=20, check=False)
@@ -219,10 +301,16 @@ def exercise(binary, root):
                 raise RuntimeError(f"{case} did not preserve the one approved native effect")
             evidence[case] = {"returncode": result.returncode, "request_count": len(server.observations),
                               "offered_tools": sorted(names), "outcome": "applied" if case == "approved" else "denied"}
+            observed = [request["strict"] for request in server.observations]
+            evidence[case]["wire_strict"] = observed
+            if strict_wire_fixture and (len(observed) != 2 or any(row != dict.fromkeys(TOOLS, True) for row in observed)):
+                raise RuntimeError(f"{case} did not preserve the scoped strict fixture roundtrip")
     applied = controller(env, "action-status", ACTION["action_id"])
     if applied["state"] != "applied" or applied["reference"] != CORE + ":t2:turn:7":
         raise RuntimeError("approved send did not persist its native receipt")
-    return {"opencode": version, "mcp_actions": TOOLS, "cases": evidence, "approved_native_effects": 1}
+    return {"opencode": version, "mcp_actions": TOOLS, "cases": evidence, "approved_native_effects": 1,
+            **({"strict_mode": "native_opencode_fixture_hook", "strict_wire_tools": sorted(server.strict_schemas)}
+               if strict_wire_fixture else {})}
 
 
 def main(argv=None):
@@ -234,10 +322,14 @@ def main(argv=None):
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opencode", type=Path, required=True)
+    parser.add_argument("--strict-wire-fixture", action="store_true", help="exercise a private provider-scoped OpenCode strict-schema hook")
     options = parser.parse_args(args)
+    if options.strict_wire_fixture and ({name for _, name in socket.if_nameindex()} != {"lo"}
+                                       or any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel"))):
+        parser.error("--strict-wire-fixture requires private loopback and no accelerator nodes")
     binary = str(options.opencode.resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="hos-opencode-scoped-") as temp:
-        print(json.dumps(exercise(binary, Path(temp)), indent=2))
+        print(json.dumps(exercise(binary, Path(temp), strict_wire_fixture=options.strict_wire_fixture), indent=2))
     return 0
 
 

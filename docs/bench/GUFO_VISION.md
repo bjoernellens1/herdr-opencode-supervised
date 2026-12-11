@@ -179,3 +179,41 @@ with a 16 GiB floor. The native slot and queue returned to idle, the managed
 backends unloaded, and the leases released. The original host profile hash
 matched. Wider vision workloads and the production profile selection remain
 open.
+
+### Counted visual recall at 300K–350K
+
+Select `--context 524288 --working-context` for one further Q8/MTP trial with
+one slot. Seed the same dashboard and plot in a fresh OpenCode session with
+only an acknowledgment. The second turn contains no new image and adds
+320,000 synthetic `note` units. Two independent archive values appear near
+the first and third quarters of the archive. The reply must give both earlier
+image facts and both archive values with exact JSON keys and values.
+
+The probe admits generation only when Gufo counts 300,000–350,000 rendered
+tokens. It forwards those same bytes once and requires matching native prompt
+usage and an exact completed OpenCode reply in the same session. The private
+OpenCode configuration keeps the managed 512K compaction settings. The relay
+rejects an extra request or a rewritten history. Completion remains capped at
+2,048 tokens. With the optional 1,024-token reasoning cap the settings match the
+earlier counted visual run.
+
+Use the same [exclusive qualification wrapper](../GPU_PROFILES.md#q8-vision-qualification-profile)
+and verified BF16 projector. Select a private 512K Q8/MTP one-slot profile
+with `HOS_GPU_CACHE_RAM_GIB=0`, `HOS_GPU_CACHE_DISK_GIB=0`, and no dynamic
+RAM reserve. Keep the existing admission and 16 GiB minimum safety floor.
+After the candidate is ready, run inside that wrapper:
+
+```bash
+invocation=$(systemctl --user show --value --property=InvocationID hos-gpu.service)
+timeout --signal=TERM --kill-after=5s 525s python3 -B docs/bench/gufo-vision.py --live \
+  --invocation "$invocation" --context 524288 --slots 1 --speculative mtp \
+  --working-context --reasoning-budget-tokens 1024 --opencode /absolute/path/to/real/opencode \
+  > /private/path/vision-q8-mtp-opencode-high-context.json
+```
+
+Require both exact replies, one native completion per turn, idle slot and
+queue before and after the test, and the same managed invocation throughout.
+The wrapper owns active floor monitoring and shutdown. Retain the result only
+with verified model, port, drop-in and lease cleanup and the original profile
+hash. The offline OpenCode test exercises the same inputs and path with
+scripted token and reply data. Live quality and memory remain to be measured.

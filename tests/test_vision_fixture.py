@@ -71,7 +71,13 @@ class VisionFixture(unittest.TestCase):
                        {"build_info": "gufo 0.41.01"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 bench.validate_props(dict(props, **change), 524288, 2, "/models/q8.gguf")
-        bench.validate_launch([b"--speculative", b"mtp", b"--mmproj", b"/models/mmproj.gguf"], "mtp", "/models/mmproj.gguf")
+        launch = [b"--speculative", b"mtp", b"--mmproj", b"/models/mmproj.gguf"]
+        bench.validate_launch(launch, "mtp", "/models/mmproj.gguf")
+        bench.validate_launch([*launch, b"--cache-ram-bytes", b"off"], "mtp", "/models/mmproj.gguf", caches_disabled=True)
+        for cache in ([], [b"--cache-ram-bytes", b"8589934592"],
+                      [b"--cache-ram-bytes", b"off", b"--cache-disk", b"/cache"]):
+            with self.subTest(cache=cache), self.assertRaisesRegex(ValueError, "disabled RAM and SSD"):
+                bench.validate_launch([*launch, *cache], "mtp", "/models/mmproj.gguf", caches_disabled=True)
         with self.assertRaises(ValueError):
             bench.validate_launch([b"--speculative", b"mtp", b"--mmproj"], "mtp", "/models/mmproj.gguf")
         no_lease = SimpleNamespace(require_exclusive_experiment_fds=lambda: (_ for _ in ()).throw(RuntimeError()))
@@ -233,7 +239,7 @@ class VisionFixture(unittest.TestCase):
         self.assertEqual(relay.evidence["native_requests"], 0)
 
     def test_working_relay_counts_exact_native_body_and_refuses_parity_or_scope_errors(self):
-        seed, recall = bench.WORKING_CASES
+        seed, recall = bench.WORKING_PROFILES[262144]["cases"]
         ack = json.dumps(bench.WORKING_CASES[seed][2])
         payload = bench.request(recall, bench.load_images(), 1)
         payload["messages"] = [bench.request(seed, bench.load_images(), 0)["messages"][0],
@@ -272,12 +278,54 @@ class VisionFixture(unittest.TestCase):
                 upstream.assert_not_called()
                 self.assertEqual(relay.evidence["error"], "request_scope_mismatch")
 
+    def test_high_working_recall_markers_bounds_and_count_parity(self):
+        profile = bench.WORKING_PROFILES[bench.HIGH_CONTEXT]
+        seed, recall = profile["cases"]
+        images = bench.load_images()
+        payload = bench.request(recall, images, 1)
+        prompt = payload["messages"][0]["content"]
+        head, region, tail = prompt.partition("\naudit_region=amber-472\n")
+        middle, batch, end = tail.partition("\narchive_batch=indigo-825\n")
+        self.assertEqual([part.count(" note") for part in (head, middle, end)], [80000, 160000, 80000])
+        self.assertTrue(region and batch and "HOS-VS-27" not in prompt)
+        self.assertEqual(set(bench.WORKING_CASES[recall][2]), {"receipt", "warm_ms", "audit_region", "archive_batch"})
+        payload["messages"][:0] = [bench.request(seed, images, 0)["messages"][0],
+                                  {"role": "assistant", "content": json.dumps(bench.WORKING_CASES[seed][2])}]
+        raw = json.dumps({**payload, "stream": True, "stream_options": {"include_usage": True}}).encode()
+        self.assertGreater(len(raw), bench.WORKING_WIRE_LIMIT)
+        self.assertLess(len(raw), profile["wire_limit"])
+        for count, native, status, error in ((300000, 300000, 200, None), (350000, 350000, 200, None),
+                                              (299999, 300000, 400, "working_context_out_of_range"),
+                                              (350001, 350001, 400, "working_context_out_of_range"),
+                                              (320000, 319999, 502, "working_context_count_mismatch")):
+            count_body = json.dumps({"object": "response.input_tokens", "input_tokens": count}).encode()
+            with self.subTest(count=count, native=native):
+                with patch.object(bench.WIRE, "post", side_effect=[count_body, self.native_stream("stop", prompt=native)]) as upstream, \
+                        bench.vision_relay(18080, payload, count_context=bench.HIGH_CONTEXT) as relay:
+                    self.assertEqual(self.send_chat(relay.server_port, raw)[0], status)
+                self.assertEqual(relay.evidence["error"], error)
+                self.assertEqual(relay.evidence["request_body_bytes"], len(raw))
+                calls = [(bench.WIRE.COUNT_ROUTE, raw, 10)]
+                if status != 400:
+                    calls.append((bench.ROUTE, raw, profile["generation_timeout"]))
+                self.assertEqual([call.args[1:] for call in upstream.call_args_list], calls)
+
+        with redirect_stdout(io.StringIO()) as out, patch.object(bench, "load_hos") as runtime:
+            self.assertEqual(bench.main(["--working-context", "--context", "524288", "--speculative", "mtp"]), 0)
+        runtime.assert_not_called()
+        self.assertEqual(json.loads(out.getvalue())["count_target_tokens"], [300000, 350000])
+
     @unittest.skipUnless(os.environ.get("HOS_TEST_OPENCODE"), "set HOS_TEST_OPENCODE to a local OpenCode V2 executable")
     def test_working_context_with_real_opencode_and_scripted_provider(self):
+        for context, counted in ((262144, 101327), (bench.HIGH_CONTEXT, 321658)):
+            with self.subTest(context=context):
+                self.check_working_context(context, counted)
+
+    def check_working_context(self, context, counted):
         seen = []
-        args = SimpleNamespace(working_context=True, context=262144, slots=1, speculative="mtp",
+        args = SimpleNamespace(working_context=True, context=context, slots=1, speculative="mtp",
                                invocation="f" * 32, reasoning_budget_tokens=1024)
-        names = tuple(bench.WORKING_CASES)
+        names = bench.WORKING_PROFILES[context]["cases"]
         runtime = bench.load_hos()
         runtime.mem_available_gib = lambda: 60
         runtime.gufo_service_epoch = lambda: ("active", args.invocation)
@@ -291,11 +339,11 @@ class VisionFixture(unittest.TestCase):
                 is_seed = len(seen) == 1
                 if self.path == bench.WIRE.COUNT_ROUTE:
                     content_type = "application/json"
-                    body = b'{"object":"response.input_tokens","input_tokens":101327}'
+                    body = json.dumps({"object": "response.input_tokens", "input_tokens": counted}).encode()
                 else:
                     content_type = "text/event-stream"
                     answer = json.dumps(bench.WORKING_CASES[names[0 if is_seed else 1]][2])
-                    body = VisionFixture.native_stream("stop", prompt=1196 if is_seed else 101327, answer=answer)
+                    body = VisionFixture.native_stream("stop", prompt=1196 if is_seed else counted, answer=answer)
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
@@ -309,7 +357,8 @@ class VisionFixture(unittest.TestCase):
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
             worker.start()
             try:
-                session = bench.OpenCodeSession(Path(os.environ["HOS_TEST_OPENCODE"]), Path(state), server.server_port, 262144)
+                session = bench.OpenCodeSession(Path(os.environ["HOS_TEST_OPENCODE"]), Path(state), server.server_port,
+                                                context, working_context=True)
                 result = bench.run(runtime, args, bench.load_images(), 16, session)
             finally:
                 server.shutdown()
@@ -318,8 +367,9 @@ class VisionFixture(unittest.TestCase):
         self.assertEqual([path for path, _ in seen], [bench.ROUTE, bench.WIRE.COUNT_ROUTE, bench.ROUTE])
         self.assertEqual(seen[1][1], seen[2][1])
         self.assertEqual(result["initial_slots"], result["final_slots"])
+        self.assertEqual(result["results"][-1]["native_chat"]["prompt_tokens"], counted)
         self.assertEqual([(row["earned"], row["history_messages"], row["new_images"]) for row in result["results"]],
-                         [(1, 0, 2), (3, 2, 0)])
+                         [(1, 0, 2), (len(bench.WORKING_CASES[names[-1]][2]), 2, 0)])
 
     @staticmethod
     def native_stream(finish, *, done=True, prompt=100, completion=10, usage=True, answer="{}"):

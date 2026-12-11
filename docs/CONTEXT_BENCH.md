@@ -131,3 +131,19 @@ On future `constraints` or `decisions` mismatches the receipt records the field
 shape. For arrays it includes the entry count and up to eight one-based indices
 of known values, using zero for unknown entries. This leaves answer text out of
 the receipt. Exact parsed equality remains the acceptance gate.
+
+### Explicit checkpoint ordering control
+
+The two-cycle diagnostic can also run with `--ordered-checkpoint`. The user turns
+give each constraint and decision an ordinal label and ask OpenCode to preserve
+the label alongside the original value. The recall prompt asks for the values
+in that order without supplying them. The fixture checks the label-value pairs
+in both the exported checkpoint and the provider's recall request. It still
+requires two native compactions, the measured occupancy, checkpoint-only
+recall and exact JSON equality. The default fixture keeps its original prompts.
+
+Use the same reserved 512K one-slot MTP profile and add `--ordered-checkpoint` to
+the sustained run. A label failure identifies a checkpoint representation loss.
+If labels survive but the answer differs, the field diagnostics show which
+values the model rendered. A pass qualifies this explicit-order variant.
+The offline native fixture proves the gates with scripted responses.

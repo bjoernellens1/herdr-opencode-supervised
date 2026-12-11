@@ -82,8 +82,8 @@ reported 2,996 each, and a second loopback client sharing the prefix reported
 2,048. All four body-free gateway receipts matched native Gufo exactly. The
 same gateway and GPU invocations served the batch, both managed backends
 unloaded and the original Q4/MTP profile was restored. The client addresses
-identify the requests at the gateway. Gufo receives the gateway connection,
-so this result does not establish per-client isolation or attribution upstream.
+identify the requests at the gateway. Gufo receives the gateway connection.
+Per-client isolation and attribution upstream remain separate checks.
 
 ## Fixed RAM cap versus dynamic reserve
 

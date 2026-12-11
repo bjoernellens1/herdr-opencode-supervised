@@ -104,6 +104,29 @@ objects can be added to the approved checkpoint. Save it with `handover-save` an
 artifact directory for `handover-context`, which verifies the exported file's digest and
 session metadata. The capture leaves owner and checkpoint state to the fenced save.
 
+### Capture metadata from a registered Codex rollout
+
+For a Codex assignment, use a trusted HOS assignment record containing `name`,
+`source: codex`, `project`, `task`, `worktree`, `session`, `revision` and `log`.
+Register the exact native rollout path under the selected account's absolute
+sessions root. The helper opens only the registered session. Its output uses
+the same assignment and evidence fields as the OpenCode capture.
+
+```sh
+scripts/hos-handover-capture --project team-hos --repo /path/to/hos-plan-worktree \
+  --task approved-task-id --artifact-root /path/to/approved-evidence \
+  --codex-sessions-root /absolute/path/to/selected-account/sessions
+```
+
+It verifies the session header, exact worktree and Git revision before reading
+the recorded rollout body. The artifact includes assistant event markers and
+the source hash. The checkpoint verifier checks the project, task, assignment
+and session and reports a different Git revision as stale. Installed Codex
+0.177.1 produced a native fixture rollout over stdio without a model turn. The
+supervisor verified its artifact at the captured revision and reported it stale
+after the checkpoint advanced. Automatic session registration and live cloud
+handback remain separate checks.
+
 ### Verify evidence across managed handover
 
 ```sh

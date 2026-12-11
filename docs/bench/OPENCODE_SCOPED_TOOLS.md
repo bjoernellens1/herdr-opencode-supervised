@@ -51,5 +51,18 @@ Observed on OpenCode v2.5.1 with executable SHA-256
 The six cases each reached the fake provider, and only the approved send produced
 a native receipt in the disposable HOS database.
 
+Run the same command with `--strict-wire-fixture` to enable the private
+OpenCode HTTP hook. The hook matches the primary `hos-gpu` request from the
+local supervisor to the exact loopback Chat URL. It verifies all four tool
+parameter schemas against the private MCP adapter and enables closed, strict
+arguments for those declarations. [OpenCode native HTTP hook](https://opencode.ai/docs/build/plugins/server#native-http)
+
+The paired runs each produced 12 requests over six cases. The default wire
+sent `strict: false` for each managed tool. The hook sent `strict: true` and
+`additionalProperties: false` with the original properties and required
+fields. Each arm applied one approved fixture action and upheld five denial
+cases. Live Gufo constrained decoding and trusted plugin installation remain
+separate production qualification steps.
+
 The [OpenCode MCP permission documentation](https://opencode.ai/docs/mcp-servers/#permissions)
 describes direct tool action names and Code Mode configuration.

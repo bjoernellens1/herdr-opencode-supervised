@@ -98,7 +98,7 @@ class ManagedQ4SharingProbeTest(unittest.TestCase):
             profile = home / ".config/hos/host.env"
             profile.parent.mkdir(parents=True)
             profile.write_text("synthetic\n")
-            gpu = "Environment=\nEnvironmentFiles=\nPassEnvironment=\nUnsetEnvironment=\n"
+            gpu = "Environment=\nPassEnvironment=\nUnsetEnvironment=\n"
             gateway = f"EnvironmentFiles={profile} (ignore_errors=yes)\n"
 
             def ctl(command, unit=None, *options):

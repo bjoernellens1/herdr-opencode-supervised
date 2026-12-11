@@ -151,9 +151,9 @@ def profile_contract(requested, gateway_env, gateway_unit, gpu_unit, manager_env
     default = home / ".config/hos/host.env"
     override = gateway_env.get("HOS_HOST_ENV") or None
     chosen = Path(override) if override else default
-    require(chosen.is_absolute() and "Environment" in gpu_unit
+    require(chosen.is_absolute() and "Environment" in gpu_unit and not gpu_unit.get("EnvironmentFiles")
             and all(key in gpu_unit and not gpu_unit[key]
-                    for key in ("EnvironmentFiles", "PassEnvironment", "UnsetEnvironment")),
+                    for key in ("PassEnvironment", "UnsetEnvironment")),
             "GPU unit has an unverified profile or environment overlay")
     gpu_env = environment(shlex.split(gpu_unit["Environment"]))
     require(gpu_env.get("HOME", str(home)) == str(home) and manager_env.get("HOME", str(home)) == str(home)

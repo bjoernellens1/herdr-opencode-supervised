@@ -85,6 +85,20 @@ exhaustion from a retired holder and allows the original observer to recover
 only the matching current episode. This ties evidence to the HOS holder
 selected at launch. Account authentication remains the Claude client's responsibility.
 
+The bundled overlay passed this private interactive fixture with Claude Code
+2.1.345 and a scripted loopback provider.
+
+```bash
+python3 -B tests/fixtures/private_claude_handover.py \
+  --claude /absolute/path/to/claude --quota-transition
+```
+
+A scripted HTTP 429 emitted the native `StopFailure` rate-limit event. The
+next successful turn emitted `Stop` in the same pinned session and cleared
+the exact recorded exhaustion. A separate headless `-p` check with the same
+class of scripted error exited without emitting `StopFailure`. This receipt
+qualifies the interactive launch path.
+
 The overlay observes the native [Claude Code hook events](https://code.claude.com/docs/en/hooks).
 `StopFailure` records quota exhaustion for the documented rate-limit and billing errors, and
 records other recognized failure types as API errors. HOS discards provider error bodies and

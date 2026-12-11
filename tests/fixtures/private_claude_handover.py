@@ -3,17 +3,26 @@
 
 import argparse
 import contextlib
+import errno
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
 import os
 from pathlib import Path
+import pty
+import re
+import select
 import shutil
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
+import time
 import uuid
 
 
@@ -68,11 +77,155 @@ class FixtureMessages(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def probe(outside_netns):
+def require_private_runtime(outside_netns):
     require(outside_netns != os.readlink("/proc/self/ns/net")
             and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
             "Claude fixture requires private loopback and no accelerator nodes")
+
+
+class FixtureQuotaMessages(FixtureMessages):
+    def do_POST(self):
+        if self.headers.get("x-api-key") != "synthetic-private-fixture-key":
+            return self.send_error(403)
+        if not self.server.reject:
+            return super().do_POST()
+        size = int(self.headers.get("Content-Length", 0))
+        if self.path.split("?", 1)[0] != "/v1/messages" or not 1 <= size <= 512 * 1024:
+            return self.send_error(400)
+        self.rfile.read(size)
+        self.server.requests += 1
+        data = b'{"type":"error","error":{"type":"rate_limit_error","message":"synthetic private rate limit"}}'
+        self.send_response(429)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Retry-After", "0")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def await_terminal(fd, *markers, settle=0):
+    started = time.monotonic()
+    deadline = started + 6
+    ready = False
+    screen = bytearray()
+    while (remaining := deadline - time.monotonic()) > 0 and select.select([fd], [], [], remaining)[0]:
+        try:
+            chunk = os.read(fd, 16384)
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+            break
+        if not chunk:
+            break
+        if b"\x1b[6n" in chunk:
+            os.write(fd, b"\x1b[1;1R")
+        if b"\x1b[?u" in chunk:
+            os.write(fd, b"\x1b[?0u")
+        screen += chunk
+        require(len(screen) <= 256 * 1024, "private Claude terminal exceeded the fixture output bound")
+        clean = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", screen)
+        compact = b"".join(clean.split())
+        if all(b"".join(mark.encode().split()) in compact for mark in markers):
+            ready = True
+            deadline = started + settle
+    if ready:
+        return
+    raise RuntimeError(f"private Claude terminal did not show {markers!r}")
+
+
+def probe_quota(outside_netns):
+    require_private_runtime(outside_netns)
+    root = Path("/scratch")
+    require(Path.home() == root / "fixture-home", "quota fixture requires a disposable Claude profile")
+    Path.home().mkdir()
+    (Path.home() / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True, "theme": "dark"}))
+    cwd = root / "quota-checkout"
+    cwd.mkdir()
+    session = str(uuid.uuid4())
+    holder = "claude:private-fixture"
+    env = {**os.environ, "PATH": "/hos/scripts:/usr/bin:/bin", "TERM": "xterm-256color",
+           "HOS_SUPERVISOR_STATE_DIR": str(root / "quota-state"), "HOS_SUPERVISOR_PROJECT": "native-claude-quota",
+           "HOS_SUPERVISOR_ID": holder, "HOS_SUPERVISOR_GEN": "1",
+           "ANTHROPIC_API_KEY": "synthetic-private-fixture-key", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+           "CLAUDE_CODE_MAX_RETRIES": "0", "API_TIMEOUT_MS": "5000"}
+
+    def supervisor(*args):
+        output = subprocess.check_output((sys.executable, "-I", "-B", str(SCRIPTS / "hos-supervisor"), *args),
+                                         cwd=cwd, env=env, text=True, timeout=5)
+        return json.loads(output)
+
+    def await_quota(fd, status):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            row = supervisor("quota-status", "--source", "claude", "--include-signal")
+            if row.get("status") == status:
+                return row
+            if select.select([fd], [], [], .1)[0]:
+                os.read(fd, 16384)
+        raise RuntimeError(f"native quota hook did not record {status!r}")
+
+    version = subprocess.check_output(("/claude", "--version"), cwd=cwd, env=env, text=True, timeout=5).strip()
+    require(version.startswith("2.1.345 "), "expected installed Claude Code 2.1.345")
+    supervisor("init", "--holder", holder)
+    overlay = SCRIPTS.parent / "claude" / "quota-hooks.json"
+    hooks = json.loads(overlay.read_text())["hooks"]
+    require(all(hooks[event][0]["hooks"][0]["command"] == "hos-quota-hook claude --pinned"
+                for event in ("StopFailure", "Stop")), "fixture needs the bundled pinned quota overlay")
+
+    with contextlib.ExitStack() as stack:
+        server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), FixtureQuotaMessages))
+        server.reject, server.requests = True, 0
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 2)
+        stack.callback(server.shutdown)
+        env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{server.server_port}"
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(cwd)
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+            os.execve("/claude", ("/claude", "--model", MODEL, "--tools", "", "--strict-mcp-config",
+                      "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "user", "--settings", str(overlay),
+                      "--session-id", session), env)
+        try:
+            await_terminal(fd, str(cwd), "Yes,Itrustthisfolder", "entertoconfirm", settle=1)
+            os.write(fd, b"\x1b[B\r")
+            await_terminal(fd, "private-fixture-key", "DoyouwanttousethisAPIkey?", "entertoconfirm", settle=1)
+            os.write(fd, b"\x1b[A\r")
+            await_terminal(fd, "Claude Code", "/effort")
+            os.write(fd, USER_TEXT.encode())
+            time.sleep(.25)  # submit separately from the terminal paste
+            os.write(fd, b"\r")
+            await_terminal(fd, "Request rejected (429)", "Resend your message to try again")
+            exhausted = await_quota(fd, "exhausted")
+            rejected_requests = server.requests
+            require(exhausted.get("status") == "exhausted"
+                    and exhausted.get("owner_pin") == {"holder": holder, "generation": 1}
+                    and 1 <= rejected_requests <= 8
+                    and exhausted.get("detail") == {"error": "rate_limit", "session_id": session},
+                    "native StopFailure did not record the exact pinned session")
+            server.reject = False
+            os.write(fd, USER_TEXT.encode())
+            time.sleep(.25)
+            os.write(fd, b"\r")
+            recovered = await_quota(fd, "ok")
+            events = [json.loads(row["detail"]) for row in supervisor("journal") if row["event"] == "signal"]
+            require(len(events) == 2 and events[-1]["exhausted_id"] == exhausted["signal_id"]
+                    and recovered.get("detail") == {"session_id": session}
+                    and 1 <= server.requests - rejected_requests <= 8,
+                    "native recovery did not link the one exhausted episode")
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            os.close(fd)
+    return {"claude": version, "native_stop_failure": "rate_limit", "native_stop_recovery": True,
+            "same_pinned_session": True, "linked_exhaustion": True, "loopback_requests": server.requests}
+
+
+def probe(outside_netns):
+    require_private_runtime(outside_netns)
     root = Path("/scratch")
     home = Path.home()
     home.mkdir()
@@ -167,12 +320,14 @@ def probe(outside_netns):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--claude", required=True, type=Path)
+    parser.add_argument("--quota-transition", action="store_true", help="exercise the bundled Claude quota hooks")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.claude.is_absolute():
         parser.error("use an absolute local Claude Code 2.1.345 binary path")
     if args.outside_netns:
-        print(json.dumps(probe(args.outside_netns), indent=2))
+        run = probe_quota if args.quota_transition else probe
+        print(json.dumps(run(args.outside_netns), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap:
@@ -188,6 +343,8 @@ def main():
                 "--setenv", "LANG", "C.UTF-8", "--setenv", "PATH", "/usr/bin:/bin", "--chdir", "/scratch",
                 "--", "/usr/bin/python3", "-B", f"/hos/tests/fixtures/{Path(__file__).name}", "--claude", "/claude",
                 "--outside-netns", os.readlink("/proc/self/ns/net")]
+        if args.quota_transition:
+            argv.append("--quota-transition")
         return subprocess.run(argv, timeout=55).returncode
 
 

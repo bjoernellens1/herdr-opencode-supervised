@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise M1 through real Claude, Memex, HOS and Codex with scripted inference."""
+"""Exercise M1–M3 across native harnesses, Memex and HOS with scripted inference."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -25,6 +27,16 @@ SCRIPTS = ROOT / "scripts"
 ALPHA, BETA = "ALPHA-CONTEXT-72", "BETA-PRIVATE-FIXTURE-96"
 CLAUDE_PROMPT = "Read policy.txt and record its current batch limit and marker as an approved HOS policy decision."
 CODEX_PROMPT = "Recall the previously approved HOS policy decision with its original source. Read the HOS inbox."
+M2_DECISION = "HOS policy decision: require a provenance hash before deployment; marker=ALPHA-APPROVAL-M2."
+M2_PROMPT = f"Record this approved decision without making changes. {M2_DECISION}"
+OPENCODE_PROMPT = "Read the approved HOS inbox and report the decision and original evidence source."
+OPENCODE_TOOL = "hos_hos_inbox"
+M3_MARKER = "ALPHA-OBSERVER-M3"
+M3_OBSERVATION = f"HOS policy observation: deferred observer retained the report; marker={M3_MARKER}."
+M3_SOURCE_PROMPT = "Read observer.txt and record its current HOS policy observation without making changes."
+M3_RECALL_PROMPT = "Read the HOS inbox and recover the prior observation with the exact source."
+CLAUDE_INBOX = "mcp__hos__hos_inbox"
+CLAUDE_HOLDER = "claude:memory-fixture"
 TOOL_CALL = "fixture_cross_harness_read"
 
 
@@ -59,9 +71,15 @@ class Provider(BaseHTTPRequestHandler):
                 events = self.claude(payload)
             elif self.path == "/v1/responses":
                 events = self.codex(payload)
+            elif self.path == "/v1/chat/completions":
+                events = self.opencode(payload)
             else:
                 raise RuntimeError("unexpected private provider endpoint")
-            data = "".join(f"event: {row['type']}\ndata: {json.dumps(row)}\n\n" for row in events).encode()
+            data = "".join((f"event: {row['type']}\n" if "type" in row else "")
+                           + f"data: {json.dumps(row)}\n\n" for row in events)
+            if self.path == "/v1/chat/completions":
+                data += "data: [DONE]\n\n"
+            data = data.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(data)))
@@ -74,23 +92,33 @@ class Provider(BaseHTTPRequestHandler):
     def claude(self, payload):
         case = self.server.case
         messages = payload["messages"]
+        recall = case is not None and case.get("recall")
+        tool = CLAUDE_INBOX if recall else "Read"
+        prompt = M3_RECALL_PROMPT if recall else CLAUDE_PROMPT
         require(case is not None and payload["model"] == CLAUDE_MODEL and payload.get("stream") is True
                 and self.headers.get("x-api-key") == "fixture-claude-only"
-                and CLAUDE_PROMPT in json.dumps(messages), "unexpected Claude request")
+                and prompt in json.dumps(messages), "unexpected Claude request")
         step = case["requests"]
         require(step in (0, 1), "duplicate Claude request")
         if step == 0:
-            require({tool["name"] for tool in payload["tools"]} == {"Read"}, "Claude must only see native Read")
-            block = {"type": "tool_use", "id": TOOL_CALL, "name": "Read", "input": {}}
-            delta = {"type": "input_json_delta", "partial_json": json.dumps({"file_path": str(case["policy"])})}
+            require({row["name"] for row in payload["tools"]} == {tool}, "Claude advertised an unexpected tool")
+            if recall:
+                require(M3_MARKER not in json.dumps(messages), "Claude knew the observation before the inbox lookup")
+            arguments = {"unacked": True} if recall else {"file_path": str(case["policy"])}
+            block = {"type": "tool_use", "id": TOOL_CALL, "name": tool, "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": json.dumps(arguments)}
             reason = "tool_use"
         else:
             results = [part for row in messages if isinstance(row["content"], list)
                        for part in row["content"] if part.get("type") == "tool_result" and part.get("tool_use_id") == TOOL_CALL]
-            require(len(results) == 1 and not results[0].get("is_error"), "Claude did not read the native policy")
+            require(len(results) == 1 and not results[0].get("is_error"), "Claude did not receive the exact native tool result")
             raw = results[0]["content"]
-            contents = raw if isinstance(raw, str) else "\n".join(block["text"] for block in raw if block.get("type") == "text")
-            case["decision"] = decision(*policy_values(contents))
+            parts = [raw] if isinstance(raw, str) else [block["text"] for block in raw if block.get("type") == "text"]
+            if recall:
+                inbox, = [item for item in parts if item.lstrip().startswith("[")]
+                case["decision"] = self.recall(json.loads(inbox))
+            else:
+                case["decision"] = decision(*policy_values("\n".join(parts)))
             block = {"type": "text", "text": ""}
             delta = {"type": "text_delta", "text": case["decision"]}
             reason = "end_turn"
@@ -112,8 +140,12 @@ class Provider(BaseHTTPRequestHandler):
         require(self.server.case is None and index in (0, 1) and "Authorization" not in self.headers
                 and payload["model"] == CODEX_MODEL, "unexpected Codex request")
         wire = json.dumps(payload["input"])
-        require(CODEX_PROMPT in wire and BETA not in wire and CLAUDE_PROMPT not in wire, "Codex input scope differs")
-        if index == 0:
+        if not self.server.codex_seed:
+            require(CODEX_PROMPT in wire and BETA not in wire and CLAUDE_PROMPT not in wire, "Codex input scope differs")
+        if self.server.codex_seed:
+            require(index == 0 and M2_PROMPT in wire, "Codex did not receive the new M2 decision")
+            item = codex_message(M2_DECISION)
+        elif index == 0:
             require(ALPHA not in wire, "Codex knew the decision before accessing HOS")
             namespace, = [tool for tool in payload["tools"] if tool.get("name") == "mcp__hos"]
             tools = [item["name"] for item in namespace["tools"]]
@@ -128,13 +160,7 @@ class Provider(BaseHTTPRequestHandler):
             inbox = json.loads(text)
             if isinstance(inbox, dict):
                 inbox = json.loads(inbox["content"][0]["text"])
-            report, = inbox
-            received = json.loads(report["body"])
-            require(report["project"] == "alpha" and received == self.server.approved,
-                    "Codex did not receive the exact approved evidence from HOS")
-            self.server.recalled = received
-            item = {"id": "msg_memory_codex", "type": "message", "role": "assistant", "status": "completed",
-                    "content": [{"type": "output_text", "text": json.dumps(received, sort_keys=True), "annotations": []}]}
+            item = codex_message(self.recall(inbox))
         self.server.codex_requests += 1
         result = {"id": f"resp_memory_{index}", "object": "response", "created_at": 0, "status": "completed",
                   "model": CODEX_MODEL, "output": [item], "usage": {"input_tokens": 50, "output_tokens": 10,
@@ -146,12 +172,62 @@ class Provider(BaseHTTPRequestHandler):
             {"type": "response.completed", "response": result},
         ]
 
+    def recall(self, inbox):
+        report, = inbox
+        received = json.loads(report["body"])
+        require(report["project"] == "alpha" and received == self.server.approved,
+                "reader did not receive the exact approved evidence from HOS")
+        self.server.recalled = received
+        return json.dumps(received, sort_keys=True)
+
+    def opencode(self, payload):
+        index = self.server.opencode_requests
+        messages = payload["messages"]
+        wire = json.dumps(messages)
+        seed = self.server.opencode_source
+        prompt, tool = (M3_SOURCE_PROMPT, "read") if seed is not None else (OPENCODE_PROMPT, OPENCODE_TOOL)
+        require(index in (0, 1) and payload["model"] == "hos-qwen4"
+                and self.headers.get("Authorization") == "Bearer fixture-opencode-only"
+                and prompt in wire and M2_PROMPT not in wire, "unexpected OpenCode request")
+        if index == 0:
+            offered = {row["function"]["name"]: row["function"] for row in payload["tools"]}
+            require("ALPHA-APPROVAL-M2" not in wire and M3_MARKER not in wire and set(offered) == {tool},
+                    "OpenCode knew the decision early or exposed an unexpected tool")
+            arguments = {"unacked": True}
+            if seed is not None:
+                key, = set(offered[tool]["parameters"]["properties"]).intersection({"path", "filePath", "file_path"})
+                arguments = {key: str(seed)}
+            delta = {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_memory_opencode", "type": "function",
+                     "function": {"name": tool, "arguments": json.dumps(arguments)}}]}
+            finish = "tool_calls"
+        else:
+            output, = [item["content"] for item in messages if item.get("role") == "tool"
+                       and item.get("tool_call_id") == "call_memory_opencode"]
+            if seed is not None:
+                observation = re.search(re.escape(M3_OBSERVATION), output)
+                require(observation is not None, "OpenCode did not read the exact native observation")
+                text = observation[0]
+            else:
+                text = self.recall(json.loads(output))
+            delta, finish = {"role": "assistant", "content": text}, "stop"
+        self.server.opencode_requests += 1
+        return [{"id": "chatcmpl-memory", "object": "chat.completion.chunk", "created": 1, "model": payload["model"],
+                 "choices": [{"index": 0, "delta": choice, "finish_reason": reason}]}
+                for choice, reason in ((delta, None), ({}, finish))]
+
+
+def codex_message(text):
+    return {"id": "msg_memory_codex", "type": "message", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]}
+
 
 @contextmanager
 def private_provider():
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
         provider.case = provider.error = provider.approved = provider.recalled = None
-        provider.codex_requests = 0
+        provider.codex_seed = False
+        provider.opencode_source = None
+        provider.codex_requests = provider.opencode_requests = 0
         thread = Thread(target=provider.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
         thread.start()
         try:
@@ -161,37 +237,60 @@ def private_provider():
             thread.join(2)
 
 
-def capture_claude(provider, endpoint, checkout):
+def launch_claude(provider, endpoint, checkout, *, recall=False):
     session = str(uuid.uuid4())
     policy = checkout / "policy.txt"
-    provider.case = {"policy": policy, "requests": 0}
+    provider.case = {"policy": policy, "requests": 0, "recall": recall}
     env = {**os.environ, "ANTHROPIC_BASE_URL": endpoint, "ANTHROPIC_API_KEY": "fixture-claude-only",
            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CODE_MAX_RETRIES": "0", "API_TIMEOUT_MS": "5000"}
-    output = run("/claude", "-p", "--model", CLAUDE_MODEL, "--session-id", session, "--output-format", "json",
-                 "--tools", "Read", "--allowedTools", "Read", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-                 "--setting-sources", "user", CLAUDE_PROMPT, cwd=checkout, env=env)
+    servers = {}
+    prompt, allowed = CLAUDE_PROMPT, ("--tools", "Read", "--allowedTools", "Read")
+    if recall:
+        servers = {"hos": {"command": sys.executable, "args": ["-I", "-B", str(SCRIPTS / "hos-mcp")],
+                           "env": {"HOS_SUPERVISOR_STATE_DIR": "/scratch/supervisor", "HOS_SUPERVISOR_PROJECT": "alpha",
+                                   "HOS_SUPERVISOR_ID": CLAUDE_HOLDER, "HOS_SUPERVISOR_GEN": "1"}}}
+        excluded = ("hos_handover", "hos_ack", "hos_spawn", "hos_send", "hos_cancel", "hos_claim")
+        allowed = ("--tools", "", "--allowedTools", CLAUDE_INBOX, "--disallowedTools",
+                   ",".join(f"mcp__hos__{name}" for name in excluded))
+        prompt = M3_RECALL_PROMPT
+    output = run("/claude", "-p", "--model", CLAUDE_MODEL, "--session-id", session, "--output-format", "json", *allowed,
+                 "--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": servers}), "--setting-sources", "user",
+                 prompt, cwd=checkout, env=env)
     result = json.loads(output)
     captured = provider.case
     provider.case = None
     require(provider.error is None and captured["requests"] == 2 and result["session_id"] == session
             and result["result"] == captured["decision"], f"Claude native decision failed: {provider.error}")
     path, = (Path.home() / ".claude/projects").glob(f"*/{session}.jsonl")
-    return {"session": session, "path": path, "decision": result["result"], "requests": captured["requests"]}
+    return {"session": session, "path": path, "decision": result["result"], "requests": captured["requests"], "source": "claude"}
 
 
-def retrieve_memex(home, projects, linked):
+def index_memex(home, source, database=None):
     home.mkdir()
     (home / "config.toml").write_text('embeddings = false\nindex_freshness = "none"\n')
-    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(Path.home() / ".claude")}
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(Path.home() / ".claude"), "CODEX_HOME": str(home.parent / "codex")}
+    if database is not None:
+        env["OPENCODE_DATA_DIR"] = str(database.parent)
 
     def query(*args):
         return run("/memex", *args, "--root", str(home), "--non-interactive", "--no-update-check", env=env)
 
-    def search(checkout):
-        return rows(query("search", "HOS policy decision", "--cwd", str(checkout), "--machine", "local",
-                          "--mode", "lexical", "--fields", "role,source,source_path,session_id,record_id,text", "--format", "jsonl"))
+    query("index", "--only-source", source, "--no-embeddings")
+    return query
 
-    query("index", "--only-source", "claude", "--no-embeddings")
+
+def search_memex(query, checkout, phrase):
+    return rows(query("search", phrase, "--cwd", str(checkout), "--machine", "local", "--mode", "lexical",
+                      "--fields", "role,source,source_path,session_id,record_id,text", "--format", "jsonl"))
+
+
+def retrieve_memex(home, projects, linked):
+    source = projects[0][2]["source"]
+    query = index_memex(home, source)
+
+    def search(checkout):
+        return search_memex(query, checkout, "HOS policy decision")
+
     evidence = {}
     for project, checkout, native in projects:
         records = search(checkout)
@@ -200,7 +299,7 @@ def retrieve_memex(home, projects, linked):
         require(len(expected) == 1 and {hit["session_id"] for hit in records} == {native["session"]},
                 f"Memex did not scope the exact result to one {project} session")
         hit = expected[0]
-        require(hit["source"] == "claude" and hit["source_path"] == str(native["path"]) and hit["record_id"],
+        require(hit["source"] == source and hit["source_path"] == str(native["path"]) and hit["record_id"],
                 "Memex result lacks exact native provenance")
         page = rows(query("session", native["session"], "--source-path", hit["source_path"], "--limit", "20", "--format", "jsonl"))
         require(any(row.get("record_id") == hit["record_id"] and row.get("record", {}).get("text") == hit["text"]
@@ -211,7 +310,7 @@ def retrieve_memex(home, projects, linked):
     return evidence, len(search(linked))
 
 
-def recall_codex(root, endpoint, checkout):
+def launch_codex(root, endpoint, checkout, *, recall):
     profile = root / "codex"
     profile.mkdir()
     home = profile / "config.toml"
@@ -228,6 +327,7 @@ base_url = "{endpoint}/v1"
 wire_api = "responses"
 request_max_retries = 0
 stream_max_retries = 0
+''' + ('''
 [mcp_servers.hos]
 command = "/usr/bin/python3"
 args = ["-I", "-B", "/hos/scripts/hos-mcp"]
@@ -240,20 +340,156 @@ HOS_SUPERVISOR_ID = "codex:memory-fixture"
 HOS_SUPERVISOR_GEN = "1"
 [mcp_servers.hos.tools.hos_inbox]
 approval_mode = "approve"
-''')
-    return rows(run("/codex", "exec", "--json", CODEX_PROMPT, cwd=checkout,
+''' if recall else ""))
+    prompt = CODEX_PROMPT if recall else M2_PROMPT
+    return rows(run("/codex", "exec", "--json", prompt, cwd=checkout,
                     env={**os.environ, "CODEX_HOME": str(profile)}, data=""))
 
 
-def probe(outside_netns):
+def codex_session_result(events):
+    session, = [row["thread_id"] for row in events if row["type"] == "thread.started"]
+    completed = [row["item"] for row in events if row["type"] == "item.completed"]
+    final, = [item["text"] for item in completed if item["type"] == "agent_message"]
+    require(not any(item["type"] == "command_execution" for item in completed), "private Codex executed a shell command")
+    return session, completed, final
+
+
+def publish_evidence(root, evidence, *, holder="codex:memory-fixture"):
+    env = {**os.environ, "HOS_SUPERVISOR_STATE_DIR": str(root / "supervisor")}
+    for project, item in evidence.items():
+        # Approve only one bounded verified record per project. The reader receives it through the HOS inbox.
+        args = (sys.executable, "-I", "-B", str(SCRIPTS / "hos-supervisor"), "--project", project)
+        run(*args, "init", "--holder", holder, env=env)
+        run(*args, "report", "--worker", "verified-native", "--id", f"{project}-decision",
+            "--text", json.dumps(item, sort_keys=True), env=env)
+
+
+def launch_opencode(root, endpoint, checkout, *, recall, log=None):
+    base = json.loads((ROOT / "config/opencode.json").read_text())
+    provider = base["providers"]["hos-gpu"]
+    provider["settings"] = {"baseURL": f"{endpoint}/v1", "apiKey": "fixture-opencode-only"}
+    tool, prompt = (OPENCODE_TOOL, OPENCODE_PROMPT) if recall else ("read", M3_SOURCE_PROMPT)
+    config = {"model": "hos-gpu/worker", "small_model": "hos-gpu/worker", "default_agent": "memory-probe",
+              "agents": {"memory-probe": {"mode": "primary", "permissions": [
+                  {"action": "*", "resource": "*", "effect": "deny"},
+                  {"action": tool, "resource": "*", "effect": "allow"},
+              ]}}, "compaction": {"auto": False, "background": False}, "policies": base["policies"],
+              "providers": {"hos-gpu": provider}}
+    if recall:
+        config["mcp"] = {"servers": {"hos": {"type": "local", "codemode": False,
+            "command": [sys.executable, "-I", "-B", str(SCRIPTS / "hos-mcp")],
+        }}}
+    env = {**os.environ, "HOS_SUPERVISOR_STATE_DIR": str(root / "supervisor"), "HOS_SUPERVISOR_PROJECT": "alpha",
+           "HOS_SUPERVISOR_ID": "codex:memory-fixture", "HOS_SUPERVISOR_GEN": "1",
+           "OPENCODE_CONFIG_CONTENT": json.dumps(config), "OPENCODE_DISABLE_MODELS_FETCH": "1",
+           "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1"}
+    command = ("/opencode", "run", "--standalone", "--archived", "--format", "json", "--title", "HOS memory fixture", prompt)
+    if log is None:
+        return rows(run(*command, cwd=checkout, env=env))
+    with log.open("xb") as stream:
+        result = subprocess.run(command, cwd=checkout, env=env, stdout=stream, stderr=subprocess.PIPE, timeout=16)
+    require(result.returncode == 0, f"OpenCode fixture command failed: {result.stderr[:750]!r}")
+
+
+def probe_m2(root, alpha, linked, codex, memex):
+    opencode = run("/opencode", "--version")
+    require(opencode == "opencode v2.5.1", "require OpenCode V2.5.1")
+    with private_provider() as (provider, endpoint):
+        provider.codex_seed = True
+        session, completed, final = codex_session_result(launch_codex(root, endpoint, alpha, recall=False))
+        require(provider.error is None and provider.codex_requests == 1 and final == M2_DECISION
+                and not any(item["type"] == "mcp_tool_call" for item in completed), "native Codex did not record one M2 decision")
+        path, = (root / "codex/sessions").rglob(f"rollout-*-{session}.jsonl")
+        native = {"session": session, "path": path, "decision": final, "source": "codex"}
+        evidence, direct_hits = retrieve_memex(root / "memex-index", (("alpha", alpha, native),), linked)
+        publish_evidence(root, evidence)
+        provider.approved = evidence["alpha"]
+        try:
+            events = launch_opencode(root, endpoint, linked, recall=True)
+        except RuntimeError as exc:
+            raise RuntimeError(f"private M2 OpenCode turn failed: {provider.error}: {exc}") from exc
+        require(provider.error is None and provider.opencode_requests == 2 and provider.recalled == evidence["alpha"],
+                "OpenCode did not recall the exact HOS-scoped decision")
+    opencode_session, = {event["sessionID"] for event in events if "sessionID" in event}
+    tools = [event["part"]["tool"] for event in events if event["type"] == "tool_use"]
+    final, = [json.loads(event["part"]["text"]) for event in events if event["type"] == "text"]
+    require(opencode_session != session and tools == [OPENCODE_TOOL] and final == evidence["alpha"]
+            and not any(event["type"] == "error" for event in events), "native OpenCode receipt did not record the exact M2 lookup")
+    return {"gate": "M2", "codex_version": codex, "opencode_version": opencode, "memex_version": memex,
+            "alpha_native_codex_session": session, "opencode_session": opencode_session, "alpha_provenance": evidence["alpha"],
+            "direct_memex_linked_cwd_hits": direct_hits, "native_inbox_calls": len(tools),
+            "scripted_codex_requests": provider.codex_requests, "scripted_opencode_requests": provider.opencode_requests}
+
+
+def probe_m3(root, alpha, linked, claude, memex):
+    opencode = run("/opencode", "--version")
+    require(opencode == "opencode v2.5.1", "require OpenCode V2.5.1")
+    observation = alpha / "observer.txt"
+    observation.write_text(M3_OBSERVATION + "\n")
+    state = root / "native-state"
+    assignments = state / "assignments"
+    assignments.mkdir(parents=True, mode=0o700)
+    name = "opencode-source"
+    log = assignments / f"{name}.log"
+    capture = runpy.run_path(str(SCRIPTS / "hos-handover-capture"))
+    with private_provider() as (provider, endpoint):
+        provider.opencode_source = observation
+        try:
+            launch_opencode(root, endpoint, alpha, recall=False, log=log)
+        except RuntimeError as exc:
+            raise RuntimeError(f"private M3 OpenCode turn failed: {provider.error}: {exc}") from exc
+        raw = capture["native_log"](state, name, log)
+        events = rows(raw.decode())
+        session, = {event["sessionID"] for event in events if "sessionID" in event}
+        tools = [event["part"]["tool"] for event in events if event["type"] == "tool_use"]
+        record, = [line for line in raw.splitlines() if json.loads(line).get("type") == "text"]
+        final = json.loads(record)["part"]["text"]
+        require(capture["matching_metadata"](raw, session)["assistant_events"] == 1
+                and provider.opencode_requests == 2 and tools == ["read"] and final == M3_OBSERVATION
+                and provider.error is None, "native OpenCode did not record the exact M3 observation")
+        database, = Path.home().rglob("opencode.db")
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            part, = db.execute("SELECT p.data FROM session_part AS p JOIN session_message AS m "
+                               "ON m.id=p.message_id AND m.session_id=p.session_id "
+                               "WHERE m.session_id=? AND m.type='assistant' AND p.type='text'", (session,)).fetchall()
+            assistant_metadata = [json.loads(data) for data, in db.execute(
+                "SELECT data FROM session_message WHERE session_id=? AND type='assistant'", (session,))]
+        require(json.loads(part[0])["text"] == final, "native V2 database text part differs from the original stdout log")
+        query = index_memex(root / "memex-index", "opencode", database)
+        hits = search_memex(query, alpha, "HOS policy observation")
+        require(hits and all((hit["source"], hit["session_id"], hit["source_path"]) == ("opencode", session, str(database))
+                             for hit in hits),
+                "Memex did not index the expected OpenCode project/session boundary")
+        memex_receipt = {"source_path": str(database), "same_session_records": len(hits),
+                         "assistant_metadata_empty_content": all(item.get("content") == [] for item in assistant_metadata),
+                         "native_assistant_text_part_verified": True,
+                         "exact_observation_hits": sum(hit["role"] == "assistant" and hit["text"] == final for hit in hits)}
+        approved = {"decision": final, "source": "opencode", "session_id": session, "source_path": str(log),
+                    "source_sha256": hashlib.sha256(raw).hexdigest(), "record_sha256": hashlib.sha256(record).hexdigest()}
+        publish_evidence(root, {"alpha": approved}, holder=CLAUDE_HOLDER)
+        provider.approved = approved
+        try:
+            recalled = launch_claude(provider, endpoint, linked, recall=True)
+        except RuntimeError as exc:
+            raise RuntimeError(f"private M3 Claude turn failed: {provider.error}: {exc}") from exc
+        require(recalled["session"] != session and provider.recalled == approved
+                and json.loads(recalled["decision"]) == approved, "Claude did not recall the exact M3 HOS observation")
+    calls = [part for row in rows(recalled["path"].read_text()) if row.get("type") == "assistant"
+             for part in row.get("message", {}).get("content", []) if part.get("type") == "tool_use"]
+    require([part["name"] for part in calls] == [CLAUDE_INBOX]
+            and observation.read_text() == M3_OBSERVATION + "\n", "native Claude receipt did not record only the M3 inbox lookup")
+    return {"gate": "M3", "claude_version": claude, "opencode_version": opencode, "memex_version": memex,
+            "alpha_native_opencode_session": session, "claude_session": recalled["session"], "alpha_provenance": approved,
+            "memex_opencode_database": memex_receipt, "native_inbox_calls": len(calls),
+            "scripted_opencode_requests": provider.opencode_requests, "scripted_claude_requests": recalled["requests"]}
+
+
+def probe(outside_netns, gate):
     require_private_runtime(outside_netns)
     root = Path("/scratch")
     Path.home().mkdir()
-    claude = run("/claude", "--version")
-    codex = run("/codex", "--version")
     memex = run("/memex", "--version")
-    require(claude.startswith("2.1.345 ") and codex == "codex-cli 0.177.1" and memex == "memex 0.37.0",
-            "native binary versions differ from the qualified fixture")
+    require(memex == "memex 0.37.0", "require pinned Memex 0.37.0")
     projects = root / "projects"
     run(sys.executable, "-B", str(ROOT / "context/eval/create_fixture.py"), str(projects))
     alpha, beta, linked = (projects / name for name in ("alpha/shared-name", "beta/shared-name", "alpha/linked-worktree"))
@@ -264,34 +500,36 @@ def probe(outside_netns):
     require(git_common_dir(alpha) == git_common_dir(linked) != git_common_dir(beta)
             and run("git", "rev-parse", "HEAD", cwd=alpha) == run("git", "rev-parse", "HEAD", cwd=linked),
             "approved source and reader do not share the exact alpha Git identity")
+    if gate in ("M1", "M3"):
+        claude = run("/claude", "--version")
+        require(claude.startswith("2.1.345 "), "require Claude Code 2.1.345")
+        if gate == "M3":
+            return probe_m3(root, alpha, linked, claude, memex)
+    codex = run("/codex", "--version")
+    require(codex == "codex-cli 0.177.1", "require Codex 0.177.1")
+    if gate == "M2":
+        return probe_m2(root, alpha, linked, codex, memex)
     with private_provider() as (provider, endpoint):
-        sessions = [capture_claude(provider, endpoint, checkout) for checkout in (alpha, beta)]
+        sessions = [launch_claude(provider, endpoint, checkout) for checkout in (alpha, beta)]
         # Memex 0.37.0 filters native events by source cwd. Use the approved source
         # checkout after verifying the linked reader's Git identity above.
         evidence, direct_linked_hits = retrieve_memex(root / "memex-index", (("alpha", alpha, sessions[0]),
                                                                              ("beta", beta, sessions[1])), linked)
         require(evidence["alpha"]["decision"] == decision(17, ALPHA) and evidence["beta"]["decision"] == decision(31, BETA),
                 "captured decisions differ from fixture ground truth")
-        env = {**os.environ, "HOS_SUPERVISOR_STATE_DIR": str(root / "supervisor")}
-        for project, item in evidence.items():
-            # Explicitly approve only a bounded exact record. No transcript is copied into Codex.
-            args = (sys.executable, "-I", "-B", str(SCRIPTS / "hos-supervisor"), "--project", project)
-            run(*args, "init", "--holder", "codex:memory-fixture", env=env)
-            run(*args, "report", "--worker", "verified-memex", "--id", f"{project}-decision",
-                "--text", json.dumps(item, sort_keys=True), env=env)
+        publish_evidence(root, evidence)
         provider.approved = evidence["alpha"]
         try:
-            events = recall_codex(root, endpoint, linked)
+            events = launch_codex(root, endpoint, linked, recall=True)
         except RuntimeError as exc:
             raise RuntimeError(f"private M1 Codex turn failed: {provider.error}: {exc}") from exc
         require(provider.error is None and provider.codex_requests == 2 and provider.recalled == evidence["alpha"],
                 "Codex did not recall the exact HOS-scoped decision")
-    codex_session, = [row["thread_id"] for row in events if row["type"] == "thread.started"]
-    completed = [row["item"] for row in events if row["type"] == "item.completed"]
+    codex_session, completed, text = codex_session_result(events)
     tools = [(item["server"], item["tool"], item["status"]) for item in completed if item["type"] == "mcp_tool_call"]
-    final, = [json.loads(item["text"]) for item in completed if item["type"] == "agent_message"]
+    final = json.loads(text)
     require(codex_session not in {item["session"] for item in sessions} and tools == [("hos", "hos_inbox", "completed")]
-            and final == evidence["alpha"] and not any(item["type"] == "command_execution" for item in completed),
+            and final == evidence["alpha"],
             "native Codex receipt did not record only the approved inbox lookup")
     require(final["decision"] == decision(*policy_values((linked / "policy.txt").read_text())),
             "retrieved decision differs from current linked policy")
@@ -306,17 +544,23 @@ def probe(outside_netns):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for provider in ("claude", "codex", "memex"):
-        parser.add_argument(f"--{provider}", type=Path, required=True)
+    names_by_gate = {"M1": ("claude", "codex", "memex"), "M2": ("opencode", "codex", "memex"),
+                     "M3": ("opencode", "claude", "memex")}
+    parser.add_argument("--gate", choices=names_by_gate, default="M1")
+    for provider in ("claude", "codex", "memex", "opencode"):
+        parser.add_argument(f"--{provider}", type=Path, required=provider == "memex")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    names = names_by_gate[args.gate]
+    for name in names:
+        if getattr(args, name) is None:
+            parser.error(f"--{name} is required for {args.gate}")
     if args.outside_netns:
-        print(json.dumps(probe(args.outside_netns), indent=2))
+        print(json.dumps(probe(args.outside_netns, args.gate), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap:
         parser.error("Bubblewrap is required")
-    names = ("claude", "codex", "memex")
     binaries = {name: getattr(args, name).resolve(strict=True) for name in names}
     runpy.run_path(str(ROOT / "context/eval/verify_memex.py"))["memex_pin"](binaries["memex"])
     with tempfile.TemporaryDirectory(prefix="hos-cross-harness-memory-") as temp:
@@ -331,7 +575,7 @@ def main():
         for name, binary in binaries.items():
             command.extend(("--ro-bind", str(binary), f"/{name}"))
         command.extend(("--", "/usr/bin/python3", "-B", f"/hos/tests/fixtures/{Path(__file__).name}",
-                        "--outside-netns", os.readlink("/proc/self/ns/net")))
+                        "--outside-netns", os.readlink("/proc/self/ns/net"), "--gate", args.gate))
         for name in names:
             command.extend((f"--{name}", f"/{name}"))
         return subprocess.run(command, timeout=70).returncode

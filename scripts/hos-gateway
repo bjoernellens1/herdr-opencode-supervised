@@ -614,9 +614,9 @@ class Handler(BaseHTTPRequestHandler):
         so clients see a clearly detectable incomplete stream."""
         payload = {"error": {"message": "hos-gateway watchdog: " + phase + " deadline exceeded",
                              "type": "watchdog_timeout", "phase": phase}}
-        if not headers_sent:
-            return self.reply(504, payload)
         self.close_connection = True
+        if not headers_sent:
+            return self.reply(504, payload, [("Connection", "close")])
         if streaming:
             frame = b"data: " + json.dumps(payload).encode() + b"\n\n"
             with contextlib.suppress(OSError):

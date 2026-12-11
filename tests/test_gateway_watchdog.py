@@ -119,6 +119,51 @@ class WatchdogTests(unittest.TestCase):
         self.assertTrue(parser.feed(b'data: {"type":"response.output_text.delta","delta":"token"}\n'))
         self.assertFalse(parser.feed(b'data: {"type":"unrecognized","delta":"metadata only"}\n'))
 
+    def test_passthrough_timeout_keeps_owner_lease_and_next_request(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as owner:
+            hos = gw.load_hos()
+            hos.STATE = pathlib.Path(tmp)
+            hos.METRICS = hos.STATE / "metrics.jsonl"
+            hos.port_open = lambda _backend: True
+            hos.ctl = lambda *_args, **_kwargs: SimpleNamespace(stdout="active")
+            stops = []
+            hos.stop = stops.append
+            hos.acquire(owner, ["gpu"])
+            with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+                hos.PORTS = {"gpu": upstream.server_port}
+                lane = gw.Lane(hos, "gpu")
+                handler = type("SharedGateway", (gw.Handler,), {
+                    "lane": lane, "watchdog_config": {"first_output": .25},
+                })
+                with ThreadingHTTPServer(("127.0.0.1", 0), handler) as proxy:
+                    for server in (proxy, upstream):
+                        server.daemon_threads = True
+                        threading.Thread(target=server.serve_forever,
+                                         kwargs={"poll_interval": .02}, daemon=True).start()
+                    client = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=2)
+                    try:
+                        client.request("POST", "/v1/chat/completions", body="quiet")
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 504)
+                        self.assertEqual(response.getheader("Connection"), "close")
+                        response.read()
+                        client.request("POST", "/v1/chat/completions", body="immediate")
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 200)
+                        response.read()
+                        for _ in range(50):
+                            if lane.passthrough_active == 0:
+                                break
+                            time.sleep(.01)
+                        self.assertEqual(lane.passthrough_active, 0)
+                        self.assertEqual(hos.lease_status("gpu"), "held")
+                        self.assertFalse(lane.held)
+                        self.assertEqual(stops, [])
+                    finally:
+                        client.close()
+                        proxy.shutdown()
+                        upstream.shutdown()
+
     def test_deadlines_reject_misconfiguration(self):
         self.assertEqual(gw.watchdog_deadlines({}), {})
         name = "HOS_GATEWAY_WATCHDOG_FIRST_OUTPUT"

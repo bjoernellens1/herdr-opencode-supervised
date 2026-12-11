@@ -83,6 +83,10 @@ scripts/hos-install rollback [--backup DIR]      # latest snapshot if omitted
 
 It refuses to run while any HOS agent or accelerator lease is active, runs the
 offline test suite before activating, never touches `host.env`, and replaces
-`opencode.json` only when `--config` is given. Rollback restores files, removes
+`opencode.json` only when `--config` is given. Herdr templates and supervisor
+skills are added only: files a revision introduces arrive in
+`~/.config/herdr-core/templates/` and the skill directories, while
+user-modified existing files are preserved (rerun `scripts/install.sh` to seed
+anything else). Rollback restores files, removes
 files that did not exist before, and verifies checksums. Backups live in
 `~/.local/state/hos/repair-backups/` (mode 700) and are never committed.

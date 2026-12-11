@@ -17,8 +17,10 @@ class InstallRoundTrip(unittest.TestCase):
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
                         HOS_LIB_DIR=str(t / "lib"), HOS_BIN_DIR=str(t / "bin"),
                         HOS_OPENCODE_CONFIG_DIR=str(t / "cfg"), HOS_SYSTEMD_DIR=str(t / "sd"),
-                        HOS_STATE_DIR=str(t / "state"), HOS_HOST_ENV=str(t / "host.env"))
-        for d in ("lib", "bin", "cfg", "sd"):
+                        HOS_STATE_DIR=str(t / "state"), HOS_HOST_ENV=str(t / "host.env"),
+                        HOME=str(t / "home"), CLAUDE_CONFIG_DIR=str(t / "claude-cfg"),
+                        HOS_AGENTS_DIR=str(t / "agents-cfg"))
+        for d in ("lib", "bin", "cfg", "sd", "home", "claude-cfg", "agents-cfg"):
             (t / d).mkdir()
         (t / "lib" / "hos").write_text("old-hos\n")
         (t / "cfg" / "opencode.json").write_text('{"old": true}')
@@ -41,6 +43,15 @@ class InstallRoundTrip(unittest.TestCase):
         (repo / "scripts" / "opencode-wrapper.sh").write_text("#!/bin/sh\necho NEW\n")
         (repo / "context" / "extensions.json").write_text('{"ext": "repo"}')
         (repo / "context" / "claude-mem.json").write_text('{"mem": "repo"}')
+        (repo / "herdr" / "templates").mkdir(parents=True)
+        for n in ("implementer", "newrole"):
+            (repo / "herdr" / "templates" / f"{n}.md").write_text(f"template {n}\n")
+        (repo / "claude" / "skills" / "local-worker").mkdir(parents=True)
+        (repo / "claude" / "skills" / "local-worker" / "SKILL.md").write_text("claude skill repo\n")
+        (repo / "codex" / "skills" / "local-worker").mkdir(parents=True)
+        (repo / "codex" / "skills" / "local-worker" / "SKILL.md").write_text("codex skill repo\n")
+        (repo / "context" / "skills" / "shared-context").mkdir(parents=True)
+        (repo / "context" / "skills" / "shared-context" / "SKILL.md").write_text("shared context repo\n")
         (repo / "tests" / "test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")
         g = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -162,6 +173,53 @@ class InstallRoundTrip(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.tmp / "bin" / "hos-context"))
         self.assertFalse((self.tmp / "lib" / "context" / "extensions.json").exists())
         self.assertFalse((self.tmp / "lib" / "context" / "claude-mem.json").exists())
+        # additive files installed before the failure must be removed by the rollback
+        tpl = self.tmp / "home" / ".config" / "herdr-core" / "templates"
+        self.assertFalse((tpl / "newrole.md").exists())
+        self.assertFalse((self.tmp / "claude-cfg" / "skills" / "local-worker" / "SKILL.md").exists())
+        self.assertFalse((self.tmp / "agents-cfg" / "skills" / "shared-context" / "SKILL.md").exists())
+
+    def test_activate_adds_templates_and_skills_preserving_existing(self):
+        repo = self.make_full_repo("tplrepo")
+        tpl = self.tmp / "home" / ".config" / "herdr-core" / "templates"
+        tpl.mkdir(parents=True)
+        (tpl / "implementer.md").write_text("user-edited template\n")
+        claude_skill = self.tmp / "claude-cfg" / "skills" / "local-worker"
+        claude_skill.mkdir(parents=True)
+        (claude_skill / "SKILL.md").write_text("user-edited skill\n")
+        r = self.run_cmd("activate", "--repo", str(repo))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((tpl / "implementer.md").read_text(), "user-edited template\n")
+        self.assertEqual((tpl / "newrole.md").read_text(), "template newrole\n")
+        self.assertEqual((claude_skill / "SKILL.md").read_text(), "user-edited skill\n")
+        self.assertEqual((self.tmp / "claude-cfg" / "skills" / "shared-context" / "SKILL.md").read_text(),
+                         "shared context repo\n")
+        self.assertEqual((self.tmp / "agents-cfg" / "skills" / "local-worker" / "SKILL.md").read_text(),
+                         "codex skill repo\n")
+        self.assertEqual((self.tmp / "agents-cfg" / "skills" / "shared-context" / "SKILL.md").read_text(),
+                         "shared context repo\n")
+
+    def test_templates_and_skills_backup_and_rollback(self):
+        repo = self.make_full_repo("tplrepo2")
+        tpl = self.tmp / "home" / ".config" / "herdr-core" / "templates"
+        tpl.mkdir(parents=True)
+        (tpl / "implementer.md").write_text("user-edited template\n")
+        self.assertEqual(self.run_cmd("backup", "--repo", str(repo)).returncode, 0)
+        m = next((self.tmp / "state" / "repair-backups").iterdir()) / "manifest.txt"
+        text = m.read_text()
+        for rel in ("templates/implementer.md\t", "templates/newrole.md\t",
+                    "skills/claude-local-worker\t", "skills/agents-local-worker\t",
+                    "skills/claude-shared-context\t", "skills/agents-shared-context\t"):
+            self.assertIn(rel, text, rel)
+        self.assertEqual(self.run_cmd("activate", "--repo", str(repo)).returncode, 0)
+        # tamper with what existed before, keep what activate added
+        (tpl / "implementer.md").write_text("tampered\n")
+        (tpl / "newrole.md").write_text("tampered\n")
+        r = self.run_cmd("rollback")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((tpl / "implementer.md").read_text(), "user-edited template\n")
+        self.assertFalse((tpl / "newrole.md").exists())   # absent before activate -> removed
+        self.assertFalse((self.tmp / "agents-cfg" / "skills" / "local-worker" / "SKILL.md").exists())
 
 
 if __name__ == "__main__":

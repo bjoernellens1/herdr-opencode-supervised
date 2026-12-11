@@ -62,7 +62,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
 - [~] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
   by: codex
-  tech: All four short-input API arms passed. The compact agent matrix in docs/bench/Q8_TASKS.md keeps 12 paired tasks for Q4/MTP and Q8/DFlash2 plus a six-task paired subset for both diagnostic configurations. It reuses completed trials from the frozen campaign and preserves the original arm order. The initial Q4/MTP investigation inferred a retry and fault domain that the fixture could not establish.
+  tech: All four short-input API arms passed. The compact matrix keeps 12 paired tasks for Q4/MTP and Q8/DFlash2 plus a six-task paired subset for each diagnostic arm. The first Q8/DFlash2 group passed the review and investigation. Its recovery proposal inferred authority and a completed drain without evidence. The first Q4/MTP investigation inferred a retry and fault domain without evidence. Full paired scoring remains in progress.
 - [x] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
   by: cloud-vision
   tech: Verified mmproj-BF16.gguf at source revision 3260a77. The opt-in profile validates the path, includes projector memory and cache identity, and loaded in both MTP and DFlash2 host trials.
@@ -192,7 +192,7 @@ No private transcript uploads, cloud sync, unrelated project indexing or unrestr
 
 ## F4 automatic local supervisor activation (P1) {#activation}
 needs: [foundation, sharing]
-files: [scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-mcp, scripts/hos, config/**, herdr/**, docs/FAILOVER.md]
+files: [scripts/hos-supervisor, scripts/hos-activate, scripts/hos-quota-hook, scripts/hos-mcp, scripts/hos, config/**, herdr/**, docs/FAILOVER.md]
 - [ ] Integrate actual Claude quota hooks and Codex rate-limit feed; reject malformed recovery and expose failed hook writes {#activation-signals}
   by: cloud-failover-signals
   tech: The branch has opt-in provider adapters, sanitized failure diagnostics and compare-and-check recovery. 62 CPU tests passed. Live authenticated provider transitions remain open.
@@ -201,7 +201,7 @@ files: [scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-mcp, scripts
   tech: The read-only role requires a pinned native terminal and activation identity before acquiring a slot. The default is 300 steps with XHigh GPU reasoning. Project-scoped delegation and live readiness remain open.
 - [~] Implement deterministic opt-in controller for logical project identity, generation-safe activation, compatible backend selection and launch rollback {#activation-controller}
   by: cloud-failover-signals
-  tech: The opt-in controller persists one reservation per current quota episode and fences both holders while a launch is unsettled. CPU tests verify lane selection, concurrent reservation, readiness, rollback and evidence changes. Native launcher integration and live terminal verification are pending.
+  tech: The opt-in controller persists one reservation per current quota episode and fences both holders while a launch is unsettled. The managed launcher uses Herdr's compact inventory and detailed terminal identity. CPU tests cover duplicate reservation, lane changes, readiness and rollback. An isolated command-only rehearsal verified native launch receipt, label filtering and terminal identity. Real OpenCode readiness and live takeover remain open.
 - [ ] Simulate quota exhaustion, busy/blocked lanes, duplicate signals and native supervisor visibility {#activation-test}
 
 Use current F1–F3 store and Herdr lifecycle. No repeated upstream search for complete alternative; prior research found none adequate. Select validated GPU Q8 or suitable NPU, queue if unavailable; preserve shared execution. Offline design may proceed before hardware gates. No unsafe permission expansion or automatic unapproved actions.

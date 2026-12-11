@@ -38,11 +38,12 @@ class InstallShTest(unittest.TestCase):
         self.assertTrue(os.access(wrapper, os.X_OK))
         self.assertIn("HOS OpenCode wrapper", wrapper.read_text())
         # runtime scripts
-        for name in ("hos", "hos-gateway", "hos-supervisor", "hos-quota-hook", "gpu-server",
+        for name in ("hos", "hos-gateway", "hos-supervisor", "hos-activate", "hos-quota-hook", "gpu-server",
                      "npu-server", "hos-mirror", "hos-dash", "hos-mcp", "hos-acp",
                      "hos-transcript-follow", "hos-context", "hos-context-eval"):
             self.assertTrue((home / LIB / name).is_file(), name)
         self.assertTrue(os.access(home / LIB / "hos", os.X_OK))
+        self.assertEqual((home / ".local/bin/hos-activate").resolve(), home / LIB / "hos-activate")
         # isolated HOS OpenCode config (XDG_CONFIG_HOME=~/.config/hos/opencode-v2) + standard location
         repo_config = (ROOT / "config" / "opencode.json").read_text()
         iso = home / ".config" / "hos" / "opencode-v2" / "opencode" / "opencode.json"

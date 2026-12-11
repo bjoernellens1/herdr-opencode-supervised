@@ -162,9 +162,44 @@ than six hours apart and have no intervening recovery count as one exhaustion ep
 
 `activation-status` returns the latest attempt, or the specified `--attempt`, within the project.
 `owner` reports current ownership. The controller persists observations from trusted local
-callers and does not launch or inspect Herdr terminals itself. CPU fixtures cover the controller
-and simulated launch outcomes. The native launcher and live terminal verification require
-separate qualification.
+callers. Use the installed `hos-activate` command for native launch and reconciliation.
+
+### Launch and reconcile a native supervisor
+
+Set `HOS_FAILOVER_GPU_QUALIFIED=1` in the HOS host configuration after qualifying the active Q8
+profile. Set `HOS_FAILOVER_NPU_PROFILE` to a qualified NPU profile to enable that fallback. Both
+lanes start unqualified. The launcher checks the candidate's HOS worktree, memory budget,
+accelerator lease, experiment reservation and agent slot before reservation and again at launch.
+Busy lanes stay queued. The launcher waits for a cold lane to avoid adopting an unverified
+warm model.
+
+```bash
+HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-activate --project my-project launch \
+  --source codex --cloud-holder codex:main --generation 7 \
+  --local-holder local-supervisor --worktree /path/to/linked-worktree
+```
+
+The controller fences both holders while a launch is pending. The launcher requires a local
+Herdr terminal with the reserved name, full attempt label, command, and worktree. It checks the
+assignment identity and live child PID and confirms that the terminal process holds the HOS agent
+slot. Herdr must report native OpenCode readiness. A returned terminal address or a HOS idle
+status alone leaves ownership pending.
+
+If launch returns `needs_reconciliation`, use the same project and attempt ID to inspect it again.
+The launcher checks the recorded Herdr server instance and candidate identity. It never issues a
+second launch for that attempt. Add `--cancel` to stop only the verified candidate terminal and
+roll back after Herdr reports it finished and its slot and worktree are free. The cloud holder
+then uses the new generation.
+
+```bash
+HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-activate --project my-project reconcile \
+  --attempt "$attempt_id"
+```
+
+A lost launch response followed by an empty inventory leaves both holders fenced because Herdr
+may still fulfill the request. Inspect the same Herdr server and preserve its terminal history
+until reconciliation finishes. CPU fixtures cover launch, retry, and rollback. Validate the
+installed OpenCode build's native status and the live Herdr connection before enabling failover.
 
 ## Managed action reservations (F7)
 

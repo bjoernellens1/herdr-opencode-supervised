@@ -38,7 +38,7 @@ class InstallRoundTrip(unittest.TestCase):
         repo = self.tmp / name
         for d in ("scripts", "systemd", "tests", "context"):
             (repo / d).mkdir(parents=True)
-        for n in "hos hos-supervisor hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval".split():
+        for n in "hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval".split():
             (repo / "scripts" / n).write_text("#!/bin/sh\necho NEW\n")
         (repo / "scripts" / "opencode-wrapper.sh").write_text("#!/bin/sh\necho NEW\n")
         (repo / "context" / "extensions.json").write_text('{"ext": "repo"}')
@@ -124,7 +124,7 @@ class InstallRoundTrip(unittest.TestCase):
         repo = self.make_full_repo("ctxrepo")
         r = self.run_cmd("activate", "--repo", str(repo)); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         lib, bindir = self.tmp / "lib", self.tmp / "bin"
-        for n in ("hos-context", "hos-context-eval"):
+        for n in ("hos-activate", "hos-context", "hos-context-eval"):
             self.assertTrue((lib / n).is_file(), n)
             self.assertTrue(os.access(lib / n, os.X_OK), n)
             self.assertTrue(os.path.islink(bindir / n), n)
@@ -132,7 +132,8 @@ class InstallRoundTrip(unittest.TestCase):
         self.assertEqual((lib / "context" / "extensions.json").read_text(), '{"ext": "repo"}')
         self.assertEqual((lib / "context" / "claude-mem.json").read_text(), '{"mem": "repo"}')
         m = next((self.tmp / "state" / "repair-backups").iterdir()) / "manifest.txt"
-        for rel in ("lib/hos-context\t", "lib/hos-context-eval\t", "bin/hos-context\t", "bin/hos-context-eval\t",
+        for rel in ("lib/hos-activate\t", "bin/hos-activate\t", "lib/hos-context\t", "lib/hos-context-eval\t",
+                    "bin/hos-context\t", "bin/hos-context-eval\t",
                     "context/extensions.json\t", "context/claude-mem.json\t"):
             self.assertIn(rel, m.read_text(), rel)
 

@@ -17,7 +17,7 @@ HOST_ENV="${HOS_HOST_ENV:-$HOME/.config/hos/host.env}"
 TEMPLATES_DIR="${HOS_HERDR_TEMPLATES_DIR:-$HOME/.config/herdr-core/templates}"
 CLAUDE_CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 AGENTS_DIR="${HOS_AGENTS_DIR:-$HOME/.agents}"
-SCRIPTS=(hos hos-supervisor hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval)
+SCRIPTS=(hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 cmd="${1:-}"; [[ -n "$cmd" ]] && shift || true
@@ -58,6 +58,7 @@ targets() {
   local s u t
   for s in "${SCRIPTS[@]}"; do printf 'lib/%s\t%s\n' "$s" "$LIB_DIR/$s"; done
   printf 'bin/hos\t%s\n' "$BIN_DIR/hos"
+  printf 'bin/hos-activate\t%s\n' "$BIN_DIR/hos-activate"
   printf 'bin/opencode\t%s\n' "$BIN_DIR/opencode"
   printf 'bin/hos-context\t%s\n' "$BIN_DIR/hos-context"
   printf 'bin/hos-context-eval\t%s\n' "$BIN_DIR/hos-context-eval"
@@ -150,6 +151,7 @@ do_activate() {
   mkdir -p "$LIB_DIR" "$BIN_DIR" "$SYSTEMD_DIR" "$CONFIG_DIR"
   local s; for s in "${SCRIPTS[@]}"; do install -m 755 "$repo/scripts/$s" "$LIB_DIR/$s"; done
   ln -sfn "$LIB_DIR/hos" "$BIN_DIR/hos"
+  ln -sfn "$LIB_DIR/hos-activate" "$BIN_DIR/hos-activate"
   ln -sfn "$LIB_DIR/hos-context" "$BIN_DIR/hos-context"
   ln -sfn "$LIB_DIR/hos-context-eval" "$BIN_DIR/hos-context-eval"
   install -m 755 "$repo/scripts/opencode-wrapper.sh" "$BIN_DIR/opencode"

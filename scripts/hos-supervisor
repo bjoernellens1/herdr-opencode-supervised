@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 import time
 import uuid
@@ -60,6 +61,9 @@ CREATE TABLE IF NOT EXISTS exhaustion_keys(
     project TEXT NOT NULL, source TEXT NOT NULL, recovery_id INTEGER NOT NULL,
     natural_key TEXT NOT NULL, signal_id INTEGER NOT NULL UNIQUE, display_key TEXT NOT NULL,
     PRIMARY KEY(project, source, recovery_id, natural_key));
+CREATE TABLE IF NOT EXISTS handovers(
+    project TEXT PRIMARY KEY, sequence INTEGER NOT NULL, holder TEXT NOT NULL,
+    generation INTEGER NOT NULL, updated REAL NOT NULL, checkpoint TEXT NOT NULL);
 """
 
 SIGNAL_KINDS = ("quota_exhausted", "quota_recovered", "api_error")
@@ -68,6 +72,21 @@ DEFAULT_QUOTA_MAX_AGE = 21600.0
 ACTIVATION_PROFILES = {"gpu": {"q8"}, "npu": {"light", "balanced", "fast", "quality"}}
 ACTIVATION_PENDING = ("reserved", "needs_reconciliation")
 IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
+HANDOVER_PATH = re.compile(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+){0,15}")
+HANDOVER_DIGEST = re.compile(r"[0-9a-f]{64}")
+HANDOVER_REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+HANDOVER_CHECKPOINT_BYTES = 32 * 1024
+HANDOVER_ARTIFACT_BYTES = 128 * 1024
+HANDOVER_REPORTS = 50
+HANDOVER_SOURCES = {
+    "artifact": ("host",),
+    "transcript": ("claude", "codex", "opencode"),
+    "memory": ("memex", "claude-mem", "graft"),
+}
+HANDOVER_SECRET = re.compile(
+    r"(?i)\b(?:bearer\s+\S+|(?:api[_ -]?key|password|secret|access[_ -]?token)\s*[:=]\s*\S+|"
+    r"sk-[\w-]{16,}|gh[pousr]_[\w]{16,}|github_pat_[\w_]{16,})|-----BEGIN [^-]+PRIVATE KEY-----"
+)
 
 
 def state_dir():
@@ -679,6 +698,277 @@ def cmd_activation_finalize(args):
     return EXIT_OK
 
 
+def handover_match(value, pattern):
+    return isinstance(value, str) and pattern.fullmatch(value) and not HANDOVER_SECRET.search(value)
+
+
+def handover_object(value, fields):
+    return isinstance(value, dict) and value.keys() == set(fields.split())
+
+
+def handover_json(raw):
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate key")
+        return result
+    return json.loads(raw, object_pairs_hook=unique_object)
+
+
+def handover_prose(value, limit):
+    return (isinstance(value, str) and value.strip() and value.isprintable()
+            and len(value.encode()) <= limit and not HANDOVER_SECRET.search(value))
+
+
+def handover_path(value):
+    return (handover_match(value, HANDOVER_PATH) and len(value) <= 240
+            and not {".", ".."}.intersection(value.split("/")))
+
+
+def handover_rows(checkpoint, key, size, fields, primary):
+    rows = checkpoint[key]
+    if not isinstance(rows, list) or len(rows) > size:
+        raise Usage(f"{key} must be a list of at most {size} entries")
+    seen = set()
+    for row in rows:
+        if (not handover_object(row, fields) or not handover_match(row[primary], IDENTITY)
+                or row[primary] in seen):
+            raise Usage(f"invalid or repeated {key} entry")
+        seen.add(row[primary])
+    return rows
+
+
+def read_checkpoint():
+    raw = sys.stdin.buffer.read(HANDOVER_CHECKPOINT_BYTES + 1)
+    if len(raw) > HANDOVER_CHECKPOINT_BYTES:
+        raise Usage("handover checkpoint exceeds 32 KiB")
+    try:
+        checkpoint = handover_json(raw)
+    except (ValueError, RecursionError):
+        raise Usage("handover checkpoint must be valid JSON") from None
+    fields = "repository revision plan tasks assignments pending_decisions evidence"
+    if (not handover_object(checkpoint, fields) or not handover_path(checkpoint["repository"])
+            or not handover_match(checkpoint["revision"], HANDOVER_REVISION)):
+        raise Usage("checkpoint requires a repository, full commit SHA, plan, tasks, assignments, decisions and evidence")
+    plan = checkpoint["plan"]
+    if (not handover_object(plan, "path sha256") or not handover_path(plan["path"])
+            or not handover_match(plan["sha256"], HANDOVER_DIGEST)):
+        raise Usage("plan requires a relative path and SHA-256")
+    tasks = handover_rows(checkpoint, "tasks", 64, "id title state acceptance", "id")
+    assignments = handover_rows(checkpoint, "assignments", 32, "name task source session", "name")
+    decisions = handover_rows(checkpoint, "pending_decisions", 24, "id task question", "id")
+    evidence = handover_rows(checkpoint, "evidence", 16, "id task kind source path sha256 session", "id")
+    task_ids = {row["id"] for row in tasks}
+    for row in assignments + decisions + evidence:
+        if not handover_match(row["task"], IDENTITY) or row["task"] not in task_ids:
+            raise Usage("handover entry refers to an unknown task")
+    for row in tasks:
+        criteria = row["acceptance"]
+        if (not handover_prose(row["title"], 240) or row["state"] not in ("open", "active", "blocked", "accepted")
+                or not isinstance(criteria, list) or not 1 <= len(criteria) <= 8
+                or not all(handover_prose(item, 400) for item in criteria)):
+            raise Usage("tasks require a title, state and bounded acceptance criteria")
+    sessions = set()
+    for row in assignments:
+        source, session = row["source"], row["session"]
+        if source not in HANDOVER_SOURCES["transcript"] or (session is not None
+                and not handover_match(session, IDENTITY)):
+            raise Usage("assignment requires a native source and a session ID or null")
+        if session is not None:
+            sessions.add((row["task"], source, session))
+    for row in decisions:
+        if not handover_prose(row["question"], 400):
+            raise Usage("pending decisions require a bounded question")
+    for row in evidence:
+        kind, source, session = row["kind"], row["source"], row["session"]
+        if (not isinstance(kind, str) or source not in HANDOVER_SOURCES.get(kind, ())
+                or not handover_path(row["path"]) or not handover_match(row["sha256"], HANDOVER_DIGEST)):
+            raise Usage("evidence requires a known source and kind, a relative path and SHA-256")
+        if kind == "transcript":
+            if not handover_match(session, IDENTITY) or (row["task"], source, session) not in sessions:
+                raise Usage("transcript evidence must match a registered task, source and session")
+        elif session is not None:
+            raise Usage("only transcript evidence may declare a session")
+    artifact_tasks = {row["task"] for row in evidence if row["kind"] == "artifact"}
+    if any(row["state"] == "accepted" and row["id"] not in artifact_tasks for row in tasks):
+        raise Usage("accepted tasks require an exact acceptance artifact")
+    return checkpoint
+
+
+def handover_scope(project):
+    if project == "default" or not handover_match(project, IDENTITY):
+        raise Usage("handover requires an explicit logical project other than 'default'")
+
+
+def cmd_handover_save(args):
+    handover_scope(args.project)
+    if not handover_match(args.holder, IDENTITY):
+        raise Usage("handover holder requires a bounded identifier")
+    if args.expect_sequence < 0:
+        raise Usage("expected sequence must be zero or a positive integer")
+    checkpoint = read_checkpoint()
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if require_current(db, args.project, args.holder, args.generation) is None:
+            raise Fenced("FENCED: handover requires a managed project")
+        row = db.execute("SELECT sequence FROM handovers WHERE project=?", (args.project,)).fetchone()
+        sequence = row["sequence"] if row is not None else 0
+        if sequence != args.expect_sequence:
+            raise Conflict("handover checkpoint changed; reread it before updating")
+        db.execute(
+            "INSERT INTO handovers(project, sequence, holder, generation, updated, checkpoint) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(project) DO UPDATE SET sequence=excluded.sequence, holder=excluded.holder, "
+            "generation=excluded.generation, updated=excluded.updated, checkpoint=excluded.checkpoint",
+            (args.project, sequence + 1, args.holder, args.generation, time.time(),
+             json.dumps(checkpoint, sort_keys=True)),
+        )
+        result = {"sequence": sequence + 1, "holder": args.holder, "generation": args.generation}
+        journal(db, args.project, "handover_saved", dict(result, revision=checkpoint["revision"],
+                                                       plan_sha256=checkpoint["plan"]["sha256"]))
+    print(json.dumps(result))
+    return EXIT_OK
+
+
+def handover_redact(row, *keys):
+    result = dict(row)
+    for key in keys:
+        value = result[key]
+        if value is not None and not handover_match(value, IDENTITY):
+            result[key] = "redacted:" + hashlib.sha256(value.encode()).hexdigest()
+    return result
+
+
+def handover_read(project):
+    with connect(project) as db:
+        db.execute("BEGIN")
+        row = db.execute("SELECT * FROM handovers WHERE project=?", (project,)).fetchone()
+        owner = owner_row(db, project)
+        reports = list(db.execute(
+            "SELECT id, worker, created, generation, acked_by, acked_generation, acked_at FROM reports "
+            "WHERE project=? ORDER BY acked_at IS NOT NULL, created, id LIMIT ?", (project, HANDOVER_REPORTS + 1),
+        ))
+    checkpoint = dict(row) if row is not None else None
+    if checkpoint is not None:
+        checkpoint["checkpoint"] = json.loads(checkpoint["checkpoint"])
+    return {"project": project, "owner": handover_redact(owner, "holder", "pending_holder") if owner else None,
+            "handover": checkpoint,
+            "reports": [handover_redact(row, "id", "worker", "acked_by") for row in reports[:HANDOVER_REPORTS]],
+            "reports_truncated": len(reports) > HANDOVER_REPORTS}
+
+
+def artifact_bytes(root, path):
+    if not root:
+        return "unavailable", None
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = None
+    try:
+        fd = os.open(root, directory)
+        parts = path.split("/")
+        for component in parts[:-1]:
+            child = os.open(component, directory, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        artifact = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            st = os.fstat(artifact)
+            if not stat.S_ISREG(st.st_mode):
+                return "unavailable", None
+            if st.st_size > HANDOVER_ARTIFACT_BYTES:
+                return "oversized", None
+            with os.fdopen(artifact, "rb", closefd=False) as stream:
+                raw = stream.read(HANDOVER_ARTIFACT_BYTES + 1)
+            return ("oversized", None) if len(raw) > HANDOVER_ARTIFACT_BYTES else ("present", raw)
+        finally:
+            os.close(artifact)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "unavailable", None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def transcript_metadata(raw, source, expected_session):
+    sessions, count = set(), 0
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        record = handover_json(line)
+        if not isinstance(record, dict):
+            return None
+        kind = record.get("type")
+        if source == "codex":
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            session = payload.get("id") if kind == "session_meta" else None
+            assistant = (kind == "response_item" and payload.get("type") == "message"
+                         and payload.get("role") == "assistant")
+        elif source == "claude":
+            session = record.get("sessionId")
+            assistant = kind == "assistant"
+        else:
+            part = record.get("part")
+            for entry in (record, part):
+                if isinstance(entry, dict):
+                    for key in ("sessionID", "sessionId", "session_id"):
+                        session = entry.get(key)
+                        if session is not None:
+                            if session != expected_session:
+                                return None
+                            sessions.add(session)
+            session = None
+            assistant = kind == "text"
+        if session is not None:
+            if not isinstance(session, str):
+                return None
+            sessions.add(session)
+        count += assistant
+    return {"session": expected_session, "assistant_events": count} if sessions == {expected_session} else None
+
+
+def artifact_check(root, ref, project, checkpoint):
+    state, raw = artifact_bytes(root, ref["path"])
+    if raw is None:
+        return {"status": state}
+    if hashlib.sha256(raw).hexdigest() != ref["sha256"]:
+        return {"status": "conflicting"}
+    try:
+        if ref.get("kind") == "transcript":
+            metadata = transcript_metadata(raw, ref["source"], ref["session"])
+            return {"status": "verified", **metadata} if metadata is not None else {"status": "conflicting"}
+        if ref.get("kind") == "memory":
+            payload = handover_json(raw)
+            if (not isinstance(payload, dict) or payload.get("project") != project
+                    or payload.get("repository") != checkpoint["repository"]
+                    or payload.get("source") != ref["source"] or payload.get("task") != ref["task"]):
+                return {"status": "conflicting"}
+            revision = payload.get("revision")
+            if not handover_match(revision, HANDOVER_REVISION):
+                return {"status": "conflicting"}
+            if revision != checkpoint["revision"]:
+                return {"status": "stale"}
+    except (ValueError, RecursionError):
+        return {"status": "conflicting"}
+    return {"status": "verified"}
+
+
+def cmd_handover_read(args):
+    handover_scope(args.project)
+    result = handover_read(args.project)
+    if args.cmd == "handover-context" and result["handover"] is not None:
+        checkpoint = result["handover"]["checkpoint"]
+        root = args.artifact_root or os.environ.get("HOS_HANDOVER_ARTIFACT_ROOT")
+        result["verification"] = {
+            "plan": artifact_check(root, checkpoint["plan"], args.project, checkpoint),
+            "evidence": {ref["id"]: artifact_check(root, ref, args.project, checkpoint)
+                         for ref in checkpoint["evidence"]},
+        }
+    print(json.dumps(result))
+    return EXIT_OK
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="hos-supervisor", description=__doc__.splitlines()[0])
     p.add_argument("--project", default=None, help="project name (default: $HOS_SUPERVISOR_PROJECT or 'default')")
@@ -742,6 +1032,13 @@ def main(argv=None):
     s.add_argument("--attempt", help="inspect this activation ID")
     s = sub.add_parser("activation-finalize", help="reconcile a trusted launch outcome")
     s.add_argument("--receipt", required=True, help="identity-bound JSON from the launcher or reconciler")
+    s = sub.add_parser("handover-save", help="save a fenced checkpoint from JSON on stdin")
+    s.add_argument("--holder", required=True)
+    s.add_argument("--generation", type=int, required=True)
+    s.add_argument("--expect-sequence", type=int, required=True, help="last observed checkpoint sequence, or 0")
+    sub.add_parser("handover-read", help="show the checkpoint and bounded report acknowledgement metadata")
+    s = sub.add_parser("handover-context", help="also verify local checkpoint evidence")
+    s.add_argument("--artifact-root", help="trusted directory (default: $HOS_HANDOVER_ARTIFACT_ROOT)")
     args = p.parse_args(argv)
     project = args.project or os.environ.get("HOS_SUPERVISOR_PROJECT")
     args.project_explicit = project is not None
@@ -751,7 +1048,8 @@ def main(argv=None):
                 "claim": cmd_claim, "journal": cmd_journal, "signal": cmd_signal, "signals": cmd_signals,
                 "quota-status": cmd_quota_status, "activation-plan": cmd_activation_plan,
                 "activation-reserve": cmd_activation_reserve, "activation-status": cmd_activation_status,
-                "activation-finalize": cmd_activation_finalize}
+                "activation-finalize": cmd_activation_finalize, "handover-save": cmd_handover_save,
+                "handover-read": cmd_handover_read, "handover-context": cmd_handover_read}
     try:
         return handlers[args.cmd](args)
     except Fenced as exc:

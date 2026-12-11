@@ -38,7 +38,7 @@ class Mcp(unittest.TestCase):
         res = self.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[0]["result"]["tools"]
         names = {t["name"] for t in res}
         self.assertEqual(names, {"hos_agents", "hos_spawn", "hos_send", "hos_wait", "hos_read", "hos_cancel", "hos_resources",
-                                 "hos_result", "hos_inbox", "hos_ack", "hos_claim"})
+                                 "hos_result", "hos_inbox", "hos_handover", "hos_ack", "hos_claim"})
         spawn = next(t for t in res if t["name"] == "hos_spawn")
         self.assertEqual(spawn["inputSchema"]["required"], ["role", "name", "task"])
 

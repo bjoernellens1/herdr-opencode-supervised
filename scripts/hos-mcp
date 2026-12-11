@@ -150,6 +150,17 @@ def t_inbox(a):
         raise RuntimeError((res.stderr or "").strip() or f"inbox failed (exit {res.returncode})")
     return res.stdout.strip()
 
+def t_handover(a):
+    if not os.environ.get("HOS_SUPERVISOR_ID") or not os.environ.get("HOS_SUPERVISOR_PROJECT"):
+        raise ValueError("hos_handover needs a configured supervisor and explicit project")
+    if not isinstance(a, dict) or a.keys() - {"verify"} or type(a.get("verify", False)) is not bool:
+        raise ValueError("hos_handover accepts only a boolean verify flag")
+    command = "handover-context" if a.get("verify") is True else "handover-read"
+    res = supervisor(command)
+    if res.returncode:
+        raise RuntimeError((res.stderr or "").strip() or f"handover failed (exit {res.returncode})")
+    return res.stdout.strip()
+
 def t_ack(a):
     sid = os.environ.get("HOS_SUPERVISOR_ID")
     if not sid:
@@ -193,6 +204,7 @@ TOOLS = {
     "hos_resources": ("Show GPU/NPU lease state, memory floor and offload hints.", {}, [], t_resources),
     "hos_result": ("Print the saved final answer of a worker that auto-closed (workers close ~5 min after going idle).", {"name": STR}, ["name"], t_result),
     "hos_inbox": ("List durable supervisor reports for this project (oldest first; unacked=true only unacknowledged).", {"unacked": {"type": "boolean"}}, [], t_inbox),
+    "hos_handover": ("Read the durable handover for this project. With verify=true, verify configured local evidence.", {"verify": {"type": "boolean"}}, [], t_handover),
     "hos_ack": ("Acknowledge a durable supervisor report as this server (fenced).", {"id": STR}, ["id"], t_ack),
     "hos_claim": ("Claim supervisor ownership after a handback to this server; adopts the new generation (fenced).", {}, [], t_claim),
 }

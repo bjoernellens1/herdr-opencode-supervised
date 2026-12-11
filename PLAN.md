@@ -210,8 +210,12 @@ Use current F1–F3 store and Herdr lifecycle. No repeated upstream search for c
 needs: [activation]
 links: [memory]
 files: [scripts/hos-supervisor, scripts/hos-mcp, docs/FAILOVER.md, docs/CONTEXT_HANDOVER.md]
-- [ ] Persist approved plan, repo/revision, assignments, sessions, pending decisions, acceptance criteria and exact evidence {#handover-state}
-- [ ] Retrieve bounded verified context through native transcripts and optional memory; test absent/stale/conflicting memory {#handover-context}
+- [~] Persist approved plan, repo/revision, assignments, sessions, pending decisions, acceptance criteria and exact evidence {#handover-state}
+  by: cloud-failover-signals
+  tech: The existing supervisor store now supports a generation-fenced checkpoint with sequence checks, plan and evidence digests, explicit task and assignment state, and bounded report acknowledgement metadata. HOS workflow wiring and actual takeover remain open.
+- [~] Retrieve bounded verified context through native transcripts and optional memory; test absent/stale/conflicting memory {#handover-context}
+  by: cloud-failover-signals
+  tech: CPU fixtures cover missing, stale and conflicting evidence, digest and native session verification, and redacted project-scoped reads. Live transcript capture and optional memory exports still require wiring and validation.
 - [ ] Demonstrate local takeover continuing approved work without manually pasted transcript {#handover-test}
 
 Authoritative deterministic state must work without optional memory. Do not invent completion or repeat acknowledged work.

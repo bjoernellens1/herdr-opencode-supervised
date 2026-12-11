@@ -42,9 +42,9 @@ files: [PLAN.md, docs/AGENTS.md, templates/**]
 - [x] Demonstrate live plan updates, explicit worker assignments and repository selection {#plan-ui-live}
   by: codex
   tech: Loopback port 5331 serves this checkout. Agenttrail reports q8-config and plan-ui-local with their actual HOS worker names. The installed mod selected this repo over the original checkout in its focus resolver. The Production roadmap tab opens this checkout. The loopback daemon reloads atomic PLAN.md replacements through a local single-file polling fallback.
-- [ ] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
-  by: agenttrail-audit
-  tech: The first read-only HOS assignment timed out. The Map resolves explicit by fields. Native OpenCode activity attribution remains open.
+- [~] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
+  by: codex
+  tech: Local development assignments were cancelled on request. Host attribution remains open.
 
 Agenttrail is read-only. Source: https://herdr.dev/mods/sodiumsun/agenttrail--herdr--agenttrail/ and https://github.com/sodiumsun/agenttrail. Inspect upstream recipe; do not blindly run init or add duplicate task tracking. Native Claude/Codex log adapters do not imply native OpenCode task attribution. Update this plan at assignment start, completion and blockers; only supervisor closes gates after independent evidence. Keep local event and transcript data private.
 
@@ -60,10 +60,11 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
 - [x] Establish Q8 256K one-session admission and smoke; measure cold/warm memory and complete unload {#q8-smoke}
   by: codex
   tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
-- [ ] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
+- [~] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
   by: codex
-  tech: docs/bench/Q8_TASKS.md defines 12 matched tasks. The NPU drafting assignment reached its deadline. All four short-input API arms passed. Paired agent-loop scoring remains open.
-- [ ] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
+  tech: docs/bench/Q8_TASKS.md defines 12 matched tasks. All four short-input API arms passed. Twelve frozen fixtures materialized for the counterbalanced four-arm campaign. The first Q4/MTP OpenCode arm is running under an exclusive HOS reservation.
+- [~] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
+  by: cloud-vision
   tech: Verify mmproj-BF16.gguf against the pinned model revision and pass its validated path with --mmproj. Keep a text-only comparison arm and include projector memory in admission.
   from: roadmap
 - [ ] Declare image input for the HOS OpenCode provider and verify image forwarding {#q8-vision-harness}
@@ -111,7 +112,8 @@ needs: [deploy]
 links: [q8, watchdog]
 files: [scripts/hos, scripts/hos-gateway, tests/**, docs/RESOURCES.md]
 - [ ] Validate Q4 supervisor + worker baseline on hardened shared path {#sharing-baseline}
-- [ ] Close aggregate admission/registration races and validate malformed/missing status as unknown {#sharing-races}
+- [~] Close aggregate admission/registration races and validate malformed/missing status as unknown {#sharing-races}
+  by: cloud-sharing
 - [ ] Test serialized requests, independent sessions, cancel, owner exit/crash and recovery {#sharing-lifecycle}
 - [ ] Verify GPU-only and exclusive GPU/NPU reservations, drain, unknown-state refusal and stale registry recovery {#sharing-reserve}
 - [ ] Validate Q8 two-session capacity and memory floor; queue excess clients {#sharing-q8}
@@ -129,7 +131,9 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
 - [x] Validate Q8 256K at useful occupancy with one and two slots {#context-256}
   by: codex
   tech: A single 151,293-token retrieval request passed in 57.0 s. Two simultaneous requests passed in 111.6 and 115.2 s, with a 52.9 GiB available-memory minimum. Sustained agent-loop tests remain open.
-- [ ] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
+- [~] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
+  by: codex
+  tech: The single-slot Q8/DFlash2 direct API recovered all three markers at 454,477 prompt tokens in 200.5 s, with a 53.1 GiB minimum available RAM. OpenCode compaction and sustained agent-loop validation remain open.
 - [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
@@ -186,7 +190,8 @@ No private transcript uploads, cloud sync, unrelated project indexing or unrestr
 ## F4 automatic local supervisor activation (P1) {#activation}
 needs: [foundation, sharing]
 files: [scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-mcp, scripts/hos, config/**, herdr/**, docs/FAILOVER.md]
-- [ ] Integrate actual Claude quota hooks and Codex rate-limit feed; reject malformed recovery and expose failed hook writes {#activation-signals}
+- [~] Integrate actual Claude quota hooks and Codex rate-limit feed; reject malformed recovery and expose failed hook writes {#activation-signals}
+  by: cloud-failover-signals
 - [ ] Add canonical local supervisor role, scoped delegation, XHigh GPU, initial 300 steps subject to task tests {#activation-role}
 - [ ] Implement deterministic opt-in controller for logical project identity, generation-safe activation, compatible backend selection and launch rollback {#activation-controller}
 - [ ] Simulate quota exhaustion, busy/blocked lanes, duplicate signals and native supervisor visibility {#activation-test}
@@ -252,3 +257,4 @@ files: [docs/VALIDATION.md, docs/bench/**, PLAN.md]
 - 2026-12-11: HOS only. Offline development can run in parallel with host tests, but deployment and GPU profile changes require idle maintenance boundaries.
 - 2026-12-11: User removed Blueprint from the workstation layout. Agenttrail Map remains the graphical roadmap view, and Usage remains available.
 - 2026-12-11: Gufo feature review: prioritize native cache reuse, bounded admission/queue, stall detection and lightweight metrics. Qualify reasoning budgets and constrained outputs selectively. Keep additional model services/harnesses optional. Upstream reference: https://gufo.blog/docs/0.41.0/cli ; https://gufo.blog/docs/0.41.0/cache ; https://gufo.blog/docs/0.41.0/server ; https://gufo.blog/docs/0.41.0/models/qwen4-35b-a3b .
+- 2026-12-11: Cloud agents own development and verification. Local models run only for HOS benchmarking and qualification.

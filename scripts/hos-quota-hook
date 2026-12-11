@@ -15,6 +15,7 @@ TIMEOUT = 1.0
 CONNECT_TIMEOUT = 5.0
 MAX_REFRESH_READS = 2
 MAX_INPUT = 256 * 1024
+UNMANAGED_WATCH_PIN = object()
 EVENT_ID = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
 CLAUDE_ERRORS = {
     "rate_limit", "authentication_failed", "oauth_org_not_allowed", "account_on_hold",
@@ -61,16 +62,22 @@ def run_supervisor(source, operation, *args):
     return result
 
 
-def signal(source, kind, dedupe, detail, expected=None):
+def signal(source, kind, dedupe, detail, expected=None, pin=None):
     args = ["--kind", kind, "--dedupe", dedupe, "--detail", json.dumps(detail)]
     if expected is not None:
         args += ["--expect-exhausted", str(expected)]
+    if pin is UNMANAGED_WATCH_PIN:
+        args += ["--expect-unmanaged"]
+    elif pin is not None:
+        args += ["--expect-holder", pin["holder"], "--expect-generation", str(pin["generation"])]
     run_supervisor(source, "signal", *args)
 
 
-def exhaustion(source):
+def exhaustion(source, pin=None):
     current = run_supervisor(source, "quota-status", "--include-signal")
-    if current and current.get("status") == "exhausted":
+    owner_pin = None if pin is UNMANAGED_WATCH_PIN else pin
+    if (current and current.get("status") == "exhausted" and current.get("owner_pin") == owner_pin
+            and (current.get("observed_unmanaged") is True) == (pin is UNMANAGED_WATCH_PIN)):
         sid = current.get("signal_id")
         if type(sid) is int and sid > 0 and isinstance(current.get("detail"), dict):
             return sid, current["detail"]
@@ -163,7 +170,7 @@ def codex_windows_match(windows, previous, *, partial=False):
     return True
 
 
-def handle_codex(payload, *, rolling=False, refresh=None):
+def handle_codex(payload, *, rolling=False, refresh=None, pin=None):
     snap = codex_snapshot(payload)
     if snap is None:
         return
@@ -192,7 +199,7 @@ def handle_codex(payload, *, rolling=False, refresh=None):
         # Preserve retries of an identical observation while retaining new window
         # evidence, even when two exhaustion snapshots share an earliest reset.
         signature = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()[:16]
-        signal("codex", "quota_exhausted", f"{min(resets) if resets else 'reached'}|{signature}", evidence)
+        signal("codex", "quota_exhausted", f"{min(resets) if resets else 'reached'}|{signature}", evidence, pin=pin)
         return
 
     if (reached is not None or
@@ -203,7 +210,7 @@ def handle_codex(payload, *, rolling=False, refresh=None):
     # A rolling notification can omit account and window fields. It can request a
     # fresh read, but its nullable fields do not authorize handback.
     if rolling:
-        expected, detail = exhaustion("codex")
+        expected, detail = exhaustion("codex", pin)
         previous = detail.get("windows", {})
         if expected is not None and codex_windows_match(windows, previous, partial=True):
             return expected, previous, windows
@@ -213,14 +220,14 @@ def handle_codex(payload, *, rolling=False, refresh=None):
     if isinstance(result, dict) and "ordinaryUsageAllowed" in result and ordinary_allowed is not True:
         return
     if refresh is None:
-        expected, detail = exhaustion("codex")
+        expected, detail = exhaustion("codex", pin)
         previous = detail.get("windows", {})
     else:
         expected, previous, hinted = refresh
         if not codex_windows_match(windows, hinted):
             return
     if expected is not None and codex_windows_match(windows, previous):
-        signal("codex", "quota_recovered", f"ok|{expected}", {}, expected)
+        signal("codex", "quota_recovered", f"ok|{expected}", {}, expected, pin=pin)
 
 
 def json_object(raw):
@@ -237,7 +244,7 @@ def handle_json(raw, handler):
         handler(payload)
 
 
-def watch_codex_connection(process):
+def watch_codex_connection(process, pin=None):
     """Read the account snapshot and updates from one already-running local app server."""
     def send(message):
         process.stdin.write(json.dumps(message).encode() + b"\n")
@@ -261,7 +268,7 @@ def watch_codex_connection(process):
                 if attempted_episode != episode:
                     attempted_episode, attempted_windows = episode, []
                 if (windows not in attempted_windows and len(attempted_windows) < MAX_REFRESH_READS
-                        and exhaustion("codex")[0] == episode):
+                        and exhaustion("codex", pin)[0] == episode):
                     attempted_windows.append(windows)
                     pending, refresh = next_id, queued
                     next_id += 1
@@ -292,7 +299,7 @@ def watch_codex_connection(process):
                                 if failed:
                                     diagnostic("codex", "watch", "quota refresh failed")
                                 elif refresh is not None:
-                                    handle_codex(event, refresh=refresh)
+                                    handle_codex(event, refresh=refresh, pin=pin)
                                 pending = refresh = None
                             elif failed:
                                 diagnostic("codex", "watch", "app-server request failed")
@@ -306,12 +313,12 @@ def watch_codex_connection(process):
                                 # An update delivered during the initial read may
                                 # be newer than that response's snapshot.
                                 if not saw_update:
-                                    handle_codex(event)
+                                    handle_codex(event, pin=pin)
                                 pending = None
                         elif pending != 0 and event.get("method") == "account/rateLimits/updated":
                             if codex_snapshot(event) is not None:
                                 saw_update = True
-                                hint = handle_codex(event, rolling=True)
+                                hint = handle_codex(event, rolling=True, pin=pin)
                                 same_episode = hint is not None and last_hint is not None and hint[0] == last_hint[0]
                                 stale = same_episode and not codex_windows_match(hint[2], last_hint[2], partial=True)
                                 if not stale:
@@ -335,9 +342,34 @@ def watch_codex_connection(process):
                         buffer.extend(part)
 
 
+def watch_owner_pin():
+    holder = os.environ.get("HOS_SUPERVISOR_ID")
+    generation = os.environ.get("HOS_SUPERVISOR_GEN")
+    if holder is None and generation is None:
+        status = run_supervisor("codex", "quota-status", "--include-owner")
+        if status is None or "owner" not in status:
+            raise ValueError("project ownership unavailable")
+        owner = status["owner"]
+        if owner is None:
+            return UNMANAGED_WATCH_PIN
+        if not isinstance(owner, dict) or owner.get("state") != "active":
+            raise ValueError("project ownership is changing")
+        holder, generation = owner.get("holder"), str(owner.get("generation"))
+    if (event_id(holder) is None or holder.partition(":")[0] != "codex" or holder.endswith(":")
+            or not isinstance(generation, str) or re.fullmatch(r"[1-9][0-9]{0,18}", generation) is None
+            or int(generation) >= 2**63):
+        raise ValueError("invalid Codex owner pin")
+    return {"holder": holder, "generation": int(generation)}
+
+
 def watch_codex():
     # The proxy attaches to Codex's trusted local control socket. It does not
     # create a daemon, authenticate, open a thread, or send an agent turn.
+    try:
+        pin = watch_owner_pin()
+    except ValueError:
+        diagnostic("codex", "watch", "cannot establish project owner pin")
+        return 1
     try:
         process = subprocess.Popen(["codex", "app-server", "proxy"], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -345,7 +377,7 @@ def watch_codex():
         diagnostic("codex", "watch", "could not start app-server proxy")
         return 1
     try:
-        return watch_codex_connection(process)
+        return watch_codex_connection(process, pin)
     except (OSError, ValueError):
         diagnostic("codex", "watch", "app-server transport failed")
         return 1

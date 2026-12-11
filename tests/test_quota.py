@@ -585,6 +585,7 @@ class SignalLogCLI(QuotaBase):
         proxy.write_text("#!" + sys.executable + "\n" + textwrap.dedent("""\
             import json
             import select
+            import subprocess
             import sys
             from pathlib import Path
 
@@ -611,9 +612,14 @@ class SignalLogCLI(QuotaBase):
             send({"id": 0, "result": {}})
             assert read() == {"method": "initialized"}
             assert read() == {"id": 1, "method": "account/rateLimits/read"}
+        """) + textwrap.dedent(f"""
+            def controller(*args):
+                result = subprocess.run([sys.executable, {str(SUP)!r}, *args],
+                                        check=True, capture_output=True, text=True, timeout=3)
+                return json.loads(result.stdout)
         """) + textwrap.dedent(scenario) + f"\nPath({str(marker)!r}).touch()\n")
         proxy.chmod(0o700)
-        env = {"PATH": f"{private}{os.pathsep}{os.defpath}", "HOS_SUPERVISOR_STATE_DIR": str(self.state)}
+        env = {**self.env, "PATH": f"{private}{os.pathsep}{os.defpath}"}
         self.hook("codex", "", "--watch", env=env, expect=1,
                   stderr="hos-quota-hook: codex watch app-server connection closed")
         self.assertTrue(marker.exists(), "private proxy did not complete the expected protocol")
@@ -667,6 +673,139 @@ class SignalLogCLI(QuotaBase):
             quiet()
         """)
         self.assertEqual([row["kind"] for row in self.signal_rows()], ["quota_exhausted"])
+
+    def test_codex_watcher_pins_exhaustion_and_recovery_to_the_observing_generation(self):
+        self.env.update(HOS_SUPERVISOR_PROJECT="codex-watch-fixture", HOS_SUPERVISOR_POLICY="auto-failover")
+        self.sup("init", "--holder", "codex:original")
+        self.private_codex_watch("""
+            result(1, snapshot(100, 60), allowed=False)
+            update(sparse(70))
+            assert read() == {"id": 2, "method": "account/rateLimits/read"}
+            current = controller("quota-status", "--source", "codex", "--include-signal")
+            assert current["owner_pin"] == {"holder": "codex:original", "generation": 1}
+            assert controller("transfer", "--to", "codex:replacement")["generation"] == 2
+            result(2, snapshot(10, 70), allowed=False)
+            update(snapshot(100, 80))  # arrives after transfer on the old connection
+        """)
+        old, = self.signal_rows()
+        plan = ("--source", "codex", "--cloud-holder", "codex:replacement", "--local-holder", "fixture-local",
+                "--generation", "2", "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')
+        self.assertEqual(self.sup_json("activation-plan", *plan)["reason"], "no_current_exhaustion")
+        self.assertEqual(self.sup_json("activation-reserve", *plan, "--signal-id", str(old["id"]))["status"], "idle")
+        self.assertEqual(self.sup_json("owner")["generation"], 2)
+
+        self.env.update(HOS_SUPERVISOR_ID="codex:replacement", HOS_SUPERVISOR_GEN="2")
+        self.private_codex_watch(f"""
+            result(1, snapshot(100, 60), allowed=False)  # same windows as the old holder
+            update(sparse(70))
+            assert read() == {{"id": 2, "method": "account/rateLimits/read"}}
+            ready = controller("activation-plan", *{plan!r})
+            assert ready["status"] == "ready" and ready["signal_id"] != {old["id"]}
+            reserved = controller("activation-reserve", *{plan!r}, "--signal-id", str(ready["signal_id"]))
+            assert reserved["status"] == "reserved" and reserved["attempt"]["generation"] == 3
+            result(99, snapshot(10, 80))  # unrelated response
+            update(sparse(80))
+            result(2, snapshot(10, 70))  # previous hint
+            assert read() == {{"id": 3, "method": "account/rateLimits/read"}}
+            assert controller("quota-status", "--source", "codex")["status"] == "exhausted"
+            result(3, snapshot(10, 80))
+        """)
+        _, current, recovery = self.signal_rows()
+        self.assertEqual((current["kind"], recovery["kind"]), ("quota_exhausted", "quota_recovered"))
+        self.assertEqual(recovery["dedupe_key"], f"ok|{current['id']}")
+        signals = self.sup_json("signals")
+        self.assertEqual(signals[0]["natural_key"], signals[1]["natural_key"])
+        attempt = self.sup_json("activation-status")
+        receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        outcome = self.sup_json("activation-finalize", "--receipt",
+                                json.dumps(dict(receipt, outcome="ready", terminal="fixture-terminal")))
+        self.assertEqual((outcome["state"], outcome["reason"]), ("needs_reconciliation", "quota_signal_changed"))
+        self.assertEqual(self.sup_json("owner")["state"], "activation_pending")
+
+    def test_codex_watcher_does_not_repeat_an_attempt_after_same_holder_rollback(self):
+        self.env.update(HOS_SUPERVISOR_PROJECT="codex-rollback-fixture", HOS_SUPERVISOR_POLICY="auto-failover")
+        self.sup("init", "--holder", "codex:original")
+        observation = "result(1, snapshot(100, 60), allowed=False)"
+        self.private_codex_watch(observation)
+        old, = self.signal_rows()
+        plan = ("--source", "codex", "--cloud-holder", "codex:original", "--local-holder", "fixture-local",
+                "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')
+        attempt = self.sup_json("activation-reserve", *plan, "--generation", "1",
+                                "--signal-id", str(old["id"]))["attempt"]
+        receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        self.sup_json("activation-finalize", "--receipt", json.dumps(dict(receipt, outcome="absent", terminal=None)))
+        self.assertEqual(self.sup_json("activation-plan", *plan, "--generation", "3")["reason"],
+                         "no_current_exhaustion")
+        self.private_codex_watch(observation)
+        self.assertEqual(len(self.signal_rows()), 2)
+        decision = self.sup_json("activation-plan", *plan, "--generation", "3")
+        self.assertEqual((decision["status"], decision["attempt"]["id"]), ("already_attempted", attempt["id"]))
+
+    def test_codex_watcher_started_unmanaged_cannot_supply_activation_evidence_after_init(self):
+        self.env.update(HOS_SUPERVISOR_PROJECT="codex-init-fixture", HOS_SUPERVISOR_POLICY="auto-failover")
+        plan = ("--source", "codex", "--cloud-holder", "codex:initialized", "--local-holder", "fixture-local",
+                "--generation", "1", "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')
+        self.private_codex_watch(f"""
+            result(1, snapshot(100, 60), allowed=False)
+            update(sparse(70))
+            assert read() == {{"id": 2, "method": "account/rateLimits/read"}}
+            status = controller("quota-status", "--source", "codex", "--include-signal")
+            assert status["status"] == "exhausted" and status["observed_unmanaged"] is True
+            assert controller("init", "--holder", "codex:initialized")["generation"] == 1
+            assert controller("activation-plan", *{plan!r})["reason"] == "no_current_exhaustion"
+            result(2, snapshot(10, 70))  # completion from before init
+            update(snapshot(100, 80))  # same watcher after init
+        """)
+        observed, = self.signal_rows()
+        self.assertEqual(observed["kind"], "quota_exhausted")
+        self.assertEqual(self.sup_json("activation-plan", *plan)["reason"], "no_current_exhaustion")
+        self.sup("signal", "--source", "codex", "--kind", "quota_exhausted", "--expect-unmanaged",
+                 "--expect-holder", "codex:initialized", "--expect-generation", "1", expect=2)
+
+        same_window = {"limitId": "codex", "primary": {"usedPercent": 100, "windowDurationMins": 60, "resetsAt": 60},
+                       "secondary": None, "rateLimitReachedType": None}
+        self.hook("codex", json.dumps({"method": "account/rateLimits/updated", "params": {"rateLimits": same_window}}),
+                  "--stream")
+        _, legacy = self.signal_rows()
+        ready = self.sup_json("activation-plan", *plan)
+        self.assertEqual((ready["status"], ready["signal_id"]), ("ready", legacy["id"]))
+
+    def test_codex_unmanaged_recovery_leaves_legacy_activation_and_dedupe_intact(self):
+        self.env.update(HOS_SUPERVISOR_PROJECT="codex-diagnostic-fixture", HOS_SUPERVISOR_POLICY="auto-failover")
+        window = {"limitId": "codex", "primary": {"usedPercent": 100, "windowDurationMins": 60, "resetsAt": 60},
+                  "secondary": None, "rateLimitReachedType": None}
+        legacy_event = json.dumps({"method": "account/rateLimits/updated", "params": {"rateLimits": window}})
+        self.hook("codex", legacy_event, "--stream")
+        legacy, = self.signal_rows()
+        self.assertEqual(self.sup_json("signal", "--source", "codex", "--kind", "quota_recovered",
+                                      "--expect-unmanaged", "--expect-exhausted", str(legacy["id"])), {"stale": True})
+
+        self.private_codex_watch("""
+            result(1, snapshot(10, 70))
+            update(sparse(70))  # the only existing exhaustion is explicit legacy input
+            quiet()
+            update(snapshot(100, 80))
+            update(sparse(90))
+            assert read() == {"id": 2, "method": "account/rateLimits/read"}
+            current = controller("quota-status", "--source", "codex", "--include-signal")
+            assert current["observed_unmanaged"] is True
+            assert controller("signal", "--source", "codex", "--kind", "quota_recovered",
+                              "--expect-exhausted", str(current["signal_id"])) == {"stale": True}
+            result(2, snapshot(10, 90))
+        """)
+        _, observed, recovery = self.signal_rows()
+        self.assertEqual((observed["kind"], recovery["kind"], recovery["dedupe_key"]),
+                         ("quota_exhausted", "quota_recovered", f"ok|{observed['id']}"))
+        status = self.quota_status("codex", "--include-signal")
+        self.assertEqual((status["status"], status["observed_unmanaged"]), ("ok", True))
+
+        self.sup("init", "--holder", "codex:initialized")
+        plan = ("--source", "codex", "--cloud-holder", "codex:initialized", "--local-holder", "fixture-local",
+                "--generation", "1", "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')
+        self.hook("codex", legacy_event, "--stream")
+        self.assertEqual(len(self.signal_rows()), 3)
+        ready = self.sup_json("activation-plan", *plan)
+        self.assertEqual((ready["status"], ready["signal_id"]), ("ready", legacy["id"]))
 
 
 class HookModuleLoadable(unittest.TestCase):

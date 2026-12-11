@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS local_bootstraps(
 CREATE INDEX IF NOT EXISTS signals_recent ON signals(project, source, ts DESC, id DESC);
 CREATE TABLE IF NOT EXISTS quota_recoveries(
     signal_id INTEGER PRIMARY KEY, exhausted_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS quota_owner_pins(
+    signal_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, generation INTEGER NOT NULL,
+    natural_key TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS exhaustion_keys(
     project TEXT NOT NULL, source TEXT NOT NULL, recovery_id INTEGER NOT NULL,
     natural_key TEXT NOT NULL, signal_id INTEGER NOT NULL UNIQUE, display_key TEXT NOT NULL,
@@ -97,6 +100,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS supervisor_one_pending_action ON supervisor_ac
 SIGNAL_KINDS = ("quota_exhausted", "quota_recovered", "api_error")
 QUOTA_KINDS = ("quota_exhausted", "quota_recovered")
 DEFAULT_QUOTA_MAX_AGE = 21600.0
+UNMANAGED_QUOTA_PIN = ("", 0)
 ACTIVATION_PROFILES = {"gpu": {"q8"}, "npu": {"light", "balanced", "fast", "quality"}}
 ACTIVATION_PENDING = ("reserved", "needs_reconciliation")
 SUPERVISION_POLICIES = {
@@ -471,6 +475,20 @@ def cmd_signal(args):
     expected = args.expect_exhausted
     if expected is not None and (expected < 1 or args.kind != "quota_recovered"):
         raise Usage("--expect-exhausted requires a positive signal ID and quota_recovered")
+    expected_pin = (args.expect_holder, args.expect_generation)
+    if args.expect_unmanaged and (
+        expected_pin != (None, None) or args.source != "codex"
+        or (args.kind != "quota_exhausted" and expected is None)
+    ):
+        raise Usage("--expect-unmanaged requires Codex exhaustion or matched recovery without an owner pin")
+    if expected_pin != (None, None) and (
+        args.source != "codex" or expected_pin[0] is None or activation_provider(expected_pin[0]) != "codex"
+        or expected_pin[1] is None or not 1 <= expected_pin[1] < 2**63
+        or (args.kind != "quota_exhausted" and expected is None)
+    ):
+        raise Usage("quota ownership pins require a Codex holder, a positive generation and exhaustion or matched recovery")
+    pin = UNMANAGED_QUOTA_PIN if args.expect_unmanaged else expected_pin
+    pinned = pin != (None, None)
     detail = args.detail if args.detail is not None else "{}"
     try:
         parsed = json.loads(detail)
@@ -487,26 +505,50 @@ def cmd_signal(args):
     try:
         row = owner_row(db, args.project)
         generation = row["generation"] if row else 0
+        if args.expect_unmanaged and row is not None:
+            db.rollback()
+            print(json.dumps({"stale": True}))
+            return EXIT_OK
         if expected is not None:
             current = db.execute(
-                "SELECT id, kind FROM signals WHERE project=? AND source=? AND kind IN (?,?) AND ts>? "
-                "ORDER BY ts DESC, id DESC LIMIT 1",
+                "SELECT s.id, s.kind, p.holder, p.generation FROM signals s "
+                "LEFT JOIN quota_owner_pins p ON p.signal_id=s.id "
+                "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) AND s.ts>? "
+                "ORDER BY s.ts DESC, s.id DESC LIMIT 1",
                 (args.project, args.source, *QUOTA_KINDS, time.time() - DEFAULT_QUOTA_MAX_AGE),
             ).fetchone()
-            if current is None or current["kind"] != "quota_exhausted" or current["id"] != expected:
+            current_pin = (current["holder"], current["generation"]) if current else None
+            if (current is None or current["kind"] != "quota_exhausted" or current["id"] != expected
+                    or current_pin != pin):
                 db.rollback()
                 print(json.dumps({"stale": True}))
                 return EXIT_OK
+        elif expected_pin != (None, None) and (
+            row is None or (row["holder"], row["generation"], row["state"]) != (*expected_pin, "active")
+        ):
+            db.rollback()
+            print(json.dumps({"stale": True}))
+            return EXIT_OK
         exhaustion = args.kind == "quota_exhausted"
         recovery_id = 0
         display_key = dedupe
+        natural_key = dedupe
         if exhaustion:
+            # Diagnostic recovery starts a new diagnostic episode only.
             epoch, recovery_id = db.execute(
-                "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM signals WHERE project=? AND source=? "
-                "AND kind='quota_recovered'", (args.project, args.source),
+                "SELECT COUNT(*), COALESCE(MAX(s.id), 0) FROM signals s "
+                "LEFT JOIN quota_owner_pins p ON p.signal_id=s.id "
+                "WHERE s.project=? AND s.source=? AND s.kind='quota_recovered' "
+                "AND COALESCE(p.holder=? AND p.generation=?, 0)=?",
+                (args.project, args.source, *UNMANAGED_QUOTA_PIN, int(args.expect_unmanaged)),
             ).fetchone()
             display_key = f"{dedupe}#e{epoch}" if epoch else dedupe
-            storage_key = display_key
+            if pinned:
+                # The holder's identical windows can legitimately recur after an ownership transfer.
+                natural_key = "\x00" + json.dumps(["codex-owner", *pin, dedupe], separators=(",", ":"))
+                storage_key = "\x00" + json.dumps([recovery_id, natural_key], separators=(",", ":"))
+            else:
+                storage_key = display_key
         existing = db.execute(
             "SELECT id FROM signals WHERE project=? AND source=? AND kind=? AND dedupe_key=?",
             (args.project, args.source, args.kind, storage_key),
@@ -515,7 +557,7 @@ def cmd_signal(args):
         if exhaustion and not duplicate:
             duplicate = db.execute(
                 "SELECT 1 FROM exhaustion_keys WHERE project=? AND source=? AND recovery_id=? AND natural_key=?",
-                (args.project, args.source, recovery_id, dedupe),
+                (args.project, args.source, recovery_id, natural_key),
             ).fetchone() is not None
         if duplicate:
             db.rollback()
@@ -524,7 +566,7 @@ def cmd_signal(args):
         if existing:
             # Keep the older signal intact. CLI keys contain no NUL, so this
             # encoding lives outside the legacy decoration's namespace.
-            storage_key = "\x00" + json.dumps([recovery_id, dedupe], separators=(",", ":"))
+            storage_key = "\x00" + json.dumps([recovery_id, natural_key], separators=(",", ":"))
         cur = db.execute("INSERT INTO signals(project, ts, source, kind, dedupe_key, detail) "
                          "VALUES (?,?,?,?,?,?)",
                          (args.project, time.time(), args.source, args.kind, storage_key, detail))
@@ -532,8 +574,14 @@ def cmd_signal(args):
                   "dedupe": display_key, "generation": generation}
         if exhaustion:
             db.execute("INSERT INTO exhaustion_keys VALUES (?,?,?,?,?,?)",
-                       (args.project, args.source, recovery_id, dedupe, cur.lastrowid, display_key))
+                       (args.project, args.source, recovery_id, natural_key, cur.lastrowid, display_key))
             record.update(natural_key=dedupe, recovery_id=recovery_id)
+        if (exhaustion and pinned) or args.expect_unmanaged:
+            db.execute("INSERT INTO quota_owner_pins VALUES (?,?,?,?)", (cur.lastrowid, *pin, dedupe))
+        if args.expect_unmanaged:
+            record["observed_unmanaged"] = True
+        elif pinned:
+            record["owner_pin"] = {"holder": pin[0], "generation": pin[1]}
         if expected is not None:
             db.execute("INSERT INTO quota_recoveries(signal_id, exhausted_id) VALUES (?,?)",
                        (cur.lastrowid, expected))
@@ -549,8 +597,9 @@ def cmd_signal(args):
 
 def cmd_signals(args):
     db = connect(args.project)
-    sql = ("SELECT s.*, e.display_key, e.natural_key, e.recovery_id FROM signals s "
-           "LEFT JOIN exhaustion_keys e ON e.signal_id=s.id WHERE s.project=?")
+    sql = ("SELECT s.*, e.display_key, COALESCE(p.natural_key, e.natural_key) AS natural_key, e.recovery_id "
+           "FROM signals s LEFT JOIN exhaustion_keys e ON e.signal_id=s.id "
+           "LEFT JOIN quota_owner_pins p ON p.signal_id=s.id WHERE s.project=?")
     params = [args.project]
     if args.source:
         sql += " AND s.source=?"
@@ -578,6 +627,15 @@ def cmd_quota_status(args):
     if args.include_signal:
         row = next((row for row in rows if row["id"] == status["signal_id"]), None)
         status["detail"] = json.loads(row["detail"]) if row else None
+        if row:
+            pin = db.execute("SELECT holder, generation FROM quota_owner_pins WHERE signal_id=?", (row["id"],)).fetchone()
+            if pin and tuple(pin) == UNMANAGED_QUOTA_PIN:
+                status["observed_unmanaged"] = True
+            elif pin:
+                status["owner_pin"] = dict(pin)
+    if args.include_owner:
+        owner = owner_row(db, args.project)
+        status["owner"] = {key: owner[key] for key in ("holder", "generation", "state")} if owner else None
     print(json.dumps(status))
     return EXIT_OK
 
@@ -618,17 +676,36 @@ def choose_activation_lane(lanes):
     return None, "compatible_lanes_unavailable" if compatible else "no_compatible_lane"
 
 
-def quota_episode(db, project, source, now):
+def quota_episode(db, project, source, now, owner_pin):
     """Return one stable ID for consecutive reports of the same exhaustion."""
     episode = None
+    episode_pin = None
     latest = now
     for row in db.execute(
-        "SELECT id, kind, ts FROM signals WHERE project=? AND source=? AND kind IN (?,?) AND ts<=? "
-        "ORDER BY ts DESC, id DESC", (project, source, *QUOTA_KINDS, now),
+        "SELECT s.id, s.kind, s.ts, p.holder, p.generation, a.id AS attempted FROM signals s "
+        "LEFT JOIN quota_owner_pins p ON p.signal_id=s.id "
+        "LEFT JOIN activations a ON a.project=s.project AND a.signal_id=s.id "
+        "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) AND s.ts<=? "
+        "ORDER BY s.ts DESC, s.id DESC", (project, source, *QUOTA_KINDS, now),
     ):
+        pin = (row["holder"], row["generation"])
+        if pin == UNMANAGED_QUOTA_PIN:
+            continue
         if row["kind"] == "quota_recovered" or latest - row["ts"] >= DEFAULT_QUOTA_MAX_AGE:
             break
+        if episode is None and pin not in ((None, None), owner_pin):
+            break
+        if episode is not None and pin != episode_pin:
+            if episode_pin != owner_pin or pin[0] != owner_pin[0] or pin[1] >= owner_pin[1]:
+                break
+            # A fresh observation can confirm the same holder's continuing episode after rollback.
+            # Older pins can suppress a duplicate attempt but cannot grant a new one.
+            if row["attempted"] is not None:
+                return row["id"]
+            latest = row["ts"]
+            continue
         episode = row["id"]
+        episode_pin = pin
         latest = row["ts"]
     return episode
 
@@ -666,7 +743,7 @@ def activation_decision(db, args, lane, unavailable_reason, now, expected_signal
         return {"status": "idle", "reason": "activation_pending"}
     if (owner["state"], owner["holder"], owner["generation"]) != ("active", args.cloud_holder, args.generation):
         return {"status": "idle", "reason": "owner_changed"}
-    signal_id = quota_episode(db, args.project, args.source, now)
+    signal_id = quota_episode(db, args.project, args.source, now, (args.cloud_holder, args.generation))
     if signal_id is None:
         return {"status": "idle", "reason": "no_current_exhaustion"}
     if expected_signal_id is not None and signal_id != expected_signal_id:
@@ -829,7 +906,8 @@ def activate_outcome(db, attempt, table, outcome, terminal, now):
     if outcome == "unknown":
         reason = "launch_outcome_unknown"
     elif outcome == "ready" and not bootstrap:
-        signal_id = quota_episode(db, project, attempt["source"], now)
+        signal_id = quota_episode(db, project, attempt["source"], now,
+                                  (attempt["cloud_holder"], attempt["cloud_generation"]))
         if signal_id != attempt["signal_id"]:
             reason = "quota_signal_changed"
 
@@ -1495,6 +1573,10 @@ def main(argv=None):
     s.add_argument("--detail", default=None, help="JSON object, at most 2000 bytes (default: {})")
     s.add_argument("--expect-exhausted", type=int,
                    help="only record recovery when this source's current exhaustion has the specified ID")
+    s.add_argument("--expect-holder", help="Codex owner holder pinned to the quota observation")
+    s.add_argument("--expect-generation", type=int, help="Codex owner generation pinned to the quota observation")
+    s.add_argument("--expect-unmanaged", action="store_true",
+                   help="only accept the Codex observation while the project still has no owner")
     s = sub.add_parser("signals", help="list the project's signals, newest last")
     s.add_argument("--source", default=None)
     s.add_argument("--tail", type=int, default=50)
@@ -1502,6 +1584,7 @@ def main(argv=None):
     s.add_argument("--source", required=True)
     s.add_argument("--max-age", dest="max_age", type=float, default=DEFAULT_QUOTA_MAX_AGE)
     s.add_argument("--include-signal", action="store_true", help="include detail for the current quota signal")
+    s.add_argument("--include-owner", action="store_true", help="include the active quota feed's project owner")
     for command, purpose in (
         ("activation-plan", "plan opt-in activation without changing ownership"),
         ("activation-reserve", "reserve one staged activation for a current exhaustion"),

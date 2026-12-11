@@ -100,6 +100,15 @@ socket disconnects, so the owner can reconcile the feed.
 HOS_SUPERVISOR_PROJECT=project-name hos-quota-hook codex --watch
 ```
 
+The watcher pins the project's active Codex holder and generation at startup.
+Start a new watcher on the intended account when cloud ownership changes. An
+existing watcher can still reconcile its original exhaustion during takeover.
+A watcher started before project initialization records diagnostic quota state
+only and loses write access when an owner appears. Automation can also pass
+the exact `HOS_SUPERVISOR_ID` and `HOS_SUPERVISOR_GEN` to pin the watcher
+explicitly. HOS checks ownership when committing signals. The caller must
+select the control socket for the intended account and workspace.
+
 A client that already owns the app-server transport can route its native quota notifications
 and correlated `account/rateLimits/read` responses into `hos-quota-hook codex --stream` as JSONL.
 For a one-shot check, `hos-quota-hook codex < snapshot.json` still accepts the result, its

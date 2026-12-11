@@ -13,6 +13,7 @@ import re
 import subprocess as sp
 import sys
 import time
+import uuid
 
 HERE = Path(__file__).resolve().parent
 PENDING = {"reserved", "needs_reconciliation"}
@@ -334,16 +335,30 @@ def activate(args, hos, directory):
     core = core_id()
     terminals()  # Confirm a reachable, parseable native inventory before fencing.
     approval = ("--approve",) if bootstrap else ("--signal-id", str(plan["signal_id"]))
-    result = controller(args.project, kind + "-reserve", *request, *approval)
-    if result["status"] != "reserved":
-        return result
-    attempt = result["attempt"]
-    path = directory / (attempt["id"] + ".json")
-    intent = {key: attempt[key] for key in IDENTITY}
-    intent.update(core=core, root=root, argv=launch_argv(attempt, root, args.policy, delegation), phase="prepared", terminal=None)
+    attempt_id = uuid.uuid4().hex
+    planned = {"id": attempt_id, "project": args.project, "generation": args.generation + 1,
+               "local_holder": args.local_holder, "backend": plan["backend"], "profile": plan["profile"],
+               "launch_name": "failover-" + attempt_id[:23]}
+    path = directory / (attempt_id + ".json")
+    intent = {key: planned[key] for key in IDENTITY}
+    intent.update(core=core, root=root, argv=launch_argv(planned, root, args.policy, delegation), phase="prepared", terminal=None)
     if bootstrap:
         intent["revision"] = args.revision
+    # A committed reservation can lose its reply. Keep the exact pre-submission proof durable first.
     save_intent(path, intent)
+    result = controller(args.project, kind + "-reserve", *request, *approval, "--attempt-id", attempt_id)
+    status = result.get("status")
+    if status in ("idle", "queued", "already_attempted"):
+        if (result.get("attempt") or {}).get("id") != attempt_id:
+            path.unlink()
+        return result
+    if status != "reserved":
+        raise RuntimeError("reservation returned an unrecognized status; prepared launch intent retained")
+    attempt = result["attempt"]
+    if (any(attempt.get(key) != value for key, value in planned.items()) or attempt.get("state") != "reserved"
+            or attempt.get("terminal") is not None
+            or (bootstrap and (attempt.get("worktree"), attempt.get("revision")) != (root, args.revision))):
+        raise RuntimeError("reservation does not match the prepared launch intent")
     env, profiles = qualified_lanes(hos)
     backend, profile = attempt["backend"], attempt["profile"]
     collision = candidate_addresses(attempt)
@@ -428,7 +443,11 @@ def main(argv=None):
                 attempt = controller(args.project, "activation-status", "--attempt", args.attempt)
                 if attempt is None:
                     raise RuntimeError("no such activation in this project")
-                intent = json.loads((directory / (args.attempt + ".json")).read_text())
+                try:
+                    intent = json.loads((directory / (args.attempt + ".json")).read_text())
+                except FileNotFoundError as exc:
+                    raise RuntimeError("activation has no durable launch intent; verify candidate and resources "
+                                       "independently before manual reconciliation") from exc
                 result = reconcile(hos, attempt, intent, args.wait, cancel=args.cancel)
         print(json.dumps(result))
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:

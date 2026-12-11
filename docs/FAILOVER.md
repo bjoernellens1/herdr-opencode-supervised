@@ -239,6 +239,13 @@ may still fulfill the request. Inspect the same Herdr server and preserve its te
 until reconciliation finishes. CPU fixtures cover launch, retry, and rollback. Validate the
 live Herdr connection and installed HOS runtime before enabling failover.
 
+The managed launcher saves the planned attempt and native launch identity before asking the
+controller to reserve it. If the reservation commits and its reply is lost, a repeated launch
+leaves the existing attempt in place. Use `activation-status` to find the attempt and
+`reconcile` to verify its original Herdr core and candidate. A matching prepared intent and
+confirmed absence allow rollback to a fresh generation without a native launch. An unavailable
+intent cannot establish absence and requires independent verification before manual reconciliation.
+
 ### Isolated OpenCode startup check
 
 The probe runs the installed binaries inside Bubblewrap with private loopback, scratch

@@ -180,6 +180,29 @@ backends unloaded, and the leases released. The original host profile hash
 matched. Wider vision workloads and the production profile selection remain
 open.
 
+### Concurrent counted visual recall at 256K
+
+Under an admitted two-slot Q8/MTP reservation, the same working-context fixture
+can seed two private OpenCode sessions in opposite image order, then send both
+counted recalls together. Each session has a distinct buried archive marker.
+Both recalls must match their native token counts and exact answers. The report
+also requires distinct native session IDs and two processing slots observed
+during the recall pair. It records an idle queue and slots before and after the
+run and checks the existing memory floor throughout.
+
+```bash
+python3 docs/bench/gufo-vision.py --live --invocation "$invocation" --context 262144 \
+  --slots 2 --speculative mtp --working-context --reasoning-budget-tokens 1024 \
+  --opencode /absolute/path/to/real/opencode
+```
+
+A private run with installed OpenCode 2.5.1 and a scripted provider observed
+both recalls overlap, verified count-to-generation body identity and matched
+all eight facts. The host attempt on 2026-12-11 stopped at admission with
+93.8 GiB available, an estimated 82.0 GiB footprint and a 16.0 GiB floor.
+The host profile digests matched, both managed backends were unloaded and
+the reservation was released. Live two-slot recall remains pending headroom.
+
 ### Counted visual recall at 300K–350K
 
 Select `--context 524288 --working-context` for one further Q8/MTP trial with

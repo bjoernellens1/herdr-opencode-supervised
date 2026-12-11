@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 from http.client import HTTPConnection
 import json
@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -169,12 +169,14 @@ class FixtureBoundary(unittest.TestCase):
         lane = gateway["Lane"](hos, "npu")
         lane.observer_profile = profile
         lane.begin = Mock(side_effect=AssertionError("unexpected model admission"))
-        handler = type("Observer", (gateway["Handler"],), {"lane": lane})
+        proxy = Mock(side_effect=AssertionError("unexpected provider forwarding"))
+        handler = type("Observer", (gateway["Handler"],), {"lane": lane, "proxy": proxy})
         with gateway["ThreadingHTTPServer"](("127.0.0.1", 0), handler) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
             thread.start()
             try:
                 yield server.server_port, lane
+                proxy.assert_not_called()
                 lane.begin.assert_not_called()
                 hos.ctl.assert_not_called()
                 self.assertFalse(lane.held)
@@ -209,3 +211,21 @@ class FixtureBoundary(unittest.TestCase):
         self.assertEqual((stats["recorded_requests"], stats["deferred_503"], stats["usage_reported"]), (2, 2, 0))
         self.assertIn("Pause removed", self.context_observer("resume"))
         self.assertFalse((self.root / "context-config/context-observer.paused").exists())
+
+    def test_observer_defers_before_forwarding_when_experiment_reserves_npu(self):
+        with self.observer_gateway("balanced") as (port, lane):
+            hos = lane.hos
+            reservation = hos.experiment_lock("npu")
+            with ExitStack() as owner:
+                hos.acquire(owner, [reservation])
+                self.assertEqual(hos.lease_status(reservation), "held")
+                with patch.object(hos, "acquire", wraps=hos.acquire) as acquire:
+                    self.ask_observer(port, lane.observer_model(), 503)
+                acquire.assert_not_called()
+                self.assertEqual(hos.lease_status(reservation), "held")
+                self.assertEqual(hos.lease_status("agent-npu"), "free")
+            self.assertEqual(hos.lease_status(reservation), "free")
+            self.assertEqual(hos.lease_status("agent-npu"), "free")
+
+        stats = runpy.run_path(str(SCRIPTS / "hos-context"))["observer_stats"](self.root / "observer.jsonl")
+        self.assertEqual((stats["recorded_requests"], stats["deferred_503"], stats["usage_reported"]), (1, 1, 0))

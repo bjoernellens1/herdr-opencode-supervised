@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS activations(
     backend TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, terminal TEXT, reason TEXT,
     created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(project, signal_id));
 CREATE INDEX IF NOT EXISTS signals_recent ON signals(project, source, ts DESC, id DESC);
+CREATE TABLE IF NOT EXISTS quota_recoveries(
+    signal_id INTEGER PRIMARY KEY, exhausted_id INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS exhaustion_keys(
     project TEXT NOT NULL, source TEXT NOT NULL, recovery_id INTEGER NOT NULL,
     natural_key TEXT NOT NULL, signal_id INTEGER NOT NULL UNIQUE, display_key TEXT NOT NULL,
@@ -64,6 +66,11 @@ CREATE TABLE IF NOT EXISTS exhaustion_keys(
 CREATE TABLE IF NOT EXISTS handovers(
     project TEXT PRIMARY KEY, sequence INTEGER NOT NULL, holder TEXT NOT NULL,
     generation INTEGER NOT NULL, updated REAL NOT NULL, checkpoint TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS managed_handbacks(
+    project TEXT NOT NULL, generation INTEGER NOT NULL, activation_id TEXT NOT NULL,
+    local_holder TEXT NOT NULL, cloud_holder TEXT NOT NULL, checkpoint_sequence INTEGER NOT NULL,
+    recovery_id INTEGER NOT NULL, state TEXT NOT NULL, updated REAL NOT NULL,
+    PRIMARY KEY(project, generation));
 CREATE TABLE IF NOT EXISTS supervisor_actions(
     project TEXT NOT NULL, id TEXT NOT NULL, holder TEXT NOT NULL, generation INTEGER NOT NULL,
     kind TEXT NOT NULL, target TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
@@ -277,6 +284,8 @@ def cmd_transfer(args):
             raise NotFound(f"project {args.project!r} has no owner row (run init)")
         if row["state"] == "activation_pending":
             raise Conflict("local activation is pending; reconcile the launch before transfer")
+        if row["state"] == "managed_handback_pending":
+            raise Conflict("managed handback needs an approved handback-claim or handback-abort")
         require_no_pending_action(db, args.project)
         if args.h_from is not None and args.h_from != row["holder"]:
             raise Conflict(f"--from {args.h_from!r} does not match the current holder {row['holder']!r}")
@@ -328,6 +337,8 @@ def cmd_claim(args):
     db.execute("BEGIN IMMEDIATE")
     try:
         row = owner_row(db, args.project)
+        if row is not None and row["state"] == "managed_handback_pending":
+            raise Conflict("managed handback needs an approved handback-claim")
         if row is not None and row["state"] == "handback_pending" and row["pending_holder"] == args.holder:
             require_no_pending_action(db, args.project)
             new_gen = row["generation"] + 1
@@ -454,6 +465,10 @@ def cmd_signal(args):
             db.execute("INSERT INTO exhaustion_keys VALUES (?,?,?,?,?,?)",
                        (args.project, args.source, recovery_id, dedupe, cur.lastrowid, display_key))
             record.update(natural_key=dedupe, recovery_id=recovery_id)
+        if expected is not None:
+            db.execute("INSERT INTO quota_recoveries(signal_id, exhausted_id) VALUES (?,?)",
+                       (cur.lastrowid, expected))
+            record["exhausted_id"] = expected
         journal(db, args.project, "signal", record)
         db.commit()
         print(json.dumps({"id": cur.lastrowid, "duplicate": False}))
@@ -854,6 +869,118 @@ def cmd_handover_save(args):
     return EXIT_OK
 
 
+def require_handback_checkpoint(db, args, local_holder):
+    row = db.execute("SELECT holder, generation, sequence FROM handovers WHERE project=?",
+                     (args.project,)).fetchone()
+    if row is None or tuple(row) != (local_holder, args.generation, args.checkpoint_sequence):
+        raise Conflict("approved checkpoint does not match the current local generation and sequence")
+
+
+def require_handback_recovery(db, activation, signal_id, now):
+    row = db.execute(
+        "SELECT s.id, s.kind, s.ts, e.id AS exhausted_id, e.ts AS exhausted_at "
+        "FROM signals s LEFT JOIN quota_recoveries r ON r.signal_id=s.id "
+        "LEFT JOIN signals e ON e.id=r.exhausted_id AND e.project=s.project AND e.source=s.source "
+        "AND e.kind='quota_exhausted' "
+        "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) ORDER BY s.ts DESC, s.id DESC LIMIT 1",
+        (activation["project"], activation["source"], *QUOTA_KINDS),
+    ).fetchone()
+    if (row is None or row["id"] != signal_id or row["kind"] != "quota_recovered"
+            or type(row["ts"]) not in (int, float) or type(row["exhausted_at"]) not in (int, float)
+            or not 0 <= now - row["ts"] < DEFAULT_QUOTA_MAX_AGE or row["ts"] < activation["updated"]
+            or row["exhausted_id"] is None or not activation["signal_id"] <= row["exhausted_id"] < row["id"]
+            or not row["exhausted_at"] <= row["ts"]):
+        raise Conflict("original cloud source has no matching fresh recovery linked to its exhaustion")
+
+
+def handback_row(db, project, generation):
+    return db.execute("SELECT * FROM managed_handbacks WHERE project=? AND generation=?",
+                      (project, generation)).fetchone()
+
+
+def stage_handback(db, args, activation, owner, now):
+    current = tuple(owner[key] for key in ("holder", "generation", "state")) if owner else None
+    if current == (args.holder, args.generation, "managed_handback_pending"):
+        staged = handback_row(db, args.project, args.generation)
+        if (staged is not None and staged["state"] == "pending" and staged["activation_id"] == activation["id"]
+                and staged["checkpoint_sequence"] == args.checkpoint_sequence
+                and staged["recovery_id"] == args.recovery_signal):
+            return
+    if current != (args.holder, args.generation, "active"):
+        raise Fenced("FENCED: handback needs the current active local holder and generation")
+    previous = handback_row(db, args.project, args.generation - 1)
+    resumed = (previous is not None and previous["state"] == "aborted"
+               and previous["activation_id"] == activation["id"])
+    if activation["local_holder"] != args.holder or (activation["generation"] != args.generation and not resumed):
+        raise Conflict("managed handback requires the local owner from the reserved activation")
+    require_no_pending_action(db, args.project)
+    require_handback_checkpoint(db, args, args.holder)
+    require_handback_recovery(db, activation, args.recovery_signal, now)
+    db.execute(
+        "INSERT INTO managed_handbacks(project, generation, activation_id, local_holder, cloud_holder, "
+        "checkpoint_sequence, recovery_id, state, updated) VALUES (?,?,?,?,?,?,?,'pending',?)",
+        (args.project, args.generation, activation["id"], args.holder, activation["cloud_holder"],
+         args.checkpoint_sequence, args.recovery_signal, now),
+    )
+    db.execute("UPDATE owner SET state='managed_handback_pending', pending_holder=?, updated=? WHERE project=?",
+               (activation["cloud_holder"], now, args.project))
+    journal(db, args.project, "managed_handback_staged",
+            {"activation_id": activation["id"], "generation": args.generation, "to": activation["cloud_holder"],
+             "checkpoint_sequence": args.checkpoint_sequence, "recovery_id": args.recovery_signal,
+             "pending": args.pending})
+
+
+def finish_handback(db, args, activation, owner, now):
+    handback = handback_row(db, args.project, args.generation)
+    claim = args.cmd == "handback-claim"
+    state = "claimed" if claim else "aborted"
+    if (handback is None or handback["activation_id"] != activation["id"]
+            or handback["checkpoint_sequence"] != args.checkpoint_sequence
+            or handback["cloud_holder" if claim else "local_holder"] != args.holder):
+        raise Fenced("FENCED: approved handback does not match the staged identity")
+    current = tuple(owner[key] for key in ("holder", "generation", "state", "pending_holder")) if owner else None
+    generation = args.generation + 1
+    if handback["state"] == state and current == (args.holder, generation, "active", None):
+        return
+    if (handback["state"] != "pending" or current != (
+            handback["local_holder"], args.generation, "managed_handback_pending", handback["cloud_holder"])):
+        raise Fenced("FENCED: handback is no longer pending at that generation")
+    require_no_pending_action(db, args.project)
+    if claim:
+        require_handback_checkpoint(db, args, handback["local_holder"])
+        require_handback_recovery(db, activation, handback["recovery_id"], now)
+    db.execute("UPDATE owner SET holder=?, generation=?, state='active', pending_holder=NULL, updated=? "
+               "WHERE project=?", (args.holder, generation, now, args.project))
+    db.execute("UPDATE managed_handbacks SET state=?, updated=? WHERE project=? AND generation=?",
+               (state, now, args.project, args.generation))
+    journal(db, args.project, "managed_handback_" + state,
+            {"activation_id": activation["id"], "generation": generation, "holder": args.holder,
+             "checkpoint_sequence": args.checkpoint_sequence})
+
+
+def cmd_managed_handback(args):
+    activation_scope(args, mutate=True)
+    if (not re.fullmatch(r"[a-f0-9]{32}", args.attempt) or not handover_match(args.holder, IDENTITY)
+            or args.generation < 1 or args.checkpoint_sequence < 1
+            or (args.cmd == "handback-stage" and args.recovery_signal < 1)):
+        raise Usage("handback requires a valid attempt, holder, generation, checkpoint sequence and recovery ID")
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        activation = db.execute("SELECT * FROM activations WHERE project=? AND id=? AND state='active'",
+                                (args.project, args.attempt)).fetchone()
+        if activation is None:
+            raise NotFound("no active local activation matches the requested handback")
+        owner = owner_row(db, args.project)
+        if args.cmd == "handback-stage":
+            stage_handback(db, args, activation, owner, time.time())
+        else:
+            finish_handback(db, args, activation, owner, time.time())
+        result = {"owner": dict(owner_row(db, args.project)),
+                  "handback": dict(handback_row(db, args.project, args.generation))}
+    print(json.dumps(result))
+    return EXIT_OK
+
+
 def handover_redact(row, *keys):
     result = dict(row)
     for key in keys:
@@ -1152,6 +1279,21 @@ def main(argv=None):
     sub.add_parser("handover-read", help="show the checkpoint and bounded report acknowledgement metadata")
     s = sub.add_parser("handover-context", help="also verify local checkpoint evidence")
     s.add_argument("--artifact-root", help="trusted directory (default: $HOS_HANDOVER_ARTIFACT_ROOT)")
+    for command, purpose in (
+        ("handback-stage", "fence local delegation and stage the approved checkpoint for cloud handback"),
+        ("handback-claim", "activate the original cloud holder after explicit approval and fresh recovery"),
+        ("handback-abort", "restore the local holder at a new generation"),
+    ):
+        s = sub.add_parser(command, help=purpose)
+        s.add_argument("--attempt", required=True, help="active local activation ID")
+        s.add_argument("--holder", required=True, help="local holder, or original cloud holder for claim")
+        s.add_argument("--generation", type=int, required=True, help="staged local owner generation")
+        s.add_argument("--checkpoint-sequence", type=int, required=True, help="reviewed checkpoint sequence")
+        s.add_argument("--approve", action="store_true", required=True, help="approve this exact handback operation")
+        if command == "handback-stage":
+            s.add_argument("--recovery-signal", type=int, required=True, help="reviewed original-source recovery ID")
+            s.add_argument("--pending", choices=("preserve",), required=True,
+                           help="preserve the checkpoint's assignments and pending decisions")
     for command, purpose in (("action-approve", "record operator approval for one managed action"),
                              ("action-reserve", "obtain the only external delivery grant for an approved action"),
                              ("action-resolve", "record a trusted observation of the external effect")):
@@ -1179,6 +1321,8 @@ def main(argv=None):
                 "activation-reserve": cmd_activation_reserve, "activation-status": cmd_activation_status,
                 "activation-finalize": cmd_activation_finalize, "handover-save": cmd_handover_save,
                 "handover-read": cmd_handover_read, "handover-context": cmd_handover_read,
+                "handback-stage": cmd_managed_handback, "handback-claim": cmd_managed_handback,
+                "handback-abort": cmd_managed_handback,
                 "action-approve": lambda args: action_authorization(args, reserve=False),
                 "action-reserve": lambda args: action_authorization(args, reserve=True),
                 "action-resolve": cmd_action_resolve, "action-status": cmd_action_status}

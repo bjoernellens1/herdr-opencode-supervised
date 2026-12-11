@@ -201,6 +201,44 @@ may still fulfill the request. Inspect the same Herdr server and preserve its te
 until reconciliation finishes. CPU fixtures cover launch, retry, and rollback. Validate the
 installed OpenCode build's native status and the live Herdr connection before enabling failover.
 
+## Approved cloud handback (F6)
+
+Use the approved checkpoint to carry active assignments, native session IDs and pending decisions
+back to the cloud. The local holder saves it at its current generation with `handover-save`.
+Review the saved sequence through `handover-context` before staging. Inspect the original cloud
+source with `quota-status --include-signal`. Its latest quota signal must be a fresh recovery
+recorded through `--expect-exhausted` after the local activation. This binds recovery to the
+original project's cloud quota feed and a specific exhausted observation.
+
+```bash
+HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-supervisor --project my-project handback-stage \
+  --attempt "$activation_id" --holder local-supervisor --generation 2 \
+  --checkpoint-sequence 4 --recovery-signal 12 --pending preserve --approve
+```
+
+Staging and the managed action ledger share one transaction. Reconcile any reserved or uncertain
+external action before staging. An approval that has no delivery grant stays recorded and
+cannot reserve after staging. Both supervisors are fenced while the handback is pending.
+The checkpoint preserves session references, and the shared inbox retains durable reports.
+
+```bash
+HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-supervisor --project my-project handback-claim \
+  --attempt "$activation_id" --holder codex:main --generation 2 \
+  --checkpoint-sequence 4 --approve
+```
+
+Only the original cloud holder can claim. Claim rechecks the approved checkpoint and recovery
+before granting the next generation. The cloud MCP session then uses `hos_claim` to adopt it.
+If quota evidence changes or expires, use `handback-abort` with the same attempt, local
+generation and checkpoint sequence, the local holder ID, and explicit approval. Abort restores
+local ownership at a newer generation. The original OpenCode session keeps its old launch pin
+and stays fenced for scoped delegation until HOS has a qualified rebind path. An operator can
+save an updated checkpoint for the newer generation before staging again.
+
+The existing manual commands still support legacy handbacks. Once managed handback is staged,
+the approved claim or abort closes it. This workflow requires explicit operator approval and
+does not start or resume a cloud agent.
+
 ## Managed action reservations (F7)
 
 The action ledger provides a transaction boundary for external effects such as spawning or

@@ -236,6 +236,20 @@ class ScopedMemexTests(unittest.TestCase):
                 ctx.memex_search(self.binary, self.index, self.source, "marker", 2)
         run.assert_not_called()
 
+    def test_installed_lookup_uses_release_pins_with_an_older_context_catalog(self):
+        installed = self.root / "installed"
+        data = installed / "context"
+        data.mkdir(parents=True)
+        (data / "extensions.json").write_text('[{"id":"memex"}]')
+        digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+        (data / "release-extensions.json").write_text(json.dumps([{"id": "memex", "linux_x86_64_binary_sha256": digest}]))
+        expected = json.dumps(self.record).encode()
+        with patch.object(ctx, "HERE", installed), patch.object(ctx, "DATA", data), \
+                patch.object(ctx.shutil, "which", return_value="/usr/bin/bwrap"), \
+                patch.object(ctx, "bounded_command", return_value=expected) as run:
+            self.assertEqual(ctx.memex_search(self.binary, self.index, self.source, "marker", 2), expected)
+        run.assert_called_once()
+
     def test_bounded_subprocess_rejects_an_oversize_stream(self):
         with self.assertRaisesRegex(ValueError, "byte limit"):
             ctx.bounded_command((sys.executable, "-c", "print('a' * 32768)"), env={}, limit=128, timeout=5)

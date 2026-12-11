@@ -344,7 +344,7 @@ cat <<'STATUS'"""))
         m = next((self.tmp / "state" / "repair-backups").iterdir()) / "manifest.txt"
         for rel in ("lib/hos-activate\t", "bin/hos-activate\t", "lib/hos-context\t", "lib/hos-context-eval\t",
                     "bin/hos-context\t", "bin/hos-context-eval\t",
-                    "context/extensions.json\t", "context/claude-mem.json\t"):
+                    "context/extensions.json\t", "context/claude-mem.json\t", "context/release-extensions.json\t"):
             self.assertIn(rel, m.read_text(), rel)
 
     def test_activate_keeps_existing_context_data(self):
@@ -354,6 +354,7 @@ cat <<'STATUS'"""))
         r = self.run_cmd("activate", "--repo", str(repo)); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.tmp / "lib" / "context" / "extensions.json").read_text(), '{"ext": "local"}')
         self.assertEqual((self.tmp / "lib" / "context" / "claude-mem.json").read_text(), '{"mem": "repo"}')
+        self.assertEqual((self.tmp / "lib" / "context" / "release-extensions.json").read_text(), '{"ext": "repo"}')
 
     def test_quota_hook_is_added_reinstalled_and_rolled_back_from_sealed_snapshots(self):
         repo = self.make_full_repo("quota-hook-repo")

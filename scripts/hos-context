@@ -294,7 +294,12 @@ def memex_search(binary, index, source, query, limit):
     bwrap = shutil.which("bwrap", path=os.defpath)
     if not bwrap:
         raise ValueError("Memex lookup requires Bubblewrap")
-    pins = json.loads((DATA / "extensions.json").read_bytes())
+    # The released copy stays in step with the installed command. The operator's
+    # context/extensions.json can predate executable checksums.
+    manifest = DATA / ("release-extensions.json" if DATA == HERE / "context" else "extensions.json")
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError("a regular HOS release pin manifest is required")
+    pins = json.loads(manifest.read_bytes())
     digest, = (item["linux_x86_64_binary_sha256"] for item in pins if item["id"] == "memex")
     index_fd = os.open(index, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:

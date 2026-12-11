@@ -64,6 +64,8 @@ HOS verifies both registered worktrees and the pinned Memex binary. It runs a
 bounded lexical search with the approved index mounted read-only in a private
 network namespace, then rechecks both worktrees before printing JSONL records.
 Each record carries the native source, session, record ID and source path.
+The installed command reads its executable checksum from the packaged release
+manifest alongside the operator's extension catalog.
 
 Native Memex tools can search across projects. Worker MCP permissions, global indexing and daemon enablement remain behind live scope and lifecycle qualification. Verify actual HOS OpenCode records and project/session identity before enabling capture or resume on live work. Keep native transcripts authoritative.
 

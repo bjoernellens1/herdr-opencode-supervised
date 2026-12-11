@@ -165,3 +165,32 @@ than six hours apart and have no intervening recovery count as one exhaustion ep
 callers and does not launch or inspect Herdr terminals itself. CPU fixtures cover the controller
 and simulated launch outcomes. The native launcher and live terminal verification require
 separate qualification.
+
+## Managed action reservations (F7)
+
+The action ledger provides a transaction boundary for external effects such as spawning or
+sending to a worker. It is available to trusted local callers. The legacy MCP adapter still
+uses the check described above until project-scoped target authorization is wired in.
+
+1. A trusted operator uses `action-approve ID --holder H --generation G --kind KIND --target T
+   --payload-sha256 HASH` with an explicit logical project. Approval binds the stable action
+   ID, holder generation, operation, target identity and digest of the exact authorized
+   request. Keep the payload outside the ledger. A different payload requires another approval.
+2. The managed adapter calls `action-reserve` with the same arguments. A single committed
+   reservation returns `granted: true`. Every retry returns `granted: false` for an already
+   reserved or resolved action, including a retry after a lost response. An approved action
+   from an older generation cannot reserve.
+3. Before any new dispatch after a restart, inspect `action-status` without an ID for the
+   outstanding reservation. Inspect the external target and verify that the original
+   dispatcher has finished or can no longer issue the effect. Record a trusted observation
+   with `action-resolve ID --holder H --generation G --outcome applied|absent|unknown`.
+   An applied effect can carry an observed stable identifier via `--reference`. Record
+   `absent` only with evidence the effect did not happen and cannot still happen. An unknown
+   outcome stays pending, blocks new grants and ownership changes, and is never retried
+   automatically. A new attempt after verified absence requires a new action ID and approval.
+
+Approval, reservation, resolution and their journal entries use SQLite transactions. While
+an effect is pending, manual transfer, handback and staged local activation cannot advance
+ownership. Other projects have independent reservations. An unexposed grant after a process
+failure can still require reconciliation. Direct `hc` and CLI operations outside the managed
+adapter remain outside this guarantee.

@@ -64,6 +64,13 @@ CREATE TABLE IF NOT EXISTS exhaustion_keys(
 CREATE TABLE IF NOT EXISTS handovers(
     project TEXT PRIMARY KEY, sequence INTEGER NOT NULL, holder TEXT NOT NULL,
     generation INTEGER NOT NULL, updated REAL NOT NULL, checkpoint TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS supervisor_actions(
+    project TEXT NOT NULL, id TEXT NOT NULL, holder TEXT NOT NULL, generation INTEGER NOT NULL,
+    kind TEXT NOT NULL, target TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
+    state TEXT NOT NULL, reference TEXT, created REAL NOT NULL, updated REAL NOT NULL,
+    PRIMARY KEY(project, id), CHECK (state IN ('approved','reserved','uncertain','applied','absent')));
+CREATE UNIQUE INDEX IF NOT EXISTS supervisor_one_pending_action ON supervisor_actions(project)
+    WHERE state IN ('reserved','uncertain');
 """
 
 SIGNAL_KINDS = ("quota_exhausted", "quota_recovered", "api_error")
@@ -87,6 +94,8 @@ HANDOVER_SECRET = re.compile(
     r"(?i)\b(?:bearer\s+\S+|(?:api[_ -]?key|password|secret|access[_ -]?token)\s*[:=]\s*\S+|"
     r"sk-[\w-]{16,}|gh[pousr]_[\w]{16,}|github_pat_[\w_]{16,})|-----BEGIN [^-]+PRIVATE KEY-----"
 )
+ACTION_KINDS = ("spawn", "send", "cancel", "interrupt")
+ACTION_OUTCOMES = {"applied": "applied", "absent": "absent", "unknown": "uncertain"}
 
 
 def state_dir():
@@ -136,6 +145,17 @@ def require_current(db, project, holder, generation):
     if holder == row["holder"] and generation == row["generation"] and row["state"] == "active":
         return row
     raise Fenced(fence_message(project, row, holder, generation))
+
+
+def pending_action(db, project):
+    return db.execute("SELECT * FROM supervisor_actions WHERE project=? AND state IN ('reserved','uncertain')",
+                      (project,)).fetchone()
+
+
+def require_no_pending_action(db, project):
+    action = pending_action(db, project)
+    if action is not None:
+        raise Conflict(f"action {action['id']!r} is {action['state']}; reconcile its external effect first")
 
 
 def cmd_init(args):
@@ -257,6 +277,7 @@ def cmd_transfer(args):
             raise NotFound(f"project {args.project!r} has no owner row (run init)")
         if row["state"] == "activation_pending":
             raise Conflict("local activation is pending; reconcile the launch before transfer")
+        require_no_pending_action(db, args.project)
         if args.h_from is not None and args.h_from != row["holder"]:
             raise Conflict(f"--from {args.h_from!r} does not match the current holder {row['holder']!r}")
         if args.to == row["holder"]:
@@ -287,6 +308,7 @@ def cmd_handback(args):
             raise NotFound(f"project {args.project!r} has no owner row (run init)")
         if row["state"] != "active":
             raise Conflict(f"handback needs state 'active', project is {row['state']!r}")
+        require_no_pending_action(db, args.project)
         if row["holder"] == args.to:
             raise Conflict(f"holder cannot hand back to itself ({args.to!r})")
         db.execute("UPDATE owner SET state='handback_pending', pending_holder=?, updated=? WHERE project=?",
@@ -307,6 +329,7 @@ def cmd_claim(args):
     try:
         row = owner_row(db, args.project)
         if row is not None and row["state"] == "handback_pending" and row["pending_holder"] == args.holder:
+            require_no_pending_action(db, args.project)
             new_gen = row["generation"] + 1
             db.execute("UPDATE owner SET holder=?, generation=?, state='active', pending_holder=NULL, updated=? "
                        "WHERE project=?", (args.holder, new_gen, time.time(), args.project))
@@ -568,6 +591,8 @@ def activation_decision(db, args, lane, unavailable_reason, now, expected_signal
                        (args.project, signal_id)).fetchone()
     if prior is not None:
         return {"status": "already_attempted", "attempt": activation_attempt(prior)}
+    if pending_action(db, args.project) is not None:
+        return {"status": "queued", "reason": "action_reconciliation_required", "signal_id": signal_id}
     if lane is None:
         return {"status": "queued", "reason": unavailable_reason, "signal_id": signal_id}
     return {"status": "ready", "signal_id": signal_id, **lane}
@@ -969,6 +994,94 @@ def cmd_handover_read(args):
     return EXIT_OK
 
 
+def action_scope(args):
+    if not args.project_explicit or args.project == "default" or not IDENTITY.fullmatch(args.project):
+        raise Usage("managed actions require an explicit logical project other than 'default'")
+    if args.id is not None and not IDENTITY.fullmatch(args.id):
+        raise Usage("invalid action ID")
+
+
+def action_row(db, project, action_id):
+    return db.execute("SELECT * FROM supervisor_actions WHERE project=? AND id=?", (project, action_id)).fetchone()
+
+
+def require_action_holder(db, args):
+    if not IDENTITY.fullmatch(args.holder) or not 1 <= args.generation <= 2**63 - 1:
+        raise Usage("action requires a valid holder and positive generation")
+    if require_current(db, args.project, args.holder, args.generation) is None:
+        raise Fenced("FENCED: managed actions require a project owner")
+
+
+def action_authorization(args, reserve):
+    """Record operator consent, or issue the sole delivery grant for a matching approval."""
+    action_scope(args)
+    if not IDENTITY.fullmatch(args.target) or not re.fullmatch(r"[a-f0-9]{64}", args.payload_sha256):
+        raise Usage("action requires a named target and lowercase SHA-256 payload digest")
+    identity = {"holder": args.holder, "generation": args.generation, "kind": args.kind,
+                "target": args.target, "payload_sha256": args.payload_sha256}
+    granted = False
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        require_action_holder(db, args)
+        row = action_row(db, args.project, args.id)
+        if row is not None and any(row[key] != value for key, value in identity.items()):
+            raise Conflict("action ID is already bound to another owner generation, target or payload")
+        if reserve:
+            if row is None:
+                raise NotFound("action requires a matching approval")
+            if row["state"] == "approved":
+                require_no_pending_action(db, args.project)
+                db.execute("UPDATE supervisor_actions SET state='reserved', updated=? WHERE project=? AND id=?",
+                           (time.time(), args.project, args.id))
+                journal(db, args.project, "action_reserved", {"id": args.id, "generation": args.generation})
+                granted = True
+        elif row is None:
+            now = time.time()
+            db.execute("INSERT INTO supervisor_actions "
+                       "(project, id, holder, generation, kind, target, payload_sha256, state, created, updated) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)",
+                       (args.project, args.id, *identity.values(), now, now))
+            journal(db, args.project, "action_approved", {"id": args.id, "generation": args.generation})
+        result = dict(action_row(db, args.project, args.id))
+    # The caller may act only after receiving this grant from a committed transaction.
+    print(json.dumps({"granted": granted, "action": result} if reserve else result))
+    return EXIT_OK
+
+
+def cmd_action_status(args):
+    action_scope(args)
+    with connect(args.project) as db:
+        row = pending_action(db, args.project) if args.id is None else action_row(db, args.project, args.id)
+        if row is None and args.id is not None:
+            raise NotFound("no such action in this project")
+    print(json.dumps(dict(row) if row is not None else None))
+    return EXIT_OK
+
+
+def cmd_action_resolve(args):
+    action_scope(args)
+    if args.reference is not None and (args.outcome != "applied" or not IDENTITY.fullmatch(args.reference)):
+        raise Usage("a result reference must be an identifier for an applied action")
+    state = ACTION_OUTCOMES[args.outcome]
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        require_action_holder(db, args)
+        row = action_row(db, args.project, args.id)
+        if row is None:
+            raise NotFound("no such action in this project")
+        if (row["holder"], row["generation"]) != (args.holder, args.generation):
+            raise Fenced("FENCED: action belongs to another holder generation")
+        if (row["state"], row["reference"]) != (state, args.reference):
+            if row["state"] not in ("reserved", "uncertain"):
+                raise Conflict("action must be pending or already have the same resolution")
+            db.execute("UPDATE supervisor_actions SET state=?, reference=?, updated=? WHERE project=? AND id=?",
+                       (state, args.reference, time.time(), args.project, args.id))
+            journal(db, args.project, "action_" + state, {"id": args.id, "generation": args.generation})
+            row = action_row(db, args.project, args.id)
+    print(json.dumps(dict(row)))
+    return EXIT_OK
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="hos-supervisor", description=__doc__.splitlines()[0])
     p.add_argument("--project", default=None, help="project name (default: $HOS_SUPERVISOR_PROJECT or 'default')")
@@ -1039,6 +1152,22 @@ def main(argv=None):
     sub.add_parser("handover-read", help="show the checkpoint and bounded report acknowledgement metadata")
     s = sub.add_parser("handover-context", help="also verify local checkpoint evidence")
     s.add_argument("--artifact-root", help="trusted directory (default: $HOS_HANDOVER_ARTIFACT_ROOT)")
+    for command, purpose in (("action-approve", "record operator approval for one managed action"),
+                             ("action-reserve", "obtain the only external delivery grant for an approved action"),
+                             ("action-resolve", "record a trusted observation of the external effect")):
+        s = sub.add_parser(command, help=purpose)
+        s.add_argument("id")
+        s.add_argument("--holder", required=True)
+        s.add_argument("--generation", required=True, type=int)
+        if command == "action-resolve":
+            s.add_argument("--outcome", required=True, choices=tuple(ACTION_OUTCOMES))
+            s.add_argument("--reference", help="observed stable identifier for an applied effect")
+        else:
+            s.add_argument("--kind", required=True, choices=ACTION_KINDS)
+            s.add_argument("--target", required=True)
+            s.add_argument("--payload-sha256", required=True)
+    s = sub.add_parser("action-status", help="inspect a named or the pending managed action")
+    s.add_argument("id", nargs="?")
     args = p.parse_args(argv)
     project = args.project or os.environ.get("HOS_SUPERVISOR_PROJECT")
     args.project_explicit = project is not None
@@ -1049,7 +1178,10 @@ def main(argv=None):
                 "quota-status": cmd_quota_status, "activation-plan": cmd_activation_plan,
                 "activation-reserve": cmd_activation_reserve, "activation-status": cmd_activation_status,
                 "activation-finalize": cmd_activation_finalize, "handover-save": cmd_handover_save,
-                "handover-read": cmd_handover_read, "handover-context": cmd_handover_read}
+                "handover-read": cmd_handover_read, "handover-context": cmd_handover_read,
+                "action-approve": lambda args: action_authorization(args, reserve=False),
+                "action-reserve": lambda args: action_authorization(args, reserve=True),
+                "action-resolve": cmd_action_resolve, "action-status": cmd_action_status}
     try:
         return handlers[args.cmd](args)
     except Fenced as exc:

@@ -230,7 +230,9 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, docs/FA
 ## F7 fencing and restart recovery (P1) {#recovery}
 needs: [handback]
 files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, tests/**, docs/FAILOVER.md]
-- [ ] Address check-then-act race with transactional reservation/idempotency and reconcile external effects {#recovery-fence}
+- [~] Address check-then-act race with transactional reservation/idempotency and reconcile external effects {#recovery-fence}
+  by: cloud-vision
+  tech: The action ledger binds approvals to an owner generation, target and payload digest. A committed reservation grants delivery once. Uncertain actions interlock transfer and activation until reconciled. The first project-scoped native executor is in progress.
 - [x] Fix dedupe key collision and stable report identity; preserve schema migration and old history {#recovery-dedupe}
   by: cloud-sharing
   tech: The additive SQLite index distinguishes exhaustion by natural key and recovery epoch while retaining legacy signal rows. Terminal-linked report retries reuse the stored identity and acknowledgment. CPU tests cover history migration, simultaneous retries and stale recovery checks. External notifications can still repeat.

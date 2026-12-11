@@ -1,0 +1,61 @@
+# Project-scoped HOS delegation
+
+For a named managed project, the MCP adapter exposes `hos_spawn` through the F7 action ledger.
+It also keeps the project's durable inbox, handover reader, acknowledgement and claim tools for cloud supervisors.
+The named-project interface omits commands that would address a worker by a global Herdr name.
+An unmanaged adapter and the legacy default-project interface keep their previous behavior.
+
+A trusted operator sets `HOS_SUPERVISOR_PROJECT`, `HOS_SUPERVISOR_ID`, `HOS_MCP_PROJECT_ROOT` and
+`HOS_MCP_DELEGATION_WORKTREE` when registering the MCP adapter. The project root and the distinct
+linked worker checkout must both be Git roots and share a Git common directory. A managed local
+supervisor uses its verified native terminal checkout as the project root and requires its
+original activation ID, terminal and explicit generation. Its adapter exposes spawn only when
+a separate worker worktree is configured. The local OpenCode role needs a separately qualified
+permission for this tool before the model can call it.
+
+Spawn currently uses the ordinary interactive worker template and its accelerator admission.
+Same-lane delegation from a running local supervisor requires the shared worker path to be wired and qualified.
+
+`hos_spawn` takes `action_id`, `role`, `name`, `task` and the full `expected_head`. The request cannot
+specify a working directory; the adapter uses the operator-configured worktree. The operator
+approves the exact request against the current holder generation. The following example computes
+the target and payload digest for an operator-reviewed `request.json` containing the MCP arguments.
+
+```bash
+python3 - request.json <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+request = json.loads(Path(sys.argv[1]).read_text())
+action_id = request.pop("action_id")
+worktree = Path(os.environ["HOS_MCP_DELEGATION_WORKTREE"]).resolve(strict=True)
+git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+common_dir = subprocess.check_output(
+    ["git", "-C", str(worktree), "rev-parse", "--path-format=absolute", "--git-common-dir"], env=git_env, text=True,
+).strip()
+hc = os.environ.get("HOS_HC") or "hc"
+core = json.loads(subprocess.check_output([hc, "server", "status", "--json"], text=True))["core"]["id"]
+target = f"worktree:{core}:{hashlib.sha256(os.fsencode(worktree)).hexdigest()}"
+request.update(cwd=str(worktree), git_common_dir=str(Path(common_dir).resolve(strict=True)),
+               expected_head=request["expected_head"].lower())
+digest = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+controller = Path.home() / ".local/lib/herdr-opencode-supervised/hos-supervisor"
+subprocess.run([
+    str(controller), "--project", os.environ["HOS_SUPERVISOR_PROJECT"], "action-approve", action_id,
+    "--holder", os.environ["HOS_SUPERVISOR_ID"], "--generation", os.environ["HOS_SUPERVISOR_GEN"],
+    "--kind", "spawn", "--target", target, "--payload-sha256", digest,
+], check=True)
+PY
+```
+
+Only a single grant from the ledger reaches native `hc run`. The adapter verifies the created
+terminal through its address and checks its checkout and labels. It persists the core ID and
+the terminal address for an applied result. A lost or contradictory native reply leaves the
+action uncertain. Inspect `action-status` and reconcile against the original core, the
+`hos-project`, `hos-action` and `hos-worktree` labels and the exact native terminal details.
+Confirm the original dispatch has quiesced before recording absence. Reconciliation never
+starts another worker. Native shell actions remain outside the ledger.

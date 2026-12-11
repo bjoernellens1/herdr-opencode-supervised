@@ -579,8 +579,10 @@ def resume_environment():
     generation = os.environ.get("HOS_SUPERVISOR_GEN", "")
     nonce = os.environ.get(RESUME_NONCE_ENV, "")
     path = Path(os.environ.get(RESUME_MANIFEST_ENV, ""))
+    provider, separator, label = holder.partition(":")
     if (project == "default" or not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder)
-            or not holder.startswith("claude:") or not re.fullmatch(r"[1-9][0-9]{0,18}", generation)
+            or provider != "claude" or (separator and not IDENTITY.fullmatch(label))
+            or not re.fullmatch(r"[1-9][0-9]{0,18}", generation)
             or not 3 <= int(generation) <= 2**63 - 1 or not re.fullmatch(r"[a-f0-9]{32}", nonce)
             or not path.is_absolute() or ".." in path.parts or not path.name):
         raise ValueError("Invalid Claude resume environment")
@@ -599,11 +601,12 @@ def private_resume_json(directory, name):
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if (info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode)
-                or stat.S_IMODE(info.st_mode) != 0o600 or not 1 <= info.st_size <= 16384):
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or not 1 <= info.st_size <= 16384):
             raise ValueError("Invalid private resume file")
         raw = stream.read(16385)
         after = os.fstat(stream.fileno())
-        if len(raw) != info.st_size or after.st_mtime_ns != info.st_mtime_ns:
+        named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if len(raw) != info.st_size or after != named or after.st_mtime_ns != info.st_mtime_ns or after.st_ctime_ns != info.st_ctime_ns:
             raise ValueError("Private resume file changed")
     result = json.loads(raw, object_pairs_hook=unique)
     if not isinstance(result, dict):
@@ -632,7 +635,7 @@ def require_resume_attestation():
                 or any(receipt[key] != manifest[key] for key in RESUME_FIELDS)
                 or type(receipt["generation"]) is not int or type(manifest["generation"]) is not int
                 or type(receipt["original_generation"]) is not int
-                or not 1 <= receipt["original_generation"] < receipt["generation"]
+                or not 1 <= receipt["original_generation"] < receipt["generation"] - 1
                 or type(receipt["checkpoint_sequence"]) is not int or type(manifest["checkpoint_sequence"]) is not int
                 or not 1 <= receipt["checkpoint_sequence"] <= 2**63 - 1):
             raise ValueError("Resume receipt does not match launch scope")

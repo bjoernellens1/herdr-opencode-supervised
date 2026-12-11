@@ -86,6 +86,9 @@ class CloudResumeTools(unittest.TestCase):
             self.write(other, self.receipt)
             self.receipt_path.symlink_to(other)
             self.assertTrue(self.call("hos_ack", {"id": "pending"})["isError"])
+            self.receipt_path.unlink()
+            os.link(other, self.receipt_path)
+            self.assertTrue(self.call("hos_ack", {"id": "pending"})["isError"])
             supervisor.assert_not_called()
 
     def test_stale_controller_failure_and_unverified_checkpoint_return_no_data(self):

@@ -134,6 +134,9 @@ class ClaudeResumeHookTests(unittest.TestCase):
             self.launch.chmod(0o700)
             self.path.chmod(0o644)
             self.invoke(expect=1)
+            self.path.chmod(0o400)
+            self.invoke(expect=1)
+            self.path.chmod(0o600)
             for changes in ({"nonce": "A" * 32}, {"checkpoint_sequence": True}, {"generation": 2},
                             {"provider": "codex"}, {"capture_on_close": False}):
                 with self.subTest(changes=changes):

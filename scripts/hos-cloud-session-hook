@@ -155,7 +155,7 @@ def load_resume_manifest(path):
         private_directory(directory)
         raw, original = read_owner_file(directory, path.name, MANIFEST_BYTES)
         manifest = json_object(raw)
-        if (manifest.keys() != RESUME_FIELDS or path.name == RESUME_ARTIFACT
+        if (manifest.keys() != RESUME_FIELDS or path.name == RESUME_ARTIFACT or stat.S_IMODE(original.st_mode) != 0o600
                 or not matches(manifest["attempt"], ENROLLMENT) or not matches(manifest["nonce"], ENROLLMENT)
                 or not matches(manifest["session"], SESSION) or not matches(manifest["revision"], REVISION)
                 or type(manifest["checkpoint_sequence"]) is not int

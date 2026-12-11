@@ -85,7 +85,14 @@ QUOTA_KINDS = ("quota_exhausted", "quota_recovered")
 DEFAULT_QUOTA_MAX_AGE = 21600.0
 ACTIVATION_PROFILES = {"gpu": {"q8"}, "npu": {"light", "balanced", "fast", "quality"}}
 ACTIVATION_PENDING = ("reserved", "needs_reconciliation")
+SUPERVISION_POLICIES = {
+    "cloud-only": ("cloud", False, False),
+    "auto-failover": ("cloud", True, True),
+    "local-first": ("local", True, True),
+    "local-only": ("local", False, False),
+}
 IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
+LOCAL_HOLDER = re.compile(r"local(?:[-:][a-zA-Z0-9][a-zA-Z0-9_.:-]{0,121})?")
 HANDOVER_PATH = re.compile(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+){0,15}")
 HANDOVER_DIGEST = re.compile(r"[0-9a-f]{64}")
 HANDOVER_REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
@@ -144,12 +151,53 @@ def fence_message(project, row, holder, generation):
             f"state {row['state']!r}; caller {holder!r} generation {generation} is stale")
 
 
+def supervision_policy():
+    explicit = os.environ.get("HOS_SUPERVISOR_POLICY")
+    if explicit:
+        mode, source = explicit, "explicit"
+    elif os.environ.get("HOS_SUPERVISOR_AUTO_FAILOVER") == "1":
+        mode, source = "auto-failover", "legacy-opt-in"
+    else:
+        mode, source = "cloud-only", "default"
+    if mode not in SUPERVISION_POLICIES:
+        raise Usage("HOS_SUPERVISOR_POLICY must be cloud-only, auto-failover, local-first or local-only")
+    preferred, activation, handback = SUPERVISION_POLICIES[mode]
+    return {"policy": mode, "source": source, "preferred_holder": preferred,
+            "quota_activation": activation, "cloud_handback": handback}
+
+
+def cmd_policy(_args):
+    print(json.dumps(supervision_policy()))
+    return EXIT_OK
+
+
+def require_policy_holder(holder, previous=None):
+    policy = supervision_policy()
+    if policy["source"] != "explicit":
+        return  # preserve arbitrary existing holder names on the legacy admin interface
+    mode = policy["policy"]
+    cloud = activation_provider(holder) is not None
+    if mode == "local-only" and not LOCAL_HOLDER.fullmatch(holder):
+        raise Fenced("FENCED: local-only policy requires a local holder identity")
+    if mode == "cloud-only" and not cloud:
+        raise Fenced("FENCED: cloud-only policy requires a cloud holder identity")
+    if mode == "local-first" and previous is not None and cloud and activation_provider(previous) is None:
+        raise Fenced("FENCED: local-first cloud escalation requires approved managed handback")
+
+
+def require_policy_transition(feature):
+    policy = supervision_policy()
+    if not policy[feature]:
+        raise Usage(f"{policy['policy']} supervisor policy prohibits {feature.replace('_', ' ')}")
+
+
 def require_current(db, project, holder, generation):
     """Raise Fenced unless the caller holds the project right now. No owner row => unmanaged: allowed."""
     row = owner_row(db, project)
     if row is None:
         return None
     if holder == row["holder"] and generation == row["generation"] and row["state"] == "active":
+        require_policy_holder(holder)
         return row
     raise Fenced(fence_message(project, row, holder, generation))
 
@@ -166,6 +214,7 @@ def require_no_pending_action(db, project):
 
 
 def cmd_init(args):
+    require_policy_holder(args.holder)
     db = connect(args.project)
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -264,15 +313,13 @@ def cmd_ack(args):
 
 def cmd_check(args):
     db = connect(args.project)
-    row = owner_row(db, args.project)
+    row = require_current(db, args.project, args.holder, args.generation)
     if row is None:
         print(json.dumps({"managed": False}))  # unmanaged project is not fenced
         return EXIT_OK
-    if args.holder == row["holder"] and args.generation == row["generation"] and row["state"] == "active":
-        print(json.dumps({"managed": True, "ok": True, "holder": row["holder"],
-                          "generation": row["generation"], "state": row["state"]}))
-        return EXIT_OK
-    raise Fenced(fence_message(args.project, row, args.holder, args.generation))
+    print(json.dumps({"managed": True, "ok": True, "holder": row["holder"],
+                      "generation": row["generation"], "state": row["state"]}))
+    return EXIT_OK
 
 
 def cmd_transfer(args):
@@ -286,6 +333,7 @@ def cmd_transfer(args):
             raise Conflict("local activation is pending; reconcile the launch before transfer")
         if row["state"] == "managed_handback_pending":
             raise Conflict("managed handback needs an approved handback-claim or handback-abort")
+        require_policy_holder(args.to, previous=row["holder"])
         require_no_pending_action(db, args.project)
         if args.h_from is not None and args.h_from != row["holder"]:
             raise Conflict(f"--from {args.h_from!r} does not match the current holder {row['holder']!r}")
@@ -317,6 +365,7 @@ def cmd_handback(args):
             raise NotFound(f"project {args.project!r} has no owner row (run init)")
         if row["state"] != "active":
             raise Conflict(f"handback needs state 'active', project is {row['state']!r}")
+        require_policy_holder(args.to, previous=row["holder"])
         require_no_pending_action(db, args.project)
         if row["holder"] == args.to:
             raise Conflict(f"holder cannot hand back to itself ({args.to!r})")
@@ -340,6 +389,7 @@ def cmd_claim(args):
         if row is not None and row["state"] == "managed_handback_pending":
             raise Conflict("managed handback needs an approved handback-claim")
         if row is not None and row["state"] == "handback_pending" and row["pending_holder"] == args.holder:
+            require_policy_holder(args.holder, previous=row["holder"])
             require_no_pending_action(db, args.project)
             new_gen = row["generation"] + 1
             db.execute("UPDATE owner SET holder=?, generation=?, state='active', pending_holder=NULL, updated=? "
@@ -350,6 +400,7 @@ def cmd_claim(args):
             print(json.dumps(new))
             return EXIT_OK
         if row is not None and row["state"] == "active" and row["holder"] == args.holder:
+            require_policy_holder(args.holder)
             db.rollback()  # idempotent: nothing mutated
             print(json.dumps(dict(row)))
             return EXIT_OK
@@ -513,11 +564,9 @@ def cmd_quota_status(args):
     return EXIT_OK
 
 
-def activation_scope(args, mutate=False):
+def activation_scope(args):
     if not args.project_explicit or args.project == "default" or not IDENTITY.fullmatch(args.project):
         raise Usage("activation requires an explicit logical project other than 'default'")
-    if mutate and os.environ.get("HOS_SUPERVISOR_AUTO_FAILOVER") != "1":
-        raise Usage("activation mutations require HOS_SUPERVISOR_AUTO_FAILOVER=1")
 
 
 def activation_object(raw, label):
@@ -623,7 +672,8 @@ def cmd_activation_plan(args):
 
 
 def cmd_activation_reserve(args):
-    activation_scope(args, mutate=True)
+    activation_scope(args)
+    require_policy_transition("quota_activation")
     lane, reason = check_activation_request(args)
     if args.signal_id < 1:
         raise Usage("activation requires a positive signal ID from activation-plan")
@@ -713,7 +763,7 @@ def activate_outcome(db, attempt, outcome, terminal, now):
 
 
 def cmd_activation_finalize(args):
-    activation_scope(args, mutate=True)
+    activation_scope(args)
     receipt = activation_object(args.receipt, "receipt")
     identity_keys = {"id", "project", "generation", "local_holder", "backend", "profile"}
     outcome = receipt.get("outcome")
@@ -725,6 +775,8 @@ def cmd_activation_finalize(args):
             (terminal is not None and (not isinstance(terminal, str) or not IDENTITY.fullmatch(terminal))) or
             (outcome == "ready" and terminal is None) or (outcome == "absent" and terminal is not None)):
         raise Usage("invalid activation receipt")
+    if outcome == "ready":
+        require_policy_transition("quota_activation")
     with connect(args.project) as db:
         db.execute("BEGIN IMMEDIATE")
         attempt = db.execute("SELECT * FROM activations WHERE project=? AND id=?",
@@ -959,7 +1011,9 @@ def finish_handback(db, args, activation, owner, now):
 
 
 def cmd_managed_handback(args):
-    activation_scope(args, mutate=True)
+    activation_scope(args)
+    if args.cmd != "handback-abort":
+        require_policy_transition("cloud_handback")
     if (not re.fullmatch(r"[a-f0-9]{32}", args.attempt) or not handover_match(args.holder, IDENTITY)
             or args.generation < 1 or args.checkpoint_sequence < 1
             or (args.cmd == "handback-stage" and args.recovery_signal < 1)):
@@ -1216,6 +1270,7 @@ def main(argv=None):
     s = sub.add_parser("init", help="create the owner row (generation=1, state=active)")
     s.add_argument("--holder", required=True)
     s = sub.add_parser("owner", help="print the owner row")
+    sub.add_parser("policy", help="show the effective supervisor mode and transition permissions")
     s = sub.add_parser("report", help="store a durable report (dedupes by id)")
     s.add_argument("--worker", required=True)
     s.add_argument("--text", required=True)
@@ -1314,7 +1369,7 @@ def main(argv=None):
     project = args.project or os.environ.get("HOS_SUPERVISOR_PROJECT")
     args.project_explicit = project is not None
     args.project = project or "default"
-    handlers = {"init": cmd_init, "owner": cmd_owner, "report": cmd_report, "inbox": cmd_inbox,
+    handlers = {"init": cmd_init, "owner": cmd_owner, "policy": cmd_policy, "report": cmd_report, "inbox": cmd_inbox,
                 "ack": cmd_ack, "check": cmd_check, "transfer": cmd_transfer, "handback": cmd_handback,
                 "claim": cmd_claim, "journal": cmd_journal, "signal": cmd_signal, "signals": cmd_signals,
                 "quota-status": cmd_quota_status, "activation-plan": cmd_activation_plan,

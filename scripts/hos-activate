@@ -126,10 +126,12 @@ def worktree_available(hos, root):
     return True
 
 
-def launch_argv(attempt, root):
-    variables = {"HOS_SUPERVISOR_AUTO_FAILOVER": "1", "HOS_SUPERVISOR_PROJECT": attempt["project"],
+def launch_argv(attempt, root, policy):
+    variables = {"HOS_SUPERVISOR_POLICY": policy["policy"], "HOS_SUPERVISOR_PROJECT": attempt["project"],
                  "HOS_SUPERVISOR_ID": attempt["local_holder"], "HOS_SUPERVISOR_GEN": str(attempt["generation"]),
                  "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"]}
+    if policy["source"] == "legacy-opt-in":
+        variables["HOS_SUPERVISOR_AUTO_FAILOVER"] = "1"
     for key in ("HOS_SUPERVISOR_STATE_DIR", "HOS_HOST_ENV", "XDG_RUNTIME_DIR"):
         if value := os.environ.get(key):
             variables[key] = str(Path(value).resolve())
@@ -309,7 +311,7 @@ def activate(args, hos, directory):
     attempt = result["attempt"]
     path = directory / (attempt["id"] + ".json")
     intent = {key: attempt[key] for key in IDENTITY}
-    intent.update(core=core, root=root, argv=launch_argv(attempt, root), phase="prepared", terminal=None)
+    intent.update(core=core, root=root, argv=launch_argv(attempt, root, args.policy), phase="prepared", terminal=None)
     save_intent(path, intent)
     env, profiles = qualified_lanes(hos)
     backend, profile = attempt["backend"], attempt["profile"]
@@ -359,11 +361,13 @@ def main(argv=None):
         parser.error("explicit logical project other than 'default' required")
     if not 0 <= args.wait <= 60:
         parser.error("--wait must be in 0..60")
-    if os.environ.get("HOS_SUPERVISOR_AUTO_FAILOVER") != "1":
-        parser.error("launch and reconciliation require HOS_SUPERVISOR_AUTO_FAILOVER=1")
     if args.command == "reconcile" and not ATTEMPT_ID.fullmatch(args.attempt):
         parser.error("invalid activation attempt ID")
     try:
+        if args.command == "launch":
+            args.policy = controller(args.project, "policy")
+            if not isinstance(args.policy, dict) or args.policy.get("quota_activation") is not True:
+                parser.error("effective supervisor policy prohibits quota activation")
         hos = load_hos()
         directory = launch_dir()
         lock = directory / (hashlib.sha256(args.project.encode()).hexdigest() + ".lock")

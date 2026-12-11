@@ -134,7 +134,9 @@ interactive Claude quota-wait notification still require live qualification.
 
 Use the same explicit logical project for the cloud supervisor, hook adapters and activator.
 The cloud holder is named for its quota source (`codex` or `claude`, optionally with a `:label`).
-Reservation and finalization require `HOS_SUPERVISOR_AUTO_FAILOVER=1`. The current owner generation
+Reservation and ready finalization require an effective supervisor policy that permits quota activation.
+The legacy `HOS_SUPERVISOR_AUTO_FAILOVER=1` opt-in still selects `auto-failover` when an explicit mode is unset.
+See [supervision policies](SUPERVISION.md). The current owner generation
 must match the generation passed to the planner. Reports from the same source that arrive less
 than six hours apart and have no intervening recovery count as one exhaustion episode.
 

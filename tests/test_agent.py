@@ -114,6 +114,28 @@ class Agent(unittest.TestCase):
         gateway.assert_not_called()
         launch.assert_not_called()
 
+    def test_explicit_supervisor_policy_is_checked_before_agent_slot(self):
+        activation = "0123456789abcdef0123456789abcdef"
+        env = {"HOS_SUPERVISOR_PROJECT": "hos", "HOS_SUPERVISOR_ID": "local-qwen4", "HOS_SUPERVISOR_GEN": "8",
+               "HOS_SUPERVISOR_ACTIVATION_ID": activation, "HC_TERMINAL_ID": "terminal-8",
+               "HOS_SUPERVISOR_POLICY": "local-first"}
+        args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role="local-supervisor", name="failover-test",
+                                  npu_profile=None, opencode=None)
+        attempt = {"id": activation, "project": "hos", "local_holder": "local-qwen4", "generation": 8,
+                   "state": "reserved", "profile": "q8", "backend": "gpu", "launch_name": args.name}
+        with patch.dict(os.environ, env, clear=True), patch.object(hos, "git", return_value=self.tmp.name):
+            denial = SimpleNamespace(returncode=0, stdout=json.dumps(dict(policy="cloud-only", quota_activation=False)))
+            with patch.object(hos.sp, "run", return_value=denial) as controller:
+                with self.assertRaisesRegex(RuntimeError, "policy does not permit"):
+                    hos.local_supervisor_reservation(args, "gpu", "q8", args.name, Path(self.tmp.name))
+            self.assertEqual(controller.call_args.args[0][2:], ["--project", "hos", "policy"])
+            allowed = SimpleNamespace(returncode=0, stdout=json.dumps(dict(policy="local-first", quota_activation=True)))
+            found = SimpleNamespace(returncode=0, stdout=json.dumps(attempt))
+            with patch.object(hos.sp, "run", side_effect=[allowed, found]) as controller:
+                pin = hos.local_supervisor_reservation(args, "gpu", "q8", args.name, Path(self.tmp.name))
+            self.assertEqual(pin["attempt"], activation)
+            self.assertEqual([call.args[0][-1] for call in controller.call_args_list], ["policy", "activation-status"])
+
     def test_local_supervisor_rejects_wrong_reservation(self):
         activation = "0123456789abcdef0123456789abcdef"
         env = {"HOS_SUPERVISOR_AUTO_FAILOVER": "1", "HOS_SUPERVISOR_PROJECT": "hos",

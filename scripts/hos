@@ -1225,8 +1225,9 @@ def local_supervisor_reservation(args, backend, profile, name, root):
     generation = os.environ.get("HOS_SUPERVISOR_GEN", "")
     activation = os.environ.get("HOS_SUPERVISOR_ACTIVATION_ID", "")
     terminal = os.environ.get("HC_TERMINAL_ID", "")
+    policy = os.environ.get("HOS_SUPERVISOR_POLICY")
     identity = r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}"
-    if (os.environ.get("HOS_SUPERVISOR_AUTO_FAILOVER") != "1" or not args.dir or not args.name or
+    if ((not policy and os.environ.get("HOS_SUPERVISOR_AUTO_FAILOVER") != "1") or not args.dir or not args.name or
             args.backend not in ("gpu", "npu") or project == "default" or not re.fullmatch(identity, project) or
             not re.fullmatch(identity, holder) or not re.fullmatch(r"[1-9][0-9]{0,18}", generation) or
             not re.fullmatch(r"[a-f0-9]{32}", activation) or not re.fullmatch(identity, terminal)):
@@ -1235,6 +1236,15 @@ def local_supervisor_reservation(args, backend, profile, name, root):
     if Path(git(root, "rev-parse", "--show-toplevel")) != root:
         raise ValueError("Local supervisor requires the assigned Git checkout root")
     controller = Path(__file__).resolve().with_name("hos-supervisor")
+    if policy:
+        resolved = sp.run([sys.executable, str(controller), "--project", project, "policy"],
+                          capture_output=True, text=True, timeout=5, check=False)
+        try:
+            configured = json.loads(resolved.stdout) if resolved.returncode == 0 else None
+        except (ValueError, RecursionError):
+            configured = None
+        if not isinstance(configured, dict) or configured.get("policy") != policy or configured.get("quota_activation") is not True:
+            raise RuntimeError("The pinned supervisor policy does not permit quota activation")
     response = sp.run([sys.executable, str(controller), "--project", project, "activation-status"],
                       capture_output=True, text=True, timeout=5, check=False)
     if response.returncode != 0:

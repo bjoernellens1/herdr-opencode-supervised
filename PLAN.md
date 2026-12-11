@@ -251,8 +251,10 @@ At-least-once messaging with idempotent effects; do not promise exactly-once ext
 
 ## F8 local-first supervision (P2) {#local-first}
 needs: [recovery, memory]
-files: [scripts/hos-supervisor, scripts/hos-mcp, config/**, docs/SUPERVISION.md]
-- [ ] Add explicit cloud-only, auto-failover, local-first and local-only policies with enforced authority boundaries {#local-first-policy}
+files: [scripts/hos-supervisor, scripts/hos-activate, scripts/hos-mcp, config/**, docs/SUPERVISION.md]
+- [~] Add explicit cloud-only, auto-failover, local-first and local-only policies with enforced authority boundaries {#local-first-policy}
+  by: cloud-vision
+  tech: The effective mode gates current owner checks, staged quota activation and approved handback. CPU fixtures cover explicit policy precedence, legacy opt-in and cleanup after a mode change. Operator-approved native local bootstrap without a prior cloud quota event remains open.
 - [ ] Compare matched cloud-first/local-first HOS work; escalate difficult decisions without abandoning local continuity {#local-first-eval}
 
 ## Optional protocol and semantic retrieval experiments (P2) {#optional-runtime}

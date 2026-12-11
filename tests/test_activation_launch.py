@@ -87,7 +87,9 @@ class NativeActivation(SupBase):
             child = list(argv[argv.index("--") + 1:])
             variables = dict(item.split("=", 1) for item in child if item.startswith("HOS_SUPERVISOR_") and "=" in item)
             self.assertEqual(variables["HOS_SUPERVISOR_ACTIVATION_ID"], label)
-            self.assertEqual(variables["HOS_SUPERVISOR_AUTO_FAILOVER"], "1")
+            self.assertEqual(variables["HOS_SUPERVISOR_POLICY"], self.env.get("HOS_SUPERVISOR_POLICY", "auto-failover"))
+            legacy = "1" if "HOS_SUPERVISOR_POLICY" not in self.env else None
+            self.assertEqual(variables.get("HOS_SUPERVISOR_AUTO_FAILOVER"), legacy)
             self.assertEqual(child[-1], str(self.root))
             self.assertIn("--exit-after-idle", child)
             if self.run_invisible:
@@ -160,6 +162,24 @@ class NativeActivation(SupBase):
         self.assertEqual(exc.exception.code, 2)
         self.assertEqual(self.calls, [])
         self.assertEqual(self.call("owner")["generation"], 1)
+
+    def test_explicit_local_first_reaches_native_launch_with_pin(self):
+        self.env.update(HOS_SUPERVISOR_POLICY="local-first", HOS_SUPERVISOR_AUTO_FAILOVER="0")
+        self.assertEqual(self.start()["state"], "active")
+        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+
+    def test_explicit_cloud_only_overrides_legacy_and_keeps_reconciliation_available(self):
+        self.app = "hos"
+        attempt = self.start()
+        self.env["HOS_SUPERVISOR_POLICY"] = "cloud-only"
+        count = len(self.calls)
+        with self.assertRaises(SystemExit) as exc, contextlib.redirect_stderr(io.StringIO()):
+            self.start()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertEqual(len(self.calls), count)
+        result = self.command("reconcile", "--attempt", attempt["id"], "--cancel")
+        self.assertEqual(result["state"], "rolled_back")
+        self.assertEqual(self.call("owner")["holder"], "codex:main")
 
     def test_lost_launch_reply_and_hos_idle_do_not_grant_then_native_readiness_reconciles(self):
         self.run_lost = True

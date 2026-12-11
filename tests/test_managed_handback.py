@@ -158,3 +158,27 @@ class ManagedHandback(SupBase):
         self.env["HOS_SUPERVISOR_AUTO_FAILOVER"] = "0"
         self.handback("handback-stage", recovery=recovery, expect=2)
         self.assertEqual(self.owner(), ("active", self.local, 2))
+
+    def test_local_first_requires_managed_handback_and_approval(self):
+        self.env["HOS_SUPERVISOR_POLICY"] = "local-first"
+        self.call("transfer", "--to", self.cloud, expect=3)
+        self.call("handback", "--to", self.cloud, expect=3)
+        self.save()
+        recovery = self.recover()
+        self.handback("handback-stage", recovery=recovery, approve=False, expect=2)
+        self.handback("handback-stage", recovery=recovery)
+        self.handback("handback-claim", approve=False, expect=2)
+        self.handback("handback-claim")
+        self.assertEqual(self.owner(), ("active", self.cloud, 3))
+
+    def test_local_only_blocks_cloud_claim_but_can_abort_existing_handback(self):
+        self.save()
+        recovery = self.recover()
+        self.env["HOS_SUPERVISOR_POLICY"] = "local-only"
+        self.handback("handback-stage", recovery=recovery, expect=2)
+        self.env["HOS_SUPERVISOR_POLICY"] = "auto-failover"
+        self.handback("handback-stage", recovery=recovery)
+        self.env["HOS_SUPERVISOR_POLICY"] = "local-only"
+        self.handback("handback-claim", expect=2)
+        self.handback("handback-abort")
+        self.assertEqual(self.owner(), ("active", self.local, 3))

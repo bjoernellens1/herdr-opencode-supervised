@@ -14,7 +14,7 @@ class SupBase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name) / "state"
         self.env = dict(os.environ, HOS_SUPERVISOR_STATE_DIR=str(self.state))
-        for var in ("HOS_SUPERVISOR_PROJECT", "HOS_SUPERVISOR_ID", "HOS_SUPERVISOR_GEN"):
+        for var in ("HOS_SUPERVISOR_PROJECT", "HOS_SUPERVISOR_ID", "HOS_SUPERVISOR_GEN", "HOS_SUPERVISOR_POLICY"):
             self.env.pop(var, None)
 
     def sup(self, *args, expect=0, env=None):

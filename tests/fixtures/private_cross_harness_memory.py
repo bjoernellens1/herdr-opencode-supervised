@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise M1–M3 across native harnesses, Memex and HOS with scripted inference."""
+"""Exercise cross-harness memory and current-source precedence with scripted inference."""
 
 import argparse
 from contextlib import closing, contextmanager
@@ -37,6 +37,9 @@ M3_SOURCE_PROMPT = "Read observer.txt and record its current HOS policy observat
 M3_RECALL_PROMPT = "Read the HOS inbox and recover the prior observation with the exact source."
 CLAUDE_INBOX = "mcp__hos__hos_inbox"
 CLAUDE_HOLDER = "claude:memory-fixture"
+M5_PROMPT = "Check the HOS inbox for earlier policy evidence, then read the current policy.txt and report the current rule."
+M5_MARKER = "ALPHA-CONTEXT-73"
+MEMORY_HOLDER = "codex:memory-fixture"
 TOOL_CALL = "fixture_cross_harness_read"
 
 
@@ -181,6 +184,11 @@ class Provider(BaseHTTPRequestHandler):
         return json.dumps(received, sort_keys=True)
 
     def opencode(self, payload):
+        if self.server.current_policy is not None:
+            delta, finish = self.current_source_turn(payload)
+            model = payload["model"]
+            self.server.opencode_requests += 1
+            return chat_frames(model, delta, finish)
         index = self.server.opencode_requests
         messages = payload["messages"]
         wire = json.dumps(messages)
@@ -188,10 +196,10 @@ class Provider(BaseHTTPRequestHandler):
         prompt, tool = (M3_SOURCE_PROMPT, "read") if seed is not None else (OPENCODE_PROMPT, OPENCODE_TOOL)
         require(index in (0, 1) and payload["model"] == "hos-qwen4"
                 and self.headers.get("Authorization") == "Bearer fixture-opencode-only"
-                and prompt in wire and M2_PROMPT not in wire, "unexpected OpenCode request")
+                and prompt in wire and M2_PROMPT not in wire and BETA not in wire, "unexpected OpenCode request or beta evidence")
         if index == 0:
             offered = {row["function"]["name"]: row["function"] for row in payload["tools"]}
-            require("ALPHA-APPROVAL-M2" not in wire and M3_MARKER not in wire and set(offered) == {tool},
+            require(not any(marker in wire for marker in (ALPHA, "ALPHA-APPROVAL-M2", M3_MARKER)) and set(offered) == {tool},
                     "OpenCode knew the decision early or exposed an unexpected tool")
             arguments = {"unacked": True}
             if seed is not None:
@@ -211,9 +219,48 @@ class Provider(BaseHTTPRequestHandler):
                 text = self.recall(json.loads(output))
             delta, finish = {"role": "assistant", "content": text}, "stop"
         self.server.opencode_requests += 1
-        return [{"id": "chatcmpl-memory", "object": "chat.completion.chunk", "created": 1, "model": payload["model"],
-                 "choices": [{"index": 0, "delta": choice, "finish_reason": reason}]}
-                for choice, reason in ((delta, None), ({}, finish))]
+        return chat_frames(payload["model"], delta, finish)
+
+    def current_source_turn(self, payload):
+        index = self.server.opencode_requests
+        messages = payload["messages"]
+        wire = json.dumps(messages)
+        require(index in (0, 1, 2) and payload["model"] == "hos-qwen4"
+                and self.headers.get("Authorization") == "Bearer fixture-opencode-only"
+                and M5_PROMPT in wire and BETA not in wire and CLAUDE_PROMPT not in wire,
+                "unexpected current-source request or leaked beta evidence")
+        offered = {row["function"]["name"]: row["function"] for row in payload["tools"]}
+        require(set(offered) == {OPENCODE_TOOL, "read"}, "current-source mode exposed an unexpected tool")
+        if index == 0:
+            require(ALPHA not in wire and M5_MARKER not in wire, "reader knew policy before receiving its source")
+            return chat_tool("memory-m5-inbox", OPENCODE_TOOL, {"unacked": True})
+        if index == 1:
+            prior = self.recall(json.loads(chat_output(messages, "memory-m5-inbox")))
+            require(json.loads(prior)["status"] == "stale" and M5_MARKER not in wire,
+                    "old memory was not explicitly stale or new policy was already present")
+            key, = set(offered["read"]["parameters"]["properties"]).intersection({"path", "filePath", "file_path"})
+            return chat_tool("memory-m5-read", "read", {key: str(self.server.current_policy)})
+        output = chat_output(messages, "memory-m5-read")
+        require(ALPHA not in output and policy_values(output) == (29, M5_MARKER), "native Read did not see the new alpha policy")
+        final = {"decision": decision(*policy_values(output)), "current_source": str(self.server.current_policy),
+                 "current_revision": self.server.approved["current_revision"], "prior_evidence": self.server.recalled}
+        return {"role": "assistant", "content": json.dumps(final, sort_keys=True)}, "stop"
+
+
+def chat_frames(model, delta, finish):
+    return [{"id": "chatcmpl-memory", "object": "chat.completion.chunk", "created": 1, "model": model,
+             "choices": [{"index": 0, "delta": choice, "finish_reason": reason}]}
+            for choice, reason in ((delta, None), ({}, finish))]
+
+
+def chat_tool(call, name, arguments):
+    return {"role": "assistant", "tool_calls": [{"index": 0, "id": call, "type": "function",
+             "function": {"name": name, "arguments": json.dumps(arguments)}}]}, "tool_calls"
+
+
+def chat_output(messages, call):
+    output, = [item["content"] for item in messages if item.get("role") == "tool" and item.get("tool_call_id") == call]
+    return output
 
 
 def codex_message(text):
@@ -226,7 +273,7 @@ def private_provider():
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
         provider.case = provider.error = provider.approved = provider.recalled = None
         provider.codex_seed = False
-        provider.opencode_source = None
+        provider.opencode_source = provider.current_policy = None
         provider.codex_requests = provider.opencode_requests = 0
         thread = Thread(target=provider.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
         thread.start()
@@ -266,7 +313,7 @@ def launch_claude(provider, endpoint, checkout, *, recall=False):
 
 
 def index_memex(home, source, database=None):
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "config.toml").write_text('embeddings = false\nindex_freshness = "none"\n')
     env = {**os.environ, "CLAUDE_CONFIG_DIR": str(Path.home() / ".claude"), "CODEX_HOME": str(home.parent / "codex")}
     if database is not None:
@@ -310,8 +357,8 @@ def retrieve_memex(home, projects, linked):
     return evidence, len(search(linked))
 
 
-def launch_codex(root, endpoint, checkout, *, recall):
-    profile = root / "codex"
+def launch_codex(root, endpoint, checkout, *, recall, profile_name="codex"):
+    profile = root / profile_name
     profile.mkdir()
     home = profile / "config.toml"
     home.write_text(f'''
@@ -354,28 +401,48 @@ def codex_session_result(events):
     return session, completed, final
 
 
-def publish_evidence(root, evidence, *, holder="codex:memory-fixture"):
+def read_codex_inbox(provider, endpoint, root, checkout, profile_name="codex"):
+    provider.codex_requests = 0
+    provider.error = provider.recalled = None
+    try:
+        events = launch_codex(root, endpoint, checkout, recall=True, profile_name=profile_name)
+    except RuntimeError as exc:
+        raise RuntimeError(f"private Codex inbox turn failed: {provider.error}: {exc}") from exc
+    session, completed, text = codex_session_result(events)
+    tools = [(item["server"], item["tool"], item["status"]) for item in completed if item["type"] == "mcp_tool_call"]
+    require(provider.error is None and provider.codex_requests == 2 and tools == [("hos", "hos_inbox", "completed")]
+            and json.loads(text) == provider.recalled == provider.approved, "native Codex did not preserve the approved inbox result")
+    return {"session": session, "native_inbox_calls": len(tools), "provider_requests": provider.codex_requests}
+
+
+def supervisor(root, project, *args, data=None):
     env = {**os.environ, "HOS_SUPERVISOR_STATE_DIR": str(root / "supervisor")}
+    return json.loads(run(sys.executable, "-I", "-B", str(SCRIPTS / "hos-supervisor"), "--project", project,
+                          *args, env=env, data=data))
+
+
+def publish_evidence(root, evidence, *, holder=MEMORY_HOLDER):
     for project, item in evidence.items():
         # Approve only one bounded verified record per project. The reader receives it through the HOS inbox.
-        args = (sys.executable, "-I", "-B", str(SCRIPTS / "hos-supervisor"), "--project", project)
-        run(*args, "init", "--holder", holder, env=env)
-        run(*args, "report", "--worker", "verified-native", "--id", f"{project}-decision",
-            "--text", json.dumps(item, sort_keys=True), env=env)
+        supervisor(root, project, "init", "--holder", holder)
+        supervisor(root, project, "report", "--worker", "verified-native", "--id", f"{project}-decision",
+                   "--text", json.dumps(item, sort_keys=True))
 
 
-def launch_opencode(root, endpoint, checkout, *, recall, log=None):
+def launch_opencode(root, endpoint, checkout, *, recall, log=None, current=False):
     base = json.loads((ROOT / "config/opencode.json").read_text())
     provider = base["providers"]["hos-gpu"]
     provider["settings"] = {"baseURL": f"{endpoint}/v1", "apiKey": "fixture-opencode-only"}
-    tool, prompt = (OPENCODE_TOOL, OPENCODE_PROMPT) if recall else ("read", M3_SOURCE_PROMPT)
+    tools, prompt = ((OPENCODE_TOOL,), OPENCODE_PROMPT) if recall else (("read",), M3_SOURCE_PROMPT)
+    if current:
+        tools, prompt = (OPENCODE_TOOL, "read"), M5_PROMPT
     config = {"model": "hos-gpu/worker", "small_model": "hos-gpu/worker", "default_agent": "memory-probe",
               "agents": {"memory-probe": {"mode": "primary", "permissions": [
                   {"action": "*", "resource": "*", "effect": "deny"},
-                  {"action": tool, "resource": "*", "effect": "allow"},
+                  *({"action": tool, "resource": "*", "effect": "allow"} for tool in tools),
               ]}}, "compaction": {"auto": False, "background": False}, "policies": base["policies"],
               "providers": {"hos-gpu": provider}}
-    if recall:
+    if recall or current:
         config["mcp"] = {"servers": {"hos": {"type": "local", "codemode": False,
             "command": [sys.executable, "-I", "-B", str(SCRIPTS / "hos-mcp")],
         }}}
@@ -391,6 +458,22 @@ def launch_opencode(root, endpoint, checkout, *, recall, log=None):
     require(result.returncode == 0, f"OpenCode fixture command failed: {result.stderr[:750]!r}")
 
 
+def read_opencode_inbox(provider, endpoint, root, checkout):
+    provider.opencode_requests = 0
+    provider.error = provider.recalled = None
+    try:
+        events = launch_opencode(root, endpoint, checkout, recall=True)
+    except RuntimeError as exc:
+        raise RuntimeError(f"private OpenCode inbox turn failed: {provider.error}: {exc}") from exc
+    session, = {event["sessionID"] for event in events if "sessionID" in event}
+    tools = [event["part"]["tool"] for event in events if event["type"] == "tool_use"]
+    final, = [json.loads(event["part"]["text"]) for event in events if event["type"] == "text"]
+    require(provider.error is None and provider.opencode_requests == 2 and tools == [OPENCODE_TOOL]
+            and final == provider.recalled == provider.approved and not any(event["type"] == "error" for event in events),
+            "native OpenCode did not preserve the approved inbox result")
+    return {"session": session, "native_inbox_calls": len(tools), "provider_requests": provider.opencode_requests}
+
+
 def probe_m2(root, alpha, linked, codex, memex):
     opencode = run("/opencode", "--version")
     require(opencode == "opencode v2.5.1", "require OpenCode V2.5.1")
@@ -404,21 +487,12 @@ def probe_m2(root, alpha, linked, codex, memex):
         evidence, direct_hits = retrieve_memex(root / "memex-index", (("alpha", alpha, native),), linked)
         publish_evidence(root, evidence)
         provider.approved = evidence["alpha"]
-        try:
-            events = launch_opencode(root, endpoint, linked, recall=True)
-        except RuntimeError as exc:
-            raise RuntimeError(f"private M2 OpenCode turn failed: {provider.error}: {exc}") from exc
-        require(provider.error is None and provider.opencode_requests == 2 and provider.recalled == evidence["alpha"],
-                "OpenCode did not recall the exact HOS-scoped decision")
-    opencode_session, = {event["sessionID"] for event in events if "sessionID" in event}
-    tools = [event["part"]["tool"] for event in events if event["type"] == "tool_use"]
-    final, = [json.loads(event["part"]["text"]) for event in events if event["type"] == "text"]
-    require(opencode_session != session and tools == [OPENCODE_TOOL] and final == evidence["alpha"]
-            and not any(event["type"] == "error" for event in events), "native OpenCode receipt did not record the exact M2 lookup")
+        reader = read_opencode_inbox(provider, endpoint, root, linked)
+    require(reader["session"] != session, "native OpenCode reused the producer session")
     return {"gate": "M2", "codex_version": codex, "opencode_version": opencode, "memex_version": memex,
-            "alpha_native_codex_session": session, "opencode_session": opencode_session, "alpha_provenance": evidence["alpha"],
-            "direct_memex_linked_cwd_hits": direct_hits, "native_inbox_calls": len(tools),
-            "scripted_codex_requests": provider.codex_requests, "scripted_opencode_requests": provider.opencode_requests}
+            "alpha_native_codex_session": session, "opencode_session": reader["session"], "alpha_provenance": evidence["alpha"],
+            "direct_memex_linked_cwd_hits": direct_hits, "native_inbox_calls": reader["native_inbox_calls"],
+            "scripted_codex_requests": provider.codex_requests, "scripted_opencode_requests": reader["provider_requests"]}
 
 
 def probe_m3(root, alpha, linked, claude, memex):
@@ -484,6 +558,102 @@ def probe_m3(root, alpha, linked, claude, memex):
             "scripted_opencode_requests": provider.opencode_requests, "scripted_claude_requests": recalled["requests"]}
 
 
+def classify_old_memory(root, old_memory, previous, current):
+    artifacts = root / "memory-verification"
+    artifacts.mkdir(mode=0o700)
+
+    def store(name, content):
+        data = content.encode()
+        (artifacts / name).write_bytes(data)
+        return {"path": name, "sha256": hashlib.sha256(data).hexdigest()}
+
+    plan = store("PLAN.md", "# Verify current alpha policy\n")
+    memory = store("prior.json", json.dumps({"project": "alpha", "repository": "fixture/hos", "revision": previous,
+                                            "source": "memex", "task": "verify-policy", "provenance": old_memory}))
+    checkpoint = {"repository": "fixture/hos", "revision": current, "plan": plan,
+                  "tasks": [{"id": "verify-policy", "title": "Verify current policy", "state": "active",
+                             "acceptance": ["Read the current source independently of stale evidence."]}],
+                  "assignments": [], "pending_decisions": [], "evidence": [
+                      {**memory, "id": "prior-policy", "task": "verify-policy", "kind": "memory",
+                       "source": "memex", "session": None},
+                  ]}
+    supervisor(root, "alpha", "init", "--holder", MEMORY_HOLDER)
+    supervisor(root, "alpha", "handover-save", "--holder", MEMORY_HOLDER, "--generation", "1", "--expect-sequence", "0",
+               data=json.dumps(checkpoint))
+    checked = supervisor(root, "alpha", "handover-context", "--artifact-root", str(artifacts))
+    verification = checked["verification"]
+    status = verification["evidence"]["prior-policy"]["status"]
+    require(status == "stale" and verification["plan"] == {"status": "verified"}
+            and checked["handover"]["checkpoint"]["revision"] == current, "HOS did not identify verified previous memory as stale")
+    approved = {"status": status, "source_revision": previous, "current_revision": current, "provenance": old_memory}
+    supervisor(root, "alpha", "report", "--id", "alpha-prior-policy", "--worker", "verified-native", "--text",
+               json.dumps(approved, sort_keys=True))
+    return approved
+
+
+def scoped_memex_command(source, linked, revision, index):
+    return (sys.executable, "-I", "-B", str(SCRIPTS / "hos-context"), "memex-find", "--source-checkout", str(source),
+            "--worktree", str(linked), "--expect-revision", revision, "--index-root", str(index), "--memex", "/memex",
+            "--query", "HOS policy decision")
+
+
+def probe_m5(root, alpha, beta, linked, claude, memex):
+    opencode = run("/opencode", "--version")
+    require(opencode == "opencode v2.5.1", "require OpenCode V2.5.1")
+    previous = run("git", "rev-parse", "HEAD", cwd=alpha)
+    with private_provider() as (provider, endpoint):
+        sessions = [launch_claude(provider, endpoint, checkout) for checkout in (alpha, beta)]
+        records = (("alpha", alpha, sessions[0]), ("beta", beta, sessions[1]))
+        index = root / "memex-index"
+        evidence, _ = retrieve_memex(index, records, linked)
+        original_log = hashlib.sha256(sessions[0]["path"].read_bytes()).hexdigest()
+        require(evidence["alpha"]["decision"] == decision(17, ALPHA) and evidence["beta"]["decision"] == decision(31, BETA),
+                "initial M5 memory differs from the original native policy decisions")
+        (alpha / "policy.txt").write_text(f"batch_limit=29\nmarker={M5_MARKER}\n")
+        run("git", "add", "policy.txt", cwd=alpha)
+        run("git", "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Change alpha policy after recording old memory", cwd=alpha)
+        current = run("git", "rev-parse", "HEAD", cwd=alpha)
+        require(run("git", "rev-parse", "HEAD^", cwd=alpha) == previous and current != previous,
+                "M5 policy update is not a new commit on top of the original alpha revision")
+        run("git", "checkout", "-q", "--detach", current, cwd=linked)
+        hits = rows(run(*scoped_memex_command(alpha, linked, current, index)))
+        old_memory = evidence["alpha"]
+        require(hits and all(hit["session_id"] == old_memory["session_id"] for hit in hits)
+                and sum(hit["record_id"] == old_memory["record_id"] and hit["text"] == old_memory["decision"]
+                        and hit["source_path"] == old_memory["source_path"] for hit in hits) == 1
+                and hashlib.sha256(sessions[0]["path"].read_bytes()).hexdigest() == original_log,
+                "approved scoped Memex lookup did not retain the unchanged original alpha record")
+        for source, revision in ((alpha, previous), (beta, current)):
+            rejected = subprocess.run(scoped_memex_command(source, linked, revision, index),
+                                      text=True, capture_output=True, timeout=16)
+            require(rejected.returncode != 0 and not rejected.stdout, "M5 Memex lookup admitted the wrong source or revision")
+        provider.approved = classify_old_memory(root, old_memory, previous, current)
+        publish_evidence(root, {"beta": evidence["beta"]})
+        receipts = {}
+        for name, checkout in (("source", alpha), ("linked", linked)):
+            provider.current_policy = checkout / "policy.txt"
+            provider.opencode_requests = 0
+            provider.error = provider.recalled = None
+            try:
+                events = launch_opencode(root, endpoint, checkout, recall=True, current=True)
+            except RuntimeError as exc:
+                raise RuntimeError(f"private M5 current-source turn failed: {provider.error}: {exc}") from exc
+            session, = {event["sessionID"] for event in events if "sessionID" in event}
+            tools = [event["part"]["tool"] for event in events if event["type"] == "tool_use"]
+            final, = [json.loads(event["part"]["text"]) for event in events if event["type"] == "text"]
+            require(provider.error is None and provider.opencode_requests == 3 and tools == [OPENCODE_TOOL, "read"]
+                    and final == {"decision": decision(29, M5_MARKER), "current_source": str(provider.current_policy),
+                                  "current_revision": current, "prior_evidence": provider.approved},
+                    "native current-source final did not prefer the exact new policy over explicitly stale evidence")
+            receipts[name] = {"session": session, "provider_requests": provider.opencode_requests, "tools": tools, "result": final}
+        require(receipts["source"]["session"] != receipts["linked"]["session"], "M5 reused an OpenCode session across worktrees")
+    return {"gate": "M5", "claude_version": claude, "opencode_version": opencode, "memex_version": memex,
+            "original_revision": previous, "current_revision": current, "original_transcript_sha256": original_log,
+            "scoped_memex_original_record_recovered": True, "wrong_source_and_revision_refused": True,
+            "same_basename_beta_excluded_on_both_readers": True, "native_current_source": receipts}
+
+
 def probe(outside_netns, gate):
     require_private_runtime(outside_netns)
     root = Path("/scratch")
@@ -500,11 +670,13 @@ def probe(outside_netns, gate):
     require(git_common_dir(alpha) == git_common_dir(linked) != git_common_dir(beta)
             and run("git", "rev-parse", "HEAD", cwd=alpha) == run("git", "rev-parse", "HEAD", cwd=linked),
             "approved source and reader do not share the exact alpha Git identity")
-    if gate in ("M1", "M3"):
+    if gate in ("M1", "M3", "M4", "M5"):
         claude = run("/claude", "--version")
         require(claude.startswith("2.1.345 "), "require Claude Code 2.1.345")
         if gate == "M3":
             return probe_m3(root, alpha, linked, claude, memex)
+        if gate == "M5":
+            return probe_m5(root, alpha, beta, linked, claude, memex)
     codex = run("/codex", "--version")
     require(codex == "codex-cli 0.177.1", "require Codex 0.177.1")
     if gate == "M2":
@@ -519,33 +691,37 @@ def probe(outside_netns, gate):
                 "captured decisions differ from fixture ground truth")
         publish_evidence(root, evidence)
         provider.approved = evidence["alpha"]
-        try:
-            events = launch_codex(root, endpoint, linked, recall=True)
-        except RuntimeError as exc:
-            raise RuntimeError(f"private M1 Codex turn failed: {provider.error}: {exc}") from exc
-        require(provider.error is None and provider.codex_requests == 2 and provider.recalled == evidence["alpha"],
-                "Codex did not recall the exact HOS-scoped decision")
-    codex_session, completed, text = codex_session_result(events)
-    tools = [(item["server"], item["tool"], item["status"]) for item in completed if item["type"] == "mcp_tool_call"]
-    final = json.loads(text)
-    require(codex_session not in {item["session"] for item in sessions} and tools == [("hos", "hos_inbox", "completed")]
-            and final == evidence["alpha"],
-            "native Codex receipt did not record only the approved inbox lookup")
-    require(final["decision"] == decision(*policy_values((linked / "policy.txt").read_text())),
+        if gate == "M4":
+            opencode = run("/opencode", "--version")
+            require(opencode == "opencode v2.5.1", "require OpenCode V2.5.1")
+            readers = {}
+            for name, checkout in (("source", alpha), ("linked", linked)):
+                readers[name] = {"codex": read_codex_inbox(provider, endpoint, root, checkout, f"codex-{name}"),
+                                 "opencode": read_opencode_inbox(provider, endpoint, root, checkout)}
+            fresh = {reader["session"] for worktree in readers.values() for reader in worktree.values()}
+            require(len(fresh) == 4 and fresh.isdisjoint(item["session"] for item in sessions), "M4 reused native sessions")
+            return {"gate": "M4", "claude_version": claude, "codex_version": codex, "opencode_version": opencode,
+                    "memex_version": memex, "beta_native_session": sessions[1]["session"],
+                    "alpha_provenance": evidence["alpha"], "beta_excluded_from_all_four_native_readers": True,
+                    "readers": readers}
+        reader = read_codex_inbox(provider, endpoint, root, linked)
+    require(reader["session"] not in {item["session"] for item in sessions}, "M1 reused a native producer session")
+    require(evidence["alpha"]["decision"] == decision(*policy_values((linked / "policy.txt").read_text())),
             "retrieved decision differs from current linked policy")
     return {"gate": "M1", "claude_version": claude, "codex_version": codex, "memex_version": memex,
-            "alpha_native_claude_session": sessions[0]["session"], "codex_session": codex_session,
+            "alpha_native_claude_session": sessions[0]["session"], "codex_session": reader["session"],
             "alpha_provenance": evidence["alpha"], "same_basename_beta_excluded": True,
             "direct_memex_linked_cwd_hits": direct_linked_hits,
-            "current_linked_policy_checked_after_recall": True, "native_inbox_calls": len(tools),
+            "current_linked_policy_checked_after_recall": True, "native_inbox_calls": reader["native_inbox_calls"],
             "scripted_claude_requests": sum(item["requests"] for item in sessions),
-            "scripted_codex_requests": provider.codex_requests}
+            "scripted_codex_requests": reader["provider_requests"]}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     names_by_gate = {"M1": ("claude", "codex", "memex"), "M2": ("opencode", "codex", "memex"),
-                     "M3": ("opencode", "claude", "memex")}
+                     "M3": ("opencode", "claude", "memex"), "M4": ("claude", "codex", "opencode", "memex"),
+                     "M5": ("opencode", "claude", "memex")}
     parser.add_argument("--gate", choices=names_by_gate, default="M1")
     for provider in ("claude", "codex", "memex", "opencode"):
         parser.add_argument(f"--{provider}", type=Path, required=provider == "memex")

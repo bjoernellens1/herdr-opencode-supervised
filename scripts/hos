@@ -14,6 +14,7 @@ import runpy
 import shutil
 import signal
 import socket
+import sqlite3
 import statistics
 import stat
 import subprocess as sp
@@ -2503,13 +2504,153 @@ def effective_state(rec):
     return rec["state"] if starting else "lost"
 
 def hc_inventory():
-    """Live Herdr-core terminals keyed by name (empty when hc is unavailable)."""
+    """Local live Herdr-core terminals keyed by name (empty when hc is unavailable)."""
     try:
         out = hc("ls", "--json", check=False).stdout
         return {t["name"]: t for t in json.loads(out or "{}").get("terminals", [])
-                if t.get("name") and t.get("state") == "live"}
+                if t.get("name") and t.get("state") == "live" and isinstance(t.get("address"), str)
+                and re.fullmatch(r"t[0-9a-z]+", t["address"])}
     except (OSError, ValueError, sp.SubprocessError, AttributeError):
         return {}
+
+
+def herdr_status_socket():
+    if path := os.environ.get("HC_SOCKET"):
+        return Path(path)
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "herdr-core/config.toml"
+    if config.exists():
+        import tomllib
+
+        if not config.is_file() or config.stat().st_size > 65536:
+            raise ValueError("unsupported Herdr config size or type")
+        with config.open("rb") as stream:
+            if path := tomllib.load(stream).get("socket"):
+                return Path(path)
+    session = (os.environ.get("HC_SESSION") or "default").strip() or "default"
+    if session in (".", "..") or not re.fullmatch(r"[\w .-]+", session):
+        raise ValueError("unsupported Herdr session socket name")
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    fallback = Path(f"/run/user/{os.getuid()}")
+    if runtime or fallback.is_dir():
+        return Path(runtime or fallback) / "herdr-core" / f"{session}.sock"
+    state = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state")
+    return state / "herdr-core" / session / f"{session}.sock"
+
+
+def herdr_status_snapshot():
+    """Read an existing core without using the CLI's autostart path."""
+    maximum = 1024 * 1024
+    timeout = 3.5
+    request = b'{"jsonrpc":"2.0","id":1,"method":"terminal.list","params":{}}\n'
+    try:
+        end = time.monotonic() + timeout
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(timeout)
+            connection.connect(str(herdr_status_socket()))
+            connection.sendall(request)
+            raw = bytearray()
+            while not raw.endswith(b"\n") and len(raw) <= maximum:
+                connection.settimeout(max(.001, end - time.monotonic()))
+                if time.monotonic() >= end or not (part := connection.recv(min(65536, maximum + 1 - len(raw)))):
+                    return None
+                raw.extend(part)
+        if len(raw) > maximum or not raw.endswith(b"\n"):
+            return None
+        reply = json.loads(raw)
+        result = reply.get("result")
+        if (reply.get("jsonrpc") == "2.0" and type(reply.get("id")) is int and reply["id"] == 1
+                and isinstance(result, dict) and isinstance(result.get("machines"), list)):
+            return result
+    except (OSError, ValueError, TypeError, AttributeError, ImportError, RecursionError):
+        pass
+    return None
+
+
+def remote_managed_actions(candidates):
+    """Match native labels and checkout to source-owned applied spawn receipts only."""
+    if not candidates:
+        return
+    state = Path(os.environ.get("HOS_SUPERVISOR_STATE_DIR") or HOME / ".local/state/hos/supervisor")
+    path = (state / "supervisor.db").absolute()
+    try:
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+            for worker, project, action, reference, worktree in candidates:
+                row = db.execute("SELECT target, reference FROM supervisor_actions WHERE project=? AND id=? "
+                                 "AND kind='spawn' AND state='applied'", (project, action)).fetchone()
+                core = reference.partition(":")[0]
+                if row == (f"worktree:{core}:{worktree}", reference):
+                    worker["managed"] = {"project": project, "action": action}
+    except sqlite3.Error:
+        pass
+
+
+def remote_overview():
+    snapshot = herdr_status_snapshot()
+    result = {"source": "herdr", "peer_inventory": "unavailable", "peers": []}
+    if snapshot is None:
+        return result
+    peers = {}
+    states = {"connecting", "connected", "unreachable", "needs_login", "needs_update"}
+    for row in snapshot["machines"]:
+        if not isinstance(row, dict):
+            return result
+        name, core, state = (row.get(key) for key in ("name", "id", "state"))
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}", name)
+                or name in peers or not isinstance(core, str) or not re.fullmatch(r"[a-f0-9]{32}", core)):
+            return result
+        peers[name] = {"name": name, "core": core, "connection": state if isinstance(state, str) and state in states else "unknown",
+                       "worker_inventory": "unavailable", "workers": [], "workers_truncated": False, "resources": None}
+    result.update(peer_inventory="observed", peers=sorted(peers.values(), key=lambda row: row["name"]))
+    terminals = snapshot.get("terminals")
+    if not isinstance(terminals, list):
+        return result
+    candidates = []
+    seen = set()
+    for entry in terminals:
+        if not isinstance(entry, dict) or entry.get("state") != "live" or not isinstance(entry.get("address"), str):
+            continue
+        address = entry["address"]
+        alias, _, terminal = address.partition("/")
+        peer = peers.get(alias)
+        if not peer or peer["connection"] != "connected" or not re.fullmatch(r"t[0-9a-z]+", terminal) or address in seen:
+            continue
+        seen.add(address)
+        if len(peer["workers"]) >= 12:
+            peer["workers_truncated"] = True
+            continue
+        labels, cwd, name, status = (entry.get(key) for key in ("labels", "cwd", "name", "status"))
+        activity = status.get("state") if isinstance(status, dict) else None
+        worker = {"address": address, "state": "live", "managed": None,
+                  "name": name if isinstance(name, str) and NAME_RE.fullmatch(name) else None,
+                  "activity": activity if isinstance(activity, str) and re.fullmatch(r"[a-z_-]{1,24}", activity) else None}
+        peer["workers"].append(worker)
+        peer["worker_inventory"] = "observed"
+        if isinstance(labels, dict) and isinstance(cwd, str) and cwd.startswith("/"):
+            project, action, worktree = (labels.get(key) for key in ("hos-project", "hos-action", "hos-worktree"))
+            if (all(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", value)
+                    for value in (project, action)) and worktree == hashlib.sha256(os.fsencode(cwd)).hexdigest()):
+                candidates.append((worker, project, action, f"{peer['core']}:{terminal}", worktree))
+    remote_managed_actions(candidates)
+    return result
+
+
+def remote_status_lines():
+    overview = remote_overview()
+    if overview["peer_inventory"] == "unavailable":
+        return ["remote: Herdr peer inventory unavailable"]
+    if not overview["peers"]:
+        return ["remote: no configured Herdr peers"]
+    lines = []
+    for peer in overview["peers"]:
+        suffix = ", live worker list limited" if peer["workers_truncated"] else ""
+        lines.append(f"remote: {peer['name']} {peer['connection']}, worker inventory {peer['worker_inventory']}{suffix}, resources unavailable")
+        for worker in peer["workers"]:
+            status = f"live, {worker['activity']}" if worker["activity"] else "live, activity unavailable"
+            name = f" {worker['name']}" if worker["name"] else ""
+            managed = f", HOS project {worker['managed']['project']}" if worker["managed"] else ""
+            lines.append(f"remote: {worker['address']}{name} ({status}{managed})")
+    return lines
+
 
 def agents(args):
     rows = []
@@ -3012,7 +3153,7 @@ def status_lines():
     if auto:
         lines.append("auto-routed assignments: " + ", ".join(auto))
     lines.append(f"memory admission: floor {mem_floor_gib(host_env()):.0f} GiB, MemAvailable {mem_available_gib():.1f} GiB")
-    return lines + offload_hint()
+    return lines + remote_status_lines() + offload_hint()
 
 def local_model_active():
     """A managed model server (worker or assignment) is up; an experiment alone does not count."""
@@ -3048,7 +3189,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     subs = p.add_subparsers(dest="cmd",required=True)
     subs.add_parser("doctor")
-    subs.add_parser("status")
+    status = subs.add_parser("status")
+    status.add_argument("--remote-json", action="store_true", help="show the read-only Herdr peer and worker overview")
     w = subs.add_parser("worktree")
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
     gp = subs.add_parser("gpu-profile", help="Show GPU context, queue limit, steps, cache and memory admission")
@@ -3150,7 +3292,9 @@ def main():
     try:
         if args.cmd in {"worker", "assign"} and not 1 <= args.timeout <= 1800:
             raise ValueError("Worker timeout must be between 1 and 1800 seconds.")
-        if args.cmd in {"doctor","status"}: doctor()
+        if args.cmd == "status" and args.remote_json:
+            print(json.dumps(remote_overview(), indent=2))
+        elif args.cmd in {"doctor","status"}: doctor()
         elif args.cmd == "worktree": make_worktree(args.repo,args.task,args.ref)
         elif args.cmd == "gpu-profile": gpu_profile(args)
         elif args.cmd == "_admit-dynamic-cache": admit_dynamic_cache(os.environ)

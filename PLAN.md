@@ -340,7 +340,9 @@ files: [PLAN.md, docs/AGENTS.md, docs/FAILOVER.md, scripts/hos, scripts/hos-mcp,
 - [~] Qualify cross-machine authority and failure handling before distributed automatic supervision {#remote-authority}
   by: cloud-sharing
   tech: In a private native byte-pipe partition, one approved destination worker finished while offline and the callback returned unavailable. Reconnection preserved the same cores, worker and parent grant. The source store acknowledged one report under generation 2 and refused duplicate, stale and reapproval grants. Real transport, host restart and destination resource isolation remain open. Use one authoritative source store with local SQLite and the scoped HOS action ledger. Keep direct remote exec, file and admin operations outside managed authority.
-- [ ] Surface verified remote host, worker and resource state in existing HOS/Agenttrail overview {#remote-overview}
+- [~] Surface verified remote host, worker and resource state in existing HOS/Agenttrail overview {#remote-overview}
+  by: cloud-sharing
+  tech: The native read-only peer overview uses the existing Herdr socket and displays qualified workers in hos status and hos-dash. A private two-core partition verified the same admitted worker and applied source receipt before and after reconnect, with unavailable inventory while disconnected. Destination accelerator and memory telemetry, actual transport, and installed overview validation remain open.
   tech: Keep one canonical PLAN.md. Show actual qualified remote identities and observed availability; distinguish disconnected from idle. No competing UI or task tracker.
 
 Keep distributed inference out of scope initially: distribute independent agents across machines, not one model across memory pools. Remote hardware and automation are optional extensions to the already active local production track.

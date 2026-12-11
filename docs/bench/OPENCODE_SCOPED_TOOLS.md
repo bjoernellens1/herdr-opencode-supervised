@@ -64,5 +64,13 @@ fields. Each arm applied one approved fixture action and upheld five denial
 cases. Live Gufo constrained decoding and trusted plugin installation remain
 separate production qualification steps.
 
+The managed launcher supports `HOS_OPENCODE_STRICT_SCOPED_GPU=1` for an
+explicitly opted-in Q8 local supervisor with an approved worker checkout.
+It audits the native launch reservation, effective OpenCode role and plugin
+sources, and snapshots the exact four scoped MCP schemas. The separately
+installed local plugin checks these pins before closing the arguments.
+The HOS controller continues to approve and record every action. The flag
+defaults to `0`, and live Gufo grammar acceptance remains an independent gate.
+
 The [OpenCode MCP permission documentation](https://opencode.ai/docs/mcp-servers/#permissions)
 describes direct tool action names and Code Mode configuration.

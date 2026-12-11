@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -37,12 +38,16 @@ class ScopedSupervisorOverlay(SupBase):
                             "--local-holder", self.holder, "--generation", "1", "--signal-id", str(signal["id"]),
                             "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')["attempt"]
         self.env["HOS_SUPERVISOR_ACTIVATION_ID"] = attempt["id"]
+        self.attempt = attempt
         self.args = argparse.Namespace(dir=str(self.supervisor), role="local-supervisor", backend="gpu",
                                        name=attempt["launch_name"], opencode="fixture-opencode", npu_profile=None)
         self.child_envs = []
         self.preflights = []
         self.colliding_server = None
         self.extra_rule = None
+        self.extra_sources = []
+        self.host_settings = {"HOS_GPU_QUANTIZATION": "q8"}
+        self.plugin = self.root / "installed/hos-strict-scoped-gpu"
 
     def git(self, root, *args):
         return subprocess.check_output(["git", "-C", root, "-c", "user.name=HOS fixture", "-c",
@@ -64,7 +69,7 @@ class ScopedSupervisorOverlay(SupBase):
                 servers[self.colliding_server] = {"type": "local", "command": ["foreign"],
                                                   "environment": {"PATH": "elsewhere"}}
             data = [{"type": "document", "path": "user.json", "info": {"mcp": {"servers": servers}}},
-                    {"type": "document", "info": overlay}]
+                    *self.extra_sources, {"type": "document", "info": overlay}]
         elif kind == "agents":
             expected_servers = {"unrelated", "hos-handover"}
             if "HOS_MCP_DELEGATION_WORKTREE" in self.env:
@@ -93,7 +98,7 @@ class ScopedSupervisorOverlay(SupBase):
                                   SubprocessError=subprocess.SubprocessError)
         with patch.dict(os.environ, self.env, clear=True), patch.object(hos, "sp", process), \
              patch.object(hos, "STATE", self.root / "runtime"), patch.object(hos, "ASSIGNMENTS", self.root / "assignments"), \
-             patch.object(hos, "host_env", return_value={"HOS_GPU_QUANTIZATION": "q8"}), \
+             patch.object(hos, "host_env", return_value=self.host_settings), patch.object(hos, "STRICT_SCOPED_PLUGIN", self.plugin), \
              patch.object(hos, "require_opencode_v2", return_value="2.5.1"), patch.object(hos, "ensure_gateway"):
             return hos.agent(self.args)
 
@@ -126,9 +131,12 @@ class ScopedSupervisorOverlay(SupBase):
 
     def test_default_local_role_preflights_only_read_only_handover(self):
         self.env.pop("HOS_MCP_DELEGATION_WORKTREE")
+        self.env[hos.STRICT_SCOPED_MANIFEST] = "caller-supplied"
         self.assertEqual(self.run_agent(), 0)
         self.assertEqual(self.preflights, ["config", "agents"])
         config = json.loads(self.child_envs[0]["OPENCODE_CONFIG_CONTENT"])
+        self.assertNotIn("plugins", config)
+        self.assertNotIn(hos.STRICT_SCOPED_MANIFEST, self.child_envs[0])
         self.assertEqual(set(config["mcp"]["servers"]), {"hos-handover"})
         self.assertEqual(config["agents"]["hos-local-supervisor"]["permissions"],
                          hos.load_base_agent("local-supervisor")["permissions"] + [
@@ -148,6 +156,83 @@ class ScopedSupervisorOverlay(SupBase):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "HOS_MCP_DELEGATION_WORKTREE"):
                 self.env["HOS_MCP_DELEGATION_WORKTREE"] = str(path)
                 self.run_agent()
+        self.assertEqual(self.child_envs, [])
+
+    def stage_strict_launch(self):
+        launcher = runpy.run_path(str(SCRIPTS / "hos-activate"))
+        with patch.dict(os.environ, self.env, clear=True):
+            argv = launcher["launch_argv"](self.attempt, str(self.supervisor), self.call("policy"), str(self.worker))
+        self.native = {"address": "t1", "state": "live", "name": self.args.name, "cwd": str(self.supervisor),
+                       "labels": {"hos-activation": self.attempt["id"]}, "argv": argv, "keep": False}
+        self.core = "a" * 32
+        self.intent = self.state / "launches" / f"{self.attempt['id']}.json"
+        self.intent.parent.mkdir()
+        launcher["save_intent"](self.intent, {**self.attempt, "root": str(self.supervisor), "argv": argv,
+                                              "core": self.core, "phase": "submitted", "terminal": "t1"})
+        self.fake_hc = self.root / "fake-hc"
+        self.write_hc()
+        self.env["HOS_HC"] = str(self.fake_hc)
+        self.host_settings[hos.STRICT_SCOPED_SETTING] = "1"
+        self.plugin.mkdir(parents=True, mode=0o700)
+        (self.plugin / "index.js").write_bytes((SCRIPTS.parent / "opencode-plugins/hos-strict-scoped-gpu/index.js").read_bytes())
+
+    def write_hc(self):
+        replies = {"server": {"core": {"id": self.core}}, "ls": {"terminals": [{
+            "address": "t1", "state": "live", "name": self.args.name}]}, "get": self.native}
+        self.fake_hc.write_text(f"#!{sys.executable}\nimport json, sys\nprint(json.dumps({replies!r}[sys.argv[1]]))\n")
+        self.fake_hc.chmod(0o700)
+
+    def test_strict_manifest_follows_submitted_native_launch_and_real_mcp_schema(self):
+        self.stage_strict_launch()
+        self.assertEqual(self.run_agent(), 0)
+        env, = self.child_envs
+        config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(config["plugins"], [str(self.plugin)])
+        manifest = json.loads(env[hos.STRICT_SCOPED_MANIFEST])
+        self.assertEqual(manifest["pins"], {"project": self.project, "holder": self.holder, "generation": "2",
+                                           "activation": self.attempt["id"], "terminal": "t1", "policy": "auto-failover",
+                                           "supervisorWorktree": str(self.supervisor), "workerWorktree": str(self.worker)})
+        self.assertEqual(set(manifest["schemas"]), set(hos.SCOPED_MCP_ACTIONS))
+        self.assertEqual(manifest["schemas"]["hos-scope_hos_rebind"]["properties"], {"generation": {"type": "integer"}})
+
+    def test_strict_rejects_mismatched_native_terminal_or_worker_intent(self):
+        self.stage_strict_launch()
+        original = self.native.copy()
+        for field, value in (("cwd", str(self.worker)), ("labels", {}), ("address", "t2"), ("state", "finished"), ("argv", [])):
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, "exact submitted Herdr activation"):
+                self.native = {**original, field: value}
+                self.write_hc()
+                self.run_agent()
+        self.assertEqual(self.child_envs, [])
+
+    def test_strict_rejects_foreign_plugin_sources_and_unsafe_installed_files(self):
+        self.stage_strict_launch()
+        auto = self.root / "opencode"
+        (auto / "plugin").mkdir(parents=True)
+        for source in ({"type": "document", "path": str(auto / "opencode.json"), "info": {"plugins": [str(self.plugin)]}},
+                       {"type": "directory", "path": str(auto)}):
+            self.extra_sources = [source]
+            with self.subTest(source=source), self.assertRaisesRegex(RuntimeError, "Unexpected OpenCode"):
+                self.run_agent()
+        self.extra_sources = []
+        cli = self.supervisor / "cli.json"
+        cli.write_text('{"plugins": ["unexpected-tui-plugin"]}')
+        with self.assertRaisesRegex(RuntimeError, "plugin-free OpenCode CLI settings"):
+            self.run_agent()
+        cli.unlink()
+        (self.plugin / "package.json").write_text('{}')
+        with self.assertRaisesRegex(RuntimeError, "trusted HOS plugin"):
+            self.run_agent()
+        self.assertEqual(self.child_envs, [])
+
+    def test_strict_rejects_malformed_gpu_flag_or_no_delegation(self):
+        self.host_settings[hos.STRICT_SCOPED_SETTING] = "true"
+        with self.assertRaisesRegex(ValueError, "must be 0 or 1"):
+            self.run_agent()
+        self.host_settings[hos.STRICT_SCOPED_SETTING] = "1"
+        self.env.pop("HOS_MCP_DELEGATION_WORKTREE")
+        with self.assertRaisesRegex(ValueError, "approved worker checkout"):
+            self.run_agent()
         self.assertEqual(self.child_envs, [])
         self.assertEqual(self.preflights, [])
 

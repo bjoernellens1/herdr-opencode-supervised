@@ -64,6 +64,9 @@ class InstallRoundTrip(unittest.TestCase):
         for n in "hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval".split():
             (repo / "scripts" / n).write_text("#!/bin/sh\necho NEW\n")
         (repo / "scripts" / "opencode-wrapper.sh").write_text("#!/bin/sh\necho NEW\n")
+        plugin = repo / "opencode-plugins/hos-strict-scoped-gpu"
+        plugin.mkdir(parents=True)
+        (plugin / "index.js").write_text("fixture plugin\n")
         (repo / "context" / "extensions.json").write_text('{"ext": "repo"}')
         (repo / "context" / "claude-mem.json").write_text('{"mem": "repo"}')
         (repo / "herdr" / "templates").mkdir(parents=True)
@@ -96,6 +99,29 @@ class InstallRoundTrip(unittest.TestCase):
         (self.tmp / "lib" / "gpu-server").write_text("added later")
         r = self.run_cmd("rollback"); self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse((self.tmp / "lib" / "gpu-server").exists())
+
+    def test_strict_plugin_activation_and_rollback(self):
+        repo = self.make_full_repo("plugin-repo")
+        plugin = self.tmp / "lib/hos-strict-scoped-gpu/index.js"
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                backup = self.tmp / f"plugin-backup-{existing}"
+                if existing:
+                    plugin.write_text("previous plugin\n")
+                    plugin.chmod(0o640)
+                result = self.run_cmd("backup", "--repo", str(repo), "--backup", str(backup))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                result = self.run_cmd("activate", "--repo", str(repo), "--backup", str(backup))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(plugin.read_text(), "fixture plugin\n")
+                self.assertEqual(stat.S_IMODE(plugin.stat().st_mode), 0o600)
+                result = self.run_cmd("rollback", "--backup", str(backup))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if existing:
+                    self.assertEqual(plugin.read_text(), "previous plugin\n")
+                    self.assertEqual(stat.S_IMODE(plugin.stat().st_mode), 0o640)
+                else:
+                    self.assertFalse(plugin.exists())
 
     def test_refuses_when_agent_active(self):
         self.run_cmd("backup", "--repo", str(self.repo))

@@ -194,6 +194,27 @@ scripts/hos-supervisor --project team-hos cloud-capture-propose \
 The private lifecycle fixture with `--publish-metadata` exercised both
 pinned native CLIs, including receipt publication and an identical retry.
 
+For a single explicitly enrolled launch, copy the fields from
+`config/cloud-session-hook.example.json` into an owner-only manifest with the
+approved values. Configure that launch's native root SessionStart and
+SessionEnd hooks to call the reviewed checkout's absolute script path.
+
+```sh
+python3 -I -B /absolute/path/to/hos/scripts/hos-cloud-session-hook \
+  --manifest /absolute/path/to/private-enrollment.json
+```
+
+At startup the adapter binds the exact session. On a verified close it
+publishes metadata only when the manifest explicitly sets `capture_on_close`
+to `true`, and writes the private `cloud-capture-<enrollment>.json` receipt
+in the approved evidence directory. Review a proposal from that receipt
+before saving a checkpoint. The example leaves capture off. Keep the hook
+configuration scoped to that launch and worktree.
+
+Both pinned native CLIs passed the private `--adapter` lifecycle fixture.
+It verified empty hook output, an exact private receipt, and an unchanged
+approved checkpoint with a scripted loopback provider.
+
 ### Capture metadata from a registered Claude Code session
 
 Use the same trusted registration fields with `source: claude` and include

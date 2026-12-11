@@ -461,3 +461,74 @@ class CloudSessionEnrollment(SupBase):
                    "assignment": {}, "evidence": {}, "assistant_events": 1}
         self.assertIn("no supervisor ledger", self.propose(receipt, expect=2))
         self.assertFalse(self.state.exists())
+
+    def hook_manifest(self, receipt, source="codex", **changes):
+        manifest = self.state.parent / "native-hook.json"
+        data = {"project": self.project, "holder": source, "provider": source, "generation": receipt["generation"],
+                "enrollment": receipt["id"], "worktree": str(self.worktree), "state_dir": str(self.state),
+                "evidence_root": str(self.state.parent)}
+        data.update(changes)
+        manifest.write_text(json.dumps(data))
+        manifest.chmod(0o600)
+        return manifest
+
+    def adapter(self, manifest, *, raw=None, cwd=None, expect=0, **changes):
+        result = subprocess.run([str(SUP.with_name("hos-cloud-session-hook")), "--manifest", str(manifest)],
+                                cwd=cwd or self.worktree, input=raw if raw is not None else self.hook(**changes),
+                                text=True, capture_output=True, env=self.env, timeout=5)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (expect, "", ""))
+
+    def test_adapter_ignores_unrelated_native_events_before_binding(self):
+        self.initialize()
+        receipt = self.enroll()
+        manifest = self.hook_manifest(receipt, capture_on_close=True)
+        for change in ({"hook_event_name": "SubagentStart"}, {"agent_id": "different"}, {"is_sidechain": True},
+                       {"source": "resume"}, {"cwd": str(self.repo)}):
+            with self.subTest(change=change):
+                self.adapter(manifest, **change)
+        self.adapter(manifest, cwd=self.repo)
+        self.adapter(manifest, raw="x" * (16 * 1024 + 1), expect=1)
+        self.assertEqual(self.enroll(), receipt)
+        self.assertFalse(list(self.state.parent.glob("cloud-capture-*.json")))
+
+    def test_adapter_rejects_non_private_or_linked_manifest(self):
+        self.initialize()
+        receipt = self.enroll()
+        manifest = self.hook_manifest(receipt)
+        manifest.chmod(0o644)
+        self.adapter(manifest, expect=1)
+        manifest.chmod(0o600)
+        alias = manifest.with_name("manifest-alias")
+        alias.symlink_to(manifest)
+        self.adapter(alias, expect=1)
+        alias.unlink()
+        alias.hardlink_to(manifest)
+        self.adapter(manifest, expect=1)
+        alias.unlink()
+        alias.symlink_to(manifest.parent, target_is_directory=True)
+        self.adapter(alias / manifest.name, expect=1)
+        self.assertEqual(self.enroll(), receipt)
+
+    def test_adapter_only_publishes_manifest_authorized_verified_close(self):
+        receipt, native = self.native_capture_fixture("claude")
+        manifest = self.hook_manifest(receipt, "claude")
+        checkpoint = self.run_cli("handover-read")
+        record = self.state.parent / f"cloud-capture-{receipt['id']}.json"
+        close = {"hook_event_name": "SessionEnd", "reason": "other", "transcript_path": str(native)}
+        self.adapter(manifest, **close)
+        self.assertFalse(record.exists())
+        manifest = self.hook_manifest(receipt, "claude", capture_on_close=True)
+        self.adapter(manifest, session_id=self.other_session, **close)
+        self.assertFalse(record.exists())
+        self.adapter(manifest, **close)
+        published = json.loads(record.read_text())
+        self.assertEqual(published["enrollment"], receipt["id"])
+        self.assertEqual(published["assignment"]["session"], self.session)
+        self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.propose(published, "claude")["evidence"], [published["evidence"]])
+        self.adapter(manifest, **close)
+        self.assertEqual(json.loads(record.read_text()), published)
+        self.assertEqual(self.run_cli("handover-read"), checkpoint)
+        self.run_cli("transfer", "--to", "codex")
+        self.adapter(manifest, **close)
+        self.assertEqual(json.loads(record.read_text()), published)

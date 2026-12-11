@@ -1,0 +1,11 @@
+{
+  "project": "replace-with-logical-project",
+  "holder": "codex:replace-with-owner-label",
+  "generation": 1,
+  "provider": "codex",
+  "enrollment": "00000000000000000000000000000000",
+  "worktree": "/absolute/path/to/approved-worktree",
+  "state_dir": "/absolute/path/to/hos/supervisor",
+  "evidence_root": "/absolute/path/to/approved-evidence-directory",
+  "capture_on_close": false
+}

@@ -93,9 +93,10 @@ def supervisor_args(source, *args):
     return (sys.executable, "-B", CONTROLLER, "--project", "native-" + source, *args)
 
 
-def hook_settings(source):
+def hook_settings(source, adapter=False):
+    option = " --adapter" if adapter else ""
     handler = {"type": "command",
-               "command": f"/usr/bin/python3 -B {FIXTURE_DIR}/{FIXTURE.name} --hook {source}", "timeout": 3}
+               "command": f"/usr/bin/python3 -B {FIXTURE_DIR}/{FIXTURE.name} --hook {source}{option}", "timeout": 3}
     return {"hooks": {event: [{"hooks": [handler]}] for event in EVENTS}}
 
 
@@ -108,23 +109,35 @@ def require_private_runtime(outside_netns):
             "fixture requires private loopback, private supervisor state and no accelerator nodes")
 
 
-def native_hook(source):
+def native_hook(source, adapter):
     require_private_runtime(os.environ.get("HOS_FIXTURE_OUTSIDE_NETNS"))
     # Forward the original native bytes to the controller. Persist only selected metadata in scratch.
     raw = sys.stdin.buffer.read(16 * 1024 + 1)
     require(len(raw) <= 16 * 1024, "native hook input exceeded bound")
     row = json.loads(raw)
-    result = subprocess.run(supervisor_args(source, "cloud-session-bind", *hook_args(source), "--enrollment",
-                                            (ROOT / f"{source}.receipt").read_text()),
-                            input=raw, capture_output=True, timeout=2.5)
+    if adapter:
+        manifest = ROOT / "manifests" / f"{source}.json"
+        result = subprocess.run((sys.executable, "-I", "-B", "/hos/scripts/hos-cloud-session-hook",
+                                 "--manifest", manifest), input=raw, capture_output=True, timeout=2.8)
+        require(not result.stdout and not result.stderr, f"{source} adapter emitted hook output")
+        with closing(sqlite3.connect(ROOT / "supervisor" / "supervisor.db")) as db:
+            enrolled = db.execute("SELECT id, session, transcript IS NOT NULL FROM cloud_session_enrollments WHERE project=?",
+                                  ("native-" + source,)).fetchone()
+        binding = {"id": enrolled[0], "session": enrolled[1], "path_bound": bool(enrolled[2])} if enrolled else None
+    else:
+        result = subprocess.run(supervisor_args(source, "cloud-session-bind", *hook_args(source), "--enrollment",
+                                                (ROOT / f"{source}.receipt").read_text()),
+                                input=raw, capture_output=True, timeout=2.5)
+        binding = json.loads(result.stdout) if result.returncode == 0 else None
     selected = {field: row.get(field) for field in ("hook_event_name", "session_id", "cwd", "source",
                                                     "reason", "transcript_path")}
-    selected.update(bind_code=result.returncode, result=json.loads(result.stdout) if result.returncode == 0 else None)
+    selected.update(bind_code=result.returncode, result=binding)
     with (ROOT / f"{source}.hooks").open("a") as stream:
         stream.write(json.dumps(selected) + "\n")
+    return result.returncode if adapter else 0
 
 
-def enroll(repo, worker, revision, source, transcript_root):
+def enroll(repo, worker, revision, source, transcript_root, adapter):
     plan = (repo / "PLAN.md").read_bytes()
     checkpoint = {
         "repository": "fixture/hos", "revision": revision,
@@ -143,6 +156,18 @@ def enroll(repo, worker, revision, source, transcript_root):
                                                     "--assignment", ASSIGNMENT, "--repo", repo, "--worktree", worker,
                                                     "--provider-root", transcript_root)))
     (ROOT / f"{source}.receipt").write_text(enrolled["id"])
+    if adapter:
+        evidence = ROOT / f"{source}-evidence"
+        evidence.mkdir()
+        manifests = ROOT / "manifests"
+        manifests.mkdir(mode=0o700, exist_ok=True)
+        manifest = manifests / f"{source}.json"
+        manifest.write_text(json.dumps({
+            "project": "native-" + source, "provider": source, "holder": source, "generation": enrolled["generation"],
+            "enrollment": enrolled["id"], "worktree": str(worker), "state_dir": str(ROOT / "supervisor"),
+            "evidence_root": str(evidence), "capture_on_close": True,
+        }))
+        manifest.chmod(0o600)
     return enrolled
 
 
@@ -175,15 +200,21 @@ def verify(source, worker, transcript_root, receipt, session):
             "end_reason": end["reason"], "durable_path_matches": True, "events": list(EVENTS)}
 
 
-def publish_metadata(source, enrollment, session):
+def publish_metadata(source, enrollment, session, adapter):
     evidence = ROOT / f"{source}-evidence"
-    evidence.mkdir()
+    evidence.mkdir(exist_ok=True)
+    if adapter:
+        record = evidence / f"cloud-capture-{enrollment['id']}.json"
+        require(record.is_file() and record.stat().st_mode & 0o777 == 0o600,
+                f"{source} adapter did not leave an owner-only publication receipt")
+        published = json.loads(record.read_text())
     checkpoint = command(*supervisor_args(source, "handover-read"))
     capture = (sys.executable, "-B", "/hos/scripts/hos-handover-capture", "--project", "native-" + source,
                *hook_args(source), "--enrollment", enrollment["id"], "--artifact-root", evidence)
     receipt = json.loads(command(*capture))
     require(receipt["enrollment"] == enrollment["id"] and receipt["assignment"]["session"] == session
-            and receipt["assistant_events"] == 1 and json.loads(command(*capture)) == receipt,
+            and receipt["assistant_events"] == 1 and (not adapter or published == receipt)
+            and json.loads(command(*capture)) == receipt,
             f"{source} native capture receipt did not match the enrollment and idempotent retry")
     ref = receipt["evidence"]
     artifact = (evidence / ref["path"]).read_bytes()
@@ -191,10 +222,13 @@ def publish_metadata(source, enrollment, session):
             and all(value.encode() not in artifact for value in (CODEX_PROMPT, CODEX_ANSWER, CLAUDE_PROMPT, CLAUDE_ANSWER))
             and command(*supervisor_args(source, "handover-read")) == checkpoint,
             f"{source} capture did not leave the approved checkpoint intact with metadata-only evidence")
-    return {"receipt_published": True, "assistant_events": 1, "identical_retry": True, "checkpoint_unchanged": True}
+    result = {"receipt_published": True, "assistant_events": 1, "identical_retry": True, "checkpoint_unchanged": True}
+    if adapter:
+        result["hook_output_empty"] = True
+    return result
 
 
-def probe(outside_netns, publish):
+def probe(outside_netns, publish, adapter):
     require_private_runtime(outside_netns)
     home = Path.home()
     home.mkdir()
@@ -217,7 +251,7 @@ def probe(outside_netns, publish):
             "expected Codex 0.177.1 and Claude Code 2.1.345")
     codex = home / ".codex"
     transcript_root = codex / "sessions"
-    receipt = enroll(repo, worker, revision, "codex", transcript_root)
+    receipt = enroll(repo, worker, revision, "codex", transcript_root, adapter)
     with provider(FixtureResponses) as api:
         (codex / "config.toml").write_text(f"""
 model = "{CODEX_MODEL}"
@@ -239,12 +273,12 @@ stream_max_retries = 0
         require(api.requests == 1 and any(row.get("item", {}).get("text") == CODEX_ANSWER for row in records),
                 "Codex did not complete the exact scripted turn")
     codex_result = verify("codex", worker, transcript_root, receipt, session)
-    if publish:
-        codex_result.update(publish_metadata("codex", receipt, session))
+    if publish or adapter:
+        codex_result.update(publish_metadata("codex", receipt, session, adapter))
     claude = home / ".claude"
     transcript_root = claude / "projects" / "-scratch-worker"
-    receipt = enroll(repo, worker, revision, "claude", transcript_root)
-    (claude / "settings.json").write_text(json.dumps(hook_settings("claude")))
+    receipt = enroll(repo, worker, revision, "claude", transcript_root, adapter)
+    (claude / "settings.json").write_text(json.dumps(hook_settings("claude", adapter)))
     session = str(uuid.uuid4())
     with provider(FixtureMessages) as api:
         env = {**os.environ, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{api.server_port}",
@@ -255,8 +289,8 @@ stream_max_retries = 0
         require(api.requests == 1 and response.get("result") == CLAUDE_ANSWER and response.get("session_id") == session,
                 "Claude did not complete the exact scripted turn")
     claude_result = verify("claude", worker, transcript_root, receipt, session)
-    if publish:
-        claude_result.update(publish_metadata("claude", receipt, session))
+    if publish or adapter:
+        claude_result.update(publish_metadata("claude", receipt, session, adapter))
     print(json.dumps({codex_version: codex_result, claude_version: claude_result}, indent=2))
 
 
@@ -265,14 +299,14 @@ def main():
     parser.add_argument("--codex", type=Path)
     parser.add_argument("--claude", type=Path)
     parser.add_argument("--publish-metadata", action="store_true", help="also capture the synthetic native logs")
+    parser.add_argument("--adapter", action="store_true", help="run the owner-scoped adapter at native start and close")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--hook", choices=("codex", "claude"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.hook:
-        native_hook(args.hook)
-        return 0
+        return native_hook(args.hook, args.adapter)
     if args.outside_netns:
-        probe(args.outside_netns, args.publish_metadata)
+        probe(args.outside_netns, args.publish_metadata, args.adapter)
         return 0
     if any(path is None or not path.is_absolute() for path in (args.codex, args.claude)):
         parser.error("provide absolute paths to both pinned binaries")
@@ -282,7 +316,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hos-native-lifecycle-") as directory:
         passwd, settings = (Path(directory) / name for name in ("passwd", "hooks.json"))
         passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}::/scratch/fixture-home:/bin/sh\n")
-        settings.write_text(json.dumps(hook_settings("codex")))
+        settings.write_text(json.dumps(hook_settings("codex", args.adapter)))
         outside_netns = os.readlink("/proc/self/ns/net")
         command_line = [
             bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
@@ -301,11 +335,16 @@ def main():
             "--", "/usr/bin/python3", "-B", f"{FIXTURE_DIR}/{FIXTURE.name}",
             "--outside-netns", outside_netns,
         ]
-        if args.publish_metadata:
+        if args.publish_metadata or args.adapter:
             scripts = FIXTURE.parents[2] / "scripts"
             for name in ("hos-handover-capture", "hos-plan-attribution"):
                 command_line[1:1] = ("--ro-bind", str(scripts / name), f"/hos/scripts/{name}")
+        if args.publish_metadata:
             command_line.append("--publish-metadata")
+        if args.adapter:
+            adapter = FIXTURE.parents[2] / "scripts" / "hos-cloud-session-hook"
+            command_line[1:1] = ("--ro-bind", str(adapter), "/hos/scripts/hos-cloud-session-hook")
+            command_line.append("--adapter")
         return subprocess.run(command_line, timeout=75).returncode
 
 

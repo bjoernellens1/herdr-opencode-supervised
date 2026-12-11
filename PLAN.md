@@ -41,7 +41,7 @@ files: [PLAN.md, docs/AGENTS.md, templates/**]
   tech: Shipped mod files match upstream 3785d4e; pinned Agenttrail 0.4.1. The existing main-blueprint layout references the mod and herdr-app check passed.
 - [x] Demonstrate live plan updates, explicit worker assignments and repository selection {#plan-ui-live}
   by: codex
-  tech: Loopback port 5331 serves this checkout. Agenttrail reports q8-config and plan-ui-local with their actual HOS worker names. The installed mod selected this repo over the original checkout in its focus resolver. Vision and telemetry updates appeared in the live plan feed.
+  tech: Loopback port 5331 serves this checkout. Agenttrail reports q8-config and plan-ui-local with their actual HOS worker names. The installed mod selected this repo over the original checkout in its focus resolver. The Production roadmap tab opens this checkout. The loopback daemon reloads atomic PLAN.md replacements through a local single-file polling fallback.
 - [ ] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
   by: agenttrail-audit
   tech: The first read-only HOS assignment timed out. The Map resolves explicit by fields. Native OpenCode activity attribution remains open.
@@ -170,7 +170,9 @@ links: [handover, native]
 files: [context/**, scripts/hos-context, scripts/hos-context-eval, docs/CONTEXT.md, docs/CONTEXT_EVAL.md, docs/CONTEXT_HANDOVER.md]
 - [ ] Pin reviewed Memex; prove exact transcript search and usage accounting {#memory-memex}
 - [ ] Validate Claude-Mem local-only observer, NPU routing, isolation, pause and resource preemption before enabling {#memory-distill}
-- [ ] Validate Graft scoped read-only MCP, current-revision retrieval and project isolation {#memory-graft}
+- [x] Validate scoped Graft MCP, source freshness and project isolation on a synthetic fixture {#memory-graft}
+  by: codex
+  tech: The G1 fixture recovered run to admit with exact file and line evidence, detected a stale index, refreshed the changed line, and kept a beta-only symbol out of alpha.
 - [ ] Evaluate RTK and optional context tools incrementally; adopt only measured useful additions {#memory-reduce}
 - [ ] Complete M1–M5, H1/H2, G1/O1, P1/R1, U1 fixture gates in docs/CONTEXT_EVAL.md {#memory-gates}
 - [ ] Run >=20 paired real HOS tasks; report accepted-task token savings, recall quality, time and manual handover {#memory-eval}

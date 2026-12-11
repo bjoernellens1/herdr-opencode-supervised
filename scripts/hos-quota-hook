@@ -30,7 +30,7 @@ WINDOW_KEYS = ("primary", "secondary")
 
 
 def supervisor_path():
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "hos-supervisor")
+    return os.path.join(os.path.dirname(os.path.realpath(__file__)), "hos-supervisor")
 
 
 def diagnostic(source, operation, reason):

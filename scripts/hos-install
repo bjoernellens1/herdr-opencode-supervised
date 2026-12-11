@@ -104,6 +104,7 @@ targets() {
   printf 'lib/%s.js\t%s\n' "$STRICT_PLUGIN" "$LIB_DIR/$STRICT_PLUGIN/index.js"
   printf 'bin/hos\t%s\n' "$BIN_DIR/hos"
   printf 'bin/hos-activate\t%s\n' "$BIN_DIR/hos-activate"
+  printf 'bin/hos-quota-hook\t%s\n' "$BIN_DIR/hos-quota-hook"
   printf 'bin/opencode\t%s\n' "$BIN_DIR/opencode"
   printf 'bin/hos-context\t%s\n' "$BIN_DIR/hos-context"
   printf 'bin/hos-context-eval\t%s\n' "$BIN_DIR/hos-context-eval"
@@ -364,6 +365,9 @@ do_activate() {
   install -m 600 "$repo/opencode-plugins/$STRICT_PLUGIN/index.js" "$LIB_DIR/$STRICT_PLUGIN/index.js"
   ln -sfn "$LIB_DIR/hos" "$BIN_DIR/hos"
   ln -sfn "$LIB_DIR/hos-activate" "$BIN_DIR/hos-activate"
+  if [[ ! -e "$BIN_DIR/hos-quota-hook" && ! -L "$BIN_DIR/hos-quota-hook" ]]; then
+    ln -sT "$LIB_DIR/hos-quota-hook" "$BIN_DIR/hos-quota-hook"
+  fi
   ln -sfn "$LIB_DIR/hos-context" "$BIN_DIR/hos-context"
   ln -sfn "$LIB_DIR/hos-context-eval" "$BIN_DIR/hos-context-eval"
   install -m 755 "$repo/scripts/opencode-wrapper.sh" "$BIN_DIR/opencode"

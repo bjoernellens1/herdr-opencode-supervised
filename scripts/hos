@@ -50,6 +50,16 @@ GPU_CONTEXT_PROFILES = {
     524288: (48.0, 16384, 32000, 900000, 12),
     1048576: (64.0, 32768, 48000, 1200000, 24),
 }
+# Initial Q8 planning estimates include weights, full-context state, and runtime overhead.
+# Additional sessions reserve separate full-context state. Qualify against host measurements
+# before promotion. HOS_GPU_FOOTPRINT_GIB can raise the estimate for this host.
+GPU_Q8_BASE_GIB = {131072: 60.0, 262144: 66.0, 524288: 74.0, 1048576: 90.0}
+GPU_SESSION_EXTRA_GIB = {131072: 4.0, 262144: 8.0, 524288: 16.0, 1048576: 32.0}
+GPU_DRAFT_EXTRA_GIB = 2.0
+GPU_QUANTIZATIONS = ("q4", "q8")
+GPU_THINK_MODES = ("auto", "on", "off")
+GPU_SPECULATIVE_MODES = ("mtp", "off", "dflash2")
+GPU_MAX_SESSIONS = 8
 GPU_STEPS = {"implementer": 200, "tester": 160, "reviewer": 160, "explorer": 100,
              "triage": 80, "documenter": 80, "light-editor": 60}
 # Role-specific GPU reasoning defaults: (effort, output_tokens)
@@ -308,7 +318,10 @@ def mem_available_gib():
     raise RuntimeError("MemAvailable missing from /proc/meminfo")
 
 def mem_floor_gib(env):
-    return float(env.get("HOS_MEM_FLOOR_GIB") or DEFAULT_MEM_FLOOR_GIB)
+    floor = float(env.get("HOS_MEM_FLOOR_GIB") or DEFAULT_MEM_FLOOR_GIB)
+    if not math.isfinite(floor) or floor < 0:
+        raise ValueError("HOS_MEM_FLOOR_GIB must be a nonnegative finite number")
+    return floor
 
 def gpu_context(env):
     raw = env.get("HOS_GPU_CONTEXT") or "131072"
@@ -316,10 +329,38 @@ def gpu_context(env):
         raise ValueError("HOS_GPU_CONTEXT must be 131072, 262144, 524288 or 1048576")
     return int(raw)
 
+def gpu_quantization(env):
+    """Explicit quantization identity; q4 stays the default so existing hosts are unchanged."""
+    raw = env.get("HOS_GPU_QUANTIZATION") or "q4"
+    if raw not in GPU_QUANTIZATIONS:
+        raise ValueError("HOS_GPU_QUANTIZATION must be q4 or q8")
+    return raw
+
+def gpu_sessions(env):
+    """Server session slots (gufo --sessions); default 1 until multi-session admission is tested."""
+    raw = env.get("HOS_GPU_SESSIONS") or "1"
+    if not re.fullmatch(r"[0-9]{1,2}", raw) or not 1 <= int(raw) <= GPU_MAX_SESSIONS:
+        raise ValueError(f"HOS_GPU_SESSIONS must be 1..{GPU_MAX_SESSIONS}")
+    return int(raw)
+
+def gpu_think(env):
+    """Server thinking mode (gufo --think). auto retains the per-request role reasoning_effort."""
+    raw = env.get("HOS_GPU_THINK") or "auto"
+    if raw not in GPU_THINK_MODES:
+        raise ValueError("HOS_GPU_THINK must be auto, on or off")
+    return raw
+
+def gpu_speculative(env):
+    raw = env.get("GUFO_SPECULATIVE") or "mtp"
+    if raw not in GPU_SPECULATIVE_MODES:
+        raise ValueError("GUFO_SPECULATIVE must be mtp, off or dflash2")
+    return raw
+
 def gpu_cache_ram_gib(env):
     raw = env.get("HOS_GPU_CACHE_RAM_GIB")
     if raw is None or raw == "":
-        return GPU_CONTEXT_PROFILES[gpu_context(env)][4]
+        # Q8 keeps the RAM cache off by default until measured; Q4 profiles retain their defaults.
+        return 0 if gpu_quantization(env) == "q8" else GPU_CONTEXT_PROFILES[gpu_context(env)][4]
     if not re.fullmatch(r"[0-9]{1,3}", raw) or int(raw) > 64:
         raise ValueError("HOS_GPU_CACHE_RAM_GIB must be 0..64 (0 disables RAM checkpoints)")
     return int(raw)
@@ -555,6 +596,10 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     # Check all profile values at launch, before inference.
     gpu_cache_ram_gib(settings)
     gpu_cache_disk_gib(settings)
+    gpu_quantization(settings)
+    gpu_sessions(settings)
+    gpu_think(settings)
+    gpu_speculative(settings)
     provider["settings"].update({"headerTimeout": headers, "chunkTimeout": 900000})
 
     # Apply role-specific reasoning defaults or explicit override
@@ -606,7 +651,9 @@ def gpu_profile(args=None):
     role = getattr(args, "role", "implementer") if args else "implementer"
     effort, output = gpu_reasoning(role)
     context = gpu_context(env)
-    print(json.dumps({"context": context, "steps": gpu_step_limits(env),
+    print(json.dumps({"context": context, "quantization": gpu_quantization(env), "sessions": gpu_sessions(env),
+                      "think": gpu_think(env), "speculative": gpu_speculative(env),
+                      "steps": gpu_step_limits(env),
                       "cache_ram_gib": gpu_cache_ram_gib(env), "cache_disk_gib": gpu_cache_disk_gib(env),
                       "gpu_footprint_gib": footprint_gib("gpu", env), "mem_floor_gib": mem_floor_gib(env),
                       "approved_pr_repos": approved_pr_repos(env),
@@ -616,12 +663,19 @@ def gpu_profile(args=None):
                      indent=2))
 
 def footprint_gib(key, env):
-    """Expected resident GiB of the GPU model (key "gpu") or an NPU profile (host.env may override)."""
+    """Expected resident GiB of the GPU model (key "gpu") or an NPU profile (host.env may override).
+    The GPU estimate is explicit per configuration: quantization base + RAM cache + extra session slots + drafter.
+    Disk checkpoints live on NVMe and are not resident memory."""
     if key == "gpu":
-        base = GPU_CONTEXT_PROFILES[gpu_context(env)][0]
+        context = gpu_context(env)
+        quant = gpu_quantization(env)
+        base = GPU_Q8_BASE_GIB[context] if quant == "q8" else GPU_CONTEXT_PROFILES[context][0]
         cache = gpu_cache_ram_gib(env)
         # Explicit RAM cache budget is additional; the old 128K automatic budget stays the measured baseline.
         lower = base + (cache or 0)
+        lower += (gpu_sessions(env) - 1) * GPU_SESSION_EXTRA_GIB[context]
+        if gpu_speculative(env) == "dflash2":
+            lower += GPU_DRAFT_EXTRA_GIB
         override = float(env.get("HOS_GPU_FOOTPRINT_GIB") or lower)
         if not math.isfinite(override) or override <= 0:
             raise ValueError("HOS_GPU_FOOTPRINT_GIB must be a positive finite number")
@@ -1136,7 +1190,10 @@ def lease_status(name):
 
 def host_env():
     """Read host.env with bash semantics ($HOME etc.) without executing it in this process."""
-    path = CONFIG / "host.env"
+    override = os.environ.get("HOS_HOST_ENV")
+    path = Path(override) if override else CONFIG / "host.env"
+    if override and not path.is_file():
+        raise ValueError(f"HOS_HOST_ENV does not name a file: {path}")
     if not path.is_file():
         return {}
     out = sp.run(["bash","-c",'set -a; source "$1" >/dev/null; env -0',"_",str(path)],

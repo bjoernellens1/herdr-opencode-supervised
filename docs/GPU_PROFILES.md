@@ -40,6 +40,28 @@ Default 128K context remains until host tests pass. Optional host-wide contexts 
 
 Keep native compaction enabled, reserve 15% of the usable input window, disable asynchronous background compaction to avoid lane cache interference, and retain up to 500 lines / 32 KB per tool result. OpenCode input limit is context minus output; server uses the same context. The default profile uses Q4 with MTP and one session. The server defaults to automatic reasoning, and HOS sets the effort for each role. Header timeout allows long cold prefill, not indefinite execution; headless worker timeout remains 1800 s and service runtime bounds still apply. Use interactive HOS agent for longer supervised work. More context is not automatically more effective reasoning. Gufo docs: https://gufo.blog/docs/0.41.0/cache and https://gufo.blog/docs/0.41.0/cli .
 
+### Preview a reasoning-token budget for qualification
+
+```sh
+scripts/hos gpu-profile --role implementer --reasoning-budget-tokens 4096 \
+  --completion-reserve-tokens 4096
+```
+
+Both flags belong to the profile preview. The selected role retains its effort, context and
+generation limits. The preview places `reasoning_budget_tokens` in the Gufo Chat model body
+and reports the nominal room left in the role's completion cap. Choose the reserve to cover
+the expected visible answer, tool arguments and reasoning-end framing. A preview is rejected
+if it cannot leave that reserve within the cap. A thinking-off role keeps its ordinary
+`reasoning_effort: "none"` and rejects finite budget previews.
+
+Gufo v0.41.0 uses a nonnegative integer in the signed 32-bit range for a finite budget. Zero ends
+reasoning immediately. Omit the preview flags to use the normal profile and server defaults.
+Gufo can use extra tokens to finish a UTF-8 character and write the reasoning-end marker.
+Measure actual completion and reasoning usage, valid completed tool calls and answers,
+latency, and task acceptance before selecting a budget. Keep one effort and budget across
+all turns of each disposable qualification session. HOS worker launches and resumes use
+their existing settings. [Pinned Gufo reasoning controls](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/server.md#reasoning-controls)
+
 After all local jobs/chats and experiments are stopped, stop the gateway and check both models are unloaded, then edit existing ~/.config/hos/host.env (replace, do not duplicate values):
 ```bash
 HOS_GPU_CONTEXT=524288

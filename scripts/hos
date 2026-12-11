@@ -795,11 +795,34 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     cfg["tool_output"] = {"max_lines": 500, "max_bytes": 32000}
     return cfg
 
+def preview_reasoning_budget(opencode, reasoning, budget, reserve):
+    """Put a finite Gufo budget in an isolated GPU profile preview."""
+    if budget is None and reserve is None:
+        return
+    if type(budget) is not int or not 0 <= budget <= 2147483647 or type(reserve) is not int or reserve < 1:
+        raise ValueError("Set both --reasoning-budget-tokens (0..2147483647) and --completion-reserve-tokens (>0)")
+    if reasoning["effort"] == "off":
+        raise ValueError("A reasoning budget preview requires a role with thinking enabled")
+    model = opencode["providers"]["hos-gpu"]["models"]["worker"]
+    remaining = model["limit"]["output"] - budget
+    if remaining < reserve:
+        raise ValueError(f"Reasoning budget must leave the requested {reserve} completion tokens within "
+                         f"the {model['limit']['output']}-token role output cap")
+    model["body"]["reasoning_budget_tokens"] = budget
+    reasoning["qualification"] = {"budget_tokens": budget, "completion_reserve_tokens": reserve,
+                                   "nominal_remaining_tokens": remaining}
+
+
 def gpu_profile(args=None):
     env = host_env()
-    role = getattr(args, "role", "implementer") if args else "implementer"
+    role = getattr(args, "role", "implementer")
     effort, output = gpu_reasoning(role)
     context = gpu_context(env)
+    reasoning = {"role": role, "effort": effort, "output_tokens": output,
+                 "input_limit": context - min(output, context)}
+    overlay = local_opencode_config("gpu", role, "hos-gpu/worker", True, env)
+    preview_reasoning_budget(overlay, reasoning, getattr(args, "reasoning_budget_tokens", None),
+                             getattr(args, "completion_reserve_tokens", None))
     print(json.dumps({"context": context, "quantization": gpu_quantization(env), "sessions": gpu_sessions(env),
                       "think": gpu_think(env), "speculative": gpu_speculative(env),
                       "stall_timeout_ms": gpu_stall_timeout_ms(env),
@@ -809,9 +832,7 @@ def gpu_profile(args=None):
                       "cache_ram_reserve_gib": gpu_cache_ram_reserve_gib(env),
                       "gpu_footprint_gib": footprint_gib("gpu", env), "mem_floor_gib": mem_floor_gib(env),
                       "approved_pr_repos": approved_pr_repos(env),
-                      "reasoning": {"role": role, "effort": effort, "output_tokens": output,
-                                   "input_limit": context - min(output, context)},
-                      "opencode": local_opencode_config("gpu", role, "hos-gpu/worker", True, env)},
+                      "reasoning": reasoning, "opencode": overlay},
                      indent=2))
 
 def footprint_gib(key, env):
@@ -2757,6 +2778,9 @@ def main():
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
     gp = subs.add_parser("gpu-profile", help="Show effective GPU context, steps, cache and memory admission")
     gp.add_argument("--role", choices=(*ROLES, LOCAL_SUPERVISOR_ROLE), default="implementer")
+    gp.add_argument("--reasoning-budget-tokens", type=int, help="preview a finite Gufo reasoning budget for qualification")
+    gp.add_argument("--completion-reserve-tokens", type=int,
+                    help="tokens to reserve for visible text, tool calls and reasoning framing in the preview")
     subs.add_parser("_admit-dynamic-cache")
     pr = subs.add_parser("pr-read", help="Read an approved GitHub PR with fixed read-only gh commands")
     pr.add_argument("repository"); pr.add_argument("number", type=int); pr.add_argument("kind", choices=PR_READ_KINDS)

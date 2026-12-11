@@ -157,8 +157,9 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
 needs: [foundation, q8]
 links: [activation, handover, watchdog]
 files: [scripts/hos, scripts/hos-gateway, scripts/hos-mcp, scripts/gen-opencode-config.py, tests/**, docs/GPU_PROFILES.md]
-- [ ] Qualify optional per-request reasoning budgets without lowering established role effort {#structured-budget}
-  tech: Gufo supports reasoning_budget_tokens (Chat/Responses), thinking.budget_tokens (Messages) and a server default. Compare actual provider-reported reasoning with total output, correctness and runtime; reserve final answer/tool-call tokens inside existing output cap. Do not impose a universal 32768 reasoning budget on smaller output caps or set 64K before enlarging and qualifying the total generation limit. Keep effort stable in resumed sessions, preserve off -> none and role defaults. Evaluate caps on bounded routing, implementation and hard review tasks; reject truncated calls or quality regression.
+- [~] Qualify optional per-request reasoning budgets without lowering established role effort {#structured-budget}
+  by: cloud-failover-signals
+  tech: The GPU profile preview renders a finite Gufo budget only when it leaves the requested visible and tool-call reserve inside the existing role output cap. CPU tests cover invalid limits, disabled reasoning and unchanged launch defaults. Throughput, request feedback and workload quality still need live qualification.
 - [~] Qualify native constrained function arguments and JSON Schema outputs in actual HOS workflows {#structured-tools}
   by: cloud-failover-signals
   tech: The bounded proposal fixture checks automatic strict tool selection and strict JSON output using the HOS spawn fields. Separate fixture evidence verifies ownership, revision and approval. CPU tests cover unsupported fields, malformed or incomplete output and duplicate proposals. Live Gufo and OpenCode acceptance remain open.

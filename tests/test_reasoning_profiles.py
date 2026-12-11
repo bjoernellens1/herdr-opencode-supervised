@@ -1,6 +1,8 @@
 import argparse
+from contextlib import redirect_stdout
 import importlib.machinery
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -152,6 +154,60 @@ class ReasoningProfiles(unittest.TestCase):
                 self.assertEqual(profile_data["reasoning"]["role"], "tester")
                 self.assertEqual(profile_data["reasoning"]["effort"], "high")
                 self.assertEqual(profile_data["reasoning"]["output_tokens"], 24576)
+
+
+class ReasoningBudgetPreview(unittest.TestCase):
+    def profile(self, role="implementer", **kwargs):
+        args = argparse.Namespace(role=role, **kwargs)
+        with patch.object(hos, "host_env", return_value={"HOS_GPU_CONTEXT": "524288"}):
+            with redirect_stdout(io.StringIO()) as capture:
+                hos.gpu_profile(args)
+        return json.loads(capture.getvalue())
+
+    def model(self, profile):
+        return profile["opencode"]["providers"]["hos-gpu"]["models"]["worker"]
+
+    def test_preview_keeps_role_effort_and_input_output_limits(self):
+        baseline = self.profile()
+        candidate = self.profile(reasoning_budget_tokens=12288, completion_reserve_tokens=4096)
+        self.assertEqual(self.model(candidate)["limit"], self.model(baseline)["limit"])
+        self.assertEqual(self.model(candidate)["body"], {"reasoning_effort": "medium", "reasoning_budget_tokens": 12288})
+        self.assertEqual(candidate["reasoning"]["qualification"],
+                         {"budget_tokens": 12288, "completion_reserve_tokens": 4096,
+                          "nominal_remaining_tokens": 4096})
+        self.assertEqual(candidate["reasoning"]["output_tokens"], 16384)
+        self.assertEqual(candidate["reasoning"]["input_limit"], 507904)
+        self.assertEqual(self.profile(), baseline)
+        self.assertEqual(hos.local_opencode_config("gpu", "implementer", "hos-gpu/worker", True,
+                                                  {"HOS_GPU_CONTEXT": "524288"}), baseline["opencode"])
+
+    def test_reviewer_accepts_explicit_zero_without_changing_effort(self):
+        profile = self.profile("reviewer", reasoning_budget_tokens=0, completion_reserve_tokens=4096)
+        self.assertEqual(self.model(profile)["body"], {"reasoning_effort": "xhigh", "reasoning_budget_tokens": 0})
+        self.assertEqual(self.model(profile)["limit"]["output"], 32768)
+
+    def test_reasoning_off_stays_off(self):
+        baseline = self.profile("light-editor")
+        self.assertEqual(self.model(baseline)["body"], {"reasoning_effort": "none"})
+        self.assertNotIn("qualification", baseline["reasoning"])
+        with self.assertRaisesRegex(ValueError, "thinking enabled"):
+            self.profile("light-editor", reasoning_budget_tokens=0, completion_reserve_tokens=4096)
+
+    def test_required_headroom_is_checked_against_the_current_role_cap(self):
+        with self.assertRaisesRegex(ValueError, "leave the requested 4096.*16384-token"):
+            self.profile(reasoning_budget_tokens=12289, completion_reserve_tokens=4096)
+        with self.assertRaisesRegex(ValueError, "leave the requested 1.*32768-token"):
+            self.profile("reviewer", reasoning_budget_tokens=32768, completion_reserve_tokens=1)
+        candidate = self.profile("tester", reasoning_budget_tokens=16384, completion_reserve_tokens=4096)
+        self.assertEqual(candidate["reasoning"]["effort"], "high")
+        self.assertEqual(candidate["reasoning"]["qualification"]["nominal_remaining_tokens"], 8192)
+
+    def test_unpaired_or_malformed_budget_options_fail(self):
+        for budget, reserve in ((None, 1000), (1000, None), (-1, 1000), (2147483648, 1000),
+                                (True, 1000), (1000, 0), (1000, -1), (1000, "1000")):
+            with self.subTest(budget=budget, reserve=reserve), self.assertRaisesRegex(ValueError, "Set both"):
+                self.profile(reasoning_budget_tokens=budget, completion_reserve_tokens=reserve)
+
 
 if __name__ == "__main__":
     unittest.main()

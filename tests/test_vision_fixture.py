@@ -1,0 +1,128 @@
+import base64
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import io
+import json
+from pathlib import Path
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+PATH = Path(__file__).resolve().parents[1] / "docs/bench/gufo-vision.py"
+SPEC = importlib.util.spec_from_file_location("vision_fixture", PATH)
+bench = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(bench)
+
+
+class VisionFixture(unittest.TestCase):
+    def test_offline_manifest_uses_pinned_images_and_no_live_route(self):
+        with redirect_stdout(io.StringIO()) as out, patch.object(bench, "load_hos") as runtime:
+            self.assertEqual(bench.main([]), 0)
+        runtime.assert_not_called()
+        doc = json.loads(out.getvalue())
+        self.assertIs(doc["executed"], False)
+        self.assertEqual(len(doc["images"]), 3)
+        self.assertEqual(sum(map(len, doc["cases"].values())), 14)
+
+    def test_png_only_requests_and_both_mixed_orders(self):
+        images = bench.load_images()
+        for name, count in (("text", 0), ("screenshot", 1), ("diagram", 1), ("plot", 1), ("mixed", 2)):
+            with self.subTest(case=name):
+                payload = bench.request(name, images, 0)
+                self.assertEqual(payload["reasoning_effort"], "high")
+                self.assertEqual((payload["temperature"], payload["top_p"], payload["top_k"]), (1.0, 0.95, 20))
+                content = payload["messages"][0]["content"]
+                image_parts = content[1:] if isinstance(content, list) else []
+                self.assertEqual(len(image_parts), count)
+                for part in image_parts:
+                    header, body = part["image_url"]["url"].split(",", 1)
+                    self.assertEqual(header, "data:image/png;base64")
+                    self.assertTrue(base64.b64decode(body, validate=True).startswith(b"\x89PNG\r\n\x1a\n"))
+        a = bench.request("mixed", images, 0)["messages"][0]["content"]
+        b = bench.request("mixed", images, 1)["messages"][0]["content"]
+        self.assertEqual(a[0], b[0])
+        self.assertEqual(a[1:], b[:0:-1])
+
+    def test_exact_facts_reject_duplicate_keys_extra_keys_and_wrong_types(self):
+        expected = {"active": 1, "status": "READY"}
+        for raw, earned, valid in ((json.dumps(expected), 2, True), ('{"active":true,"status":"READY"}', 1, True),
+                                   ('{"active":1.0,"status":"READY"}', 1, True), ('{"active":1,"status":"ready"}', 1, True),
+                                   ('{"active":0,"active":1,"status":"READY"}', 0, False),
+                                   ('{"active":1,"status":"READY","extra":3}', 0, False), ("not JSON", 0, False)):
+            with self.subTest(raw=raw):
+                result = bench.score(raw, expected)
+                self.assertEqual((result["earned"], result["possible"], result["format_valid"]), (earned, 2, valid))
+        bad = {"choices": [{"finish_reason": "length", "message": {"content": '{"status":"route-ok"}'}}]}
+        self.assertEqual(bench.score_response("text", bad)["earned"], 0)
+
+    def test_native_candidate_requires_exact_vision_identity_and_existing_lease(self):
+        props = {"model_alias": "hos-qwen4", "model_path": "/models/q8.gguf", "total_slots": 2,
+                 "default_generation_settings": {"n_ctx": 524288}, "modalities": {"vision": True},
+                 "build_info": "gufo 0.41.0"}
+        bench.validate_props(props, 524288, 2, "/models/q8.gguf")
+        for change in ({"model_alias": "other"}, {"model_path": "/models/q4.gguf"}, {"total_slots": 1},
+                       {"default_generation_settings": {"n_ctx": 262144}}, {"modalities": {"vision": False}},
+                       {"build_info": "gufo 0.41.01"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                bench.validate_props(dict(props, **change), 524288, 2, "/models/q8.gguf")
+        bench.validate_launch([b"--speculative", b"mtp", b"--mmproj", b"/models/mmproj.gguf"], "mtp", "/models/mmproj.gguf")
+        with self.assertRaises(ValueError):
+            bench.validate_launch([b"--speculative", b"mtp", b"--mmproj"], "mtp", "/models/mmproj.gguf")
+        no_lease = SimpleNamespace(require_exclusive_experiment_fds=lambda: (_ for _ in ()).throw(RuntimeError()))
+        with patch.object(bench.subprocess, "check_output") as systemctl, self.assertRaisesRegex(ValueError, "exclusive"):
+            bench.verify_candidate(no_lease, None)
+        systemctl.assert_not_called()
+
+    def test_transport_uses_chat_route_and_loopback_png(self):
+        seen = []
+
+        class Capture(BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                content = json.dumps({"choices": [{"finish_reason": "stop", "message": {
+                    "content": json.dumps(bench.CASES["mixed"][2])}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Capture) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+            worker.start()
+            try:
+                with patch.object(bench, "GUFO", ("127.0.0.1", server.server_port)):
+                    status, reply = bench.post(bench.request("mixed", bench.load_images(), 0), timeout=1)
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual((status, bench.score_response("mixed", reply)["earned"]), (200, 3))
+        self.assertEqual(seen[0][0], "/v1/chat/completions")
+        self.assertEqual(len(seen[0][1]["messages"][0]["content"]), 3)
+
+    def test_two_slots_run_text_and_mixed_together_and_refuse_stale_epoch(self):
+        args = SimpleNamespace(rounds=1, slots=2, context=524288, speculative="dflash2", invocation="a" * 32)
+        hos = SimpleNamespace(mem_available_gib=lambda: 32, gufo_service_epoch=lambda: ("active", args.invocation))
+        together = threading.Barrier(2)
+
+        def fake_post(payload):
+            content = payload["messages"][0]["content"]
+            text = content if isinstance(content, str) else content[0]["text"]
+            name, case = next((name, case) for name, case in bench.CASES.items() if text.startswith(case[1]))
+            if name in ("mixed", "text"):
+                together.wait(timeout=1)
+            return 200, {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(case[2])}}]}
+
+        with patch.object(bench, "post", side_effect=fake_post):
+            result = bench.run(hos, args, bench.load_images(), 16)
+        self.assertTrue(result["passed"])
+        self.assertEqual(sum(case["earned"] for case in result["results"]), 14)
+        hos.gufo_service_epoch = lambda: ("active", "b" * 32)
+        with patch.object(bench, "post") as no_request, self.assertRaises(RuntimeError):
+            bench.run(hos, args, bench.load_images(), 16)
+        no_request.assert_not_called()

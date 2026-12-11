@@ -71,8 +71,9 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   by: cloud-vision
   tech: The OpenCode provider advertised image input after live Gufo readiness confirmed the loaded projector. A real OpenCode file attachment returned the exact OCR marker.
   from: roadmap
-- [ ] Qualify Q8 visual tasks and enable vision by default after acceptance {#q8-vision-accept}
-  tech: Single- and two-image OCR passed in controlled 256K one-slot tests. Representative screenshots, diagrams and plots, sustained mixed loads, and the 512K two-slot comparison remain open.
+- [~] Qualify Q8 visual tasks and enable vision by default after acceptance {#q8-vision-accept}
+  by: cloud-vision
+  tech: Single- and two-image OCR passed in controlled 256K one-slot tests. A CPU-tested native fixture measures exact screenshot, diagram, plot and mixed-image facts through the managed candidate. Representative live runs, sustained mixed loads and the 512K two-slot comparison remain open.
   from: roadmap
 - [ ] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
 

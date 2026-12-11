@@ -22,3 +22,7 @@ For work that should not block you, dispatch asynchronously: `hos assign ROLE --
 Herdr is for observation and interactive sessions; the CLI is the delegation protocol. Do not use simulated keystrokes to dispatch jobs. Do not resume a raw OpenCode worker from Herdr outside the lease wrapper.
 
 Visibility: every HOS assignment is an hc terminal; Claude subagents, background shells and detached units are mirrored as `bg-...` hc terminals by hos-mirror. Keep the NPU busy: when it is free, give it the light work (fact checks, inventories, log triage, short docs). The owner talks to a local model with `hos chat` (NPU default).
+
+PR assignments: always state the repository slug and PR number. Workers inspect PRs only with
+`hos pr-read OWNER/REPO NUMBER metadata|files|checks`; they must not discover the slug via git remote,
+unrestricted gh or filesystem searches. `files` is the complete list (STATUS line); exit codes are in docs/GPU_PROFILES.md.

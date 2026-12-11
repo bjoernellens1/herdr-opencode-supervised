@@ -18,6 +18,7 @@ import threading
 import time
 
 HERE = Path(__file__).resolve().parent
+OBSERVER_PREFIX = "/observer"
 GATEWAY_PORTS = {"gpu": 18090, "npu": 18091}  # model servers stay on hos.PORTS (18080 / 18081)
 
 def load_hos():
@@ -41,7 +42,9 @@ class Lane:
         self.stack = None          # ExitStack holding the lease while the model is resident
         self.profile = None        # NPU profile currently loaded
         self.active = 0
+        self.passthrough_active = 0  # in-flight requests proxied to another owner's server (shared mode)
         self.last = clock()
+        self.observer_profile = None  # disabled unless explicitly enabled by the operator
 
     @property
     def held(self):
@@ -61,22 +64,62 @@ class Lane:
                 return name
         return self.default_profile()
 
+    def observer_model(self):
+        if self.backend != "npu" or self.observer_profile is None:
+            raise Unavailable("background memory observer disabled", retry=60)
+        return self.hos.NPU_PROFILES[self.observer_profile]
+
+    def reserve_observer(self, stack, model_id):
+        """One low-priority request, using the existing agent-slot lock, not a second scheduler."""
+        expected = self.observer_model()
+        if model_id != expected:
+            raise ValueError("observer must use the configured local model")
+        if (self.hos.CONFIG / "context-observer.paused").exists() or self.hos.preempt_requested(self.backend):
+            raise Unavailable("background memory observer paused", retry=60)
+        try:
+            self.hos.acquire(stack, ["agent-npu"])
+        except self.hos.Busy as exc:
+            raise Unavailable("NPU agent slot occupied; defer memory observation", retry=60) from exc
+        with self.mutex:
+            if self.active or self.hos.preempt_requested(self.backend):
+                raise Unavailable("NPU busy; defer memory observation", retry=60)
+
+    def owner_running(self):
+        """True when another process (e.g. `hos chat`) holds this backend's lease AND its model server is up:
+        requests may then be passed straight through to the owner's server, with no lease and no lifecycle here."""
+        try:
+            if self.hos.lease_status(self.backend) != "held":
+                return False
+            state = self.hos.ctl("show", "-p", "ActiveState", "--value", self.hos.unit(self.backend),
+                                 check=False).stdout.strip()
+            return state == "active" and self.hos.port_open(self.backend)
+        except Exception:  # a probe that cannot run is not an owner we may passthrough to
+            return False
+
     def begin(self, model_id=None):
-        """Called before proxying a request; loads the model if needed. Raises Unavailable."""
+        """Called before proxying a request; loads the model if needed. Raises Unavailable.
+        Returns True when the request is served by passthrough (owner's server, lease held elsewhere)."""
         hos = self.hos
         want = self.profile_for(model_id)
         with self.mutex:
+            # Refuse even a warm-model request once an experiment is draining this lane (passthrough included).
+            if self.hos.preempt_requested(self.backend):
+                raise Unavailable("accelerator reserved for an experiment")
             if self.held and want != self.profile:
                 if self.active:
                     raise Unavailable(f"npu busy with profile {self.profile}", retry=10)
                 self._release()
             if not self.held:
+                if self.owner_running():
+                    self.passthrough_active += 1
+                    return True
                 self._acquire(want)
             self.active += 1
+            return False
 
     def _acquire(self, profile):
         hos = self.hos
-        if self.preempt_flag().exists():
+        if self.hos.preempt_requested(self.backend):
             raise Unavailable("accelerator reserved for an experiment")
         stack = contextlib.ExitStack()
         try:
@@ -114,9 +157,12 @@ class Lane:
             with contextlib.suppress(FileNotFoundError):
                 self.preempt_flag().unlink()
 
-    def end(self):
+    def end(self, passthrough=False):
         with self.mutex:
-            self.active -= 1
+            if passthrough:
+                self.passthrough_active -= 1
+            else:
+                self.active -= 1
             self.last = self.clock()
 
     def reap(self):
@@ -124,12 +170,12 @@ class Lane:
         with self.mutex:
             if not self.held or self.active:
                 return False
-            if self.preempt_flag().exists() or self.clock() - self.last >= self.ttl:
+            if self.hos.preempt_requested(self.backend) or self.clock() - self.last >= self.ttl:
                 self._release()
                 return True
         return False
 
-def extract_usage(body):
+def extract_usage(body, strict=False):
     """Token usage from an OpenAI-style JSON body or an SSE stream (last chunk carrying `usage`)."""
     candidates = []
     try:
@@ -143,12 +189,42 @@ def extract_usage(body):
         usage = item.get("usage") if isinstance(item, dict) else None
         if isinstance(usage, dict):
             details = usage.get("prompt_tokens_details") or {}
+            out = usage.get("completion_tokens_details") or {}
+            if strict:
+                reported = {"prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage.get("completion_tokens"),
+                            "cached_tokens": details.get("cached_tokens") if isinstance(details, dict) else None}
+                return {k: v for k, v in reported.items() if type(v) is int and v >= 0}
             return {"prompt_tokens": usage.get("prompt_tokens", 0), "completion_tokens": usage.get("completion_tokens", 0),
-                    "cached_tokens": details.get("cached_tokens", 0) if isinstance(details, dict) else 0}
+                    "cached_tokens": details.get("cached_tokens", 0) if isinstance(details, dict) else 0,
+                    # Only what the provider reports; never derived from completion_tokens.
+                    "reasoning_tokens": out.get("reasoning_tokens") if isinstance(out, dict) else None}
     return {}
 
-def record_metric(hos, backend, seconds, status, usage):
-    row = {"t": time.time(), "backend": backend, "seconds": round(seconds, 3), "status": status, **usage}
+def extract_request(data):
+    """Requested reasoning settings from a request body (Chat Completions / Responses / Messages shapes).
+    Only these scalar fields are kept; prompts, tool arguments and headers are never recorded.
+    This is what the client asked for, not what Gufo enforced internally (that is not reported)."""
+    try:
+        body = json.loads(data)
+    except ValueError:
+        return {}
+    if not isinstance(body, dict):
+        return {}
+    reasoning = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
+    thinking = body.get("thinking") if isinstance(body.get("thinking"), dict) else {}
+    output_config = body.get("output_config") if isinstance(body.get("output_config"), dict) else {}
+    effort = body.get("reasoning_effort") or reasoning.get("effort") or output_config.get("effort")
+    if effort is None and thinking.get("type") == "disabled":
+        effort = "none"
+    limit = next((body.get(k) for k in ("max_completion_tokens", "max_tokens", "max_output_tokens") if body.get(k) is not None), None)
+    budget = body.get("reasoning_budget_tokens", thinking.get("budget_tokens"))
+    scalar = lambda v: v if isinstance(v, (str, int, float)) and not isinstance(v, bool) else None
+    return {"req_reasoning_effort": scalar(effort), "req_output_limit": scalar(limit), "req_reasoning_budget": scalar(budget)}
+
+def record_metric(hos, backend, seconds, status, usage, request=None, source="agent"):
+    row = {"t": time.time(), "backend": backend, "source": source, "seconds": round(seconds, 3), "status": status,
+           "req_reasoning_effort": None, "req_output_limit": None, "req_reasoning_budget": None, "reasoning_tokens": None,
+           **(request or {}), **usage}
     try:
         hos.METRICS.parent.mkdir(parents=True, exist_ok=True)
         with hos.METRICS.open("a") as stream:
@@ -175,36 +251,75 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         lane = self.lane
+        if self.path.startswith(OBSERVER_PREFIX + "/"):
+            if self.path != OBSERVER_PREFIX + "/v1/models":
+                return self.reply(404, {"error": {"message": "unknown observer endpoint"}})
+            try:
+                tag = lane.observer_model()
+            except Unavailable as exc:
+                return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
+            return self.reply(200, {"object": "list", "data": [{"id": tag, "object": "model"}]})
         if self.path == "/hos/status":
             return self.reply(200, {"backend": lane.backend, "held": lane.held, "active": lane.active,
-                                    "profile": lane.profile})
+                                    "profile": lane.profile,
+                                    "passthrough_active": lane.passthrough_active,
+                                    "passthrough": lane.passthrough_active > 0})
         if self.path.rstrip("/").endswith("/models") and not lane.held:
             tags = [lane.hos.MODELS["gpu"]] if lane.backend == "gpu" else list(lane.hos.NPU_PROFILES.values())
             return self.reply(200, {"object": "list", "data": [{"id": t, "object": "model"} for t in tags]})
         self.proxy(None)
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        observer = self.path.startswith(OBSERVER_PREFIX + "/")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length < 0 or (observer and not 0 < length <= 524288):
+                raise ValueError("invalid observer request size")
+        except ValueError as exc:
+            self.close_connection = True
+            return self.reply(400, {"error": {"message": str(exc)}})
         data = self.rfile.read(length) if length else b""
-        self.proxy(data)
+        if not observer:
+            return self.proxy(data)
+        if self.path != OBSERVER_PREFIX + "/v1/chat/completions":
+            return self.reply(404, {"error": {"message": "unknown observer endpoint"}})
+        lane = self.lane
+        started = time.monotonic()
+        try:
+            payload = json.loads(data)
+            if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+                raise ValueError("observer requires a chat/completions request")
+            with contextlib.ExitStack() as slot:
+                lane.reserve_observer(slot, payload.get("model"))
+                return self.proxy(data, target="/v1/chat/completions", source="observer")
+        except ValueError as exc:
+            return self.reply(400, {"error": {"message": str(exc)}})
+        except Unavailable as exc:
+            record_metric(lane.hos, lane.backend, time.monotonic() - started, 503, {}, source="observer")
+            return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
 
-    def proxy(self, data):
+    def proxy(self, data, target=None, source="agent"):
         lane = self.lane
         model_id = None
         if data:
             with contextlib.suppress(ValueError, AttributeError):
                 model_id = json.loads(data).get("model")
         try:
-            lane.begin(model_id)
+            passthrough = lane.begin(model_id)
         except Unavailable as exc:
+            if source == "observer":
+                record_metric(lane.hos, lane.backend, 0, 503, {}, source=source)
             return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
+        conn = None
+        headers_sent = False
         try:
             started = time.monotonic()
             tail = bytearray()
-            conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=3600)
+            conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=300 if source == "observer" else 3600)
             headers = {k: v for k, v in self.headers.items() if k.lower() not in {"host", "connection", "content-length"}}
-            conn.request(self.command, self.path, body=data, headers=headers)
+            conn.request(self.command, target or self.path, body=data, headers=headers)
             res = conn.getresponse()
+            headers_sent = True
             self.send_response(res.status)
             for key, value in res.getheaders():
                 if key.lower() not in {"transfer-encoding", "connection", "content-length"}:
@@ -219,14 +334,23 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             conn.close()
             if data:
-                record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status, extract_usage(bytes(tail)))
+                record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status,
+                              extract_usage(bytes(tail), strict=(source == "observer")), extract_request(data), source)
         except OSError:
             self.close_connection = True
+            if passthrough and not headers_sent:
+                # shared mode: the owner's model server died before answering; clean 503, no lease churn
+                return self.reply(503, {"error": {"message": "model server for " + lane.backend +
+                                                               " is no longer running"}},
+                                  [("Retry-After", "5")])
         finally:
-            lane.end()
+            if conn is not None:
+                conn.close()
+            lane.end(passthrough)
 
-def serve(hos, backend, ttl):
+def serve(hos, backend, ttl, observer_profile=None):
     lane = Lane(hos, backend, ttl)
+    lane.observer_profile = observer_profile if backend == "npu" else None
     handler = type("H_" + backend, (Handler,), {"lane": lane})
     server = ThreadingHTTPServer(("127.0.0.1", GATEWAY_PORTS[backend]), handler)
     server.daemon_threads = True
@@ -236,7 +360,16 @@ def serve(hos, backend, ttl):
 def main():
     hos = load_hos()
     ttl = float(hos.host_env().get("HOS_WARM_TTL") or os.environ.get("HOS_WARM_TTL") or 120)
-    lanes = [serve(hos, b, ttl) for b in ("gpu", "npu")]
+    env = hos.host_env()
+    profile = None
+    if env.get("HOS_CONTEXT_OBSERVER", "0") == "1":
+        candidate = env.get("HOS_CONTEXT_OBSERVER_PROFILE", "balanced")
+        if candidate not in ("balanced", "quality"):
+            print("hos-gateway: invalid observer profile; observer disabled", file=sys.stderr)
+        else:
+            profile = candidate
+    lanes = [serve(hos, b, ttl, observer_profile=profile) for b in ("gpu", "npu")]
+    print("hos-gateway: context observer " + (profile or "disabled"), flush=True)
     print(f"hos-gateway: gpu :{GATEWAY_PORTS['gpu']} npu :{GATEWAY_PORTS['npu']} warm ttl {ttl:.0f}s", flush=True)
     try:
         while True:

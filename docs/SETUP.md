@@ -70,3 +70,19 @@ FLM needs a large locked-memory limit. `flm validate` in an ordinary shell may r
 Follow VALIDATION.md. Services are never enabled at login. Start workers only through hos. To inspect logs use journalctl --user -u hos-gpu.service or hos-npu.service. For upgrades stop all jobs/experiments, install updated files, review config diffs, and repeat validation. To remove managed inference: stop both user units, delete only the installed HOS unit files and launcher files, daemon-reload; preserve logs/models unless explicitly deleting them. Remove the HOS config entries and supervisor skills manually to avoid erasing unrelated settings.
 
 References: [Gufo 0.41 install](https://gufo.blog/docs/0.41.0/install), [Gufo Qwen4](https://gufo.blog/docs/0.41.0/models/qwen4-35b-a3b), [Gufo CLI](https://gufo.blog/docs/0.41.0/cli), [OpenCode custom models](https://opencode.ai/docs/models/), [Herdr integrations](https://github.com/herdrdev/herdr), [FastFlowLM](https://github.com/ROCm/FastFlowLM).
+
+## Updating an installed runtime safely
+
+`scripts/hos-install` replaces ad-hoc activation helpers:
+
+```bash
+scripts/hos-install backup                       # snapshot with manifest + sha256
+scripts/hos-install activate --expect <sha> [--config staged-opencode.json]
+scripts/hos-install rollback [--backup DIR]      # latest snapshot if omitted
+```
+
+It refuses to run while any HOS agent or accelerator lease is active, runs the
+offline test suite before activating, never touches `host.env`, and replaces
+`opencode.json` only when `--config` is given. Rollback restores files, removes
+files that did not exist before, and verifies checksums. Backups live in
+`~/.local/state/hos/repair-backups/` (mode 700) and are never committed.

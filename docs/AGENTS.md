@@ -33,9 +33,11 @@ A second writer in the same directory is refused (`hos` takes a per-worktree loc
 
 **Limit:** at most one local agent or worker per accelerator (the `agent-gpu` / `agent-npu` slot, a flock held for the life of the terminal, so an idle open agent still counts). `hos agent`, `hos chat`, `hos assign`/`worker` all take it; a second one fails with `BUSY ... one per accelerator` (exit 75). `hos agents` shows `agent slots: gpu=… npu=…`, and the MCP `hos_spawn` tool refuses up front when the slot is taken. GPU and NPU are independent, so one of each can run side by side.
 
+**Sharing (opt-in override):** `hos assign --share` (or `HOS_SHARE=1` in the environment, or `HOS_SHARE=gpu`/`npu` to scope it) lets a worker run *alongside* the accelerator's current lease holder — typically `hos chat`. A shared worker takes no agent slot and no lease, and **reuses the already-running model server**: it never stops or starts the server, skips the memory admission (the model is already resident) and leaves the server running on exit; the lease holder keeps owning it. If the server is not running, a shared worker fails with a clear error instead of starting one. Use it when you deliberately want two tasks on one accelerator (e.g. a supervising chat plus a bounded worker); `hos experiment` still cannot drain a shared worker, because it holds no lease the experiment can wait on.
+
 **Auto-close:** the delegation templates run `hos agent ... --exit-after-idle 300`. Once the agent has done real work (its lane was seen working) and has then been idle for 300 s, `hos agent` stops OpenCode, saves the agent's last answer to `~/.local/state/hos/results/<name>.md`, prints the answer and a resume hint (`opencode -s <session>`), exits 0 (so the parent gets Herdr's exit notice and the slot and worktree lock are freed), and removes its own terminal 60 s later (`HOS_AGENT_REMOVE_DELAY`). Read the answer with `hos result <name>` (MCP: `hos_result`). Any new request resets the timer; an agent that never did any work is not auto-closed. `local-chat` has no auto-close (you close it), and so does anything started without `--exit-after-idle` (env default `HOS_AGENT_IDLE_EXIT`). Idle is lane-level, which is exact because only one agent can be on a lane.
 
-**Reporting back:** workers run `hos report "<message>"` to message only the agent that started them (it looks up its own terminal's parent in Herdr; no arbitrary `hc send`). It is the only `hos` command the worker permission policy allows, shell metacharacters (`; & | > < $( \``) are denied after it. Re-run `python3 scripts/gen-opencode-config.py --install <live opencode.json>` to apply the policy to an installed config (it replaces only the `agents` section and keeps a `.bak`).
+**Reporting back:** workers run `hos report "<message>"` to message only the agent that started them (it looks up its own terminal's parent in Herdr; no arbitrary `hc send`). It is the only `hos` command the base worker permission policy allows (GPU runtime profiles may additionally allow the fixed, repo-scoped `hos pr-read` operation; see GPU_PROFILES.md), shell metacharacters (`; & | > < $( \``) are denied after it. Re-run `python3 scripts/gen-opencode-config.py --install <live opencode.json>` to apply the policy to an installed config (it replaces only the `agents` section and keeps a `.bak`).
 
 ## Status
 
@@ -49,6 +51,10 @@ While `hos agent` runs in a terminal it reports OSC 7501 `working`/`idle` (app=h
 claude mcp add --scope user hos -- hos mcp
 codex mcp add hos -- hos mcp
 ```
+
+## GPU role tuning and review dispatch
+
+`hos gpu-profile` displays the host-wide GPU context and per-role step ceilings. The runtime injects a V2 overlay in agent/chat/worker modes; NPU step and compaction settings are not changed. See [GPU_PROFILES.md](GPU_PROFILES.md). Use `hos worktree REPO TASK --ref COMMIT` for the expected source revision. The MCP spawn tool accepts optional `expected_head` (full SHA + cwd) and rejects a mismatched checkout before starting an agent. The prompt also instructs the agent to verify the revision before searching.
 
 ## Measuring savings
 

@@ -8,8 +8,17 @@ oc="$HOME/.config/opencode"
 skill="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/local-worker"
 codex_skill="$HOME/.agents/skills/local-worker"
 mkdir -p "$lib" "$HOME/.local/bin" "$HOME/.config/hos" "$HOME/.config/systemd/user" "$oc" "$skill" "$codex_skill"
-install -m 755 scripts/hos scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-gateway scripts/hos-mcp scripts/hos-acp scripts/hos-transcript-follow "$lib/"
+install -m 755 scripts/hos scripts/hos-supervisor scripts/hos-quota-hook scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-gateway scripts/hos-mcp scripts/hos-acp scripts/hos-transcript-follow scripts/hos-context scripts/hos-context-eval "$lib/"
 ln -sfn "$lib/hos" "$HOME/.local/bin/hos"
+install -d -m 700 "$lib/context"
+install -m 600 context/extensions.json context/claude-mem.json "$lib/context/"
+ln -sfn "$lib/hos-context" "$HOME/.local/bin/hos-context"
+ln -sfn "$lib/hos-context-eval" "$HOME/.local/bin/hos-context-eval"
+# Shared context instructions are inert until invoked; never overwrite existing skills.
+for dest in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/shared-context" "$HOME/.agents/skills/shared-context"; do
+  mkdir -p "$dest"
+  [[ -e "$dest/SKILL.md" ]] || install -m 600 context/skills/shared-context/SKILL.md "$dest/SKILL.md"
+done
 # Herdr-core agent templates (hc run <role> "<task>"); existing files are preserved.
 hc_templates="$HOME/.config/herdr-core/templates"
 mkdir -p "$hc_templates"

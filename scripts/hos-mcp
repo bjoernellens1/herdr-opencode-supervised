@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """MCP (stdio) adapter: native delegation tools for Claude Code / Codex, as a thin layer over Herdr-core (`hc`)
 and HOS. Register with:  claude mcp add --scope user hos -- hos mcp    |    codex mcp add hos -- hos mcp
-Orchestration stays in hc (spawn, tree, send, wait); this adds no state of its own."""
+Orchestration stays in hc (spawn, tree, send, wait); this adds no state of its own.
+
+Supervisor failover: when HOS_SUPERVISOR_ID names this server (e.g. claude, codex, local-qwen4), the
+consequential tools (hos_spawn, hos_send, hos_cancel, hos_ack) are fenced by the sibling `hos-supervisor`:
+`check --holder $ID --generation $GEN` must pass before hc is touched; a FENCED result is returned as an
+error and hc is never called. HOS_SUPERVISOR_GEN fixes the generation; if unset it is adopted ONCE at
+server startup from the owner row, but only when this server is the current holder (otherwise every
+consequential tool refuses with a FENCED message until hos_claim succeeds). If HOS_SUPERVISOR_ID is
+unset the server is UNMANAGED: nothing is fenced and no supervisor call is made."""
 import json
 import os
 import re
 import subprocess as sp
 import sys
+from pathlib import Path
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "local-chat")
@@ -25,6 +34,54 @@ def hos(*args, timeout=60):
     res = sp.run([sys.executable, exe, *args], capture_output=True, text=True, timeout=timeout)
     return ((res.stdout or "") + (res.stderr or "")).strip()
 
+GEN = None  # adopted supervisor generation; None until adopted (consequential tools then refuse)
+
+def supervisor(*args, timeout=30):
+    res = sp.run([sys.executable, str(Path(__file__).resolve().with_name("hos-supervisor")), *args],
+                 capture_output=True, text=True, timeout=timeout)
+    return res
+
+def adopt_generation():
+    """Once at startup: take the owner's generation, but only when this server is the current holder."""
+    global GEN
+    pin = (os.environ.get("HOS_SUPERVISOR_GEN") or "").strip()
+    if pin:
+        try:
+            GEN = int(pin)  # explicit pin wins; a bad pin fails closed (GEN stays None -> tools refuse)
+        except ValueError:
+            GEN = None
+        return
+    sid = os.environ.get("HOS_SUPERVISOR_ID")
+    if not sid:
+        return
+    try:
+        res = supervisor("owner")
+        if res.returncode == 0:
+            row = json.loads(res.stdout)
+            if row.get("holder") == sid:
+                GEN = int(row["generation"])
+    except (ValueError, sp.SubprocessError, OSError):
+        pass  # no/unreachable owner row: GEN stays unset, consequential tools refuse (or stay unmanaged)
+
+def require_current():
+    """Fence gate for consequential tools. Unmanaged (no HOS_SUPERVISOR_ID) passes silently."""
+    sid = os.environ.get("HOS_SUPERVISOR_ID")
+    if not sid:
+        return
+    gen = GEN if GEN is not None else 0  # generation 0 never matches an owner row (they start at 1)
+    res = supervisor("check", "--holder", sid, "--generation", str(gen))
+    if res.returncode == 0:
+        try:
+            managed = json.loads(res.stdout or "{}").get("managed", True)
+        except ValueError:
+            managed = True
+        if managed is False:  # an explicit supervisor id with no owner row must not silently disable fencing
+            raise RuntimeError("FENCED: HOS_SUPERVISOR_ID is set but the project has no owner row (run: hos-supervisor init --holder " + sid + ")")
+        return
+    msg = (res.stderr or "").strip()
+    raise RuntimeError(msg if msg.startswith("FENCED:") else
+                       f"FENCED: supervisor check failed (exit {res.returncode}): {msg[:500] or 'no detail'}")
+
 def need_name(args):
     name = args.get("name", "")
     if not NAME.fullmatch(name):
@@ -35,11 +92,22 @@ def t_agents(a):
     return hc("ls", "--json", *(["--all"] if a.get("all") else [])) + "\n" + hos("agents")
 
 def t_spawn(a):
+    require_current()
     role, name, task = a.get("role"), need_name(a), a.get("task", "")
     if role not in ROLES:
         raise ValueError("role must be one of " + ", ".join(ROLES))
     if not task.strip() or len(task.encode()) > 24000:
         raise ValueError("task must contain 1-24000 bytes")
+    cwd = a.get("cwd")
+    expected = a.get("expected_head")
+    if expected is not None:
+        if not cwd or not isinstance(expected, str) or not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", expected):
+            raise ValueError("expected_head requires cwd and a full Git commit SHA")
+        result = sp.run(["git", "-C", cwd, "rev-parse", "--verify", "HEAD"], capture_output=True,
+                        text=True, timeout=15, check=False)
+        if result.returncode or result.stdout.strip().lower() != expected.lower():
+            raise ValueError("Worker checkout mismatch; prepare the expected PR/revision before dispatch")
+        task += "\n\nRequired checkout HEAD: " + expected.lower() + ". Verify before doing work."
     backend = "gpu" if role in GPU_ROLES else "npu"
     try:
         slots = json.loads(hos("agents", "--json")).get("agent_slots", {})
@@ -48,12 +116,12 @@ def t_spawn(a):
     if slots.get(backend) == "held":
         raise RuntimeError(f"the {backend.upper()} accelerator already has a local agent (limit: one per accelerator). "
                            "Wait for it to finish or cancel it; see hos_agents.")
-    cwd = a.get("cwd")
     parent = os.environ.get("HC_TERMINAL_ID")
-    task += f"\n\nReport when done or blocked with: hc send {parent} \"<message>\"" if parent else ""
+    task += '\n\nReport when done or blocked with: hos report "<short plain-text message>"' if parent else ""
     return hc("run", "--bg", "--name", name, *(["--cwd", cwd] if cwd else []), "--json", role, task)
 
 def t_send(a):
+    require_current()
     text = a.get("text", "")
     if not text.strip():
         raise ValueError("text required")
@@ -67,6 +135,7 @@ def t_read(a):
     return out[-int(a.get("max_chars", 6000)):]
 
 def t_cancel(a):
+    require_current()
     return hc("interrupt", need_name(a)) if a.get("interrupt_only") else hc("kill", need_name(a))
 
 def t_resources(a):
@@ -75,17 +144,57 @@ def t_resources(a):
 def t_result(a):
     return hos("result", need_name(a))
 
+def t_inbox(a):
+    res = supervisor("inbox", *(["--unacked"] if a.get("unacked") else []))
+    if res.returncode:
+        raise RuntimeError((res.stderr or "").strip() or f"inbox failed (exit {res.returncode})")
+    return res.stdout.strip()
+
+def t_ack(a):
+    sid = os.environ.get("HOS_SUPERVISOR_ID")
+    if not sid:
+        raise ValueError("hos_ack needs HOS_SUPERVISOR_ID (this server is unmanaged)")
+    rid = a.get("id")
+    if not rid:
+        raise ValueError("id required")
+    require_current()
+    res = supervisor("ack", str(rid), "--holder", sid, "--generation", str(GEN if GEN is not None else 0))
+    if res.returncode == 3:
+        raise RuntimeError((res.stderr or "").strip() or "FENCED: ack refused")
+    if res.returncode:
+        raise RuntimeError((res.stderr or "").strip() or f"ack failed (exit {res.returncode})")
+    return res.stdout.strip()
+
+def t_claim(a):
+    sid = os.environ.get("HOS_SUPERVISOR_ID")
+    if not sid:
+        raise ValueError("hos_claim needs HOS_SUPERVISOR_ID (this server is unmanaged)")
+    global GEN
+    res = supervisor("claim", "--holder", sid)
+    if res.returncode == 3:
+        raise RuntimeError((res.stderr or "").strip() or "FENCED: claim refused")
+    if res.returncode:
+        raise RuntimeError((res.stderr or "").strip() or f"claim failed (exit {res.returncode})")
+    try:  # adopt the new generation for the rest of this server's life
+        GEN = int(json.loads(res.stdout)["generation"])
+    except (ValueError, KeyError, TypeError):
+        pass
+    return res.stdout.strip()
+
 STR = {"type": "string"}
 TOOLS = {
     "hos_agents": ("List Herdr terminals/agents and HOS assignments with lease state.", {"all": {"type": "boolean"}}, [], t_agents),
     "hos_spawn": ("Start a local worker from a Herdr template (role) with a bounded task; it appears under this terminal.",
-                  {"role": {"type": "string", "enum": list(ROLES)}, "name": STR, "task": STR, "cwd": STR}, ["role", "name", "task"], t_spawn),
+                  {"role": {"type": "string", "enum": list(ROLES)}, "name": STR, "task": STR, "cwd": STR, "expected_head": {"type": "string", "description": "Optional full Git HEAD SHA; refuses dispatch if checkout does not match"}}, ["role", "name", "task"], t_spawn),
     "hos_send": ("Send an instruction to a running agent (steering); delivered as terminal input.", {"name": STR, "text": STR}, ["name", "text"], t_send),
     "hos_wait": ("Wait until an agent stops working (seconds, default 120).", {"name": STR, "timeout": {"type": "integer"}}, ["name"], t_wait),
     "hos_read": ("Read an agent's recent screen output (compact; last max_chars).", {"name": STR, "max_chars": {"type": "integer"}}, ["name"], t_read),
     "hos_cancel": ("Kill an agent's terminal, or only interrupt its turn with interrupt_only.", {"name": STR, "interrupt_only": {"type": "boolean"}}, ["name"], t_cancel),
     "hos_resources": ("Show GPU/NPU lease state, memory floor and offload hints.", {}, [], t_resources),
     "hos_result": ("Print the saved final answer of a worker that auto-closed (workers close ~5 min after going idle).", {"name": STR}, ["name"], t_result),
+    "hos_inbox": ("List durable supervisor reports for this project (oldest first; unacked=true only unacknowledged).", {"unacked": {"type": "boolean"}}, [], t_inbox),
+    "hos_ack": ("Acknowledge a durable supervisor report as this server (fenced).", {"id": STR}, ["id"], t_ack),
+    "hos_claim": ("Claim supervisor ownership after a handback to this server; adopts the new generation (fenced).", {}, [], t_claim),
 }
 
 def handle(msg):
@@ -113,6 +222,7 @@ def handle(msg):
     raise KeyError("method not found: " + str(method))
 
 def main():
+    adopt_generation()
     for line in sys.stdin:
         if not line.strip():
             continue

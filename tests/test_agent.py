@@ -21,6 +21,17 @@ class Agent(unittest.TestCase):
             pid = os.getpid()
             def __init__(self, argv, **k):
                 seen["argv"], seen["kw"] = argv, k
+                self.args = argv
+            def __enter__(self):
+                return self
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                pass
+            def communicate(self, input=None, timeout=None):
+                return (b"", b"")
+            def poll(self):
+                return 0
+            def kill(self):
+                pass
             def wait(self):
                 # while the terminal is open the agent holds no accelerator and is registered as interactive
                 test.assertEqual((hos.lease_status("gpu"), hos.lease_status("npu")), ("free", "free"))
@@ -39,6 +50,8 @@ class Agent(unittest.TestCase):
         cfg = json.loads(seen["kw"]["env"]["OPENCODE_CONFIG_CONTENT"])
         self.assertEqual(cfg["model"], "hos-gpu/worker")
         self.assertEqual(cfg["default_agent"], "hos-implementer")
+        self.assertEqual(cfg["agents"]["hos-implementer"]["steps"], 200)
+        self.assertEqual(cfg["providers"]["hos-gpu"]["models"]["worker"]["limit"]["context"], 131072)
         self.assertEqual(cfg["providers"]["hos-gpu"]["settings"]["baseURL"], "http://127.0.0.1:18090/v1")
         self.assertEqual(seen["kw"]["env"]["HIP_VISIBLE_DEVICES"], "-1")
         self.assertEqual(hos.load_record("impl-1")["state"], "done")
@@ -47,6 +60,7 @@ class Agent(unittest.TestCase):
         seen = self.run_agent(role="explorer", name="exp-1")
         cfg = json.loads(seen["kw"]["env"]["OPENCODE_CONFIG_CONTENT"])
         self.assertEqual(cfg["model"], "hos-npu/quality")
+        self.assertNotIn("agents", cfg)
         self.assertEqual(cfg["providers"]["hos-npu"]["settings"]["baseURL"], "http://127.0.0.1:18091/v1")
 
     def test_cloud_keys_removed(self):
@@ -169,7 +183,13 @@ class ExitAndReport(unittest.TestCase):
         test = self
         class FakeChild:
             pid = os.getpid()
-            def __init__(self, argv, **k): self.event = threading.Event(); self.terminated = False
+            def __init__(self, argv, **k): self.event = threading.Event(); self.terminated = False; self.args = argv
+            def __enter__(self): return self
+            def __exit__(self, exc_type, exc_val, exc_tb): pass
+            def communicate(self, input=None, timeout=None):
+                return (b"", b"")
+            def poll(self): return -15 if self.terminated else None
+            def kill(self): pass
             def terminate(self): self.terminated = True; self.event.set()
             def wait(self): self.event.wait(5); return -15
         def fake_watch(backend, seconds, stop, on_close, **kw):
@@ -224,22 +244,32 @@ class ExitAndReport(unittest.TestCase):
             calls.append(a)
             class R: stdout = json.dumps({"parent": "t3", "name": "impl-1"})
             return R
-        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}), patch.object(hos, "hc", side_effect=fake_hc):
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9",
+                                     "HOS_SUPERVISOR_STATE_DIR": str(Path(self.tmp.name) / "sup")}), \
+             patch.object(hos, "hc", side_effect=fake_hc):
             hos.report(argparse.Namespace(text=["all", "done:", "3", "files"]))
         self.assertEqual(calls, [("get", "t9", "--json"), ("send", "t3", "[impl-1] all done: 3 files")])
+        self.assertTrue((Path(self.tmp.name) / "sup" / "supervisor.db").exists())  # durable copy stored first
 
     def test_hos_report_errors(self):
         def no_parent(*a, **k):
             class R: stdout = json.dumps({"name": "x"})
             return R
-        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}), patch.object(hos, "hc", side_effect=no_parent):
-            with self.assertRaisesRegex(RuntimeError, "no parent"):
+        import contextlib, io
+        sup = str(Path(self.tmp.name) / "sup")
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOS_SUPERVISOR_STATE_DIR": sup}), \
+             patch.object(hos, "hc", side_effect=no_parent):
+            # no parent: the durable copy is stored FIRST, so the report still succeeds
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
                 hos.report(argparse.Namespace(text=["hi"]))
+            self.assertRegex(buf.getvalue(), r"^stored report [0-9a-f]{32}; no parent terminal$")
             with self.assertRaises(ValueError):
                 hos.report(argparse.Namespace(text=["   "]))
             with self.assertRaises(ValueError):
                 hos.report(argparse.Namespace(text=["x" * 5000]))
-        with patch.dict(os.environ, {}, clear=False):
+        blocker = Path(self.tmp.name) / "not-a-dir"; blocker.write_text("x")  # store down: makedirs fails
+        with patch.dict(os.environ, {"HOS_SUPERVISOR_STATE_DIR": str(blocker)}):
             os.environ.pop("HC_TERMINAL_ID", None)
             with self.assertRaisesRegex(RuntimeError, "hc terminal"):
                 hos.report(argparse.Namespace(text=["hi"]))

@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Context-occupancy benchmark for the GPU Gufo server (run under `hos experiment`).
+
+  hos experiment -- scripts/hos-bench-context --context 524288 --fills 8000,32000,128000,400000 \
+      [--disk-gib 64] [--restart-recheck] --out results.json
+
+Starts scripts/gpu-server with the given context, fills the window with real repository text plus a needle,
+and reports per fill: cold prefill time/TTFT, decode tok/s, needle correctness, cached continuation, peak
+GTT and MemAvailable drop. With --restart-recheck the server is stopped and restarted and the largest prompt
+resent to measure cache recovery (RAM cache is lost on restart; only --disk-gib persists).
+Measured values only; nothing is estimated.
+"""
+import argparse, json, os, subprocess, sys, threading, time, urllib.request, uuid
+from pathlib import Path
+
+URL = "http://127.0.0.1:18080"
+ROOT = Path(__file__).resolve().parents[1]
+NEEDLE_WORDS = ["amber-falcon", "violet-quartz", "copper-lantern", "silent-harbor", "ember-orchid"]
+
+
+def gtt_gib():
+    for p in Path("/sys/class/drm").glob("card*/device/mem_info_gtt_used"):
+        try:
+            return int(p.read_text()) / 2**30
+        except OSError:
+            pass
+    return 0.0
+
+
+def mem_avail_gib():
+    for line in open("/proc/meminfo"):
+        if line.startswith("MemAvailable"):
+            return int(line.split()[1]) / 2**20
+    return 0.0
+
+
+class Sampler(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.stop = False
+        self.peak_gtt = 0.0
+        self.min_avail = 1e9
+
+    def run(self):
+        while not self.stop:
+            self.peak_gtt = max(self.peak_gtt, gtt_gib())
+            self.min_avail = min(self.min_avail, mem_avail_gib())
+            time.sleep(0.5)
+
+
+def corpus():
+    parts = []
+    for pat in ("scripts/*", "docs/*.md", "tests/*.py", "config/*", "README.md"):
+        for p in sorted(ROOT.glob(pat)):
+            if p.is_file() and p.stat().st_size < 400_000:
+                try:
+                    parts.append(f"\n===== FILE {p.relative_to(ROOT)} =====\n" + p.read_text())
+                except UnicodeDecodeError:
+                    pass
+    return "".join(parts)
+
+
+def build_prompt(target_tokens, run_id, word, ratio=3.2):
+    base = corpus()
+    chars = int(target_tokens * ratio)
+    body, n = [], 0
+    while sum(map(len, body)) < chars:
+        n += 1
+        body.append(f"\n##### COPY {n} OF REPOSITORY SNAPSHOT (run {run_id}) #####\n" + base)
+    text = "".join(body)[:chars]
+    mid = len(text) // 2
+    needle = f"\n>>> NOTE: the deploy passphrase for item {run_id} is {word}. <<<\n"
+    return text[:mid] + needle + text[mid:]
+
+
+def chat(messages, max_tokens=96):
+    req = urllib.request.Request(URL + "/v1/chat/completions", method="POST",
+        headers={"Content-Type": "application/json"},
+        data=json.dumps({"model": "hos-qwen4", "messages": messages, "max_tokens": max_tokens,
+                         "temperature": 0, "stream": True,
+                         "stream_options": {"include_usage": True}}).encode())
+    t0 = time.time(); ttft = None; out = []; usage = {}
+    with urllib.request.urlopen(req, timeout=3600) as r:
+        for raw in r:
+            line = raw.decode().strip()
+            if not line.startswith("data:") or line.endswith("[DONE]"):
+                continue
+            ev = json.loads(line[5:])
+            if ev.get("usage"):
+                usage = ev["usage"]
+            for ch in ev.get("choices", []):
+                d = ch.get("delta", {}).get("content")
+                if d:
+                    if ttft is None:
+                        ttft = time.time() - t0
+                    out.append(d)
+    total = time.time() - t0
+    comp = usage.get("completion_tokens", 0)
+    decode_s = max(total - (ttft or total), 1e-6)
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", usage.get("cached_tokens"))
+    return {"text": "".join(out), "ttft_s": ttft, "total_s": total, "prompt_tokens": usage.get("prompt_tokens"),
+            "completion_tokens": comp, "cached_tokens": cached,
+            "decode_tps": comp / decode_s if comp > 1 else None,
+            "prefill_tps": (usage.get("prompt_tokens", 0) - (cached or 0)) / ttft if ttft else None}
+
+
+def start_server(env):
+    t0 = time.time()
+    subprocess.run(["podman", "rm", "-f", "hos-gufo"], capture_output=True)
+    proc = subprocess.Popen([str(ROOT / "scripts" / "gpu-server")], env=env,
+                            stdout=open("/tmp/hos-bench-gufo.log", "ab"), stderr=subprocess.STDOUT)
+    while time.time() - t0 < 900:
+        if proc.poll() is not None:
+            raise SystemExit("gpu-server exited early; see /tmp/hos-bench-gufo.log")
+        try:
+            urllib.request.urlopen(URL + "/health", timeout=2).read()
+            return proc, time.time() - t0
+        except Exception:
+            time.sleep(1)
+    raise SystemExit("server did not become healthy")
+
+
+def stop_server(proc):
+    subprocess.run(["podman", "stop", "-t", "10", "hos-gufo"], capture_output=True)
+    try:
+        proc.wait(30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def ask(prompt, run_id, suffix="What is the deploy passphrase for item %s? Reply with only the passphrase."):
+    return chat([{"role": "user", "content": prompt + "\n\n" + (suffix % run_id)}])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--context", type=int, required=True)
+    ap.add_argument("--fills", default="8000,32000,64000,128000")
+    ap.add_argument("--ram-gib")
+    ap.add_argument("--disk-gib", type=int, default=0)
+    ap.add_argument("--restart-recheck", action="store_true")
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    env = dict(os.environ, HOS_GPU_CONTEXT=str(a.context), HOS_GPU_CACHE_DISK_GIB=str(a.disk_gib))
+    if a.ram_gib is not None:
+        env["HOS_GPU_CACHE_RAM_GIB"] = a.ram_gib
+    conf = Path.home() / ".config/hos/gufo-containers.conf"   # same podman override as systemd/hos-gpu.service.d
+    if conf.exists():
+        env.setdefault("CONTAINERS_CONF_OVERRIDE", str(conf))
+    res = {"context": a.context, "disk_gib": a.disk_gib, "ram_gib": a.ram_gib, "runs": []}
+    base_gtt, base_avail = gtt_gib(), mem_avail_gib()
+    s = Sampler(); s.start()
+    proc, load_s = start_server(env)
+    res["load_s"] = round(load_s, 1)
+    res["gtt_after_load_gib"] = round(gtt_gib() - base_gtt, 2)
+    last = None
+    try:
+        for fill in [int(x) for x in a.fills.split(",")]:
+            if fill > a.context - 4096:
+                print(f"skip fill {fill}: exceeds context"); continue
+            rid = uuid.uuid4().hex[:6]; word = NEEDLE_WORDS[fill % len(NEEDLE_WORDS)]
+            prompt = build_prompt(fill, rid, word)
+            cold = ask(prompt, rid)
+            warm = ask(prompt, rid, "Also, what is the deploy passphrase for item %s? Answer with only the passphrase, nothing else.")
+            dec = chat([{"role": "user", "content": prompt + "\n\nCount from 1 to 150 separated by single spaces, nothing else."}], max_tokens=300)
+            row = {"decode_at_depth_tps": dec["decode_tps"], "decode_tokens": dec["completion_tokens"], "decode_cached": dec["cached_tokens"], "target_fill": fill, "needle": word, "cold": {k: v for k, v in cold.items()},
+                   "cold_correct": word in cold["text"], "warm": warm, "warm_correct": word in warm["text"]}
+            res["runs"].append(row); last = (prompt, rid, word)
+            print(json.dumps({k: (v if k not in ("cold", "warm") else {kk: vv for kk, vv in v.items() if kk != "text"})
+                              for k, v in row.items()}, default=str), flush=True)
+            Path(a.out).write_text(json.dumps(res, indent=1, default=str))
+        if a.restart_recheck and last:
+            stop_server(proc); time.sleep(5)
+            res["gtt_after_stop_gib"] = round(gtt_gib() - base_gtt, 2)
+            proc, res["reload_s"] = start_server(env)
+            again = ask(*last[:2], suffix="Again: what is the deploy passphrase for item %s? Only the passphrase.")
+            res["after_restart"] = {k: v for k, v in again.items()}
+            res["after_restart_correct"] = last[2] in again["text"]
+            print("after_restart", json.dumps(res["after_restart"], default=str), flush=True)
+    finally:
+        s.stop = True
+        stop_server(proc)
+    res["peak_gtt_gib"] = round(s.peak_gtt - base_gtt, 2)
+    res["max_mem_avail_drop_gib"] = round(base_avail - s.min_avail, 2)
+    Path(a.out).write_text(json.dumps(res, indent=1, default=str))
+    print("done", a.out)
+
+
+if __name__ == "__main__":
+    main()

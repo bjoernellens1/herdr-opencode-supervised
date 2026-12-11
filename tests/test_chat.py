@@ -37,7 +37,10 @@ class Chat(unittest.TestCase):
         calls, stop = self.run_chat()
         argv, kw, cfg = calls[0]
         self.assertEqual(argv, ["opencode", "--standalone", self.tmp.name])
-        self.assertEqual(cfg, {"model": "hos-gpu/worker", "default_agent": "hos-implementer"})
+        self.assertEqual(cfg["model"], "hos-gpu/worker")
+        self.assertEqual(cfg["default_agent"], "hos-implementer")
+        self.assertEqual(cfg["agents"]["hos-implementer"]["steps"], 200)
+        self.assertEqual(cfg["providers"]["hos-gpu"]["settings"]["baseURL"], "http://127.0.0.1:18080/v1")
         self.assertEqual(kw["env"]["HIP_VISIBLE_DEVICES"], "-1")
         self.assertNotIn("OPENAI_API_KEY", kw["env"])
         self.assertEqual([c.args[0] for c in stop.call_args_list], ["gpu", "gpu"])
@@ -51,7 +54,8 @@ class Chat(unittest.TestCase):
 
     def test_default_npu_chat_uses_light_editor(self):
         calls, _ = self.run_chat(backend="npu")
-        self.assertEqual(calls[0][2], {"model": "hos-npu/quality", "default_agent": "hos-light-editor"})
+        self.assertEqual(calls[0][2], {"model": "hos-npu/quality", "default_agent": "hos-light-editor",
+                                       "providers":{"hos-npu":{"settings":{"baseURL":"http://127.0.0.1:18081/v1"}}}})
 
     def test_parser_defaults_to_npu(self):
         with patch("sys.argv", ["hos", "chat"]), patch.object(hos, "chat", return_value=0) as chat:

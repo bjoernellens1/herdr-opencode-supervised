@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Thin setup/checking helpers for upstream context tools. No database or scheduler."""
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import stat
+import statistics
+import sys
+import tempfile
+import time
+import urllib.request
+
+HERE = Path(__file__).resolve().parent
+DATA = HERE / "context" if (HERE / "context").is_dir() else HERE.parent / "context"
+HOME = Path.home()
+CONFIG = HOME / ".config/hos"
+PROFILES = {"balanced": "minicpm5:15b-a2.5b", "quality": "qwen4:35b-a3b"}
+GRAFT_READ = {"graft_find_code", "graft_read_symbol", "graft_repo_map", "graft_check_freshness"}
+BINARIES = ("hc", "herdr-app", "hos", "claude", "codex", "opencode", "node",
+            "memex", "graft", "rtk", "context-mode", "serena", "open-handoff")
+
+def load_json(path, missing=False):
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink config: {path}")
+    if missing and not path.exists():
+        return {}
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"Not a regular config file: {path}")
+    obj = json.loads(path.read_text())
+    if not isinstance(obj, dict):
+        raise ValueError(f"Expected a JSON object in {path}")
+    return obj
+
+def write_config(path, original, value):
+    """Atomic replacement, private timestamped backup; no service restart."""
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if load_json(path, missing=True) != original:
+        raise RuntimeError("Config changed since read; retry")
+    backup = None
+    if path.exists():
+        backup = path.with_name(path.name + ".hos-context-" + str(time.time_ns()) + ".bak")
+        fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(path.read_bytes())
+    fd, tmp = tempfile.mkstemp(prefix=".hos-context-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(value, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return backup
+
+def memory_overlay(profile, enabled=False):
+    settings = load_json(DATA / "claude-mem.json")
+    settings["CLAUDE_MEM_OPENAI_COMPAT_MODEL"] = PROFILES[profile]
+    settings["CLAUDE_MEM_OBSERVER_ENABLED"] = "true" if enabled else "false"
+    return settings
+
+def memory_problems(settings, expected, env):
+    bad = [key for key, value in expected.items() if key not in settings or str(settings[key]) != str(value)]
+    # Worker/service environments can differ; this only checks this invocation's overrides.
+    bad.extend("environment:" + key for key, value in expected.items()
+               if key in env and str(env[key]) != str(value))
+    if env.get("OPENAI_COMPAT_API_KEY") or env.get("OPENAI_COMPAT_API_KEYS"):
+        bad.append("environment:OPENAI_COMPAT_API_KEY(S)")
+    return sorted(set(bad))
+
+def memory_config(args):
+    path = Path(args.settings).expanduser()
+    old = load_json(path, missing=True)
+    expected = memory_overlay(args.profile, args.enable)
+    problems = memory_problems(old, expected, os.environ)
+    overrides = [x for x in problems if x.startswith("environment:")]
+    if args.check:
+        if problems:
+            print("Mismatch: " + ", ".join(problems))
+            return 1
+        print("Local-only settings match (worker environment and network still require host validation).")
+        return 0
+    if overrides:
+        raise ValueError("Conflicting overrides: " + ", ".join(overrides))
+    print("Profile:", args.profile, "endpoint:", expected["CLAUDE_MEM_OPENAI_COMPAT_BASE_URL"])
+    print("Observer:", expected["CLAUDE_MEM_OBSERVER_ENABLED"], "cloud fallback: off")
+    print("Managed keys:", ", ".join(sorted(expected)))
+    if args.apply:
+        if args.enable and observer_models() != [PROFILES[args.profile]]:
+            raise ValueError("Enabled gateway does not advertise the selected observer model")
+        # Keep unrelated settings and existing local API token. Disable sync and provider failovers explicitly.
+        updated = {**old, **expected}
+        if not updated.get("CLAUDE_MEM_LOCAL_API_TOKEN"):
+            updated["CLAUDE_MEM_LOCAL_API_TOKEN"] = secrets.token_urlsafe(32)
+        backup = write_config(path, old, updated)
+        print("Written:", path, "backup:", backup or "new file")
+        print("No worker restarted. Verify the installed upstream version, telemetry, effective settings and failure paths before enabling capture.")
+    else:
+        print("Dry run; add --apply to write. No config values or credentials from the host are printed.")
+    return 0
+
+def observer_models():
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open("http://127.0.0.1:18091/observer/v1/models", timeout=3) as res:
+        return [item["id"] for item in json.load(res)["data"]]
+
+def observer_stats(path):
+    rows, skipped = [], 0
+    if path.exists():
+        with path.open() as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    if isinstance(row, dict) and row.get("source") == "observer":
+                        rows.append(row)
+                except ValueError:
+                    skipped += 1
+    successful = [r for r in rows if isinstance(r.get("status"), int) and 200 <= r["status"] < 300]
+    latency = [r["seconds"] for r in successful if isinstance(r.get("seconds"), (int, float))]
+    keys = ("prompt_tokens", "completion_tokens", "cached_tokens")
+    return {"recorded_requests": len(rows), "successful": len(successful),
+            "deferred_503": sum(r.get("status") == 503 for r in rows),
+            "usage_reported": sum(all(k in r for k in keys) for r in successful),
+            "known_token_totals": {k: sum(r[k] for r in successful if type(r.get(k)) is int) for k in keys},
+            "median_success_seconds": statistics.median(latency) if latency else None,
+            "malformed_lines": skipped,
+            "note": "Recorded gateway requests only; inspect the upstream queue for dropped observations."}
+
+def observer(args):
+    marker = CONFIG / "context-observer.paused"
+    if args.action == "stats":
+        print(json.dumps(observer_stats(HOME / ".local/state/hos/metrics.jsonl"), indent=2))
+        return 0
+    if args.action == "pause":
+        CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
+        marker.touch(mode=0o600)
+        print("New observer requests paused; an in-flight request may finish.")
+    elif args.action == "resume":
+        marker.unlink(missing_ok=True)
+        print("Pause removed; does not enable a disabled gateway or start a model.")
+    else:
+        print("Paused:", marker.exists())
+        try:
+            print("Gateway observer models:", ", ".join(observer_models()))
+        except (OSError, ValueError, KeyError) as exc:
+            print("Observer unavailable:", type(exc).__name__)
+            return 1
+    return 0
+
+def graft_wiring(config, executable):
+    """Native V2 MCP, exact reviewed Graft tools, no executable/shell permission changes."""
+    mcp = config.setdefault("mcp", {})
+    if not isinstance(mcp, dict) or any(k not in {"servers", "timeout"} for k in mcp):
+        raise ValueError("Non-V2 or unknown MCP config; review manually")
+    servers = mcp.setdefault("servers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("Expected mcp.servers object")
+    name = "hos-graft"
+    candidate = {"type": "local", "command": [executable, "mcp"], "codemode": False}
+    if name in servers and servers[name] != candidate:
+        raise ValueError("Existing hos-graft config differs; review manually")
+    servers[name] = candidate
+    count = 0
+    for name_, agent in config.get("agents", {}).items():
+        if not name_.startswith("hos-"):
+            continue
+        rules = agent["permissions"]
+        # Never grant an MCP wildcard, editing tool, command runner or network capability.
+        for tool in sorted(GRAFT_READ):
+            action = name + "_" + tool
+            rule = {"action": action, "resource": "*", "effect": "allow"}
+            if rule not in rules:
+                rules.append(rule)
+        count += 1
+    if not count:
+        raise ValueError("No HOS agents; install the existing HOS V2 role config first")
+    return config
+
+def wire_graft(args):
+    path = Path(args.settings).expanduser()
+    old = load_json(path)
+    exe = shutil.which("graft")
+    if not exe:
+        raise ValueError("Install and audit the pinned Graft binary first")
+    config = graft_wiring(json.loads(json.dumps(old)), str(Path(exe).resolve()))
+    print("Native V2 server hos-graft: exact read/search tools only; provider policy unchanged.")
+    if args.apply:
+        print("Backup:", write_config(path, old, config))
+    else:
+        print("Dry run. Use --apply after the disposable-project security test.")
+    return 0
+
+def plan(args):
+    entries = json.loads((DATA / "extensions.json").read_text())
+    matched = False
+    for item in entries:
+        if args.component and item["id"] != args.component:
+            continue
+        matched = True
+        print(item["id"], "[" + item["tier"] + "]", item["repo"])
+        print(" ", item["why"])
+        for command in item["commands"]:
+            print("   ", command)
+        print(" ", item["notes"], "\n")
+    return 0 if matched else 1
+
+def doctor():
+    for binary in BINARIES:
+        print(binary + ":", shutil.which(binary) or "missing (optional until selected)")
+    print("No binaries installed, no model loaded. Read docs/CONTEXT.md.")
+    return 0
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest="cmd", required=True)
+    p = subs.add_parser("plan"); p.add_argument("component", nargs="?")
+    subs.add_parser("doctor")
+    m = subs.add_parser("memory-config")
+    m.add_argument("--settings", default="~/.claude-mem/settings.json")
+    m.add_argument("--profile", choices=PROFILES, default="balanced")
+    m.add_argument("--enable", action="store_true", help="explicitly enable upstream observation; after host checks only")
+    opt = m.add_mutually_exclusive_group()
+    opt.add_argument("--apply", action="store_true"); opt.add_argument("--check", action="store_true")
+    o = subs.add_parser("observer"); o.add_argument("action", choices=("status", "pause", "resume", "stats"))
+    g = subs.add_parser("wire-graft")
+    g.add_argument("--settings", default="~/.config/opencode/opencode.json")
+    g.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.cmd == "plan": return plan(args)
+        if args.cmd == "doctor": return doctor()
+        if args.cmd == "memory-config": return memory_config(args)
+        if args.cmd == "observer": return observer(args)
+        if args.cmd == "wire-graft": return wire_graft(args)
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
+        print("FAILED:", exc, file=sys.stderr)
+        return 1
+
+if __name__ == "__main__":
+    sys.exit(main())

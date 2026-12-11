@@ -18,6 +18,7 @@ TEMPLATES_DIR="${HOS_HERDR_TEMPLATES_DIR:-$HOME/.config/herdr-core/templates}"
 CLAUDE_CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 AGENTS_DIR="${HOS_AGENTS_DIR:-$HOME/.agents}"
 SCRIPTS=(hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval)
+STRICT_PLUGIN=hos-strict-scoped-gpu
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 cmd="${1:-}"; [[ -n "$cmd" ]] && shift || true
@@ -96,6 +97,7 @@ if any(line.startswith("auto-routed assignments:") for line in lines):
 targets() {
   local s u t
   for s in "${SCRIPTS[@]}"; do printf 'lib/%s\t%s\n' "$s" "$LIB_DIR/$s"; done
+  printf 'lib/%s.js\t%s\n' "$STRICT_PLUGIN" "$LIB_DIR/$STRICT_PLUGIN/index.js"
   printf 'bin/hos\t%s\n' "$BIN_DIR/hos"
   printf 'bin/hos-activate\t%s\n' "$BIN_DIR/hos-activate"
   printf 'bin/opencode\t%s\n' "$BIN_DIR/opencode"
@@ -125,6 +127,7 @@ targets() {
 
 do_backup() {
   [[ -d "$repo/.git" || -f "$repo/.git" ]] || die "$repo is not a git checkout"
+  [[ ! -L "$LIB_DIR/$STRICT_PLUGIN" ]] || die "HOS strict plugin directory cannot be a symbolic link"
   backup="${backup:-$STATE_DIR/$(date +%Y%m%d-%H%M%S)-$$}"
   [[ ! -L "$backup" && ! -e "$backup/manifest.txt" && ! -L "$backup/manifest.txt" ]] || die "backup $backup already exists"
   mkdir -p "$backup"; chmod 700 "$backup"
@@ -229,6 +232,7 @@ PY
 # Restore every manifest entry, except the host.env reference. No idle check: callers decide.
 restore_from() {
   local b="$1" kind rel live rest
+  [[ ! -L "$LIB_DIR/$STRICT_PLUGIN" ]] || return 1
   verify_inventory "$b" saved || return 1
   while IFS=$'\t' read -r kind rel live rest; do
     [[ "$rel" == config/host.env ]] && continue
@@ -264,6 +268,8 @@ do_activate() {
   [[ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ]] || die "repo has uncommitted tracked changes"
   [[ -z "$config" || -f "$config" ]] || die "config $config not found"
   [[ -z "$config" ]] || python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$config" || die "config is not valid JSON"
+  [[ ! -L "$LIB_DIR/$STRICT_PLUGIN" ]] || die "HOS strict plugin directory cannot be a symbolic link"
+  [[ -f "$repo/opencode-plugins/$STRICT_PLUGIN/index.js" ]] || die "HOS strict plugin source is missing"
   require_idle
   [[ -n "$backup" ]] || do_backup
   verify_inventory "$backup" saved <(targets) || die "backup in $backup is missing or incomplete"
@@ -272,6 +278,8 @@ do_activate() {
   trap on_exit EXIT; mutating=1
   mkdir -p "$LIB_DIR" "$BIN_DIR" "$SYSTEMD_DIR" "$CONFIG_DIR"
   local s; for s in "${SCRIPTS[@]}"; do install -m 755 "$repo/scripts/$s" "$LIB_DIR/$s"; done
+  [[ -d "$LIB_DIR/$STRICT_PLUGIN" ]] || install -d -m 700 "$LIB_DIR/$STRICT_PLUGIN"
+  install -m 600 "$repo/opencode-plugins/$STRICT_PLUGIN/index.js" "$LIB_DIR/$STRICT_PLUGIN/index.js"
   ln -sfn "$LIB_DIR/hos" "$BIN_DIR/hos"
   ln -sfn "$LIB_DIR/hos-activate" "$BIN_DIR/hos-activate"
   ln -sfn "$LIB_DIR/hos-context" "$BIN_DIR/hos-context"

@@ -44,6 +44,9 @@ class InstallShTest(unittest.TestCase):
             self.assertTrue((home / LIB / name).is_file(), name)
         self.assertTrue(os.access(home / LIB / "hos", os.X_OK))
         self.assertEqual((home / ".local/bin/hos-activate").resolve(), home / LIB / "hos-activate")
+        plugin = home / LIB / "hos-strict-scoped-gpu/index.js"
+        self.assertEqual(plugin.read_bytes(), (ROOT / "opencode-plugins/hos-strict-scoped-gpu/index.js").read_bytes())
+        self.assertEqual(plugin.stat().st_mode & 0o777, 0o600)
         # isolated HOS OpenCode config (XDG_CONFIG_HOME=~/.config/hos/opencode-v2) + standard location
         repo_config = (ROOT / "config" / "opencode.json").read_text()
         iso = home / ".config" / "hos" / "opencode-v2" / "opencode" / "opencode.json"

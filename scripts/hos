@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import signal
 import socket
@@ -35,6 +36,15 @@ HANDOVER_MCP_ACTION = f"{HANDOVER_MCP_SERVER}_hos_handover"
 SCOPED_MCP_SERVER = "hos-scope"
 SCOPED_MCP_ACTIONS = tuple(f"{SCOPED_MCP_SERVER}_{tool}"
                            for tool in ("hos_spawn", "hos_send", "hos_cancel", "hos_rebind"))
+STRICT_SCOPED_SETTING = "HOS_OPENCODE_STRICT_SCOPED_GPU"
+STRICT_SCOPED_MANIFEST = "HOS_OPENCODE_STRICT_SCOPED_MANIFEST"
+STRICT_SCOPED_PLUGIN = Path(__file__).resolve().with_name("hos-strict-scoped-gpu")
+STRICT_SCOPED_FIELDS = {
+    "hos_spawn": {"action_id", "expected_head", "name", "role", "task"},
+    "hos_send": {"action_id", "spawn_action_id", "text"},
+    "hos_cancel": {"action_id", "spawn_action_id"},
+    "hos_rebind": {"generation"},
+}
 NPU_ROLES = {"explorer", "triage", "documenter", "light-editor"}
 PORTS = {"gpu": 18080, "npu": 18081}
 MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
@@ -131,6 +141,7 @@ def local_env():
     """Environment for local-model agents: cloud credentials removed, accelerators hidden.
     Not a network sandbox."""
     env = dict(os.environ)
+    env.pop(STRICT_SCOPED_MANIFEST, None)
     for key in list(env):
         if key.endswith("_API_KEY") or key in {"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"}:
             env.pop(key, None)
@@ -1320,7 +1331,7 @@ def report(args):
     hc("send", parent, f"[{info.get('name') or me}] {text}")
     print(f"reported to {parent}")
 
-def local_supervisor_reservation(args, backend, profile, name, root):
+def local_supervisor_reservation(args, backend, profile, name, root, *, strict_delegation=None):
     """Verify the trusted launcher's pin before this role acquires an agent slot."""
     project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
     holder = os.environ.get("HOS_SUPERVISOR_ID", "")
@@ -1370,6 +1381,8 @@ def local_supervisor_reservation(args, backend, profile, name, root):
             raise RuntimeError("Local supervisor bootstrap does not match the approved checkout and Git HEAD")
     elif configured is not None and configured.get("quota_activation") is not True:
         raise RuntimeError("The pinned supervisor policy does not permit quota activation")
+    if strict_delegation is not None:
+        verify_strict_native_launch(attempt, root, terminal, configured, strict_delegation)
     return {"project": project, "holder": holder, "generation": int(generation),
             "attempt": activation, "profile": profile, "terminal": terminal}
 
@@ -1408,6 +1421,117 @@ def supervisor_delegation_worktree(root, configured, pin):
         raise RuntimeError("Scoped MCP requires the reserved supervisor owner generation")
     return worker
 
+def verify_strict_native_launch(attempt, root, terminal, policy, delegation):
+    launcher = runpy.run_path(str(Path(__file__).resolve().with_name("hos-activate")))
+    try:
+        intent_path = launcher["launch_dir"]() / (attempt["id"] + ".json")
+        intent = json.loads(intent_path.read_bytes())
+        if (not isinstance(policy, dict) or not re.fullmatch(r"local(?:[-:][a-zA-Z0-9][a-zA-Z0-9._:-]*)?", attempt["local_holder"])
+                or not isinstance(intent, dict) or intent.get("phase") != "submitted" or intent.get("root") != str(root)
+                or any(intent.get(key) != attempt[key] for key in launcher["IDENTITY"])):
+            raise ValueError("unexpected native launch intent")
+        argv = intent.get("argv")
+        if (isinstance(argv, list) and "HOS_SUPERVISOR_AUTO_FAILOVER=1" in argv
+                and os.environ.get("HOS_SUPERVISOR_AUTO_FAILOVER") == "1" and policy["policy"] == "auto-failover"):
+            policy = {**policy, "source": "legacy-opt-in"}
+        if argv != launcher["launch_argv"](attempt, str(root), policy, str(delegation)):
+            raise ValueError("unexpected native launch command")
+        if attempt.get("trigger") == "bootstrap" and intent.get("revision") != attempt["revision"]:
+            raise ValueError("bootstrap checkout revision changed")
+        native = launcher["native_candidate"](attempt, intent)
+        if native is None or native.get("address") != terminal or native.get("state") != "live":
+            raise ValueError("native terminal is unavailable")
+    except (OSError, ValueError, RuntimeError, RecursionError, KeyError, TypeError, sp.SubprocessError) as exc:
+        raise RuntimeError("Strict scoped tools require the exact submitted Herdr activation and checkout") from exc
+
+
+def strict_scoped_plugin():
+    path = STRICT_SCOPED_PLUGIN
+    entry = path / "index.js"
+    try:
+        directory, source = path.lstat(), entry.lstat()
+        if (path.resolve(strict=True) != path or not stat.S_ISDIR(directory.st_mode) or not stat.S_ISREG(source.st_mode)
+                or any(item.st_uid != os.getuid() or item.st_mode & 0o022 for item in (directory, source))
+                or set(path.iterdir()) != {entry}):
+            raise ValueError("unexpected plugin files")
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("Strict scoped tools require the trusted HOS plugin installed beside hos") from exc
+    return str(path)
+
+
+def add_strict_scoped_plugin(overlay):
+    plugin = strict_scoped_plugin()
+    overlay["plugins"] = [plugin]
+    overlay["policies"] = [*overlay.get("policies", []),
+                           {"action": "plugin.use", "resource": "*", "effect": "deny"},
+                           {"action": "plugin.use", "resource": plugin, "effect": "allow"}]
+
+
+def strict_schema_manifest(root, delegation, pin, env, server):
+    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
+    try:
+        reply = sp.run(server["command"], input=request, cwd=root, env=env, capture_output=True,
+                       text=True, timeout=5, check=True)
+        if len(reply.stdout) > 16384:
+            raise ValueError("oversized schema response")
+        body = json.loads(reply.stdout)
+        tools = body["result"]["tools"]
+        schemas = {row["name"]: row["inputSchema"] for row in tools}
+        if body.get("id") != 1 or len(tools) != len(schemas) or schemas.keys() != STRICT_SCOPED_FIELDS.keys():
+            raise ValueError("unexpected tool names")
+        for name, fields in STRICT_SCOPED_FIELDS.items():
+            schema = schemas[name]
+            if (schema.keys() != {"type", "properties", "required"} or schema["type"] != "object"
+                    or set(schema["properties"]) != fields or len(schema["required"]) != len(fields)
+                    or set(schema["required"]) != fields or any(
+                        schema["properties"][field].get("type") != ("integer" if field == "generation" else "string")
+                        for field in fields)):
+                raise ValueError("unexpected tool schema")
+        return json.dumps({"version": 1, "schemas": {f"{SCOPED_MCP_SERVER}_{name}": schema for name, schema in schemas.items()},
+                           "pins": {"project": pin["project"], "holder": pin["holder"], "generation": str(pin["generation"]),
+                                    "activation": pin["attempt"], "terminal": pin["terminal"],
+                                    "policy": env["HOS_SUPERVISOR_POLICY"], "supervisorWorktree": str(root),
+                                    "workerWorktree": str(delegation)}})
+    except (OSError, ValueError, RecursionError, TypeError, AttributeError, KeyError, sp.SubprocessError) as exc:
+        raise RuntimeError("Strict scoped tools require the exact four HOS MCP schemas") from exc
+
+
+def verify_strict_plugin_sources(sources, root, plugin):
+    accepted = []
+    directories = {root, root / ".opencode"}
+    for source in sources:
+        info, path = source.get("info"), source.get("path")
+        if source.get("type") == "directory":
+            if not isinstance(path, str) or not Path(path).is_absolute():
+                raise RuntimeError("Unable to verify OpenCode plugin discovery directories")
+            folder = Path(path)
+            directories.add(folder)
+            if any(os.path.lexists(folder / name) for name in ("plugin", "plugins")):
+                raise RuntimeError("Unexpected OpenCode auto-discovered plugin directory")
+        elif isinstance(info, dict):
+            if path is not None:
+                directories.add(Path(path).parent)
+            if info.get("plugin") or ("plugins" in info and info["plugins"] != []):
+                if path is not None or info.get("plugin") or info.get("plugins") != [plugin]:
+                    raise RuntimeError("Unexpected OpenCode plugin configuration")
+                accepted.append(plugin)
+    if accepted != [plugin]:
+        raise RuntimeError("Unable to verify the installed HOS plugin configuration")
+    for directory in directories:
+        for filename in ("cli.json", "cli.jsonc"):
+            path = directory / filename
+            if not os.path.lexists(path):
+                continue
+            try:
+                if not path.is_file() or path.stat().st_size > 65536:
+                    raise ValueError("invalid CLI config size or type")
+                info = json.loads(path.read_bytes())
+                if not isinstance(info, dict) or info.get("plugin") or info.get("plugins"):
+                    raise ValueError("unexpected CLI plugins")
+            except (OSError, ValueError, RecursionError) as exc:
+                raise RuntimeError(f"Unable to verify plugin-free OpenCode CLI settings in {path}") from exc
+
+
 def verify_scoped_opencode(cli, root, env, overlay):
     """Audit the native merged role and reserve the exact MCP namespace."""
     def diagnostic(kind, diagnostic_env):
@@ -1427,7 +1551,10 @@ def verify_scoped_opencode(cli, root, env, overlay):
         actions += SCOPED_MCP_ACTIONS
     definitions = []
     disabled_servers = {}
-    for source in diagnostic("config", env):
+    sources = diagnostic("config", env)
+    if "plugins" in overlay:
+        verify_strict_plugin_sources(sources, root, overlay["plugins"][0])
+    for source in sources:
         if source.get("type") == "directory":
             continue
         info = source.get("info")
@@ -1449,6 +1576,7 @@ def verify_scoped_opencode(cli, root, env, overlay):
     audit = {**overlay, "mcp": {"servers": disabled_servers}, "policies": overlay.get("policies", []) + [
         {"action": action, "resource": "*", "effect": "deny"} for action in ("mcp.use", "plugin.use")
     ]}
+    audit.pop("plugins", None)
     agents = diagnostic("agents", {**env, "OPENCODE_CONFIG_CONTENT": json.dumps(audit)})
     role = "hos-" + LOCAL_SUPERVISOR_ROLE
     matching = [agent.get("permissions") for agent in agents if agent.get("id") == role]
@@ -1480,9 +1608,15 @@ def agent(args):
     model = f"hos-{backend}/" + ("worker" if backend == "gpu" else profile)
     effort_override = getattr(args, "effort", None)
     delegation = None
+    strict_scoped = False
     if local_supervisor:
         launch_env = host_env()
         lane_profile = gpu_quantization(launch_env) if backend == "gpu" else profile
+        if backend == "gpu":
+            strict_setting = launch_env.get(STRICT_SCOPED_SETTING, "0")
+            if strict_setting not in {"0", "1"}:
+                raise ValueError(f"{STRICT_SCOPED_SETTING} must be 0 or 1")
+            strict_scoped = strict_setting == "1"
         pin = local_supervisor_reservation(args, backend, lane_profile, name, root)
         overlay = local_opencode_config(backend, role, model, gateway=True, env=launch_env,
                                         effort_override=effort_override)
@@ -1496,8 +1630,18 @@ def agent(args):
             role_config["permissions"] = role_config["permissions"] + [
                 {"action": action, "resource": "*", "effect": "allow"} for action in SCOPED_MCP_ACTIONS
             ]
+        if strict_scoped:
+            if lane_profile != "q8" or delegation is None or os.environ.get("HOS_MCP_HANDOVER_ONLY") == "1":
+                raise ValueError("Strict scoped tools require Q8 and an approved worker checkout")
+            if os.environ.get("OPENCODE_CLI_CONFIG_CONTENT"):
+                raise ValueError("Strict scoped tools require auditable OpenCode CLI settings on disk")
+            add_strict_scoped_plugin(overlay)
     cli = args.opencode or "opencode"
-    require_opencode_v2(cli)
+    version = require_opencode_v2(cli)
+    if strict_scoped:
+        version_match = re.search(r"(?<![\w.])v?2\.(\d+)\.(\d+)(?![\w.])", version)
+        if not version_match or tuple(map(int, version_match.groups())) < (5, 1):
+            raise RuntimeError("Strict scoped tools require OpenCode 2.5.1 or later in the V2 series")
     with contextlib.ExitStack() as locks:
         worktree_lock(locks, root)
         try:
@@ -1515,6 +1659,10 @@ def agent(args):
             env["HOS_MCP_DELEGATION_WORKTREE"] = str(delegation)
         if local_supervisor:
             verify_scoped_opencode(cli, root, env, overlay)
+        if strict_scoped:
+            pin = local_supervisor_reservation(args, backend, lane_profile, name, root, strict_delegation=delegation)
+            env[STRICT_SCOPED_MANIFEST] = strict_schema_manifest(root, delegation, pin, env,
+                                                               overlay["mcp"]["servers"][SCOPED_MCP_SERVER])
         ensure_gateway(backend)
         print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)
         child = sp.Popen([cli, "--standalone", str(root)], env=env, cwd=root)

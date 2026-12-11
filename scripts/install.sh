@@ -4,10 +4,14 @@ cd "$(dirname "$0")/.."
 [[ "$(id -u)" != 0 ]] || { echo "Run as your normal user, not root." >&2; exit 1; }
 umask 077
 lib="$HOME/.local/lib/herdr-opencode-supervised"
+strict_plugin=hos-strict-scoped-gpu
 oc="$HOME/.config/opencode"
 skill="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/local-worker"
 codex_skill="$HOME/.agents/skills/local-worker"
 mkdir -p "$lib" "$HOME/.local/bin" "$HOME/.config/hos" "$HOME/.config/systemd/user" "$oc" "$skill" "$codex_skill"
+[[ ! -L "$lib/$strict_plugin" ]] || { echo "HOS strict plugin directory cannot be a symbolic link." >&2; exit 1; }
+[[ -d "$lib/$strict_plugin" ]] || install -d -m 700 "$lib/$strict_plugin"
+install -m 600 "opencode-plugins/$strict_plugin/index.js" "$lib/$strict_plugin/index.js"
 install -m 755 scripts/hos scripts/hos-supervisor scripts/hos-activate scripts/hos-quota-hook scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-gateway scripts/hos-mcp scripts/hos-acp scripts/hos-transcript-follow scripts/hos-context scripts/hos-context-eval "$lib/"
 ln -sfn "$lib/hos" "$HOME/.local/bin/hos"
 ln -sfn "$lib/hos-activate" "$HOME/.local/bin/hos-activate"

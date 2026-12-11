@@ -31,6 +31,10 @@ PROJECT, TASK, ASSIGNMENT = "claude-handover-fixture", "native-proof", "claude-o
 MODEL = "claude-sonnet-4-6"
 USER_TEXT = "Synthetic private request for the Claude native handover fixture."
 ASSISTANT_TEXT = "Synthetic private response carried only in the Claude native transcript."
+RESUME_TEXT = "Resume the approved checkpoint and acknowledge the pending fixture report."
+RESUME_REPLY = "Approved native continuation recorded."
+RESUME_REPORT = "fixture-native-pending-report"
+RESUME_BODY = "The local reviewer left this exact pending evidence."
 
 
 def require(condition, message):
@@ -99,6 +103,81 @@ class FixtureQuotaMessages(FixtureMessages):
         self.send_response(429)
         self.send_header("Content-Type", "application/json")
         self.send_header("Retry-After", "0")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class FixtureResumeMessages(FixtureMessages):
+    def do_POST(self):
+        if self.server.phase == "initial":
+            return super().do_POST()
+        try:
+            self.script_resume()
+        except (KeyError, ValueError, RuntimeError) as exc:
+            self.server.error = str(exc)
+            self.send_error(400)
+
+    def script_resume(self):
+        size = int(self.headers.get("Content-Length", 0))
+        require(self.path.split("?", 1)[0] == "/v1/messages" and 1 <= size <= 512 * 1024,
+                "unexpected native resume request")
+        payload = json.loads(self.rfile.read(size))
+        require(payload.get("stream") is True, "native resume requires streamed tool calls")
+        transcript = payload["messages"]
+        wire = json.dumps(transcript)
+        require(all(marker in wire for marker in (ASSISTANT_TEXT, RESUME_TEXT)), "native resume omitted prior session")
+        tools = [("hos_handover", {"verify": True}), ("hos_inbox", {"unacked": True}),
+                 ("hos_ack", {"id": RESUME_REPORT})]
+        step = self.server.step
+        if step:
+            matching = [part for row in transcript for part in row.get("content", [])
+                        if isinstance(part, dict) and part.get("type") == "tool_result"
+                        and part.get("tool_use_id") == f"toolu_fixture_{step}"]
+            require(len(matching) == 1, f"step {step} tool result count: {len(matching)}")
+            result = matching[0]
+            require(not result.get("is_error"), "native resume tool failed")
+            outputs = [block["text"].strip() for block in result["content"] if block.get("type") == "text"]
+            payloads = [text for text in outputs if text.startswith(("{", "["))]
+            require(len(payloads) == 1, f"step {step} should carry one JSON tool receipt")
+            evidence = json.loads(payloads[0])
+            if step == 1:
+                require(evidence["verification"] == {"plan": {"status": "verified"}, "evidence": {}}
+                        and evidence["handover"]["checkpoint"] == self.server.checkpoint
+                        and evidence["owner"]["generation"] == 3, "native resume received a different checkpoint")
+            elif step == 2:
+                report, = evidence
+                require(report["id"] == RESUME_REPORT and report["body"] == RESUME_BODY
+                        and report["generation"] == 2, "native resume received a different report")
+            else:
+                require(evidence == {"id": RESUME_REPORT, "acked": True}, "native resume did not acknowledge")
+        if step < len(tools):
+            tool, arguments = tools[step]
+            name, = [row["name"] for row in payload["tools"] if row["name"] == f"mcp__hos__{tool}"]
+            block = {"type": "tool_use", "id": f"toolu_fixture_{step + 1}", "name": name, "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": json.dumps(arguments)}
+            reason = "tool_use"
+        else:
+            block = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": RESUME_REPLY}
+            reason = "end_turn"
+        message = {"id": f"msg_resume_{step}", "type": "message", "role": "assistant", "model": MODEL,
+                   "content": [], "stop_reason": None, "stop_sequence": None,
+                   "usage": {"input_tokens": 13, "output_tokens": 0}}
+        frames = [
+            {"type": "message_start", "message": message},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": delta},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": None},
+             "usage": {"output_tokens": 7}},
+            {"type": "message_stop"},
+        ]
+        data = "".join(f"event: {row['type']}\ndata: {json.dumps(row)}\n\n" for row in frames).encode()
+        self.server.step += 1
+        self.server.requests += 1
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -317,16 +396,137 @@ def probe(outside_netns):
             "changed_checkpoint_revision_rejected": True, "scripted_loopback_responses": provider.requests}
 
 
+def probe_handback_resume(outside_netns):
+    require_private_runtime(outside_netns)
+    home, repo = Path.home(), Path("/scratch/resume-checkout")
+    home.mkdir()
+    repo.mkdir()
+    project, cloud, local = "native-claude-handback", "claude:private-resume", "fixture-local"
+    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "HOS_SUPERVISOR_STATE_DIR": "/scratch/supervisor", "HOS_SUPERVISOR_AUTO_FAILOVER": "1",
+           "HOS_SUPERVISOR_PROJECT": project, "HOS_HANDOVER_ARTIFACT_ROOT": str(repo)}
+
+    def run(*argv, data=None, expected=0, command_env=env):
+        result = subprocess.run(argv, text=True, capture_output=True, input=data, timeout=18, cwd=repo, env=command_env)
+        require(result.returncode == expected,
+                f"private command expected exit {expected}, got {result.returncode}: "
+                f"{(result.stderr or result.stdout)[:400]}")
+        return result.stdout.strip()
+
+    def supervisor(*args, data=None, expected=0):
+        raw = run(sys.executable, "-B", str(SCRIPTS / "hos-supervisor"), "--project", project,
+                  *args, data=data, expected=expected)
+        return json.loads(raw) if raw else None
+
+    def git(*args):
+        return run("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args)
+
+    version = run("/claude", "--version")
+    require(version.startswith("2.1.345 "), "expected installed Claude Code 2.1.345")
+    plan = b"# Fixture\n\n- [~] Review the pending report {#native-resume}\n"
+    (repo / "PLAN.md").write_bytes(plan)
+    git("init", "-q")
+    git("add", "PLAN.md")
+    git("commit", "-qm", "approved resume checkout")
+    revision = git("rev-parse", "HEAD")
+    session = str(uuid.uuid4())
+    supervisor("init", "--holder", cloud)
+    with contextlib.ExitStack() as stack:
+        provider = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), FixtureResumeMessages))
+        provider.phase, provider.requests, provider.step, provider.error = "initial", 0, 0, None
+        thread = threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+        thread.start()
+        stack.callback(thread.join, 2)
+        stack.callback(provider.shutdown)
+        claude_env = {**env, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{provider.server_port}",
+                      "ANTHROPIC_API_KEY": "synthetic-private-fixture-key", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                      "CLAUDE_CODE_MAX_RETRIES": "0", "API_TIMEOUT_MS": "5000"}
+        claude = ("/claude", "-p", "--model", MODEL, "--output-format", "json", "--tools", "",
+                  "--strict-mcp-config", "--setting-sources", "user")
+        initial = json.loads(run(*claude, "--mcp-config", '{"mcpServers":{}}', "--session-id", session,
+                                 USER_TEXT, command_env=claude_env))
+        require(initial.get("result") == ASSISTANT_TEXT and initial.get("session_id") == session
+                and provider.requests == 1, "initial native session did not persist its single scripted turn")
+        transcript, = (home / ".claude" / "projects").glob(f"*/{session}.jsonl")
+        original_inode = transcript.stat().st_ino
+
+        exhausted = supervisor("signal", "--source", "claude", "--kind", "quota_exhausted",
+                               "--dedupe", "fixture-exhaustion")
+        activation = supervisor(
+            "activation-reserve", "--source", "claude", "--cloud-holder", cloud, "--generation", "1",
+            "--local-holder", local, "--signal-id", str(exhausted["id"]), "--lanes",
+            '{"gpu":{"state":"ready","qualified":true,"profile":"q8"}}',
+        )["attempt"]
+        receipt = {key: activation[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        supervisor("activation-finalize", "--receipt",
+                   json.dumps(dict(receipt, outcome="ready", terminal="fixture-local-terminal")))
+        checkpoint = {
+            "repository": "fixture/hos", "revision": revision,
+            "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(plan).hexdigest()},
+            "tasks": [{"id": "native-resume", "title": "Review pending report", "state": "active",
+                       "acceptance": ["Read the verified checkpoint and acknowledge the exact report."]}],
+            "assignments": [{"name": "cloud-reviewer", "task": "native-resume", "source": "claude", "session": session}],
+            "pending_decisions": [], "evidence": [],
+        }
+        provider.checkpoint = checkpoint
+        saved = supervisor("handover-save", "--holder", local, "--generation", "2", "--expect-sequence", "0",
+                           data=json.dumps(checkpoint))
+        supervisor("report", "--worker", "local-reviewer", "--id", RESUME_REPORT, "--text", RESUME_BODY)
+        recovery = supervisor("signal", "--source", "claude", "--kind", "quota_recovered", "--dedupe", "fixture-recovery",
+                              "--expect-exhausted", str(exhausted["id"]))
+        common = ("--attempt", activation["id"], "--generation", "2", "--checkpoint-sequence", str(saved["sequence"]))
+        supervisor("handback-stage", *common, "--holder", local, "--recovery-signal", str(recovery["id"]),
+                   "--pending", "preserve", "--approve")
+        supervisor("ack", RESUME_REPORT, "--holder", cloud, "--generation", "3", expected=3)
+        supervisor("handback-claim", *common, "--holder", cloud, expected=2)
+        require(len(supervisor("inbox", "--unacked")) == 1, "preclaim attempts lost the pending report")
+        claimed = supervisor("handback-claim", *common, "--holder", cloud, "--approve")
+        require(claimed["owner"]["holder"] == cloud and claimed["owner"]["generation"] == 3,
+                "claim did not create the intended cloud generation")
+
+        settings = json.dumps({"mcpServers": {"hos": {
+            "command": sys.executable, "args": ["-B", str(SCRIPTS / "hos-mcp")],
+            "env": {"HOS_SUPERVISOR_ID": cloud, "HOS_SUPERVISOR_GEN": "3"},
+        }}})
+        provider.phase = "resume"
+        allowed = ("--allowedTools", "mcp__hos__hos_handover,mcp__hos__hos_inbox,mcp__hos__hos_ack")
+        resume_cli = (*claude, "--mcp-config", settings, *allowed, "--resume")
+        run(*resume_cli, str(uuid.uuid4()), RESUME_TEXT, expected=1, command_env=claude_env)
+        require(provider.requests == 1 and provider.step == 0 and supervisor("inbox", "--unacked")[0]["id"] == RESUME_REPORT,
+                "unknown session reached the provider or changed the report")
+        try:
+            resumed = json.loads(run(*resume_cli, session, RESUME_TEXT, command_env=claude_env))
+        except RuntimeError as exc:
+            if provider.error:
+                raise RuntimeError(f"private provider rejected native continuation: {provider.error}") from exc
+            raise
+        require(provider.error is None, f"private provider rejected native continuation: {provider.error}")
+        require(provider.step == 4 and resumed.get("result") == RESUME_REPLY and resumed.get("session_id") == session
+                and transcript.stat().st_ino == original_inode and RESUME_REPLY.encode() in transcript.read_bytes(),
+                "native Claude did not append the final reply to the original session")
+    report, = supervisor("inbox")
+    require(report["id"] == RESUME_REPORT and report["acked_by"] == cloud and report["acked_generation"] == 3
+            and supervisor("inbox", "--unacked") == [], "native acknowledgement did not persist under claimed ownership")
+    require(supervisor("handover-read")["handover"]["checkpoint"] == checkpoint,
+            "native turn changed the approved checkpoint")
+    return {"claude": version, "same_native_session": True, "verified_checkpoint_consumed": True,
+            "unapproved_claim_and_preclaim_ack_refused": True, "unknown_session_refused_before_provider": True,
+            "report_acknowledged_generation": 3,
+            "approved_checkpoint_unchanged": True, "loopback_requests": provider.requests}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--claude", required=True, type=Path)
-    parser.add_argument("--quota-transition", action="store_true", help="exercise the bundled Claude quota hooks")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--quota-transition", action="store_true", help="exercise the bundled Claude quota hooks")
+    mode.add_argument("--handback-resume", action="store_true", help="resume the original native session after handback")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.claude.is_absolute():
         parser.error("use an absolute local Claude Code 2.1.345 binary path")
     if args.outside_netns:
-        run = probe_quota if args.quota_transition else probe
+        run = probe_handback_resume if args.handback_resume else probe_quota if args.quota_transition else probe
         print(json.dumps(run(args.outside_netns), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
@@ -345,6 +545,8 @@ def main():
                 "--outside-netns", os.readlink("/proc/self/ns/net")]
         if args.quota_transition:
             argv.append("--quota-transition")
+        if args.handback_resume:
+            argv.append("--handback-resume")
         return subprocess.run(argv, timeout=55).returncode
 
 

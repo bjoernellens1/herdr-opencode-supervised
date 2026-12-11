@@ -390,6 +390,19 @@ stay fenced. The gateway records zero inference requests. This verifies the cont
 and native terminal behavior with a synthetic cloud identity. Live cloud authentication,
 automatic session resume and a second exhaustion episode remain separate checks.
 
+```bash
+python3 -B tests/fixtures/private_claude_handover.py \
+  --claude /absolute/path/to/claude --handback-resume
+```
+
+The private Claude check uses the native 2.1.345 CLI and a scripted loopback provider.
+It resumes the original session explicitly after an approved claim. The resumed turn
+reads the verified checkpoint and exact pending report through HOS MCP, acknowledges the
+report at generation 3, and appends the visible reply to the original transcript.
+The fixture rejects a preclaim acknowledgment, an unapproved claim and an unknown native
+session. The approved checkpoint remains intact. Authenticated provider recovery and
+automatic launch still need separate qualification.
+
 Run the matching test with a worker still active in a separate linked worktree.
 
 ```bash

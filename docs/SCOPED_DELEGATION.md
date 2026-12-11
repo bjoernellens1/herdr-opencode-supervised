@@ -78,8 +78,8 @@ A trusted operator sets `HOS_SUPERVISOR_PROJECT`, `HOS_SUPERVISOR_ID`, `HOS_MCP_
 linked worker checkout must both be Git roots and share a Git common directory. A managed local
 supervisor uses its verified native terminal checkout as the project root and requires its
 original activation ID, terminal and explicit generation. Its adapter exposes delegation when
-a separate worker worktree is configured. The local OpenCode role needs separately qualified
-tool permissions before the model can call them.
+a separate worker worktree is configured. The [OpenCode V2 permission fixture](bench/OPENCODE_SCOPED_TOOLS.md)
+checks exact tool actions in a disposable role overlay. The installed role retains its read-only permissions.
 
 Cloud-originated spawn uses the ordinary interactive worker template and its accelerator admission.
 GPU workers under the activated local supervisor use the shared path described below.

@@ -216,7 +216,7 @@ files: [scripts/hos-supervisor, scripts/hos-activate, scripts/hos-quota-hook, sc
   tech: The branch has opt-in provider adapters, sanitized failure diagnostics and compare-and-check recovery. 62 CPU tests passed. Live authenticated provider transitions remain open.
 - [~] Add canonical local supervisor role, scoped delegation, XHigh GPU, initial 300 steps subject to task tests {#activation-role}
   by: cloud-vision
-  tech: The read-only role requires a pinned native terminal and activation identity before acquiring a slot. The default is 300 steps with XHigh GPU reasoning. Project-scoped delegation and live readiness remain open.
+  tech: The read-only role requires a pinned native terminal and activation identity before acquiring a slot. The default is 300 steps with XHigh GPU reasoning. Installed OpenCode V2.5.1 passed six isolated scoped-tool cases with a temporary overlay. One approved send persisted its simulated receipt. Missing approval, stale generation and unauthorized tools were denied. Native actions under a managed role remain open.
 - [~] Implement deterministic opt-in controller for logical project identity, generation-safe activation, compatible backend selection and launch rollback {#activation-controller}
   by: cloud-failover-signals
   tech: The opt-in controller persists one reservation per current quota episode and fences both holders while a launch is unsettled. The managed launcher uses Herdr's compact inventory and detailed terminal identity. CPU tests cover duplicate reservation, lane changes, readiness and rollback. An isolated command-only rehearsal verified native launch receipt, label filtering and terminal identity. Real OpenCode readiness and live takeover remain open.

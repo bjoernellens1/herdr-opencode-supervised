@@ -54,9 +54,9 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
 - [x] Pin exact UD-Q8_K_XL shards and matching DFlash2 drafter; preserve Q4 fallback and check disk budget {#q8-weights}
   by: codex
   tech: Both shards and the drafter downloaded and matched upstream SHA-256. Weights 3260a77 and drafter 66d7eb4. Q4 shards remain local.
-- [~] Make model identity, quantization, session count, reasoning default, sampling and cache namespace explicit in managed configuration {#q8-config}
+- [x] Configure managed model identity, slot count, reasoning defaults and cache namespaces {#q8-config}
   by: q8-profile-config
-  tech: 84e18ca adds profile and slot validation, role reasoning defaults, admission estimates, and checkpoint isolation. Explicit sampling validation remains open.
+  tech: 84e18ca adds profile and slot validation, role reasoning defaults, admission estimates, and checkpoint isolation. Gufo /props confirmed the native thinking sampling defaults. Matched sampling and role-effort qualification remain in the workload and structured reasoning gates.
 - [x] Establish Q8 256K one-session admission and smoke; measure cold/warm memory and complete unload {#q8-smoke}
   by: codex
   tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
@@ -115,6 +115,7 @@ files: [scripts/hos, scripts/hos-gateway, tests/**, docs/RESOURCES.md]
 - [ ] Test serialized requests, independent sessions, cancel, owner exit/crash and recovery {#sharing-lifecycle}
 - [ ] Verify GPU-only and exclusive GPU/NPU reservations, drain, unknown-state refusal and stale registry recovery {#sharing-reserve}
 - [ ] Validate Q8 two-session capacity and memory floor; queue excess clients {#sharing-q8}
+  tech: Two 256K slots passed the exclusive long-input test. Excess-client queue and NPU coexistence are still open.
 
 Keep --share/HOS_SHARE. Do not confuse multiple conversational clients with simultaneous decoding slots. Use existing gateway and leases, not a second scheduler. Serialize admission check + reservation/registration; account for reserved yet not materialized KV memory without double charging resident memory. Test compatible model/context identity, owner lifecycle, preemption races, session isolation and bounded 503/retry. Shared workers cannot take a reserved accelerator. Harmless HOS fixtures only.
 
@@ -125,9 +126,9 @@ needs: [q8, watchdog, sharing]
 files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH.md, docs/bench/**]
 - [x] Preserve previous Q4 128K/512K retrieval, cache and agent-loop evidence {#context-q4}
   tech: docs/CONTEXT_BENCH.md, docs/VALIDATION.md, docs/bench/.
-- [~] Validate Q8 256K at useful occupancy with one and two slots {#context-256}
+- [x] Validate Q8 256K at useful occupancy with one and two slots {#context-256}
   by: codex
-  tech: Both simultaneous 151,293-token requests returned the exact markers at 256K with two slots. Available RAM stayed above 52.9 GiB. A separate one-slot long-input run is active. Repeatability measurements remain open.
+  tech: A single 151,293-token retrieval request passed in 57.0 s. Two simultaneous requests passed in 111.6 and 115.2 s, with a 52.9 GiB available-memory minimum. Sustained agent-loop tests remain open.
 - [ ] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
 - [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex

@@ -166,3 +166,83 @@ class RelayDiagnosticsTests(unittest.TestCase):
             self.assertNotIn(MARKER, json.dumps(server.attempts))
             self.assertNotIn(private_text, json.dumps(server.attempts))
             self.assertEqual(len(server.records), 1)
+
+
+class RelayTerminalControlTests(unittest.TestCase):
+    def test_control_changes_only_terminal_tool_choice_and_attests_bytes(self):
+        first = encoded(0, tool_choice="auto") + b"\n"
+        terminal = encoded(1, tool_choice="auto", reasoning_effort="xhigh", seed=7) + b"\n"
+        for stage, source, enabled in ((0, first, True), (1, terminal, False), (1, terminal, True)):
+            with self.subTest(stage=stage, enabled=enabled):
+                decoded = RELAY["check_request"](stage, source, MARKER)
+                forwarded, proof = RELAY["forward_body"](stage, source, decoded, enabled)
+                expected = stage == 1 and enabled
+                self.assertEqual(source == forwarded, not expected)
+                self.assertEqual(proof["source_request_sha256"], RELAY["hashlib"].sha256(source).hexdigest())
+                self.assertEqual(proof["forwarded_request_sha256"], RELAY["hashlib"].sha256(forwarded).hexdigest())
+                self.assertEqual(proof["request_control"], {"changed_fields": ["tool_choice"] if expected else [],
+                    "source_tool_choice": "auto", "forwarded_tool_choice": "none" if expected else "auto"})
+                if expected:
+                    self.assertEqual(json.loads(forwarded), {**decoded, "tool_choice": "none"})
+                    self.assertNotIn(MARKER, json.dumps(proof))
+
+    def test_controlled_socket_forwards_verified_checkpoint_once(self):
+        upstream = RELAY["cpu_upstream"](MARKER, terminal_tool_choice_none=True)
+        forwarded = []
+
+        def observe(stage, raw):
+            forwarded.append((stage, raw))
+            return upstream(stage, raw)
+
+        def transfer(path, stage, raw):
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.connect(str(path))
+                connection.sendall(RELAY["frame"](stage, raw))
+                with connection.makefile("rb") as stream:
+                    return RELAY["read_frame"](stream, RELAY["REPLY_LIMIT"])[0]
+
+        first, terminal = encoded(0), encoded(1)
+        for malformed_terminal in (False, True):
+            with self.subTest(malformed_terminal=malformed_terminal), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "relay.sock"
+                forwarded.clear()
+                with socketserver.UnixStreamServer(str(path), RELAY["Relay"]) as server:
+                    server.marker, server.upstream = MARKER, observe
+                    server.records, server.attempts, server.next_stage = [], [], 0
+                    server.terminal_tool_choice_none = True
+                    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
+                    thread.start()
+                    try:
+                        self.assertEqual(transfer(path, 0, first), 0)
+                        if malformed_terminal:
+                            self.assertEqual(transfer(path, 1, encoded(0)), 1)
+                            self.assertEqual(transfer(path, 1, terminal), 1)
+                            self.assertEqual(server.attempts[-1]["error_code"], "request_handover_unaccepted")
+                        else:
+                            self.assertEqual(transfer(path, 1, terminal), 0)
+                            self.assertEqual(transfer(path, 1, terminal), 1)
+                            self.assertEqual(server.attempts[-1]["error_code"], "request_stage_mismatch")
+                            self.assertEqual(json.loads(forwarded[1][1]), {**json.loads(terminal), "tool_choice": "none"})
+                    finally:
+                        server.shutdown()
+                        thread.join()
+                self.assertEqual(forwarded[0], (0, first))
+                self.assertEqual(len(forwarded), 1 if malformed_terminal else 2)
+
+    def test_comparison_keeps_only_sanitized_terminal_fields(self):
+        provider = "managed_gufo_q8_mtp_relay"
+        baseline = {"provider": provider, "passed": False, "relay_attempts": [{"stage": "checkpoint_consumed",
+            "status": "refused", "error_code": "response_tool_index_mismatch", "response": {"tool_chunks": 20,
+            "marker_in_visible": False, "marker_in_reasoning": True, "exact_visible_receipt": False,
+            "unexpected_private_field": MARKER}}]}
+        controlled = {"provider": provider, "passed": True, "terminal_tool_choice_none": True, "relay_attempts": [
+            {"stage": "checkpoint_consumed", "status": "accepted", "response": {"finish": "stop", "tool_chunks": 0,
+            "marker_in_visible": True, "exact_visible_receipt": True, "completion_tokens": 9}}]}
+        report = RELAY["compare_arms"](baseline, controlled)
+        self.assertEqual(report["unchanged_baseline_terminal"]["error_code"], "response_tool_index_mismatch")
+        self.assertTrue(report["controlled_terminal"]["exact_visible_receipt"])
+        self.assertNotIn(MARKER, json.dumps(report))
+        for invalid in ({**baseline, "provider": "private_cpu_relay_sse"},
+                        {**baseline, "terminal_tool_choice_none": True}):
+            with self.assertRaisesRegex(ValueError, "unchanged relay arm"):
+                RELAY["compare_arms"](invalid, controlled)

@@ -126,6 +126,32 @@ def check_request(stage, raw, marker, evidence=None):
     if (len(results) != stage or (stage == 0 and evidence["marker_present"])
             or (stage == 1 and not evidence["marker_in_tool_result"])):
         raise RelayDiagnostic("request_checkpoint_mismatch", "private checkpoint arrived outside the second primary request")
+    return payload
+
+
+def tool_choice_setting(payload):
+    if "tool_choice" not in payload:
+        return "omitted"
+    value = payload["tool_choice"]
+    if value is None:
+        return "null"
+    if isinstance(value, str) and value in {"auto", "none", "required"}:
+        return value
+    return "named" if isinstance(value, dict) else "other"
+
+
+def forward_body(stage, raw, payload, terminal_tool_choice_none):
+    apply = stage == 1 and terminal_tool_choice_none and payload.get("tool_choice") != "none"
+    forwarded = (json.dumps({**payload, "tool_choice": "none"}, ensure_ascii=False,
+                            separators=(",", ":"), allow_nan=False).encode() if apply else raw)
+    if len(forwarded) > REQUEST_LIMIT:
+        raise RelayDiagnostic("forwarded_body_too_large", "controlled body exceeds the private request limit")
+    source_choice = tool_choice_setting(payload)
+    return forwarded, {"source_request_sha256": hashlib.sha256(raw).hexdigest(),
+                       "forwarded_request_sha256": hashlib.sha256(forwarded).hexdigest(),
+                       "request_control": {"changed_fields": ["tool_choice"] if apply else [],
+                                           "source_tool_choice": source_choice,
+                                           "forwarded_tool_choice": "none" if apply else source_choice}}
 
 
 def reply_shape(text):
@@ -242,13 +268,21 @@ class Relay(socketserver.StreamRequestHandler):
                            request_bytes=len(raw), phase="request", request={})
             if stage != self.server.next_stage or stage >= len(STAGES):
                 raise RelayDiagnostic("request_stage_mismatch", "unexpected, replayed or extra private request")
-            check_request(stage, raw, self.server.marker, attempt["request"])
+            payload = check_request(stage, raw, self.server.marker, attempt["request"])
+            terminal_control = getattr(self.server, "terminal_tool_choice_none", False)
+            if stage == 1 and terminal_control and not (
+                    len(self.server.attempts) == 1 and self.server.attempts[0]["status"] == "accepted"):
+                raise RelayDiagnostic("request_handover_unaccepted", "controlled terminal reply requires an accepted first handover call")
+            # The private OpenCode fixture verifies the exact MCP receipt before sending stage 1.
+            forwarded, provenance = forward_body(stage, raw, payload, terminal_control)
+            attempt.update(provenance)
             self.server.next_stage += 1  # Each stage has a single attempt, including if upstream fails.
             attempt["phase"] = "upstream"
-            reply = self.server.upstream(stage, raw)
+            reply = self.server.upstream(stage, forwarded)
             attempt.update(phase="response", response_bytes=len(reply), response={})
             receipt = response_receipt(stage, reply, self.server.marker, attempt["response"])
-            self.server.records.append({"stage": STAGES[stage], "request_sha256": hashlib.sha256(raw).hexdigest(), **receipt})
+            self.server.records.append({"stage": STAGES[stage], "request_sha256": provenance["source_request_sha256"],
+                                        **provenance, **receipt})
             attempt["phase"] = "delivery"
             self.wfile.write(frame(0, reply))
             attempt["status"] = "accepted"
@@ -268,12 +302,14 @@ class Relay(socketserver.StreamRequestHandler):
             self.server.attempts.append(attempt)
 
 
-def cpu_upstream(marker):
-    def reply(stage, _raw):
+def cpu_upstream(marker, terminal_tool_choice_none=False):
+    def reply(stage, raw):
         if stage == 0:
             delta = {"tool_calls": [{"index": 0, "id": "call_hos_relay_fixture", "type": "function",
                       "function": {"name": HANDOVER_TOOL, "arguments": '{"verify":true}'}}]}
             return scripted_stream(MODEL, delta, "tool_calls")
+        if terminal_tool_choice_none and WIRE.decode(raw).get("tool_choice") != "none":
+            raise ValueError("controlled CPU relay did not forward tool_choice=none")
         return scripted_stream(MODEL, {"content": "HOS accepted " + marker}, "stop")
     return reply
 
@@ -327,18 +363,65 @@ def inner(args):
                  evidence_key="continuation", expect_model_turn=True)
 
 
+COMPARISON_ERRORS = {"response_tool_index_mismatch", "response_unexpected_followup_tool", "response_finish_mismatch",
+                     "response_receipt_mismatch", "response_usage_malformed", "response_truncated_stream",
+                     "response_malformed_telemetry", "response_stream_error", "request_checkpoint_mismatch"}
+
+
+def compare_arms(baseline, candidate):
+    if (not isinstance(baseline, dict) or baseline.get("provider") != candidate["provider"]
+            or baseline.get("terminal_tool_choice_none", False) is not False):
+        raise ValueError("the baseline must be the unchanged relay arm for the same provider mode")
+
+    def terminal(report, required=False):
+        rows = report.get("relay_attempts", [])
+        if not isinstance(rows, list):
+            rows = []
+        row = next((entry for entry in rows if isinstance(entry, dict) and entry.get("stage") == STAGES[1]), None)
+        if row is None:
+            if required:
+                raise ValueError("the baseline must include a terminal-stage attempt")
+            return None
+        response = row.get("response")
+        response = response if isinstance(response, dict) else {}
+        code = row.get("error_code")
+        status = row.get("status")
+        finish = response.get("finish")
+        return {"status": status if status in ("accepted", "refused") else "unknown",
+                "error_code": code if code is None or (isinstance(code, str) and code in COMPARISON_ERRORS) else "other",
+                "finish": finish if finish in ("tool_calls", "stop", "length", "content_filter") else None,
+                **{key: response[key] if type(response.get(key)) is bool else None for key in
+                   ("marker_in_visible", "marker_in_reasoning", "exact_visible_receipt")},
+                **{key: response[key] if type(response.get(key)) is int and response[key] >= 0 else None for key in
+                   ("tool_chunks", "completion_tokens")}}
+
+    return {"unchanged_baseline_passed": baseline.get("passed") is True,
+            "controlled_passed": candidate.get("passed") is True,
+            "unchanged_baseline_terminal": terminal(baseline, required=True),
+            "controlled_terminal": terminal(candidate)}
+
+
 def outer(args):
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise RuntimeError("Bubblewrap is required")
     marker = "PRIVATE-TAKEOVER-" + uuid.uuid4().hex[:12]
-    upstream = cpu_upstream(marker) if args.cpu_only else managed_upstream(args.invocation)
     provider = "private_cpu_relay_sse" if args.cpu_only else "managed_gufo_q8_mtp_relay"
+    baseline = None
+    if args.baseline_result is not None:
+        with args.baseline_result.open("rb") as stream:
+            baseline_bytes = stream.read(REQUEST_LIMIT + 1)
+        if len(baseline_bytes) > REQUEST_LIMIT:
+            raise ValueError("baseline report exceeds the diagnostic size limit")
+        baseline = WIRE.decode(baseline_bytes)
+        compare_arms(baseline, {"provider": provider})
+    upstream = cpu_upstream(marker, args.terminal_tool_choice_none) if args.cpu_only else managed_upstream(args.invocation)
     with tempfile.TemporaryDirectory(prefix="hos-private-takeover-relay-") as temp:
         path = Path(temp)
         with socketserver.UnixStreamServer(str(path / "relay.sock"), Relay) as server:
             server.marker, server.upstream = marker, upstream
             server.records, server.next_stage, server.attempts = [], 0, []
+            server.terminal_tool_choice_none = args.terminal_tool_choice_none
             (path / "relay.sock").chmod(0o600)
             command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run/user",
@@ -366,10 +449,15 @@ def outer(args):
                 thread.join()
             passed = (native is not None and native.get("verified") is True and len(server.records) == len(STAGES)
                       and len(server.attempts) == len(STAGES) and all(row["status"] == "accepted" for row in server.attempts))
-            return {"passed": passed, "provider": provider, "production_gateway_admission_verified": False,
-                    "managed_invocation": args.invocation, "relay_requests": server.records,
-                    "relay_attempts": server.attempts, "native_child_exit_code": exit_code,
-                    "native_error_code": native_error, "native": native}
+            result = {"passed": passed, "provider": provider, "production_gateway_admission_verified": False,
+                      "terminal_tool_choice_none": args.terminal_tool_choice_none,
+                      "managed_invocation": args.invocation, "relay_requests": server.records,
+                      "relay_attempts": server.attempts, "native_child_exit_code": exit_code,
+                      "native_error_code": native_error, "native": native}
+            if baseline is not None:
+                result["comparison"] = {"baseline_report_sha256": hashlib.sha256(baseline_bytes).hexdigest(),
+                                        **compare_arms(baseline, result)}
+            return result
 
 
 def main():
@@ -378,12 +466,17 @@ def main():
     parser.add_argument("--opencode", required=True)
     parser.add_argument("--cpu-only", action="store_true", help="exercise the complete relay using scripted SSE")
     parser.add_argument("--invocation", help="existing managed systemd invocation ID, under the same exclusive HOS lease")
+    parser.add_argument("--terminal-tool-choice-none", action="store_true",
+                        help="set only the second Gufo request's tool_choice to none after the verified handover")
+    parser.add_argument("--baseline-result", type=Path, help="compare against a saved unchanged relay report")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--marker", help=argparse.SUPPRESS)
     parser.add_argument("--provider", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not all(Path(exe).is_absolute() for exe in (args.hc, args.opencode)):
         parser.error("use absolute installed executable paths")
+    if args.baseline_result is not None and not args.terminal_tool_choice_none:
+        parser.error("--baseline-result requires --terminal-tool-choice-none")
     if args.outside_netns:
         if not (args.marker and re.fullmatch(r"PRIVATE-TAKEOVER-[0-9a-f]{12}", args.marker)
                 and args.provider in {"private_cpu_relay_sse", "managed_gufo_q8_mtp_relay"}):

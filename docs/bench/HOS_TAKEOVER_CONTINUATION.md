@@ -80,6 +80,37 @@ from a reply that embeds it in additional text. Refusals still exit nonzero and
 write the JSON report. Neither the response body, model text, tool arguments,
 checkpoint, nor child stderr is included in these diagnostics.
 
+### Controlled terminal tool choice
+
+The unchanged native diagnostic attempt completed the handover call. The
+terminal response attempted additional tools and contained the approved marker
+in reasoning only, so the exact visible receipt was refused. For the next
+controlled arm, leave OpenCode, generation fencing, the first request, the
+verified checkpoint and the final reply check as before. Set only Gufo's
+`tool_choice` to `none` on the second request after the fixture has matched the
+exact MCP checkpoint result. Gufo 0.41.0 keeps historical tool calls and blocks
+new native tool calls in the answer under this setting. Reasoning remains
+available. [Pinned Gufo tool semantics](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/server.md#chat-completions-adapter)
+
+```bash
+# Run inside the approved existing managed service owner's reserved command.
+invocation=$(systemctl --user show --value --property=InvocationID hos-gpu.service)
+python3 tests/fixtures/private_hos_q8_continuation.py \
+  --invocation "$invocation" --terminal-tool-choice-none \
+  --baseline-result /private/path/unchanged-q8-takeover-result.json \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode \
+  > /private/path/controlled-q8-takeover-result.json
+```
+
+The report records `source_request_sha256`, `forwarded_request_sha256` and
+`request_control` for each admitted stage. Stage 0 must have identical hashes
+and no changed fields. Stage 1 retains the tool declarations and conversation
+history. Its tool-choice setting is the only semantic change. The comparison
+includes the saved baseline digest and sanitized terminal results from both
+arms. Fresh runs use a fresh synthetic acceptance marker, so the comparison
+concerns the outcome and the proven one-field intervention, with separate body
+hashes for each run. This flag applies only to the fixture relay.
+
 This path measures real model behavior after private native activation. The
 private readiness endpoint is synthetic and requests go to the reserved native
 Gufo endpoint through the relay. The separate production gateway-admission gate

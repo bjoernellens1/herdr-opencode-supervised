@@ -2,7 +2,7 @@
 
 HOS only. Do not modify, review or benchmark SceneWeave. Native Herdr-core remains the orchestration foundation; reuse the current HOS gateway, leases, supervisor store, native sessions and context tools. This is the single active planning register; docs/VALIDATION.md and benchmark artifacts hold evidence, not a second roadmap.
 
-Snapshot, 2026-12-11. Main is e6ecc0c with Renovate onboarding and the checkout action update in PRs #1 and #32, following PRs #24–28. Draft PR #29 carries active Q8 qualification, the supervisor changes, and the Mac and remote roadmap from PR #31. Q4/MTP at 128K with one slot is the installed default. All 42 matched agent trials are scored, including the six-task Q8/MTP supplement. Q8/MTP and Q8/DFlash2 both passed controlled 256K one-slot vision checks. Production promotion and live supervisor transition gates remain open. Check the current revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced. [~] means active work, [!] a known blocker, and [ ] outstanding. Keep stable Agenttrail IDs and record the actual assignee, evidence and decisions as work proceeds.
+Snapshot, 2026-12-11. Main is 3391c82 after merging PR #29, including the revised runtime and Mac roadmaps from PRs #30 and #31. The installed default is Q4/MTP at 128K with one slot. All 42 matched agent trials are scored. Q8/MTP and Q8/DFlash2 passed controlled 256K one-slot vision checks. The code merge preserves workstation settings. Model promotion and live supervisor transition gates remain open. Check the current revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced. [~] means active work, [!] a known blocker, and [ ] outstanding. Keep stable Agenttrail IDs and record the actual assignee, evidence and decisions as work proceeds.
 
 ## Integrated foundation {#foundation}
 files: [scripts/hos, scripts/hos-mcp, scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-gateway, config/**]
@@ -147,7 +147,7 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: A single 151,293-token retrieval request passed in 57.0 s. Two simultaneous requests passed in 111.6 and 115.2 s, with a 52.9 GiB available-memory minimum. Sustained agent-loop tests remain open.
 - [x] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
   by: codex
-  tech: Managed one-slot Q8/DFlash2 recovered three markers at 454,477 tokens. Native OpenCode V2.5.1 compacted at 443,275 and recalled all five facts with 50.78 GiB minimum available RAM. Two Q8/MTP trials retained all five facts across compaction. The diagnostic rerun found all five facts in the final reply, wrapped in a Markdown fence. The fixture now states the bare JSON requirement explicitly and retains the exact answer gate. MTP output formatting, sustained agent loops and two-slot 512K admission remain open.
+  tech: Q8/DFlash2 recovered three markers at 454,477 tokens, compacted at 443,275 and recalled all five facts with 50.78 GiB minimum available RAM. A Q8/MTP diagnostic run found all five facts in a fenced reply. With the bare JSON requirement explicit, Q8/MTP compacted at 441,878 and passed the same exact recall gate with 50.80 GiB minimum available. Both one-slot profiles have a passing scoped result. Sustained agent loops, output repeatability and two-slot 512K admission remain open.
 - [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
@@ -253,7 +253,7 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-handover-capture, d
   tech: The OpenCode capture helper verifies the plan task, assignment, Git project and session before publishing a metadata-only evidence artifact. A private supervisor and MCP run preserved the exact checkpoint, report acknowledgement and fencing through activation and approved handback under missing, stale and conflicting supplemental memory. Live takeover, Claude/Codex capture and optional memory exports remain open.
 - [~] Demonstrate local takeover continuing approved work without manually pasted transcript {#handover-test}
   by: cloud-vision
-  tech: Private Herdr 0.1.23 and installed OpenCode 2.5.1 activated generation 2, fenced generation 1 and completed native turn 0 against a scripted provider. The native preflight verifies the handover and optional delegation namespaces together. A reserved Q8/MTP relay selected the exact verified read-only tool and received the sealed checkpoint on the second request. The final response failed strict relay validation. Real-model receipt acceptance and installed gateway admission remain open.
+  tech: Private Herdr 0.1.23 and installed OpenCode 2.5.1 activated generation 2, fenced generation 1 and completed native turn 0 against a scripted provider. The native preflight verifies handover and optional delegation namespaces together. Real Q8/MTP selected the exact read-only tool and received the sealed checkpoint on the second request. The diagnostic retry observed further tool calls, with the receipt marker only in reasoning before refusal. A constrained terminal request is the next comparison. Installed gateway admission remains open.
 
 Authoritative deterministic state must work without optional memory. Do not invent completion or repeat acknowledged work.
 
@@ -351,7 +351,9 @@ These are optional experiments and do not gate production acceptance.
 needs: [context, native, memory, recovery, local-first, plan-ui, structured]
 files: [docs/VALIDATION.md, docs/bench/**, PLAN.md]
 - [ ] Demonstrate end-to-end delegation, durable reports, simulated quota exhaustion, local takeover, reservation, stall recovery, cloud handback and restart {#acceptance-e2e}
-- [ ] Publish verified settings, rollback, CI, measured productivity and remaining limitations {#acceptance-report}
+- [~] Publish verified settings, rollback, CI, measured productivity and remaining limitations {#acceptance-report}
+  by: codex
+  tech: docs/VALIDATION.md records the merged source, exact-head CI and CPU suite, scored agent comparison and sealed release preflight. Production rollout, remaining live acceptance and paired cloud productivity measurements need separate evidence.
 
 1M is optional and not a production blocker. Use focused PRs and independent reviews. No scientific workloads. Protect unrelated live jobs. Measure first-attempt acceptance, review precision, wall time, generated/reasoning tokens, cache reuse, tool calls, denials, interventions and cloud usage where observable. Missing metric is unknown, not zero.
 

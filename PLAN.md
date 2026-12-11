@@ -128,9 +128,9 @@ files: [scripts/hos, scripts/hos-gateway, tests/**, docs/RESOURCES.md]
   by: cloud-sharing
   tech: The loopback gate confirmed independent admitted requests, isolated cancellation and owner loss without a second lease or replay. It used the real gateway and temporary HOS locks with a scripted backend. A managed live sharing window is still required.
 - [ ] Verify GPU-only and exclusive GPU/NPU reservations, drain, unknown-state refusal and stale registry recovery {#sharing-reserve}
-- [~] Validate Q8 two-session capacity and memory floor; queue excess clients {#sharing-q8}
+- [x] Validate Q8 two-session capacity and memory floor; queue excess clients {#sharing-q8}
   by: codex
-  tech: Two 256K slots passed the exclusive long-input test. The native queue probe waits for both slots to process before sending a third client and requires observed queueing and three exact responses. Its managed run is queued after the staged 512K test. NPU coexistence remains open.
+  tech: Managed Q8/DFlash2 at 256K processed two 79,934-token prompts while a third client was observed queued. All three returned exact distinct markers, the queue drained, and available RAM stayed at or above 51.94 GiB. This qualifies native Gufo queueing on the tested profile. The HOS shared-gateway and NPU coexistence gates are separate.
 
 Keep --share/HOS_SHARE. Do not confuse multiple conversational clients with simultaneous decoding slots. Use existing gateway and leases, not a second scheduler. Serialize admission check + reservation/registration; account for reserved yet not materialized KV memory without double charging resident memory. Test compatible model/context identity, owner lifecycle, preemption races, session isolation and bounded 503/retry. Shared workers cannot take a reserved accelerator. Harmless HOS fixtures only.
 
@@ -144,9 +144,9 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
 - [x] Validate Q8 256K at useful occupancy with one and two slots {#context-256}
   by: codex
   tech: A single 151,293-token retrieval request passed in 57.0 s. Two simultaneous requests passed in 111.6 and 115.2 s, with a 52.9 GiB available-memory minimum. Sustained agent-loop tests remain open.
-- [~] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
+- [x] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
   by: codex
-  tech: The single-slot Q8/DFlash2 direct API recovered all three markers at 454,477 prompt tokens in 200.5 s, with a 53.1 GiB minimum available RAM. A native OpenCode V2 run on managed Q8 retained all five facts, but compressed the giant input before Gufo. The revised fixture sent three staged turns totaling 330,000 synthetic words to a private provider before compaction and requires actual Gufo usage above 100K on a completed fill. The managed staged replay remains open. The 512K two-slot attempt refused admission at 107.2 GiB available with a 92 GiB estimate and 16 GiB floor.
+  tech: Managed one-slot Q8/DFlash2 recovered three markers at 454,477 tokens. Native OpenCode V2.5.1 completed fills at 110,879, 221,422 and 331,714 tokens, compacted at 443,275, and correctly recalled all five facts from the checkpoint. Minimum available RAM was 50.78 GiB during compaction. The result qualifies the tested one-slot profile. Sustained agent loops, the MTP profile and two-slot 512K admission are separate gates.
 - [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
@@ -213,8 +213,8 @@ files: [context/**, scripts/hos-context, scripts/hos-context-eval, docs/CONTEXT.
   by: cloud-failover-signals
   tech: Two CPU fixtures exercise the real supervisor CLI, stdio MCP server and gateway. Same-name projects remain isolated, checkpoint and acknowledgement survive MCP process death, and observer controls persist across gateway recreation. Native observer lifecycle and accelerator checks remain open.
 - [~] Run >=20 paired real HOS tasks; report accepted-task token savings, recall quality, time and manual handover {#memory-eval}
-  by: cloud-vision
-  tech: The evaluator can require a frozen manifest, every registered arm and task, and separate result-bound reviewer receipts. The synthetic campaign verified that failed trials count toward tokens per accepted task. The real HOS task campaign remains open.
+  by: cloud-sharing
+  tech: Twenty pinned HOS source tasks now cover navigation, triage, review and transfer with separate deterministic checks. The strict evaluator passed a synthetic 20-pair, 40-record campaign. Real cloud usage, accepted tasks and savings remain open.
 
 No private transcript uploads, cloud sync, unrelated project indexing or unrestricted worker MCP. Actual separate sessions and exact provenance; current source wins over stale memory. Target ~20% fewer cloud tokens per accepted task without loss of correctness; not a claimed result. Keep observer disabled until local-only and preemption tests pass.
 

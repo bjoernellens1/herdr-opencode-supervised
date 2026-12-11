@@ -84,6 +84,37 @@ Use Memex native usage and provider-native reports/transcripts for cloud counter
 
 ## Freeze and score the 20-task campaign
 
+The checked-in task set covers five tasks each for navigation, failure triage, review and transfer.
+It uses real HOS source from the full revision pinned in `context/eval/hos_tasks.py` and synthetic
+case facts. Use a clone that contains that revision and the same detached source checkout for each arm. Give the worker its prompt and
+the planned synthetic history only. Keep the checks and raw results in a private directory
+outside the worker checkout. Use the existing synthetic fixture to seed project history for
+the selected retrieval arms and record the exact input corpus in the protocol.
+
+```bash
+python3 context/eval/freeze_hos_tasks.py prepare --repository /path/to/hos-clone \
+  --protocol /private/path/protocol.txt --output /private/path/campaign \
+  --supervisor "$SUPERVISOR" --model "$PINNED_MODEL" --arm baseline --arm memory
+```
+
+Preparation checks that every evidence anchor exists at the pinned revision and writes the
+exact prompt files, checks, protocol and strict evaluator manifest. The model and supervisor
+arguments identify the planned run. Preparation makes no model calls. Record the printed
+manifest digest before execution. The initial campaign freezes one cold pair per task.
+Use a separate campaign with additional cache conditions or replicates when a decision
+depends on repeatability.
+
+An independent reviewer can score each raw JSON result without knowing its arm. Each claim
+requires the exact value and the decisive source line. Correct source citations count toward
+evidence recall even when the answer derived from them is wrong. Acceptance requires every
+claim and citation to pass. Leave benchmark usage recording separate from the reviewer output.
+
+```bash
+python3 context/eval/freeze_hos_tasks.py grade --repository /path/to/hos-clone \
+  --check /private/path/campaign/checks/navigation-vision.json --result /private/path/result.json \
+  --run-id "$RUN_ID" --reviewer "$REVIEWER" >> /private/path/acceptance.jsonl
+```
+
 Before any run, choose at least 20 distinct real HOS tasks. For each task, save the
 exact prompt, repository identity and full starting commit, allowed scope, and the
 acceptance check or scoring rubric with the required evidence count. Use the same

@@ -179,7 +179,9 @@ kind: knowledge
 needs: [deploy]
 links: [handover, native]
 files: [context/**, scripts/hos-context, scripts/hos-context-eval, docs/CONTEXT.md, docs/CONTEXT_EVAL.md, docs/CONTEXT_HANDOVER.md]
-- [ ] Pin reviewed Memex; prove exact transcript search and usage accounting {#memory-memex}
+- [x] Pin reviewed Memex; prove exact transcript search and usage accounting {#memory-memex}
+  by: cloud-vision
+  tech: The pinned Memex v0.37.0 binary recovered six exact Claude, Codex and OpenCode records while separating two same-name fixture repositories. An isolated project corpus reconciled 257 tokens across native usage buckets. Live indexing and permission gates remain under memory-gates.
 - [ ] Validate Claude-Mem local-only observer, NPU routing, isolation, pause and resource preemption before enabling {#memory-distill}
 - [x] Validate scoped Graft MCP, source freshness and project isolation on a synthetic fixture {#memory-graft}
   by: codex

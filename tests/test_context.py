@@ -15,6 +15,7 @@ def load(name, script):
     return mod
 ctx = load("hos_context", "hos-context")
 ev = load("hos_context_eval", "hos-context-eval")
+memex = load("hos_memex_fixture", "../context/eval/verify_memex.py")
 
 class SettingsTests(unittest.TestCase):
     def test_local_settings(self):
@@ -85,6 +86,33 @@ class SettingsTests(unittest.TestCase):
         self.assertTrue({"memex","claude-mem","graft","rtk","context-mode","open-handoff","serena","agent-chat","agent-usage"} <= {x["id"] for x in entries})
 
 class FixtureTests(unittest.TestCase):
+    def test_memex_pin_rejects_an_unrelated_binary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "memex"
+            path.write_bytes(b"not the pinned binary")
+            with self.assertRaisesRegex(ValueError, "differs from the pinned"):
+                memex.memex_pin(path)
+
+    def test_memex_usage_requires_scope_and_disjoint_native_token_buckets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            corpus = Path(temp) / "alpha"
+            expected = {"claude": (11, 13, 17, 7), "codex": (60, 40, 0, 25), "opencode": (19, 23, 29, 13)}
+            keys = ("uncached_input", "cache_read", "cache_write", "output")
+            events = [{"source": source, "session_id": "fixture-" + source + "-alpha",
+                       "source_path": str(corpus / source), "token_usage_available": True,
+                       "tokens": dict(zip(keys, values, strict=True))} for source, values in expected.items()]
+            report = {"events": 3, "details": events, "total_tokens": 257}
+            self.assertEqual(memex.verify_tokens(report, corpus)["codex"]["uncached_input"], 60)
+            with self.assertRaisesRegex(ValueError, "exactly one usage event"):
+                memex.verify_tokens({**report, "total_tokens": 297}, corpus)
+            events[1]["tokens"]["uncached_input"] = 100
+            with self.assertRaisesRegex(ValueError, "token buckets for codex"):
+                memex.verify_tokens(report, corpus)
+            events[1]["tokens"]["uncached_input"] = 60
+            events[1]["source_path"] = str(corpus / ".." / "beta" / "codex")
+            with self.assertRaisesRegex(ValueError, "outside the selected fixture"):
+                memex.verify_tokens(report, corpus)
+
     def test_disposable_two_project_fixture_and_tests(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "fixture"

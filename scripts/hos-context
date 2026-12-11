@@ -203,6 +203,8 @@ def plan(args):
         matched = True
         print(item["id"], "[" + item["tier"] + "]", item["repo"])
         print(" ", item["why"])
+        if item.get("release") and item.get("commit"):
+            print("  pinned", item["release"], item["commit"])
         for command in item["commands"]:
             print("   ", command)
         print(" ", item["notes"], "\n")

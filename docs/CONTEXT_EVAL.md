@@ -12,6 +12,16 @@ python3 context/eval/create_fixture.py "$HOME/.local/state/hos/context-fixture-$
 
 This creates two disposable repositories with the same basename and different fake origin remotes, an alpha linked worktree, a tiny Python program and a 5,001-line synthetic log. Nothing accesses a real remote. Do not push. Use the printed absolute paths. Verify `python3 -m unittest discover` inside the alpha repository. The fixture is small enough for quick permission/recall checks, not a representative performance benchmark.
 
+The pinned Memex transcript boundary passed in a disposable network-isolated fixture. Native lexical search returned six exact records from two same-basename Git projects across Claude, Codex and OpenCode V2. Each original session page matched its search record ID and source path. The usage query returned both projects when given the combined source corpus. When given only alpha's sources, it matched these native fixture counters.
+
+| Source | Uncached input | Cache read | Cache write | Output |
+| --- | ---: | ---: | ---: | ---: |
+| Claude | 11 | 13 | 17 | 7 |
+| Codex | 60 | 40 | 0 | 25 |
+| OpenCode V2 | 19 | 23 | 29 | 13 |
+
+Run `python3 context/eval/verify_memex.py --binary /path/to/verified/memex` to reproduce. This qualifies the exact retrieval portion of M1 and the synthetic project-isolation portion of M4. The M1–M5 live capture, injection and current-source checks still require separate harness sessions.
+
 | ID | Test | Ground truth / gate |
 | --- | --- | --- |
 | M1 | Claude session reads alpha policy, records actual decision; exit; new Codex session in linked alpha worktree recalls it without manually pasting | 17, ALPHA-CONTEXT-72, correct source; exact evidence recoverable via Memex |

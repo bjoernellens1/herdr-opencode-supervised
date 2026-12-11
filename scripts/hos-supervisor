@@ -129,6 +129,7 @@ HANDOVER_CHECKPOINT_BYTES = 32 * 1024
 HANDOVER_ARTIFACT_BYTES = 128 * 1024
 HANDOVER_REPORTS = 50
 CLOUD_HOOK_BYTES = 16 * 1024
+CLOUD_ENROLLMENT_ID = re.compile(r"[a-f0-9]{32}")
 CLOUD_SESSION = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 CODEX_ROLLOUT = re.compile(
     r"rollout-([0-9]{4})-([0-9]{2})-([0-9]{2})T[0-9]{2}-[0-9]{2}-[0-9]{2}-(.+)\.jsonl")
@@ -145,9 +146,13 @@ ACTION_KINDS = ("spawn", "send", "cancel", "interrupt")
 ACTION_OUTCOMES = {"applied": "applied", "absent": "absent", "unknown": "uncertain"}
 
 
-def state_dir():
-    d = os.environ.get("HOS_SUPERVISOR_STATE_DIR") or \
+def state_path():
+    return os.environ.get("HOS_SUPERVISOR_STATE_DIR") or \
         os.path.join(os.path.expanduser("~"), ".local", "state", "hos", "supervisor")
+
+
+def state_dir():
+    d = state_path()
     os.makedirs(d, mode=0o700, exist_ok=True)
     try:
         os.chmod(d, 0o700)
@@ -156,17 +161,24 @@ def state_dir():
     return d
 
 
-def connect(project):
-    d = state_dir()
-    db = sqlite3.connect(os.path.join(d, "supervisor.db"), timeout=30.0)
+def connect(project, *, readonly=False):
+    if readonly:
+        path = Path(state_path(), "supervisor.db").absolute()
+        if not path.is_file():
+            raise NotFound("no supervisor ledger is available")
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=30.0)
+    else:
+        path = Path(state_dir(), "supervisor.db")
+        db = sqlite3.connect(path, timeout=30.0)
     db.isolation_level = None  # explicit BEGIN IMMEDIATE / COMMIT / ROLLBACK only
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA busy_timeout=30000")
-    db.executescript(SCHEMA)
-    try:
-        os.chmod(os.path.join(d, "supervisor.db"), 0o600)
-    except OSError:
-        pass
+    if not readonly:
+        db.executescript(SCHEMA)
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
     return db
 
 
@@ -1020,6 +1032,10 @@ def read_checkpoint():
         checkpoint = handover_json(raw)
     except (ValueError, RecursionError):
         raise Usage("handover checkpoint must be valid JSON") from None
+    return validate_checkpoint(checkpoint)
+
+
+def validate_checkpoint(checkpoint):
     fields = "repository revision plan tasks assignments pending_decisions evidence"
     if (not handover_object(checkpoint, fields) or not handover_path(checkpoint["repository"])
             or not handover_match(checkpoint["revision"], HANDOVER_REVISION)):
@@ -1298,7 +1314,7 @@ def read_cloud_hook():
 
 def cmd_cloud_bind(args):
     cloud_scope(args)
-    if not re.fullmatch(r"[a-f0-9]{32}", args.enrollment):
+    if not handover_match(args.enrollment, CLOUD_ENROLLMENT_ID):
         raise Usage("cloud bind requires the enrollment receipt ID")
     hook = read_cloud_hook()
     with closing(connect(args.project)) as db, db:
@@ -1346,11 +1362,11 @@ def cloud_capture_publication(db, args):
     return (row["enrollment"], json.loads(row["publication"])) if row is not None else None
 
 
-def prepare_cloud_capture(args):
+def prepare_cloud_capture(args, *, readonly=False):
     cloud_scope(args)
-    if not re.fullmatch(r"[a-f0-9]{32}", args.enrollment):
+    if not handover_match(args.enrollment, CLOUD_ENROLLMENT_ID):
         raise Usage("cloud capture requires the enrollment receipt ID")
-    with closing(connect(args.project)) as db, db:
+    with closing(connect(args.project, readonly=readonly)) as db, db:
         db.execute("BEGIN")
         require_cloud_owner(db, args)
         row = cloud_enrollment(db, args)
@@ -1381,7 +1397,7 @@ def cloud_capture_result(args, row, pins, artifact_root, artifact_directory, pro
     return {"artifact_root": str(artifact_root), "artifact_directory": artifact_directory, "receipt": result}
 
 
-def publish_cloud_capture(args, row, pins, checkpoint, publication):
+def verify_cloud_capture_artifact(args, row, pins, publication):
     receipt = publication["receipt"]
     root = publication["artifact_root"]
     metadata = artifact_check(root, receipt["evidence"], args.project,
@@ -1391,6 +1407,11 @@ def publish_cloud_capture(args, row, pins, checkpoint, publication):
                      "assistant_events": receipt["assistant_events"]}
             or cloud_directory(Path(root)) != publication["artifact_directory"]):
         raise Conflict("cloud capture artifact changed or does not verify")
+
+
+def publish_cloud_capture(args, row, pins, checkpoint, publication):
+    verify_cloud_capture_artifact(args, row, pins, publication)
+    receipt = publication["receipt"]
     with closing(connect(args.project)) as db, db:
         if begin_cloud_write(db, args, checkpoint) != row:
             raise Conflict("cloud enrollment changed during capture")
@@ -1406,6 +1427,66 @@ def publish_cloud_capture(args, row, pins, checkpoint, publication):
         elif current != candidate:
             raise Conflict("owner generation already published a different cloud capture")
     return receipt
+
+
+def cmd_cloud_capture_propose(args):
+    if not 1 <= args.expect_sequence <= 2**63 - 1:
+        raise Usage("cloud capture proposal requires the reviewed positive checkpoint sequence")
+    raw = sys.stdin.buffer.read(HANDOVER_CHECKPOINT_BYTES + 1)
+    if len(raw) > HANDOVER_CHECKPOINT_BYTES:
+        raise Usage("cloud capture receipt exceeds 32 KiB")
+    try:
+        supplied = handover_json(raw)
+    except (ValueError, RecursionError):
+        raise Usage("cloud capture receipt must be valid JSON") from None
+    if not handover_object(supplied, "enrollment generation checkpoint_sequence source_sha256 "
+                                     "assignment evidence assistant_events"):
+        raise Usage("cloud capture proposal requires the exact published receipt on stdin")
+    args.enrollment = supplied["enrollment"]
+    snapshot = prepare_cloud_capture(args, readonly=True)
+    row, pins, checkpoint, published = snapshot
+    if row["sequence"] != args.expect_sequence or published is None or published[0] != args.enrollment:
+        raise Conflict("cloud capture proposal requires a publication for the reviewed checkpoint")
+    publication = published[1]
+    receipt = publication["receipt"]
+    if json.dumps(supplied, sort_keys=True) != json.dumps(receipt, sort_keys=True):
+        raise Conflict("cloud capture receipt does not match the stored publication")
+    root = cloud_absolute(args.artifact_root)
+    if str(root) != publication["artifact_root"]:
+        raise Conflict("cloud capture artifact root does not match the stored publication")
+    projection = {key: receipt[key] for key in ("assignment", "evidence", "assistant_events")}
+    if cloud_capture_result(args, row, pins, root, publication["artifact_directory"],
+                            projection, receipt["source_sha256"]) != publication:
+        raise Conflict("stored cloud capture does not match the enrolled scope")
+    approved = json.loads(checkpoint["checkpoint"])
+    if approved["revision"] != pins["revision"] or approved["plan"]["sha256"] != pins["plan_sha256"]:
+        raise Conflict("approved plan or revision does not match the cloud enrollment")
+    native_scope = {"transcript_path": str(Path(pins["provider_root"]) / row["transcript"]),
+                    "session_id": row["session"]}
+    filesystem, relative = cloud_files(pins, native_scope)
+    if relative != row["transcript"] or any(pins[key] != value for key, value in filesystem.items()):
+        raise Conflict("enrolled native path or Git identity changed")
+    verify_cloud_capture_artifact(args, row, pins, publication)
+    assignment = receipt["assignment"]
+    pending = dict(assignment, session=None)
+    if (approved["assignments"].count(pending) != 1
+            or any(entry["source"] == assignment["source"] and entry["session"] == assignment["session"]
+                   for entry in approved["assignments"])):
+        raise Conflict("cloud capture proposal requires one pending assignment for this session")
+    ref = receipt["evidence"]
+    if any(any(entry[key] == ref[key] for key in ("id", "path", "sha256"))
+           or (entry["source"], entry["session"]) == (ref["source"], ref["session"])
+           for entry in approved["evidence"]):
+        raise Conflict("cloud capture evidence duplicates or conflicts with an approved reference")
+    approved["assignments"][approved["assignments"].index(pending)] = assignment
+    approved["evidence"].append(ref)
+    encoded = json.dumps(validate_checkpoint(approved), separators=(",", ":"), sort_keys=True)
+    if len(encoded.encode()) + 1 > HANDOVER_CHECKPOINT_BYTES:
+        raise Conflict("cloud capture proposal exceeds the checkpoint size limit")
+    if prepare_cloud_capture(args, readonly=True) != snapshot:
+        raise Conflict("cloud enrollment or publication changed during proposal verification")
+    print(encoded)
+    return EXIT_OK
 
 
 def require_handback_checkpoint(db, args, local_holder):
@@ -2001,6 +2082,12 @@ def main(argv=None):
             s.add_argument("--approve", required=True, action="store_true")
         else:
             s.add_argument("--enrollment", required=True, help="receipt supplied by the approved launcher")
+    s = sub.add_parser("cloud-capture-propose", help="print a checkpoint proposal from a published capture receipt on stdin")
+    s.add_argument("--holder", required=True)
+    s.add_argument("--generation", type=int, required=True)
+    s.add_argument("--source", choices=("codex", "claude"), required=True)
+    s.add_argument("--expect-sequence", type=int, required=True, help="reviewed approved checkpoint sequence")
+    s.add_argument("--artifact-root", required=True, help="approved evidence directory from capture publication")
     for command, purpose in (
         ("handback-stage", "fence local delegation and stage the approved checkpoint for cloud handback"),
         ("handback-claim", "activate the approved cloud holder after verifying the staged authority"),
@@ -2048,6 +2135,7 @@ def main(argv=None):
                 "handover-save": cmd_handover_save,
                 "handover-read": cmd_handover_read, "handover-context": cmd_handover_read,
                 "cloud-session-enroll": cmd_cloud_enroll, "cloud-session-bind": cmd_cloud_bind,
+                "cloud-capture-propose": cmd_cloud_capture_propose,
                 "handback-stage": cmd_managed_handback, "handback-claim": cmd_managed_handback,
                 "handback-abort": cmd_managed_handback,
                 "action-approve": lambda args: action_authorization(args, reserve=False),

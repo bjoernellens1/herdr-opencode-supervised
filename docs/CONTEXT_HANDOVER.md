@@ -179,6 +179,18 @@ publishes a metadata-only receipt bound to the exact session and checkpoint
 sequence. Identical retries reuse the receipt. The approved checkpoint can
 incorporate the evidence through its existing reviewed save flow.
 
+Build the proposed checkpoint from the published receipt. The command
+verifies the artifact again and emits the prior checkpoint with the exact
+assignment session and evidence reference added. Review the result for the
+separate approved save.
+
+```sh
+scripts/hos-supervisor --project team-hos cloud-capture-propose \
+  --holder "$holder" --generation "$generation" --source "$provider" \
+  --expect-sequence "$sequence" --artifact-root /absolute/path/to/approved-evidence \
+  < receipt.json > checkpoint.proposed.json
+```
+
 The private lifecycle fixture with `--publish-metadata` exercised both
 pinned native CLIs, including receipt publication and an identical retry.
 

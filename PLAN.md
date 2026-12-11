@@ -241,7 +241,7 @@ needs: [handback]
 files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, tests/**, docs/FAILOVER.md]
 - [~] Address check-then-act race with transactional reservation/idempotency and reconcile external effects {#recovery-fence}
   by: cloud-vision
-  tech: The action ledger binds approvals to an owner generation, target and payload digest. A committed reservation grants delivery once. Uncertain actions interlock transfer and activation until reconciled. CPU tests cover scoped spawn, same-lane shared GPU dispatch, and separately approved cancellation by exact native identity. An isolated command-only rehearsal confirmed Herdr retains the worker label after a kill. Scoped send and live agent qualification remain open.
+  tech: The action ledger binds approvals to an owner generation, target and payload digest. A committed reservation grants delivery once. Uncertain actions interlock transfer and activation until reconciled. CPU tests cover scoped spawn, same-lane shared GPU dispatch, cancellation and send by exact native identity. Isolated command-only rehearsals verified the native finish and submission receipts. Headless workers retain a separate continuation path and live agent qualification remains open.
 - [x] Fix dedupe key collision and stable report identity; preserve schema migration and old history {#recovery-dedupe}
   by: cloud-sharing
   tech: The additive SQLite index distinguishes exhaustion by natural key and recovery epoch while retaining legacy signal rows. Terminal-linked report retries reuse the stored identity and acknowledgment. CPU tests cover history migration, simultaneous retries and stale recovery checks. External notifications can still repeat.

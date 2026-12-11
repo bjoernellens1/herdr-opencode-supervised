@@ -1,6 +1,6 @@
 # Project-scoped HOS delegation
 
-For a named managed project, the MCP adapter exposes `hos_spawn` and `hos_cancel` through the F7 action ledger.
+For a named managed project, the MCP adapter exposes `hos_spawn`, `hos_cancel` and `hos_send` through the F7 action ledger.
 It also keeps the project's durable inbox, handover reader, acknowledgement and claim tools for cloud supervisors.
 The named-project interface omits commands that would address a worker by a global Herdr name.
 An unmanaged adapter and the legacy default-project interface keep their previous behavior.
@@ -33,6 +33,43 @@ Only a newly granted cancellation can call `hc kill`. A matching finished termin
 satisfies the cancellation. A lost kill response or an unverified exit leaves a durable
 uncertain action. Use `action-status` and verify the same terminal before recording an outcome.
 Retries never send another kill. The worker's normal HOS cleanup releases its own resources.
+
+## Send an approved message
+
+`hos_send` takes a new `action_id`, the worker's applied `spawn_action_id`, and the exact
+`text`. It uses the same native identity checks as cancellation and requires the recorded
+terminal to be live and running an interactive HOS worker template. Headless shared workers
+use their original approved assignment and can be cancelled through the managed interface.
+
+Approve `--kind send` with `--target terminal:<reference>`, using the original applied spawn
+reference. Compute the payload digest from the exact message bytes to preserve whitespace
+and UTF-8 characters during approval.
+
+```bash
+python3 - "$spawn_action_id" "$reference" reviewed-message.txt <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+message = Path(sys.argv[3]).read_bytes()
+message.decode("utf-8")
+payload = {"spawn_action_id": sys.argv[1], "reference": sys.argv[2],
+           "message_sha256": hashlib.sha256(message).hexdigest()}
+print(hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
+PY
+```
+
+An acknowledged submission records `reference=<core>:<address>:turn:<N>` and returns
+`delivery.submitted=true`. The turn number is Herdr's value when it accepted the input.
+Check the worker's native activity or transcript separately for evidence of processing.
+The action ledger stores the approved digest and receipt without the message body.
+
+A timeout or malformed response leaves the send uncertain and blocks replay. Reconcile
+using the original core, address and the exact message digest against native evidence.
+An idle worker or a missing response does not establish that the message was never
+submitted. Record a resolved outcome only when the evidence establishes it. A resolved
+action can carry a native transcript reference when no Herdr turn number is available.
 
 ## Spawn a worker
 

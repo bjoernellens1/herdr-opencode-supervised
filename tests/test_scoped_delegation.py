@@ -93,12 +93,13 @@ class ScopedDelegation(SupBase):
     def test_scoped_tool_registry_excludes_global_name_operations(self):
         tools = self.tools("tools/list", {})["result"]["tools"]
         self.assertEqual({tool["name"] for tool in tools},
-                         {"hos_spawn", "hos_cancel", "hos_claim", "hos_inbox", "hos_handover", "hos_ack"})
+                         {"hos_spawn", "hos_cancel", "hos_send", "hos_claim", "hos_inbox", "hos_handover", "hos_ack"})
         spawn = next(tool for tool in tools if tool["name"] == "hos_spawn")
         self.assertNotIn("cwd", spawn["inputSchema"]["properties"])
-        for tool in ("hos_send", "hos_read", "hos_wait", "hos_agents", "hos_result"):
+        for tool in ("hos_read", "hos_wait", "hos_agents", "hos_result"):
             self.assertEqual(self.call(tool, {"name": "another-project"})["error"]["code"], -32601)
         self.assertTrue(self.call("hos_cancel", {"name": "another-project"})["result"]["isError"])
+        self.assertTrue(self.call("hos_send", {"name": "another-project", "text": "unsafe scope"})["result"]["isError"])
         self.assertEqual(self.runs(), [])
 
     def test_approval_scope_and_exact_request_precede_any_native_dispatch(self):

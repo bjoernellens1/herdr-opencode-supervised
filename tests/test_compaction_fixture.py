@@ -33,6 +33,29 @@ class FixtureQualification(unittest.TestCase):
         self.assertEqual(mismatch, {"facts_present": 4, "status": "mismatch",
                                     "mismatched_fields": ["revision"], "unexpected_field_count": 1})
 
+    def test_decision_diagnostics_distinguish_omission_reorder_and_invalid_shapes(self):
+        fixture = runpy.run_path(str(FIXTURE))
+        score, expected = fixture["recall_result"], fixture["SUSTAINED_EXPECTED"][1]
+        first, update = expected["decisions"]
+        missing = {key: value for key, value in expected.items() if key != "decisions"}
+        for answer, diagnostic in (
+                ({"decisions": [first]}, {"shape": "array", "count": 1, "known_indices": [1]}),
+                ({"decisions": [update]}, {"shape": "array", "count": 1, "known_indices": [2]}),
+                ({"decisions": [update, first]}, {"shape": "array", "count": 2, "known_indices": [2, 1]}),
+                ({"decisions": [first, first, {"private": "unreported"}] + ["unknown"] * 8},
+                 {"shape": "array", "count": 11, "known_indices": [1, 1, 0, 0, 0, 0, 0, 0]}),
+                ({}, {"shape": "missing"}),
+                ({"decisions": None}, {"shape": "null"}),
+                ({"decisions": "unreported"}, {"shape": "other"})):
+            with self.subTest(diagnostic=diagnostic):
+                result = score(json.dumps({**missing, **answer}), expected)
+                self.assertEqual(result["status"], "mismatch")
+                self.assertEqual(result["mismatched_fields"], ["decisions"])
+                self.assertEqual(result["decision_diagnostics"], diagnostic)
+        exact = score(json.dumps(expected), expected)
+        self.assertEqual(exact["status"], "exact")
+        self.assertNotIn("decision_diagnostics", exact)
+
     def test_experiment_lease_requires_both_inherited_lock_files(self):
         verify = runpy.run_path(str(FIXTURE))["verify_experiment_lease"]
         with tempfile.TemporaryDirectory() as runtime, patch.dict(os.environ, XDG_RUNTIME_DIR=runtime):

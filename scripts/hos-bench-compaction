@@ -28,6 +28,7 @@ RECALL = ("Restore the originally approved task, full revision and exact constra
 SUMMARIZE = "You MUST summarize the conversation above into a structured summary"
 UPDATE_SUMMARY = "Update the existing checkpoint in the conversation above into one consolidated summary."
 DECISIONS = ("HOS-APPROVAL-HAZEL-18 retain read-only review", "HOS-APPROVAL-PINE-63 defer deployment")
+DECISION_DIAGNOSTIC_LIMIT = 8
 SUSTAINED_EXPECTED = ({**EXPECTED, "decisions": [DECISIONS[0]]}, {**EXPECTED, "decisions": list(DECISIONS)})
 SUSTAINED_TASK = "Record this approved task and its decision exactly once. Reply ACK.\n" + json.dumps(SUSTAINED_EXPECTED[0])
 APPROVAL_UPDATE = "Append this newly approved decision to the prior decisions without changing them. Reply ACK.\n" + DECISIONS[1]
@@ -62,8 +63,23 @@ def recall_result(text, expected=EXPECTED):
         return {**details, "status": "code_fence" if stripped.startswith("```") else "invalid_json"}
     if not isinstance(answer, dict):
         return {**details, "status": "non_object"}
+    mismatched_fields = [field for field, value in expected.items() if answer.get(field) != value]
+    if "decisions" in mismatched_fields:
+        decisions = answer.get("decisions")
+        if isinstance(decisions, list):
+            # Use one-based fixture positions and zero for any unknown value.
+            known = {value: index for index, value in enumerate(expected["decisions"], 1)}
+            details["decision_diagnostics"] = {
+                "shape": "array", "count": len(decisions),
+                "known_indices": [known.get(value, 0) if isinstance(value, str) else 0
+                                  for value in decisions[:DECISION_DIAGNOSTIC_LIMIT]],
+            }
+        elif "decisions" not in answer:
+            details["decision_diagnostics"] = {"shape": "missing"}
+        else:
+            details["decision_diagnostics"] = {"shape": "null" if decisions is None else "other"}
     return {**details, "status": "exact" if answer == expected else "mismatch",
-            "mismatched_fields": [field for field, value in expected.items() if answer.get(field) != value],
+            "mismatched_fields": mismatched_fields,
             "unexpected_field_count": len(answer.keys() - expected.keys())}
 
 

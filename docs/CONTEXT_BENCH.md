@@ -113,6 +113,8 @@ retained the expected facts, and both recall requests carried the approved
 facts only through the checkpoint. The first recall matched all six facts.
 The final JSON mismatched the `decisions` field. The recorded field-level
 verdict does not identify which decision differed or whether its order changed.
+New runs record the field shape and at most eight known decision positions
+without retaining answer text. Exact parsed equality remains the acceptance gate.
 
 The full run and cleanup took 9 minutes 46 seconds. Available RAM reached a
 minimum of 37.58 GiB above the 16 GiB floor. The original host profile hash

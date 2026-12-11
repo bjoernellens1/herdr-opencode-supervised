@@ -104,3 +104,18 @@ and port to release before the reservation ends. Record both phase results and
 the sampler log with the cleanup result. The prior 512K MTP one-phase run spent
 about four minutes in upstream requests. Allow about 8–10 minutes for the two phases
 plus cold startup and release. The runner has a 15-minute turn budget.
+
+On 2026-12-11, installed OpenCode 2.5.1 ran the managed Q8/MTP 512K
+one-slot follow-up with RAM and SSD checkpoints disabled and the active
+300,000 ms native stall watchdog. The same native session emitted both
+automatic compactions at 443,046 and 448,116 input tokens. Both checkpoints
+retained the expected facts, and both recall requests carried the approved
+facts only through the checkpoint. The first recall matched all six facts.
+The final JSON mismatched the `decisions` field. The recorded field-level
+verdict does not identify which decision differed or whether its order changed.
+
+The full run and cleanup took 9 minutes 46 seconds. Available RAM reached a
+minimum of 37.58 GiB above the 16 GiB floor. The original host profile hash
+matched, both managed backends unloaded, and the accelerator and agent leases
+released. The sustained acceptance gate remains open. The earlier one-cycle
+pass remains valid for its measured scope.

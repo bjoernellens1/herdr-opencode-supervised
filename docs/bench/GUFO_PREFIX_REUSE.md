@@ -177,6 +177,16 @@ python3 -B tests/fixtures/private_opencode_managed_cache.py \
   --opencode /absolute/path/to/real/opencode --scripted --q8-sustained
 ```
 
+On 2026-12-11, installed HOS `3ebdee4`, managed Gufo 0.41.0 and OpenCode
+2.5.1 passed all 16 live turns with the selected 256K Q8/MTP profile. Each
+cold prompt contained 50,419 uncached tokens and reported four advancing
+native prefill frames. Both eight-turn sessions returned their own exact
+markers throughout. All 14 resumed prompts reused at least 99.95% of their
+tokens. Gufo, the installed gateway and OpenCode agreed on every warm count.
+Minimum available RAM was 41.40 GiB. The run and cleanup took 115.31 seconds.
+The model unloaded, GPU ownership released and the original Q4/MTP profile
+and gateway configuration were restored.
+
 ## Fixed RAM cap versus dynamic reserve
 
 Start with one pair at 256K, one text-only Q8 slot, SSD caching disabled, and

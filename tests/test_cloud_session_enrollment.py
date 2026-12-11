@@ -6,6 +6,7 @@ import runpy
 import shlex
 import sqlite3
 import subprocess
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
 from copy import deepcopy
@@ -552,6 +553,45 @@ class CloudSessionEnrollment(SupBase):
                                 text=True, capture_output=True, timeout=5)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
         self.assertEqual(self.enroll("claude")["session"], self.session)
+
+    def test_codex_settings_keep_the_reviewed_command_stable_and_bind_only_the_launch_manifest(self):
+        self.initialize()
+        receipt = self.enroll()
+        adapter = SUP.with_name("hos-cloud-session-hook")
+        original = self.hook_manifest(receipt)
+        first = original.rename(original.with_name("Codex owner '$one'.json"))
+        second = self.hook_manifest(receipt, capture_on_close=True)
+
+        def invoke(*args, cwd=None, env=None, data="", expect=0):
+            result = subprocess.run([str(adapter), *args], cwd=cwd or self.worktree, input=data, text=True,
+                                    capture_output=True, env=env or self.env, timeout=5)
+            self.assertEqual((result.returncode, result.stderr), (expect, ""))
+            return result.stdout
+
+        self.assertEqual(invoke("--manifest", str(first), "--codex-settings", cwd=self.repo, expect=1), "")
+        flags = invoke("--manifest", str(first), "--codex-settings")
+        self.assertEqual(flags, invoke("--manifest", str(second), "--codex-settings"))
+        self.assertNotIn(str(first), flags)
+        self.assertNotIn(str(second), flags)
+        hooks = tomllib.loads(flags)["hooks"]
+        self.assertEqual(set(hooks), {"SessionStart", "SessionEnd"})
+        for group in hooks.values():
+            hook, = group[0]["hooks"]
+            self.assertEqual(shlex.split(hook["command"])[1:], ["-I", "-B", str(adapter), "--codex-manifest-env"])
+            self.assertEqual((hook["type"], hook["timeout"]), ("command", 3))
+
+        unarmed = self.env.copy()
+        unarmed.pop("HOS_CODEX_SESSION_MANIFEST", None)
+        self.assertEqual(invoke("--codex-manifest-env", env=unarmed, data=self.hook()), "")
+        self.assertEqual(self.enroll(), receipt)
+        armed = dict(unarmed, HOS_CODEX_SESSION_MANIFEST=str(first))
+        self.assertEqual(invoke("--codex-manifest-env", cwd=self.repo, env=armed, data=self.hook()), "")
+        self.assertEqual(self.enroll(), receipt)
+        self.assertEqual(invoke("--codex-manifest-env", env=armed, data=self.hook()), "")
+        self.assertEqual(self.enroll()["session"], self.session)
+        claude = self.hook_manifest(receipt, "claude")
+        self.assertEqual(invoke("--codex-manifest-env", env=dict(unarmed, HOS_CODEX_SESSION_MANIFEST=str(claude)),
+                                data=self.hook(), expect=1), "")
 
     def test_adapter_only_publishes_manifest_authorized_verified_close(self):
         receipt, native = self.native_capture_fixture("claude")

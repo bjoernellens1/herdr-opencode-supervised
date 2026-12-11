@@ -29,6 +29,7 @@ HERE = Path(__file__).resolve().parent
 MANIFEST_BYTES = 4096
 EVENT_BYTES = 16 * 1024
 HOOK_SECONDS = 2.5
+CODEX_MANIFEST_ENV = "HOS_CODEX_SESSION_MANIFEST"
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 ENROLLMENT = re.compile(r"[a-f0-9]{32}")
@@ -205,16 +206,40 @@ def claude_settings(manifest_path, manifest):
                       "SessionEnd": [{"hooks": [hook]}]}}
 
 
+def codex_settings(manifest):
+    if manifest["provider"] != "codex" or Path.cwd() != manifest["worktree"]:
+        raise ValueError("settings require the enrolled Codex worktree")
+    command = shlex.join((sys.executable, "-I", "-B", str(HERE / "hos-cloud-session-hook"), "--codex-manifest-env"))
+    hook = '{type="command", command=' + json.dumps(command, ensure_ascii=False) + ", timeout=3}"
+    return (f'hooks.SessionStart=[{{matcher="startup", hooks=[{hook}]}}]',
+            f"hooks.SessionEnd=[{{hooks=[{hook}]}}]")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--manifest", required=True, help="absolute owner-only enrollment manifest")
-    parser.add_argument("--claude-settings", action="store_true", help="emit inline settings for one Claude Code launch")
+    manifest_source = parser.add_mutually_exclusive_group(required=True)
+    manifest_source.add_argument("--manifest", help="absolute owner-only enrollment manifest")
+    manifest_source.add_argument("--codex-manifest-env", action="store_true",
+                                 help=f"read the manifest path from {CODEX_MANIFEST_ENV}")
+    settings = parser.add_mutually_exclusive_group()
+    settings.add_argument("--claude-settings", action="store_true", help="emit inline settings for one Claude Code launch")
+    settings.add_argument("--codex-settings", action="store_true", help="emit two config overrides for one Codex launch")
     args = parser.parse_args(argv)
+    if args.codex_manifest_env and (args.claude_settings or args.codex_settings):
+        parser.error("settings require an explicit --manifest")
     deadline = time.monotonic() + HOOK_SECONDS
     try:
-        manifest = load_manifest(args.manifest)
+        manifest_path = os.environ.get(CODEX_MANIFEST_ENV) if args.codex_manifest_env else args.manifest
+        if args.codex_manifest_env and manifest_path is None:
+            return 0
+        manifest = load_manifest(manifest_path)
+        if args.codex_manifest_env and manifest["provider"] != "codex":
+            raise ValueError("environment manifest is scoped to Codex")
         if args.claude_settings:
             print(json.dumps(claude_settings(args.manifest, manifest)))
+            return 0
+        if args.codex_settings:
+            print("\n".join(codex_settings(manifest)))
             return 0
         raw = sys.stdin.buffer.read(EVENT_BYTES + 1)
         if len(raw) > EVENT_BYTES:

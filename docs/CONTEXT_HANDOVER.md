@@ -227,6 +227,39 @@ bound the enrolled session before sending its scripted provider request.
 The close hook published the exact metadata receipt and left the approved
 checkpoint intact. No user or project settings files were created.
 
+For Codex 0.177.1, the launch flags declare a fixed hook command. Review only
+its two SessionFlags entries in the native hooks review before launching the
+enrolled session. Codex stores the reviewed hashes through the normal hook
+trust mechanism. Keep the same interpreter and HOS script paths for subsequent
+launches. The owner-only manifest is selected separately for each launch.
+[Codex hook review and trust](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks)
+
+```bash
+manifest=/absolute/path/to/private-enrollment.json
+if settings=$(python3 -I -B /absolute/path/to/hos/scripts/hos-cloud-session-hook \
+  --manifest "$manifest" --codex-settings); then
+  mapfile -t overrides <<< "$settings"
+  env -u HOS_CODEX_SESSION_MANIFEST codex --config "${overrides[0]}" --config "${overrides[1]}"
+fi
+```
+
+Exit that review session, then launch from the enrolled worktree in the same
+shell with the identical flags and the private manifest attached.
+
+```bash
+HOS_CODEX_SESSION_MANIFEST="$manifest" \
+  codex --config "${overrides[0]}" --config "${overrides[1]}"
+```
+
+Without a launch manifest the hook is inert. With a manifest it uses the usual
+owner, generation, project and checkout checks before binding a root session.
+An isolated Codex 0.177.1 run used native review for the two fixed declarations.
+The same reviewed commands bound distinct manifests and native sessions in
+two linked worktrees and produced both metadata receipts. Selecting the
+second manifest from the first worktree failed to bind. Both checkpoints and
+the preexisting hook's trust status stayed intact.
+
+
 Both pinned native CLIs passed the private `--adapter` lifecycle fixture.
 It verified empty hook output, an exact private receipt, and an unchanged
 approved checkpoint with a scripted loopback provider.

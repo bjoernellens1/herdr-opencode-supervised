@@ -135,6 +135,13 @@ The installed gateway returned 413 immediately for a Content-Length of
 declaring exactly 8,388,608 bytes reached the reader and returned 400. Neither
 request loaded a backend. [Merged main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48846962829)
 
+Installed main `17f575c` from a new sealed snapshot. The gateway restarted
+after all 14 installed runtime scripts matched the merged source, `hos doctor`
+passed, and the original Q4/MTP 128K one-slot profile stayed byte-identical.
+The live gateway observed a cancelled waiter leave Gufo's queue before the
+original holder completed. Gufo also returned the exact reply for one request
+at the full 8 MiB boundary. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48852286052)
+
 PR #29 merged at `3391c82`, with the same source tree as tested head `b08532f`.
 Both exact-head GitHub checks and merged main CI passed. The local suite ran 638
 tests with the installed OpenCode V2.5.1 enabled for native fixtures.

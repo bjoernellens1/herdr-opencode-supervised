@@ -113,11 +113,21 @@ retained the expected facts, and both recall requests carried the approved
 facts only through the checkpoint. The first recall matched all six facts.
 The final JSON mismatched the `decisions` field. The recorded field-level
 verdict does not identify which decision differed or whether its order changed.
-New runs record the field shape and at most eight known decision positions
-without retaining answer text. Exact parsed equality remains the acceptance gate.
 
 The full run and cleanup took 9 minutes 46 seconds. Available RAM reached a
 minimum of 37.58 GiB above the 16 GiB floor. The original host profile hash
 matched, both managed backends unloaded, and the accelerator and agent leases
-released. The sustained acceptance gate remains open. The earlier one-cycle
-pass remains valid for its measured scope.
+released.
+
+A repeat on the same candidate completed both native automatic compactions at
+444,492 and 458,248 input tokens. Both checkpoints passed the retention and
+recall-input gates. Each final JSON contained all expected literal fact strings,
+but both failed exact equality on `constraints` alone. Minimum sampled available
+RAM was 35.38 GiB. Cleanup verified the unchanged host profile, unloaded backends
+and released leases. The sustained acceptance gate remains open. The earlier
+one-cycle pass remains valid for its measured scope.
+
+On future `constraints` or `decisions` mismatches the receipt records the field
+shape. For arrays it includes the entry count and up to eight one-based indices
+of known values, using zero for unknown entries. This leaves answer text out of
+the receipt. Exact parsed equality remains the acceptance gate.

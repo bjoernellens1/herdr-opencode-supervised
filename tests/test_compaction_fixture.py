@@ -56,6 +56,23 @@ class FixtureQualification(unittest.TestCase):
         self.assertEqual(exact["status"], "exact")
         self.assertNotIn("decision_diagnostics", exact)
 
+    def test_constraint_diagnostics_distinguish_omission_and_reorder(self):
+        fixture = runpy.run_path(str(FIXTURE))
+        score, expected = fixture["recall_result"], fixture["SUSTAINED_EXPECTED"][1]
+        first, second, third = expected["constraints"]
+        for values, indices in (([first, third], [1, 3]),
+                                ([third, first, second], [3, 1, 2]),
+                                ([first, "private text", {"unreported": 1}], [1, 0, 0])):
+            with self.subTest(indices=indices):
+                result = score(json.dumps({**expected, "constraints": values}), expected)
+                self.assertEqual(result["status"], "mismatch")
+                self.assertEqual(result["mismatched_fields"], ["constraints"])
+                self.assertEqual(result["constraint_diagnostics"], {
+                    "shape": "array", "count": len(values), "known_indices": indices,
+                })
+                self.assertNotIn("decision_diagnostics", result)
+        self.assertNotIn("constraint_diagnostics", score(json.dumps(expected), expected))
+
     def test_experiment_lease_requires_both_inherited_lock_files(self):
         verify = runpy.run_path(str(FIXTURE))["verify_experiment_lease"]
         with tempfile.TemporaryDirectory() as runtime, patch.dict(os.environ, XDG_RUNTIME_DIR=runtime):

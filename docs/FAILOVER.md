@@ -91,8 +91,8 @@ The hooks use a short synchronous timeout to preserve event ordering.
 ### Codex app-server feed
 
 Run the listener under the same logical project key as the Codex supervisor. It attaches to the
-existing trusted local [Codex app-server](https://learn.chatgpt.com/docs/app-server), reads
-`account/rateLimits/read` once, and consumes `account/rateLimits/updated` notifications. It
+existing trusted local [Codex app-server](https://learn.chatgpt.com/docs/app-server), reads an
+initial snapshot, and consumes `account/rateLimits/updated` notifications. It
 creates no daemon, account login, thread or agent turn. It exits with a diagnostic when the
 socket disconnects, so the owner can reconcile the feed.
 
@@ -113,6 +113,14 @@ Recovery needs an explicit clear classification, both window fields (each a vali
 or explicit null), and at least one observed healthy window. Previously observed windows must remain present with
 consistent duration and a reset time that does not move backwards. Malformed, sparse or
 unrelated snapshots leave the quota state alone.
+
+On the watcher, rolling notifications can report exhaustion or suggest a recovery check for an
+active episode. A recovery check sends one correlated `account/rateLimits/read` at a time, with
+a five-second deadline and up to two distinct window observations per exhaustion signal on the
+connection. A newer notification can supersede an outstanding read. Recovery requires a complete
+response that covers the episode's windows, honors the reset times reported by the notifications,
+and explicitly sets `ordinaryUsageAllowed: true`. The store compares the exhaustion ID again
+when writing recovery. [Codex 0.177.1 account protocol](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
 
 ### Signal writes and recovery guard
 

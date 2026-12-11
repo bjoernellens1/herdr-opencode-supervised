@@ -13,6 +13,7 @@ import time
 
 TIMEOUT = 1.0
 CONNECT_TIMEOUT = 5.0
+MAX_REFRESH_READS = 2
 MAX_INPUT = 256 * 1024
 EVENT_ID = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
 CLAUDE_ERRORS = {
@@ -141,9 +142,34 @@ def codex_snapshot(payload):
     return None
 
 
-def handle_codex(payload):
+def codex_windows_match(windows, previous, *, partial=False):
+    if not isinstance(previous, dict):
+        return False
+    for key, old in previous.items():
+        if not isinstance(old, dict):
+            return False
+        if key not in windows:
+            if partial:
+                continue
+            return False
+        current = windows[key]
+        previous_reset = positive_integer(old.get("resetsAt"))
+        previous_duration = positive_integer(old.get("windowDurationMins"))
+        if previous_reset is not None and current["resetsAt"] < previous_reset:
+            return False
+        duration = current["windowDurationMins"]
+        if previous_duration is not None and duration != previous_duration and not (partial and duration is None):
+            return False
+    return True
+
+
+def handle_codex(payload, *, rolling=False, refresh=None):
     snap = codex_snapshot(payload)
     if snap is None:
+        return
+    result = payload.get("result")
+    ordinary_allowed = result.get("ordinaryUsageAllowed") if isinstance(result, dict) else None
+    if refresh is not None and ordinary_allowed is not True:
         return
     reached = snap.get("rateLimitReachedType")
     reached_known = isinstance(reached, str) and reached in CODEX_REACHED_TYPES
@@ -155,43 +181,46 @@ def handle_codex(payload):
         if used is not None:
             window = {"resetsAt": positive_integer(win.get("resetsAt")),
                       "windowDurationMins": positive_integer(win.get("windowDurationMins"))}
-            windows[key] = (used, window)
+            windows[key] = window
             if used >= 100:
                 exhausted[key] = window
     if exhausted or reached_known:
+        if refresh is not None:
+            return  # the refresh can only confirm recovery of the episode that requested it
         resets = [win["resetsAt"] for win in exhausted.values() if win["resetsAt"] is not None]
-        evidence = {"windows": {key: window for key, (_, window) in windows.items()},
-                    "exhausted": sorted(exhausted), "reached": reached if reached_known else None}
+        evidence = {"windows": windows, "exhausted": sorted(exhausted), "reached": reached if reached_known else None}
         # Preserve retries of an identical observation while retaining new window
         # evidence, even when two exhaustion snapshots share an earliest reset.
         signature = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()[:16]
         signal("codex", "quota_exhausted", f"{min(resets) if resets else 'reached'}|{signature}", evidence)
         return
 
-    # Null and missing snapshots carry different information. An explicit clear
-    # classification and a complete window observation are required for handback.
-    if ("rateLimitReachedType" not in snap or reached is not None or
+    if (reached is not None or
             (snap.get("spendControlReached") is not None and snap["spendControlReached"] is not False) or
-            not windows or any(key not in snap or (snap[key] is not None and key not in windows)
-                               for key in WINDOW_KEYS) or
-            any(window["resetsAt"] is None for _, window in windows.values())):
+            not windows or any(snap.get(key) is not None and key not in windows for key in WINDOW_KEYS) or
+            any(window["resetsAt"] is None for window in windows.values())):
         return
-    expected, detail = exhaustion("codex")
-    if expected is None:
+    # A rolling notification can omit account and window fields. It can request a
+    # fresh read, but its nullable fields do not authorize handback.
+    if rolling:
+        expected, detail = exhaustion("codex")
+        previous = detail.get("windows", {})
+        if expected is not None and codex_windows_match(windows, previous, partial=True):
+            return expected, previous, windows
         return
-    old_windows = detail.get("windows", {})
-    if not isinstance(old_windows, dict):
+    if "rateLimitReachedType" not in snap or any(key not in snap for key in WINDOW_KEYS):
         return
-    for key, old in old_windows.items():
-        if key not in windows or not isinstance(old, dict):
+    if isinstance(result, dict) and "ordinaryUsageAllowed" in result and ordinary_allowed is not True:
+        return
+    if refresh is None:
+        expected, detail = exhaustion("codex")
+        previous = detail.get("windows", {})
+    else:
+        expected, previous, hinted = refresh
+        if not codex_windows_match(windows, hinted):
             return
-        current = windows[key][1]
-        previous_reset = positive_integer(old.get("resetsAt"))
-        previous_duration = positive_integer(old.get("windowDurationMins"))
-        if ((previous_reset is not None and current["resetsAt"] < previous_reset) or
-                (previous_duration is not None and current["windowDurationMins"] != previous_duration)):
-            return
-    signal("codex", "quota_recovered", f"ok|{expected}", {}, expected)
+    if expected is not None and codex_windows_match(windows, previous):
+        signal("codex", "quota_recovered", f"ok|{expected}", {}, expected)
 
 
 def json_object(raw):
@@ -219,13 +248,32 @@ def watch_codex_connection(process):
     pending = 0
     saw_update = False
     deadline = time.monotonic() + CONNECT_TIMEOUT
+    next_id = 2
+    refresh = queued = last_hint = None
+    attempted_episode, attempted_windows = None, []
     buffer = bytearray()
     discard = False
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
         while True:
+            if pending is None and queued is not None:
+                episode, _, windows = queued
+                if attempted_episode != episode:
+                    attempted_episode, attempted_windows = episode, []
+                if (windows not in attempted_windows and len(attempted_windows) < MAX_REFRESH_READS
+                        and exhaustion("codex")[0] == episode):
+                    attempted_windows.append(windows)
+                    pending, refresh = next_id, queued
+                    next_id += 1
+                    send({"id": pending, "method": "account/rateLimits/read"})
+                    deadline = time.monotonic() + CONNECT_TIMEOUT
+                queued = None
             wait = None if pending is None else max(0, deadline - time.monotonic())
             if wait == 0 or not selector.select(wait):
+                if pending is not None and pending >= 2:
+                    diagnostic("codex", "watch", "timed out waiting for quota refresh")
+                    pending = refresh = None
+                    continue
                 diagnostic("codex", "watch", "timed out waiting for app-server")
                 return 1
             chunk = process.stdout.read1(8192)
@@ -239,10 +287,17 @@ def watch_codex_connection(process):
                     discard = False
                     if event is not None:
                         if pending is not None and type(event.get("id")) is int and event["id"] == pending:
-                            if "method" in event or "error" in event or not isinstance(event.get("result"), dict):
+                            failed = "method" in event or "error" in event or not isinstance(event.get("result"), dict)
+                            if pending >= 2:
+                                if failed:
+                                    diagnostic("codex", "watch", "quota refresh failed")
+                                elif refresh is not None:
+                                    handle_codex(event, refresh=refresh)
+                                pending = refresh = None
+                            elif failed:
                                 diagnostic("codex", "watch", "app-server request failed")
                                 return 1
-                            if pending == 0:
+                            elif pending == 0:
                                 send({"method": "initialized"})
                                 send({"id": 1, "method": "account/rateLimits/read"})
                                 pending = 1
@@ -256,7 +311,22 @@ def watch_codex_connection(process):
                         elif pending != 0 and event.get("method") == "account/rateLimits/updated":
                             if codex_snapshot(event) is not None:
                                 saw_update = True
-                                handle_codex(event)
+                                hint = handle_codex(event, rolling=True)
+                                same_episode = hint is not None and last_hint is not None and hint[0] == last_hint[0]
+                                stale = same_episode and not codex_windows_match(hint[2], last_hint[2], partial=True)
+                                if not stale:
+                                    if same_episode:
+                                        # Keep the reset and any known duration of a window omitted by a later hint.
+                                        windows = last_hint[2] | hint[2]
+                                        for key in last_hint[2].keys() & hint[2].keys():
+                                            if windows[key]["windowDurationMins"] is None:
+                                                windows[key] = dict(windows[key], windowDurationMins=last_hint[2][key]["windowDurationMins"])
+                                        hint = (*hint[:2], windows)
+                                    queued = hint
+                                    if hint is not None:
+                                        last_hint = hint
+                                    if hint != refresh:
+                                        refresh = None
                 if not discard:
                     if len(buffer) + len(part) > MAX_INPUT:
                         buffer.clear()

@@ -577,6 +577,97 @@ class SignalLogCLI(QuotaBase):
         finally:
             db.close()
 
+    def private_codex_watch(self, scenario):
+        private = Path(self.tmp.name)
+        proxy = private / "codex"
+        marker = private / "proxy-finished"
+        marker.unlink(missing_ok=True)
+        proxy.write_text("#!" + sys.executable + "\n" + textwrap.dedent("""\
+            import json
+            import select
+            import sys
+            from pathlib import Path
+
+            assert sys.argv[1:] == ["app-server", "proxy"]
+            def read():
+                return json.loads(sys.stdin.readline())
+            def send(payload):
+                print(json.dumps(payload), flush=True)
+            def update(snapshot):
+                send({"method": "account/rateLimits/updated", "params": {"rateLimits": snapshot}})
+            def result(request_id, snapshot, allowed=True):
+                send({"id": request_id, "result": {"rateLimits": snapshot, "ordinaryUsageAllowed": allowed}})
+            def quiet():
+                assert not select.select([sys.stdin], [], [], .25)[0]
+            def window(used, reset):
+                return {"usedPercent": used, "windowDurationMins": 60, "resetsAt": reset}
+            def sparse(reset):
+                return {"limitId": "codex", "primary": window(12, reset)}
+            def snapshot(used, reset):
+                return {"limitId": "codex", "primary": window(used, reset),
+                        "secondary": None, "rateLimitReachedType": None}
+
+            assert read()["method"] == "initialize"
+            send({"id": 0, "result": {}})
+            assert read() == {"method": "initialized"}
+            assert read() == {"id": 1, "method": "account/rateLimits/read"}
+        """) + textwrap.dedent(scenario) + f"\nPath({str(marker)!r}).touch()\n")
+        proxy.chmod(0o700)
+        env = {"PATH": f"{private}{os.pathsep}{os.defpath}", "HOS_SUPERVISOR_STATE_DIR": str(self.state)}
+        self.hook("codex", "", "--watch", env=env, expect=1,
+                  stderr="hos-quota-hook: codex watch app-server connection closed")
+        self.assertTrue(marker.exists(), "private proxy did not complete the expected protocol")
+
+    def test_codex_watch_correlates_sparse_recovery_only_for_active_episode(self):
+        self.private_codex_watch("""
+            result(1, snapshot(10, 60))
+            update(sparse(70))  # no active exhaustion
+            quiet()
+            update(snapshot(100, 60))
+            update(dict(sparse(70), limitId="codex_other"))
+            update(sparse(50))  # backward reset
+            update(dict(sparse(70), primary={"usedPercent": True}))
+            quiet()
+            update(sparse(70))
+            assert read() == {"id": 2, "method": "account/rateLimits/read"}
+            result(20, snapshot(5, 70))  # response to an unrelated request
+            update(sparse(70))  # duplicate notice while read is pending
+            result(2, snapshot(15, 70))
+            update(sparse(70))
+            quiet()
+        """)
+        rows = self.signal_rows()
+        self.assertEqual([row["kind"] for row in rows], ["quota_exhausted", "quota_recovered"])
+        self.assertEqual(rows[1]["dedupe_key"], f"ok|{rows[0]['id']}")
+
+    def test_codex_watch_limits_refreshes_and_preserves_newer_notifications(self):
+        self.private_codex_watch("""
+            result(1, snapshot(100, 60), allowed=False)
+            update(sparse(70))
+            assert read() == {"id": 2, "method": "account/rateLimits/read"}
+            update(sparse(80))
+            result(2, snapshot(10, 70))
+            assert read() == {"id": 3, "method": "account/rateLimits/read"}
+            update(sparse(75))  # older than the most recent hint
+            result(3, snapshot(9, 79))  # fresh relative to the episode, stale relative to hint
+            update(sparse(90))
+            quiet()  # at most two refresh reads for the same exhaustion
+        """)
+        self.assertEqual([row["kind"] for row in self.signal_rows()], ["quota_exhausted"])
+
+    def test_codex_watch_refresh_requires_true_backend_permission(self):
+        self.private_codex_watch("""
+            result(1, snapshot(100, 60), allowed=False)
+            update(snapshot(10, 70))  # complete-looking rolling snapshots can also be sparse
+            assert read() == {"id": 2, "method": "account/rateLimits/read"}
+            result(2, snapshot(10, 70), allowed=None)
+            update(sparse(80))
+            assert read() == {"id": 3, "method": "account/rateLimits/read"}
+            result(3, snapshot(10, 80), allowed=False)
+            quiet()
+        """)
+        self.assertEqual([row["kind"] for row in self.signal_rows()], ["quota_exhausted"])
+
 
 class HookModuleLoadable(unittest.TestCase):
     def test_hook_module_imports_and_is_a_silent_noop(self):

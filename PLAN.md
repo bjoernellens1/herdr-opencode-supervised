@@ -171,7 +171,7 @@ links: [activation, handover, watchdog]
 files: [scripts/hos, scripts/hos-gateway, scripts/hos-mcp, scripts/gen-opencode-config.py, tests/**, docs/GPU_PROFILES.md]
 - [~] Qualify optional per-request reasoning budgets without lowering established role effort {#structured-budget}
   by: cloud-failover-signals
-  tech: The GPU profile preview enforces visible-output reserves within established role caps. A staged Q8/MTP 256K one-slot fixture compares medium implementer and XHigh reviewer with and without finite budgets. Installed OpenCode sent the expected fields to a private fixture provider. Live completion, request timing and independent task scores remain the acceptance gates.
+  tech: Managed Q8/MTP at 256K with one slot completed all four matched trials with exact native step counts. The 384-token implementer cap passed and reduced wall time from 147.42 to 133.26 s. The 3,072-token reviewer cap completed in 253.11 versus 274.19 s, but its review missed the separate native timing frame required by the qualification rubric. Keep established role defaults and require more accepted evidence before enabling a cap. See docs/bench/Q8_SPECULATION_PROBE.md.
 - [~] Qualify native constrained function arguments and JSON Schema outputs in actual HOS workflows {#structured-tools}
   by: cloud-failover-signals
   tech: Managed Q8/DFlash2 produced strictly validated function arguments and JSON Schema output for the fixture's HOS spawn proposals. An unsupported field returned HTTP 400. Separate CPU fixtures verify ownership, revision and approval. Native OpenCode workflow acceptance remains open.

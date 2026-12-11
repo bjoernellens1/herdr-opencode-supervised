@@ -149,3 +149,22 @@ eight-token measurement margin for UTF-8 completion and framing. Report peak
 and total reasoning/output, wall time and provider timing for each arm. If the
 control's measured peak never reaches the finite cap, treat the role result as
 an unexercised budget. One passing pair per role supports a follow-up trial.
+
+### December 11 native results
+
+Gufo 0.41.0 and OpenCode 2.5.1 completed all four Q8/MTP trials at 256K with
+one slot. Each run had one session, matching native step and request counts,
+and a visible final answer. Both caps were exercised.
+
+| Task | Reasoning cap | Wall time | Reasoning tokens | Peak per step | Accepted |
+| --- | ---: | ---: | ---: | ---: | --- |
+| I3 implementer | Default | 147.42 s | 4,991 | 922 | Yes |
+| I3 implementer | 384 | 133.26 s | 2,593 | 384 | Yes |
+| R3 reviewer | Default | 274.19 s | 12,453 | 3,175 | Yes |
+| R3 reviewer | 3,072 | 253.11 s | 12,757 | 3,072 | No |
+
+Both implementer runs passed the same frozen repair checks. The capped reviewer
+correctly identified the unknown-versus-zero regression but omitted the separate
+native timing frame specified by this trial's scoring protocol. It also used
+more reasoning tokens in total. Keep the existing defaults. The implementer
+pair supports a follow-up trial to test repeatability.

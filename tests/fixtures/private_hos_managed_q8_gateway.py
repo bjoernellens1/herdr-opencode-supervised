@@ -22,8 +22,9 @@ from unittest.mock import patch
 import uuid
 
 from native_opencode_readiness import fixture_env, marker_ready
-from private_hos_activation import CLOUD, LOCAL, PROJECT, SCRIPTS, load_launcher
+from private_hos_activation import CLOUD, DELEGATION_SCOPE, LOCAL, PROJECT, SCRIPTS, load_launcher
 from private_hos_continuation import HANDOVER_TOOL, Trial, contains_json_object, prompt_for, receipt_for
+from private_hos_scoped_q8_worker import native_export, run_scoped_worker
 
 ROOT = SCRIPTS.parent
 CONTEXT = 262144
@@ -227,6 +228,16 @@ def private_environment(root, args, lane):
     return env
 
 
+def managed_handback(trial, lane, root, env, native, controller, attempt, continuation, *, pending_report=None):
+    epochs = lane.gateway, lane.epoch
+    require(epochs[1] is not None and lane.verify_running(), "the verified GPU invocation is not available for handback")
+    proof = trial.handback_after_continuation(root, None, env, native, controller, attempt, continuation,
+                                               pending_report=pending_report)
+    require(lane.verify_running() and (lane.gateway, lane.epoch) == epochs,
+            "the installed gateway or owned GPU invocation changed during handback")
+    return {**proof, "same_managed_gateway_gpu_invocations": True}
+
+
 def native_trial(args, lane):
     with tempfile.TemporaryDirectory(prefix="hos-installed-takeover-") as directory, ExitStack() as cleanup:
         root = Path(directory)
@@ -251,6 +262,11 @@ def native_trial(args, lane):
         run("git", "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid",
             "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture")
         run("git", "worktree", "add", "--detach", str(checkout))
+        handback = args.handback or args.scoped_worker
+        worker_checkout = root / "worker" if args.scoped_worker else None
+        if worker_checkout is not None:
+            run("git", "worktree", "add", "--detach", str(worker_checkout))
+            env[DELEGATION_SCOPE] = str(worker_checkout)
         marker = f"HOS-{100000 + uuid.uuid4().int % 900000}"
         trial = Trial(marker=marker)
         controller("init", "--holder", CLOUD)
@@ -279,6 +295,9 @@ def native_trial(args, lane):
                 and row["cwd"] == str(checkout) and marker_ready(row) and row["status"]["state"] == "idle"
                 and load_launcher().owns_agent_slot(SimpleNamespace(STATE=lane.hos["STATE"]), "gpu", row["pid"]),
                 "native supervisor terminal lacks exact readiness and the real HOS agent slot")
+        if worker_checkout is not None:
+            require(f"{DELEGATION_SCOPE}={worker_checkout}" in row["argv"],
+                    "the native activation did not pin the approved worker checkout")
         controller("check", "--holder", LOCAL, "--generation", "2")
         controller("check", "--holder", CLOUD, "--generation", "1", expect=3)
         expected = controller("handover-context", "--artifact-root", str(checkout))
@@ -303,15 +322,36 @@ def native_trial(args, lane):
             time.sleep(.15)
         else:
             raise RuntimeError("native managed continuation did not complete before the deadline")
-        sessions = json.loads(sp.check_output([args.opencode, "session", "list", "--standalone", "--format", "json"],
-                                             cwd=checkout, env=env, timeout=20))
-        sid, = [entry["id"] for entry in sessions if entry.get("directory") == str(checkout)]
-        exported = sp.check_output([args.opencode, "session", "export", "--standalone", sid],
-                                   cwd=checkout, env=env, timeout=20)
-        verify_export(json.loads(exported), sid, checkout, marker, expected)
+        sid, snapshot = native_export(args.opencode, checkout, env)
+        verify_export(snapshot, sid, checkout, marker, expected)
         require(lane.verify_running(), "the ready GPU invocation did not survive the completed native turn")
         successful_posts = gpu_receipts_after(metrics, boundary)
         require(2 <= successful_posts <= 3, "the installed gateway did not log both successful native request stages")
+        proof = {"native_turn": sent["turn"], "generation": 2, "sequence": trial.saved["sequence"],
+                 "session_sha256": sha(sid.encode()), "native_receipt_sha256": sha(receipt_for(marker).encode()),
+                 "verified_checkpoint_consumed": True, "old_cloud_fenced": True,
+                 "successful_gpu_gateway_posts": successful_posts}
+        pending_report = None
+        if worker_checkout is not None:
+            worker_boundary = metric_boundary(metrics)
+            proof["scoped_worker"], pending_report = run_scoped_worker(
+                args, lane, worker_checkout, env, run, native, controller, attempt, row, core)
+            worker_posts = gpu_receipts_after(metrics, worker_boundary)
+            require(2 <= worker_posts <= 3,
+                    "the gateway did not log the worker's tool and report requests within the expected count")
+            proof["scoped_worker"]["successful_gpu_gateway_posts"] = worker_posts
+            latest_sid, latest_snapshot = native_export(args.opencode, checkout, env)
+            require(latest_sid == sid, "the scoped worker introduced another supervisor session")
+            verify_export(latest_snapshot, sid, checkout, marker, expected)
+        if handback:
+            continuation = {"native_turn": proof["native_turn"], "sequence": proof["sequence"],
+                            "revision": trial.checkpoint["revision"], "receipt_sha256": proof["native_receipt_sha256"]}
+            proof["handback"] = managed_handback(trial, lane, root, env, native, controller, attempt, continuation,
+                                                 pending_report=pending_report)
+            if pending_report is not None:
+                require(proof["handback"]["scoped_worker_report_id"] == proof["scoped_worker"]["report_id"]
+                        and proof["handback"]["pending_report_sha256"] == proof["scoped_worker"]["report_sha256"],
+                        "the cloud handback did not preserve the exact scoped worker report")
         require(native("server", "status")["core"]["id"] == core, "the private native core changed")
         native("keys", terminal, "ctrl+x", "q")
         for _ in range(60):
@@ -324,10 +364,10 @@ def native_trial(args, lane):
         require(end.get("reason") == "exited" and end.get("exit_code") == 0,
                 "private native terminal ended without a successful orderly exit")
         controller("check", "--holder", CLOUD, "--generation", "1", expect=3)
-        return {"native_turn": sent["turn"], "generation": 2, "sequence": trial.saved["sequence"],
-                "session_sha256": sha(sid.encode()), "native_receipt_sha256": sha(receipt_for(marker).encode()),
-                "verified_checkpoint_consumed": True, "old_cloud_fenced": True, "native_terminal_exited": True,
-                "successful_gpu_gateway_posts": successful_posts}
+        if handback:
+            controller("check", "--holder", CLOUD, "--generation", str(proof["handback"]["claimed_generation"]))
+            controller("check", "--holder", LOCAL, "--generation", str(proof["generation"]), expect=3)
+        return {**proof, "native_terminal_exited": True}
 
 
 def main():
@@ -337,6 +377,8 @@ def main():
     parser.add_argument("--profile-sha256", required=True)
     parser.add_argument("--hc", required=True, type=Path)
     parser.add_argument("--opencode", required=True, type=Path)
+    parser.add_argument("--handback", action="store_true", help="seal the verified turn and exercise an approved cloud handback")
+    parser.add_argument("--scoped-worker", action="store_true", help="verify one scoped shared GPU worker, then hand back")
     parser.add_argument("--turn-seconds", type=int, default=195)
     args = parser.parse_args()
     if (not args.approved_managed_window or not all(path.is_absolute() for path in (args.profile, args.hc, args.opencode))

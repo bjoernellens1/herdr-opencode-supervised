@@ -236,11 +236,21 @@ class Trial:
 
     def continue_and_handback(self, root, worker, env, native, controller, attempt):
         continuation = self.continue_once(root, worker, env, native, controller, attempt)
+        continuation["handback"] = self.handback_after_continuation(root, worker, env, native,
+                                                                   controller, attempt, continuation)
+        return continuation
+
+    def handback_after_continuation(self, root, worker, env, native, controller, attempt, continuation, *,
+                                    pending_report=None):
+        """Seal and hand back a native turn already verified by its transport fixture."""
         active, = (task for task in self.checkpoint["tasks"] if task["state"] == "active")
         receipt = self.checkout / "native-continuation.json"
-        receipt.write_text(json.dumps({"task": active["id"], "sequence": continuation["sequence"],
-                                       "revision": continuation["revision"], "native_turn": continuation["native_turn"],
-                                       "receipt_sha256": continuation["receipt_sha256"]}, sort_keys=True))
+        record = {"task": active["id"], "sequence": continuation["sequence"], "revision": continuation["revision"],
+                  "native_turn": continuation["native_turn"], "receipt_sha256": continuation["receipt_sha256"]}
+        if pending_report is not None:
+            record["worker_report"] = {"id": pending_report["id"],
+                                       "body_sha256": hashlib.sha256(pending_report["body"].encode()).hexdigest()}
+        receipt.write_text(json.dumps(record, sort_keys=True))
         proof = {"id": "native-continuation", "task": active["id"], "kind": "artifact", "source": "host",
                  "path": receipt.name, "sha256": hashlib.sha256(receipt.read_bytes()).hexdigest(), "session": None}
         checkpoint = {**self.checkpoint,
@@ -253,9 +263,9 @@ class Trial:
                            "--expect-sequence", str(continuation["sequence"]), data=json.dumps(checkpoint))
         fail_unless(saved == {"sequence": continuation["sequence"] + 1, "holder": LOCAL,
                               "generation": attempt["generation"]}, "local generation did not seal the native receipt")
-        continuation["handback"] = handback(root, worker, env, native, controller, attempt,
-                                            continued_checkpoint=(checkpoint, saved, self.checkout, proof["sha256"]))
-        return continuation
+        return handback(root, worker, env, native, controller, attempt,
+                        continued_checkpoint=(checkpoint, saved, self.checkout, proof["sha256"]),
+                        pending_report=pending_report)
 
 
 def main():

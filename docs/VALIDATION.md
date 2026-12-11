@@ -106,6 +106,14 @@ Create 20+ bounded tasks (navigation, mechanical edits, test creation, simple bu
 
 ## Managed GPU and supervisor release preflight
 
+In a private watchdog window, installed Q4/MTP received two matching
+48,435-token requests with caches off on one owned Gufo invocation. A temporary
+9-second first-output deadline interrupted the control at 9.02 s. The request
+that opted in to Gufo progress produced four advancing native frames and an
+exact reply, with the first visible output at 15.18 s. A 3-second diagnostic
+had timed out before progress arrived. The test restored the original gateway
+settings and released the managed GPU lease.
+
 After PR #38, `hos-install` deployed merged `54478de` at an idle boundary
 using a sealed snapshot of 39 files and four symlinks. All 14 installed
 runtime scripts matched that commit. The host profile and isolated OpenCode

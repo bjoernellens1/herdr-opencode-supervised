@@ -6,14 +6,16 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
-from private_hos_managed_q8_gateway import (InstalledLane, gpu_receipts_after, metric_boundary,
+from private_hos_managed_q8_gateway import (InstalledLane, gpu_receipts_after, managed_handback, metric_boundary,
                                            owns_gpu_lock, verify_export)
 from private_hos_continuation import HANDOVER_TOOL, prompt_for, receipt_for
+from private_hos_scoped_q8_worker import done_report, verify_worker_export, worker_payload
 
 
 MARKER = "HOS-553181"
@@ -88,6 +90,75 @@ class ManagedQ8GatewayTakeover(unittest.TestCase):
                 self.assertTrue(owns_gpu_lock(state, os.getpid()))
                 self.assertFalse(owns_gpu_lock(state, os.getpid() + 1))
             self.assertFalse(owns_gpu_lock(state, os.getpid()))
+
+    def test_managed_handback_keeps_the_verified_gpu_and_gateway_invocations(self):
+        trial = Mock()
+        trial.handback_after_continuation.return_value = {"claimed_generation": 3, "cloud_ack_committed": True}
+        lane = SimpleNamespace(gateway=("gateway-epoch", 42), epoch="gpu-epoch", verify_running=Mock(return_value=True))
+        continuation = {"native_turn": 0, "sequence": 1, "revision": "head", "receipt_sha256": "digest"}
+        proof = managed_handback(trial, lane, "root", "env", "native", "controller", "attempt", continuation)
+        trial.handback_after_continuation.assert_called_once_with("root", None, "env", "native", "controller",
+                                                                  "attempt", continuation, pending_report=None)
+        self.assertEqual(lane.verify_running.call_count, 2)
+        self.assertEqual(proof, {"claimed_generation": 3, "cloud_ack_committed": True,
+                                 "same_managed_gateway_gpu_invocations": True})
+
+    def test_managed_handback_refuses_a_lost_or_replaced_gpu_invocation(self):
+        trial = Mock()
+        lane = SimpleNamespace(gateway=("gateway-epoch", 42), epoch=None, verify_running=Mock(return_value=True))
+        with self.assertRaisesRegex(RuntimeError, "not available for handback"):
+            managed_handback(trial, lane, None, None, None, None, None, {})
+        trial.handback_after_continuation.assert_not_called()
+        lane.epoch = "gpu-epoch"
+
+        def reloaded(*_args, **_kwargs):
+            lane.epoch = "other-epoch"
+            return {"claimed_generation": 3}
+
+        trial.handback_after_continuation.side_effect = reloaded
+        with self.assertRaisesRegex(RuntimeError, "invocation changed during handback"):
+            managed_handback(trial, lane, None, None, None, None, None, {})
+
+    def test_scoped_payload_binds_exact_checkout_head_and_shared_q8_mode(self):
+        request = {"action_id": "spawn", "role": "tester", "name": "worker", "task": "marker",
+                   "expected_head": "a" * 40}
+        approved = worker_payload(Path("/private/worker"), Path("/private/repo/.git"), request)
+        self.assertEqual(approved, {"role": "tester", "name": "worker", "task": "marker", "expected_head": "a" * 40,
+                                    "cwd": "/private/worker", "git_common_dir": "/private/repo/.git",
+                                    "mode": "shared-gpu-q8"})
+        self.assertEqual(request["action_id"], "spawn")
+
+    def test_exact_native_worker_reply_requires_one_matching_read_only_head_check(self):
+        worktree = Path("/private/worker")
+        task, head, marker = "Verify the assigned HEAD before reporting.", "a" * 40, "WORKER-MARKER"
+        assistant = {"type": "assistant", "agent": "hos-tester", "model": MODEL, "time": {"completed": 12}}
+        tool = {"type": "tool", "name": "shell", "state": {
+            "status": "completed", "input": {"command": "git rev-parse HEAD"},
+            "content": [{"type": "text", "text": head + "\n"}],
+            "metadata": {"status": "completed", "exit": 0, "truncated": False}}}
+        row = {**assistant, "rawFinish": "stop", "content": [{"type": "text", "text": done_report(head, marker)}]}
+        snapshot = {"info": {"id": SESSION, "location": {"directory": str(worktree)}, "outcome": "succeeded"},
+                    "messages": [{"type": "user", "text": "HOS worker task\n" + task},
+                                 {**assistant, "rawFinish": "tool_calls", "content": [tool]}, row,
+                                 {"type": "idle", "outcome": "succeeded"}]}
+        self.assertEqual(verify_worker_export(snapshot, SESSION, worktree, task, head, marker), done_report(head, marker))
+        for key, value in (("content", [{"type": "text", "text": "b" * 40}]),
+                           ("metadata", {"status": "completed", "exit": 1, "truncated": False})):
+            with self.subTest(key=key), patch.dict(tool["state"], {key: value}), \
+                    self.assertRaisesRegex(RuntimeError, "completed shell result"):
+                verify_worker_export(snapshot, SESSION, worktree, task, head, marker)
+        for params in ({"command": "git rev-parse HEAD && touch junk"}, {"workdir": "/private/other"},
+                       {"background": True}):
+            with self.subTest(params=params), patch.dict(tool["state"]["input"], params), \
+                    self.assertRaisesRegex(RuntimeError, "exact foreground checkout check"):
+                verify_worker_export(snapshot, SESSION, worktree, task, head, marker)
+        snapshot["messages"][1]["content"].append(tool)
+        with self.assertRaisesRegex(RuntimeError, "exactly one native shell tool"):
+            verify_worker_export(snapshot, SESSION, worktree, task, head, marker)
+        snapshot["messages"][1]["content"].pop()
+        row["content"] = [{"type": "text", "text": marker}]
+        with self.assertRaisesRegex(RuntimeError, "visible DONE report"):
+            verify_worker_export(snapshot, SESSION, worktree, task, head, marker)
 
     def test_existing_experiment_refuses_before_native_start(self):
         lane = object.__new__(InstalledLane)

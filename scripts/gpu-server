@@ -20,6 +20,13 @@ case "$think" in
   auto|on|off) ;;
   *) echo "HOS_GPU_THINK must be auto, on or off" >&2; exit 2 ;;
 esac
+stall_timeout=${HOS_GPU_STALL_TIMEOUT_MS:-0}
+if [[ ! "$stall_timeout" =~ ^[0-9]{1,10}$ ]] ||
+   (( 10#$stall_timeout != 0 && (10#$stall_timeout < 60000 || 10#$stall_timeout > 2147483647) )); then
+  echo "HOS_GPU_STALL_TIMEOUT_MS must be 0 (off) or an integer from 60000 to 2147483647" >&2
+  exit 2
+fi
+stall_timeout=$((10#$stall_timeout))
 model_root=$(realpath -e -- "$GUFO_MODEL_DIR")
 model_file() {
   local label=$1 relative=$2 path
@@ -56,6 +63,9 @@ elif [[ "$base" =~ [0-9]{5}-of-[0-9]{5}\.gguf$ ]]; then
 fi
 speculative=${GUFO_SPECULATIVE:-mtp}
 args=(--speculative "$speculative")
+if (( stall_timeout != 0 )); then
+  args+=(--stall-timeout-ms "$stall_timeout")
+fi
 case "$speculative" in
   mtp|off) ;;
   dflash2)

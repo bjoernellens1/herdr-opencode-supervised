@@ -3,6 +3,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.machinery
 import importlib.util
+import json
 import pathlib
 import tempfile
 import threading
@@ -29,6 +30,14 @@ class Upstream(BaseHTTPRequestHandler):
     def do_POST(self):
         mode = self.rfile.read(int(self.headers['content-length'])).decode()
         with contextlib.suppress(OSError):
+            if mode == 'device-lost':
+                body = b'{"error":{"code":"device_lost"}}'
+                self.send_response(503)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if mode == 'quiet':
                 time.sleep(.6)
             self.send_response(200)
@@ -171,3 +180,49 @@ class WatchdogTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, name):
                 gw.watchdog_deadlines({name: value})
         self.assertEqual(gw.watchdog_deadlines({name: "120"}), {"first_output": 120.0})
+
+    def test_native_device_loss_keeps_shared_lease_and_reports_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as owner:
+            hos = gw.load_hos()
+            hos.STATE = pathlib.Path(tmp)
+            hos.METRICS = hos.STATE / "metrics.jsonl"
+            hos.port_open = lambda _backend: True
+            service = SimpleNamespace(stdout="active")
+            service_calls = []
+
+            def ctl(*args, **_kwargs):
+                service_calls.append(args[0])
+                return service
+
+            hos.ctl = ctl
+            hos.acquire(owner, ["gpu"])
+            with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+                hos.PORTS = {"gpu": upstream.server_port}
+                lane = gw.Lane(hos, "gpu")
+                handler = type("DeviceLossGateway", (gw.Handler,), {"lane": lane})
+                with ThreadingHTTPServer(("127.0.0.1", 0), handler) as proxy:
+                    for server in (proxy, upstream):
+                        server.daemon_threads = True
+                        threading.Thread(target=server.serve_forever,
+                                         kwargs={"poll_interval": .02}, daemon=True).start()
+                    client = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=2)
+                    try:
+                        client.request("POST", "/v1/chat/completions", body="device-lost")
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 503)
+                        self.assertEqual(json.loads(response.read())["error"]["code"], "device_lost")
+
+                        # The native server has exited but its shared owner still holds the lease.
+                        service.stdout = "failed"
+                        client.request("POST", "/v1/chat/completions", body="immediate")
+                        response = client.getresponse()
+                        self.assertEqual(response.status, 503)
+                        self.assertIn("accelerator reserved", response.read().decode())
+                        self.assertEqual(lane.passthrough_active, 0)
+                        self.assertEqual(hos.lease_status("gpu"), "held")
+                        self.assertFalse(lane.held)
+                        self.assertEqual(service_calls, ["show", "show"])
+                    finally:
+                        client.close()
+                        proxy.shutdown()
+                        upstream.shutdown()

@@ -84,6 +84,14 @@ Use the [BF16 projector from the pinned Qwen4 GGUF revision](https://huggingface
 
 The initial admission estimate adds 4 GiB per enabled vision slot for weights and image encoding scratch. Measure this allowance on the host. Persistent cache namespaces include the enabled projector's file identity. OpenCode advertises image input when the running Gufo backend reports the configured model and loaded vision support. A GPU `hos worker` or `hos chat` checks this after the backend starts. An on-demand `hos agent` started while Gufo is cold offers text input. Use `hos chat` when you need image input from the first turn.
 
+### Native GPU stall detection
+
+`HOS_GPU_STALL_TIMEOUT_MS` defaults to `0` (off). Set `300000` in a private qualification profile to pass `--stall-timeout-ms 300000` to Gufo. HOS accepts enabled values from `60000` through `2147483647` milliseconds. Verify the configured value with `hos gpu-profile`. [Gufo 0.41 CLI reference](https://gufo.blog/docs/0.41.0/cli)
+
+Gufo reports a device loss as HTTP 503 with `device_lost` before streaming starts, or as a stream error once output has begun. The process exits with status 75. This affects every client of the managed GPU service. The gateway's separate request deadline closes the individual request. Qualify long prefills and two shared clients before using the native timeout on a shared service. [Gufo 0.41 server reference](https://gufo.blog/docs/0.41.0/server)
+
+The managed GPU unit uses `Restart=no`. The current lease owner should coordinate recovery with the supervisor, account for affected assignments and check for pending experiment reservations before releasing the lease and restarting through normal HOS admission. Automated assignment recovery and restart qualification are tracked in `PLAN.md`.
+
 ## Autonomy policy
 
 See PERMISSIONS.md. All roles get more routine read-only shell and Git inspection. Implementer/tester additionally get normal CPU tooling: CMake/CTest/Ninja, Meson compile/test, Cargo nextest, offline uv, Make check/build, etc. Cached dependency builds are preferred (CARGO_NET_OFFLINE, PIP_NO_INDEX, UV_OFFLINE, npm offline). A needed dependency install is still a supervisor decision. CPU/build commands can execute arbitrary code; permissions and accelerator environment variables are not a security sandbox. Use trusted worktrees; no unreviewed code or production secrets. Do not use global shell allow, --auto, unrestricted GitHub API or sudo. Commit/push/merge, fetch, destructive operations, package installs, local accelerator launch and arbitrary network tools remain denied. Existing approved cluster offload remains available. Do not broaden policy merely to hide a genuinely unsafe request.

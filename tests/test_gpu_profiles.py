@@ -138,7 +138,7 @@ class QuantizationSessionsThink(unittest.TestCase):
 
     def test_local_opencode_config_validates_new_knobs(self):
         for bad in ({"HOS_GPU_QUANTIZATION": "q5"}, {"HOS_GPU_SESSIONS": "0"}, {"HOS_GPU_THINK": "no"},
-                    {"GUFO_SPECULATIVE": "turbo"}):
+                    {"GUFO_SPECULATIVE": "turbo"}, {"HOS_GPU_STALL_TIMEOUT_MS": "59999"}):
             with self.subTest(bad), self.assertRaises(ValueError):
                 hos.local_opencode_config("gpu", "implementer", "hos-gpu/worker", False, bad)
 
@@ -273,6 +273,37 @@ class GpuServerValidation(unittest.TestCase):
                 res = self.run_script("Daily/" + self.Q4_SHARD1, (self.Q4_SHARD1, self.Q4_SHARD2), extra)
                 self.assertEqual(res.returncode, 2)
                 self.assertIn(message, res.stderr)
+
+    def test_native_stall_timeout_opt_in(self):
+        name = "HOS_GPU_STALL_TIMEOUT_MS"
+        option = "--stall-timeout-ms"
+        for raw, expected in ((None, 0), ("", 0), ("0", 0), ("060000", 60000),
+                              ("300000", 300000), ("2147483647", 2147483647)):
+            env = {} if raw is None else {name: raw}
+            with self.subTest(raw=raw):
+                result = self.run_script("Daily/" + self.Q4_SHARD1, (self.Q4_SHARD1, self.Q4_SHARD2), env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                argv = result.stdout.splitlines()
+                if expected:
+                    self.assertEqual(argv[argv.index(option) + 1], str(expected))
+                else:
+                    self.assertNotIn(option, argv)
+                with patch.object(hos, "host_env", return_value=env), contextlib.redirect_stdout(io.StringIO()) as out:
+                    hos.gpu_profile()
+                self.assertEqual(json.loads(out.getvalue())["stall_timeout_ms"], expected)
+
+    def test_native_stall_timeout_rejects_bad_values(self):
+        name = "HOS_GPU_STALL_TIMEOUT_MS"
+        for raw in ("1", "59999", "-60000", "+60000", " 60000", "60e3", "60_000", "60000.0", "off",
+                    "2147483648", "18446744073709551616"):
+            with self.subTest(raw=raw):
+                env = {name: raw}
+                with self.assertRaisesRegex(ValueError, name):
+                    hos.gpu_stall_timeout_ms(env)
+                result = self.run_script("Daily/" + self.Q4_SHARD1, (self.Q4_SHARD1, self.Q4_SHARD2), env)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(name, result.stderr)
 
     def test_q8_requires_q8_weights_and_all_shards(self):
         res = self.run_script("Daily/" + self.Q4_SHARD1, (self.Q4_SHARD1, self.Q4_SHARD2),

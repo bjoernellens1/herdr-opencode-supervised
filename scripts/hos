@@ -411,6 +411,14 @@ def gpu_think(env):
         raise ValueError("HOS_GPU_THINK must be auto, on or off")
     return raw
 
+def gpu_stall_timeout_ms(env):
+    raw = env.get("HOS_GPU_STALL_TIMEOUT_MS") or "0"
+    if re.fullmatch(r"[0-9]{1,10}", raw):
+        value = int(raw)
+        if value == 0 or 60000 <= value <= 2147483647:
+            return value
+    raise ValueError("HOS_GPU_STALL_TIMEOUT_MS must be 0 (off) or an integer from 60000 to 2147483647")
+
 def gpu_speculative(env):
     raw = env.get("GUFO_SPECULATIVE") or "mtp"
     if raw not in GPU_SPECULATIVE_MODES:
@@ -705,6 +713,7 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     gpu_quantization(settings)
     gpu_sessions(settings)
     gpu_think(settings)
+    gpu_stall_timeout_ms(settings)
     gpu_speculative(settings)
     projector = gpu_vision_projector(settings)
     image_input = projector is not None and gpu_vision_loaded(settings)
@@ -762,6 +771,7 @@ def gpu_profile(args=None):
     context = gpu_context(env)
     print(json.dumps({"context": context, "quantization": gpu_quantization(env), "sessions": gpu_sessions(env),
                       "think": gpu_think(env), "speculative": gpu_speculative(env),
+                      "stall_timeout_ms": gpu_stall_timeout_ms(env),
                       "vision": gpu_vision(env),
                       "steps": gpu_step_limits(env),
                       "cache_ram_gib": gpu_cache_ram_gib(env), "cache_disk_gib": gpu_cache_disk_gib(env),

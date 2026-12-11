@@ -93,7 +93,7 @@ needs: [foundation]
 links: [q8, sharing]
 files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, tests/**, docs/bench/**, docs/VALIDATION.md]
 - [ ] Qualify Gufo's native --stall-timeout-ms and device_lost recovery through the existing managed GPU service {#watchdog-native}
-  tech: Start with a controlled opt-in 300000 ms candidate, never a proven default. Native detection can terminate the entire model server (exit 75); test with both shared clients and long prefill. Keep restart limits and resource ownership authoritative; no independent always-restart loop.
+  tech: The managed server accepts the opt-in HOS_GPU_STALL_TIMEOUT_MS setting. CPU tests cover argument validation and preservation of externally owned shared service state after device_lost. Qualify 300000 ms with long prefill, two shared clients and native exit 75 on the host. Keep restart limits and resource ownership authoritative.
 - [x] Implement GPU gateway request deadlines and meaningful-progress detection {#watchdog-impl}
   by: gateway-watchdog
   tech: The local worker produced the gateway patch. The supervisor integrated an independently tested version after the assignment timed out. Loopback fixtures cover initial-output, stream-idle and total deadlines, plus continued service through a shared owner. Qualify native queue/prefill telemetry and managed recovery under the related host gates.

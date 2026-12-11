@@ -231,18 +231,25 @@ def unique_fields(items):
     return mapping
 
 
-def codex_receipt(raw, result):
-    """Extract exact non-overlapping counters for one completed exec turn."""
-    boundaries = collections.defaultdict(list)
-    message = None
+def codex_jsonl(raw, source):
     for line, raw_line in enumerate(raw.splitlines(), 1):
         if not raw_line.strip():
             continue
         try:
             event = json.loads(raw_line, object_pairs_hook=unique_fields)
         except ValueError as exc:
-            raise ValueError(f"Malformed or duplicate Codex receipt field on line {line}") from exc
-        if not isinstance(event, dict) or not text(event.get("type")):
+            raise ValueError(f"Malformed or duplicate Codex {source} field on line {line}") from exc
+        if not isinstance(event, dict):
+            raise ValueError(f"Malformed Codex {source} object on line {line}")
+        yield line, event
+
+
+def codex_receipt(raw, result):
+    """Extract exact non-overlapping counters for one completed exec turn."""
+    boundaries = collections.defaultdict(list)
+    message = None
+    for line, event in codex_jsonl(raw, "receipt"):
+        if not text(event.get("type")):
             raise ValueError(f"Missing Codex event type on line {line}")
         kind = event["type"]
         if kind in ("thread.started", "turn.started", "turn.completed", "turn.failed"):
@@ -260,10 +267,22 @@ def codex_receipt(raw, result):
     if (not text(thread.get("thread_id")) or message is None or not text(message[1])
             or not thread_line < start_line < message[0] < usage_line):
         raise ValueError("Codex receipt lacks an ordered native final message")
-    final = message[1].encode("utf-8")
+    verify_codex_result(message[1], result)
+    usage = codex_counts(completion.get("usage"))
+    if not usage["input_total"] or not usage["output"]:
+        raise ValueError("Codex usage counters are inconsistent with a completed response")
+    return usage, usage_line
+
+
+def verify_codex_result(message, result):
+    if not text(message):
+        raise ValueError("Codex completed turn lacks a native final message")
+    final = message.encode("utf-8")
     if result not in (final, final + b"\n"):
         raise ValueError("Result artifact differs from the native final message")
-    usage = completion.get("usage")
+
+
+def codex_counts(usage, *, rollout=False):
     buckets = ("input_tokens", "cached_input_tokens", "output_tokens")
     if not isinstance(usage, dict) or any(type(usage.get(key)) is not int or usage[key] < 0 for key in buckets):
         raise ValueError("Codex usage buckets are missing or invalid (unknown is not zero)")
@@ -271,29 +290,110 @@ def codex_receipt(raw, result):
     write = usage.get("cache_write_input_tokens")
     if "cache_write_input_tokens" in usage and (type(write) is not int or write < 0):
         raise ValueError("Codex cache-write counter is invalid")
-    if read > total or (write is not None and read + write > total) or not total or not output:
+    if read > total or (write is not None and read + write > total):
         raise ValueError("Codex usage counters are inconsistent with a completed response")
+    if rollout and (type(usage.get("total_tokens")) is not int or usage["total_tokens"] != total + output):
+        raise ValueError("Codex rollout total differs from its input and output")
     if "reasoning_output_tokens" in usage:
         reasoning = usage["reasoning_output_tokens"]
         if type(reasoning) is not int or not 0 <= reasoning <= output:
             raise ValueError("Codex reasoning tokens exceed the reported output")
     uncached = total - read - write if write is not None else None
     return {"input_total": total, "input_uncached": uncached, "cache_read": read,
-            "cache_write": write, "output": output}, usage_line
+            "cache_write": write, "output": output}
 
 
-def ingest_codex(campaign, receipt, capture, prompt, result, baseline):
+def codex_warm_receipt(receipt, rollout, result, capture):
+    thread_id, turn_id, client_id = (capture[key] for key in ("thread_id", "turn_id", "client_turn_id"))
+    if not all(text(value) for value in (thread_id, turn_id, client_id)):
+        raise ValueError("Warm Codex receipt requires exact native thread, turn and client IDs")
+    completed = False
+    for _, event in codex_jsonl(receipt, "app-server receipt"):
+        params = event.get("params")
+        if event.get("method") != "turn/completed" or not isinstance(params, dict) or params.get("threadId") != thread_id:
+            continue
+        turn = params.get("turn")
+        if isinstance(turn, dict) and turn.get("id") == turn_id:
+            if (turn.get("status"), turn.get("clientTurnId"), turn.get("rootTurnId"), turn.get("error")) != (
+                    "completed", client_id, turn_id, None):
+                raise ValueError("Conflicting native Codex turn completion")
+            completed = True
+    if not completed:
+        raise ValueError("Missing native app-server completion for the exact Codex turn")
+
+    header = False
+    start = end = None
+    reported_compactions = set()
+    responses = {}
+    sum_usage = dict.fromkeys(("input_total", "input_uncached", "cache_read", "cache_write", "output"), 0)
+    for line, item in codex_jsonl(rollout, "rollout"):
+        kind, payload = item.get("type"), item.get("payload")
+        if not isinstance(payload, dict):
+            raise ValueError(f"Malformed Codex rollout payload on line {line}")
+        if kind == "session_meta":
+            if payload.get("id") != thread_id:
+                raise ValueError("Codex rollout does not belong to the attested thread")
+            header = True
+        elif kind == "compacted" and start and not end:
+            response = payload.get("compaction_response_id")
+            if text(response):
+                reported_compactions.add(response)
+        elif payload.get("turn_id") != turn_id:
+            continue
+        elif kind == "event_msg" and payload.get("type") in ("task_started", "task_complete", "turn_aborted"):
+            if (payload.get("client_turn_id"), payload.get("root_turn_id"), payload.get("error")) != (client_id, turn_id, None):
+                raise ValueError("Conflicting Codex rollout turn lifecycle")
+            if payload["type"] == "task_started" and header and not start:
+                start = line
+            elif payload["type"] == "task_complete" and start and not end:
+                verify_codex_result(payload.get("last_agent_message"), result)
+                end = line
+            else:
+                raise ValueError("Duplicate, failed or unordered Codex rollout turn lifecycle")
+        elif kind == "token_usage_record":
+            if not start or end or (payload.get("thread_id"), payload.get("root_turn_id")) != (thread_id, turn_id):
+                raise ValueError("Codex usage record is outside the attested root turn")
+            if payload.get("model") != capture["model"]:
+                raise ValueError("Codex response usage does not match the frozen model")
+            response = payload.get("response_id")
+            if not text(response):
+                raise ValueError("Codex usage record lacks a response ID")
+            usage = codex_counts(payload.get("usage"), rollout=True)
+            turn_usage = codex_counts(payload.get("turn_token_usage"), rollout=True)
+            if response in responses:
+                if responses[response] != payload:
+                    raise ValueError("Conflicting duplicate Codex response usage")
+                continue
+            responses[response] = payload
+            sum_usage = {key: None if None in (summed, usage[key]) else summed + usage[key]
+                         for key, summed in sum_usage.items()}
+            if sum_usage != turn_usage:
+                raise ValueError("Codex turn accumulator differs from its unique response usage")
+    if not end or not responses or not sum_usage["input_total"] or not sum_usage["output"]:
+        raise ValueError("Missing complete Codex warm-turn rollout usage")
+    if reported_compactions - responses.keys():
+        raise ValueError("Codex compaction lacks matching native response usage")
+    return sum_usage, (start, end)
+
+
+def ingest_codex(campaign, receipt, capture, prompt, result, baseline, rollout=None):
     arms, pairs, _ = campaign_pairs(campaign, baseline)
     fields = PAIR_IDENTITY + ("run_id", "arm", "position", "wall_s", "retries", "manual_handover_tokens")
-    if not isinstance(capture, dict) or set(capture) != set(fields) | {"exit_code", "receipt_sha256"}:
+    expected = set(fields) | {"exit_code", "receipt_sha256"}
+    if rollout is not None:
+        expected |= {"thread_id", "turn_id", "client_turn_id", "rollout_sha256"}
+    if not isinstance(capture, dict) or set(capture) != expected:
         raise ValueError("Codex capture requires the exact recorded identities and measured counters")
     row = {key: capture[key] for key in fields}
     validate_identity(row)
     spec = pairs.get(pair_key(row))
     if spec is None or not text(row["arm"]) or row["arm"] not in arms or not text(row["run_id"]):
         raise ValueError("Codex capture does not identify a frozen campaign run")
-    if row["cold_or_warm"] == "warm":
+    warm = row["cold_or_warm"] == "warm"
+    if warm and rollout is None:
         raise ValueError("Warm continuation needs per-turn usage evidence; Codex exec can report cumulative thread totals")
+    if not warm and rollout is not None:
+        raise ValueError("The Codex rollout option requires a frozen warm turn")
     row["prompt_sha256"] = hashlib.sha256(prompt).hexdigest()
     if (type(row["position"]) is not int or row["position"] != spec["order"].index(row["arm"]) + 1
             or row["prompt_sha256"] != spec["prompt_sha256"]):
@@ -301,8 +401,16 @@ def ingest_codex(campaign, receipt, capture, prompt, result, baseline):
     receipt_sha256 = hashlib.sha256(receipt).hexdigest()
     if type(capture["exit_code"]) is not int or capture["exit_code"] != 0 or capture["receipt_sha256"] != receipt_sha256:
         raise ValueError("Codex capture did not record a successful process with this exact receipt")
-    usage, line = codex_receipt(receipt, result)
-    row.update(usage, usage_source=f"codex-exec-json:sha256:{receipt_sha256}#line={line}",
+    if warm:
+        rollout_sha256 = hashlib.sha256(rollout).hexdigest()
+        if capture["rollout_sha256"] != rollout_sha256:
+            raise ValueError("Codex capture differs from the exact rollout")
+        usage, (start, end) = codex_warm_receipt(receipt, rollout, result, capture)
+        source = f"codex-rollout:sha256:{rollout_sha256}#lines={start}-{end};app-server:sha256:{receipt_sha256}"
+    else:
+        usage, line = codex_receipt(receipt, result)
+        source = f"codex-exec-json:sha256:{receipt_sha256}#line={line}"
+    row.update(usage, usage_source=source,
                result_sha256=hashlib.sha256(result).hexdigest())
     validate_metrics(row, RUN_COUNTS)
     return row
@@ -315,7 +423,8 @@ def main():
     p.add_argument("--campaign", type=Path, help="frozen campaign manifest JSON")
     p.add_argument("--campaign-sha256", help="manifest digest recorded before execution")
     p.add_argument("--acceptance", type=Path, help="separate independent acceptance receipts JSONL")
-    p.add_argument("--ingest-codex", type=Path, metavar="CAPTURE", help="use JSONL as a saved Codex exec receipt")
+    p.add_argument("--ingest-codex", type=Path, metavar="CAPTURE", help="use JSONL as a saved Codex receipt")
+    p.add_argument("--rollout", type=Path, help="exact native rollout for a warm app-server receipt")
     p.add_argument("--prompt", type=Path, help="exact prompt artifact used in the captured run")
     p.add_argument("--result", type=Path, help="raw final result artifact used by the independent checker")
     args = p.parse_args()
@@ -323,15 +432,16 @@ def main():
     if args.ingest_codex:
         if not all((args.campaign, args.campaign_sha256, args.prompt, args.result)) or args.acceptance:
             p.error("Codex ingestion requires --campaign, --campaign-sha256, --prompt and --result")
-    elif args.prompt or args.result:
-        p.error("--prompt and --result require --ingest-codex")
+    elif args.prompt or args.result or args.rollout:
+        p.error("--prompt, --result and --rollout require --ingest-codex")
     elif any(campaign_options) and not all(campaign_options):
         p.error("--campaign, --campaign-sha256 and --acceptance must be supplied together")
     try:
         if args.ingest_codex:
             row = ingest_codex(read_campaign(args.campaign, args.campaign_sha256), args.jsonl.read_bytes(),
                                json.loads(args.ingest_codex.read_bytes(), object_pairs_hook=unique_fields),
-                               args.prompt.read_bytes(), args.result.read_bytes(), args.baseline)
+                               args.prompt.read_bytes(), args.result.read_bytes(), args.baseline,
+                               rollout=args.rollout.read_bytes() if args.rollout else None)
             print(json.dumps(row, allow_nan=False))
             return 0
         if args.campaign:

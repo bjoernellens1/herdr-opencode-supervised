@@ -217,7 +217,7 @@ files: [context/**, scripts/hos-context, scripts/hos-context-eval, docs/CONTEXT.
   tech: Two CPU fixtures exercise the real supervisor CLI, stdio MCP server and gateway. Same-name projects remain isolated, checkpoint and acknowledgement survive MCP process death, and observer controls persist across gateway recreation. Native observer lifecycle and accelerator checks remain open.
 - [~] Run >=20 paired real HOS tasks; report accepted-task token savings, recall quality, time and manual handover {#memory-eval}
   by: cloud-sharing
-  tech: Twenty pinned HOS source tasks cover navigation, triage, review and transfer with separate deterministic checks. The evaluator passed a synthetic 20-pair, 40-record campaign. It now imports hash-bound native Codex receipts for fresh sessions and preserves exact totals when the cache-write split is absent. Resumed-turn attribution, real cloud usage, accepted tasks and savings remain open.
+  tech: Twenty pinned HOS source tasks cover navigation, triage, review and transfer with separate deterministic checks. The evaluator passed a synthetic 20-pair, 40-record campaign. Fresh imports preserve exact totals when the cache-write split is absent. Warm imports bind app-server completion to the native root turn and reconcile unique response usage with the persisted per-turn counter. Actual cloud usage, accepted tasks and savings remain open.
 
 No private transcript uploads, cloud sync, unrelated project indexing or unrestricted worker MCP. Actual separate sessions and exact provenance; current source wins over stale memory. Target ~20% fewer cloud tokens per accepted task without loss of correctness; not a claimed result. Keep observer disabled until local-only and preemption tests pass.
 

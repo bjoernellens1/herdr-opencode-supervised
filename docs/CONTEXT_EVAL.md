@@ -184,9 +184,9 @@ allowed. Keep the receipt and artifacts private. The installed Codex CLI 0.177.1
 serializes the cache-write field in `turn.completed`. Earlier versions can emit
 exact input, cached input and output totals without that field. [Codex 0.177.1 event schema](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/exec/src/exec_events.rs#L56-L68), [Codex 0.121.0 event schema](https://github.com/openai/codex/blob/rust-v0.121.0/codex-rs/exec/src/exec_events.rs#L55-L63)
 
-Use this importer for cold runs in fresh threads. Codex CLI 0.177.1 emits the
+Use `codex exec --json` receipts for cold runs in fresh threads. Codex CLI 0.177.1 emits the
 latest cumulative thread usage, and a resumed thread can restore earlier usage.
-Warm continuation needs separately verified per-turn accounting. [Codex 0.177.1 JSONL event processor](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L115-L126), [Codex 0.177.1 session restore](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/core/src/session/mod.rs#L1773-L1781)
+Use the app-server and rollout receipts below for warm continuation. [Codex 0.177.1 JSONL event processor](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L115-L126), [Codex 0.177.1 session restore](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/core/src/session/mod.rs#L1773-L1781)
 
 Record the observed task, replicate, supervisor, model, Git revision, cache state,
 arm and position with the run ID. Use the measured subprocess duration as `wall_s`
@@ -219,6 +219,34 @@ serialize zero when an upstream response omits cache-write details. [Codex 0.177
 Missing total usage, invalid duration, duplicate usage and failed or incomplete
 streams yield no row. Record those runs in the coverage report. The importer runs
 offline, and the separate reviewer receipt records task acceptance.
+
+### Import a resumed Codex turn
+
+Capture the local app-server JSONL stream and the complete canonical rollout for
+the measured root turn. Supply the `clientUserMessageId` on `turn/start` and record
+the returned native turn ID. In the capture JSON above, set `cold_or_warm` to
+`warm` and add `thread_id`, `turn_id`, `client_turn_id` and `rollout_sha256`. Record
+the digest of the app-server JSONL in `receipt_sha256`. Take `wall_s` from the measured
+turn interval. Save the frozen prompt and the exact native final result for review.
+
+```bash
+hos-context-eval /private/path/app-server.jsonl --ingest-codex /private/path/capture.json \
+  --rollout /private/path/rollout.jsonl --campaign /private/path/manifest.json \
+  --campaign-sha256 "$recorded_manifest_sha256" --prompt /private/path/prompt.txt \
+  --result /private/path/final.json >> /private/path/runs.jsonl
+```
+
+The importer matches the native app-server completion and the persisted start and
+completion of the same root turn. It verifies the final message against the result,
+sums each matching response ID once and checks the sum against the native
+`turn_token_usage` counter. Replay notifications and compaction checkpoints can
+repeat usage snapshots. Only response records contribute to the sum. A compaction
+with an identified response requires its corresponding usage record. [Codex native completion](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/app-server/src/bespoke_event_handling.rs#L1535-L1559), [Codex rollout usage record](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/protocol/src/protocol.rs#L2470-L2483), [Codex turn accumulator](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/core/src/state/session.rs#L248-L288)
+
+Measure the direct root turn under the pinned model. The recorded usage is limited
+to responses for which Codex observed usage. Account for child-thread and background
+model work separately when the protocol permits it. Preserve incomplete or conflicting
+native evidence in the coverage report. [Codex usage persistence](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/core/src/session/mod.rs#L6002-L6026), [Codex foreground and background compaction](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/core/src/compact_remote_v2.rs#L505-L541)
 
 Read `relative_cloud_tokens_per_accepted_reduction_pct` alongside acceptance,
 evidence recall, wall time and manual handover. This percentage compares total

@@ -46,18 +46,25 @@ class CodexUsageIngest(unittest.TestCase):
     def encoded(self, events):
         return ("\n".join(map(json.dumps, events)) + "\n").encode()
 
-    def ingest(self, *, receipt=None, metadata=None, prompt=None, result=None, manifest_digest=None):
+    def ingest(self, *, receipt=None, metadata=None, prompt=None, result=None, manifest_digest=None, rollout=None):
         if receipt is None:
             receipt = self.encoded(self.events(self.usage))
-        capture = {**self.metadata, "receipt_sha256": sha256(receipt), **(metadata or {})}
-        files = {"receipt": receipt, "capture": json.dumps(capture).encode(), "campaign": self.manifest,
+        capture = {**self.metadata, "receipt_sha256": sha256(receipt)}
+        files = {"receipt": receipt, "campaign": self.manifest,
                  "prompt": self.prompt if prompt is None else prompt, "result": self.result if result is None else result}
+        if rollout is not None:
+            capture["rollout_sha256"] = sha256(rollout)
+            files["rollout"] = rollout
+        capture.update(metadata or {})
+        files["capture"] = json.dumps(capture).encode()
         for name, value in files.items():
             (self.root / name).write_bytes(value)
         return subprocess.run([sys.executable, EVALUATOR, self.root / "receipt", "--ingest-codex", self.root / "capture",
                                "--campaign", self.root / "campaign", "--campaign-sha256",
                                manifest_digest or sha256(self.manifest), "--prompt", self.root / "prompt",
-                               "--result", self.root / "result"], capture_output=True, text=True, timeout=5)
+                               "--result", self.root / "result", *(("--rollout", self.root / "rollout")
+                                                                   if rollout is not None else ())],
+                              capture_output=True, text=True, timeout=5)
 
     def refuse(self, expected, **kwargs):
         response = self.ingest(**kwargs)
@@ -141,6 +148,75 @@ class CodexUsageIngest(unittest.TestCase):
         campaign["pairs"][0]["cold_or_warm"] = "warm"
         self.manifest = json.dumps(campaign).encode()
         self.refuse("cumulative thread totals", metadata={"cold_or_warm": "warm"})
+
+    def warm_fixture(self):
+        campaign = json.loads(self.manifest)
+        campaign["pairs"][0]["cold_or_warm"] = "warm"
+        self.manifest = json.dumps(campaign).encode()
+        identities = dict(cold_or_warm="warm", thread_id="fixture-thread", turn_id="target-turn", client_turn_id="client-42")
+
+        def native_total(input_tokens):
+            return {"method": "thread/tokenUsage/updated", "params": {"threadId": "fixture-thread", "turnId": "target-turn",
+                    "tokenUsage": {"total": {"inputTokens": input_tokens}, "last": {"inputTokens": input_tokens}}}}
+
+        done = {"method": "turn/completed", "params": {"threadId": "fixture-thread", "turn":
+                {"id": "target-turn", "clientTurnId": "client-42", "rootTurnId": "target-turn", "status": "completed"}}}
+        wire = [native_total(1400), native_total(1400), native_total(60), native_total(300), done, done]
+
+        def line(kind, **payload):
+            return {"timestamp": "2026-01-01T00:00:00.000Z", "type": kind, "payload": payload}
+
+        def counts(input_tokens, read, write, output):
+            return dict(input_tokens=input_tokens, cached_input_tokens=read, cache_write_input_tokens=write,
+                        output_tokens=output, reasoning_output_tokens=0, total_tokens=input_tokens + output)
+
+        def sample(response, usage, total, turn="target-turn"):
+            return line("token_usage_record", thread_id="fixture-thread", turn_id=turn, session_id="fixture-session",
+                        root_turn_id=turn, response_id=response, model="model-fixture", usage=usage,
+                        turn_token_usage=total, thread_token_usage=counts(1400, 900, 110, 30))
+
+        first = counts(100, 40, 20, 10)
+        compact = sample("compaction-response", counts(60, 10, 0, 0), counts(160, 50, 20, 10))
+        turn = {"turn_id": "target-turn", "client_turn_id": "client-42", "root_turn_id": "target-turn"}
+        rollout = [line("session_meta", id="fixture-thread"), sample("priming", counts(1200, 800, 95, 10),
+                   counts(1200, 800, 95, 10), turn="prior-turn"), line("event_msg", type="task_started", **turn),
+                   sample("first", first, first), compact,
+                   line("compacted", compaction_response_id="compaction-response", latest_token_usage_record=compact["payload"]),
+                   compact, sample("last", counts(40, 5, 5, 6), counts(200, 55, 25, 16)),
+                   line("event_msg", type="task_complete", last_agent_message=self.final, **turn)]
+        return identities, wire, rollout
+
+    def test_native_warm_rollout_uses_exact_turn_records_across_replay_and_compaction(self):
+        ids, wire, rollout = self.warm_fixture()
+        receipt, raw = self.encoded(wire), self.encoded(rollout)
+        imported = self.ingest(receipt=receipt, metadata=ids, rollout=raw)
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        row = json.loads(imported.stdout)
+        self.assertEqual((row["input_total"], row["input_uncached"], row["cache_read"], row["cache_write"], row["output"]),
+                         (200, 120, 55, 25, 16))
+        self.assertEqual(row["result_sha256"], sha256(self.result))
+        self.assertEqual(row["usage_source"], f"codex-rollout:sha256:{sha256(raw)}#lines=3-9;app-server:sha256:{sha256(receipt)}")
+
+    def test_warm_provenance_and_usage_fail_closed(self):
+        ids, wire, records = self.warm_fixture()
+        receipt, raw = self.encoded(wire), self.encoded(records)
+        self.refuse("exact rollout", receipt=receipt, rollout=raw, metadata={**ids, "rollout_sha256": "0" * 64})
+        self.refuse("exact Codex turn", receipt=self.encoded(wire[:-2]), rollout=raw, metadata=ids)
+        failed = json.loads(json.dumps(wire[-1]))
+        failed["params"]["turn"]["status"] = "failed"
+        self.refuse("Conflicting native", receipt=self.encoded([*wire, failed]), rollout=raw, metadata=ids)
+        self.refuse("exact Codex turn", receipt=receipt, rollout=raw, metadata={**ids, "thread_id": "other-thread"})
+        self.refuse("native final message", receipt=receipt, rollout=raw, metadata=ids, result=b"Other result")
+        self.refuse("Missing complete", receipt=receipt, rollout=self.encoded(records[:-1]), metadata=ids)
+        self.refuse("turn accumulator", receipt=receipt, rollout=self.encoded([*records[:3], *records[4:]]), metadata=ids)
+        self.refuse("outside the attested root turn", receipt=receipt, rollout=self.encoded([*records, records[7]]), metadata=ids)
+        wrong_model = {**records[7], "payload": {**records[7]["payload"], "model": "rerouted"}}
+        self.refuse("frozen model", receipt=receipt, rollout=self.encoded([*records[:7], wrong_model, records[-1]]), metadata=ids)
+        wrong_duplicate = {**records[6], "payload": {**records[6]["payload"], "session_id": "contradictory-session"}}
+        self.refuse("duplicate Codex response", receipt=receipt,
+                    rollout=self.encoded([*records[:6], wrong_duplicate, *records[7:]]), metadata=ids)
+        compacted = {**records[5], "payload": {**records[5]["payload"], "compaction_response_id": "unrecorded"}}
+        self.refuse("compaction lacks", receipt=receipt, rollout=self.encoded([*records[:5], compacted, *records[6:]]), metadata=ids)
 
     def test_metadata_and_artifacts_must_match_frozen_run(self):
         self.refuse("Campaign digest", manifest_digest="0" * 64)

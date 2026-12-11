@@ -68,9 +68,16 @@ class LocalHandoverAccess(unittest.TestCase):
         mcp.GEN = 2
         with tempfile.TemporaryDirectory() as temp, patch.dict(mcp.os.environ, {**ENV, "HOS_HANDOVER_ARTIFACT_ROOT": "/other"}, clear=True):
             root = Path(temp)
+            checkpoint = {"revision": REVISION, "evidence": [
+                {"id": "approval", "kind": "artifact"},
+                {"id": "native", "kind": "transcript"},
+                {"id": "memory", "kind": "memory"},
+            ]}
+            verified = {"plan": {"status": "verified"}, "evidence": {
+                "approval": {"status": "verified"}, "native": {"status": "verified"}, "memory": {"status": "missing"},
+            }}
             receipt = {"project": PROJECT, "owner": {"holder": HOLDER, "generation": 2, "state": "active"},
-                       "handover": {"project": PROJECT, "checkpoint": {"revision": REVISION, "evidence": [{"id": "approval"}]}},
-                       "verification": {"plan": {"status": "verified"}, "evidence": {"approval": {"status": "verified"}}}}
+                       "handover": {"project": PROJECT, "checkpoint": checkpoint}, "verification": verified}
             with patch.object(mcp, "native_handover_root", return_value=root) as native, \
                     patch.object(mcp, "git_value", return_value=REVISION), patch.object(mcp, "require_current") as fence, \
                     patch.object(mcp, "supervisor", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(receipt))) as supervisor:
@@ -90,4 +97,14 @@ class LocalHandoverAccess(unittest.TestCase):
                     bad = {**receipt, section: replacement}
                     supervisor.return_value.stdout = json.dumps(bad)
                     with self.subTest(section=section), self.assertRaisesRegex(RuntimeError, "could not be verified"):
+                        mcp.t_local_handover({"verify": True})
+                for evidence_id, status in (("approval", "conflicting"), ("native", "stale"), ("memory", None)):
+                    evidence = dict(verified["evidence"])
+                    if status is None:
+                        evidence.pop(evidence_id)
+                    else:
+                        evidence[evidence_id] = {"status": status}
+                    bad = {**receipt, "verification": {**verified, "evidence": evidence}}
+                    supervisor.return_value.stdout = json.dumps(bad)
+                    with self.subTest(evidence=evidence_id), self.assertRaisesRegex(RuntimeError, "could not be verified"):
                         mcp.t_local_handover({"verify": True})

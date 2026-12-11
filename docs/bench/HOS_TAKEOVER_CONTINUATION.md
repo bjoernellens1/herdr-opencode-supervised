@@ -251,3 +251,43 @@ to score the trial. Close the private terminal and core after the turn and verif
 that the HOS agent slot and managed gateway lease release normally. The
 installed gateway passed this gate on 2026-12-11. The guarded fixture and
 the measured result are in [Managed Q8 gateway takeover qualification](HOS_MANAGED_Q8_TAKEOVER.md).
+
+## Shared headless worker after gateway process loss
+
+Run the private operator recovery fixture with the actual installed Herdr and
+OpenCode executables.
+
+```bash
+python3 -B tests/fixtures/private_hos_headless_resume.py --gateway-restart \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+The OpenCode worker starts through `hos assign --share` in a private linked
+checkout. While its first request is in flight, it survives the native parent
+exit. The fixture then terminates its private `hos-gateway` process, observes
+the scripted upstream connection close, and uses `hos cancel` before restoring
+the endpoint so transport retries cannot replay the interrupted request. A new
+gateway process serves one explicit `hos steer` continuation. The fixture
+checks the same assignment, checkout, event log and native OpenCode session ID,
+one exact follow-up reply and one matching primary receipt on the replacement
+gateway. The worker's original PTY process exits and `hos steer` creates a new
+terminal for that assignment. The gateway has no in-flight request after
+continuation and the worker releases its worktree lease and registration.
+
+The provider and its accelerator owner are scripted. The native gateway
+process, Herdr core, HOS worker commands and OpenCode session storage are real.
+This verifies operator session continuation across gateway process loss. The
+existing approved handback fixture tests managed effects and report fencing.
+
+For a live continuation check, reuse the dedicated
+[Q4/MTP shared-owner recovery window](GUFO_MANAGED_Q4_SHARING.md) with one
+disposable `hos assign --share` worker. First complete a harmless marker turn
+and record its native session and checkout revision. For one subsequent request,
+require observed gateway passthrough before stopping only the benchmark's
+verified Gufo invocation. Retire that request and its shared registration
+through explicit operator cancellation while the backend is offline. Then
+restore the owner through the normal HOS path and use `hos steer` once on the
+same assignment. Require two different managed invocations, the same native
+session, one exact continuation receipt, no replay of the interrupted request,
+and normal profile and lease cleanup. A controlled stop measures native
+recovery separately from Gufo `device_lost` and authenticated cloud handback.

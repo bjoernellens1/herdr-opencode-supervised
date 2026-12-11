@@ -9,10 +9,12 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import socket
 import subprocess
@@ -52,7 +54,7 @@ class ScriptedGateway(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
-        if self.server.server_port != 18090 or self.path != "/v1/chat/completions" or not 1 <= length <= 128 * 1024:
+        if self.path != "/v1/chat/completions" or not 1 <= length <= 128 * 1024:
             return self.send_error(400)
         body = json.loads(self.rfile.read(length))
         model = body["model"]
@@ -94,6 +96,39 @@ class ScriptedGateway(BaseHTTPRequestHandler):
             pass
 
 
+def gateway_status():
+    with contextlib.closing(HTTPConnection("127.0.0.1", 18090, timeout=.5)) as client, contextlib.suppress(OSError):
+        client.request("GET", "/hos/status")
+        with client.getresponse() as response:
+            if response.status == 200:
+                return json.loads(response.read(4096))
+    return {}
+
+
+def start_gateway(stack, env):
+    gateway = subprocess.Popen([sys.executable, "-B", str(ROOT / "scripts/hos-gateway")], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def stop():
+        if gateway.poll() is None:
+            gateway.terminate()
+            try:
+                gateway.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                gateway.kill()
+                gateway.wait(timeout=3)
+
+    stack.callback(stop)
+
+    def ready():
+        fail_unless(gateway.poll() is None, "private HOS gateway exited unexpectedly")
+        status = gateway_status()
+        return status.get("held") is False and status.get("passthrough_active") == 0
+
+    wait_for(ready, "private HOS gateway did not become ready")
+    return gateway, stop
+
+
 def probe(args):
     if (args.outside_netns == os.readlink("/proc/self/ns/net")
             or {name for _, name in socket.if_nameindex()} != {"lo"}
@@ -101,7 +136,8 @@ def probe(args):
         raise RuntimeError("Private loopback and no accelerator devices are required")
     with tempfile.TemporaryDirectory(prefix="hos-headless-") as temporary, contextlib.ExitStack() as stack:
         root = Path(temporary)
-        for port in (18080, 18090):
+        ports = (18080,) if args.gateway_restart else (18080, 18090)
+        for port in ports:
             provider = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", port), ScriptedGateway))
             thread = threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": .02})
             thread.start()
@@ -119,8 +155,10 @@ def probe(args):
         shim = root / "bin"
         shim.mkdir()
         ctl = shim / "systemctl"
+        unexpected_ctl = root / "unexpected-systemctl"
         ctl.write_text('#!/bin/sh\n'
-                       '[ "$*" = "--user show -p ActiveState --value hos-gpu.service" ] || exit 99\n'
+                       '[ "$*" = "--user show -p ActiveState --value hos-gpu.service" ] '
+                       f'|| {{ touch {shlex.quote(str(unexpected_ctl))}; exit 99; }}\n'
                        'printf "active\\n"\n')
         ctl.chmod(0o700)
         env["PATH"] = str(shim) + ":" + env["PATH"]
@@ -128,6 +166,8 @@ def probe(args):
         runtime.mkdir(mode=0o700)
         fake_owner = stack.enter_context((runtime / "gpu.lock").open("w"))
         fcntl.flock(fake_owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.gateway_restart:
+            gateway, stop_gateway = start_gateway(stack, env)
 
         config = json.loads((ROOT / "config/opencode.json").read_bytes())
         config["small_model"] = "hos-gpu/headless-title"
@@ -193,12 +233,34 @@ def probe(args):
         fail_unless(native("get", parent, "--json")["state"] == "finished" and after["state"] == "live"
                     and (worker["address"], worker["pid"]) == (after["address"], after["pid"]),
                     "original headless terminal did not survive native parent loss")
+        if args.gateway_restart:
+            status = gateway_status()
+            fail_unless(status.get("held") is False and status.get("passthrough_active") == 1,
+                        "the private gateway did not have the original shared request in flight")
+            stop_gateway()
+            fail_unless(gateway.poll() is not None and not gateway_status() and provider.initial_disconnected.wait(4),
+                        "gateway process loss did not disconnect the original upstream request")
+        # Retire the existing worker before restoring the route. OpenCode can
+        # otherwise retry the interrupted call when the replacement starts.
         hos("cancel", NAME)
         stopped = record()
-        fail_unless((stopped["state"], stopped["session"]) == ("cancelled", session)
+        allowed_states = {"cancelled", "failed"} if args.gateway_restart else {"cancelled"}
+        fail_unless(stopped["state"] in allowed_states and stopped["session"] == session
                     and native("get", NAME, "--json")["state"] == "finished"
                     and provider.initial_disconnected.wait(4) and not list(runtime.glob("shared-*.json")),
-                    "operator cancel did not stop the original request and preserve its session")
+                    "operator cancel did not retire the original worker and preserve its session")
+        recovery = {"cancelled_in_flight": True}
+        if args.gateway_restart:
+            old_events = [json.loads(line) for line in Path(stopped["log"]).read_text().splitlines() if line.startswith("{")]
+            fail_unless(not any(event["type"] == "step_finish" and event["part"].get("reason") == "stop" for event in old_events),
+                        "the interrupted native turn unexpectedly completed")
+            metrics = Path(env["HOME"]) / ".local/state/hos/metrics.jsonl"
+            metric_offset = metrics.stat().st_size if metrics.exists() else 0
+            initial_titles = len(provider.titles)
+            replacement, _ = start_gateway(stack, env)
+            fail_unless(gateway.pid != replacement.pid, "gateway recovery did not start a new process")
+            recovery = {"gateway_process_restarted": True, "initial_model_turn_interrupted": True,
+                        "operator_retired_interrupted_worker": True}
         hos("steer", NAME, FOLLOWUP)
 
         def completed():
@@ -214,16 +276,30 @@ def probe(args):
         events = [json.loads(line) for line in Path(done["log"]).read_text().splitlines() if line.startswith("{")]
         answers = [event for event in events if event["type"] == "text" and event["part"].get("text") == ANSWER]
         fail_unless(done["session"] == sid == session and done["steers"] == 1 and len(users) == 2
+                    and all(done[key] == stopped[key] for key in ("name", "worktree", "created", "log"))
                     and all(text.endswith(marker) for text, marker in zip(users, (FIRST, FOLLOWUP)))
                     and provider.primary == [("initial", sid), ("continuation", sid)]
                     and provider.titles in ([], [sid]) and len(answers) == 1 and answers[0]["sessionID"] == sid
                     and snapshot["info"]["outcome"] == "succeeded" and resumed["address"] != worker["address"]
                     and resumed["cwd"] == str(checkout), "expected one exact continuation in the original session")
-        fail_unless(not list(runtime.glob("shared-*.json")), "private shared registration leaked")
+        fail_unless(not list(runtime.glob("shared-*.json")) and not unexpected_ctl.exists(),
+                    "private shared registration or unexpected service command")
         worktree_lock = "wt-" + hashlib.sha1(os.fsencode(checkout)).hexdigest()[:16] + ".lock"
         with (runtime / worktree_lock).open("r+") as lease:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return {"verified": True, "parent_loss": True, "cancelled_in_flight": True, "persisted_session_reused": True,
+        if args.gateway_restart:
+            receipts = [json.loads(line) for line in metrics.read_bytes()[metric_offset:].splitlines()]
+            session_digest = hashlib.sha256(sid.encode()).hexdigest()
+            status = gateway_status()
+            fail_unless(len(receipts) == 1 + len(provider.titles) - initial_titles
+                        and all((row.get("status"), row.get("backend"), row.get("source"),
+                                 row.get("reported_opencode_session_sha256")) == (200, "gpu", "agent", session_digest)
+                                for row in receipts)
+                        and status.get("held") is False and status.get("passthrough_active") == 0,
+                        "replacement gateway did not record one successful receipt for the original session")
+            recovery["replacement_gateway_receipts"] = len(receipts)
+        return {"verified": True, "parent_loss": True, **recovery, "persisted_session_reused": True,
+                "same_assignment_and_worktree": True,
                 "native_user_turns": len(users), "primary_requests": len(provider.primary), "exact_followup_receipts": len(answers),
                 "private_worktree_and_shared_registration_released": True,
                 "provider": "scripted CPU", "scope": "explicit operator CLI, independent of managed handback"}
@@ -233,6 +309,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True)
     parser.add_argument("--opencode", required=True)
+    parser.add_argument("--gateway-restart", action="store_true", help="interrupt an in-flight turn by replacing the private HOS gateway")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not all(Path(exe).is_absolute() for exe in (args.hc, args.opencode)):
@@ -244,6 +321,8 @@ def main(argv=None):
                    "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run/user",
                    "--", sys.executable, str(Path(__file__).resolve()), "--hc", args.hc, "--opencode", args.opencode,
                    "--outside-netns", os.readlink("/proc/self/ns/net")]
+        if args.gateway_restart:
+            command.append("--gateway-restart")
         return subprocess.run(command, timeout=60, check=False).returncode
     print(json.dumps(probe(args), indent=2))
     return 0

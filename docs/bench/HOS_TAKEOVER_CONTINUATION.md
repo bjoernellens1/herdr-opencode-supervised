@@ -245,5 +245,6 @@ verified MCP call and acceptance marker in the new native OpenCode session,
 and fencing of generation 1. Check that the deferred task stayed untouched.
 Keep transcript and artifact material private and record only the evidence needed
 to score the trial. Close the private terminal and core after the turn and verify
-that the HOS agent slot and managed gateway lease release normally. The real
-Q8 continuation gate stays open until those checks pass on the host.
+that the HOS agent slot and managed gateway lease release normally. The
+installed gateway passed this gate on 2026-12-11. The guarded fixture and
+the measured result are in [Managed Q8 gateway takeover qualification](HOS_MANAGED_Q8_TAKEOVER.md).

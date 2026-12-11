@@ -128,3 +128,44 @@ native TTFT differences when Gufo provides TTFT. Native peer attribution and
 capacity or eviction under controlled memory pressure still need separate
 qualification. Keep SSD off in this pair and size persistent SSD separately from
 post-restart reuse and footprint evidence. [Gufo rendered-token API](https://gufo.blog/docs/0.41.0/server#endpoints)
+
+### Resident cache capacity comparison
+
+Use `--pressure` during pair preparation to select 29 counted requests per
+arm. The fixture primes the target catalog, displaces the active slot with an
+unrelated short request and confirms an actual RAM restore. It then admits 24
+roughly 3,000-token catalogs that differ near the start of the system prefix.
+After another unrelated request displaces the active slot, it replays the
+identical target bytes. SSD caching remains off. The paired manifest freezes
+all request hashes for both arms.
+
+```bash
+umask 077
+campaign="$HOME/.local/state/hos/benchmarks/q4-q8-agent-6c963df"
+pair="$HOME/.local/state/hos/benchmarks/q8-mtp-prefix-pressure-001"
+python3 docs/bench/gufo-prefix-budget.py prepare --campaign "$campaign" \
+  --root "$pair" --run-id q8-mtp-prefix-pressure-001 --speculative mtp --pressure
+hos experiment --exclusive -- python3 docs/bench/gufo-prefix-budget.py run-arm \
+  --root "$pair" --arm fixed
+hos experiment --exclusive -- python3 docs/bench/gufo-prefix-budget.py run-arm \
+  --root "$pair" --arm dynamic
+python3 docs/bench/gufo-prefix-budget.py compare --root "$pair" > "$pair/comparison.json"
+```
+
+A capacity difference requires cold fills and warm RAM controls in both arms,
+verified native RAM budgets, fixed-arm byte evictions that freed memory during
+the fill window, and near-cold target reprocessing only in the fixed arm.
+Warm controls and the dynamic replay must restore at least 95% of the target
+prompt from RAM. A record-limit event or missing differentiating evidence makes
+the result inconclusive. The runner retains measured reuse, timings and
+capacity events in either case. It adds no external CPU memory load and stops
+starting requests if available memory falls within 8 GiB of the hard floor.
+This comparison measures resident cache capacity. Gufo's response to external
+memory pressure near the reserve boundary is a separate measurement.
+
+On 2026-12-11 both Q8/MTP arms completed all 29 requests. The fixed arm
+reported 34 byte-limit evictions, freeing 1,458,370 unique bytes in the fill
+window. The final target retained 2,984 of 2,991 prompt tokens on fixed and
+2,991 on dynamic, so the capacity comparison was inconclusive. Minimum
+available RAM was 53.58 GiB on fixed and 50.11 GiB on dynamic. This load
+showed no meaningful target reuse loss on the 8 GiB fixed profile.

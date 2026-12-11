@@ -102,3 +102,7 @@ times were 41.37 s and 32.92 s, with both slots observed processing and
 54.80 GiB minimum available RAM. Both managed services unloaded. This is one
 matched concurrent observation. Repeatability and larger vision profiles
 still require qualification.
+
+At 512K with one slot, the native Q8/MTP arm passed two rounds of five
+requests with all 28 exact facts. It took 37.36 s and kept at least 55.82 GiB
+available. The two-slot 512K admission result remains separate.

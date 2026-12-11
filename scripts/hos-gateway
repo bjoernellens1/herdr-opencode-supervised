@@ -74,14 +74,14 @@ class Lane:
         expected = self.observer_model()
         if model_id != expected:
             raise ValueError("observer must use the configured local model")
-        if (self.hos.CONFIG / "context-observer.paused").exists() or self.preempt_flag().exists():
+        if (self.hos.CONFIG / "context-observer.paused").exists() or self.hos.preempt_requested(self.backend):
             raise Unavailable("background memory observer paused", retry=60)
         try:
             self.hos.acquire(stack, ["agent-npu"])
         except self.hos.Busy as exc:
             raise Unavailable("NPU agent slot occupied; defer memory observation", retry=60) from exc
         with self.mutex:
-            if self.active or self.preempt_flag().exists():
+            if self.active or self.hos.preempt_requested(self.backend):
                 raise Unavailable("NPU busy; defer memory observation", retry=60)
 
     def owner_running(self):
@@ -103,7 +103,7 @@ class Lane:
         want = self.profile_for(model_id)
         with self.mutex:
             # Refuse even a warm-model request once an experiment is draining this lane (passthrough included).
-            if self.preempt_flag().exists():
+            if self.hos.preempt_requested(self.backend):
                 raise Unavailable("accelerator reserved for an experiment")
             if self.held and want != self.profile:
                 if self.active:
@@ -119,7 +119,7 @@ class Lane:
 
     def _acquire(self, profile):
         hos = self.hos
-        if self.preempt_flag().exists():
+        if self.hos.preempt_requested(self.backend):
             raise Unavailable("accelerator reserved for an experiment")
         stack = contextlib.ExitStack()
         try:
@@ -170,7 +170,7 @@ class Lane:
         with self.mutex:
             if not self.held or self.active:
                 return False
-            if self.preempt_flag().exists() or self.clock() - self.last >= self.ttl:
+            if self.hos.preempt_requested(self.backend) or self.clock() - self.last >= self.ttl:
                 self._release()
                 return True
         return False

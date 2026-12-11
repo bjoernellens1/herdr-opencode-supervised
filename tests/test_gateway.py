@@ -294,6 +294,16 @@ class PassthroughTests(Base):
         self.assertFalse(lane.held)
         self.assertNotIn(("ctl", "start", "hos-gpu.service"), self.events)  # an unverified owner never triggers a start
 
+    def test_stale_preempt_flag_of_dead_owner_does_not_block_the_gateway(self):
+        import subprocess
+        proc = subprocess.Popen(["true"]); proc.wait()
+        lane = self.lane()
+        self._owner_up()
+        lane.preempt_flag().write_text(str(proc.pid))
+        lane.begin(None)  # dead owner: flag ignored, request served
+        lane.end()
+        self.assertFalse(lane.preempt_flag().exists())
+
     def test_preempt_flag_refuses_passthrough_too(self):
         import contextlib
         lane = self.lane()

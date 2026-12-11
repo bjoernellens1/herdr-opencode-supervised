@@ -5,12 +5,15 @@ import argparse
 import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import types
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 loader = importlib.machinery.SourceFileLoader("hos_share", str(Path(__file__).resolve().parents[1] / "scripts/hos"))
@@ -232,9 +235,57 @@ class SharedRegistry(ShareBase):
         stop.assert_called_once_with("gpu")
 
 class ExperimentDrain(ShareBase):
-    def test_drain_fails_fast_without_gateway(self):
+    def test_unreachable_gateway_with_registered_shared_workers_refuses(self):
+        self._live("w1")
+        with patch.object(hos, "gateway_passthrough", return_value=None), patch.object(hos.time, "sleep") as sl:
+            with self.assertRaisesRegex(RuntimeError, r"gateway unreachable and shared workers still registered.*w1"):
+                hos.wait_passthrough_drain("gpu", 300)
+        sl.assert_not_called()  # fail closed at once, no waiting out the deadline
+
+    def test_unreachable_gateway_without_shared_workers_proceeds(self):
         with patch.object(hos, "gateway_passthrough", return_value=None):
-            hos.wait_passthrough_drain("gpu", 300)  # unreachable gateway: nothing to drain, no stall
+            hos.wait_passthrough_drain("gpu", 300)
+
+    def test_reachable_gateway_with_zero_active_proceeds(self):
+        self._live("w1")
+        with patch.object(hos, "gateway_passthrough", return_value=0):
+            hos.wait_passthrough_drain("gpu", 300)
+
+    def test_experiment_refuses_and_cleans_flags_when_state_unknown(self):
+        self._live("w1")
+        with patch.object(hos, "gateway_passthrough", return_value=None), \
+             patch.object(hos, "stop") as stop, patch.object(hos, "run_child") as run:
+            with self.assertRaisesRegex(RuntimeError, "refusing to unload"):
+                hos.experiment(argparse.Namespace(command=["--", "true"], allow_npu=False, exclusive=False))
+        stop.assert_not_called(); run.assert_not_called()
+        self.assertEqual(list(hos.STATE.glob("preempt-*")), [])
+
+    def test_gateway_passthrough_returns_none_on_error_and_zero_when_idle(self):
+        with patch.object(hos.urllib.request, "build_opener", side_effect=OSError("down")):
+            self.assertIsNone(hos.gateway_passthrough("gpu"))
+        opener = unittest.mock.MagicMock()
+        opener.open.return_value.__enter__.return_value = io.StringIO('{"active": 0}')
+        with patch.object(hos.urllib.request, "build_opener", return_value=opener):
+            self.assertEqual(hos.gateway_passthrough("gpu"), 0)
+
+class PreemptFlag(ShareBase):
+    def test_flag_owned_by_live_process_is_requested(self):
+        hos.STATE.mkdir(parents=True, exist_ok=True)
+        hos.preempt_flag("gpu").write_text(str(os.getpid()))
+        self.assertTrue(hos.preempt_requested("gpu"))
+
+    def test_flag_of_dead_owner_is_ignored_and_removed(self):
+        hos.STATE.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.Popen(["true"]); proc.wait()
+        hos.preempt_flag("gpu").write_text(str(proc.pid))
+        self.assertFalse(hos.preempt_requested("gpu"))
+        self.assertFalse(hos.preempt_flag("gpu").exists())
+
+    def test_empty_flag_is_live_and_missing_flag_is_not(self):
+        hos.STATE.mkdir(parents=True, exist_ok=True)
+        self.assertFalse(hos.preempt_requested("gpu"))
+        hos.preempt_flag("gpu").touch()
+        self.assertTrue(hos.preempt_requested("gpu"))
 
     def test_drain_raises_when_requests_stay_active(self):
         with patch.object(hos, "gateway_passthrough", return_value=2):

@@ -825,8 +825,8 @@ def lane_state(backend, timeout=1.0):
         return "idle"
 
 def gateway_passthrough(backend, timeout=1.0):
-    """In-flight passthrough requests on this lane per the gateway; None when it cannot be reached
-    (no gateway, no passthrough traffic to drain)."""
+    """In-flight passthrough requests on this lane per the gateway (0 means reachable and idle); None when it
+    cannot be reached or answers garbage. None is "unknown", never zero: callers decide whether that is safe."""
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(f"http://127.0.0.1:{GATEWAY_PORTS[backend]}/hos/status", timeout=timeout) as res:
@@ -834,13 +834,43 @@ def gateway_passthrough(backend, timeout=1.0):
     except (OSError, ValueError):
         return None
 
+def preempt_flag(backend):
+    return STATE / f"preempt-{backend}"
+
+def preempt_requested(backend):
+    """True while a live `hos experiment` holds the preempt flag. The flag stores its owner pid; a flag whose
+    owner is gone (killed experiment) is stale: removed and ignored. An empty flag counts as live."""
+    path = preempt_flag(backend)
+    try:
+        owner = path.read_text().strip()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if owner.isdigit():
+        try:
+            os.kill(int(owner), 0)
+        except ProcessLookupError:
+            path.unlink(missing_ok=True)
+            return False
+        except PermissionError:
+            pass
+    return True
+
 def wait_passthrough_drain(backend, timeout):
     """Block until no shared request is in flight on this lane, so an experiment never unloads a model
     under a running shared worker. Raises RuntimeError when the deadline passes with requests active."""
     deadline = time.monotonic() + timeout
     while True:
         count = gateway_passthrough(backend)
-        if not count:
+        if count is None:
+            # Unknown is not idle: with shared workers registered, their requests may still be running.
+            names = shared_names(backend)
+            if names:
+                raise RuntimeError(f"experiment: gateway unreachable and shared workers still registered on {backend} "
+                                   f"({', '.join(names)}); their request state cannot be established, refusing to unload")
+            return  # no shared activity possible: nothing to drain
+        if count == 0:
             return
         if time.monotonic() >= deadline:
             raise RuntimeError(f"experiment: shared requests still active after {int(timeout)}s; refusing to unload")
@@ -1073,7 +1103,7 @@ def experiment(args):
         wanted = ["gpu"] + (["npu"] if exclusive else [])
         STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
         for backend in wanted:
-            (STATE / f"preempt-{backend}").touch()
+            preempt_flag(backend).write_text(str(os.getpid()))
         try:
             # Admission prevents new workers from jumping ahead of a waiting experiment.
             with contextlib.ExitStack() as admission:
@@ -1090,7 +1120,7 @@ def experiment(args):
                     stop("npu")
         finally:
             for backend in wanted:
-                (STATE / f"preempt-{backend}").unlink(missing_ok=True)
+                preempt_flag(backend).unlink(missing_ok=True)
         print("Experiment lease active; managed GPU inference stopped" +
               ("; NPU reserved." if exclusive else "; NPU workers stay available."), file=sys.stderr, flush=True)
         return run_child(command, fds=gpu_fds+npu_fds)

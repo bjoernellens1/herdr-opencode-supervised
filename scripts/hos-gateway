@@ -6,12 +6,14 @@ servers. An idle chat then holds no accelerator: the first request takes the lea
 is unloaded `HOS_WARM_TTL` seconds after the last request, and an `hos experiment` reservation
 reclaims the accelerator as soon as nothing is running. Busy accelerators answer 503 + Retry-After."""
 import contextlib
+import hashlib
 import http.client
 import importlib.machinery
 import importlib.util
 import json
 import math
 import os
+import re
 import select
 import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 OBSERVER_PREFIX = "/observer"
 GPU_AGENT_MAX_REQUEST_BYTES = 8 << 20  # Gufo 0.41.0 --max-request-bytes default
 GATEWAY_PORTS = {"gpu": 18090, "npu": 18091}  # model servers stay on hos.PORTS (18080 / 18081)
+OPENCODE_SESSION_HEADERS = ("x-opencode-session", "x-opencode-session-id", "x-session-affinity", "x-session-id")
 
 def load_hos():
     loader = importlib.machinery.SourceFileLoader("hos_core", str(HERE / "hos"))
@@ -266,6 +269,18 @@ def extract_request(data):
     budget = body.get("reasoning_budget_tokens", thinking.get("budget_tokens"))
     scalar = lambda v: v if isinstance(v, (str, int, float)) and not isinstance(v, bool) else None
     return {"req_reasoning_effort": scalar(effort), "req_output_limit": scalar(limit), "req_reasoning_budget": scalar(budget)}
+
+
+def reported_opencode_session_sha256(headers):
+    """Join diagnostics with a caller-reported session without persisting its raw ID."""
+    values = [headers.get_all(name, []) for name in OPENCODE_SESSION_HEADERS]
+    if any(len(entries) != 1 for entries in values):
+        return None
+    session = values[0][0]
+    if not re.fullmatch(r"ses_[0-9A-Za-z]{12,64}", session) or any(entries[0] != session for entries in values[1:]):
+        return None
+    return hashlib.sha256(session.encode("ascii")).hexdigest()
+
 
 def record_metric(hos, backend, seconds, status, usage, request=None, source="agent"):
     row = {"t": time.time(), "backend": backend, "source": source, "seconds": round(seconds, 3), "status": status,
@@ -694,8 +709,13 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             conn.close()
             if data:
+                request = extract_request(data)
+                if source == "agent" and lane.backend == "gpu" and route == "/v1/chat/completions":
+                    reported_session = reported_opencode_session_sha256(self.headers)
+                    if reported_session is not None:
+                        request["reported_opencode_session_sha256"] = reported_session
                 record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status,
-                              extract_usage(bytes(tail), strict=(source == "observer")), extract_request(data), source)
+                              extract_usage(bytes(tail), strict=(source == "observer")), request, source)
         except _WatchdogAborted as exc:
             self._watchdog_abort(exc.phase, headers_sent, streaming)
         except (OSError, http.client.HTTPException):

@@ -85,6 +85,31 @@ unloaded and the original Q4/MTP profile was restored. The client addresses
 identify the requests at the gateway. Gufo receives the gateway connection.
 Per-client isolation and attribution upstream remain separate checks.
 
+### Gateway session attribution
+
+Private loopback capture on OpenCode 2.5.1 found four headers that held the
+exact native session ID on every turn, including resumed turns in two sessions
+using the same checkout and profile. The GPU Chat Completions gateway records
+`reported_opencode_session_sha256` when `x-opencode-session`,
+`x-opencode-session-id`, `x-session-affinity`, and `x-session-id` each occur
+once and agree on a bounded native ID. The digest is SHA-256 of the session
+ID's ASCII bytes. It can be joined to the known session ID locally without
+writing the raw ID to gateway metrics.
+
+The field is caller-reported diagnostic data. A loopback client can supply
+these headers. HOS leaves the field absent when any header is missing,
+duplicate, malformed, or conflicting. Cache measurements remain independent
+of attribution. A reported zero remains zero, and an absent cache counter
+remains absent. The digest serves only to join diagnostic records.
+
+An isolated CPU fixture verifies per-turn attribution and measured-zero,
+missing-counter, and conflicting-header cases with installed OpenCode and a
+scripted provider.
+
+```bash
+python3 -B tests/fixtures/private_opencode_session_wire.py --opencode /absolute/path/to/real/opencode
+```
+
 ## Fixed RAM cap versus dynamic reserve
 
 Start with one pair at 256K, one text-only Q8 slot, SSD caching disabled, and

@@ -245,6 +245,31 @@ The existing manual commands still support legacy handbacks. Once managed handba
 the approved claim or abort closes it. This workflow requires explicit operator approval and
 does not start or resume a cloud agent.
 
+### Escalation after a proactive local-first bootstrap
+
+For a verified proactive bootstrap, stage with `--cloud-holder` instead of `--recovery-signal`.
+Only `local-first` permits this route. Review and approve the current local generation and
+checkpoint, and select the exact Claude or Codex holder that should receive ownership.
+
+```bash
+HOS_SUPERVISOR_POLICY=local-first scripts/hos-supervisor --project my-project handback-stage \
+  --attempt "$activation_id" --holder local-supervisor --generation 1 \
+  --checkpoint-sequence 4 --cloud-holder claude:review --pending preserve --approve
+
+HOS_SUPERVISOR_POLICY=local-first scripts/hos-supervisor --project my-project handback-claim \
+  --attempt "$activation_id" --holder claude:review --generation 1 \
+  --checkpoint-sequence 4 --approve
+```
+
+Staging persists the selected target and fences both holders while pending. Reconcile any
+reserved or uncertain managed action before staging. Claim requires a separate approval from
+the exact staged holder and rechecks the approved checkpoint before granting the next
+generation. This route does not use or create quota signals. `local-only` refuses both
+staging and cloud claim, and the original local holder may still explicitly abort an already
+staged transition. An abort restores local ownership at a new generation. `hos_rebind`
+requires the original native activation, its pinned checkout and revision, and an unbroken
+sequence of approved aborts for that same bootstrap. Earlier action approvals remain fenced.
+
 ## Managed action reservations (F7)
 
 The action ledger provides a transaction boundary for external effects such as spawning or

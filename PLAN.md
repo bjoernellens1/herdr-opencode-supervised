@@ -262,7 +262,7 @@ needs: [recovery, memory]
 files: [scripts/hos-supervisor, scripts/hos-activate, scripts/hos-mcp, config/**, docs/SUPERVISION.md]
 - [~] Add explicit cloud-only, auto-failover, local-first and local-only policies with enforced authority boundaries {#local-first-policy}
   by: cloud-vision
-  tech: The effective mode gates ownership, quota activation and approved handback. Operator-approved local bootstrap reserves a generation and exact checkout without a cloud quota signal. CPU fixtures cover admission, readiness, rollback, replay and policy changes. Live bootstrap and approved cloud escalation from a proactively started local owner remain open.
+  tech: The effective mode gates ownership, quota activation and approved handback. Operator-approved local bootstrap reserves a generation and checkout. Local-first can then stage approved escalation to an explicit cloud holder, while local-only refuses it. CPU tests cover authority, pending actions and audited abort rebind. Live native transitions remain open.
 - [ ] Compare matched cloud-first/local-first HOS work; escalate difficult decisions without abandoning local continuity {#local-first-eval}
 
 ## Optional protocol and semantic retrieval experiments (P2) {#optional-runtime}

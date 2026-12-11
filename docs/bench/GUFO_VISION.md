@@ -28,6 +28,50 @@ python3 docs/bench/gufo-vision.py --live --invocation ACTUAL_INVOCATION_ID \
   --context 262144 --slots 1 --speculative dflash2 --rounds 2 > /private/path/vision-q8-dflash2.json
 ```
 
-Match 256K one-slot MTP and DFlash2 using the same seeds, two image orders, reasoning effort `high`, temperature 1.0, top-p 0.95 and top-k 20. Use `--context 524288 --slots 2` only after admission approves that profile. The last two-slot text-only attempt failed closed at admission, and this fixture does not relax that check. The runner records status, wall time, reported request token counts, per-fact results and sampled minimum host memory. The wall time includes prefill and generation. It does not report TTFT. Require every fact and control to pass and the sampled HOS memory floor to hold. Record the private runtime and hardware measurements used for any performance decision. [Earlier admission evidence](../VALIDATION.md)
+Match 256K one-slot MTP and DFlash2 using the same seeds, two image orders, reasoning effort `high`, temperature 1.0, top-p 0.95 and top-k 20. Use `--context 524288 --slots 2` only after admission approves the vision profile. That profile failed admission at the measured host headroom. The text-only profile passed its separate queue test. The runner records status, wall time, reported request token counts, per-fact results and sampled minimum host memory. The wall time includes prefill and generation. Require every fact and control to pass and the sampled HOS memory floor to hold. Record the private runtime and hardware measurements used for any performance decision. [Earlier admission evidence](../VALIDATION.md)
 
-Live representative acceptance, sustained mixed loads, projector overhead and the 512K two-slot gate remain separate from the CPU fixture. Vision stays opt-in until those deployment checks are satisfied.
+### Sustained 256K session
+
+`--sustained` runs three consecutive image and text pairs without resetting
+conversation history. It submits a dashboard and plot together, then a
+standalone screenshot, then a routing diagram. After each it sends a text-only
+follow-up that depends on prior facts. The final follow-up combines the routing
+hop with a dashboard status from an earlier pair. Across six turns the checks
+require 14 exact facts, with strict JSON keys and types. The first failing turn
+ends the run. The same candidate invocation must stay active and all samples
+must meet the existing HOS memory floor. Memory is sampled before each turn,
+every 250 ms, and at the end. Use the same one-slot 256K profile for each arm.
+
+```bash
+# Run inside the approved existing managed service owner's reserved command.
+invocation=$(systemctl --user show --value --property=InvocationID hos-gpu.service)
+python3 docs/bench/gufo-vision.py --live --invocation "$invocation" --context 262144 \
+  --slots 1 --speculative mtp --sustained > /private/path/vision-q8-mtp-sustained.json
+python3 docs/bench/gufo-vision.py --live --invocation "$invocation" --context 262144 \
+  --slots 1 --speculative mtp --sustained --opencode /absolute/path/to/real/opencode \
+  > /private/path/vision-q8-mtp-opencode-sustained.json
+```
+
+Run the DFlash2 arm under its own already-admitted service invocation, with
+`--speculative dflash2` and distinct output files. The OpenCode trial uses a
+private standalone session, the same sampled fixture, pinned file attachments,
+and a tool-denied loopback-only provider configuration. It scores completed
+visible text and checks the session ID on every turn. It reports client token
+counts when available and leaves HTTP status empty. Both arms request a JSON
+object from Gufo and score the same exact output contract. OpenCode streams its
+responses. Compare each transport between speculations using its own timing.
+
+This qualification measures a bounded warm session and reports elapsed time and
+observed memory. Projector overhead, concurrent sustained sessions and the 512K
+two-slot vision gate need their own measurements. Vision stays opt-in until the
+deployment checks are satisfied.
+
+On 2026-12-11, both native 256K one-slot arms scored 14/14 facts over all six
+turns. MTP took 28.11 s and reached 60.13 GiB minimum available RAM. DFlash2
+took 25.24 s and reached 57.95 GiB. Each arm ran once with a 16 GiB floor.
+OpenCode on MTP initially failed the exact JSON check. With the Gufo JSON
+constraint enabled, it passed the first two turns and hit the 2,048-token
+generation limit on the screenshot turn. A private follow-up held the completion
+limit at 2,048 and added a 1,024-token reasoning cap. Gufo recorded exactly
+three requests ending in `stop`. The first pair scored 5/5, and the screenshot
+scored 3/4, missing the active-count fact. The live harness gate remains open.

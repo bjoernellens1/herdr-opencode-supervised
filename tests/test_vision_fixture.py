@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace
 import unittest
@@ -126,3 +127,63 @@ class VisionFixture(unittest.TestCase):
         with patch.object(bench, "post") as no_request, self.assertRaises(RuntimeError):
             bench.run(hos, args, bench.load_images(), 16)
         no_request.assert_not_called()
+
+    def test_sustained_pairs_keep_exact_history_and_stop_after_failed_turn(self):
+        args = SimpleNamespace(sustained=True, slots=1, context=262144, speculative="mtp", invocation="a" * 32)
+        hos = SimpleNamespace(mem_available_gib=lambda: 32, gufo_service_epoch=lambda: ("active", args.invocation))
+        images = bench.load_images()
+        cases = bench.CASES | bench.FOLLOWUPS
+        posted = []
+
+        def fake_post(payload):
+            posted.append(payload)
+            content = payload["messages"][-1]["content"]
+            text = content if isinstance(content, str) else content[0]["text"]
+            case = next(case for case in cases.values() if text.startswith(case[1]))
+            return 200, {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(case[2])}}]}
+
+        with patch.object(bench, "post", side_effect=fake_post):
+            result = bench.run(hos, args, images, 16)
+        self.assertTrue(result["passed"])
+        self.assertEqual([row["case"] for row in result["results"]], [name for pair in bench.SUSTAINED_PAIRS for name in pair])
+        self.assertEqual([row["new_images"] for row in result["results"]], [2, 0, 1, 0, 1, 0])
+        self.assertEqual([row["history_messages"] for row in result["results"]], [0, 2, 4, 6, 8, 10])
+        self.assertEqual(sum(row["earned"] for row in result["results"]), 14)
+        self.assertTrue(all(len(json.dumps(payload).encode()) <= 256 << 10 for payload in posted))
+        for previous, current in zip(posted, posted[1:]):
+            self.assertEqual(previous["messages"], current["messages"][:-2])
+            self.assertEqual(current["messages"][-2]["role"], "assistant")
+        with patch.object(bench, "post", return_value=(200, {"choices": []})) as reject:
+            self.assertFalse(bench.run(hos, args, images, 16)["passed"])
+            reject.assert_called_once()
+        hos.mem_available_gib = lambda: 15
+        with patch.object(bench, "post") as no_request, self.assertRaises(RuntimeError):
+            bench.run(hos, args, images, 16)
+        no_request.assert_not_called()
+
+    def test_opencode_receipt_requires_same_session_and_single_text_step(self):
+        session = "ses_private"
+        events = [{"type": "step_start", "sessionID": session, "part": {}},
+                  {"type": "text", "sessionID": session, "part": {"text": '{"queued":3,"met_target":true}'}},
+                  {"type": "step_finish", "sessionID": session, "part": {"reason": "stop", "tokens": {"input": 40, "output": 6}}}]
+        packet = lambda rows: "\n".join(json.dumps(row) for row in rows).encode()
+        observed, answer = bench.opencode_receipt(packet(events), session)
+        self.assertEqual(observed, session)
+        self.assertEqual(bench.score_response("mixed_followup", answer)["earned"], 2)
+        with self.assertRaises(ValueError):
+            bench.opencode_receipt(packet(events), "another_session")
+        with self.assertRaises(ValueError):
+            bench.opencode_receipt(packet([events[0], {**events[1], "type": "tool_use"}, events[2]]), session)
+
+    def test_opencode_uses_native_json_constraint_with_pinned_attachments(self):
+        payload = bench.request("mixed", bench.load_images(), 0)
+        with TemporaryDirectory() as temporary, patch.object(bench.subprocess, "run") as execute:
+            execute.return_value.returncode = 1
+            native = bench.OpenCodeSession(Path("/opencode-fixture"), Path(temporary), 18080)
+            self.assertEqual(native.reply(payload), (None, None))
+            command, = execute.call_args.args
+            config = json.loads(execute.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+            model = config["providers"]["hos-gpu"]["models"]["worker"]
+            self.assertEqual(model["body"]["response_format"], payload["response_format"])
+            self.assertEqual(model["body"]["seed"], payload["seed"])
+            self.assertEqual(command.count("--file"), 2)

@@ -4,8 +4,10 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import multiprocessing
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
@@ -263,6 +265,97 @@ class Listing(Base):
             hos.logs(argparse.Namespace(name="nope", follow=False, raw=False))
 
 class CancelSteer(Base):
+    def test_killed_holder_keeps_orphaned_child_lease_and_resumes_after_exit(self):
+        executable = self.root / "private-opencode"
+        executable.write_text(f"#!{sys.executable}\n" + """import json, sys, time
+from pathlib import Path
+
+if sys.argv[1:] == ["--version"]:
+    print("2.5.1")
+    sys.exit(0)
+
+session = "ses_private_crash"
+partial = Path("partial.txt")
+args = sys.argv[1:]
+if "--session" in args:
+    if args[args.index("--session") + 1] != session or partial.read_text() != "partial edit":
+        sys.exit(2)
+    if "finish the existing edit" not in args[-1] or "do the thing" in args[-1]:
+        sys.exit(3)
+    event = "resumed exact session"
+else:
+    with partial.open("x") as stream:
+        stream.write("partial edit")
+    event = "initial progress"
+print(json.dumps({"type": "text", "sessionID": session, "part": {"text": event}}), flush=True)
+if event == "initial progress":
+    deadline = time.monotonic() + 15
+    ready = Path(".fake-child-ready")
+    temporary = ready.with_suffix(".tmp")
+    temporary.touch()
+    temporary.rename(ready)
+    while not Path(".allow-child-exit").is_file() and time.monotonic() < deadline:
+        time.sleep(0.01)
+""")
+        executable.chmod(0o700)
+        rec = self.record(state="starting", opencode=str(executable))
+        allow_exit = self.worktree / ".allow-child-exit"
+
+        def wait_for(condition, message):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if condition():
+                    return
+                time.sleep(0.01)
+            self.fail(message)
+
+        with patch.dict(os.environ, {"HOS_SHARE": "0"}), \
+                patch.object(hos, "host_env", return_value={}), \
+                patch.object(hos, "require_local_gpu_model"), patch.object(hos, "ready"), \
+                patch.object(hos, "stop") as stop:
+            holder = multiprocessing.get_context("fork").Process(
+                target=hos.lease_hold, args=(argparse.Namespace(name="w1"),),
+            )
+            holder.start()
+            try:
+                wait_for(lambda: (self.worktree / ".fake-child-ready").exists(), "fixture child did not start")
+                self.assertEqual(hos.load_record("w1")["pid"], holder.pid)
+                self.assertEqual(hos.lease_status("gpu"), "held")
+                os.kill(holder.pid, signal.SIGKILL)
+                holder.join(timeout=5)
+                self.assertEqual(holder.exitcode, -signal.SIGKILL)
+
+                status = json.loads(self.out(hos.agents, argparse.Namespace(json=True)))
+                lost, = status["assignments"]
+                self.assertEqual((lost["state"], lost["holds_lease"]), ("lost", False))
+                self.assertEqual((status["leases"]["gpu"], status["agent_slots"]["gpu"]), ("held", "held"))
+                self.assertIsNone(lost["session"])  # wrapper died before recording it
+
+                output = self.out(hos.cancel, argparse.Namespace(name="w1"))
+                self.assertIn("lease taken by another owner; model left alone", output)
+                stop.assert_not_called()
+                self.assertEqual(hos.load_record("w1")["session"], "ses_private_crash")
+                self.assertEqual((self.worktree / "partial.txt").read_text(), "partial edit")
+
+                allow_exit.touch()
+                wait_for(lambda: hos.lease_status("gpu") == hos.lease_status("agent-gpu") == "free",
+                         "the fixture child's inherited leases did not release")
+                self.out(hos.steer, argparse.Namespace(name="w1", text="finish the existing edit"))
+                self.assertEqual(hos.load_record("w1")["resume_turn"], "ses_private_crash")
+                self.assertEqual(hos.lease_hold(argparse.Namespace(name="w1")), 0)
+                final = hos.load_record("w1")
+                self.assertEqual((final["state"], final["session"], final["steers"]), ("done", "ses_private_crash", 1))
+                self.assertEqual([json.loads(line)["part"]["text"] for line in Path(rec["log"]).read_text().splitlines()],
+                                 ["initial progress", "resumed exact session"])
+                self.assertEqual(stop.call_args_list, [unittest.mock.call("gpu"), unittest.mock.call("gpu")])
+                self.assertEqual(sum(call[0] == "run" for call in self.hc_calls), 1)
+            finally:
+                allow_exit.touch()
+                if holder.is_alive():
+                    holder.kill()
+                holder.join(timeout=5)
+                holder.close()
+
     def test_cancel_kills_terminal_unloads_model_and_frees_lease(self):
         pid, start = self.holder()
         self.record("w1", pid=pid, start=start, log=str(self.root / "w1.log"))

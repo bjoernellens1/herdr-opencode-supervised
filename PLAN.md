@@ -2,7 +2,7 @@
 
 HOS only. Do not modify, review or benchmark SceneWeave. Native Herdr-core remains the orchestration foundation; reuse the current HOS gateway, leases, supervisor store, native sessions and context tools. This is the single active planning register; docs/VALIDATION.md and benchmark artifacts hold evidence, not a second roadmap.
 
-Snapshot, 2026-12-11. Main is 3391c82 after merging PR #29, including the revised runtime and Mac roadmaps from PRs #30 and #31. The installed default is Q4/MTP at 128K with one slot. All 42 matched agent trials are scored. Q8/MTP and Q8/DFlash2 passed controlled 256K one-slot vision checks. The code merge preserves workstation settings. Model promotion and live supervisor transition gates remain open. Check the current revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced. [~] means active work, [!] a known blocker, and [ ] outstanding. Keep stable Agenttrail IDs and record the actual assignee, evidence and decisions as work proceeds.
+Snapshot, 2026-12-11. Main is 11a55f9 after merging PR #34. The installed runtime is 3391c82 from PR #29 with Q4/MTP at 128K and one slot. All 42 matched agent trials are scored. Q8/MTP and Q8/DFlash2 passed controlled 256K one-slot vision checks, and Q8/MTP passed the 512K two-slot text queue check. Live Q8 checkpoint continuation and private simulated handback passed. Model promotion, sustained workloads, and authenticated supervisor transitions remain open. Check the current revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced. [~] means active work, [!] a known blocker, and [ ] outstanding. Keep stable Agenttrail IDs and record the actual assignee, evidence and decisions as work proceeds.
 
 ## Integrated foundation {#foundation}
 files: [scripts/hos, scripts/hos-mcp, scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-gateway, config/**]
@@ -73,7 +73,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   from: roadmap
 - [~] Qualify Q8 visual tasks and enable vision by default after acceptance {#q8-vision-accept}
   by: cloud-vision
-  tech: MTP and DFlash2 each passed ten controlled 256K one-slot requests covering screenshots, diagrams, plots and mixed images. Minimum available RAM was 58.36 GiB for MTP and 60.09 GiB for DFlash2. The 512K two-slot MTP vision dry run refused to launch with 107.0 GiB available, a 98.0 GiB profile estimate and the established 16.0 GiB floor. Sustained mixed loads and a safely admitted larger profile remain open.
+  tech: MTP and DFlash2 each passed ten controlled 256K one-slot requests and all 14 facts across a six-turn native image and text session. The sessions took 28.11 and 25.24 s with 60.13 and 57.95 GiB minimum available RAM respectively. JSON-constrained OpenCode passed the first MTP image/text pair, then hit the generation limit. A 1,024-token reasoning-budget diagnostic completed the screenshot turn but missed its active-count fact. The 512K two-slot MTP vision preview refused to start with 107.0 GiB available, a 98.0 GiB profile estimate and the 16.0 GiB floor. Harness accuracy, concurrency and larger-profile qualification remain open.
   from: roadmap
 - [~] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
   by: codex
@@ -107,7 +107,9 @@ files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, 
 - [~] Investigate historical Q4 512K stall; isolate cache and speculation; prepare upstream report if reproducible {#watchdog-root}
   by: cloud-failover-signals
   tech: The archived log shows eight completed Chat requests before r11 arrived with a 91,414-byte body. In the reserved managed Q4 512K MTP replay with RAM12, SSD64 and the native 300 s watchdog, all nine synthetic requests completed, including r11 in 6.86 s with first output at 0.29 s. There was no correlated device-loss event, so the conditional cache and speculation controls did not run. The historical stall remains unexplained.
-- [ ] Validate recoverable native session/assignment failures on host {#watchdog-live}
+- [~] Validate recoverable native session/assignment failures on host {#watchdog-live}
+  by: cloud-failover-signals
+  tech: The real HOS assignment wrapper was killed in a CPU fixture while its scripted OpenCode child held inherited GPU and agent-slot locks. Listing marked the wrapper lost, cancellation preserved the held lane and recovered the session ID, and explicit continuation after child exit resumed the same session and preserved its partial file. Live Herdr signal delivery and managed model recovery remain open.
 - [x] Report the cache hits Gufo actually emits in chat completion timings {#watchdog-cache-telemetry}
   by: codex
   tech: Gateway parser tested with separate SSE usage and timings frames, real zero hits, and invalid or missing values. The NPU assignment was cancelled to release the lane for the smoke.
@@ -121,7 +123,9 @@ Do offline work in parallel with deployment/model download. Existing 512K Q4 MTP
 needs: [deploy]
 links: [q8, watchdog]
 files: [scripts/hos, scripts/hos-gateway, tests/**, docs/RESOURCES.md]
-- [ ] Validate Q4 supervisor + worker baseline on hardened shared path {#sharing-baseline}
+- [~] Validate Q4 supervisor + worker baseline on hardened shared path {#sharing-baseline}
+  by: codex
+  tech: The guarded Q4 gateway probe verifies the installed profile, native GPU invocation, two serialized client requests and normal unload. CPU fixtures cover wrong-profile and reservation refusal. The live gateway check and two native OpenCode roles have separate acceptance evidence.
 - [x] Close aggregate admission/registration races and validate malformed/missing status as unknown {#sharing-races}
   by: cloud-sharing
   tech: The integrated CPU tests cover serialized reservations, shared-registration cleanup, strict gateway counters and reservation ownership. Live shared-lane lifecycle remains a separate gate.
@@ -155,7 +159,7 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
 - [~] Qualify stable session prefixes and cache-aware context management (P0) {#context-prefix}
   by: cloud-vision
-  tech: Managed Q8/MTP at 256K with one slot passed all 12 counted prefix requests using a fixed 8 GiB cap. Exact replay reused 2,981 tokens and the separate client reused 2,048. A tool-description or system-text change reused zero, a schema change reused 2,048, and changing medium to high effort reused all 2,981 in this fixture. Sustained cache-aware agent turns and HOS gateway peer identity remain open.
+  tech: Managed Q8/MTP at 256K with a fixed 8 GiB cap passed all 12 counted prefix requests. A tool-description or system-text change reused zero, a schema change reused 2,048, and a reasoning-effort change reused 2,981. A separate two-session OpenCode run returned eight exact replies with 99.62–99.64% prompt reuse on six resumed turns and 54.84 GiB minimum available RAM. Both session cache totals matched native Gufo usage. Follow-ups still reported cache hits but stopped at an exact-reply failure. Longer run stability and HOS gateway identity remain open.
 - [~] Compare fixed RAM caching with Gufo dynamic reserve and assess a larger SSD budget (P1) {#context-cache-budget}
   by: cloud-vision
   tech: Managed Q8/MTP at 256K with one slot passed all four cache evidence gates with the fixed 8 GiB cap and the dynamic 16 GiB reserve. Minimum available RAM was 60.64 and 60.04 GiB respectively. Both reused the same token counts with SSD off. A fresh 64 GiB SSD namespace restored 2,820 of 2,828 counted tokens across managed restart and returned the exact answer. Sustained resident pressure is still unmeasured. Test a larger cap only if representative workloads show relevant eviction.

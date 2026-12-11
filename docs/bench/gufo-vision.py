@@ -17,6 +17,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -45,6 +46,16 @@ CASES = {
               "and queued, and compute Cold minus Mixed from the chart as mixed_savings_ms. The order of the "
               "images can vary.", {"receipt": "HOS-VS-27", "queued": 3, "mixed_savings_ms": 300}),
 }
+FOLLOWUPS = {
+    "mixed_followup": ((), "Using earlier evidence, report the dashboard queue length as queued and whether Mixed "
+                        "saved at least 250 milliseconds compared with Cold as the boolean met_target.",
+                        {"queued": 3, "met_target": True}),
+    "screenshot_followup": ((), "Using earlier evidence, combine the dashboard receipt and its backend status with a slash "
+                             "and give the combined string as run_status.", {"run_status": "HOS-VS-27/READY"}),
+    "diagram_followup": ((), "Using earlier evidence, join the first routing hop and the dashboard status with a slash "
+                          "and give the combined string as route_status.", {"route_status": "Gateway/READY"}),
+}
+SUSTAINED_PAIRS = (("mixed", "mixed_followup"), ("screenshot", "screenshot_followup"), ("diagram", "diagram_followup"))
 SAMPLING = {"reasoning_effort": "high", "temperature": 1.0, "top_p": 0.95, "top_k": 20,
             "max_completion_tokens": 2048, "stream": False, "response_format": {"type": "json_object"}}
 
@@ -63,7 +74,7 @@ def load_images():
 
 
 def request(name, images, index):
-    image_names, question, expected = CASES[name]
+    image_names, question, expected = (CASES | FOLLOWUPS)[name]
     if index % 2:
         image_names = tuple(reversed(image_names))
     prompt = (question + " Only use the provided evidence. Return one JSON object with exactly these keys: "
@@ -94,7 +105,7 @@ def score_response(name, reply):
     choice = choices[0] if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict) else {}
     message = choice.get("message")
     answer = message.get("content") if isinstance(message, dict) and choice.get("finish_reason") == "stop" else None
-    result = score(answer, CASES[name][2])
+    result = score(answer, (CASES | FOLLOWUPS)[name][2])
     usage = reply.get("usage", {}) if isinstance(reply, dict) else {}
     usage = usage if isinstance(usage, dict) else {}
     for key in ("prompt_tokens", "completion_tokens"):
@@ -198,7 +209,73 @@ def post(payload, timeout=90):
             clock.cancel()
 
 
-def run(hos, args, images, floor):
+def opencode_receipt(raw, previous_session):
+    if len(raw) > 256 << 10:
+        raise ValueError("OpenCode receipt exceeds the fixture bound")
+    events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    kinds = [event["type"] for event in events]
+    if not kinds or kinds[0] != "step_start" or kinds[-1] != "step_finish" or set(kinds[1:-1]) != {"text"}:
+        raise ValueError("OpenCode did not deliver one completed text reply")
+    session = events[0]["sessionID"]
+    if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session) or any(
+            event["sessionID"] != session for event in events) or previous_session not in (None, session):
+        raise ValueError("OpenCode session changed during continuation")
+    finish = events[-1]["part"]
+    tokens = finish.get("tokens", {})
+    return session, {"choices": [{"finish_reason": finish.get("reason"), "message": {
+        "content": "".join(event["part"]["text"] for event in events[1:-1])}}],
+        "usage": {"prompt_tokens": tokens.get("input"), "completion_tokens": tokens.get("output")}}
+
+
+class OpenCodeSession:
+    def __init__(self, path, root, port):
+        self.path, self.root, self.port, self.session = path, root, port, None
+        self.env = {"PATH": "/usr/bin:/bin", "TERM": "dumb", "LANG": "C.UTF-8", "HOME": str(root / "home")}
+        for name in ("CONFIG_HOME", "CACHE_HOME", "DATA_HOME", "STATE_HOME", "RUNTIME_DIR"):
+            self.env["XDG_" + name] = str(root / name.lower())
+        for directory in (self.env["HOME"], *(value for key, value in self.env.items() if key.startswith("XDG_"))):
+            Path(directory).mkdir(mode=0o700)
+        for feature in ("AUTOUPDATE", "MODELS_FETCH", "FREE_MODELS", "PROJECT_CONFIG", "CLAUDE_CODE"):
+            self.env["OPENCODE_DISABLE_" + feature] = "1"
+
+    def reply(self, payload):
+        model = {"modelID": MODEL, "name": "Private HOS vision qualification",
+                 "capabilities": {"input": ["text", "image"], "output": ["text"], "tools": False},
+                 "limit": {"context": 262144, "output": payload["max_completion_tokens"]},
+                 "body": {key: payload[key] for key in (
+                     "reasoning_effort", "temperature", "top_p", "top_k", "seed", "response_format")}}
+        config = {"model": "hos-gpu/worker", "small_model": "hos-gpu/worker", "default_agent": "vision-check",
+                  "providers": {"hos-gpu": {"name": "Private HOS Gufo", "package": "@opencode/ai/providers/openai-compatible",
+                                           "settings": {"baseURL": f"http://127.0.0.1:{self.port}/v1", "apiKey": "local-unused"},
+                                           "models": {"worker": model}}},
+                  "agents": {"vision-check": {"mode": "primary", "steps": 1,
+                                              "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}},
+                  "policies": [{"action": "provider.use", "resource": "*", "effect": "deny"},
+                               {"action": "provider.use", "resource": "hos-gpu", "effect": "allow"}]}
+        argv = [str(self.path), "run", "--standalone", "--format", "json", "--title", "HOS Vision Qualification"]
+        if self.session is not None:
+            argv += ["--session", self.session]
+        content = payload["messages"][-1]["content"]
+        if isinstance(content, list):
+            prompt = content[0]["text"]
+            for image in content[1:]:
+                url = image["image_url"]["url"]
+                raw = base64.b64decode(url.removeprefix("data:image/png;base64,"), validate=True)
+                attachment = self.root / (hashlib.sha256(raw).hexdigest() + ".png")
+                if not attachment.exists():
+                    attachment.write_bytes(raw)
+                argv += ["--file", str(attachment)]
+        else:
+            prompt = content
+        result = subprocess.run([*argv, "--", prompt], cwd=self.root, timeout=95, capture_output=True,
+                                env={**self.env, "OPENCODE_CONFIG_CONTENT": json.dumps(config)})
+        if result.returncode:
+            return None, None
+        self.session, reply = opencode_receipt(result.stdout, self.session)
+        return None, reply
+
+
+def run(hos, args, images, floor, opencode=None):
     readings = [hos.mem_available_gib()]
     done = threading.Event()
     sample_failed = threading.Event()
@@ -210,41 +287,68 @@ def run(hos, args, images, floor):
         except (OSError, ValueError, RuntimeError):
             sample_failed.set()
 
-    def attempt(name, index):
+    def attempt(name, index, history=None):
+        readings.append(hos.mem_available_gib())
         if hos.gufo_service_epoch() != ("active", args.invocation) or sample_failed.is_set() or min(readings) < floor:
             raise RuntimeError("candidate or HOS memory floor check failed")
+        payload = request(name, images, index)
+        if history is not None:
+            payload["messages"] = [*history, *payload["messages"]]
         t0 = time.monotonic()
         try:
-            status, reply = post(request(name, images, index))
-            error = None if status == 200 and reply is not None else "invalid_http_response"
-        except (OSError, HTTPException, ValueError, RecursionError):
+            status, reply = post(payload) if opencode is None else opencode.reply(payload)
+            delivered = reply is not None and (status == 200 or opencode is not None)
+            failure = "invalid_http_response" if opencode is None else "no_completed_reply"
+            error = None if delivered else failure
+        except (OSError, HTTPException, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError):
             status, reply, error = None, None, "transport_or_decode_error"
-        return {"case": name, "round": index + 1, "status": status, "error": error,
-                "wall_seconds": round(time.monotonic() - t0, 3), **score_response(name, reply)}
+        result = {"case": name, "round": index + 1, "status": status, "error": error,
+                  "wall_seconds": round(time.monotonic() - t0, 3), **score_response(name, reply)}
+        if history is not None:
+            user = payload["messages"][-1]
+            result.update(history_messages=len(history), new_images=len(user["content"]) - 1
+                          if isinstance(user["content"], list) else 0)
+            if error is None and result["earned"] == result["possible"]:
+                history.extend([user, {"role": "assistant", "content": reply["choices"][0]["message"]["content"]}])
+        return result
 
     sampler = threading.Thread(target=sample, daemon=True)
     sampler.start()
+    sustained = getattr(args, "sustained", False)
+    t0 = time.monotonic()
     try:
         results = []
-        for index in range(args.rounds):
-            results.extend(attempt(name, index) for name in ("screenshot", "diagram", "plot"))
-            if args.slots == 2:
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    futures = [pool.submit(attempt, name, index) for name in ("text", "mixed")]
-                    results.extend(future.result() for future in futures)
-            else:
-                results.extend(attempt(name, index) for name in ("text", "mixed"))
+        if sustained:
+            history = []
+            for index, name in enumerate(name for pair in SUSTAINED_PAIRS for name in pair):
+                result = attempt(name, index, history)
+                results.append(result)
+                if result["error"] is not None or result["earned"] != result["possible"]:
+                    break
+        else:
+            for index in range(args.rounds):
+                results.extend(attempt(name, index) for name in ("screenshot", "diagram", "plot"))
+                if args.slots == 2:
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        futures = [pool.submit(attempt, name, index) for name in ("text", "mixed")]
+                        results.extend(future.result() for future in futures)
+                else:
+                    results.extend(attempt(name, index) for name in ("text", "mixed"))
     finally:
         done.set()
         sampler.join()
     readings.append(hos.mem_available_gib())
     if hos.gufo_service_epoch() != ("active", args.invocation):
         raise RuntimeError("managed GPU service changed during the fixture")
-    passed = not sample_failed.is_set() and min(readings) >= floor and all(
+    expected_turns = len(SUSTAINED_PAIRS) * 2 if sustained else args.rounds * 5
+    passed = len(results) == expected_turns and not sample_failed.is_set() and min(readings) >= floor and all(
         result["error"] is None and result["earned"] == result["possible"] for result in results)
     return {"executed": True, "passed": passed, "invocation": args.invocation, "context": args.context,
             "slots": args.slots, "speculative": args.speculative, "minimum_host_mem_available_gib": min(readings),
-            "memory_floor_gib": floor, "memory_sampling_failed": sample_failed.is_set(), "results": results}
+            "memory_floor_gib": floor, "memory_sampling_failed": sample_failed.is_set(), "memory_samples": len(readings),
+            "sustained": sustained, "transport": "opencode" if opencode is not None else "native_gufo",
+            "expected_turns": expected_turns, "wall_seconds": round(time.monotonic() - t0, 3),
+            "results": results}
 
 
 def main(argv=None):
@@ -254,17 +358,32 @@ def main(argv=None):
     parser.add_argument("--context", type=int, choices=(262144, 524288), default=262144)
     parser.add_argument("--slots", type=int, choices=(1, 2), default=1)
     parser.add_argument("--speculative", choices=("dflash2", "mtp"), default="dflash2")
-    parser.add_argument("--rounds", type=int, choices=range(1, 5), default=2)
+    parser.add_argument("--rounds", type=int, choices=range(1, 5))
+    parser.add_argument("--sustained", action="store_true", help="run three image and text pairs in one 256K session")
+    parser.add_argument("--opencode", type=Path, help="run the sustained workload with an absolute OpenCode V2 executable")
     args = parser.parse_args(argv)
     if args.live != bool(args.invocation) or (args.invocation and not re.fullmatch(r"[a-f0-9]{32}", args.invocation)):
         parser.error("--live requires the already-running managed service --invocation")
+    if args.sustained and (args.context != 262144 or args.rounds is not None):
+        parser.error("--sustained uses one fixed six-turn 256K workload")
+    if args.opencode is not None and (not args.live or not args.sustained or not args.opencode.is_absolute()):
+        parser.error("--opencode requires --live, --sustained and an absolute executable path")
+    args.rounds = args.rounds or 2
     images = load_images()
     if args.live:
         hos = load_hos()
-        result = run(hos, args, images, verify_candidate(hos, args))
+        floor = verify_candidate(hos, args)
+        if args.opencode is None:
+            result = run(hos, args, images, floor)
+        else:
+            with tempfile.TemporaryDirectory(prefix="hos-vision-opencode-") as temp:
+                result = run(hos, args, images, floor, OpenCodeSession(args.opencode, Path(temp), GUFO[1]))
     else:
-        result = {"executed": False, "cases": {name: case[2] for name, case in CASES.items()}}
-    print(json.dumps({"images": IMAGES, "sampling": SAMPLING, **result}, indent=2))
+        cases = {name: (CASES | FOLLOWUPS)[name][2] for pair in SUSTAINED_PAIRS for name in pair} if args.sustained else {
+            name: case[2] for name, case in CASES.items()}
+        result = {"executed": False, "sustained": args.sustained, "cases": cases}
+    sampling = SAMPLING if args.opencode is None else {**SAMPLING, "stream": True}
+    print(json.dumps({"images": IMAGES, "sampling": sampling, **result}, indent=2))
     return 0 if result.get("passed", True) else 1
 
 

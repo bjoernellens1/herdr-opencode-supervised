@@ -196,7 +196,9 @@ files: [scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-mcp, scripts
 - [ ] Integrate actual Claude quota hooks and Codex rate-limit feed; reject malformed recovery and expose failed hook writes {#activation-signals}
   by: cloud-failover-signals
   tech: The branch has opt-in provider adapters, sanitized failure diagnostics and compare-and-check recovery. 62 CPU tests passed. Live authenticated provider transitions remain open.
-- [ ] Add canonical local supervisor role, scoped delegation, XHigh GPU, initial 300 steps subject to task tests {#activation-role}
+- [~] Add canonical local supervisor role, scoped delegation, XHigh GPU, initial 300 steps subject to task tests {#activation-role}
+  by: cloud-vision
+  tech: The read-only role requires a pinned native terminal and activation identity before acquiring a slot. The default is 300 steps with XHigh GPU reasoning. Project-scoped delegation and live readiness remain open.
 - [~] Implement deterministic opt-in controller for logical project identity, generation-safe activation, compatible backend selection and launch rollback {#activation-controller}
   by: cloud-failover-signals
   tech: The opt-in controller persists one reservation per current quota episode and fences both holders while a launch is unsettled. CPU tests verify lane selection, concurrent reservation, readiness, rollback and evidence changes. Native launcher integration and live terminal verification are pending.

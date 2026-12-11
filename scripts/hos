@@ -29,6 +29,7 @@ LOGS = HOME / ".local/state/hos/jobs"
 ASSIGNMENTS = HOME / ".local/state/hos/assignments"
 METRICS = HOME / ".local/state/hos/metrics.jsonl"
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor")
+LOCAL_SUPERVISOR_ROLE = "local-supervisor"
 NPU_ROLES = {"explorer", "triage", "documenter", "light-editor"}
 PORTS = {"gpu": 18080, "npu": 18081}
 MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
@@ -64,7 +65,7 @@ GPU_THINK_MODES = ("auto", "on", "off")
 GPU_SPECULATIVE_MODES = ("mtp", "off", "dflash2")
 GPU_MAX_SESSIONS = 8
 GPU_STEPS = {"implementer": 200, "tester": 160, "reviewer": 160, "explorer": 100,
-             "triage": 80, "documenter": 80, "light-editor": 60}
+             "triage": 80, "documenter": 80, "light-editor": 60, LOCAL_SUPERVISOR_ROLE: 300}
 # Role-specific GPU reasoning defaults: (effort, output_tokens)
 GPU_REASONING = {
     "implementer": ("medium", 16384),
@@ -74,6 +75,7 @@ GPU_REASONING = {
     "triage": ("xhigh", 32768),
     "documenter": ("medium", 16384),
     "light-editor": ("off", 8192),
+    LOCAL_SUPERVISOR_ROLE: ("xhigh", 32768),
 }
 VALID_EFFORTS = ("off", "low", "medium", "high", "xhigh")
 # HOS effort name -> value Gufo accepts in Chat Completions `reasoning_effort` (Gufo 0.41 server docs:
@@ -501,6 +503,8 @@ def gpu_reasoning(role, override=None):
     if role not in GPU_REASONING:
         raise ValueError(f"Unknown GPU role: {role}")
     default_effort, default_output = GPU_REASONING[role]
+    if role == LOCAL_SUPERVISOR_ROLE and override not in (None, default_effort):
+        raise ValueError("The GPU local supervisor requires xhigh reasoning")
     if override is None:
         return default_effort, default_output
     if override not in VALID_EFFORTS:
@@ -700,6 +704,17 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     provider = {"settings": {"baseURL": f"http://127.0.0.1:{port}/v1"}}
     cfg = {"model": model, "default_agent": "hos-" + role,
            "providers": {"hos-" + backend: provider}}
+    supervisor_agent = None
+    if role == LOCAL_SUPERVISOR_ROLE:
+        supervisor_agent = load_base_agent(role)
+        rules = supervisor_agent.get("permissions")
+        if (not isinstance(rules, list) or not rules or
+                rules[0] != {"action": "*", "resource": "*", "effect": "deny"} or
+                any(not isinstance(rule, dict) or
+                    (rule.get("effect") != "deny" and rule.get("action") not in ("read", "glob", "grep"))
+                    for rule in rules)):
+            raise RuntimeError("The installed HOS config needs the read-only local-supervisor profile")
+        cfg["agents"] = {"hos-" + role: supervisor_agent}
     if backend != "gpu":
         # NPU: reject GPU-specific effort overrides
         if effort_override is not None:
@@ -734,11 +749,13 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     }
     
     # Load base permissions and extend with GPU-specific PR rules (if any)
-    pr_rules = gpu_pr_rules(settings)
+    pr_rules = gpu_pr_rules(settings) if supervisor_agent is None else []
     
     agents_cfg = {}
     for r, count in gpu_step_limits(settings).items():
-        if r == role and pr_rules:
+        if r == role and supervisor_agent is not None:
+            agents_cfg[f"hos-{r}"] = {**supervisor_agent, "steps": count}
+        elif r == role and pr_rules:
             # This is the target role and we have PR rules to add
             try:
                 base_perms = load_base_permissions(r)
@@ -1191,6 +1208,39 @@ def report(args):
     hc("send", parent, f"[{info.get('name') or me}] {text}")
     print(f"reported to {parent}")
 
+def local_supervisor_reservation(args, backend, profile, name, root):
+    """Verify the trusted launcher's pin before this role acquires an agent slot."""
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+    generation = os.environ.get("HOS_SUPERVISOR_GEN", "")
+    activation = os.environ.get("HOS_SUPERVISOR_ACTIVATION_ID", "")
+    terminal = os.environ.get("HC_TERMINAL_ID", "")
+    identity = r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}"
+    if (os.environ.get("HOS_SUPERVISOR_AUTO_FAILOVER") != "1" or not args.dir or not args.name or
+            args.backend not in ("gpu", "npu") or project == "default" or not re.fullmatch(identity, project) or
+            not re.fullmatch(identity, holder) or not re.fullmatch(r"[1-9][0-9]{0,18}", generation) or
+            not re.fullmatch(r"[a-f0-9]{32}", activation) or not re.fullmatch(identity, terminal)):
+        raise ValueError("Local supervisor launch requires an explicit project, holder, generation, lane, checkout, "
+                         "activation ID, reserved name and native terminal")
+    if Path(git(root, "rev-parse", "--show-toplevel")) != root:
+        raise ValueError("Local supervisor requires the assigned Git checkout root")
+    controller = Path(__file__).resolve().with_name("hos-supervisor")
+    response = sp.run([sys.executable, str(controller), "--project", project, "activation-status"],
+                      capture_output=True, text=True, timeout=5, check=False)
+    if response.returncode != 0:
+        raise RuntimeError("Unable to verify the local supervisor reservation")
+    try:
+        attempt = json.loads(response.stdout)
+    except (ValueError, RecursionError) as exc:
+        raise RuntimeError("Invalid local supervisor reservation") from exc
+    expected = {"id": activation, "project": project, "local_holder": holder, "generation": int(generation),
+                "backend": backend, "profile": profile, "launch_name": name, "state": "reserved"}
+    if (not isinstance(attempt, dict) or type(attempt.get("generation")) is not int or
+            any(attempt.get(key) != value for key, value in expected.items())):
+        raise RuntimeError("Local supervisor launch does not match the reserved project, generation and lane")
+    return {"project": project, "holder": holder, "generation": int(generation),
+            "attempt": activation, "profile": profile, "terminal": terminal}
+
 def agent(args):
     """Interactive OpenCode terminal that holds NO accelerator while idle: its provider points at hos-gateway,
     which takes the lease and loads the model per request and unloads after the warm TTL. Meant to run inside an
@@ -1200,11 +1250,21 @@ def agent(args):
     backend = args.backend
     if backend == "auto":
         backend = "npu" if role in NPU_ROLES else "gpu"
-    if backend == "npu" and role not in NPU_ROLES:
+    local_supervisor = role == LOCAL_SUPERVISOR_ROLE
+    if backend == "npu" and role not in NPU_ROLES and not local_supervisor:
         raise ValueError("Role not eligible for NPU")
     name = args.name or f"{role}-{os.getpid()}"
     if not NAME_RE.fullmatch(name):
         raise ValueError("Agent names use 1-32 of a-z 0-9 - _")
+    profile = args.npu_profile or DEFAULT_NPU_PROFILE
+    model = f"hos-{backend}/" + ("worker" if backend == "gpu" else profile)
+    effort_override = getattr(args, "effort", None)
+    if local_supervisor:
+        launch_env = host_env()
+        lane_profile = gpu_quantization(launch_env) if backend == "gpu" else profile
+        pin = local_supervisor_reservation(args, backend, lane_profile, name, root)
+        overlay = local_opencode_config(backend, role, model, gateway=True, env=launch_env,
+                                        effort_override=effort_override)
     cli = args.opencode or "opencode"
     require_opencode_v2(cli)
     with contextlib.ExitStack() as locks:
@@ -1215,12 +1275,12 @@ def agent(args):
             raise Busy(f"a local {backend.upper()} agent or worker is already running (limit: one per accelerator); "
                        "see hos agents") from None
         ensure_gateway(backend)
-        profile = args.npu_profile or DEFAULT_NPU_PROFILE
-        model = f"hos-{backend}/" + ("worker" if backend == "gpu" else profile)
         env = local_env()
-        effort_override = getattr(args, "effort", None)
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(backend, role, model, gateway=True,
-                                                                           effort_override=effort_override))
+        if local_supervisor:
+            env["HOS_MCP_LOCAL_SUPERVISOR"] = "1"
+        else:
+            overlay = local_opencode_config(backend, role, model, gateway=True, effort_override=effort_override)
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay)
         print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)
         child = sp.Popen([cli, "--standalone", str(root)], env=env, cwd=root)
         stop_status = threading.Event()
@@ -1231,13 +1291,14 @@ def agent(args):
             def close():
                 closed.set(); child.terminate()
             threading.Thread(target=idle_watch, args=(backend, idle_s, stop_status, close), daemon=True).start()
-        if sys.stdout.isatty():
+        if not local_supervisor and sys.stdout.isatty():
             def emit(data):
                 sys.stdout.buffer.write(data); sys.stdout.buffer.flush()
             threading.Thread(target=status_loop, args=(backend, stop_status, emit), daemon=True).start()
         save_record({"name": name, "role": role, "backend": backend, "worktree": str(root), "state": "running",
                      "created": time.time(), "steers": 0, "pid": child.pid, "start": proc_start(child.pid),
-                     "session": None, "log": str(ASSIGNMENTS / (name + ".log")), "interactive": True})
+                     "session": None, "log": str(ASSIGNMENTS / (name + ".log")), "interactive": True,
+                     **({"supervisor": pin} if local_supervisor else {})})
         try:
             code = child.wait()
         except BaseException:
@@ -2453,7 +2514,8 @@ def main():
     subs.add_parser("status")
     w = subs.add_parser("worktree")
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
-    subs.add_parser("gpu-profile", help="Show effective GPU context, steps, cache and memory admission")
+    gp = subs.add_parser("gpu-profile", help="Show effective GPU context, steps, cache and memory admission")
+    gp.add_argument("--role", choices=(*ROLES, LOCAL_SUPERVISOR_ROLE), default="implementer")
     pr = subs.add_parser("pr-read", help="Read an approved GitHub PR with fixed read-only gh commands")
     pr.add_argument("repository"); pr.add_argument("number", type=int); pr.add_argument("kind", choices=PR_READ_KINDS)
     w = subs.add_parser("worker")
@@ -2527,7 +2589,7 @@ def main():
     telemetry_cli = subs.add_parser("telemetry", help="Read model and performance metrics from the managed GPU service")
     telemetry_cli.add_argument("--json", action="store_true")
     ag = subs.add_parser("agent", help="Interactive OpenCode agent via hos-gateway (holds no accelerator while idle)")
-    ag.add_argument("--role", choices=sorted(ROLES), required=True)
+    ag.add_argument("--role", choices=sorted((*ROLES, LOCAL_SUPERVISOR_ROLE)), required=True)
     ag.add_argument("--backend", choices=["gpu","npu","auto"], default="auto")
     ag.add_argument("--name"); ag.add_argument("--npu-profile", choices=sorted(NPU_PROFILES)); ag.add_argument("--opencode")
     ag.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")

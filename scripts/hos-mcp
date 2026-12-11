@@ -204,12 +204,15 @@ def handle(msg):
                 "serverInfo": {"name": "hos", "version": "1"}}
     if method == "ping":
         return {}
+    # The legacy adapter's name-addressed Herdr and HOS tools are not project-scoped.
+    # A local supervisor may use this adapter once the managed object boundary exists.
+    tools = {} if os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") == "1" else TOOLS
     if method == "tools/list":
         return {"tools": [{"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r}}
-                          for n, (d, p, r, _) in TOOLS.items()]}
+                          for n, (d, p, r, _) in tools.items()]}
     if method == "tools/call":
         params = msg["params"]
-        tool = TOOLS.get(params.get("name"))
+        tool = tools.get(params.get("name"))
         if not tool:
             raise KeyError("unknown tool")
         try:
@@ -222,7 +225,8 @@ def handle(msg):
     raise KeyError("method not found: " + str(method))
 
 def main():
-    adopt_generation()
+    if os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1":
+        adopt_generation()
     for line in sys.stdin:
         if not line.strip():
             continue

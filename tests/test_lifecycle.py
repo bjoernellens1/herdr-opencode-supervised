@@ -23,9 +23,10 @@ class Lifecycle(unittest.TestCase):
         hos.STATE = self.root / "locks"
         hos.CONFIG = self.root
         hos.LOGS = self.root / "logs"
-        patcher = patch.object(hos, "mem_available_gib", return_value=100.0)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for key, value in (("mem_available_gib", 100.0), ("gateway_passthrough", 0)):
+            patcher = patch.object(hos, key, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_strict_experiment_stops_services_before_launch(self):
         events = []
@@ -33,7 +34,9 @@ class Lifecycle(unittest.TestCase):
             events.append("stop-" + backend)
         def run(command, **kwargs):
             events.append("run")
-            self.assertEqual(len(kwargs["fds"]), 2)
+            self.assertEqual(len(kwargs["fds"]), 4)  # two accelerator leases and two reservations
+            self.assertTrue(hos.preempt_requested("gpu"))
+            self.assertTrue(hos.preempt_requested("npu"))
             with contextlib.ExitStack() as worker:
                 with self.assertRaises(hos.Busy):
                     hos.worker_locks(worker, "auto", "explorer")
@@ -47,7 +50,9 @@ class Lifecycle(unittest.TestCase):
         events = []
         def run(command, **kwargs):
             events.append("run")
-            self.assertEqual(len(kwargs["fds"]), 1)
+            self.assertEqual(len(kwargs["fds"]), 2)  # one accelerator lease and one reservation
+            self.assertTrue(hos.preempt_requested("gpu"))
+            self.assertFalse(hos.preempt_requested("npu"))
             with contextlib.ExitStack() as worker:
                 self.assertEqual(hos.worker_locks(worker, "auto", "explorer")[0], "npu")
                 with self.assertRaises(hos.Busy):

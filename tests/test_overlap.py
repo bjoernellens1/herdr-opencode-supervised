@@ -206,6 +206,7 @@ class Validation(Base):
         self.slow = False
         for name, new in {
             "stop": lambda b: self.events.append("stop-" + b),
+            "gateway_passthrough": lambda b: 0,
             "ctl": lambda *a, **k: self.events.append("ctl-" + "-".join(a)),
             "ready": lambda *a, **k: None,
             "select_npu_model": lambda t: None,

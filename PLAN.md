@@ -42,7 +42,7 @@ files: [PLAN.md, docs/AGENTS.md, templates/**]
 - [x] Demonstrate live plan updates, explicit worker assignments and repository selection {#plan-ui-live}
   by: codex
   tech: Loopback port 5331 serves this checkout. Agenttrail reports q8-config and plan-ui-local with their actual HOS worker names. The installed mod selected this repo over the original checkout in its focus resolver. The Production roadmap tab opens this checkout. The loopback daemon reloads atomic PLAN.md replacements through a local single-file polling fallback.
-- [~] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
+- [ ] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
   by: codex
   tech: Local development assignments were cancelled on request. Host attribution remains open.
 
@@ -62,7 +62,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
 - [~] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
   by: codex
-  tech: docs/bench/Q8_TASKS.md defines 12 matched tasks. All four short-input API arms passed. Twelve frozen fixtures materialized for the counterbalanced four-arm campaign. The first Q4/MTP OpenCode arm is running under an exclusive HOS reservation.
+  tech: docs/bench/Q8_TASKS.md defines 12 matched tasks. All four short-input API arms passed. Twelve frozen fixtures materialized for the counterbalanced four-arm campaign. The first Q4/MTP group passed a repair, a review and an investigation in three fresh sessions. The remaining matched arms and paired scoring are open.
 - [~] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
   by: cloud-vision
   tech: Verify mmproj-BF16.gguf against the pinned model revision and pass its validated path with --mmproj. Keep a text-only comparison arm and include projector memory in admission.
@@ -102,7 +102,8 @@ files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, 
 - [x] Report the cache hits Gufo actually emits in chat completion timings {#watchdog-cache-telemetry}
   by: codex
   tech: Gateway parser tested with separate SSE usage and timings frames, real zero hits, and invalid or missing values. The NPU assignment was cancelled to release the lane for the smoke.
-- [ ] Surface allowlisted native Gufo readiness, slot and performance metrics through existing HOS status/dashboard interfaces {#watchdog-metrics}
+- [~] Surface allowlisted native Gufo readiness, slot and performance metrics through existing HOS status/dashboard interfaces {#watchdog-metrics}
+  by: cloud-vision
   tech: Read /health, /ready, /props, /slots and /metrics only through trusted local monitoring. Report model identity, context/slot occupancy, queue/TTFT, prompt and cached tokens, decode speed, speculative acceptance, memory and recovery counters where actually available. Reconcile counters with existing gateway metrics; keep request attribution separate from aggregate counters. No raw prompts, tool arguments, slot text, private identifiers or trace files. Unknown/stale counters explicitly marked; poll without waking idle models. Reuse hos-dash/Herdr status, not a mandatory Grafana/Prometheus stack.
 
 Do offline work in parallel with deployment/model download. Existing 512K Q4 MTP + RAM12/disk64 incident: no tokens >12 minutes with keepalives after checkpoint publication. Do not automatically replay tool side effects or restart a shared server with live users. Use configurable bounds calibrated against genuine cold-prefill latency. Recovery must preserve partial edits and report uncertainty; no endless retries. Prior 128K vs 512K task comparison 337 vs 514 s at ~25–35K actual working context; not proof that allocated context alone caused slowdown.
@@ -112,8 +113,9 @@ needs: [deploy]
 links: [q8, watchdog]
 files: [scripts/hos, scripts/hos-gateway, tests/**, docs/RESOURCES.md]
 - [ ] Validate Q4 supervisor + worker baseline on hardened shared path {#sharing-baseline}
-- [~] Close aggregate admission/registration races and validate malformed/missing status as unknown {#sharing-races}
+- [x] Close aggregate admission/registration races and validate malformed/missing status as unknown {#sharing-races}
   by: cloud-sharing
+  tech: The integrated CPU tests cover serialized reservations, shared-registration cleanup, strict gateway counters and reservation ownership. Live shared-lane lifecycle remains a separate gate.
 - [ ] Test serialized requests, independent sessions, cancel, owner exit/crash and recovery {#sharing-lifecycle}
 - [ ] Verify GPU-only and exclusive GPU/NPU reservations, drain, unknown-state refusal and stale registry recovery {#sharing-reserve}
 - [ ] Validate Q8 two-session capacity and memory floor; queue excess clients {#sharing-q8}
@@ -190,10 +192,12 @@ No private transcript uploads, cloud sync, unrelated project indexing or unrestr
 ## F4 automatic local supervisor activation (P1) {#activation}
 needs: [foundation, sharing]
 files: [scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-mcp, scripts/hos, config/**, herdr/**, docs/FAILOVER.md]
-- [~] Integrate actual Claude quota hooks and Codex rate-limit feed; reject malformed recovery and expose failed hook writes {#activation-signals}
+- [ ] Integrate actual Claude quota hooks and Codex rate-limit feed; reject malformed recovery and expose failed hook writes {#activation-signals}
   by: cloud-failover-signals
+  tech: The branch has opt-in provider adapters, sanitized failure diagnostics and compare-and-check recovery. 62 CPU tests passed. Live authenticated provider transitions remain open.
 - [ ] Add canonical local supervisor role, scoped delegation, XHigh GPU, initial 300 steps subject to task tests {#activation-role}
-- [ ] Implement deterministic opt-in controller for logical project identity, generation-safe activation, compatible backend selection and launch rollback {#activation-controller}
+- [~] Implement deterministic opt-in controller for logical project identity, generation-safe activation, compatible backend selection and launch rollback {#activation-controller}
+  by: cloud-failover-signals
 - [ ] Simulate quota exhaustion, busy/blocked lanes, duplicate signals and native supervisor visibility {#activation-test}
 
 Use current F1–F3 store and Herdr lifecycle. No repeated upstream search for complete alternative; prior research found none adequate. Select validated GPU Q8 or suitable NPU, queue if unavailable; preserve shared execution. Offline design may proceed before hardware gates. No unsafe permission expansion or automatic unapproved actions.
@@ -219,7 +223,8 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, docs/FA
 needs: [handback]
 files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, tests/**, docs/FAILOVER.md]
 - [ ] Address check-then-act race with transactional reservation/idempotency and reconcile external effects {#recovery-fence}
-- [ ] Fix dedupe key collision and stable report identity; preserve schema migration and old history {#recovery-dedupe}
+- [~] Fix dedupe key collision and stable report identity; preserve schema migration and old history {#recovery-dedupe}
+  by: cloud-sharing
 - [ ] Test crashes at each transition, duplicate/lost notification, ack-before-action, DB failure/contention, restart and malformed signal {#recovery-inject}
 - [ ] Verify no lost durable reports or duplicate committed dispatch; document direct native/CLI actions outside managed fencing {#recovery-accept}
 

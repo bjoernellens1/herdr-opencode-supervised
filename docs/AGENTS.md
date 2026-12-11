@@ -21,7 +21,7 @@ Each template runs `hos agent --role R --backend B`: an interactive OpenCode ter
 
 - the first request takes the lease, checks memory, loads the model (serialized by the `model-start` lock);
 - the model is unloaded `HOS_WARM_TTL` seconds (default 120, host.env) after the last request;
-- `hos experiment` drops `preempt-gpu` (and `preempt-npu` with `--exclusive`) in `$XDG_RUNTIME_DIR/hos`; an idle warm model is unloaded at once and new loads are refused until the experiment ends;
+- `hos experiment` announces preemption by taking a per-accelerator reservation lock in `$XDG_RUNTIME_DIR/hos`. The gateway drains current requests and unloads idle warm models. New requests are refused on reserved lanes until the experiment exits.
 - a reserved accelerator answers `503` + `Retry-After`; ten idle chats hold nothing;
 - NPU requests select the profile from the request's model id; a switch is refused (503) while another profile is serving.
 

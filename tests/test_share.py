@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import threading
 import tempfile
 import types
 import unittest
@@ -128,6 +129,19 @@ class SharedWorker(ShareBase):
         self.assertEqual(events, ["ready", "run"])  # no stop, no check_memory, no second ready
         self.assertNotIn("start", ctl_calls)  # the shared worker never starts the server
 
+    def test_shared_worker_failure_before_opening_log_releases_registration(self):
+        task = self.worktree()
+        with patch.object(hos, "git", return_value=str(self.root)), \
+             patch.object(hos, "require_opencode_v2", return_value="2.5.0"), \
+             patch.object(hos, "require_shared_server"), patch.object(hos, "require_shared_owner"), \
+             patch.object(hos, "ensure_gateway"), patch.object(hos, "mem_available_gib", return_value=64.0), \
+             patch.object(hos, "require_local_gpu_model", side_effect=RuntimeError("weights unavailable")), \
+             patch.object(hos, "stop") as stop, patch.dict(os.environ, {"HOS_SHARE": "gpu"}):
+            with self.assertRaisesRegex(RuntimeError, "weights unavailable"):
+                hos.worker(self._args(task))
+            stop.assert_not_called()
+        self.assertEqual(hos.shared_registry(), [])
+
     def test_shared_worker_fails_when_server_not_running(self):
         task = self.worktree()
         ctl_inactive = types.SimpleNamespace(stdout="inactive\n")
@@ -147,7 +161,7 @@ class SharedRegistry(ShareBase):
                                   timeout=10, opencode=None, npu_profile=None)
 
     def test_attach_registers_accounting_and_gateway(self):
-        with patch.object(hos, "mem_available_gib", return_value=64.0), \
+        with patch.object(hos, "require_shared_owner"), patch.object(hos, "mem_available_gib", return_value=64.0), \
              patch.object(hos, "ensure_gateway") as eg:
             identity = hos.shared_attach("gpu", argparse.Namespace(name="w1", log=None), "worker")
         self.assertEqual(identity, "w1")
@@ -162,35 +176,120 @@ class SharedRegistry(ShareBase):
 
     def test_attach_memory_admission_and_session_knob(self):
         args = argparse.Namespace(name="w1", log=None)
-        with patch.object(hos, "mem_available_gib", return_value=4.0), patch.object(hos, "ensure_gateway") as eg:
+        with patch.object(hos, "require_shared_owner"), patch.object(hos, "mem_available_gib", return_value=4.0), patch.object(hos, "ensure_gateway") as eg:
             with self.assertRaisesRegex(RuntimeError, "Memory admission refused for shared session"):
                 hos.shared_attach("gpu", args, "worker")
         eg.assert_not_called()  # refused before touching the gateway
         self.assertEqual(hos.shared_registry(), [])
         # default session budget is 2 GiB (floor 16): 20 GiB free admits it ...
-        with patch.object(hos, "mem_available_gib", return_value=20.0), patch.object(hos, "ensure_gateway"):
+        with patch.object(hos, "require_shared_owner"), patch.object(hos, "mem_available_gib", return_value=20.0), patch.object(hos, "ensure_gateway"):
             hos.shared_attach("gpu", args, "worker")
         hos.shared_unregister("w1")
         # ... but a large HOS_SHARE_SESSION_GIB is still refused against the same memory
-        with patch.object(hos, "mem_available_gib", return_value=20.0), patch.object(hos, "ensure_gateway"), \
+        with patch.object(hos, "require_shared_owner"), patch.object(hos, "mem_available_gib", return_value=20.0), patch.object(hos, "ensure_gateway"), \
              patch.dict(os.environ, {"HOS_SHARE_SESSION_GIB": "64"}):
             with self.assertRaises(RuntimeError):
                 hos.shared_attach("gpu", args, "worker")
         self.assertEqual(hos.shared_registry(), [])
 
     def test_attach_gateway_failure_leaves_no_entry(self):
-        with patch.object(hos, "mem_available_gib", return_value=64.0), \
+        with patch.object(hos, "require_shared_owner"), patch.object(hos, "mem_available_gib", return_value=64.0), \
              patch.object(hos, "ensure_gateway", side_effect=RuntimeError("hos-gateway is not running")):
             with self.assertRaisesRegex(RuntimeError, "hos-gateway"):
                 hos.shared_attach("gpu", argparse.Namespace(name="w1", log=None), "worker")
         self.assertEqual(hos.shared_registry(), [])
 
     def test_identity_falls_back_to_log_stem_then_uuid(self):
-        with patch.object(hos, "mem_available_gib", return_value=64.0), patch.object(hos, "ensure_gateway"):
+        with patch.object(hos, "require_shared_owner"), patch.object(hos, "mem_available_gib", return_value=64.0), patch.object(hos, "ensure_gateway"):
             self.assertEqual(hos.shared_attach("gpu", argparse.Namespace(name=None, log="/var/log/hos/y.log"), "worker"), "y")
             identity = hos.shared_attach("gpu", argparse.Namespace(name=None, log=None), "worker")
         self.assertRegex(identity, r"^[0-9a-f]{12}$")
         hos.shared_unregister(identity)
+
+    def test_attach_requires_live_owner_and_respects_reservation(self):
+        args = argparse.Namespace(name="w1")
+        with contextlib.ExitStack() as owner, patch.object(hos, "mem_available_gib", return_value=64.0), \
+             patch.object(hos, "ensure_gateway") as gateway:
+            with self.assertRaisesRegex(RuntimeError, "no current lease holder"):
+                hos.shared_attach("gpu", args, "worker")
+            hos.acquire(owner, ["gpu", hos.experiment_lock("gpu")])
+            with self.assertRaisesRegex(hos.Busy, "reserved for an experiment"):
+                hos.shared_attach("gpu", args, "worker")
+        gateway.assert_not_called()
+        self.assertEqual(hos.shared_registry(), [])
+
+    def test_attach_rechecks_owner_after_gateway_start(self):
+        args = argparse.Namespace(name="w1")
+        with patch.object(hos, "mem_available_gib", return_value=64.0), patch.object(hos, "ensure_gateway"), \
+             patch.object(hos, "require_shared_owner", side_effect=[None, RuntimeError("owner exited")]):
+            with self.assertRaisesRegex(RuntimeError, "owner exited"):
+                hos.shared_attach("gpu", args, "worker")
+        self.assertEqual(hos.shared_registry(), [])
+
+    def test_parallel_attach_reserves_both_lanes_before_next_memory_check(self):
+        entering, finish = threading.Event(), threading.Event()
+        outcomes = []
+        first, next_worker = (argparse.Namespace(name=name) for name in ("first", "next"))
+
+        def ensure(_):
+            entering.set()
+            if not finish.wait(5):
+                raise RuntimeError("test did not release first attach")
+
+        def attach_first():
+            try:
+                outcomes.append(hos.shared_attach("gpu", first, "worker"))
+            except BaseException as exc:
+                outcomes.append(exc)
+
+        with patch.object(hos, "mem_available_gib", return_value=19.0), \
+             patch.object(hos, "require_shared_owner"), patch.object(hos, "ensure_gateway", side_effect=ensure):
+            first_thread = threading.Thread(target=attach_first, daemon=True)
+            first_thread.start()
+            try:
+                self.assertTrue(entering.wait(5))
+                with self.assertRaises(hos.Busy):
+                    hos.shared_attach("npu", next_worker, "quality")
+            finally:
+                finish.set()
+                first_thread.join(5)
+            self.assertFalse(first_thread.is_alive())
+            self.assertEqual(outcomes, ["first"])
+            with self.assertRaisesRegex(RuntimeError, "shared reservations 2.0 GiB"):
+                hos.shared_attach("npu", next_worker, "quality")
+            hos.shared_unregister("first")
+            self.assertEqual(hos.shared_attach("npu", next_worker, "quality"), "next")
+
+    def test_same_identity_cannot_replace_a_live_registration(self):
+        rec = self._live("first")
+        path = hos.STATE / "shared-first.json"
+        with self.assertRaisesRegex(hos.Busy, "already registered"):
+            hos.shared_attach("npu", argparse.Namespace(name="first"), "quality")
+        self.assertEqual(json.loads(path.read_text()), rec)
+
+    def test_new_model_admission_counts_live_shared_reservations(self):
+        self._live("gpu-sharer")
+        with patch.object(hos, "mem_available_gib", return_value=24.0):
+            with self.assertRaisesRegex(RuntimeError, "shared reservations 2.0 GiB"):
+                hos.check_memory("light", {})
+            hos.shared_unregister("gpu-sharer")
+            hos.check_memory("light", {})
+
+    def test_invalid_budget_refuses_before_contacting_the_gateway(self):
+        for budget in ("nan", "inf", "-2", "bad"):
+            with self.subTest(budget=budget), patch.dict(os.environ, {"HOS_SHARE_SESSION_GIB": budget}), \
+                 patch.object(hos, "ensure_gateway") as gateway:
+                with self.assertRaisesRegex(ValueError, "nonnegative finite"):
+                    hos.shared_attach("gpu", argparse.Namespace(name="w1"), "worker")
+                gateway.assert_not_called()
+        self.assertEqual(hos.shared_registry(), [])
+
+    def test_preallocated_shared_slot_can_have_zero_incremental_reservation(self):
+        with patch.dict(os.environ, {"HOS_SHARE_SESSION_GIB": "0"}), \
+             patch.object(hos, "mem_available_gib", return_value=16.0), \
+             patch.object(hos, "require_shared_owner"), patch.object(hos, "ensure_gateway"):
+            hos.shared_attach("gpu", argparse.Namespace(name="w1"), "worker")
+        self.assertEqual(hos.shared_registry()[0]["reservation_gib"], 0.0)
 
     def test_stale_entries_are_pruned_by_pid_liveness(self):
         self._live("live")
@@ -238,13 +337,17 @@ class ExperimentDrain(ShareBase):
     def test_unreachable_gateway_with_registered_shared_workers_refuses(self):
         self._live("w1")
         with patch.object(hos, "gateway_passthrough", return_value=None), patch.object(hos.time, "sleep") as sl:
-            with self.assertRaisesRegex(RuntimeError, r"gateway unreachable and shared workers still registered.*w1"):
+            with self.assertRaisesRegex(RuntimeError, r"gateway status unknown and shared workers still registered.*w1"):
                 hos.wait_passthrough_drain("gpu", 300)
         sl.assert_not_called()  # fail closed at once, no waiting out the deadline
 
-    def test_unreachable_gateway_without_shared_workers_proceeds(self):
-        with patch.object(hos, "gateway_passthrough", return_value=None):
+    def test_unreachable_gateway_without_shared_workers_requires_unloaded_backend(self):
+        with patch.object(hos, "gateway_passthrough", return_value=None), patch.object(hos, "assert_off") as off:
             hos.wait_passthrough_drain("gpu", 300)
+            off.assert_called_once_with("gpu")
+            off.side_effect = RuntimeError("still listening")
+            with self.assertRaisesRegex(RuntimeError, "gateway status unknown and gpu unload unverified"):
+                hos.wait_passthrough_drain("gpu", 300)
 
     def test_reachable_gateway_with_zero_active_proceeds(self):
         self._live("w1")
@@ -264,9 +367,24 @@ class ExperimentDrain(ShareBase):
         with patch.object(hos.urllib.request, "build_opener", side_effect=OSError("down")):
             self.assertIsNone(hos.gateway_passthrough("gpu"))
         opener = unittest.mock.MagicMock()
-        opener.open.return_value.__enter__.return_value = io.StringIO('{"active": 0}')
+        cases = (
+            ({"backend": "gpu", "passthrough_active": 0}, 0),
+            ({"backend": "gpu", "passthrough_active": 2}, 2),
+            ({"backend": "npu", "passthrough_active": 0}, None),
+            ({"backend": "gpu"}, None),
+            ({"passthrough_active": 0}, None),
+            ({"backend": "gpu", "passthrough_active": -1}, None),
+            ({"backend": "gpu", "passthrough_active": False}, None),
+            ({"backend": "gpu", "passthrough_active": "0"}, None),
+            ({"backend": "gpu", "passthrough_active": 0.0}, None),
+            ({"backend": "gpu", "passthrough_active": None}, None),
+            ([], None), ("idle", None), (None, None),
+        )
         with patch.object(hos.urllib.request, "build_opener", return_value=opener):
-            self.assertEqual(hos.gateway_passthrough("gpu"), 0)
+            for value, expected in cases:
+                with self.subTest(value=value):
+                    opener.open.return_value.__enter__.return_value = io.StringIO(json.dumps(value))
+                    self.assertIs(hos.gateway_passthrough("gpu"), expected)
 
 class PreemptFlag(ShareBase):
     def test_flag_owned_by_live_process_is_requested(self):
@@ -274,12 +392,12 @@ class PreemptFlag(ShareBase):
         hos.preempt_flag("gpu").write_text(str(os.getpid()))
         self.assertTrue(hos.preempt_requested("gpu"))
 
-    def test_flag_of_dead_owner_is_ignored_and_removed(self):
+    def test_flag_of_dead_owner_is_ignored_without_deleting_it(self):
         hos.STATE.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(["true"]); proc.wait()
         hos.preempt_flag("gpu").write_text(str(proc.pid))
         self.assertFalse(hos.preempt_requested("gpu"))
-        self.assertFalse(hos.preempt_flag("gpu").exists())
+        self.assertTrue(hos.preempt_flag("gpu").exists())
 
     def test_empty_flag_is_live_and_missing_flag_is_not(self):
         hos.STATE.mkdir(parents=True, exist_ok=True)
@@ -332,6 +450,11 @@ class StatusShared(ShareBase):
         self.assertIn("gpu: server active, lease free, assignments: -, shared: w1 (2 in-flight)", text)
         self.assertIn("npu: server active, lease free, assignments: -", text)
         self.assertNotIn("npu: server active, lease free, assignments: -, shared", text)
+
+    def test_status_reports_unknown_inflight_for_registered_workers(self):
+        self._live("w1")
+        with patch.object(hos, "gateway_passthrough", return_value=None):
+            self.assertIn("shared: w1 (in-flight unknown)", self._status())
 
     def test_status_unchanged_without_shared_workers(self):
         with patch.object(hos, "gateway_passthrough") as gp:

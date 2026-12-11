@@ -3,7 +3,7 @@
 
 Interactive OpenCode terminals point their hos-gpu / hos-npu provider at this gateway instead of the model
 servers. An idle chat then holds no accelerator: the first request takes the lease and loads the model, the model
-is unloaded `HOS_WARM_TTL` seconds after the last request, and an `hos experiment` (which drops a preempt flag)
+is unloaded `HOS_WARM_TTL` seconds after the last request, and an `hos experiment` reservation
 reclaims the accelerator as soon as nothing is running. Busy accelerators answer 503 + Retry-After."""
 import contextlib
 import http.client
@@ -105,30 +105,37 @@ class Lane:
         want = self.profile_for(model_id)
         with self.mutex:
             # Refuse even a warm-model request once an experiment is draining this lane (passthrough included).
-            if self.hos.preempt_requested(self.backend):
+            if hos.preempt_requested(self.backend):
                 raise Unavailable("accelerator reserved for an experiment")
             if self.held and want != self.profile:
-                if self.active:
+                if self.active or not self._release():
                     raise Unavailable(f"npu busy with profile {self.profile}", retry=10)
-                self._release()
             if not self.held:
                 if self.owner_running():
+                    if hos.preempt_requested(self.backend):
+                        raise Unavailable("accelerator reserved for an experiment")
                     self.passthrough_active += 1
                     return True
+                if self.passthrough_active:
+                    raise Unavailable("waiting for requests from the previous model owner", retry=5)
                 self._acquire(want)
             self.active += 1
             return False
 
     def _acquire(self, profile):
         hos = self.hos
-        if self.hos.preempt_requested(self.backend):
+        if hos.preempt_requested(self.backend):
             raise Unavailable("accelerator reserved for an experiment")
         stack = contextlib.ExitStack()
+        started = False
         try:
             with contextlib.ExitStack() as admission:
                 hos.acquire(admission, ["admission"])
+                if hos.preempt_requested(self.backend):
+                    raise hos.Busy(self.backend)
                 hos.acquire(stack, [self.backend])
             gate = hos.start_admission(stack)
+            hos.guard_exclusive_start(self.backend)
             hos.stop(self.backend)  # defensive: nothing else should be running on a lane we just leased
             key = (profile or "gpu")
             hos.check_memory(key, hos.host_env())
@@ -136,6 +143,7 @@ class Lane:
                 hos.select_npu_model(hos.NPU_PROFILES[profile])
             else:
                 hos.require_local_gpu_model()
+            started = True
             hos.ctl("start", hos.unit(self.backend))
             hos.ready(self.backend, hos.NPU_PROFILES[profile] if self.backend == "npu" else None)
             gate.close()
@@ -143,21 +151,37 @@ class Lane:
             stack.close()
             raise Unavailable(f"accelerator reserved ({exc})") from exc
         except BaseException as exc:
-            with contextlib.suppress(Exception):
-                hos.stop(self.backend)
+            if started:
+                with contextlib.suppress(Exception):
+                    hos.stop(self.backend)
             stack.close()
             raise Unavailable(f"model start failed: {exc}", retry=60) from exc
         self.stack, self.profile = stack, profile
 
     def _release(self):
-        try:
-            self.hos.stop(self.backend)
-        finally:
-            stack, self.stack, self.profile = self.stack, None, None
-            if stack:
-                stack.close()
-            with contextlib.suppress(FileNotFoundError):
-                self.preempt_flag().unlink()
+        # Serialize normal idle/profile-switch unload against shared registration.
+        # An experiment may still drain and unload a gateway-owned lane.
+        with contextlib.ExitStack() as release:
+            try:
+                self.hos.acquire(release, ["model-start"])
+            except self.hos.Busy:
+                return False
+            if not self.hos.preempt_requested(self.backend) and self.hos.shared_active(self.backend):
+                return False
+            try:
+                self.hos.stop(self.backend)
+            finally:
+                stack, self.stack, self.profile = self.stack, None, None
+                if stack:
+                    stack.close()
+            return True
+
+    def status(self):
+        """Order drain observations after any request already entering the lane."""
+        with self.mutex:
+            return {"backend": self.backend, "held": self.held, "active": self.active,
+                    "profile": self.profile, "passthrough_active": self.passthrough_active,
+                    "passthrough": self.passthrough_active > 0}
 
     def end(self, passthrough=False):
         with self.mutex:
@@ -489,10 +513,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
             return self.reply(200, {"object": "list", "data": [{"id": tag, "object": "model"}]})
         if self.path == "/hos/status":
-            return self.reply(200, {"backend": lane.backend, "held": lane.held, "active": lane.active,
-                                    "profile": lane.profile,
-                                    "passthrough_active": lane.passthrough_active,
-                                    "passthrough": lane.passthrough_active > 0})
+            return self.reply(200, lane.status())
         if self.path.rstrip("/").endswith("/models") and not lane.held:
             tags = [lane.hos.MODELS["gpu"]] if lane.backend == "gpu" else list(lane.hos.NPU_PROFILES.values())
             return self.reply(200, {"object": "list", "data": [{"id": t, "object": "model"} for t in tags]})

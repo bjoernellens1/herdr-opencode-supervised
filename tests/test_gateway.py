@@ -67,7 +67,66 @@ class LaneTests(Base):
         lane.preempt_flag().touch()
         self.assertTrue(lane.reap())
         self.assertEqual(self.hos.lease_status("gpu"), "free")
-        self.assertFalse(lane.preempt_flag().exists())
+        self.assertTrue(lane.preempt_flag().exists())
+
+    def test_live_reservation_survives_gateway_reap(self):
+        import contextlib
+        lane = self.lane()
+        lane.begin(None)
+        lane.end()
+        with contextlib.ExitStack() as reservation:
+            self.hos.acquire(reservation, [self.hos.experiment_lock("gpu")])
+            self.assertTrue(lane.reap())
+            self.assertFalse(lane.held)
+            self.assertTrue(self.hos.preempt_requested("gpu"))
+            with self.assertRaises(gw.Unavailable):
+                lane.begin(None)
+        self.assertFalse(self.hos.preempt_requested("gpu"))
+
+    def test_preempt_during_owner_probe_refuses_passthrough(self):
+        import contextlib
+        lane = self.lane()
+        with contextlib.ExitStack() as reservation:
+            def owner():
+                self.hos.acquire(reservation, [self.hos.experiment_lock("gpu")])
+                return True
+            with patch.object(lane, "owner_running", side_effect=owner):
+                with self.assertRaisesRegex(gw.Unavailable, "reserved"):
+                    lane.begin(None)
+            self.assertEqual(lane.status()["passthrough_active"], 0)
+
+    def test_status_waits_for_request_being_admitted(self):
+        lane = self.lane()
+        probing, release, querying = threading.Event(), threading.Event(), threading.Event()
+        snapshots = []
+
+        def owner():
+            probing.set()
+            return release.wait(5)
+
+        def status():
+            querying.set()
+            snapshots.append(lane.status())
+
+        with patch.object(lane, "owner_running", side_effect=owner):
+            request_thread = threading.Thread(target=lane.begin, daemon=True)
+            status_thread = threading.Thread(target=status, daemon=True)
+            request_thread.start()
+            try:
+                self.assertTrue(probing.wait(5))
+                status_thread.start()
+                self.assertTrue(querying.wait(5))
+                status_thread.join(.05)
+                self.assertTrue(status_thread.is_alive())
+            finally:
+                release.set()
+                request_thread.join(5)
+                if status_thread.ident is not None:
+                    status_thread.join(5)
+            self.assertFalse(request_thread.is_alive())
+            self.assertFalse(status_thread.is_alive())
+            self.assertEqual(snapshots[0]["passthrough_active"], 1)
+            lane.end(passthrough=True)
 
     def test_requests_refused_while_experiment_holds_lease(self):
         import contextlib
@@ -303,7 +362,7 @@ class PassthroughTests(Base):
         self.assertFalse(lane.held)
         self.assertNotIn(("ctl", "start", "hos-gpu.service"), self.events)  # an unverified owner never triggers a start
 
-    def test_stale_preempt_flag_of_dead_owner_does_not_block_the_gateway(self):
+    def test_stale_preempt_flag_of_dead_owner_is_ignored(self):
         import subprocess
         proc = subprocess.Popen(["true"]); proc.wait()
         lane = self.lane()
@@ -311,7 +370,7 @@ class PassthroughTests(Base):
         lane.preempt_flag().write_text(str(proc.pid))
         lane.begin(None)  # dead owner: flag ignored, request served
         lane.end()
-        self.assertFalse(lane.preempt_flag().exists())
+        self.assertTrue(lane.preempt_flag().exists())
 
     def test_preempt_flag_refuses_passthrough_too(self):
         import contextlib

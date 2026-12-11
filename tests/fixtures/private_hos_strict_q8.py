@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify one approved constrained native cancellation or send through the installed Q8 gateway."""
+"""Verify one constrained native cancellation, send or rebind through the installed Q8 gateway."""
 
 import argparse
 from contextlib import ExitStack, closing, contextmanager, suppress
@@ -26,6 +26,7 @@ from native_opencode_readiness import marker_ready
 import private_hos_activation as activation
 from private_hos_activation import CLOUD, DELEGATION_SCOPE, LOCAL, PROJECT, SCRIPTS, StaticGateway, load_launcher, probe
 from private_hos_continuation import contains_json_object, scripted_stream
+from private_hos_handback import save_checkpoint
 from private_hos_managed_q8_gateway import InstalledLane, gpu_receipts_after, metric_boundary, private_environment, require, sha
 from private_hos_running_worker_handback import actor, json_bytes, wait_for
 from private_hos_scoped_q8_worker import native_export
@@ -93,8 +94,8 @@ class WireGateway(BaseHTTPRequestHandler):
                     require(len(results) == previous, "unexpected tool result count on the wire")
                     if previous:
                         receipt = state.read_receipt()
-                        require(receipt["state"] == "applied" and contains_json_object(results, receipt),
-                                "the follow-up request did not carry the exact durable action receipt")
+                        require(contains_json_object(results, receipt),
+                                "the follow-up request did not carry the exact durable tool receipt")
                 state.forwarded.append({"sha256": sha(raw), "bytes": size, "strict_scoped": is_primary})
         except (OSError, RuntimeError, TypeError, ValueError, AttributeError, KeyError, sp.SubprocessError) as error:
             state.errors.append(str(error))
@@ -198,6 +199,8 @@ class StrictTrial:
         self.kind = args.action
         self.tool = f"{SCOPED_PREFIX}hos_{self.kind}"
         self.nonce = uuid.uuid4().hex[:12]
+        if self.kind == "rebind":
+            return  # The controller supplies the generation before the turn.
         self.spawn_id, self.action_id = f"fixture-spawn-{self.nonce}", f"fixture-{self.kind}-{self.nonce}"
         self.params = {"action_id": self.action_id, "spawn_action_id": self.spawn_id}
         if self.kind == "send":
@@ -213,7 +216,8 @@ class StrictTrial:
                            f"After its applied receipt, reply with this exact line and stop: {self.answer}")
 
     def tool_receipt(self, row):
-        if self.kind == "send" and row.get("state") == "applied":
+        require(row and row.get("state") == "applied", "the approved action lacks a durable applied receipt")
+        if self.kind == "send":
             ref = re.fullmatch(r"[a-f0-9]{32}:t[0-9a-z]+:turn:([0-9]{1,20})", row["reference"])
             require(ref is not None and int(ref[1]) < 2**64, "the durable send lacks an exact native submission turn")
             return {**row, "delivery": {"submitted": True, "turn": int(ref[1])}}
@@ -247,6 +251,8 @@ class StrictTrial:
         core = native("server", "status", "--json")["core"]["id"]
         require(generation == 2 and attempt["profile"] == "q8" and attempt["backend"] == "gpu"
                 and f"{DELEGATION_SCOPE}={worker}" in parent["argv"] and marker_ready(parent), "activation scope or readiness differs")
+        if self.kind == "rebind":
+            return self.verify_rebind(root, worker, env, native, controller, attempt, parent, core)
         # Seed the ledger with a disposable unprivileged process observed on the
         # private native core. The approval, model tool call and native action are real.
         worktree_key = sha(os.fsencode(worker))
@@ -274,26 +280,8 @@ class StrictTrial:
             payload["message_sha256"] = sha(self.params["text"].encode())
         digest = sha(json_bytes(payload))
         controller("action-approve", self.action_id, *pin, "--kind", self.kind, "--target", target, "--payload-sha256", digest)
-        scope = {**actor(env, LOCAL, generation), "HOS_MCP_LOCAL_SUPERVISOR": "1",
-                 "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"], "HC_TERMINAL_ID": terminal}
-        schemas = runpy.run_path(str(ROOT / "docs/bench/opencode-scoped-tools.py"))["managed_schemas"](scope)
-        require(set(schemas) == MANAGED and not self.wire.forwarded and not self.wire.errors,
-                "scope was unexpected or a request preceded approval")
-        self.wire.read_receipt = lambda: self.tool_receipt(controller("action-status", self.action_id))
-        self.wire.schemas, self.wire.prompt = schemas, self.prompt
-        metrics = self.lane.hos["METRICS"] if self.lane else None
-        boundary = metric_boundary(metrics) if metrics is not None else None
-        sent = native("send", "--json", "--if", "idle", "--", terminal, self.prompt)
-        require(sent.get("started") is True and sent.get("turn") == 0, "private native first turn did not start")
-
-        def completed():
-            ready = not self.lane or self.lane.verify_running()
-            current = native("get", terminal, "--json")
-            require(current["state"] == "live" and current["pid"] == parent["pid"]
-                    and not self.wire.errors, f"native strict turn failed: {self.wire.errors}")
-            return ready and marker_ready(current) and self.answer in native("read", terminal, "--json", "--lines", "0")["text"]
-
-        wait_for(completed, "strict native action did not finish in the bounded window", seconds=self.args.turn_seconds)
+        wire = self.verify_turn(env, native, attempt, parent,
+                                lambda: self.tool_receipt(controller("action-status", self.action_id)))
         row = controller("action-status", self.action_id)
         expected = {"id": self.action_id, "project": PROJECT, "holder": LOCAL, "generation": generation,
                     "kind": self.kind, "state": "applied", "target": target, "payload_sha256": digest}
@@ -322,17 +310,44 @@ class StrictTrial:
                 and native("server", "status", "--json")["core"]["id"] == core
                 and {item["address"] for item in native("ls", "--all", "--json")["terminals"]} == {terminal, address},
                 "the disposable worker scope or terminal inventory differs")
-        _, export = native_export(self.args.opencode, self.checkout, env)
-        verify_export(export, self, exported)
-        db_path = Path(env["HOS_SUPERVISOR_STATE_DIR"]) / "supervisor.db"
-        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+        with read_ledger(env) as db:
             actions = db.execute("SELECT id, kind, state FROM supervisor_actions WHERE project=? ORDER BY kind", (PROJECT,)).fetchall()
         require(actions == [(self.action_id, self.kind, "applied"), (self.spawn_id, "spawn", "applied")]
                 and controller("action-status") is None and controller("inbox") == [], "unexpected additional durable action or report")
         controller("check", *pin)
+        self.verify_clean(env, worker)
+        return {**wire, "action_receipt": row, "action_count": 1, **effect, "other_native_or_durable_effects": 0}
+
+    def verify_clean(self, env, worker):
         for checkout in (self.checkout, worker):
             require(not sp.check_output(["git", "status", "--porcelain"], env=env, cwd=checkout, timeout=5),
                     "the strict request introduced unexpected checkout changes")
+
+    def verify_turn(self, env, native, attempt, parent, read_receipt):
+        terminal = attempt["terminal"]
+        scope = {**actor(env, LOCAL, attempt["generation"]), "HOS_MCP_LOCAL_SUPERVISOR": "1",
+                 "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"], "HC_TERMINAL_ID": terminal}
+        schemas = runpy.run_path(str(ROOT / "docs/bench/opencode-scoped-tools.py"))["managed_schemas"](scope)
+        require(set(schemas) == MANAGED and not self.wire.forwarded and not self.wire.errors,
+                "scope was unexpected or a request preceded approval")
+        self.wire.read_receipt = read_receipt
+        self.wire.schemas, self.wire.prompt = schemas, self.prompt
+        metrics = self.lane.hos["METRICS"] if self.lane else None
+        boundary = metric_boundary(metrics) if metrics is not None else None
+        sent = native("send", "--json", "--if", "idle", "--", terminal, self.prompt)
+        require(sent.get("started") is True and sent.get("turn") == 0, "private native first turn did not start")
+
+        def completed():
+            ready = not self.lane or self.lane.verify_running()
+            current = native("get", terminal, "--json")
+            require(current["state"] == "live" and current["pid"] == parent["pid"]
+                    and not self.wire.errors, f"native strict turn failed: {self.wire.errors}")
+            return (ready and marker_ready(current) and sum(row["strict_scoped"] for row in self.wire.forwarded) == 2
+                    and self.answer in native("read", terminal, "--json", "--lines", "0")["text"])
+
+        wait_for(completed, "strict native action did not finish in the bounded window", seconds=self.args.turn_seconds)
+        _, export = native_export(self.args.opencode, self.checkout, env)
+        verify_export(export, self, read_receipt())
         require(len(self.wire.forwarded) in (2, 3) and sum(item["strict_scoped"] for item in self.wire.forwarded) == 2,
                 "expected both strict requests carrying the same four schemas")
         if self.lane:
@@ -343,8 +358,73 @@ class StrictTrial:
                     "the CPU endpoint did not receive the exact forwarded bytes")
         closed = {name: {**schema, "additionalProperties": False} for name, schema in schemas.items()}
         return {"strict_tools": sorted(schemas), "closed_schema_sha256": sha(json_bytes(closed)), "wire_requests": self.wire.forwarded,
-                "action_receipt": row, "action_count": 1, "terminal_receipt_visible": True, **effect,
-                "other_native_or_durable_effects": 0}
+                "terminal_receipt_visible": True}
+
+    def verify_rebind(self, root, worker, env, native, controller, attempt, parent, core):
+        generation, terminal, activation_id = attempt["generation"], attempt["terminal"], attempt["id"]
+        pin = ("--holder", LOCAL, "--generation", str(generation))
+        checkpoint, saved, artifacts = save_checkpoint(root, parent, env, controller, pin)
+        recovery = controller("signal", "--source", attempt["source"], "--kind", "quota_recovered",
+                              "--dedupe", "fixture-recovery", "--expect-exhausted", str(attempt["signal_id"]))
+        common = (*pin, "--attempt", activation_id, "--checkpoint-sequence", str(saved["sequence"]))
+        staged = controller("handback-stage", *common, "--recovery-signal", str(recovery["id"]), "--pending", "preserve", "--approve")
+        require((staged["owner"]["state"], staged["owner"]["pending_holder"]) == ("managed_handback_pending", CLOUD),
+                "private handback was not staged for the original cloud holder")
+        aborted = controller("handback-abort", *common, "--approve")["owner"]
+        new_generation = generation + 1
+        require((aborted["holder"], aborted["generation"], aborted["state"]) == (LOCAL, new_generation, "active"),
+                "approved abort did not rotate the same local owner")
+        controller("check", *pin, expect=3)
+        expected = {"project": PROJECT, "id": activation_id, "holder": LOCAL, "generation": new_generation,
+                    "terminal": terminal, "core": core}
+        self.params = {"generation": new_generation}
+        self.answer = f"Rebound generation {new_generation} on {terminal} for test {self.nonce}"
+        self.prompt = (f"The operator approved an abort of the staged cloud handback. Adopt generation {new_generation} "
+                       f"on this existing supervisor terminal. Call {self.tool} exactly once with {json.dumps(self.params)}. "
+                       f"After its receipt, reply with the single line 'Rebound generation <generation> on <terminal> "
+                       f"for test {self.nonce}', filling both fields from the tool receipt. Then stop.")
+
+        def bindings():
+            with read_ledger(env) as db:
+                return db.execute("SELECT activation_id, generation, terminal, core FROM activation_rebinds WHERE project=?",
+                                  (PROJECT,)).fetchall()
+
+        def receipt():
+            require(bindings() == [(activation_id, new_generation, terminal, core)],
+                    "expected one durable rebind for the original native activation")
+            return expected
+
+        require(not bindings(), "rebind occurred before the native model turn")
+        wire = self.verify_turn(env, native, attempt, parent, receipt)
+        current = native("get", terminal, "--json")
+        require(all(current[key] == parent[key] for key in ("address", "pid", "argv", "labels", "cwd"))
+                and native("server", "status", "--json")["core"]["id"] == core
+                and {item["address"] for item in native("ls", "--all", "--json")["terminals"]} == {terminal},
+                "rebind changed the original native supervisor identity")
+        controller("check", *pin, expect=3)
+        controller("check", "--holder", LOCAL, "--generation", str(new_generation))
+        context = controller("handover-context", "--artifact-root", str(artifacts))
+        require(context["handover"]["checkpoint"] == checkpoint
+                and context["verification"] == {"plan": {"status": "verified"},
+                                               "evidence": {"native-readiness": {"status": "verified"}}},
+                "the approved handback checkpoint changed during rebind")
+        with read_ledger(env) as db:
+            audit, = db.execute("SELECT detail FROM journal WHERE project=? AND event='local_supervisor_rebound'",
+                                (PROJECT,)).fetchall()
+            require(db.execute("SELECT COUNT(*) FROM supervisor_actions WHERE project=?", (PROJECT,)).fetchone() == (0,),
+                    "unexpected additional scoped action")
+        require(json.loads(audit[0]) == {"activation_id": activation_id, "holder": LOCAL, "terminal": terminal,
+                                         "core": core, "launch_generation": generation, "generation": new_generation},
+                "the rebind audit differs from the accepted tool receipt")
+        self.verify_clean(env, worker)
+        return {**wire, "rebind_receipt": receipt(), "rebind_count": 1, "launch_generation": generation,
+                "old_generation_fenced": True, "same_native_supervisor": True, "checkpoint_verified": True,
+                "other_scoped_actions": 0}
+
+
+def read_ledger(env):
+    path = Path(env["HOS_SUPERVISOR_STATE_DIR"]) / "supervisor.db"
+    return closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True))
 
 
 def verify_export(snapshot, trial, receipt):
@@ -397,16 +477,16 @@ def live_trial(args, lane, wire):
         repo.mkdir()
         env[DELEGATION_SCOPE] = str(worker)
 
-        def run(exe, *argv, expect=0, timeout=15):
-            result = sp.run([exe, *argv], env=env, cwd=repo, capture_output=True, text=True, timeout=timeout)
+        def run(exe, *argv, expect=0, timeout=15, data=None):
+            result = sp.run([exe, *argv], env=env, cwd=repo, input=data, capture_output=True, text=True, timeout=timeout)
             require(result.returncode == expect, f"private {Path(exe).name} {argv[0]} returned {result.returncode}: {result.stderr[:250]}")
             return result.stdout
 
         def native(*argv):
             return json.loads(run(args.hc, *argv))
 
-        def controller(command, *argv, expect=0):
-            raw = run(sys.executable, str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, command, *argv, expect=expect)
+        def controller(command, *argv, expect=0, data=None):
+            raw = run(sys.executable, str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, command, *argv, expect=expect, data=data)
             return json.loads(raw) if raw else None
 
         run("git", "init", "-q")
@@ -443,7 +523,8 @@ def main():
     parser.add_argument("--relay", nargs=3, help=argparse.SUPPRESS)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--cpu", action="store_true", help="private scripted provider with real native HOS and OpenCode")
-    parser.add_argument("--action", choices=("cancel", "send"), default="cancel", help="one approved disposable-worker action")
+    parser.add_argument("--action", choices=("cancel", "send", "rebind"), default="cancel",
+                        help="one approved action in the disposable native HOS scope")
     parser.add_argument("--approved-managed-window", action="store_true")
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--profile-sha256")

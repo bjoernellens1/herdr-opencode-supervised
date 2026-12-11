@@ -246,3 +246,28 @@ exact synthetic fill and the request is in the fill phase. The receipt
 records the requested cap overall and marks each modified fill request.
 Approval, compaction, recall and full-window requests retain their original
 bodies. This variant keeps the same short-probe acceptance gates.
+
+On December 11, the first short host run reached its four-minute time budget.
+Native telemetry showed a synthetic fill was still processing after the server
+had generated over 13,000 tokens in total. The changed run capped five exact
+synthetic fills, with 131 completion tokens reported on each. It completed one
+native compaction at 71,661 prompt tokens. The stored checkpoint and forwarded
+recall both contained all four literal label-value pairs. The checkpoint-only
+recall matched all six facts. Available memory stayed above 41.90 GiB against
+the 16 GiB floor. Cleanup verified the profile digests, unloaded both managed
+backends and released the reservation. This qualifies the 128K-declared
+format diagnostic on the one-slot 512K service.
+
+On December 12, the full two-cycle verbatim-ledger run passed with managed
+Q8/MTP at 512K and one slot. OpenCode 2.5.1 sent native compaction requests at
+444,406 and 451,257 prompt tokens. Both source checks passed, including the
+standalone approval update in cycle 2. The stored checkpoints and forwarded
+recalls retained every literal label-value pair. The two checkpoint-only
+recalls reproduced all six and all seven facts exactly, respectively.
+
+RAM and SSD checkpoints were disabled. The native stall watchdog remained at
+300 seconds. The reservation sampled at least 41.92 GiB available with a 16 GiB
+floor over about 13 minutes. The original host and candidate profile digests
+matched, the private drop-in was removed, both managed backends unloaded, and
+all leases released. This qualifies the one-slot 512K verbatim-ledger workload.
+The two-slot near-limit benchmark still needs sufficient admitted memory.

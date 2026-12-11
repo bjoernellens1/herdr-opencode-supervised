@@ -1,12 +1,14 @@
 """Quota-exhaustion detection (F3): the hos-supervisor signal log, the pure `quota_state`
 function, and the hos-quota-hook adapters. All state goes to a temp dir via
 HOS_SUPERVISOR_STATE_DIR; no real hc, no network, CPU-only."""
-import importlib.machinery, importlib.util, json, os, sqlite3, subprocess, sys, tempfile, unittest
+import importlib.machinery, importlib.util, json, os, sqlite3, subprocess, sys, tempfile, textwrap, unittest
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 SUP = SCRIPTS / "hos-supervisor"
 HOOK = SCRIPTS / "hos-quota-hook"
+CLAUDE_STOP = {"hook_event_name": "Stop", "session_id": "s1", "stop_hook_active": False,
+               "last_assistant_message": "Finished."}
 
 _ld = importlib.machinery.SourceFileLoader("hos_sup_quota", str(SUP))
 _spec = importlib.util.spec_from_loader("hos_sup_quota", _ld)
@@ -112,13 +114,16 @@ class QuotaBase(unittest.TestCase):
         res = self.sup(*args, expect=expect, env=env)
         return json.loads(res.stdout) if res.stdout.strip() else None
 
-    def hook(self, mode, stdin_text, env=None):
-        """Run the hook; it must ALWAYS exit 0 and print nothing."""
-        res = subprocess.run([sys.executable, str(HOOK), mode], input=stdin_text,
-                             capture_output=True, text=True, env=env or self.env, timeout=60)
-        self.assertEqual(res.returncode, 0, f"hook {mode}: {res.stderr}")
+    def hook(self, mode, stdin_text, *opts, env=None, expect=0, stderr=""):
+        """Check hook output and any bounded operational diagnostic."""
+        res = subprocess.run([sys.executable, str(HOOK), mode, *opts], input=stdin_text,
+                             capture_output=True, text=True, env=env or self.env, timeout=10)
+        self.assertEqual(res.returncode, expect, f"hook {mode}: {res.stderr}")
         self.assertEqual(res.stdout, "")
-        self.assertEqual(res.stderr, "")
+        if stderr:
+            self.assertIn(stderr, res.stderr)
+        else:
+            self.assertEqual(res.stderr, "")
         return res
 
     def signal_rows(self):
@@ -202,7 +207,7 @@ class SignalLogCLI(QuotaBase):
         detail = json.loads(row["detail"])
         self.assertEqual(detail["error"], "rate_limit")
         self.assertEqual(detail["session_id"], "s1")
-        self.assertEqual(len(detail["error_details"]), 500)  # truncated to 500 chars
+        self.assertNotIn("error_details", detail)  # provider text is excluded from durable records
         self.hook("claude", json.dumps({"hook_event_name": "StopFailure", "session_id": "s2",
                                         "error": "billing_error"}))
         self.assertEqual(self.quota_status("claude")["status"], "exhausted")
@@ -218,12 +223,12 @@ class SignalLogCLI(QuotaBase):
         self.hook("claude", json.dumps({"hook_event_name": "StopFailure", "session_id": "s1",
                                         "error": "rate_limit"}))
         self.assertEqual(self.quota_status("claude")["status"], "exhausted")
-        self.hook("claude", json.dumps({"hook_event_name": "Stop", "session_id": "s1"}))
+        self.hook("claude", json.dumps(CLAUDE_STOP))
         self.assertEqual(self.quota_status("claude")["status"], "ok")
         self.assertEqual([r["kind"] for r in self.signal_rows()], ["quota_exhausted", "quota_recovered"])
 
     def test_hook_claude_stop_without_exhaustion_writes_nothing(self):
-        self.hook("claude", json.dumps({"hook_event_name": "Stop", "session_id": "s1"}))
+        self.hook("claude", json.dumps(CLAUDE_STOP))
         self.hook("claude", json.dumps({"hook_event_name": "SessionStart", "session_id": "s1"}))
         self.hook("claude", json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1"}))
         self.assertEqual(self.signal_rows(), [])
@@ -253,7 +258,7 @@ class SignalLogCLI(QuotaBase):
                                "rateLimitReachedType": None}}
         self.hook("codex", json.dumps(snap))
         self.assertEqual(self.quota_status("codex")["status"], "exhausted")
-        self.assertEqual(self.signal_rows()[0]["dedupe_key"], "1796999999")  # earliest resetsAt
+        self.assertTrue(self.signal_rows()[0]["dedupe_key"].startswith("1796999999|"))
         ok = {"rateLimits": {"primary": {"usedPercent": 5, "resetsAt": 1797000000},
                              "secondary": {"usedPercent": 1, "resetsAt": 1797000100},
                              "rateLimitReachedType": None}}
@@ -270,9 +275,9 @@ class SignalLogCLI(QuotaBase):
 
     def test_hook_codex_reached_type(self):
         self.hook("codex", json.dumps({"rateLimits": {"primary": {"usedPercent": 10, "resetsAt": 1},
-                                                      "rateLimitReachedType": "soft"}}))
+                                                      "rateLimitReachedType": "rate_limit_reached"}}))
         self.assertEqual(self.quota_status("codex")["status"], "exhausted")
-        self.assertEqual(self.signal_rows()[0]["dedupe_key"], "reached")
+        self.assertTrue(self.signal_rows()[0]["dedupe_key"].startswith("reached|"))
 
     # --- D1 regressions: re-exhaustion after recovery must not be swallowed by the dedupe key ---
 
@@ -292,7 +297,7 @@ class SignalLogCLI(QuotaBase):
                                   "error": "rate_limit"})
         self.hook("claude", stopfailure)
         self.assertEqual(self.quota_status("claude")["status"], "exhausted")
-        self.hook("claude", json.dumps({"hook_event_name": "Stop", "session_id": "s1"}))
+        self.hook("claude", json.dumps(CLAUDE_STOP))
         self.assertEqual(self.quota_status("claude")["status"], "ok")
         self.hook("claude", stopfailure)  # SAME session+error after recovery: must insert a new row
         self.hook("claude", stopfailure)  # ... and repeat within the new epoch still dedupes
@@ -307,7 +312,7 @@ class SignalLogCLI(QuotaBase):
                             "notification_type": "quota_auto_resume_x"})
         self.hook("claude", notif)
         self.assertEqual(self.quota_status("claude")["status"], "exhausted")
-        self.hook("claude", json.dumps({"hook_event_name": "Stop", "session_id": "s1"}))
+        self.hook("claude", json.dumps(CLAUDE_STOP))
         self.assertEqual(self.quota_status("claude")["status"], "ok")
         self.hook("claude", notif)
         exhausted = [r for r in self.signal_rows() if r["kind"] == "quota_exhausted"]
@@ -316,19 +321,19 @@ class SignalLogCLI(QuotaBase):
 
     def test_hook_codex_reexhaust_after_recovery_inserts_new_row(self):
         reached = json.dumps({"rateLimits": {"primary": {"usedPercent": 10, "resetsAt": 1},
-                                             "rateLimitReachedType": "soft"}})
+                                             "rateLimitReachedType": "rate_limit_reached"}})
         self.hook("codex", reached)
         self.assertEqual(self.quota_status("codex")["status"], "exhausted")
-        self.assertEqual(self.signal_rows()[0]["dedupe_key"], "reached")
+        self.assertTrue(self.signal_rows()[0]["dedupe_key"].startswith("reached|"))
         self.hook("codex", json.dumps({"rateLimits": {"primary": {"usedPercent": 5, "resetsAt": 2},
-                                                      "rateLimitReachedType": None}}))
+                                                      "secondary": None, "rateLimitReachedType": None}}))
         self.assertEqual(self.quota_status("codex")["status"], "ok")
         self.hook("codex", reached)  # same constant "reached" key after recovery
         self.hook("codex", reached)
         exhausted = [r for r in self.signal_rows() if r["kind"] == "quota_exhausted"]
         self.assertEqual(len(exhausted), 2)
-        self.assertEqual(exhausted[0]["dedupe_key"], "reached")
-        self.assertNotEqual(exhausted[1]["dedupe_key"], "reached")
+        self.assertTrue(exhausted[0]["dedupe_key"].startswith("reached|"))
+        self.assertNotEqual(exhausted[1]["dedupe_key"], exhausted[0]["dedupe_key"])
         self.assertEqual(self.quota_status("codex")["status"], "exhausted")
 
     def test_signal_exhaustion_epoch_is_per_source_and_project(self):
@@ -357,7 +362,7 @@ class SignalLogCLI(QuotaBase):
     def test_hook_codex_bare_object_and_string_numbers(self):
         self.hook("codex", json.dumps({"primary": {"usedPercent": "100", "resetsAt": "42"}}))
         self.assertEqual(self.quota_status("codex")["status"], "exhausted")
-        self.assertEqual(self.signal_rows()[0]["dedupe_key"], "42")
+        self.assertTrue(self.signal_rows()[0]["dedupe_key"].startswith("42|"))
         # missing/odd fields are tolerated
         self.hook("codex", json.dumps({"rateLimits": {"primary": {"usedPercent": None},
                                                       "rateLimitReachedType": None}, "junk": 5}))
@@ -377,11 +382,117 @@ class SignalLogCLI(QuotaBase):
         blocked.write_text("i am not a directory")  # state dir cannot be created/used
         env = dict(self.env, HOS_SUPERVISOR_STATE_DIR=str(blocked))
         self.hook("claude", json.dumps({"hook_event_name": "StopFailure", "session_id": "s",
-                                        "error": "rate_limit"}), env=env)
-        self.hook("claude", json.dumps({"hook_event_name": "Stop", "session_id": "s"}), env=env)
-        self.hook("codex", json.dumps({"rateLimits": {"primary": {"usedPercent": 100, "resetsAt": 1}}}),
-                 env=env)
+                                        "error": "rate_limit", "error_details": "private text"}),
+                  env=env, stderr="hos-quota-hook: claude signal failed (exit 1)\n")
+        self.hook("claude", json.dumps(CLAUDE_STOP), env=env,
+                  stderr="hos-quota-hook: claude quota-status failed (exit 1)\n")
+        result = self.hook("codex", json.dumps({"rateLimits": {"primary": {"usedPercent": 100, "resetsAt": 1}}}),
+                           env=env, stderr="hos-quota-hook: codex signal failed (exit 1)\n")
+        self.assertNotIn(str(blocked), result.stderr)
         self.hook("codex", "garbage", env=env)
+
+    def test_guarded_recovery_only_applies_to_the_current_exhaustion(self):
+        def exhaust(key):
+            return self.sup_json("signal", "--source", "claude", "--kind", "quota_exhausted",
+                                 "--dedupe", key)["id"]
+
+        first = exhaust("first")
+        latest = exhaust("latest")
+        recovery = ("signal", "--source", "claude", "--kind", "quota_recovered", "--expect-exhausted")
+        self.assertEqual(self.sup_json(*recovery, str(first)), {"stale": True})
+        self.assertEqual(self.sup_json("--project", "unrelated", *recovery, str(latest)), {"stale": True})
+        self.assertEqual(self.quota_status("claude")["signal_id"], latest)
+        applied = self.sup_json(*recovery, str(latest))
+        self.assertEqual(self.sup_json(*recovery, str(latest)), {"stale": True})
+        self.assertEqual(self.quota_status("claude")["signal_id"], applied["id"])
+        self.assertEqual(len(self.signal_rows()), 3)
+
+    def test_claude_recovery_requires_same_session_and_completed_turn(self):
+        self.hook("claude", json.dumps({"hook_event_name": "StopFailure", "session_id": "s1",
+                                        "error": "rate_limit"}))
+        for payload in (
+            dict(CLAUDE_STOP, session_id="unrelated"),
+            dict(CLAUDE_STOP, hook_event_name="SessionStart"),
+            dict(CLAUDE_STOP, stop_hook_active=True),
+            dict(CLAUDE_STOP, last_assistant_message="  "),
+            dict(CLAUDE_STOP, last_assistant_message=["not a supported field"]),
+        ):
+            self.hook("claude", json.dumps(payload))
+        self.assertEqual(self.quota_status("claude")["status"], "exhausted")
+        self.hook("claude", json.dumps(CLAUDE_STOP))
+        self.assertEqual(self.quota_status("claude")["status"], "ok")
+        self.assertNotIn("Finished.", self.signal_rows()[-1]["detail"])
+
+    def test_codex_sparse_stale_or_other_bucket_does_not_clear_exhaustion(self):
+        full = {"limitId": "codex", "primary": {"usedPercent": 20, "resetsAt": 10, "windowDurationMins": 60},
+                "secondary": {"usedPercent": 30, "resetsAt": 20}, "rateLimitReachedType": None}
+        exhausted = dict(full, secondary={"usedPercent": 100, "resetsAt": 20})
+        notification = {"method": "account/rateLimits/updated", "params": {"rateLimits": exhausted}}
+        self.hook("codex", json.dumps(notification))
+        for payload in (
+            {"rateLimits": None},
+            {"rateLimits": dict(full, limitId="codex_other")},
+            {"rateLimits": dict(full, secondary=None)},
+            {"rateLimits": dict(full, secondary={"usedPercent": 20, "resetsAt": 19})},
+            {"rateLimits": dict(full, primary=dict(full["primary"], windowDurationMins=5))},
+            {"rateLimits": dict(full, primary={"usedPercent": True, "resetsAt": 10})},
+            {"rateLimits": dict(full, secondary={"usedPercent": "NaN", "resetsAt": 20})},
+            {"rateLimits": dict(full, rateLimitReachedType="unrecognized")},
+            {"rateLimits": dict(full, spendControlReached=True)},
+            {"rateLimits": {key: value for key, value in full.items() if key != "rateLimitReachedType"}},
+            {"rateLimitsByLimitId": {"codex_other": full}, "rateLimits": full},
+        ):
+            self.hook("codex", json.dumps(payload))
+        self.assertEqual(self.quota_status("codex")["status"], "exhausted")
+        self.hook("codex", json.dumps({"id": 13, "result": {"rateLimitsByLimitId": {"codex": full}}}))
+        self.assertEqual(self.quota_status("codex")["status"], "ok")
+
+    def test_codex_can_recover_when_the_account_only_has_a_secondary_window(self):
+        full = {"limitId": "codex", "primary": None,
+                "secondary": {"usedPercent": 100, "resetsAt": 20}, "rateLimitReachedType": None}
+        self.hook("codex", json.dumps({"rateLimits": full}))
+        self.assertEqual(self.quota_status("codex")["status"], "exhausted")
+        full["secondary"] = {"usedPercent": 20, "resetsAt": 40}
+        self.hook("codex", json.dumps({"rateLimits": full}))
+        self.assertEqual(self.quota_status("codex")["status"], "ok")
+
+    def test_codex_stream_matches_only_native_quota_notifications(self):
+        snap = {"limitId": "codex", "primary": {"usedPercent": 100, "resetsAt": 60},
+                "secondary": None, "rateLimitReachedType": None}
+        events = [
+            {"method": "account/rateLimits/updated", "params": {"rateLimits": snap}},
+            {"method": "thread/updated", "params": {"rateLimits": dict(snap, primary={"usedPercent": 1, "resetsAt": 70})}},
+        ]
+        oversized = "x" * (load_hook().MAX_INPUT + 20)
+        self.hook("codex", oversized + "\n" + "\n".join(map(json.dumps, events)) + "\n", "--stream")
+        self.assertEqual(self.quota_status("codex")["status"], "exhausted")
+
+    def test_codex_watch_correlates_read_and_prefers_native_update(self):
+        proxy = Path(self.tmp.name) / "codex"
+        proxy.write_text("#!" + sys.executable + "\n" + textwrap.dedent("""\
+            import json
+            import sys
+            assert sys.argv[1:] == ["app-server", "proxy"]
+            def read():
+                return json.loads(sys.stdin.readline())
+            def send(payload):
+                print(json.dumps(payload), flush=True)
+            assert read()["method"] == "initialize"
+            send({"id": 0, "result": {}})
+            assert read()["method"] == "initialized"
+            assert read() == {"id": 1, "method": "account/rateLimits/read"}
+            snapshot = {"limitId": "codex", "primary": {"usedPercent": 100, "resetsAt": 60},
+                        "secondary": None, "rateLimitReachedType": None}
+            send({"method": "account/rateLimits/updated", "params": {"rateLimits": snapshot}})
+            good = dict(snapshot, primary={"usedPercent": 1, "resetsAt": 60})
+            send({"id": 1, "result": {"rateLimits": good}})
+            send({"id": 23, "result": {"rateLimits": good}})
+        """))
+        proxy.chmod(0o700)
+        env = dict(self.env, PATH=str(proxy.parent) + os.pathsep + os.environ.get("PATH", ""))
+        self.hook("codex", "", "--watch", env=env, expect=1,
+                  stderr="hos-quota-hook: codex watch app-server connection closed")
+        self.assertEqual([row["kind"] for row in self.signal_rows()], ["quota_exhausted"])
 
     def test_existing_db_without_signals_table_is_upgraded(self):
         self.state.mkdir(parents=True, exist_ok=True)

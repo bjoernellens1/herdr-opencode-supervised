@@ -53,61 +53,63 @@ re-exhaustion. `quota_recovered`/`api_error` keys are never folded.
 
 ### Claude Code hooks
 
-`hos-quota-hook claude` reads one Claude Code hook payload (JSON) on stdin. It maps:
-
-| `hook_event_name` | condition | signal |
-|---|---|---|
-| `StopFailure` | `error` in `{rate_limit, billing_error}` | `quota_exhausted` (dedupe `{session_id}\|{error}`) |
-| `StopFailure` | any other `error` | `api_error` |
-| `Stop`, `SessionStart` | claude `quota-status` is `exhausted` | `quota_recovered` (dedupe `{session_id}\|{event}\|{minute}`) |
-| `Notification` | `notification_type` starts with `quota_auto_resume` | `quota_exhausted` (dedupe `{session_id}\|{notification_type}`) |
-| (unknown) | — | ignored |
-
-Add to `~/.claude/settings.json` (merge with existing `hooks`; do not overwrite other settings):
-
-```json
-{
-  "hooks": {
-    "StopFailure": [
-      { "matcher": "rate_limit|billing_error",
-        "hooks": [ { "type": "command", "command": "hos-quota-hook claude" } ] }
-    ],
-    "Stop": [
-      { "hooks": [ { "type": "command", "command": "hos-quota-hook claude" } ] }
-    ],
-    "Notification": [
-      { "hooks": [ { "type": "command", "command": "hos-quota-hook claude" } ] }
-    ]
-  }
-}
-```
-
-### Codex snapshots
-
-Codex has **no hook system** (app-server only), so snapshots are fed manually. Take an
-`account/rateLimits/read` result from a codex app-server session and pipe it in:
+Start a supervisor session with the bundled opt-in settings overlay. Use the same logical project
+key as the supervisor store and expose the installed `hos-quota-hook` on the session's PATH.
 
 ```sh
-hos-quota-hook codex < snapshot.json
+HOS_SUPERVISOR_PROJECT=project-name claude --settings /absolute/path/to/claude/quota-hooks.json
 ```
 
-`{"rateLimits": {"primary": {"usedPercent": 100, "resetsAt": 1796999999}, "secondary": {...},
-"rateLimitReachedType": null}}` (or the same object without the `rateLimits` wrapper) is `exhausted`
-if any window has `usedPercent >= 100` **or** `rateLimitReachedType` is non-null/non-empty; the dedupe
-key is the string of the earliest `resetsAt` among exhausted windows (or `reached`). Otherwise, if
-codex is currently `exhausted`, a `quota_recovered` is signalled. Missing/odd fields (numbers as
-strings, nulls) are tolerated.
+The overlay observes the native [Claude Code hook events](https://code.claude.com/docs/en/hooks).
+`StopFailure` records quota exhaustion for the documented rate-limit and billing errors, and
+records other recognized failure types as API errors. HOS discards provider error bodies and
+assistant text. The existing `quota_auto_resume_*` notification match remains available for
+clients that emit it.
 
-### The hook always stays out of the way
+A successful main-agent `Stop` can recover the current Claude exhaustion only when it has a
+nonempty final response, has `stop_hook_active: false`, and comes from the same session.
+Session start, interruption, a different session and incomplete events provide no recovery proof.
+The hooks use a short synchronous timeout to preserve event ordering.
 
-`hos-quota-hook` reads exactly one JSON document on stdin and **always exits 0, printing nothing** —
-even on garbage input, an unknown mode, or a store error — because a hook must never block the agent.
-It locates the sibling `hos-supervisor` next to itself and invokes it with `sys.executable`, so
-`HOS_SUPERVISOR_STATE_DIR` is honoured through the inherited environment.
+### Codex app-server feed
 
-### Caveat (explicit, unverified)
+Run the listener under the same logical project key as the Codex supervisor. It attaches to the
+existing trusted local [Codex app-server](https://learn.chatgpt.com/docs/app-server), reads
+`account/rateLimits/read` once, and consumes `account/rateLimits/updated` notifications. It
+creates no daemon, account login, thread or agent turn. It exits with a diagnostic when the
+socket disconnects, so the owner can reconcile the feed.
 
-It is **unverified whether `StopFailure` fires during Claude Code's interactive usage-limit wait
-state.** The `Notification` `quota_auto_resume_*` event and statusline `rate_limits` are therefore
-additional triggers, not replacements. Codex has no hook at all (app-server only), so its detection
-depends on manually feeding `account/rateLimits/read` snapshots.
+```sh
+HOS_SUPERVISOR_PROJECT=project-name hos-quota-hook codex --watch
+```
+
+A client that already owns the app-server transport can route its native quota notifications
+and correlated `account/rateLimits/read` responses into `hos-quota-hook codex --stream` as JSONL.
+For a one-shot check, `hos-quota-hook codex < snapshot.json` still accepts the result, its
+JSON-RPC response, or a bare snapshot. Match response IDs to the read request before forwarding
+methodless results. Use one ordered feed for the intended account and project.
+
+HOS only uses the canonical `codex` bucket. A recognized native reached classification or an
+observed window at 100% establishes exhaustion. The signature in its dedupe key captures window
+evidence and lets changed exhaustion evidence reach the journal even when reset times match.
+Recovery needs an explicit clear classification, both window fields (each a valid observation
+or explicit null), and at least one observed healthy window. Previously observed windows must remain present with
+consistent duration and a reset time that does not move backwards. Malformed, sparse or
+unrelated snapshots leave the quota state alone.
+
+### Signal writes and recovery guard
+
+`hos-supervisor signal --expect-exhausted ID` records a recovery only if that exhaustion remains the
+latest current quota signal for the same project and source. It performs the check in the signal
+transaction. A stale attempt returns `{"stale":true}` and leaves the journal untouched. Operator
+signals and the default `quota-status` output remain available. Use `quota-status --include-signal`
+when the current record's evidence is needed.
+
+One-shot and stream adapters produce no stdout and exit zero. A failed store operation emits a
+short stderr diagnostic with the operation and exit status or timeout. Each store call has a
+one-second timeout. HOS omits provider payloads, paths and child error output from diagnostics.
+Malformed inputs are ignored. Adapter evidence does not transfer ownership on its own.
+
+The installed Codex schema and Claude flag have been checked. The fixtures cover native message
+shapes, proxy sequencing and stale recovery. Authenticated account quota transitions and the
+interactive Claude quota-wait notification still require live qualification.

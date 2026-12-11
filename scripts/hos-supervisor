@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS signals(
 
 SIGNAL_KINDS = ("quota_exhausted", "quota_recovered", "api_error")
 QUOTA_KINDS = ("quota_exhausted", "quota_recovered")
+DEFAULT_QUOTA_MAX_AGE = 21600.0
 
 
 def state_dir():
@@ -319,6 +320,9 @@ def quota_state(rows, now, max_age, source=None):
 def cmd_signal(args):
     if args.kind not in SIGNAL_KINDS:
         raise Usage(f"--kind must be one of {', '.join(SIGNAL_KINDS)} (got {args.kind!r})")
+    expected = args.expect_exhausted
+    if expected is not None and (expected < 1 or args.kind != "quota_recovered"):
+        raise Usage("--expect-exhausted requires a positive signal ID and quota_recovered")
     detail = args.detail if args.detail is not None else "{}"
     try:
         parsed = json.loads(detail)
@@ -334,6 +338,16 @@ def cmd_signal(args):
     try:
         row = owner_row(db, args.project)
         generation = row["generation"] if row else 0
+        if expected is not None:
+            current = db.execute(
+                "SELECT id, kind FROM signals WHERE project=? AND source=? AND kind IN (?,?) AND ts>? "
+                "ORDER BY ts DESC, id DESC LIMIT 1",
+                (args.project, args.source, *QUOTA_KINDS, time.time() - DEFAULT_QUOTA_MAX_AGE),
+            ).fetchone()
+            if current is None or current["kind"] != "quota_exhausted" or current["id"] != expected:
+                db.rollback()
+                print(json.dumps({"stale": True}))
+                return EXIT_OK
         if args.kind == "quota_exhausted":
             # A static dedupe key would swallow a re-exhaustion that follows a recovery
             # (exhaust -> recover -> exhaust, same natural key). Fold a per-(project, source)
@@ -385,7 +399,11 @@ def cmd_quota_status(args):
     rows = [dict(r) for r in db.execute(
         "SELECT * FROM signals WHERE project=? AND source=? AND kind IN (?,?)",
         (args.project, args.source, QUOTA_KINDS[0], QUOTA_KINDS[1]))]
-    print(json.dumps(quota_state(rows, time.time(), args.max_age, source=args.source)))
+    status = quota_state(rows, time.time(), args.max_age, source=args.source)
+    if args.include_signal:
+        row = next((row for row in rows if row["id"] == status["signal_id"]), None)
+        status["detail"] = json.loads(row["detail"]) if row else None
+    print(json.dumps(status))
     return EXIT_OK
 
 
@@ -425,12 +443,15 @@ def main(argv=None):
     s.add_argument("--kind", required=True, help=f"one of: {', '.join(SIGNAL_KINDS)}")
     s.add_argument("--dedupe", default=None, help="dedupe key (default: a fresh uuid4 hex)")
     s.add_argument("--detail", default=None, help="JSON object, at most 2000 bytes (default: {})")
+    s.add_argument("--expect-exhausted", type=int,
+                   help="only record recovery when this source's current exhaustion has the specified ID")
     s = sub.add_parser("signals", help="list the project's signals, newest last")
     s.add_argument("--source", default=None)
     s.add_argument("--tail", type=int, default=50)
     s = sub.add_parser("quota-status", help="deterministic quota state for a source from its signals")
     s.add_argument("--source", required=True)
-    s.add_argument("--max-age", dest="max_age", type=float, default=21600.0)
+    s.add_argument("--max-age", dest="max_age", type=float, default=DEFAULT_QUOTA_MAX_AGE)
+    s.add_argument("--include-signal", action="store_true", help="include detail for the current quota signal")
     args = p.parse_args(argv)
     args.project = args.project or os.environ.get("HOS_SUPERVISOR_PROJECT") or "default"
     handlers = {"init": cmd_init, "owner": cmd_owner, "report": cmd_report, "inbox": cmd_inbox,

@@ -1139,14 +1139,20 @@ def result(args):
         raise ValueError(f"No saved result for {args.name!r} (agents save one when they auto-close).")
     sys.stdout.write(path.read_text())
 
-def durable_report(worker, text):
+def durable_report(worker, text, *, producer=None, report_id=None):
     """Store a copy of the report in the supervisor store (best effort). Returns the report id, or None on failure."""
+    command = [sys.executable, str(Path(__file__).resolve().with_name("hos-supervisor")),
+               "report", "--worker", worker, f"--text={text}"]
+    if report_id is not None:
+        command.append(f"--id={report_id}")
+    elif producer:
+        command.append(f"--producer={producer}")
     try:
-        res = sp.run([sys.executable, str(Path(__file__).resolve().with_name("hos-supervisor")),
-                      "report", "--worker", worker, "--text", text],
-                     capture_output=True, text=True, timeout=30)
+        res = sp.run(command, capture_output=True, text=True, timeout=30)
         if res.returncode == 0:
             return json.loads(res.stdout).get("id")
+        if res.returncode == 4:
+            raise RuntimeError(res.stderr.strip() or "report identity conflict")
     except (OSError, ValueError, sp.SubprocessError):
         pass
     return None
@@ -1165,7 +1171,13 @@ def report(args):
             info = json.loads(hc("get", me, "--json").stdout or "{}")
         except (OSError, ValueError, sp.SubprocessError, RuntimeError):
             parent_unknown = True
-    report_id = durable_report(info.get("name") or me or "unknown", text)
+    requested_id = getattr(args, "id", None)
+    if requested_id == "":
+        raise ValueError("Report ID must be nonempty")
+    # A retry can resolve the worker name even if the first attempt could only
+    # read its terminal ID. Keep the durable identity independent of that lookup.
+    report_id = durable_report(info.get("name") or me or "unknown", text,
+                               producer=f"herdr:{me}" if me else None, report_id=requested_id)
     parent = info.get("parent")
     if parent_unknown:
         raise RuntimeError(f"could not determine the parent terminal; report stored as {report_id}" if report_id
@@ -2521,7 +2533,9 @@ def main():
     ag.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")
     ag.add_argument("--exit-after-idle", type=int, metavar="SECONDS",
                     help="close the agent and its terminal after this long idle following real work (0 = never; env HOS_AGENT_IDLE_EXIT)")
-    rp = subs.add_parser("report", help="Worker: send a short message to the agent that started you"); rp.add_argument("text", nargs="+")
+    rp = subs.add_parser("report", help="Worker: send a short message to the agent that started you")
+    rp.add_argument("--id", help="explicit identity for a report or its retries")
+    rp.add_argument("text", nargs="+")
     rs = subs.add_parser("result", help="Print the saved last answer of an auto-closed agent"); rs.add_argument("name")
     ag.add_argument("dir", nargs="?")
     e = subs.add_parser("experiment")

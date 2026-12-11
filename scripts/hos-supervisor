@@ -9,6 +9,7 @@ Exit codes: 0 ok, 2 usage/not found, 3 FENCED, 4 conflict. Ownership changes via
 commands or the opt-in staged activation protocol. The controller does not start processes.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -55,6 +56,10 @@ CREATE TABLE IF NOT EXISTS activations(
     backend TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, terminal TEXT, reason TEXT,
     created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(project, signal_id));
 CREATE INDEX IF NOT EXISTS signals_recent ON signals(project, source, ts DESC, id DESC);
+CREATE TABLE IF NOT EXISTS exhaustion_keys(
+    project TEXT NOT NULL, source TEXT NOT NULL, recovery_id INTEGER NOT NULL,
+    natural_key TEXT NOT NULL, signal_id INTEGER NOT NULL UNIQUE, display_key TEXT NOT NULL,
+    PRIMARY KEY(project, source, recovery_id, natural_key));
 """
 
 SIGNAL_KINDS = ("quota_exhausted", "quota_recovered", "api_error")
@@ -146,13 +151,21 @@ def cmd_report(args):
     data = args.text.encode()
     if not 1 <= len(data) <= 4000:
         raise Usage("text must be 1..4000 bytes")
-    rid = args.id or uuid.uuid4().hex
+    if args.id == "" or args.producer == "":
+        raise Usage("report ID and producer must be nonempty")
+    sender = ("producer", args.producer) if args.producer else ("worker", args.worker)
+    key = ["hos-report-v1", args.project, sender, args.text]
+    rid = args.id or hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()[:32]
     db = connect(args.project)
     db.execute("BEGIN IMMEDIATE")
     try:
         row = owner_row(db, args.project)
         generation = row["generation"] if row else 0
-        if db.execute("SELECT 1 FROM reports WHERE id=? AND project=?", (rid, args.project)).fetchone():
+        existing = db.execute("SELECT body FROM reports WHERE id=? AND project=?",
+                              (rid, args.project)).fetchone()
+        if existing:
+            if existing["body"] != args.text:
+                raise Conflict("report ID already identifies a different report")
             db.rollback()
             print(json.dumps({"id": rid, "duplicate": True}))
             return EXIT_OK
@@ -346,6 +359,7 @@ def cmd_signal(args):
     if len(detail.encode()) > 2000:
         raise Usage("--detail must be at most 2000 bytes")
     dedupe = args.dedupe or uuid.uuid4().hex
+    storage_key = dedupe
     db = connect(args.project)
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -361,33 +375,46 @@ def cmd_signal(args):
                 db.rollback()
                 print(json.dumps({"stale": True}))
                 return EXIT_OK
-        if args.kind == "quota_exhausted":
-            # A static dedupe key would swallow a re-exhaustion that follows a recovery
-            # (exhaust -> recover -> exhaust, same natural key). Fold a per-(project, source)
-            # recovery epoch into the effective key: epoch 0 keeps the plain key, epoch N>=1
-            # stores "KEY#eN". Repeats within one epoch still dedupe; each recovery opens a
-            # new epoch, so a genuine re-exhaustion always inserts a fresh row.
-            epoch = db.execute("SELECT COUNT(*) FROM signals WHERE project=? AND source=? "
-                               "AND kind='quota_recovered'",
-                               (args.project, args.source)).fetchone()[0]
-            if epoch:
-                dedupe = f"{dedupe}#e{epoch}"
-        if db.execute("SELECT 1 FROM signals WHERE project=? AND source=? AND kind=? AND dedupe_key=?",
-                      (args.project, args.source, args.kind, dedupe)).fetchone():
+        exhaustion = args.kind == "quota_exhausted"
+        recovery_id = 0
+        display_key = dedupe
+        if exhaustion:
+            epoch, recovery_id = db.execute(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM signals WHERE project=? AND source=? "
+                "AND kind='quota_recovered'", (args.project, args.source),
+            ).fetchone()
+            display_key = f"{dedupe}#e{epoch}" if epoch else dedupe
+            storage_key = display_key
+        existing = db.execute(
+            "SELECT id FROM signals WHERE project=? AND source=? AND kind=? AND dedupe_key=?",
+            (args.project, args.source, args.kind, storage_key),
+        ).fetchone()
+        duplicate = existing is not None and (not exhaustion or existing["id"] > recovery_id)
+        if exhaustion and not duplicate:
+            duplicate = db.execute(
+                "SELECT 1 FROM exhaustion_keys WHERE project=? AND source=? AND recovery_id=? AND natural_key=?",
+                (args.project, args.source, recovery_id, dedupe),
+            ).fetchone() is not None
+        if duplicate:
             db.rollback()
             print(json.dumps({"duplicate": True}))
             return EXIT_OK
+        if existing:
+            # Keep the older signal intact. CLI keys contain no NUL, so this
+            # encoding lives outside the legacy decoration's namespace.
+            storage_key = "\x00" + json.dumps([recovery_id, dedupe], separators=(",", ":"))
         cur = db.execute("INSERT INTO signals(project, ts, source, kind, dedupe_key, detail) "
                          "VALUES (?,?,?,?,?,?)",
-                         (args.project, time.time(), args.source, args.kind, dedupe, detail))
-        journal(db, args.project, "signal", {"id": cur.lastrowid, "source": args.source,
-                                             "kind": args.kind, "dedupe": dedupe, "generation": generation})
+                         (args.project, time.time(), args.source, args.kind, storage_key, detail))
+        record = {"id": cur.lastrowid, "source": args.source, "kind": args.kind,
+                  "dedupe": display_key, "generation": generation}
+        if exhaustion:
+            db.execute("INSERT INTO exhaustion_keys VALUES (?,?,?,?,?,?)",
+                       (args.project, args.source, recovery_id, dedupe, cur.lastrowid, display_key))
+            record.update(natural_key=dedupe, recovery_id=recovery_id)
+        journal(db, args.project, "signal", record)
         db.commit()
         print(json.dumps({"id": cur.lastrowid, "duplicate": False}))
-        return EXIT_OK
-    except sqlite3.IntegrityError:
-        db.rollback()  # lost a same-key race: still a no-op duplicate
-        print(json.dumps({"duplicate": True}))
         return EXIT_OK
     except BaseException:
         db.rollback()
@@ -396,12 +423,21 @@ def cmd_signal(args):
 
 def cmd_signals(args):
     db = connect(args.project)
-    sql = "SELECT * FROM signals WHERE project=?"
+    sql = ("SELECT s.*, e.display_key, e.natural_key, e.recovery_id FROM signals s "
+           "LEFT JOIN exhaustion_keys e ON e.signal_id=s.id WHERE s.project=?")
     params = [args.project]
     if args.source:
-        sql += " AND source=?"
+        sql += " AND s.source=?"
         params.append(args.source)
-    rows = [dict(r) for r in db.execute(sql + " ORDER BY ts DESC, id DESC LIMIT ?", (*params, args.tail))]
+    rows = []
+    for row in db.execute(sql + " ORDER BY s.ts DESC, s.id DESC LIMIT ?", (*params, args.tail)):
+        signal = dict(row)
+        display_key = signal.pop("display_key")
+        if display_key is None:
+            del signal["natural_key"], signal["recovery_id"]
+        else:
+            signal["dedupe_key"] = display_key
+        rows.append(signal)
     rows.reverse()  # newest last
     print(json.dumps(rows))
     return EXIT_OK
@@ -653,7 +689,9 @@ def main(argv=None):
     s = sub.add_parser("report", help="store a durable report (dedupes by id)")
     s.add_argument("--worker", required=True)
     s.add_argument("--text", required=True)
-    s.add_argument("--id", default=None)
+    identity = s.add_mutually_exclusive_group()
+    identity.add_argument("--id", help="explicit identity for a report or its retries")
+    identity.add_argument("--producer", help="stable identity when the worker display name can change")
     s = sub.add_parser("inbox", help="list the project's reports, oldest first")
     s.add_argument("--unacked", action="store_true")
     s = sub.add_parser("ack", help="acknowledge a report; fenced")

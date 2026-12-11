@@ -8,12 +8,12 @@ increasing `generation`. Ownership can be active, pending handback or pending ac
 | Command | Effect |
 |---|---|
 | `init --holder H` | create owner (generation 1) |
-| `report --worker W --text T [--id ID]` | durable report; same id = no-op (duplicate prevention); works with no owner row |
+| `report --worker W --text T [--id ID | --producer P]` | durable report, available without an owner row |
 | `inbox [--unacked]`, `ack ID --holder H --generation G` | acks are fenced and idempotent |
 | `transfer --to H [--from H0] [--abort-handback]` | generation += 1; refused while a handback is pending unless `--abort-handback` (journals the cancelled target) |
 | `handback --to H` / `claim --holder H` | old holder is fenced immediately; only the target may claim (generation += 1) |
 | `check --holder H --generation G` | exit 0 only for the active holder at that generation, else exit 3 `FENCED:` |
-| `signal --source S --kind K [--dedupe KEY] [--detail JSON]` | record a quota/API signal; kinds `quota_exhausted`, `quota_recovered`, `api_error`; repeating `(source, kind, dedupe)` is a no-op `{"duplicate": true}` |
+| `signal --source S --kind K [--dedupe KEY] [--detail JSON]` | record a quota/API signal of kind `quota_exhausted`, `quota_recovered`, or `api_error` |
 | `signals [--source S] [--tail N]` | list the project's signals, newest last |
 | `quota-status --source S [--max-age SECONDS]` | deterministic quota state from the signal log (default max age 21600 s) |
 | `activation-plan` / `activation-reserve` | choose a qualified lane for a current quota exhaustion and reserve a new generation once |
@@ -32,7 +32,20 @@ are never fenced. A server adopts the current generation at startup if it is the
 - Check-then-act window: the fence check and the `hc` call are separate processes, so one in-flight dispatch authorised just
   before a transfer can still execute (bounded to one action; every later call is fenced). Closing it would need `hc` to
   revalidate the generation at action time.
-- `hos report` ids are random per call: a retried report can be stored twice (consumers dedupe by content/worker).
+
+## Durable report retries
+
+`hos report` stores a copy before sending it to the parent terminal. The default durable ID
+uses the project, the Herdr terminal ID when available, and the message text. A retry resolves
+to the same ID even when the first attempt could only use the terminal ID as the worker name.
+Direct `hos-supervisor report` calls use the worker name by default and accept a stable producer
+identity through `--producer`.
+
+Use `hos report --id ID "message"` to record distinct events with identical text. Reuse that ID
+and text to retry one event. Reusing the ID with different text returns a conflict. Durable
+retries preserve the original worker name, generation, and acknowledgement. Earlier reports
+keep their existing IDs. A retry can resend the parent-terminal notification because `hc send`
+has no idempotency key.
 
 ## Quota detection (F3)
 
@@ -40,12 +53,13 @@ Native quota-exhaustion detection via a durable **signal log** in the controller
 adapters** — no terminal-screen parsing. A signal is a row `(project, ts, source, kind, dedupe_key,
 detail)` where `source` names the producer (`claude`, `codex`, …) and `kind` is one of
 `quota_exhausted`, `quota_recovered`, `api_error`. Every insert runs in `BEGIN IMMEDIATE` and journals
-a row; a repeated `(project, source, kind, dedupe_key)` is a no-op returning `{"duplicate": true}`.
-**Re-exhaustion:** because limits recur, `quota_exhausted` inserts fold a per-`(project, source)`
-recovery epoch (the count of `quota_recovered` rows for that source at insert time) into the stored
-key — plain key for epoch 0, `KEY#eN` for `N >= 1` — so repeats within one epoch still dedupe to one
-row, while the same natural key after a recovery inserts a new row and `quota-status` reports the
-re-exhaustion. `quota_recovered`/`api_error` keys are never folded.
+a row. Recovery and API error repeats dedupe by project, source, kind, and key.
+
+Exhaustion repeats dedupe by project, source, latest recovery ID, and the producer's original key.
+The first recovery opens a new epoch, which allows the same natural key to record another exhaustion.
+The signal history preserves legacy rows and the historical `KEY#eN` display format. New exhaustion
+rows expose `natural_key` and `recovery_id` so clients can distinguish a producer's literal suffix
+from an epoch suffix. Recovery CAS still checks the current unexpired exhaustion ID.
 
 `quota-status` is a **pure deterministic function** of the signals for one source: consider only
 `quota_exhausted`/`quota_recovered` newer than `now - max_age` (default 21600 s), take the newest

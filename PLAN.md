@@ -225,8 +225,9 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, docs/FA
 needs: [handback]
 files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, tests/**, docs/FAILOVER.md]
 - [ ] Address check-then-act race with transactional reservation/idempotency and reconcile external effects {#recovery-fence}
-- [~] Fix dedupe key collision and stable report identity; preserve schema migration and old history {#recovery-dedupe}
+- [x] Fix dedupe key collision and stable report identity; preserve schema migration and old history {#recovery-dedupe}
   by: cloud-sharing
+  tech: The additive SQLite index distinguishes exhaustion by natural key and recovery epoch while retaining legacy signal rows. Terminal-linked report retries reuse the stored identity and acknowledgment. CPU tests cover history migration, simultaneous retries and stale recovery checks. External notifications can still repeat.
 - [ ] Test crashes at each transition, duplicate/lost notification, ack-before-action, DB failure/contention, restart and malformed signal {#recovery-inject}
 - [ ] Verify no lost durable reports or duplicate committed dispatch; document direct native/CLI actions outside managed fencing {#recovery-accept}
 

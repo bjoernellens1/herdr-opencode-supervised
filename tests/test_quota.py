@@ -1,7 +1,8 @@
 """Quota-exhaustion detection (F3): the hos-supervisor signal log, the pure `quota_state`
 function, and the hos-quota-hook adapters. All state goes to a temp dir via
 HOS_SUPERVISOR_STATE_DIR; no real hc, no network, CPU-only."""
-import importlib.machinery, importlib.util, json, os, sqlite3, subprocess, sys, tempfile, textwrap, unittest
+import importlib.machinery, importlib.util, json, os, sqlite3, subprocess, sys, tempfile, textwrap, time, unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -358,6 +359,40 @@ class SignalLogCLI(QuotaBase):
         self.sup("signal", "--source", "claude", "--kind", "api_error", "--dedupe", "e1")
         self.assertEqual([r["dedupe_key"] for r in self.sup_json("signals", "--source", "claude")],
                          ["r1", "x#e1", "r2", "e1"])
+
+    def test_literal_suffix_in_legacy_history_does_not_hide_new_exhaustion(self):
+        self.state.mkdir()
+        with sqlite3.connect(self.state / "supervisor.db") as db:
+            db.executescript(OLD_SCHEMA + """
+                CREATE TABLE signals(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, ts REAL,
+                    source TEXT, kind TEXT, dedupe_key TEXT, detail TEXT,
+                    UNIQUE(project, source, kind, dedupe_key));
+            """)
+            for kind, key in (("quota_exhausted", "x#e1"), ("quota_recovered", "r1"),
+                              ("quota_exhausted", "legacy#e1")):
+                db.execute("INSERT INTO signals(project, ts, source, kind, dedupe_key, detail) "
+                           "VALUES ('default', ?, 'claude', ?, ?, '{}')", (time.time(), kind, key))
+        old_history = self.signal_rows()
+        signal = ("signal", "--source", "claude")
+        exhausted = (*signal, "--kind", "quota_exhausted", "--dedupe")
+        self.assertEqual(self.sup_json(*exhausted, "legacy"), {"duplicate": True})
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.sup_json(*exhausted, "x"), range(4)))
+        inserted = [result for result in results if not result["duplicate"]]
+        self.assertEqual(len(inserted), 1)
+        fresh = inserted[0]
+        self.assertEqual(self.sup_json(*exhausted, "x"), {"duplicate": True})
+        self.assertEqual(self.signal_rows()[:3], old_history)
+        history = self.sup_json("signals")
+        self.assertEqual(history[:3], old_history)
+        self.assertEqual(history[-1]["dedupe_key"], "x#e1")
+        self.assertEqual((history[-1]["natural_key"], history[-1]["recovery_id"]), ("x", 2))
+        self.assertEqual(self.quota_status("claude")["signal_id"], fresh["id"])
+        recover = (*signal, "--kind", "quota_recovered", "--dedupe", "r2", "--expect-exhausted")
+        self.assertEqual(self.sup_json(*recover, "3"), {"stale": True})
+        self.assertFalse(self.sup_json(*recover, str(fresh["id"]))["duplicate"])
+        self.assertFalse(self.sup_json(*exhausted, "x")["duplicate"])
 
     def test_hook_codex_bare_object_and_string_numbers(self):
         self.hook("codex", json.dumps({"primary": {"usedPercent": "100", "resetsAt": "42"}}))

@@ -201,7 +201,7 @@ files: [scripts/hos, scripts/hos-mcp, scripts/hos-acp, scripts/hos-mirror, herdr
   tech: The shared GPU worker path verifies the approved native action, terminal, checkout and Q8 lane before joining the HOS registry. CPU fixtures preserve the supervisor slot and assign durable reports to the same project. Live deployment and both accelerator paths still require qualification.
 - [~] Demonstrate attach, steer, cancel, durable report, session recovery and parent disappearance {#native-recovery}
   by: cloud-sharing
-  tech: The real Herdr server canceled the exact scoped disposable worker. A private run killed the MCP adapter before it could record the receipt. Restart and reconciliation preserved the cancellation and the supervisor terminal. Remaining operations and sustained workload behavior still need qualification.
+  tech: The real Herdr server canceled the exact scoped disposable worker. A private run killed the MCP adapter before it could record the receipt. Restart and reconciliation preserved the cancellation and the supervisor terminal. A private native lifecycle fixture used real attach and detach, rebound the original supervisor after an aborted handback, then killed the scoped parent during a second handback. The same worker reattached, accepted one approved steering turn and durably reported under the new generation. Real model-turn continuity and persistent session recovery remain open.
 
 Use exact pinned worktrees/HEAD and scoped assignments. Do not use hc send for TUI slash commands. Preserve one interactive native session per logical agent. No cloud model fallback.
 

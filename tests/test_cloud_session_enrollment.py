@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 import runpy
 import sqlite3
 import subprocess
@@ -320,9 +321,15 @@ class CloudSessionEnrollment(SupBase):
         self.assertEqual(json.loads(raw.splitlines()[0])["source_sha256"], native_digest)
         self.assertNotIn(b"private synthetic text", raw)
         self.assertNotIn(str(native).encode(), raw + json.dumps(result).encode())
-        original_artifact = artifact.stat()
+        # A retry reads the artifact and may refresh atime on a relatime mount.
+        os.utime(artifact, ns=(0, artifact.lstat().st_mtime_ns))
+        original_artifact = artifact.lstat()
         self.assertEqual(self.capture(receipt, source), result)
-        self.assertEqual(artifact.stat(), original_artifact)
+        retried_artifact = artifact.lstat()
+        for field in ("st_dev", "st_ino", "st_uid", "st_gid", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns"):
+            with self.subTest(artifact_metadata=field):
+                self.assertEqual(getattr(retried_artifact, field), getattr(original_artifact, field))
+        self.assertEqual(artifact.read_bytes(), raw)
         with native.open("ab") as stream:
             stream.write(native.read_bytes().splitlines()[-1] + b"\n")
         self.capture(receipt, source, expect=4)

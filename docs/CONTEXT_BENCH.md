@@ -168,3 +168,18 @@ profile digest matched, the private drop-in and container were removed, both
 managed units unloaded and all six checked leases were free. The exact recall
 improvement applies to this labeled fixture. The full sustained 512K
 qualification remains open.
+
+### Split one fill before the second compaction
+
+Use `--split-second-cycle-fill` with `--sustained --ordered-checkpoint` on
+the same reserved one-slot profile. The control replaces the fourth
+110,000-word fill in cycle 2 with two 55,000-word fills. It preserves the
+total filler, both approval messages, the original cycle-1 schedule, the
+model and the exact gates.
+
+The private native OpenCode 2.5.1 regression ran with a scripted provider and
+a long first-cycle continuation. The original schedule compacted at 444,377
+and 335,516 scripted prompt tokens and lacked the standalone approval
+message in cycle 2. The split schedule compacted at 444,377 and 465,758
+scripted tokens and preserved the standalone approval. Both exact recalls
+passed. The scripted contrast establishes harness behavior for those inputs.

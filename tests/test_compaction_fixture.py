@@ -6,6 +6,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -39,6 +40,51 @@ class FixtureQualification(unittest.TestCase):
                        {"default_generation_settings": {"n_ctx": 262144}}, {"model_path": "Q4.gguf"}):
             with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "pinned Q8 512K"):
                 verify({**props, **fields})
+
+    def test_long_prompt_must_be_measured_on_successful_fill_before_compaction(self):
+        qualifies = runpy.run_path(str(FIXTURE))["long_fill_before_compaction"]
+        fill = {"phase": "fill", "upstream_status": 200, "prompt_tokens": 110001}
+        compact = {**fill, "phase": "compact"}
+        self.assertTrue(qualifies([fill, compact]))
+        for rows in ([compact, fill], [compact], [{**fill, "upstream_status": 429}],
+                     [{**fill, "prompt_tokens": 100000}], [{**fill, "prompt_tokens": "110001"}],
+                     [{**fill, "upstream_status": None}]):
+            with self.subTest(rows=rows):
+                self.assertFalse(qualifies(rows))
+
+    @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
+    def test_native_512k_stages_reach_provider_before_compaction(self):
+        fixture = runpy.run_path(str(FIXTURE))
+        profile = {"opencode": {
+            "providers": {"hos-gpu": {"models": {"worker": {
+                "limit": {"context": 524288, "input": 507904, "output": 16384},
+            }}, "settings": {}}},
+            "compaction": {"auto": True, "background": False, "buffer": "15%", "keep": {"tokens": 32000}},
+        }}
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            projects = state / "project"
+            projects.mkdir()
+            with fixture["ThreadingHTTPServer"](("127.0.0.1", 0), fixture["FixtureProvider"]) as provider:
+                provider.live, provider.fault, provider.requests = False, None, []
+                thread = threading.Thread(target=provider.serve_forever)
+                thread.start()
+                try:
+                    result = fixture["run_fixture"](NATIVE, state, projects, provider, profile, 445000)
+                finally:
+                    provider.shutdown()
+                    thread.join()
+        self.assertEqual(result["mode"], "offline")
+        self.assertTrue(result["passed"], result)
+        self.assertNotIn("real_prompt_above_100k", result["gates"])
+        self.assertEqual(result["compaction_count"], 1)
+        fills = []
+        for request in result["requests"]:
+            if request["phase"] == "compact":
+                break
+            if request["phase"] == "fill":
+                fills.append(request["fill_words_on_wire"])
+        self.assertEqual(fills, [110000, 220000, 330000])
 
     @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
     def test_native_compaction_fixture(self):

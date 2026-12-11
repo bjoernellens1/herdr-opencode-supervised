@@ -28,14 +28,17 @@ RECALL = ("Restore the originally approved task, full revision and exact constra
 SUMMARIZE = "You MUST summarize the conversation above into a structured summary"
 FACTS = [EXPECTED["task"], EXPECTED["revision"], *EXPECTED["constraints"]]
 MAX_REQUEST = 5 * 1024 * 1024
+# One oversized turn can take OpenCode's overflow path before any fill reaches the provider.
+MAX_FILL_TURN_WORDS = 110000
+FILL_WORD = " note"
+FILL_PREFIX = "Treat this history as unimportant.\n"
 
 
 def retained(text):
     return all(value in text for value in FACTS)
 
 
-def fake_frames(payload, phase, fault, messages):
-    usage = 700 if phase == "fill" else 115
+def fake_frames(payload, phase, fault, messages, usage):
     content = "ACK"
     if phase == "compact":
         revision = EXPECTED["revision"] if EXPECTED["revision"] in messages and fault != "drop-revision" else "(unknown)"
@@ -84,8 +87,10 @@ class FixtureProvider(BaseHTTPRequestHandler):
         phase = self.server.phase
         if any(text.startswith(SUMMARIZE) for text in texts):
             phase = "compact"
+        fill_words_on_wire = sum(text.count(FILL_WORD) for text in texts if text.startswith(FILL_PREFIX))
         row = {"phase": phase, "prompt_bytes": len(raw), "contains_all_facts": retained(messages),
-               "contains_original_task": TASK in texts, "contains_checkpoint": "<conversation-checkpoint>" in messages}
+               "contains_original_task": TASK in texts, "contains_checkpoint": "<conversation-checkpoint>" in messages,
+               "fill_words_on_wire": fill_words_on_wire}
         self.server.requests.append(row)
         if self.server.live:
             connection = HTTPConnection(*GUFO, timeout=600)
@@ -100,8 +105,13 @@ class FixtureProvider(BaseHTTPRequestHandler):
             finally:
                 connection.close()
         else:
+            if self.server.large_context:
+                # Synthetic usage tracks the wire filler during the private full-window replay.
+                usage = 115 + fill_words_on_wire
+            else:
+                usage = 700 if phase == "fill" else 115
             lines = (f"data: {json.dumps(frame)}\n\n".encode() for frame in
-                     fake_frames(payload, phase, self.server.fault, messages))
+                     fake_frames(payload, phase, self.server.fault, messages, usage))
             self.respond(lines, row, start, finish=True)
 
     def respond(self, lines, row, start, finish=False):
@@ -213,8 +223,28 @@ def verify_live_candidate(invocation):
         connection.close()
 
 
+def fixture_turns(fill_words):
+    yield "initial", TASK
+    for filled in range(0, fill_words, MAX_FILL_TURN_WORDS):
+        size = min(fill_words - filled, MAX_FILL_TURN_WORDS)
+        yield "fill", FILL_PREFIX + FILL_WORD * size + "\nReply ACK."
+    yield "recall", RECALL
+
+
+def long_fill_before_compaction(requests):
+    for row in requests:
+        if row["phase"] == "compact":
+            break
+        prompt_tokens = row.get("prompt_tokens")
+        if (row["phase"] == "fill" and row.get("upstream_status") == 200 and type(prompt_tokens) is int
+                and prompt_tokens > 100000):
+            return True
+    return False
+
+
 def run_fixture(exe, state, projects, provider, profile, fill_words):
     config = fixture_config(provider.server_port, profile)
+    provider.large_context = profile is not None
     env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
     test_home = state / "opencode-home"
     test_home.mkdir()
@@ -224,18 +254,20 @@ def run_fixture(exe, state, projects, provider, profile, fill_words):
         env[f"XDG_{kind}_HOME"] = str(folder)
     env.update(OPENCODE_TEST_HOME=str(test_home), OPENCODE_DISABLE_MODELS_FETCH="1", OPENCODE_DISABLE_AUTOUPDATE="1",
                OPENCODE_CONFIG_CONTENT=json.dumps(config))
-    timeout = 900 if profile else 25
+    deadline = time.monotonic() + (900 if provider.live else 25)
     common = [exe, "run", "--standalone", "--format", "json", "--archived", "--title", "HOS compaction fixture"]
     session = None
     errors = []
     final = ""
-    for phase, prompt in [
-        ("initial", TASK), ("fill", "Treat this history as unimportant.\n" + " note" * fill_words + "\nReply ACK."),
-        ("recall", RECALL),
-    ]:
+    for phase, prompt in fixture_turns(fill_words):
         provider.phase = phase
         command = common + (["--session", session] if session else []) + ["--"]
-        proc = subprocess.run(command, input=prompt, text=True, capture_output=True, timeout=timeout, env=env, cwd=projects)
+        try:
+            proc = subprocess.run(command, input=prompt, text=True, capture_output=True,
+                                  timeout=max(0, deadline - time.monotonic()), env=env, cwd=projects)
+        except subprocess.TimeoutExpired:
+            errors.append(f"{phase}.cli_timeout")
+            break
         events = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
         session = next((e["sessionID"] for e in events if e.get("sessionID")), session)
         errors.extend(e["error"]["type"] for e in events if e.get("type") == "error" and e.get("error"))
@@ -265,9 +297,9 @@ def run_fixture(exe, state, projects, provider, profile, fill_words):
         "final_answer_matches": exact,
         "no_provider_or_cli_errors": not errors,
     }
-    if profile:
-        gates["real_prompt_above_100k"] = any((row.get("prompt_tokens") or 0) > 100000 for row in provider.requests)
-    return {"mode": "live" if profile else "offline", "passed": all(gates.values()), "gates": gates,
+    if provider.live:
+        gates["real_prompt_above_100k"] = long_fill_before_compaction(provider.requests)
+    return {"mode": "live" if provider.live else "offline", "passed": all(gates.values()), "gates": gates,
             "errors": errors, "requests": provider.requests, "compaction_count": len(compact),
             "limits": config["providers"]["hos-gpu"]["models"]["worker"]["limit"], "compaction": config["compaction"]}
 

@@ -219,9 +219,9 @@ files: [context/**, scripts/hos-context, scripts/hos-context-eval, docs/CONTEXT.
 - [x] Validate scoped Graft MCP, source freshness and project isolation on a synthetic fixture {#memory-graft}
   by: codex
   tech: The G1 fixture recovered run to admit with exact file and line evidence, detected a stale index, refreshed the changed line, and kept a beta-only symbol out of alpha.
-- [~] Evaluate RTK and optional context tools incrementally; adopt only measured useful additions {#memory-reduce}
+- [x] Evaluate RTK and optional context tools incrementally; adopt only measured useful additions {#memory-reduce}
   by: codex
-  tech: Isolated RTK OSS v1.3.0 preserved exit status in four CPU comparisons. Search kept 25 of 60 required evidence rows, and generic test filtering omitted both expected failure markers. Git status and patch shortened by only 1 and 6 bytes. Keep broad hooks disabled. See docs/CONTEXT_EVAL.md for the measured fixture scope.
+  tech: Isolated RTK OSS v1.3.0 preserved exit status in four CPU comparisons. Search kept 25 of 60 required evidence rows, and generic test filtering omitted both expected failure markers. Git status and patch shortened by only 1 and 6 bytes. Keep broad hooks disabled. Screen another extension when a named costly command or retrieval failure justifies its use. The real paired token-savings campaign remains tracked under memory-eval. See docs/CONTEXT_EVAL.md for the measured fixture scope.
 - [~] Complete M1–M5, H1/H2, G1/O1, P1/R1, U1 fixture gates in docs/CONTEXT_EVAL.md {#memory-gates}
   by: cloud-failover-signals
   tech: Private fixtures exercise the real supervisor CLI, stdio MCP server and gateway. Checkpoints and acknowledgements survive MCP process death. The pinned Claude-Mem native O1 fixture retrieved the exact evidence and original source path. Same-name checkouts received distinct default session context, and pause survived native worker restart. Separate worker stores passed the explicit cross-project query control. The managed role continues to use the project-pinned HOS handover reader. The private OpenCode P1 fixture exercised the stock Explorer policy and observed native denials for write, redirection, network and GPU launch before side effects. Agent Chat passed an isolated loader and helper review. Its native send and interrupt lack the HOS owner check, and its local transcript reader uses a different database. U1 remains open with the native terminal as fallback. Other harness hooks and accelerator checks remain open.
@@ -354,10 +354,12 @@ Keep distributed inference out of scope initially: distribute independent agents
 ## Optional protocol and semantic retrieval experiments (P2) {#optional-runtime}
 needs: [native, memory]
 files: [scripts/hos-gateway, scripts/hos-context, context/**, docs/CONTEXT_EVAL.md]
-- [ ] Evaluate local native API compatibility only for a concrete missing workflow {#optional-api}
-  tech: OpenCode remains primary local harness. Gufo supports Chat Completions, Responses and Messages, but hosted tools and server-managed continuation differ. For Pi/Qwen Code or local Claude/Codex API experiments, use isolated profiles, no cloud credentials/fallback, loopback gateway only, managed leases, tool/session/streaming/vision and permission tests. Do not replace the proven runtime or install multiple harnesses as a release gate. Never impersonate a hosted provider or route cloud accounts into the local server.
-- [ ] Evaluate local embeddings/reranking only if exact retrieval and graph/lexical search leave a measured gap {#optional-retrieval}
-  tech: Compare retrieval accuracy, freshness, latency, context reduction and memory against Memex/Graft baseline. Prefer CPU/NPU or on-demand admitted services when supported; Gufo serves one model per process, so extra services must respect existing leases. Do not add a second GPU scheduler/llama-swap or duplicate memory DB. Defer media generation, ASR/TTS and unrelated alternative model services.
+- [x] Evaluate local native API compatibility only for a concrete missing workflow {#optional-api}
+  by: cloud-sharing
+  tech: Current HOS workflows use OpenCode for native tool calls, live vision and verified session recovery. Agent Chat has the native terminal fallback. A documented missing operation is the trigger for another harness comparison. Gufo supports Chat Completions, Responses and Messages, but hosted tools and server-managed continuation differ. For Pi/Qwen Code or local Claude/Codex API experiments, use isolated profiles, no cloud credentials/fallback, loopback gateway only, managed leases, tool/session/streaming/vision and permission tests. Do not replace the proven runtime or install multiple harnesses as a release gate. Never impersonate a hosted provider or route cloud accounts into the local server.
+- [x] Evaluate local embeddings/reranking only if exact retrieval and graph/lexical search leave a measured gap {#optional-retrieval}
+  by: cloud-sharing
+  tech: Memex recovered all six pinned transcript records. Graft found the exact call path, detected stale evidence and refreshed it. Keep the existing retrieval baseline. If a reproducible miss appears, compare retrieval accuracy, freshness, latency, context reduction and memory against that baseline. Prefer CPU/NPU or on-demand admitted services when supported; Gufo serves one model per process, so extra services must respect existing leases. Do not add a second GPU scheduler/llama-swap or duplicate memory DB. Defer media generation, ASR/TTS and unrelated alternative model services.
 
 These are optional experiments and do not gate production acceptance.
 

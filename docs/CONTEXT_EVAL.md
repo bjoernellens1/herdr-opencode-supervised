@@ -242,9 +242,10 @@ offline, and the separate reviewer receipt records task acceptance.
 ### Import a resumed Codex turn
 
 Capture the local app-server JSONL stream and the complete canonical rollout for
-the measured root turn. Supply the `clientUserMessageId` on `turn/start` and record
-the returned native turn ID. In the capture JSON above, set `cold_or_warm` to
-`warm` and add `thread_id`, `turn_id`, `client_turn_id` and `rollout_sha256`. Record
+the measured root turn. Record the native turn ID from `turn/start`. In the capture
+JSON above, set `cold_or_warm` to `warm` and add `thread_id`, `turn_id`,
+`client_turn_id` and `rollout_sha256`. Copy `clientTurnId` from the completion,
+including `null` when the app-server supplies no client turn ID. Record
 the digest of the app-server JSONL in `receipt_sha256`. Take `wall_s` from the measured
 turn interval. Save the frozen prompt and the exact native final result for review.
 
@@ -261,6 +262,11 @@ sums each matching response ID once and checks the sum against the native
 `turn_token_usage` counter. Replay notifications and compaction checkpoints can
 repeat usage snapshots. Only response records contribute to the sum. A compaction
 with an identified response requires its corresponding usage record. [Codex native completion](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/app-server/src/bespoke_event_handling.rs#L1535-L1559), [Codex rollout usage record](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/protocol/src/protocol.rs#L2470-L2483), [Codex turn accumulator](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/core/src/state/session.rs#L248-L288)
+
+A private loopback fixture exercised two native turns on installed Codex 0.177.1
+with a scripted provider. The CLI imported 44 input and 7 output tokens from the
+second root turn, including 2 cached input tokens. It excluded the first turn's
+43 tokens. Both completions had `clientTurnId: null`.
 
 Measure the direct root turn under the pinned model. The recorded usage is limited
 to responses for which Codex observed usage. Account for child-thread and background

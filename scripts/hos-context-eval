@@ -305,8 +305,8 @@ def codex_counts(usage, *, rollout=False):
 
 def codex_warm_receipt(receipt, rollout, result, capture):
     thread_id, turn_id, client_id = (capture[key] for key in ("thread_id", "turn_id", "client_turn_id"))
-    if not all(text(value) for value in (thread_id, turn_id, client_id)):
-        raise ValueError("Warm Codex receipt requires exact native thread, turn and client IDs")
+    if not text(thread_id) or not text(turn_id) or (client_id is not None and not text(client_id)):
+        raise ValueError("Warm Codex receipt requires native thread and turn IDs and an exact or null client ID")
     completed = False
     for _, event in codex_jsonl(receipt, "app-server receipt"):
         params = event.get("params")

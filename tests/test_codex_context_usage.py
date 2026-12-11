@@ -218,6 +218,20 @@ class CodexUsageIngest(unittest.TestCase):
         compacted = {**records[5], "payload": {**records[5]["payload"], "compaction_response_id": "unrecorded"}}
         self.refuse("compaction lacks", receipt=receipt, rollout=self.encoded([*records[:5], compacted, *records[6:]]), metadata=ids)
 
+    def test_native_client_id_may_be_absent_on_a_root_turn(self):
+        ids, wire, records = self.warm_fixture()
+        ids["client_turn_id"] = None
+        for event in wire:
+            if event["method"] == "turn/completed":
+                event["params"]["turn"]["clientTurnId"] = None
+        for record in records:
+            record["payload"].pop("client_turn_id", None)
+        receipt, raw = self.encoded(wire), self.encoded(records)
+        imported = self.ingest(receipt=receipt, metadata=ids, rollout=raw)
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        self.assertEqual(json.loads(imported.stdout)["input_total"], 200)
+        self.refuse("Conflicting native", receipt=receipt, rollout=raw, metadata={**ids, "client_turn_id": "unexpected"})
+
     def test_metadata_and_artifacts_must_match_frozen_run(self):
         self.refuse("Campaign digest", manifest_digest="0" * 64)
         self.refuse("frozen prompt", prompt=b"Changed prompt.\n")

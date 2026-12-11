@@ -70,7 +70,7 @@ It audits the native launch reservation, effective OpenCode role and plugin
 sources, and snapshots the exact four scoped MCP schemas. The separately
 installed local plugin checks these pins before closing the arguments.
 The HOS controller continues to approve and record every action. The flag
-defaults to `0`, and live Gufo grammar acceptance remains an independent gate.
+defaults to `0`. The live grammar fixture uses a private opt-in profile.
 
 Run the private native activation fixture to verify launch, wire and receipt
 behavior together. It uses real Herdr and OpenCode with a scripted loopback
@@ -85,6 +85,30 @@ Herdr 0.1.23 and OpenCode 2.5.1 activated generation 2 and carried the exact
 four schemas on both requests in the first turn. The native MCP adapter
 cancelled the disposable target, committed the approved receipt and fenced
 generation 1. The fixture simulates inference and memory admission.
+
+## Installed Gufo strict-tool acceptance
+
+The installed `e956da6` runtime passed the strict Q8/MTP 256K one-slot trial.
+An owner-only wire witness checked the actual OpenCode requests in an isolated
+network namespace and preserved the original body bytes up to the installed
+gateway. Both primary requests contained the four exact closed, strict MCP
+schemas. One additional tool-free request generated a title. The real model
+selected the exact approved cancellation, the MCP adapter committed one applied
+receipt, and the native OpenCode turn displayed the receipt. The disposable
+worker was the only target and no other action or report was written.
+
+The live runner requires the already selected private profile and its SHA-256.
+Use the trusted plugin directory beside the exact HOS launcher being tested.
+The fixture never selects a profile. Its caller owns profile restoration.
+
+```bash
+python3 -B tests/fixtures/private_hos_strict_q8.py --approved-managed-window \
+  --profile /absolute/path/to/selected-q8-profile.env --profile-sha256 "$profile_sha256" \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/opencode-v2-executable
+```
+
+The installed run released the GPU and agent leases and restored the original
+Q4/MTP profile byte-for-byte. The default strict setting remained off.
 
 The [OpenCode MCP permission documentation](https://opencode.ai/docs/mcp-servers/#permissions)
 describes direct tool action names and Code Mode configuration.

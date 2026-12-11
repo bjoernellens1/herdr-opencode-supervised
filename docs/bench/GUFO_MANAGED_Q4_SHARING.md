@@ -92,6 +92,14 @@ the burst, so overflow status remains unqualified. A separate diagnostic
 received HTTP 503 from Gufo's `/metrics` and `/slots` under the same burst,
 with the gateway still holding the GPU and 65.61 GiB available.
 
+Installed `e956da6` passed the bounded overflow arm with one native waiter.
+The third client received HTTP 429 with Gufo's `queue_full` error while the
+same 37,339-token task kept processing. Resetting the waiter released its
+queue entry in 4.36 s. The original task and 111-token replacement returned
+their exact markers, with at least 64.92 GiB available against the 16 GiB
+floor. The GPU unloaded, and the private queue limit was removed by the
+profile restore.
+
 A GPU-only reservation also drained a live 48,441-token request through the
 installed gateway. A later request received HTTP 503 with `Retry-After: 30`.
 The first request returned its exact marker before the reservation child

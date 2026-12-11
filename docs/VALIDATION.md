@@ -127,6 +127,12 @@ a private diagnostic log in the selected rollback snapshot. The log retains
 test identifiers, exception classes, and repository-relative trace locations
 up to 64 KiB. Successful runs remove the temporary log.
 
+Installed main `e956da6` from a sealed rollback snapshot. All 14 runtime
+scripts matched the merged revision. The installed strict plugin matched its
+source with owner-only permissions and stayed disabled by default. `hos doctor`
+passed, the gateway restarted at an idle boundary, and the original Q4/MTP
+128K one-slot profile stayed byte-identical. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48858960779)
+
 A systemd preflight under `en_US.UTF-8` exposed a mismatch in queue limit
 validation. Bash accepted a non-ASCII digit in the locale-dependent regex
 range, then failed to parse it in arithmetic. The GPU launcher now checks

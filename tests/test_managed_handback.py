@@ -1,5 +1,8 @@
 """CPU-only verification of the controlled cloud handback and action fence."""
 import json
+from pathlib import Path
+import select
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -7,6 +10,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from test_supervisor import SUP, SupBase
+
+
+RECOVERY_CHILD = Path(__file__).with_name("fixtures") / "recovery_process.py"
 
 
 class ManagedHandback(SupBase):
@@ -97,6 +103,57 @@ class ManagedHandback(SupBase):
         self.assertEqual(self.call("handover-read")["handover"]["checkpoint"], self.checkpoint)
         self.call("check", "--holder", self.local, "--generation", "2", expect=3)
         self.assertEqual(sum(r["event"] == "managed_handback_claimed" for r in self.call("journal")), 1)
+
+    def test_sigkill_after_claim_commit_preserves_checkpoint_and_report_acknowledgements(self):
+        local_pin = ("--holder", self.local, "--generation", "2")
+        cloud_pin = ("--holder", self.cloud, "--generation", "3")
+        self.call("report", "--worker", "reviewer", "--id", "seen", "--text", "Checkpoint verified.")
+        self.call("ack", "seen", *local_pin)
+        pending = ("report", "--worker", "reviewer", "--id", "pending", "--text", "Worker finished during handback.")
+        self.call(*pending)
+        self.save()
+        self.handback("handback-stage", recovery=self.recover())
+        before = self.call("handover-read")
+        reports = self.call("inbox")
+
+        claim = self.handback_args("handback-claim")
+        command = [sys.executable, "-u", str(RECOVERY_CHILD), "after-commit", str(self.state.parent),
+                   "--project", self.project, *claim]
+        with subprocess.Popen(command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as process:
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 10)[0], "claim did not reach the post-commit boundary")
+                # The fault injector emits a boundary marker before the CLI can reply.
+                boundary = json.loads(process.stdout.readline())
+                self.assertEqual(boundary["boundary"], "after-commit")
+                self.assertEqual(self.owner(), ("active", self.cloud, 3))
+                process.kill()
+                self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+                self.assertEqual(process.stdout.read(), "")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=5)
+
+        self.handback("handback-claim", holder="codex:other", expect=3)
+        self.handback("handback-claim", approve=False, expect=2)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            retries = [pool.submit(self.call, *claim) for _ in range(2)]
+            for retry in retries:
+                self.assertEqual(retry.result(), boundary["value"])
+        after = self.call("handover-read")
+        self.assertEqual(after["handover"], before["handover"])
+        self.assertEqual(after["reports"], before["reports"])
+        self.assertEqual(self.call(*pending), {"id": "pending", "duplicate": True})
+        self.assertEqual(self.call("inbox"), reports)
+        self.assertEqual([row["id"] for row in self.call("inbox", "--unacked")], ["pending"])
+        self.call("ack", "pending", *local_pin, expect=3)
+        self.call("ack", "pending", *cloud_pin)
+        self.assertEqual(self.call("inbox", "--unacked"), [])
+        self.assertEqual({row["id"]: (row["acked_by"], row["acked_generation"]) for row in self.call("inbox")},
+                         {"seen": (self.local, 2), "pending": (self.cloud, 3)})
+        self.assertEqual(self.owner(), ("active", self.cloud, 3))
+        self.assertEqual(sum(row["event"] == "managed_handback_claimed" for row in self.call("journal", "--tail", "100")), 1)
 
     def test_completed_handback_allows_exactly_one_fresh_exhaustion_activation(self):
         first_attempt = self.attempt

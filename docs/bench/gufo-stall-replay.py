@@ -2,6 +2,7 @@
 """Stage and replay the historical Q4 stall through the reserved managed GPU service."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import hashlib
 import http.client
@@ -27,6 +28,8 @@ COLD_CASE = "cold-progress"
 # Historical one-slot Q4 prefills reached 2.95K tokens/s. This narrow band
 # targets about 71–95 seconds of cold prefill with a 60-second watchdog.
 COLD_TOKEN_WINDOW = (210000, 222000)
+SHAPE_VERSION = "token-frontiers-initial-queue-v1"
+OVERLAP = ("r3", "r4")
 MODEL = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
 PATH = re.compile(r"/[A-Za-z0-9_./-]+")
 INVOCATION = re.compile(r"[a-f0-9]{32}")
@@ -49,6 +52,21 @@ def inputs(run_id, *, cold_prefill=False):
         return {COLD_CASE: PACK["wire"](PACK["cold_progress_request"](run_id, 1200000))}
     return {case: PACK["wire"](body)
             for case, body in PACK["synthetic_requests"](run_id, 1200000, "baseline") if case != COLD_CASE}
+
+
+def shape_targets():
+    rows = PACK["historical_evidence"]()["requests"]
+    return {
+        row["request"]: {key: row["completion"][key] for key in ("prompt_tokens", "cached_tokens", "generated_tokens")}
+        if row["completion"] is not None else {"prompt_tokens": 25874, "cached_tokens": 25500, "generated_tokens": None}
+        for row in rows
+    }
+
+
+def shape_manifest():
+    return {"version": SHAPE_VERSION, "targets": shape_targets(), "overlap": list(OVERLAP),
+            "replay_sha256": digest(Path(__file__).read_bytes()),
+            "pack_sha256": digest(Path(PACK["__file__"]).read_bytes())}
 
 
 def profile(model_root, image, arm, cache, mem_floor):
@@ -91,7 +109,9 @@ def check_inputs(root, image, models, run_id):
     return identity
 
 
-def prepare(root, image, models, run_id, *, cold_prefill=False):
+def prepare(root, image, models, run_id, *, cold_prefill=False, historical_shape=False):
+    if cold_prefill and historical_shape:
+        raise ValueError("the historical shape and cold-prefill control are separate")
     identity = check_inputs(root, image, models, run_id)
     source = (ROOT / "scripts" / "gpu-server").read_text()
     stage_launcher(source, "hos-gufo-stall-preflight")
@@ -102,6 +122,8 @@ def prepare(root, image, models, run_id, *, cold_prefill=False):
             "requests": {case: digest(body) for case, body in requests.items()}}
     if cold_prefill:
         plan["cold_token_window"] = list(COLD_TOKEN_WINDOW)
+    if historical_shape:
+        plan["historical_shape"] = shape_manifest()
     write_json(root / "plan.json", plan)
 
 
@@ -271,7 +293,7 @@ def rendered_cold_prompt(raw):
         payload = transport["post"](18080, transport["COUNT_ROUTE"], raw, 10, max_request=PACK["MAX_COLD_BYTES"])
         return transport["rendered_count"](payload)
     except transport["ProbeFailure"] as exc:
-        raise ValueError(f"native cold prompt count failed: {exc.outcome}") from exc
+        raise ValueError(f"native rendered prompt count failed: {exc.outcome}") from exc
 
 
 def calibrate_cold_prompt(run_id, count=rendered_cold_prompt):
@@ -291,6 +313,106 @@ def calibrate_cold_prompt(run_id, count=rendered_cold_prompt):
         if low > high:
             break
     raise ValueError("could not calibrate the bounded cold prompt in eight native count checks")
+
+
+def calibrate_shape(run_id, count=rendered_cold_prompt):
+    """Target historical rendered counts using only new synthetic messages."""
+    history, bodies, receipt = [], {}, {}
+    settings = PACK["fixture_settings"]()
+    prior = 0
+    for case, target in shape_targets().items():
+        if case in OVERLAP:
+            history = [{"role": "system", "content": f"{case} {SHAPE_VERSION} {run_id}. Synthetic scope only."}]
+            prior = 0
+        else:
+            call_id = f"call_fixture_{case}"
+            history.append({"role": "assistant", "content": None, "tool_calls": [
+                {"id": call_id, "type": "function", "function": {"name": "fixture_record",
+                 "arguments": json.dumps({"item": case})}}]})
+        role = "user" if case in OVERLAP else "tool"
+        message = {"role": role}
+        if role == "tool":
+            message["tool_call_id"] = call_id
+        tokens = target["prompt_tokens"]
+        tolerance = max(24, tokens // 200)
+        low, high = 0, max(1024, (tokens - prior) * 7 + 512)
+        for attempt in range(1, 9):
+            size = (low + high) // 2
+            message["content"] = f"Synthetic evidence {case}. " + PACK["filler"](size, case)
+            suffix = [] if role == "user" else [{"role": "user", "content": f"Report the synthetic status for {case}."}]
+            trajectory = [*history, message, *suffix]
+            body = PACK["wire"]({**settings, "messages": trajectory,
+                                 "max_completion_tokens": target["generated_tokens"] or 512})
+            observed = count(body)
+            if abs(observed - tokens) <= tolerance:
+                bodies[case] = body
+                history = trajectory
+                prior = observed
+                receipt[case] = {"target_prompt_tokens": tokens, "rendered_tokens": observed,
+                                 "body_bytes": len(body), "sha256": digest(body), "count_checks": attempt}
+                break
+            if observed < tokens:
+                low = size + 1
+            else:
+                high = size - 1
+            if low > high:
+                break
+        else:
+            raise ValueError(f"{case} could not approximate its historical rendered count in eight checks")
+        if case not in bodies:
+            raise ValueError(f"{case} has no bounded synthetic rendered-count match")
+    return bodies, receipt
+
+
+def overlap_pair(hos, invocation, mem_floor, bodies, submit=measure):
+    def sample():
+        if hos["gufo_service_epoch"]() != ("active", invocation) or hos["mem_available_gib"]() < mem_floor:
+            raise ValueError("lost replay invocation or memory floor during initial overlap")
+        metrics_code, metrics = hos["gufo_probe"]("/metrics")
+        slots_code, slots = hos["gufo_probe"]("/slots")
+        pending = hos["gufo_metric_totals"](metrics)["queued_requests"]
+        counts = hos["gufo_slot_totals"](slots)
+        processing = counts["processing_slots"]
+        if (metrics_code, slots_code) != (200, 200) or counts["slots"] != 1 or pending not in (0, 1) or processing not in (0, 1):
+            raise ValueError("unverified one-slot native queue telemetry")
+        return processing, pending
+
+    if sample() != (0, 0):
+        raise ValueError("initial overlap requires an empty native slot and queue")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(submit, "r3", bodies["r3"], 20)
+        deadline = time.monotonic() + 8
+        while not first.done() and time.monotonic() < deadline:
+            if sample() == (1, 0):
+                second = pool.submit(submit, "r4", bodies["r4"], 20)
+                queued = False
+                while not first.done() and not second.done() and time.monotonic() < deadline:
+                    if sample() == (1, 1):
+                        queued = True
+                        break
+                    time.sleep(.025)
+                rows = [first.result(), second.result()]
+                return rows, {"one_processing_one_pending": queued, "drained": sample() == (0, 0)}
+            time.sleep(.025)
+        return [first.result()], {"one_processing_one_pending": False, "drained": False}
+
+
+def shape_frontiers(rows, calibration):
+    targets = shape_targets()
+    result = {}
+    for row in rows:
+        case, timing = row["case"], row["timings"]
+        observed_cache = timing.get("cache_n")
+        processed = timing.get("prompt_n")
+        rendered = calibration[case]["rendered_tokens"]
+        target_cache = targets[case]["cached_tokens"]
+        result[case] = {"counted_prompt": rendered, "target_cached": target_cache,
+                        "observed_cached": observed_cache,
+                        "matches_count": observed_cache is not None and processed is not None
+                        and observed_cache + processed == rendered,
+                        "frontier_near": observed_cache is not None
+                        and abs(observed_cache - target_cache) <= (64 if case in OVERLAP else 512)}
+    return result
 
 
 def cold_gates(row, tokens, same_invocation):
@@ -313,7 +435,7 @@ def cold_gates(row, tokens, same_invocation):
     }
 
 
-def run_arm(hos, root, source, plan, arm, bodies, mem_floor):
+def run_arm(hos, root, source, plan, arm, bodies, mem_floor, shape_calibration=None):
     scratch = Path(tempfile.mkdtemp(prefix=arm + "-", dir=root))
     cache = scratch / "cache"
     cache.mkdir(mode=0o700)
@@ -329,19 +451,42 @@ def run_arm(hos, root, source, plan, arm, bodies, mem_floor):
         attempted = True
         with managed(hos, scratch, source, settings, container) as invocation:
             deadline = time.monotonic() + 1200
+            overlap = None
             if arm == PROGRESS_ARM:
                 PACK["verify_arm"](arm, invocation)
                 raw, calibration = calibrate_cold_prompt(plan["run_id"])
                 write_json(root / f"{arm}-calibration.json", {"invocation": invocation, **calibration})
                 bodies = {COLD_CASE: raw}
-            for case, body in bodies.items():
+            if shape_calibration is not None:
                 PACK["verify_arm"](arm, invocation)
-                remaining = int(deadline - time.monotonic())
-                if remaining < 1:
-                    break
-                row = measure(case, body, min(180 if arm == PROGRESS_ARM else 520, remaining))
+                if arm == ARMS[0]:
+                    calibrated, receipt = calibrate_shape(plan["run_id"])
+                    bodies.update(calibrated)
+                    shape_calibration.update(receipt)
+                    write_json(root / f"{arm}-shape-calibration.json", {"invocation": invocation, "cases": receipt})
+                if any(digest(raw) != shape_calibration[case]["sha256"] for case, raw in bodies.items()):
+                    raise ValueError("calibrated historical shape bytes changed")
+                PACK["verify_arm"](arm, invocation)
+                first, overlap = overlap_pair(hos, invocation, mem_floor, bodies)
+            else:
+                first = []
+
+            def requests():
+                yield from first
+                if overlap is not None and not all(overlap.values()):
+                    return
+                for case, body in bodies.items():
+                    if overlap is not None and case in OVERLAP:
+                        continue
+                    PACK["verify_arm"](arm, invocation)
+                    remaining = int(deadline - time.monotonic())
+                    if remaining < 1:
+                        return
+                    yield measure(case, body, min(180 if arm == PROGRESS_ARM else 520, remaining))
+
+            for row in requests():
                 rows.append(row)
-                write_json(root / f"{arm}-{case}.json", {"invocation": invocation, **row})
+                write_json(root / f"{arm}-{row['case']}.json", {"invocation": invocation, **row})
                 if row["error_code"] is not None or not row["complete"] or row["curl_status"]:
                     if row["error_code"] == "device_lost":
                         for _ in range(14):
@@ -357,9 +502,20 @@ def run_arm(hos, root, source, plan, arm, bodies, mem_floor):
                     same_invocation = True
                 gates = cold_gates(rows[0], calibration["rendered_tokens"], same_invocation)
                 qualification = {"cold_progress_qualified": all(gates.values()), "gates": gates}
+        matched_recurrence = recurred(rows, evidence)
+        if shape_calibration is not None:
+            frontiers = shape_frontiers(rows, shape_calibration)
+            anchors = list(bodies)[:-1] if matched_recurrence else list(bodies)
+            shape_matched = all(overlap.values()) and all(
+                case in frontiers and frontiers[case]["matches_count"] and frontiers[case]["frontier_near"]
+                for case in anchors)
+            qualification = {"historical_overlap": overlap, "historical_frontiers": frontiers,
+                             "historical_shape_matched": shape_matched, "native_recurrence_evidence": matched_recurrence}
+            if arm == ARMS[0]:
+                matched_recurrence &= shape_matched
         outcome = {"arm": arm, "cases": len(rows), "completed": sum(
             bool(row["complete"] and row["error_code"] is None and not row["curl_status"]) for row in rows),
-            "matched_recurrence": recurred(rows, evidence), "service": evidence, **qualification}
+            "matched_recurrence": matched_recurrence, "service": evidence, **qualification}
         write_json(root / f"{arm}.json", outcome)
         return outcome
     finally:
@@ -376,28 +532,31 @@ def live(root):
     identity = check_inputs(root, plan["image"], Path(plan["model_root"]), plan["run_id"])
     source = (ROOT / "scripts" / "gpu-server").read_text()
     cold_prefill = plan["arms"] == [PROGRESS_ARM]
+    historical_shape = "historical_shape" in plan
+    shape_calibration = {} if historical_shape else None
     arms = [PROGRESS_ARM] if cold_prefill else list(ARMS)
     bodies = inputs(plan["run_id"], cold_prefill=cold_prefill)
     if (plan["launcher_sha256"] != digest(source.encode()) or plan["arms"] != arms
             or plan["model_identity"] != identity
             or plan["requests"] != {case: digest(body) for case, body in bodies.items()}
-            or (cold_prefill and plan.get("cold_token_window") != list(COLD_TOKEN_WINDOW))):
+            or (cold_prefill and plan.get("cold_token_window") != list(COLD_TOKEN_WINDOW))
+            or (historical_shape and (cold_prefill or plan["historical_shape"] != shape_manifest()))):
         raise ValueError("prepared replay inputs changed")
     with (root / "run.started").open("x"):
         pass
     mem_floor = max(16, hos["mem_floor_gib"](hos["host_env"]()))
-    baseline = run_arm(hos, root, source, plan, arms[0], bodies, mem_floor)
+    baseline = run_arm(hos, root, source, plan, arms[0], bodies, mem_floor, shape_calibration)
     print(json.dumps(baseline), flush=True)
     if cold_prefill:
         return 0 if baseline.get("cold_progress_qualified") else 1
     if baseline["matched_recurrence"]:
         valid = True
         for arm in ARMS[1:]:
-            outcome = run_arm(hos, root, source, plan, arm, bodies, mem_floor)
+            outcome = run_arm(hos, root, source, plan, arm, bodies, mem_floor, shape_calibration)
             print(json.dumps(outcome), flush=True)
             valid &= outcome["matched_recurrence"] or outcome["completed"] == len(bodies)
         return 0 if valid else 1
-    return 0 if baseline["completed"] == len(bodies) else 1
+    return 0 if baseline["completed"] == len(bodies) and baseline.get("historical_shape_matched", True) else 1
 
 
 def interrupt(_signal, _frame):
@@ -411,17 +570,20 @@ def main():
     parser.add_argument("--image")
     parser.add_argument("--models", type=Path)
     parser.add_argument("--run-id", default="q4-stall-replay")
-    parser.add_argument("--cold-prefill", action="store_true", help="prepare a separate native cold-prefill control")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cold-prefill", action="store_true", help="prepare a separate native cold-prefill control")
+    mode.add_argument("--historical-shape", action="store_true", help="stage rendered-token and initial-queue matching")
     args = parser.parse_args()
     root = args.out.resolve()
     try:
         if args.action == "prepare":
             if not args.image or args.models is None:
                 parser.error("prepare requires --image and --models")
-            prepare(root, args.image, args.models.resolve(strict=True), args.run_id, cold_prefill=args.cold_prefill)
+            prepare(root, args.image, args.models.resolve(strict=True), args.run_id, cold_prefill=args.cold_prefill,
+                    historical_shape=args.historical_shape)
             return 0
-        if args.cold_prefill:
-            parser.error("--cold-prefill applies to prepare; run uses the staged plan")
+        if args.cold_prefill or args.historical_shape:
+            parser.error("mode switches apply to prepare; run uses the staged plan")
         if not PATH.fullmatch(str(root)) or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
             raise ValueError("replay requires a private prepared directory")
         signal.signal(signal.SIGTERM, interrupt)

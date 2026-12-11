@@ -13,6 +13,54 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
+
+
+TERMINAL_PROBE = r"""
+import json
+import os
+import re
+import subprocess
+import sys
+import termios
+
+role = sys.argv[1]
+
+def hc(*args):
+    return json.loads(subprocess.check_output(['hc', '--json', *args], text=True, timeout=8))
+
+settings = termios.tcgetattr(sys.stdin)
+settings[3] &= ~termios.ECHO
+termios.tcsetattr(sys.stdin, termios.TCSANOW, settings)
+print('\033]7501;state=idle:app=routing-fixture\033\\', end='', flush=True)
+print(f'READY {role}', flush=True)
+for line in sys.stdin:
+    message = line.rstrip('\r\n')
+    print(f'RECEIVED {role} {message}', flush=True)
+    if role == 'source' and message == 'HOS-START-CHILD':
+        transport, home, own_core = sys.argv[2:]
+        own_id = os.environ['HC_TERMINAL_ID']
+        # Use hc's implicit caller from the running terminal and its socket.
+        started = hc('run', '--bg', '--on', transport, '--no-notify',
+                     '--name', 'reverse-child', '--label', 'fixture=child', '--cwd', home,
+                     '--', sys.executable, '-u', __file__, 'child', own_core, own_id)
+        print(f'CHILD ADDRESS {started["address"]}', flush=True)
+    if role == 'child' and message == 'HOS-REVERSE-PROBE':
+        expected_core, expected_id = sys.argv[2:]
+        parent = hc('get', os.environ['HC_TERMINAL_ID'])['parent']
+        if not isinstance(parent, str) or not re.fullmatch(r'[a-zA-Z0-9._-]+/' + expected_id, parent):
+            raise RuntimeError(f'no qualified native parent: {parent!r}')
+        # The dialed-in core can also be addressed by its exact native core ID.
+        # Resolve the address returned by the launch and the exact core route.
+        exact = f'{expected_core}/{expected_id}'
+        by_parent = hc('get', parent)
+        by_core = hc('get', exact)
+        if by_parent != by_core or by_core['labels'] != {'fixture': 'source'}:
+            raise RuntimeError('reported parent did not resolve to the original source')
+        print(f'NATIVE PARENT {parent}', flush=True)
+        hc('send', exact, 'HOS-NATIVE-RESULT', '--if', 'idle')
+        print('REPLY SUBMITTED', flush=True)
+"""
 
 
 def fail_unless(condition, message):
@@ -56,6 +104,18 @@ def probe(args):
         def native(env, *command):
             return json.loads(run(env, *command, "--json"))
 
+        def screen(env, address):
+            return native(env, "read", address, "--lines", "30")["text"]
+
+        def await_screen(env, address, marker):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                result = screen(env, address)
+                if marker in result:
+                    return result
+                time.sleep(0.05)
+            raise RuntimeError(f"private terminal {address} did not print {marker!r}; screen was {result!r}")
+
         for env in (source_env, destination_env):
             native(env, "server", "start")
             fail_unless(Path(env["HC_SOCKET"]).is_socket(), "private Herdr core socket is missing")
@@ -68,12 +128,16 @@ def probe(args):
                             for core in (source_core, destination_core)),
                     "the fixture did not start two independent Herdr cores")
 
-        def collision(env, label):
+        terminal_probe = root / "terminal-probe.py"
+        terminal_probe.write_text(TERMINAL_PROBE)
+
+        def collision(env, label, *probe_args):
             return json.loads(run(env, "run", "--json", "--bg", "--no-parent", "--no-notify",
                                   "--name", "same-name", "--label", f"fixture={label}",
-                                  "--cwd", env["HOME"], "--", "/usr/bin/sleep", "90"))["address"]
+                                  "--cwd", env["HOME"], "--", sys.executable, "-u", str(terminal_probe),
+                                  label, *probe_args))["address"]
 
-        left = collision(source_env, "source")
+        left = collision(source_env, "source", "peer", destination_env["HOME"], source_core)
         right = collision(destination_env, "destination")
         fail_unless(left == right and re.fullmatch(r"t[0-9a-z]+", left), "the two private terminal IDs did not collide")
 
@@ -98,10 +162,54 @@ def probe(args):
                     "machine-qualified lookup did not preserve the exact destination terminal")
         routed_core = json.loads(run(source_env, "exec", "--on", "peer", "--", "hc", "server", "status", "--json"))["core"]["id"]
         fail_unless(routed_core == destination_core, "the selected transport reached a different native core")
+        await_screen(source_env, left, "READY source")
+        await_screen(source_env, qualified, "READY destination")
+        native(source_env, "send", qualified, "HOS-DESTINATION-ONLY")
+        wanted = "RECEIVED destination HOS-DESTINATION-ONLY"
+        fail_unless(await_screen(source_env, qualified, wanted).count(wanted) == 1
+                    and screen(destination_env, right).count(wanted) == 1
+                    and "HOS-DESTINATION-ONLY" not in screen(source_env, left),
+                    "the qualified send reached the wrong terminal or was delivered more than once")
+
+        denied = subprocess.run([args.hc, "--json", "get", f"{source_core}/{left}"], env=destination_env,
+                                cwd=destination_env["HOME"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=8)
+        fail_unless(denied.returncode != 0 and "may only reach the terminals here that started its own" in denied.stderr,
+                    "the destination could reach the source without a native parent grant")
+
+        native(source_env, "send", left, "HOS-START-CHILD")
+        launched = await_screen(source_env, left, "CHILD ADDRESS ")
+        match = re.search(r"(?m)^CHILD ADDRESS (peer/(t[0-9a-z]+))\s*$", launched)
+        fail_unless(match and match[2] != right, "the native launch returned no distinct destination child")
+        child, child_id = match.groups()
+        child_on_source = native(source_env, "get", child)
+        child_on_destination = native(destination_env, "get", child_id)
+        fail_unless(child_on_source["parent"] == left
+                    and child_on_destination["address"] == child_id
+                    and child_on_destination["labels"] == {"fixture": "child"}
+                    and all(child_on_destination[key] == child_on_source[key] for key in ("pid", "cwd", "labels")),
+                    "the forwarded native child lacked exact origin or destination identity")
+        await_screen(source_env, child, "READY child")
+        native(source_env, "send", child, "HOS-REVERSE-PROBE")
+        child_screen = await_screen(source_env, child, "REPLY SUBMITTED")
+        receipt = f'RECEIVED source <hc from="{child}">HOS-NATIVE-RESULT</hc>'
+        parent_screen = await_screen(source_env, left, receipt)
+        match = re.search(r"(?m)^NATIVE PARENT (\S+)\s*$", child_screen)
+        final_right = native(destination_env, "get", right)
+        fail_unless(match and match[1] == child_on_destination["parent"]
+                    and parent_screen.count(receipt) == 1
+                    and "HOS-NATIVE-RESULT" not in screen(destination_env, right)
+                    and await_screen(source_env, qualified, wanted).count(wanted) == 1
+                    and all(final_right[key] == direct_right[key] for key in ("state", "pid", "cwd", "labels")),
+                    "the callback did not reach precisely the original parent")
         return {"hc": run(source_env, "-V"), "source_core": source_core, "destination_core": destination_core,
                 "terminal_id_on_both_cores": left, "qualified_destination": qualified,
                 "source_label": direct_left["labels"]["fixture"], "routed_label": routed_right["labels"]["fixture"],
-                "destination_identity_verified": True, "verified": True}
+                "destination_identity_verified": True, "destination_send_verified": True,
+                "child": child, "child_view_of_parent": match[1],
+                "reverse_read_denied_before_launch": True,
+                "reverse_receipt_from": child, "reverse_parent_verified": True,
+                "same_address_destination_untouched_by_callback": True, "verified": True}
 
 
 def main():

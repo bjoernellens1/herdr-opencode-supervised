@@ -105,8 +105,9 @@ Create 20+ bounded tasks (navigation, mechanical edits, test creation, simple bu
 ## Managed GPU and supervisor release preflight
 
 PR #29 merged at `3391c82`, with the same source tree as tested head `b08532f`.
-Both exact-head GitHub checks passed. The local suite ran 638 tests with the
-installed OpenCode V2.5.1 enabled for native fixtures. [Merged PR](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/29)
+Both exact-head GitHub checks and merged main CI passed. The local suite ran 638
+tests with the installed OpenCode V2.5.1 enabled for native fixtures.
+[Merged PR](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/29) · [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48830461151)
 
 The scored workload had the same acceptance, 10/12, on Q4/MTP, Q8/MTP and
 Q8/DFlash2. Respective times per accepted task were 136.26, 205.73 and 234.51 s.
@@ -117,10 +118,13 @@ facts and passed the exact reply gate with 50.80 GiB minimum available RAM. Two
 earlier MTP replies failed the exact format gate. Sustained workloads and two-slot
 512K remain separate acceptance checks. [Matched workload results](bench/Q8_TASKS.md)
 
-The candidate installer sealed a private rollback inventory of 38 regular files,
-three links and two absent paths. Each saved entry matched the installed runtime
-at preflight. The proposed OpenCode config adds only the read-only local supervisor
-role to the seven existing roles. The installed native binary accepted it in a
-private namespace. The installed baseline remains Q4/MTP at 128K with one slot
-until the maintained rollout runs in an idle window. Actual cloud productivity,
-native GPU/NPU overlap, and complete failover and handback remain open.
+The installer sealed a private rollback inventory of 38 regular files, three
+links and two absent paths. Each saved entry matched the installed runtime before
+activation. It installed `3391c82` during an idle window and kept the host profile
+byte-identical. The V2 config adds only the read-only local supervisor role to the
+seven existing roles. `hos doctor` passed. Verified 14 installed runtime scripts,
+six systemd unit or timer files, the wrapper and V2 config. The idle gateway was
+restarted on the new runtime and both model routes responded with the GPU and NPU
+services unloaded. Q4/MTP at 128K with one slot remains the installed baseline.
+Cloud productivity, native GPU/NPU overlap, and complete failover and handback
+remain open.

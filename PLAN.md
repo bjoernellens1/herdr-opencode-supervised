@@ -21,13 +21,13 @@ files: [scripts/install.sh, scripts/hos-install, scripts/opencode-wrapper.sh, he
   tech: Reviewed 7097f3d and consolidated with PR #28 at 4399c59. Independently verified 338 tests and 1,156 subtests on the consolidated tree. PR #27 merged as 4fbbd64 and PR #28 as c25bd11.
 - [x] Verify installed revision, clean checkout, leases and services; reconcile staged isolated config with canonical generator {#deploy-preflight}
   by: codex
-  tech: The isolated configuration matches generator output with host offload settings. Verified an idle maintenance boundary and a clean checkout at c25bd11.
+  tech: Verified a clean checkout at 3391c82, an idle maintenance boundary and a source tree identical to the tested PR #29 head. The staged isolated OpenCode config retained all seven existing roles and added the native 300-step local supervisor role. Installed OpenCode accepted it in a private namespace.
 - [x] Deploy approved revision at idle maintenance boundary with verified backups and rollback {#deploy-activate}
   by: codex
-  tech: hos-install activated c25bd11 with a completed 38-entry rollback snapshot. Both host configuration files retained their checksums. The candidate installer now verifies the complete saved inventory before activation or rollback, restores leaf files and symlinks by type, and refuses ambiguous idle state. Disposable roundtrip checks passed. Candidate deployment remains subject to a fresh maintenance window.
+  tech: hos-install activated 3391c82 after verifying 38 saved files, three saved symlinks and two absent paths in the sealed rollback inventory. The implementation restores leaf files and symlinks by type and rejects ambiguous idle state. The live host profile stayed byte-identical with Q4/MTP at 128K and one slot.
 - [x] Verify runtime files, provider routing, templates, skills and host-specific permissions {#deploy-verify}
   by: codex
-  tech: Compared runtime scripts and wrapper, confirmed template and skill inventory, ran hos doctor, and checked the idle gateway model route.
+  tech: Verified all 14 installed runtime scripts, six systemd unit or timer files, the wrapper, V2 config and hos link against the 3391c82 rollout. hos doctor passed. Restarted the idle gateway on the new runtime and verified both local model routes with both accelerator services unloaded.
 
 Use existing installers. Preserve ~/.config/hos/host.env, ~/.config/hos/opencode-v2/opencode/opencode.json customizations, cluster offload, approved repos and MCP integrations. Backup private data with permissions; do not overwrite active runtime. Reconcile additive template/skill installation with intentional updates to existing files. Host deployment has been reported for A workstream; independently verify the exact live revision and whether PR #27 is installed. No forced interruption.
 
@@ -253,7 +253,7 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-handover-capture, d
   tech: The OpenCode capture helper verifies the plan task, assignment, Git project and session before publishing a metadata-only evidence artifact. A private supervisor and MCP run preserved the exact checkpoint, report acknowledgement and fencing through activation and approved handback under missing, stale and conflicting supplemental memory. Live takeover, Claude/Codex capture and optional memory exports remain open.
 - [~] Demonstrate local takeover continuing approved work without manually pasted transcript {#handover-test}
   by: cloud-vision
-  tech: Private Herdr 0.1.23 and installed OpenCode 2.5.1 activated generation 2, fenced generation 1 and completed native turn 0 against a scripted provider. The native preflight verifies handover and optional delegation namespaces together. Real Q8/MTP selected the exact read-only tool and received the sealed checkpoint on the second request. The diagnostic retry observed further tool calls, with the receipt marker only in reasoning before refusal. A constrained terminal request is the next comparison. Installed gateway admission remains open.
+  tech: Private Herdr 0.1.23 and installed OpenCode 2.5.1 activated generation 2, fenced generation 1 and completed native turn 0 against a scripted provider. Real Q8/MTP selected the exact read-only tool and received the sealed checkpoint. Gufo tool_choice=none prevented further tool calls on the terminal request. The expected receipt appeared in reasoning alone, so the exact visible reply still failed. Real-model receipt acceptance and installed gateway admission remain open.
 
 Authoritative deterministic state must work without optional memory. Do not invent completion or repeat acknowledged work.
 
@@ -327,7 +327,7 @@ links: [native, mac-node, activation, recovery, plan-ui]
 files: [PLAN.md, docs/AGENTS.md, docs/FAILOVER.md, scripts/hos, scripts/hos-mcp, scripts/hos-supervisor, herdr/**, tests/**]
 - [~] Verify native cross-machine communication between authorized Herdr cores {#remote-messaging}
   by: cloud-sharing
-  tech: Two private Herdr 0.1.23 cores allocated the same t1 address and terminal name. Native local and machine-qualified lookup selected different terminals. A routed status query confirmed the destination core ID. The disposable fixture uses native transport over a local byte pipe. Authenticated Mac-to-Strix discovery, lifecycle, attach and reverse reporting remain open.
+  tech: Two private Herdr 0.1.23 cores allocated the same t1 address and terminal name. Qualified send and read addressed only the destination. A child launched using implicit parent identity returned a tagged result to the original source terminal without sending to the same-address destination peer. Reverse lookup was denied before launch. The fixture uses a local native byte pipe. Actual Mac-to-Strix transport, attach and managed cross-machine authority remain open.
 - [ ] Validate revision-pinned remote worker spawn, scoped lifecycle and durable reports {#remote-delegation}
   tech: Verify remote worktree path, project identity, exact remote HEAD, model/template availability and resource admission on destination host. Machine-qualified terminal identity must prevent collisions. Test send, read, steer, cancel, native takeover, report return and reconnection; preserve remote partial edits and independent worker sessions. Do not copy private transcripts or credentials indiscriminately.
 - [ ] Qualify cross-machine authority and failure handling before distributed automatic supervision {#remote-authority}

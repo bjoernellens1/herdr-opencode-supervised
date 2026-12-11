@@ -44,6 +44,13 @@ and one queued while the gateway had two in flight. Minimum available RAM was
 70.43 GiB against a 16 GiB floor. The original gateway instance released the
 GPU lease and unloaded Gufo after its normal idle timeout.
 
+A GPU-only reservation also drained a live 48,441-token request through the
+installed gateway. A later request received HTTP 503 with `Retry-After: 30`.
+The first request returned its exact marker before the reservation child
+started. The child verified the GPU lease and preempt marker were held, the
+NPU lane was unreserved, and the GPU backend was unloaded. Everything released
+under the original gateway invocation.
+
 ## Native supervisor and worker baseline
 
 For the additional OpenCode baseline, use two disposable linked HOS worktrees

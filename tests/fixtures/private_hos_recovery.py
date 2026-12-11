@@ -19,14 +19,16 @@ def fail_unless(condition, message):
         raise RuntimeError(message)
 
 
-def install_kill_checkpoint(root, hc, address):
-    checkpoint = root / "native-kill.jsonl"
-    wrapper = root / "hc-crash-after-kill"
+def install_dispatch_checkpoint(root, hc, prefix, *, exact=False):
+    operation = prefix[0]
+    checkpoint = root / f"native-{operation}.jsonl"
+    wrapper = root / f"hc-crash-after-{operation}"
     wrapper.write_text(f"""#!{sys.executable}
 import json, os, signal, subprocess, sys
 
 argv = sys.argv[1:]
-if argv != ['kill', {address!r}, '--json']:
+prefix = {list(prefix)!r}
+if (argv if {exact!r} else argv[:len(prefix)]) != prefix:
     os.execv({hc!r}, [{hc!r}, *argv])
 caller = os.getppid()
 result = subprocess.run([{hc!r}, *argv], capture_output=True, text=True, timeout=8)
@@ -69,7 +71,7 @@ def recover(root, worker, env, native, controller, attempt):
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     controller("action-approve", action, *pin, "--kind", "cancel", "--target", f"terminal:{reference}",
                "--payload-sha256", digest)
-    wrapper, checkpoint = install_kill_checkpoint(root, env["HOS_HC"], address)
+    wrapper, checkpoint = install_dispatch_checkpoint(root, env["HOS_HC"], ("kill", address, "--json"), exact=True)
     mcp_env = {**env, "HOS_HC": str(wrapper), "HOS_MCP_LOCAL_SUPERVISOR": "1", "HC_TERMINAL_ID": attempt["terminal"],
                "HOS_SUPERVISOR_ID": LOCAL, "HOS_SUPERVISOR_PROJECT": PROJECT,
                "HOS_SUPERVISOR_GEN": str(attempt["generation"]), "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"]}

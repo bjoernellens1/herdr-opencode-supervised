@@ -59,7 +59,7 @@ def save_checkpoint(root, terminal, env, controller, local_pin):
     return checkpoint, saved, artifacts
 
 
-def handback(root, _worker, env, native, controller, attempt, *, continued_checkpoint=None):
+def handback(root, _worker, env, native, controller, attempt, *, continued_checkpoint=None, pending_report=None):
     terminal = native("get", attempt["terminal"], "--json")
     core = native("server", "status", "--json")["core"]["id"]
     local_generation = str(attempt["generation"])
@@ -73,12 +73,18 @@ def handback(root, _worker, env, native, controller, attempt, *, continued_check
         checkpoint, saved, artifacts, sealed_receipt_sha256 = continued_checkpoint
         pending_body = f"Follow-up requires review of native continuation artifact {sealed_receipt_sha256}."
     controller("report", "--id", acknowledged, "--worker", "fixture-worker", "--text", "First check verified.")
-    controller("report", "--id", pending, "--worker", "fixture-worker", "--text", pending_body)
+    if pending_report is not None:
+        pending, pending_body = pending_report["id"], pending_report["body"]
+        fail_unless(pending != acknowledged, "the native worker report must have a distinct durable identity")
+    else:
+        controller("report", "--id", pending, "--worker", "fixture-worker", "--text", pending_body)
     controller("ack", acknowledged, *local_pin)
     pending_before = controller("inbox", "--unacked")
     fail_unless(len(pending_before) == 1 and (pending_before[0]["id"], pending_before[0]["body"],
                                             pending_before[0]["generation"]) == (pending, pending_body, attempt["generation"]),
                 "the local generation did not leave the exact pending report")
+    if pending_report is not None:
+        fail_unless(pending_before == [pending_report], "the scoped worker's durable report was changed or lost")
     before = controller("handover-context", "--artifact-root", str(artifacts))
     fail_unless(before["handover"]["checkpoint"] == checkpoint
                 and before["verification"] == {"plan": {"status": "verified"},
@@ -165,6 +171,7 @@ def handback(root, _worker, env, native, controller, attempt, *, continued_check
             "artifacts_verified": True, "recovery_signal": recovery["id"], "recovery_source": "synthetic_private_signal",
             "cloud_resume_mode": "private_mcp_fixture", "original_cloud_holder": CLOUD,
             "pending_report_sha256": hashlib.sha256(pending_body.encode()).hexdigest(),
+            **({"scoped_worker_report_id": pending} if pending_report is not None else {}),
             **({"native_continuation_artifact_sha256": sealed_receipt_sha256, "old_checkpoint_stage_refused": True,
                 "native_checkpoint_tool_fenced": True}
                if continued_checkpoint is not None else {}),

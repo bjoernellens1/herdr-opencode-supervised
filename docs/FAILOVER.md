@@ -430,3 +430,13 @@ The same fixtures inject a lost resolution reply, a lost report reply, death on 
 of an acknowledgement commit, and contention against a real SQLite writer. A report
 acknowledgement records receipt even when the action prompted by that report has no native
 effect yet. Duplicate report and acknowledgement retries preserve their original records.
+
+For native spawn recovery, run the disposable Herdr fixture with the installed
+`hc` executable. It kills the MCP adapter after a verified native spawn but before
+receipt commit. Ownership remains interlocked until the exact terminal receipt is
+reconciled. A restarted adapter returns the same receipt and leaves the original
+worker running.
+
+```bash
+python3 -B tests/fixtures/private_hos_spawn_recovery.py --hc "$(command -v hc)"
+```

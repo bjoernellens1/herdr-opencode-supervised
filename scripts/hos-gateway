@@ -21,6 +21,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 OBSERVER_PREFIX = "/observer"
+GPU_AGENT_MAX_REQUEST_BYTES = 8 << 20  # Gufo 0.41.0 --max-request-bytes default
 GATEWAY_PORTS = {"gpu": 18090, "npu": 18091}  # model servers stay on hos.PORTS (18080 / 18081)
 
 def load_hos():
@@ -565,6 +566,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reject_body(400, "invalid request size")
         if observer and length > 524288:
             return self.reject_body(413, "observer request exceeds size limit")
+        if not observer and self.lane.backend == "gpu" and length > GPU_AGENT_MAX_REQUEST_BYTES:
+            return self.reject_body(413, "GPU request exceeds 8 MiB limit")
         data = self.rfile.read(length) if length else b""
         if len(data) != length:
             return self.reject_body(400, "incomplete request body")

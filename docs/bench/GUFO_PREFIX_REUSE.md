@@ -140,6 +140,53 @@ The fixture checks the selected profile, owned Gufo invocation, native session
 receipts, memory floor and GPU release. `--scripted` uses a private loopback
 provider for the missing-versus-zero receipt control.
 
+### Sustained installed Q8 gateway trial
+
+Use the installed demand-start window with a temporarily selected private
+Q8/MTP profile at 256K, one text slot, fixed 8 GiB RAM cache and SSD cache off.
+Both services must select the same explicit `HOS_HOST_ENV`. The fixture takes
+the HOS agent lease and samples the same gateway and GPU invocations, their
+active and queued counts and the memory floor throughout the turns. It waits
+for managed unload and verifies GPU lease release. The benchmark window owns
+temporary profile selection and restoration. Verify the original profile
+after removing the temporary service overrides.
+[Managed gateway ownership](GUFO_MANAGED_Q4_SHARING.md)
+
+```bash
+profile=/absolute/private/selected-q8-mtp.env
+checksum=$(sha256sum -- "$profile" | cut -d' ' -f1)
+python3 -B tests/fixtures/private_opencode_managed_cache.py \
+  --opencode /absolute/path/to/real/opencode --q8-sustained \
+  --profile "$profile" --profile-sha256 "$checksum"
+```
+
+The two private OpenCode sessions alternate eight turns each. The actual
+terminal prompt count must reach 32,000–65,000 tokens on every turn. Both
+cold turns must record zero cached tokens and two advancing native prefill
+frames before visible output. Every resumed turn must recover its own exact
+marker and reuse at least 95% of its prompt, with matching Gufo timing,
+gateway receipt and OpenCode cache counts. The fixture relay forwards the
+native stream and session aliases through the installed gateway and stores
+only numeric evidence and session digests. Missing native progress or timing
+data remains visible as missing. This controlled trial uses reasoning off
+and no tools. The generation window is capped at 180 seconds. Demand-start
+and idle unload keep their separate managed bounds.
+
+```bash
+python3 -B tests/fixtures/private_opencode_managed_cache.py \
+  --opencode /absolute/path/to/real/opencode --scripted --q8-sustained
+```
+
+On 2026-12-11, installed HOS `3ebdee4`, managed Gufo 0.41.0 and OpenCode
+2.5.1 passed all 16 live turns with the selected 256K Q8/MTP profile. Each
+cold prompt contained 50,419 uncached tokens and reported four advancing
+native prefill frames. Both eight-turn sessions returned their own exact
+markers throughout. All 14 resumed prompts reused at least 99.95% of their
+tokens. Gufo, the installed gateway and OpenCode agreed on every warm count.
+Minimum available RAM was 41.40 GiB. The run and cleanup took 115.31 seconds.
+The model unloaded, GPU ownership released and the original Q4/MTP profile
+and gateway configuration were restored.
+
 ## Fixed RAM cap versus dynamic reserve
 
 Start with one pair at 256K, one text-only Q8 slot, SSD caching disabled, and
@@ -233,3 +280,9 @@ window. The final target retained 2,984 of 2,991 prompt tokens on fixed and
 2,991 on dynamic, so the capacity comparison was inconclusive. Minimum
 available RAM was 53.58 GiB on fixed and 50.11 GiB on dynamic. This load
 showed no meaningful target reuse loss on the 8 GiB fixed profile.
+The 8 GiB fixed candidate also passed the 16-turn installed OpenCode trial
+above. Keep that fixed candidate. An independent Q8/MTP SSD trial at the
+64 GiB cap restored 2,820 of 2,828 prompt tokens after a managed restart.
+It recorded a native disk hit and no budget eviction. Keep the 64 GiB SSD
+candidate and revisit 128 GiB if representative workloads show eviction that
+reduces reuse. This decision leaves the installed Q4/MTP profile intact.

@@ -123,6 +123,11 @@ Use the [BF16 projector from the pinned Qwen4 GGUF revision](https://huggingface
 
 The initial admission estimate adds 4 GiB per enabled vision slot for weights and image encoding scratch. Measure this allowance on the host. Persistent cache namespaces include the enabled projector's file identity. OpenCode advertises image input when the running Gufo backend reports the configured model and loaded vision support. A GPU `hos worker` or `hos chat` checks this after the backend starts. An on-demand `hos agent` started while Gufo is cold offers text input. Use `hos chat` when you need image input from the first turn.
 
+The GPU agent gateway accepts request bodies up to 8 MiB, including JSON and any
+base64-encoded images. Larger requests receive HTTP 413 before the gateway reads
+the body or requests model admission. This matches the managed Gufo 0.41.0
+body limit. [Gufo 0.41 CLI reference](https://gufo.blog/docs/0.41.0/cli#serving)
+
 ### Native GPU stall detection
 
 `HOS_GPU_STALL_TIMEOUT_MS` defaults to `0` (off). Set `300000` in a private qualification profile to pass `--stall-timeout-ms 300000` to Gufo. HOS accepts enabled values from `60000` through `2147483647` milliseconds. Verify the configured value with `hos gpu-profile`. [Gufo 0.41 CLI reference](https://gufo.blog/docs/0.41.0/cli)

@@ -1,9 +1,13 @@
+import base64
+import hashlib
 import importlib.machinery, importlib.util, json, tempfile, threading, time, unittest, types
 from contextlib import closing
 from http.client import HTTPConnection, HTTPResponse, IncompleteRead
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import socket
+import struct
+import zlib
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -268,6 +272,63 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
 
 class ProxyTests(Base):
+    def test_gpu_request_limit_preserves_exact_boundary_and_npu_forwarding(self):
+        class DigestUpstream(Upstream):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                result = json.dumps({"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(result)))
+                self.end_headers()
+                self.wfile.write(result)
+
+        def listen(server):
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True).start()
+            return server.server_port
+
+        limit = 8 * 1024 * 1024
+        upstream = listen(HTTPServer(("127.0.0.1", 0), DigestUpstream))
+        self.hos.PORTS = {"gpu": upstream, "npu": upstream}
+        gpu = self.lane("gpu")
+        gpu_handler = type("GpuCapGateway", (gw.Handler,), {"lane": gpu})
+        gpu_port = listen(gw.ThreadingHTTPServer(("127.0.0.1", 0), gpu_handler))
+        with patch.object(gpu, "begin", wraps=gpu.begin) as admission, closing(
+                HTTPConnection("127.0.0.1", gpu_port, timeout=2)) as client:
+            client.putrequest("POST", "/v1/chat/completions")
+            client.putheader("Content-Length", str(limit + 1))
+            client.endheaders()
+            with client.getresponse() as response:
+                self.assertEqual(response.status, 413)
+                self.assertEqual(response.getheader("Connection"), "close")
+                self.assertIn("8 MiB", json.loads(response.read())["error"]["message"])
+            admission.assert_not_called()
+            self.assertFalse(gpu.held)
+
+        def png_chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        width, height = 1920, 1024
+        pixels = (b"\0" + b"\x10\x40\x70" * width) * height
+        png = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+               + png_chunk(b"IDAT", zlib.compress(pixels, level=0)) + png_chunk(b"IEND", b""))
+        image = "data:image/png;base64," + base64.b64encode(png).decode()
+        payload = json.dumps({"model": "hos-qwen4", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Describe the fixture image."}, {"type": "image_url", "image_url": {"url": image}},
+        ]}]}).encode()
+        self.assertGreater(len(payload), 7 << 20)
+        self.assertLess(len(payload), limit)
+        payload = payload.ljust(limit)
+        npu_handler = type("NpuGateway", (gw.Handler,), {"lane": self.lane("npu")})
+        npu_port = listen(gw.ThreadingHTTPServer(("127.0.0.1", 0), npu_handler))
+        for backend, port, body in (("gpu", gpu_port, payload), ("npu", npu_port, b"{}".ljust(limit + 1))):
+            with self.subTest(backend=backend), closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+                client.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+                with client.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(json.loads(response.read()), {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()})
+
     def test_http_framing_keeps_long_vision_and_preserves_partial_failure(self):
         frame = b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
 

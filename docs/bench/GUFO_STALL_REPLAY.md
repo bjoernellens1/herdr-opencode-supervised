@@ -252,6 +252,15 @@ A client timeout or an operator stop without that native evidence is a different
 recorded outcome. The HOS gateway request watchdog and managed recovery with shared
 clients are separate tests. [Gufo native loss and progress semantics](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/server.md#lifecycle-and-limits)
 
+The CPU recovery check in `test_gateway_watchdog.py` runs the HOS gateway
+with a private HOS lease and a scripted upstream process. One request gets
+a terminal `device_lost` SSE event and the upstream exits with status 75.
+An already-streaming peer receives an incomplete stream. The gateway drains
+both requests and refuses new traffic while the shared owner still holds
+the lease. An explicit replacement process on the same port receives only
+the fresh request. The fixture verifies the transport and lease behavior.
+Managed Gufo device-loss detection and restart still require host evidence.
+
 Report repeated stalls by arm, actual cache, prompt and generated counts, memory
 floor, the last progress point and native error or exit evidence. An apparent
 difference across a single pair is a lead. The baseline and controls still require

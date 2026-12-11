@@ -5,6 +5,10 @@ import importlib.machinery
 import importlib.util
 import json
 import pathlib
+import select
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -16,6 +20,7 @@ loader = importlib.machinery.SourceFileLoader('hos_gateway_watchdog_fixture', st
 spec = importlib.util.spec_from_loader(loader.name, loader)
 gw = importlib.util.module_from_spec(spec)
 loader.exec_module(gw)
+DEVICE_LOSS_FIXTURE = pathlib.Path(__file__).with_name("fixtures") / "gateway_device_loss.py"
 
 class Upstream(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -282,3 +287,93 @@ class WatchdogTests(unittest.TestCase):
                         client.close()
                         proxy.shutdown()
                         upstream.shutdown()
+
+    @contextlib.contextmanager
+    def private_upstream(self, phase, port=0):
+        argv = [sys.executable, "-B", str(DEVICE_LOSS_FIXTURE), phase, str(port)]
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 5)[0], "private backend did not bind")
+                yield process, int(process.stdout.readline())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=5)
+
+    def test_device_loss_streams_drain_and_explicit_replacement_accepts_only_fresh_request(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as owner:
+            hos = gw.load_hos()
+            hos.STATE = pathlib.Path(tmp)
+            hos.METRICS = hos.STATE / "metrics.jsonl"
+            active_process = None
+            service_commands = []
+
+            def ctl(command, *_args, **_kwargs):
+                service_commands.append(command)
+                self.assertEqual(command, "show", "gateway attempted native lifecycle control")
+                return SimpleNamespace(stdout="active" if active_process.poll() is None else "failed")
+
+            hos.ctl = ctl
+            hos.guard_exclusive_start = lambda _backend: self.fail("gateway tried to start a shared model")
+            hos.acquire(owner, ["gpu"])
+            with self.private_upstream("initial") as (initial, port):
+                active_process = initial
+                hos.PORTS = {"gpu": port}
+                lane = gw.Lane(hos, "gpu")
+                handler = type("RecoveryGateway", (gw.Handler,), {"lane": lane})
+                with ThreadingHTTPServer(("127.0.0.1", 0), handler) as proxy, contextlib.ExitStack() as clients:
+                    server = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+                    server.start()
+                    clients.callback(server.join, 5)
+                    clients.callback(proxy.shutdown)
+
+                    def post(marker):
+                        client = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=5)
+                        clients.callback(client.close)
+                        client.request("POST", "/v1/chat/completions", body=marker)
+                        return client.getresponse()
+
+                    peer = post("peer")
+                    self.assertEqual(peer.status, 200)
+                    self.assertIn(b"peer-start", peer.readline())
+                    self.assertEqual(lane.status()["passthrough_active"], 1)
+
+                    lost = post("loss")
+                    self.assertEqual(lost.status, 200)
+                    terminal = lost.read().strip().removeprefix(b"data: ")
+                    self.assertEqual(json.loads(terminal)["error"]["code"], "device_lost")
+                    self.assertEqual(initial.wait(timeout=5), 75)
+                    self.assertEqual(initial.stdout.read().splitlines(), ["peer", "loss"])
+                    with self.assertRaises(http.client.IncompleteRead) as interrupted:
+                        peer.read()
+                    self.assertNotIn(b"[DONE]", interrupted.exception.partial)
+                    deadline = time.monotonic() + 2
+                    while lane.status()["passthrough_active"] and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    self.assertEqual(lane.status()["passthrough_active"], 0)
+                    self.assertFalse(hos.port_open("gpu"))
+                    self.assertEqual(hos.lease_status("gpu"), "held")
+                    self.assertFalse(lane.held)
+                    blocked = post("during-loss")
+                    self.assertEqual(blocked.status, 503)
+                    self.assertIn(b"accelerator reserved", blocked.read())
+
+                    owner.close()
+                    self.assertEqual(hos.lease_status("gpu"), "free")
+                    with contextlib.ExitStack() as replacement_owner:
+                        hos.acquire(replacement_owner, ["gpu"])
+                        with self.private_upstream("replacement", port) as (replacement, replacement_port):
+                            active_process = replacement
+                            self.assertEqual(replacement_port, port)
+                            self.assertNotEqual(replacement.pid, initial.pid)
+                            fresh = post("fresh")
+                            self.assertEqual(fresh.status, 200)
+                            self.assertEqual(fresh.read(),
+                                             b'data: {"choices":[{"delta":{"content":"replacement"}}]}\n\ndata: [DONE]\n\n')
+                            self.assertEqual(hos.lease_status("gpu"), "held")
+                            self.assertFalse(lane.held)
+                            replacement.terminate()
+                            self.assertEqual(replacement.wait(timeout=5), -signal.SIGTERM)
+                            self.assertEqual(replacement.stdout.read().splitlines(), ["fresh"])
+                    self.assertEqual(hos.lease_status("gpu"), "free")
+                    self.assertEqual(set(service_commands), {"show"})

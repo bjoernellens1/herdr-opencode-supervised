@@ -154,6 +154,14 @@ selection remained Q4/MTP at 128K with one slot. The subsequent one-slot
 vision evidence changed only the benchmark, its tests and documentation.
 [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48879038258)
 
+The `bd28ae3` rollout installed the activation reservation recovery fix.
+The host installer completed its offline suite and sealed a 44-entry rollback
+inventory. All 14 runtime scripts, including the launcher and controller,
+matched the reviewed revision. Both original configuration checksums matched,
+`hos doctor` passed, the gateway answered on both idle routes, and both
+managed units were unloaded. The selected profile was Q4/MTP at 128K with
+one slot. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48886674525)
+
 A systemd preflight under `en_US.UTF-8` exposed a mismatch in queue limit
 validation. Bash accepted a non-ASCII digit in the locale-dependent regex
 range, then failed to parse it in arithmetic. The GPU launcher now checks

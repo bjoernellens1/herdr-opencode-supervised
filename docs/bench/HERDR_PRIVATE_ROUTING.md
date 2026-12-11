@@ -41,3 +41,19 @@ Real Mac-to-Strix qualification still requires authorized access to the destinat
 native peer endpoint, compatible installed cores and the intended project checkout.
 Managed HOS delegation additionally needs independent identity and authority checks for
 the selected core, terminal and checkout. [Herdr remote trust](https://github.com/herdrdev/herdr-core/blob/master/docs/security.md#remote-trust)
+
+## Revision-pinned fixture
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" --delegation
+```
+
+Herdr 0.1.23 launched one disposable destination worker over the local byte
+pipe. The worker checked the destination clone identity, Git lineage, linked
+checkout and exact approved HEAD before its scripted result. The same-address
+source terminal stayed untouched. The originating parent ingested the result
+in its authoritative HOS store, deduplicated it and durably acknowledged it.
+Moving the destination fixture's HEAD made the next request fail before any
+second execution. The worker's reverse lookup of the unrelated same-address
+terminal was denied. Real cross-machine transport, production remote action
+authority and destination model admission require separate verification.

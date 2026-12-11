@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import termios
+from pathlib import Path
 
 role = sys.argv[1]
 
@@ -45,6 +46,12 @@ for line in sys.stdin:
                      '--name', 'reverse-child', '--label', 'fixture=child', '--cwd', home,
                      '--', sys.executable, '-u', __file__, 'child', own_core, own_id)
         print(f'CHILD ADDRESS {started["address"]}', flush=True)
+    if role == 'source' and message == 'HOS-START-PINNED-WORKER':
+        grant = Path(__file__).with_name('approved-delegation.json')
+        command = json.loads(grant.read_bytes())
+        grant.unlink()
+        started = hc(*command)
+        print(f'DELEGATED ADDRESS {started["address"]}', flush=True)
     if role == 'child' and message == 'HOS-REVERSE-PROBE':
         expected_core, expected_id = sys.argv[2:]
         parent = hc('get', os.environ['HC_TERMINAL_ID'])['parent']
@@ -131,9 +138,9 @@ def probe(args):
         terminal_probe = root / "terminal-probe.py"
         terminal_probe.write_text(TERMINAL_PROBE)
 
-        def collision(env, label, *probe_args):
+        def collision(env, label, *probe_args, name="same-name"):
             return json.loads(run(env, "run", "--json", "--bg", "--no-parent", "--no-notify",
-                                  "--name", "same-name", "--label", f"fixture={label}",
+                                  "--name", name, "--label", f"fixture={label}",
                                   "--cwd", env["HOME"], "--", sys.executable, "-u", str(terminal_probe),
                                   label, *probe_args))["address"]
 
@@ -177,6 +184,11 @@ def probe(args):
         fail_unless(denied.returncode != 0 and "may only reach the terminals here that started its own" in denied.stderr,
                     "the destination could reach the source without a native parent grant")
 
+        if args.delegation:
+            from private_hc_delegation import delegation
+            return delegation(root, source_env, destination_env, source_core, destination_core, left, right,
+                              run, native, collision, screen, await_screen)
+
         native(source_env, "send", left, "HOS-START-CHILD")
         launched = await_screen(source_env, left, "CHILD ADDRESS ")
         match = re.search(r"(?m)^CHILD ADDRESS (peer/(t[0-9a-z]+))\s*$", launched)
@@ -215,6 +227,7 @@ def probe(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True, help="absolute path to the installed Herdr-core executable")
+    parser.add_argument("--delegation", action="store_true", help="exercise one revision-pinned disposable remote worker")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not Path(args.hc).is_absolute():
@@ -225,8 +238,10 @@ def main():
             parser.error("Bubblewrap is required")
         argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                 "--clearenv", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-                "--tmpfs", "/run", "--", sys.executable, str(Path(__file__).resolve()), "--hc", args.hc,
+                "--tmpfs", "/run", "--", sys.executable, "-B", str(Path(__file__).resolve()), "--hc", args.hc,
                 "--outside-netns", os.readlink("/proc/self/ns/net")]
+        if args.delegation:
+            argv.append("--delegation")
         return subprocess.run(argv, timeout=50).returncode
     print(json.dumps(probe(args), indent=2))
     return 0

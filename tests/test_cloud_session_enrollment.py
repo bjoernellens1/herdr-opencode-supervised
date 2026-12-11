@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
+from copy import deepcopy
 from unittest.mock import patch
 
 from test_supervisor import SUP, SupBase
@@ -268,3 +269,195 @@ class CloudSessionEnrollment(SupBase):
         events = [entry["event"] for entry in self.run_cli("journal")]
         self.assertEqual(events.count("cloud_session_enrolled"), 1)
         self.assertEqual(events.count("cloud_session_bound"), 1)
+
+    def capture_command(self, receipt, source):
+        return ("--project", self.project, "--enrollment", receipt["id"], "--holder", source,
+                "--generation", str(receipt["generation"]), "--source", source,
+                "--artifact-root", str(self.state.parent))
+
+    def capture(self, receipt, source, *extra, expect=0):
+        binary = SUP.with_name("hos-handover-capture")
+        result = subprocess.run([str(binary), *self.capture_command(receipt, source), *extra],
+                                text=True, capture_output=True, env=self.env, timeout=10)
+        self.assertEqual(result.returncode, expect, result.stderr)
+        self.assertNotIn("private synthetic text", result.stdout + result.stderr)
+        return json.loads(result.stdout) if expect == 0 else result.stderr
+
+    def native_capture_fixture(self, source):
+        self.initialize(source)
+        receipt = self.enroll(source)
+        if source == "codex":
+            path = self.codex_path()
+            path.parent.mkdir(parents=True)
+            events = [
+                {"type": "session_meta", "payload": {"id": self.session, "cwd": str(self.worktree),
+                                                    "git": {"commit_hash": self.revision}}},
+                {"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                                                      "content": "private synthetic text"}},
+            ]
+        else:
+            path = self.provider_root / f"{self.session}.jsonl"
+            events = [{"type": "assistant", "sessionId": self.session, "cwd": str(self.worktree),
+                       "isSidechain": False, "message": "private synthetic text"}]
+        path.write_text("".join(json.dumps(row) + "\n" for row in events))
+        return self.bind(receipt, source, transcript_path=str(path)), path
+
+    def assert_bound_publication(self, source):
+        receipt, native = self.native_capture_fixture(source)
+        checkpoint = self.run_cli("handover-read")
+        result = self.capture(receipt, source)
+        self.assertEqual(result["enrollment"], receipt["id"])
+        self.assertEqual(result["generation"], 1)
+        self.assertEqual(result["checkpoint_sequence"], 1)
+        self.assertEqual(result["assistant_events"], 1)
+        self.assertEqual(result["assignment"], {"name": "proof-worker", "source": source, "task": "proof",
+                                                "session": self.session})
+        native_digest = hashlib.sha256(native.read_bytes()).hexdigest()
+        self.assertEqual(result["source_sha256"], native_digest)
+        artifact = self.state.parent / result["evidence"]["path"]
+        raw = artifact.read_bytes()
+        self.assertEqual(result["evidence"]["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(json.loads(raw.splitlines()[0])["source_sha256"], native_digest)
+        self.assertNotIn(b"private synthetic text", raw)
+        self.assertNotIn(str(native).encode(), raw + json.dumps(result).encode())
+        original_artifact = artifact.stat()
+        self.assertEqual(self.capture(receipt, source), result)
+        self.assertEqual(artifact.stat(), original_artifact)
+        with native.open("ab") as stream:
+            stream.write(native.read_bytes().splitlines()[-1] + b"\n")
+        self.capture(receipt, source, expect=4)
+        self.assertEqual(list(self.state.parent.glob(f"{source}-*.jsonl")), [artifact])
+        self.assertEqual(self.run_cli("handover-read"), checkpoint)
+        events = [entry["event"] for entry in self.run_cli("journal")]
+        self.assertEqual(events.count("cloud_capture_published"), 1)
+
+    def test_codex_publication_is_exact_metadata_only_and_retries_without_writes(self):
+        self.assert_bound_publication("codex")
+
+    def test_claude_publication_is_exact_metadata_only_and_retries_without_writes(self):
+        self.assert_bound_publication("claude")
+
+    def test_bound_publication_rejects_source_injection_and_unbound_or_substituted_path(self):
+        self.initialize()
+        receipt = self.enroll()
+        self.capture(receipt, "codex", expect=4)
+        self.capture(receipt, "codex", "--codex-sessions-root", str(self.repo), expect=2)
+        target = self.codex_path()
+        target.parent.mkdir(parents=True)
+        bound = self.bind(receipt, transcript_path=str(target))
+        sibling = target.with_name(self.codex_path("13-30-13").name)
+        sibling.write_text("private synthetic text")
+        self.capture(bound, "codex", expect=2)
+        target.symlink_to(sibling)
+        self.capture(bound, "codex", expect=4)
+        self.assertFalse(list(self.state.parent.glob("codex-*.jsonl")))
+
+    def test_bound_publication_requires_exact_plan_assignment_and_owner_checkpoint(self):
+        self.plan_path.write_bytes(self.plan.replace(b"proof-worker", b"different-assignment"))
+        self.checkpoint["plan"]["sha256"] = hashlib.sha256(self.plan_path.read_bytes()).hexdigest()
+        receipt, _ = self.native_capture_fixture("codex")
+        self.assertIn("PLAN.md no longer approves", self.capture(receipt, "codex", expect=2))
+        self.save(sequence=1)
+        self.capture(receipt, "codex", expect=4)
+        self.run_cli("transfer", "--to", "claude")
+        self.capture(receipt, "codex", expect=3)
+
+    def test_transfer_between_capture_and_receipt_never_publishes(self):
+        receipt, _ = self.native_capture_fixture("claude")
+        main = runpy.run_path(str(SUP.with_name("hos-handover-capture")))["main"]
+        namespace = main.__globals__["STORE"]
+        publish = namespace["publish_cloud_capture"]
+
+        def transfer_before_publication(*args):
+            self.run_cli("transfer", "--to", "codex")
+            return publish(*args)
+
+        with patch.dict("os.environ", self.env, clear=True), \
+                patch.dict(namespace, publish_cloud_capture=transfer_before_publication), \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            main(self.capture_command(receipt, "claude"))
+        self.assertEqual(caught.exception.code, 3)
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM cloud_capture_publications").fetchone()[0], 0)
+        self.assertNotIn("cloud_capture_published", [entry["event"] for entry in self.run_cli("journal")])
+
+    def proposal_command(self, source, sequence=1, generation=1, root=None):
+        return ("cloud-capture-propose", "--holder", source, "--source", source,
+                "--generation", str(generation), "--expect-sequence", str(sequence),
+                "--artifact-root", str(root or self.state.parent))
+
+    def propose(self, receipt, source="codex", expect=0, **kwargs):
+        return self.run_cli(*self.proposal_command(source, **kwargs), data=json.dumps(receipt), expect=expect)
+
+    def test_proposal_preserves_prior_checkpoint_and_reports_and_is_read_only(self):
+        self.checkpoint["tasks"].append({"id": "separate", "title": "Already reviewed", "state": "accepted",
+                                         "acceptance": ["Keep this existing scope."]})
+        self.checkpoint["assignments"].append({"name": "another", "task": "separate",
+                                               "source": "opencode", "session": "ses_existing"})
+        self.checkpoint["pending_decisions"].append({"id": "ask", "task": "proof",
+                                                     "question": "Should the owner request another review?"})
+        self.checkpoint["evidence"].append({"id": "existing", "task": "separate", "kind": "artifact", "source": "host",
+                                            "path": "existing.json", "sha256": "a" * 64, "session": None})
+        enrollment, native = self.native_capture_fixture("codex")
+        self.run_cli("report", "--worker", "other", "--text", "Reviewed evidence.", "--id", "report-1")
+        receipt = self.capture(enrollment, "codex")
+        # A published metadata proposal does not need the original native transcript contents.
+        native.unlink()
+        before = self.run_cli("handover-read")
+        ledger = self.state / "supervisor.db"
+        prior = (ledger.read_bytes(), ledger.stat().st_mtime_ns)
+        expected = deepcopy(before["handover"]["checkpoint"])
+        expected["assignments"][0]["session"] = self.session
+        expected["evidence"].append(receipt["evidence"])
+        self.assertEqual(self.propose(receipt), expected)
+        self.assertEqual(self.propose(receipt), expected)
+        self.assertEqual((ledger.read_bytes(), ledger.stat().st_mtime_ns), prior)
+        self.assertEqual(self.run_cli("handover-read"), before)
+
+    def test_proposal_rejects_wrong_receipt_root_owner_and_artifact(self):
+        enrollment, _ = self.native_capture_fixture("claude")
+        missing = {"enrollment": enrollment["id"], "generation": 1, "checkpoint_sequence": 1,
+                   "source_sha256": "a" * 64, "assignment": {}, "evidence": {}, "assistant_events": 1}
+        self.assertIn("requires a publication", self.propose(missing, "claude", 4))
+        receipt = self.capture(enrollment, "claude")
+        modified = dict(receipt, assignment=dict(receipt["assignment"], name="other"))
+        self.assertIn("receipt does not match", self.propose(modified, "claude", 4))
+        self.propose(receipt, "claude", 4, root=self.provider_root)
+        self.propose(receipt, "claude", 3, generation=2)
+        self.propose(receipt, "claude", 4, sequence=2)
+        artifact = self.state.parent / receipt["evidence"]["path"]
+        raw = artifact.read_bytes()
+        artifact.unlink()
+        self.assertIn("does not verify", self.propose(receipt, "claude", 4))
+        artifact.write_bytes(raw + b"{}\n")
+        self.assertIn("does not verify", self.propose(receipt, "claude", 4))
+        artifact.write_bytes(raw)
+        self.plan_path.write_bytes(self.plan + b"extra\n")
+        self.propose(receipt, "claude", 4)
+        self.plan_path.write_bytes(self.plan)
+        self.run_cli("transfer", "--to", "codex")
+        self.propose(receipt, "claude", 3)
+
+    def test_proposal_rejects_prior_evidence_with_conflicting_path(self):
+        enrollment, _ = self.native_capture_fixture("claude")
+        receipt = self.capture(enrollment, "claude")
+        # Inject a valid prior reference while retaining the approved sequence to isolate the collision check.
+        self.checkpoint["evidence"].append({"id": "conflict", "task": "proof", "kind": "artifact", "source": "host",
+                                            "path": receipt["evidence"]["path"], "sha256": "f" * 64, "session": None})
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE handovers SET checkpoint=? WHERE project=?", (json.dumps(self.checkpoint), self.project))
+        self.assertIn("duplicates or conflicts", self.propose(receipt, "claude", 4))
+
+    def test_proposal_fences_a_checkpoint_change_while_verifying_the_artifact(self):
+        enrollment, _ = self.native_capture_fixture("codex")
+        receipt = self.capture(enrollment, "codex")
+        out = self.run_with_change(self.proposal_command("codex"), lambda: self.save(sequence=1),
+                                   target="verify_cloud_capture_artifact", data=json.dumps(receipt))
+        self.assertEqual(out[:2], (4, ""))
+        self.assertEqual(self.run_cli("handover-read")["handover"]["sequence"], 2)
+
+    def test_read_only_proposal_does_not_initialize_missing_ledger(self):
+        receipt = {"enrollment": "a" * 32, "generation": 1, "checkpoint_sequence": 1, "source_sha256": "a" * 64,
+                   "assignment": {}, "evidence": {}, "assistant_events": 1}
+        self.assertIn("no supervisor ledger", self.propose(receipt, expect=2))
+        self.assertFalse(self.state.exists())

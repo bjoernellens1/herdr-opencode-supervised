@@ -175,7 +175,26 @@ def verify(source, worker, transcript_root, receipt, session):
             "end_reason": end["reason"], "durable_path_matches": True, "events": list(EVENTS)}
 
 
-def probe(outside_netns):
+def publish_metadata(source, enrollment, session):
+    evidence = ROOT / f"{source}-evidence"
+    evidence.mkdir()
+    checkpoint = command(*supervisor_args(source, "handover-read"))
+    capture = (sys.executable, "-B", "/hos/scripts/hos-handover-capture", "--project", "native-" + source,
+               *hook_args(source), "--enrollment", enrollment["id"], "--artifact-root", evidence)
+    receipt = json.loads(command(*capture))
+    require(receipt["enrollment"] == enrollment["id"] and receipt["assignment"]["session"] == session
+            and receipt["assistant_events"] == 1 and json.loads(command(*capture)) == receipt,
+            f"{source} native capture receipt did not match the enrollment and idempotent retry")
+    ref = receipt["evidence"]
+    artifact = (evidence / ref["path"]).read_bytes()
+    require(hashlib.sha256(artifact).hexdigest() == ref["sha256"]
+            and all(value.encode() not in artifact for value in (CODEX_PROMPT, CODEX_ANSWER, CLAUDE_PROMPT, CLAUDE_ANSWER))
+            and command(*supervisor_args(source, "handover-read")) == checkpoint,
+            f"{source} capture did not leave the approved checkpoint intact with metadata-only evidence")
+    return {"receipt_published": True, "assistant_events": 1, "identical_retry": True, "checkpoint_unchanged": True}
+
+
+def probe(outside_netns, publish):
     require_private_runtime(outside_netns)
     home = Path.home()
     home.mkdir()
@@ -220,6 +239,8 @@ stream_max_retries = 0
         require(api.requests == 1 and any(row.get("item", {}).get("text") == CODEX_ANSWER for row in records),
                 "Codex did not complete the exact scripted turn")
     codex_result = verify("codex", worker, transcript_root, receipt, session)
+    if publish:
+        codex_result.update(publish_metadata("codex", receipt, session))
     claude = home / ".claude"
     transcript_root = claude / "projects" / "-scratch-worker"
     receipt = enroll(repo, worker, revision, "claude", transcript_root)
@@ -234,6 +255,8 @@ stream_max_retries = 0
         require(api.requests == 1 and response.get("result") == CLAUDE_ANSWER and response.get("session_id") == session,
                 "Claude did not complete the exact scripted turn")
     claude_result = verify("claude", worker, transcript_root, receipt, session)
+    if publish:
+        claude_result.update(publish_metadata("claude", receipt, session))
     print(json.dumps({codex_version: codex_result, claude_version: claude_result}, indent=2))
 
 
@@ -241,6 +264,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex", type=Path)
     parser.add_argument("--claude", type=Path)
+    parser.add_argument("--publish-metadata", action="store_true", help="also capture the synthetic native logs")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--hook", choices=("codex", "claude"), help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -248,7 +272,7 @@ def main():
         native_hook(args.hook)
         return 0
     if args.outside_netns:
-        probe(args.outside_netns)
+        probe(args.outside_netns, args.publish_metadata)
         return 0
     if any(path is None or not path.is_absolute() for path in (args.codex, args.claude)):
         parser.error("provide absolute paths to both pinned binaries")
@@ -277,6 +301,11 @@ def main():
             "--", "/usr/bin/python3", "-B", f"{FIXTURE_DIR}/{FIXTURE.name}",
             "--outside-netns", outside_netns,
         ]
+        if args.publish_metadata:
+            scripts = FIXTURE.parents[2] / "scripts"
+            for name in ("hos-handover-capture", "hos-plan-attribution"):
+                command_line[1:1] = ("--ro-bind", str(scripts / name), f"/hos/scripts/{name}")
+            command_line.append("--publish-metadata")
         return subprocess.run(command_line, timeout=75).returncode
 
 

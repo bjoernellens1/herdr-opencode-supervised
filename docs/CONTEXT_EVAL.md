@@ -39,6 +39,30 @@ Run `python3 context/eval/verify_memex.py --binary /path/to/verified/memex` to r
 
 For cross-agent tests use real separate sessions (and inspect native hook logs), not a single conversation pretending to transfer. Wait for recorded observations using upstream queue status, bound the timeout and record dropped/backlogged events. Test with synthetic facts before enabling capture on real history. Check exact transcript retrieval and distillation separately; memory absence is not proof the indexing daemon failed. Do not mark a retrieval pass if the answer came from rereading policy.txt rather than the seeded memory. Then explicitly validate the retrieved fact against current source. For the stale test, record the old and new commits.
 
+### Native Claude to Codex handoff (M1)
+
+```bash
+python3 -B tests/fixtures/private_cross_harness_memory.py \
+  --claude /absolute/path/to/claude --codex /absolute/path/to/codex \
+  --memex /absolute/path/to/verified/memex
+```
+
+In a private loopback fixture, Claude Code 2.1.345 reads separate alpha and beta
+policies with the native Read tool and publishes a distinct decision in each
+native transcript. Pinned Memex 0.37.0 finds the exact alpha decision, native
+session, original transcript path and record ID. The fixture verifies the
+linked worktree's Git common directory and revision, then publishes one bounded
+record per project through HOS reports. A new Codex 0.177.1 session in the alpha
+worktree uses exactly one approved `hos_inbox` call. Its provider input includes
+the alpha decision and excludes beta. A separate policy read after recall
+checks the answer against the current alpha checkout.
+
+Memex returned zero hits when queried directly from the linked worktree's
+working directory. The approved projection searches the original source
+checkout after checking Git identity. This evidence covers explicit handoff
+with scripted providers. Automatic memory injection and live model qualification
+remain separate.
+
 ### Scoped context and observer controls
 
 ```sh

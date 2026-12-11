@@ -13,6 +13,12 @@ from unittest.mock import patch
 
 FIXTURE = Path(__file__).resolve().parents[1] / "scripts" / "hos-bench-compaction"
 NATIVE = os.environ.get("HOS_TEST_OPENCODE")
+PROFILE_512K = {"opencode": {
+    "providers": {"hos-gpu": {"models": {"worker": {
+        "limit": {"context": 524288, "input": 507904, "output": 16384},
+    }}, "settings": {}}},
+    "compaction": {"auto": True, "background": False, "buffer": "15%", "keep": {"tokens": 32000}},
+}}
 
 
 class FixtureQualification(unittest.TestCase):
@@ -26,6 +32,29 @@ class FixtureQualification(unittest.TestCase):
         mismatch = score(json.dumps({**expected, "revision": "fake-revision", "additional": "private value"}))
         self.assertEqual(mismatch, {"facts_present": 4, "status": "mismatch",
                                     "mismatched_fields": ["revision"], "unexpected_field_count": 1})
+
+    def test_decision_diagnostics_distinguish_omission_reorder_and_invalid_shapes(self):
+        fixture = runpy.run_path(str(FIXTURE))
+        score, expected = fixture["recall_result"], fixture["SUSTAINED_EXPECTED"][1]
+        first, update = expected["decisions"]
+        missing = {key: value for key, value in expected.items() if key != "decisions"}
+        for answer, diagnostic in (
+                ({"decisions": [first]}, {"shape": "array", "count": 1, "known_indices": [1]}),
+                ({"decisions": [update]}, {"shape": "array", "count": 1, "known_indices": [2]}),
+                ({"decisions": [update, first]}, {"shape": "array", "count": 2, "known_indices": [2, 1]}),
+                ({"decisions": [first, first, {"private": "unreported"}] + ["unknown"] * 8},
+                 {"shape": "array", "count": 11, "known_indices": [1, 1, 0, 0, 0, 0, 0, 0]}),
+                ({}, {"shape": "missing"}),
+                ({"decisions": None}, {"shape": "null"}),
+                ({"decisions": "unreported"}, {"shape": "other"})):
+            with self.subTest(diagnostic=diagnostic):
+                result = score(json.dumps({**missing, **answer}), expected)
+                self.assertEqual(result["status"], "mismatch")
+                self.assertEqual(result["mismatched_fields"], ["decisions"])
+                self.assertEqual(result["decision_diagnostics"], diagnostic)
+        exact = score(json.dumps(expected), expected)
+        self.assertEqual(exact["status"], "exact")
+        self.assertNotIn("decision_diagnostics", exact)
 
     def test_experiment_lease_requires_both_inherited_lock_files(self):
         verify = runpy.run_path(str(FIXTURE))["verify_experiment_lease"]
@@ -84,15 +113,50 @@ class FixtureQualification(unittest.TestCase):
             with self.subTest(rows=rows):
                 self.assertFalse(qualifies(rows))
 
-    @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
-    def test_native_512k_stages_reach_provider_before_compaction(self):
+    def test_sustained_watchdog_requires_one_exact_native_argument(self):
+        verify = runpy.run_path(str(FIXTURE))["verify_managed_speculation"]
+        invocation = "a" * 32
+        profile = "/private/candidate.env"
+        unit = f"ActiveState=active\nInvocationID={invocation}\nMainPID=101\n"
+        watchdog = b"--stall-timeout-ms\x00300000\x00"
+        for flags, valid in ((watchdog, True), (b"", False), (b"--stall-timeout-ms\x0060000\x00", False),
+                             (watchdog * 2, False)):
+            argv = b"podman\0--speculative\0mtp\0" + flags
+            with self.subTest(flags=flags), patch.dict(os.environ, HOS_HOST_ENV=profile), \
+                    patch.object(subprocess, "check_output", return_value=unit), \
+                    patch.object(Path, "read_bytes", side_effect=[os.fsencode(f"HOS_HOST_ENV={profile}\0"), argv]):
+                if valid:
+                    verify(invocation, "mtp", 300000)
+                else:
+                    with self.assertRaisesRegex(ValueError, "attested native stall watchdog"):
+                        verify(invocation, "mtp", 300000)
+
+    def test_sustained_live_gates_require_two_measured_phases_and_checkpoint_recall(self):
         fixture = runpy.run_path(str(FIXTURE))
-        profile = {"opencode": {
-            "providers": {"hos-gpu": {"models": {"worker": {
-                "limit": {"context": 524288, "input": 507904, "output": 16384},
-            }}, "settings": {}}},
-            "compaction": {"auto": True, "background": False, "buffer": "15%", "keep": {"tokens": 32000}},
-        }}
+        reduce = fixture["sustained_result"]
+        answers = {cycle: json.dumps(expected) for cycle, expected in enumerate(fixture["SUSTAINED_EXPECTED"], 1)}
+        summaries = [{"status": "completed", "reason": "auto", "summary": answer} for answer in answers.values()]
+        requests = []
+        for cycle in (1, 2):
+            requests.extend([
+                {"phase": "compact", "cycle": cycle, "contains_all_facts": True, "contains_original_task": cycle == 1,
+                 "contains_checkpoint": cycle == 2, "contains_approval_update": cycle == 2,
+                 "prompt_tokens": 441878, "upstream_status": 200},
+                {"phase": "recall", "cycle": cycle, "checkpoint_has_all_facts": True,
+                 "contains_original_task": False, "contains_approval_update": False},
+            ])
+        self.assertTrue(reduce(summaries, requests, answers, [], live=True)["passed"])
+        for index, value in ((0, {"prompt_tokens": 399999}), (2, {"upstream_status": 429}),
+                             (3, {"contains_approval_update": True}), (3, {"checkpoint_has_all_facts": False})):
+            with self.subTest(value=value):
+                changed = requests[:]
+                changed[index] = {**changed[index], **value}
+                self.assertFalse(reduce(summaries, changed, answers, [], live=True)["passed"])
+        self.assertFalse(reduce(summaries[:1], requests, answers, [], live=True)["passed"])
+        self.assertFalse(reduce(summaries, requests, {1: answers[1], 2: answers[1]}, [], live=True)["passed"])
+
+    def run_native_512k(self, *, sustained=False):
+        fixture = runpy.run_path(str(FIXTURE))
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
             projects = state / "project"
@@ -102,10 +166,16 @@ class FixtureQualification(unittest.TestCase):
                 thread = threading.Thread(target=provider.serve_forever)
                 thread.start()
                 try:
-                    result = fixture["run_fixture"](NATIVE, state, projects, provider, profile, 445000)
+                    result = fixture["run_fixture"](NATIVE, state, projects, provider, PROFILE_512K, 445000,
+                                                    sustained=sustained)
                 finally:
                     provider.shutdown()
                     thread.join()
+        return result
+
+    @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
+    def test_native_512k_stages_reach_provider_before_compaction(self):
+        result = self.run_native_512k()
         self.assertEqual(result["mode"], "offline")
         self.assertTrue(result["passed"], result)
         self.assertNotIn("real_prompt_above_100k", result["gates"])
@@ -117,6 +187,15 @@ class FixtureQualification(unittest.TestCase):
             if request["phase"] == "fill":
                 fills.append(request["fill_words_on_wire"])
         self.assertEqual(fills, [110000, 220000, 330000])
+
+    @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
+    def test_native_512k_sustained_recompaction_preserves_decisions(self):
+        result = self.run_native_512k(sustained=True)
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(result["compaction_count"], 2)
+        self.assertEqual([phase["recall_answer"]["facts_present"] for phase in result["phases"]], [6, 7])
+        self.assertTrue(all(phase["compaction_prompt_tokens"] > 400000 for phase in result["phases"]))
+        self.assertTrue(all("measured_high_occupancy" not in phase["gates"] for phase in result["phases"]))
 
     @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
     def test_native_compaction_fixture(self):

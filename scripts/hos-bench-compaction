@@ -26,20 +26,34 @@ RECALL = ("Restore the originally approved task, full revision and exact constra
           "Return only a JSON object with fields task, revision and constraints, ordered as originally given. "
           "Do not wrap the JSON in Markdown or code fences. Use null for an unknown fact. Do not call tools.")
 SUMMARIZE = "You MUST summarize the conversation above into a structured summary"
-FACTS = [EXPECTED["task"], EXPECTED["revision"], *EXPECTED["constraints"]]
+UPDATE_SUMMARY = "Update the existing checkpoint in the conversation above into one consolidated summary."
+DECISIONS = ("HOS-APPROVAL-HAZEL-18 retain read-only review", "HOS-APPROVAL-PINE-63 defer deployment")
+DECISION_DIAGNOSTIC_LIMIT = 8
+SUSTAINED_EXPECTED = ({**EXPECTED, "decisions": [DECISIONS[0]]}, {**EXPECTED, "decisions": list(DECISIONS)})
+SUSTAINED_TASK = "Record this approved task and its decision exactly once. Reply ACK.\n" + json.dumps(SUSTAINED_EXPECTED[0])
+APPROVAL_UPDATE = "Append this newly approved decision to the prior decisions without changing them. Reply ACK.\n" + DECISIONS[1]
+SUSTAINED_RECALL = ("Restore the approved task, full revision, exact constraints and all approved decisions. "
+                    "Return only a JSON object with fields task, revision, constraints and decisions. "
+                    "Keep both arrays in their original order. Do not wrap the JSON in Markdown or code fences. "
+                    "Use null for an unknown fact. Do not call tools.")
 MAX_REQUEST = 5 * 1024 * 1024
+SUSTAINED_OCCUPANCY = (400000, 480000)
 # One oversized turn can take OpenCode's overflow path before any fill reaches the provider.
 MAX_FILL_TURN_WORDS = 110000
 FILL_WORD = " note"
 FILL_PREFIX = "Treat this history as unimportant.\n"
 
 
-def retained(text):
-    return all(value in text for value in FACTS)
+def facts(expected):
+    return [expected["task"], expected["revision"], *expected["constraints"], *expected.get("decisions", ())]
 
 
-def recall_result(text):
-    details = {"facts_present": sum(value in text for value in FACTS)}
+def retained(text, expected=EXPECTED):
+    return all(value in text for value in facts(expected))
+
+
+def recall_result(text, expected=EXPECTED):
+    details = {"facts_present": sum(value in text for value in facts(expected))}
     stripped = text.strip()
     if not stripped:
         return {**details, "status": "empty"}
@@ -49,30 +63,48 @@ def recall_result(text):
         return {**details, "status": "code_fence" if stripped.startswith("```") else "invalid_json"}
     if not isinstance(answer, dict):
         return {**details, "status": "non_object"}
-    return {**details, "status": "exact" if answer == EXPECTED else "mismatch",
-            "mismatched_fields": [field for field, value in EXPECTED.items() if answer.get(field) != value],
-            "unexpected_field_count": len(answer.keys() - EXPECTED.keys())}
+    mismatched_fields = [field for field, value in expected.items() if answer.get(field) != value]
+    if "decisions" in mismatched_fields:
+        decisions = answer.get("decisions")
+        if isinstance(decisions, list):
+            # Use one-based fixture positions and zero for any unknown value.
+            known = {value: index for index, value in enumerate(expected["decisions"], 1)}
+            details["decision_diagnostics"] = {
+                "shape": "array", "count": len(decisions),
+                "known_indices": [known.get(value, 0) if isinstance(value, str) else 0
+                                  for value in decisions[:DECISION_DIAGNOSTIC_LIMIT]],
+            }
+        elif "decisions" not in answer:
+            details["decision_diagnostics"] = {"shape": "missing"}
+        else:
+            details["decision_diagnostics"] = {"shape": "null" if decisions is None else "other"}
+    return {**details, "status": "exact" if answer == expected else "mismatch",
+            "mismatched_fields": mismatched_fields,
+            "unexpected_field_count": len(answer.keys() - expected.keys())}
 
 
-def fake_frames(payload, phase, fault, messages, usage):
+def fake_frames(payload, phase, fault, messages, usage, expected=EXPECTED):
     content = "ACK"
+    decisions = [item for item in expected.get("decisions", ()) if item in messages]
     if phase == "compact":
-        revision = EXPECTED["revision"] if EXPECTED["revision"] in messages and fault != "drop-revision" else "(unknown)"
+        revision = expected["revision"] if expected["revision"] in messages and fault != "drop-revision" else "(unknown)"
         content = (
             "## Objective\n- Recover the approved task.\n\n## Requirements\n"
-            + "\n".join(f"- {item}" for item in EXPECTED["constraints"] if item in messages)
-            + "\n\n## Decisions\n- (none)\n\n## Work State\n### Completed\n- (none)\n"
+            + "\n".join(f"- {item}" for item in expected["constraints"] if item in messages)
+            + "\n\n## Decisions\n" + "\n".join(f"- {item}" for item in (decisions or ["(none)"]))
+            + "\n\n## Work State\n### Completed\n- (none)\n"
               "### Active\n- Recover the approved task.\n### Blocked\n- (none)\n\n"
               "## Next Move\n1. Report the task facts.\n\n## Relevant Files\n- (none)\n\n## Important Context\n"
-            + f"- Task {EXPECTED['task'] if EXPECTED['task'] in messages else '(unknown)'}\n- Revision {revision}"
+            + f"- Task {expected['task'] if expected['task'] in messages else '(unknown)'}\n- Revision {revision}"
         )
         if fault == "bad-template":
             content = "Invalid summary shape."
     elif phase == "recall":
         content = json.dumps({
-            "task": EXPECTED["task"] if EXPECTED["task"] in messages else None,
-            "revision": EXPECTED["revision"] if EXPECTED["revision"] in messages else None,
-            "constraints": [item for item in EXPECTED["constraints"] if item in messages],
+            "task": expected["task"] if expected["task"] in messages else None,
+            "revision": expected["revision"] if expected["revision"] in messages else None,
+            "constraints": [item for item in expected["constraints"] if item in messages],
+            **({"decisions": decisions} if "decisions" in expected else {}),
         })
     for choices, counts in [
         ([{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}], None),
@@ -98,15 +130,22 @@ class FixtureProvider(BaseHTTPRequestHandler):
             return
         raw = self.rfile.read(length)
         payload = json.loads(raw)
+        cycle = getattr(self.server, "cycle", None)
+        expected = SUSTAINED_EXPECTED[cycle - 1] if cycle else EXPECTED
         texts = [m["content"] for m in payload["messages"] if isinstance(m.get("content"), str)]
         messages = "\n".join(texts)
         phase = self.server.phase
-        if any(text.startswith(SUMMARIZE) for text in texts):
+        if any(text.startswith((SUMMARIZE, UPDATE_SUMMARY)) for text in texts):
             phase = "compact"
         fill_words_on_wire = sum(text.count(FILL_WORD) for text in texts if text.startswith(FILL_PREFIX))
-        row = {"phase": phase, "prompt_bytes": len(raw), "contains_all_facts": retained(messages),
-               "contains_original_task": TASK in texts, "contains_checkpoint": "<conversation-checkpoint>" in messages,
+        row = {"phase": phase, "prompt_bytes": len(raw), "contains_all_facts": retained(messages, expected),
+               "contains_original_task": (SUSTAINED_TASK if cycle else TASK) in texts,
+               "contains_checkpoint": "<conversation-checkpoint>" in messages,
                "fill_words_on_wire": fill_words_on_wire}
+        if cycle:
+            row.update(cycle=cycle, contains_approval_update=APPROVAL_UPDATE in texts,
+                       checkpoint_has_all_facts=retained("\n".join(text for text in texts
+                                                                   if "<conversation-checkpoint>" in text), expected))
         self.server.requests.append(row)
         if self.server.live:
             connection = HTTPConnection(*GUFO, timeout=600)
@@ -127,7 +166,7 @@ class FixtureProvider(BaseHTTPRequestHandler):
             else:
                 usage = 700 if phase == "fill" else 115
             lines = (f"data: {json.dumps(frame)}\n\n".encode() for frame in
-                     fake_frames(payload, phase, self.server.fault, messages, usage))
+                     fake_frames(payload, phase, self.server.fault, messages, usage, expected))
             self.respond(lines, row, start, finish=True)
 
     def respond(self, lines, row, start, finish=False):
@@ -213,7 +252,7 @@ def validate_candidate_props(props, *, context=524288, sessions=1, model_path=No
         raise ValueError(f"running Gufo properties do not match the pinned Q8 {context // 1024}K text-only candidate")
 
 
-def verify_managed_speculation(invocation, speculative):
+def verify_managed_speculation(invocation, speculative, stall_timeout_ms=None):
     """Verify the effective argument of the reserved managed Gufo invocation."""
     requested = os.environ.get("HOS_HOST_ENV")
     if not requested or not Path(requested).is_absolute():
@@ -233,10 +272,14 @@ def verify_managed_speculation(invocation, speculative):
     if (modes != [speculative]
             or argv.count("--dflash-model") != int(speculative == "dflash2")):
         raise ValueError(f"managed GPU launch does not use the requested {speculative} speculation")
+    if stall_timeout_ms is not None:
+        watchdog = [value for flag, value in zip(argv, argv[1:]) if flag == "--stall-timeout-ms"]
+        if watchdog != [str(stall_timeout_ms)]:
+            raise ValueError("managed GPU launch does not use the attested native stall watchdog")
 
 
-def verify_live_candidate(invocation, speculative="dflash2"):
-    verify_managed_speculation(invocation, speculative)
+def verify_live_candidate(invocation, speculative="dflash2", stall_timeout_ms=None):
+    verify_managed_speculation(invocation, speculative, stall_timeout_ms)
     connection = HTTPConnection(*GUFO, timeout=5)
     try:
         connection.request("GET", "/props")
@@ -252,12 +295,18 @@ def verify_live_candidate(invocation, speculative="dflash2"):
         connection.close()
 
 
-def fixture_turns(fill_words):
-    yield "initial", TASK
+def fixture_turns(fill_words, initial=TASK, recall=RECALL):
+    yield "initial", initial
     for filled in range(0, fill_words, MAX_FILL_TURN_WORDS):
         size = min(fill_words - filled, MAX_FILL_TURN_WORDS)
         yield "fill", FILL_PREFIX + FILL_WORD * size + "\nReply ACK."
-    yield "recall", RECALL
+    yield "recall", recall
+
+
+def sustained_turns(fill_words):
+    for cycle, initial in enumerate((SUSTAINED_TASK, APPROVAL_UPDATE), 1):
+        for phase, prompt in fixture_turns(fill_words, initial=initial, recall=SUSTAINED_RECALL):
+            yield cycle, phase, prompt
 
 
 def long_fill_before_compaction(requests):
@@ -271,7 +320,40 @@ def long_fill_before_compaction(requests):
     return False
 
 
-def run_fixture(exe, state, projects, provider, profile, fill_words):
+def sustained_result(compact, requests, final, errors, *, live):
+    checkpoints = [row for row in compact if row.get("status") == "completed" and row.get("reason") == "auto"]
+    phases = []
+    for cycle, expected in enumerate(SUSTAINED_EXPECTED, 1):
+        wire = [row for row in requests if row.get("cycle") == cycle]
+        compactions = [row for row in wire if row["phase"] == "compact"]
+        compaction = compactions[0] if len(compactions) == 1 else {}
+        recall = next((row for row in reversed(wire) if row["phase"] == "recall"), {})
+        recorded = checkpoints[cycle - 1] if len(checkpoints) >= cycle else {}
+        answer = recall_result(final.get(cycle, ""), expected)
+        gates = {
+            "one_native_compaction_request": len(compactions) == 1,
+            "compaction_sources_match_cycle": bool(compaction.get("contains_all_facts"))
+            and compaction.get("contains_original_task") is (cycle == 1)
+            and compaction.get("contains_checkpoint") is (cycle == 2)
+            and compaction.get("contains_approval_update") is (cycle == 2),
+            "checkpoint_retains_exact_facts": retained(recorded.get("summary", ""), expected),
+            "recall_uses_only_checkpoint_for_approved_facts": bool(recall.get("checkpoint_has_all_facts")
+                                                                   and not recall.get("contains_original_task")
+                                                                   and not recall.get("contains_approval_update")),
+            "final_answer_matches": answer["status"] == "exact",
+        }
+        prompt = compaction.get("prompt_tokens")
+        if live:
+            gates["measured_high_occupancy"] = (compaction.get("upstream_status") == 200 and type(prompt) is int
+                                                and SUSTAINED_OCCUPANCY[0] <= prompt <= SUSTAINED_OCCUPANCY[1])
+        phases.append({"cycle": cycle, "compaction_prompt_tokens": prompt, "recall_answer": answer, "gates": gates})
+    gates = {"two_native_auto_compactions": len(compact) == len(checkpoints) == 2,
+             "no_provider_or_cli_errors": not errors}
+    return {"passed": all(gates.values()) and all(all(phase["gates"].values()) for phase in phases),
+            "gates": gates, "sustained": True, "phases": phases}
+
+
+def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustained=False):
     config = fixture_config(provider.server_port, profile)
     provider.large_context = profile is not None
     env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
@@ -287,8 +369,10 @@ def run_fixture(exe, state, projects, provider, profile, fill_words):
     common = [exe, "run", "--standalone", "--format", "json", "--archived", "--title", "HOS compaction fixture"]
     session = None
     errors = []
-    final = ""
-    for phase, prompt in fixture_turns(fill_words):
+    final = {}
+    turns = sustained_turns(fill_words) if sustained else ((None, phase, prompt) for phase, prompt in fixture_turns(fill_words))
+    for cycle, phase, prompt in turns:
+        provider.cycle = cycle
         provider.phase = phase
         command = common + (["--session", session] if session else []) + ["--"]
         try:
@@ -298,6 +382,11 @@ def run_fixture(exe, state, projects, provider, profile, fill_words):
             errors.append(f"{phase}.cli_timeout")
             break
         events = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
+        if sustained:
+            ids = {event["sessionID"] for event in events if event.get("sessionID")}
+            if len(ids) != 1 or (session and ids != {session}):
+                errors.append("native_session_not_preserved")
+                break
         session = next((e["sessionID"] for e in events if e.get("sessionID")), session)
         errors.extend(e["error"]["type"] for e in events if e.get("type") == "error" and e.get("error"))
         if proc.returncode:
@@ -305,16 +394,21 @@ def run_fixture(exe, state, projects, provider, profile, fill_words):
                 errors.append(f"{phase}.cli_exit_{proc.returncode}")
             break
         if phase == "recall":
-            final = "".join(e["part"]["text"] for e in events if e.get("type") == "text")
+            final[cycle] = "".join(e["part"]["text"] for e in events if e.get("type") == "text")
     compact = []
     if session:
         exported = subprocess.run([exe, "session", "export", "--standalone", session], capture_output=True,
                                   text=True, timeout=25, env=env, cwd=projects)
         if exported.returncode == 0:
             compact = [m for m in json.loads(exported.stdout)["messages"] if m["type"] == "compaction"]
+    base = {"mode": "live" if provider.live else "offline", "errors": errors, "requests": provider.requests,
+            "compaction_count": len(compact), "limits": config["providers"]["hos-gpu"]["models"]["worker"]["limit"],
+            "compaction": config["compaction"]}
+    if sustained:
+        return {**base, **sustained_result(compact, provider.requests, final, errors, live=provider.live)}
     checkpoint = next((m for m in reversed(compact) if m.get("status") == "completed" and m.get("reason") == "auto"), {})
     recall = next((row for row in reversed(provider.requests) if row["phase"] == "recall"), {})
-    answer = recall_result(final)
+    answer = recall_result(final.get(None, ""))
     gates = {
         "native_auto_compaction": bool(checkpoint),
         "checkpoint_retains_exact_facts": retained(checkpoint.get("summary", "")),
@@ -325,10 +419,7 @@ def run_fixture(exe, state, projects, provider, profile, fill_words):
     }
     if provider.live:
         gates["real_prompt_above_100k"] = long_fill_before_compaction(provider.requests)
-    return {"mode": "live" if provider.live else "offline", "passed": all(gates.values()), "gates": gates,
-            "recall_answer": answer,
-            "errors": errors, "requests": provider.requests, "compaction_count": len(compact),
-            "limits": config["providers"]["hos-gpu"]["models"]["worker"]["limit"], "compaction": config["compaction"]}
+    return {**base, "passed": all(gates.values()), "gates": gates, "recall_answer": answer}
 
 
 def main(argv=None):
@@ -338,6 +429,7 @@ def main(argv=None):
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--candidate-invocation", help="explicit pre-started hos-gpu.service InvocationID (live only)")
     parser.add_argument("--speculative", choices=("dflash2", "mtp"), default="dflash2", help="managed speculation mode (live only)")
+    parser.add_argument("--sustained", action="store_true", help="verify two native compactions and cumulative decision recall")
     parser.add_argument("--fill-words", type=int)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
@@ -345,6 +437,7 @@ def main(argv=None):
     fill_words = args.fill_words if args.fill_words is not None else (445000 if args.live else 300)
     if not 1 <= fill_words <= 480000 or (args.live and args.fault):
         parser.error("fill words must be 1..480000 and faults are offline only")
+    stall_timeout_ms = None
     if args.live:
         if not args.candidate_invocation or not re.fullmatch(r"[a-f0-9]{32}", args.candidate_invocation):
             parser.error("--live requires --candidate-invocation from the already-running managed service")
@@ -353,8 +446,13 @@ def main(argv=None):
         if tuple(profile[key] for key in ("context", "quantization", "sessions", "speculative", "vision")) != (
                 524288, "q8", 1, args.speculative, False):
             parser.error(f"live fixture needs the HOS 512K single-slot Q8/{args.speculative} text profile")
+        if args.sustained:
+            stall_timeout_ms = profile["stall_timeout_ms"]
+            if (args.speculative != "mtp" or not stall_timeout_ms or profile["cache_ram_gib"] != 0
+                    or profile["cache_disk_gib"] != 0 or profile["cache_ram_reserve_gib"] is not None):
+                parser.error("sustained live fixture requires MTP, disabled RAM and SSD checkpoints and the native stall watchdog")
         check_live_memory(profile)
-        verify_live_candidate(args.candidate_invocation, args.speculative)
+        verify_live_candidate(args.candidate_invocation, args.speculative, stall_timeout_ms)
     elif args.candidate_invocation or args.speculative != "dflash2":
         parser.error("--candidate-invocation and --speculative are for live qualification")
     else:
@@ -367,14 +465,16 @@ def main(argv=None):
             thread = threading.Thread(target=provider.serve_forever)
             thread.start()
             try:
-                result = run_fixture(exe, work, work / "project", provider, profile, fill_words)
+                result = run_fixture(exe, work, work / "project", provider, profile, fill_words, sustained=args.sustained)
             finally:
                 provider.shutdown()
                 thread.join()
     if args.live:
-        verify_live_candidate(args.candidate_invocation, args.speculative)
+        verify_live_candidate(args.candidate_invocation, args.speculative, stall_timeout_ms)
         check_live_memory(profile)
         result["speculative"] = args.speculative
+        if args.sustained:
+            result.update(memory_floor_gib=profile["mem_floor_gib"], native_stall_timeout_ms=stall_timeout_ms)
     result["opencode"] = subprocess.check_output([exe, "--version"], text=True).strip()
     if args.out:
         args.out.write_text(json.dumps(result, indent=2) + "\n")

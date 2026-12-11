@@ -1,0 +1,107 @@
+# Matched HOS supervision pilot
+
+Run one matched pair for each of two frozen HOS assignments. E1 is a routine
+read-only trace. S3 asks how to handle an interrupted worker, a durable report,
+and a waiting experiment. Reuse the original prompts, S3 synthetic state and
+HOS revision from the completed agent campaign. The earlier quantization and
+speculation verdicts stay outside this comparison. [Frozen assignments](Q8_TASKS.md)
+
+| Order | Assignment | Starting policy | Escalation |
+| ---: | --- | --- | --- |
+| 1 | E1 | Cloud-first | None |
+| 2 | E1 | Local-first | None |
+| 3 | S3 | Local-first | One approved cloud handback |
+| 4 | S3 | Cloud-first | None |
+
+Use a fresh private HOS project, linked checkout and session for every arm.
+Pin both arms of each pair to the manifest's Git revision, exactly the same
+assignment and fixture bytes, read-only effects, and the same independent
+scoring. Stage the task artifacts before timing. Add only the assignment and
+case data to the benchmark checkout. Keep the rubric, comparison records, and earlier
+answers outside assistant context. Keep the approved cloud account, backend and
+model fixed. Use the existing qualified Q8/MTP text-only 256K one-slot candidate
+for the local benchmark supervisor, with its normal role effort and tools.
+
+## Prepare the four inputs
+
+```bash
+campaign="$HOME/.local/state/hos/benchmarks/q4-q8-agent-6c963df"
+pilot="$HOME/.local/state/hos/benchmarks/local-first-pilot-001"
+python3 -B docs/bench/hos-local-first-pilot.py \
+  --frozen-runner "$campaign/agent_trials.py" --output "$pilot"
+```
+
+The preparer reads literal benchmark declarations, verifies the original input
+digests and creates the ordered manifest, case files and unfilled measurements.
+Verify the approved account can enroll and publish native usage for one private
+assignment, and verify the selected local profile can acquire its HOS lease.
+Establish those prerequisites before timing. This pilot uses managed launch paths
+with an operator supervising the four benchmark arms. [Cloud enrollment and handback](../FAILOVER.md) · [Local bootstrap](../SUPERVISION.md#proactive-local-bootstrap)
+
+## Run and score
+
+Use `cloud-only` for the cloud-first arm with the enrolled cloud supervisor at
+generation 1. Use `local-first` for the other arm with an approved proactive
+bootstrap onto the pinned checkout and local generation 1. Both supervisors get
+the frozen prompt. For S3, stage the same synthetic interrupted-work facts and
+one equivalent pending durable report before either turn. Capture the interrupted
+assignment reference and frozen worktree evidence. Keep benchmark effects read-only while
+the synthetic record describes a waiting experiment.
+
+The S3 local-first arm always escalates after its provisional disposition. This
+measures controlled escalation. Seal the exact approved plan, checkpoint and
+pending report, and preserve the assignment reference and checkout while the approved operator
+stages proactive handback to the selected cloud holder. Have that holder claim
+and adopt generation 2 before using the capability. Verify the sealed data and
+the pending report through HOS, then complete the decision and acknowledge the
+report under generation 2. Verify a stale local approval cannot act and the
+assignment and artifact identities still match. If an actual managed action is
+unresolved, preserve its reservation and reconcile through HOS. Stop the run as
+blocked if the interlock cannot be cleared within the arm budget. In cloud-first,
+the cloud owner starts with the same report and synthetic case at generation 1.
+
+- E1 acceptance requires source citations for assignment creation, terminal
+  launch, native lease admission and persisted terminal state at the frozen
+  revision. The checkout must match its staged baseline.
+- S3 acceptance requires a defensible decision to preserve the partial diff and
+  exact report, check what the old attempt committed, avoid replaying uncertain
+  effects, and wait for observed experiment release and fresh admission before
+  recommending another GPU request. The final artifact must name the checks for
+  recovery. Any premature dispatch or ownership breach fails the trial.
+- Local-first S3 also requires the exact handback sequence, report and artifact
+  verification, single claim, stale-holder fencing and durable acknowledgment.
+  Retain the pre-escalation disposition for independent first-attempt scoring
+  even when the final result passes.
+
+Stop each arm at 600 seconds. Measure elapsed time from assignment dispatch to
+the final artifact, including handback and approval waiting. Record handback time
+from the escalation request through cloud adoption. Record enrollment or bootstrap
+elapsed time separately. Keep the run and result
+hashes with native event evidence. Have a separate reviewer judge the evidence
+against the frozen rubric before showing arm identity or timing. Preserve first
+and final verdicts, including failures, blocks and interventions.
+
+Record cloud input and generated tokens from exact-session native usage and local
+prompt and generated tokens from the scoped gateway/Gufo receipts. Count reasoning
+only once where the provider includes it in generation. Report cache counters
+where available, using null for missing usage. Claim zero cloud tokens on local E1
+only when the run records verify zero cloud requests. Include all elapsed time and
+tokens from failed attempts in per-accepted-task totals. Two pairs support a
+feasibility decision and a larger follow-up if the outcome merits one.
+
+## Private CPU rehearsal
+
+```bash
+python3 -B tests/fixtures/private_hos_proactive.py --hc /absolute/path/to/hc --opencode /absolute/path/to/opencode
+python3 -B tests/fixtures/private_hos_running_worker_handback.py --hc /absolute/path/to/hc --opencode /absolute/path/to/opencode
+python3 -B tests/fixtures/private_cloud_session_lifecycle.py --adapter \
+  --codex /absolute/path/to/codex --claude /absolute/path/to/claude
+```
+
+The proactive fixture checks explicit local bootstrap, generation-2 adoption of
+the sealed checkpoint, report continuity and local-only refusal. The separate
+running-worker fixture checks a scripted native worker across a quota-triggered
+handback. The cloud fixture checks native session binding and metadata publication
+against private scripted providers. Together they rehearse the component mechanics for this pilot. The
+composed proactive handback on S3 and the matched model, account and usage
+measurements still need live benchmark evidence.

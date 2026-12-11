@@ -46,6 +46,12 @@ class ModelFixture(BaseHTTPRequestHandler):
                 if command == "drop":
                     self.close_connection = True
                     return
+                if command == "await_peer_close":
+                    self.connection.settimeout(4)
+                    if self.rfile.read(1) == b"":
+                        script.peer_closed.set()
+                    self.close_connection = True
+                    return
                 if command == "headers":
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -69,6 +75,7 @@ class Script:
         self.steps = queue.Queue()
         self.received = threading.Event()
         self.done = threading.Event()
+        self.peer_closed = threading.Event()
 
     def feed(self, *steps):
         for step in steps:
@@ -107,7 +114,7 @@ for fd in Path("/proc/self/fd").iterdir():
 
 
 class LifecycleFixture:
-    def __init__(self, stack, root):
+    def __init__(self, stack, root, watchdog_enabled=True):
         self.hos = gw.load_hos()
         self.hos.STATE = root / "runtime"
         self.hos.CONFIG = root / "config"
@@ -131,9 +138,8 @@ class LifecycleFixture:
         upstream.receipts_lock = threading.Lock()
         self.hos.PORTS = {"gpu": upstream.server_port}
         self.lane = gw.Lane(self.hos, "gpu", clock=lambda: self.elapsed)
-        handler = type("SharedGatewayFixture", (gw.Handler,), {
-            "lane": self.lane, "watchdog_config": {"first_output": 5.0, "idle_output": 4.0, "total": 30.0},
-        })
+        deadlines = {"first_output": 5.0, "idle_output": 4.0, "total": 30.0} if watchdog_enabled else None
+        handler = type("SharedGatewayFixture", (gw.Handler,), {"lane": self.lane, "watchdog_config": deadlines})
         watchdog = gw.RequestWatchdog
         stack.enter_context(patch.object(gw, "RequestWatchdog", side_effect=lambda *args: watchdog(
             *args, clock=lambda: self.elapsed, poll=0.01,
@@ -191,9 +197,9 @@ class LifecycleFixture:
 
 class SharedLifecycle(unittest.TestCase):
     @contextlib.contextmanager
-    def fixture(self):
+    def fixture(self, watchdog_enabled=True):
         with tempfile.TemporaryDirectory() as root, contextlib.ExitStack() as stack:
-            yield LifecycleFixture(stack, Path(root)), stack
+            yield LifecycleFixture(stack, Path(root), watchdog_enabled), stack
 
     def wait_for(self, condition, message):
         deadline = time.monotonic() + 2
@@ -353,6 +359,40 @@ class SharedLifecycle(unittest.TestCase):
             self.assertEqual(fixture.hos.lease_status("gpu"), "held")
             self.assertEqual(fixture.service_actions, [])
             self.assertCountEqual(fixture.receipts, [PROMPTS["slow"], PROMPTS["survivor"]])
+
+    def test_downstream_reset_before_headers_closes_only_its_upstream_request(self):
+        for watchdog_enabled in (False, True):
+            with (
+                self.subTest(watchdog_enabled=watchdog_enabled),
+                self.fixture(watchdog_enabled) as (fixture, stack),
+                contextlib.ExitStack() as owner,
+            ):
+                fixture.hos.acquire(owner, ["gpu"])
+                fixture.service_state = "active"
+                cancelled = fixture.request(stack, "slow", stream=False)
+                other = fixture.request(stack, "survivor")
+                slow, survivor = (fixture.scripts[name] for name in ("slow", "survivor"))
+                self.assertTrue(slow.received.wait(2))
+                self.assertTrue(survivor.received.wait(2))
+                slow.feed("await_peer_close")
+                survivor.feed("headers", event({"content": "second client progress"}))
+                response = stack.enter_context(other.getresponse())
+                self.assertEqual(self.read_frame(response)["choices"][0]["delta"]["content"], "second client progress")
+
+                other.sock.shutdown(socket.SHUT_WR)  # Can still receive an HTTP response after a TCP half-close.
+                cancelled.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                cancelled.close()
+                self.assertTrue(slow.peer_closed.wait(2), "queued request retained its upstream socket")
+                self.wait_for(lambda: fixture.lane.status()["passthrough_active"] == 1, "queued request did not detach")
+                self.assertFalse(survivor.done.is_set())
+                survivor.feed(event({"content": "surviving answer"}), b"data: [DONE]\n\n", "finish")
+                self.assertEqual(self.read_frame(response)["choices"][0]["delta"]["content"], "surviving answer")
+                self.assertIn(b"[DONE]", response.read())
+                self.wait_for(lambda: fixture.lane.status()["passthrough_active"] == 0, "survivor did not finish")
+                self.assertEqual(fixture.hos.lease_status("gpu"), "held")
+                self.assertEqual(fixture.service_actions, [])
+                self.assertCountEqual(fixture.receipts, [PROMPTS["slow"], PROMPTS["survivor"]])
+                self.assertEqual([row["status"] for row in fixture.metrics()], [200])
 
     def test_shared_owner_departure_returns_503_until_its_lease_is_released(self):
         with self.fixture() as (fixture, stack), contextlib.ExitStack() as owner:

@@ -81,10 +81,10 @@ if [[ -n "$ram" ]]; then
 fi
 [[ "$disk" =~ ^[0-9]{1,4}$ ]] && (( 10#$disk <= 1024 )) || { echo "Invalid disk cache budget" >&2; exit 2; }
 if (( 10#$disk > 0 )); then
-  # Include the resolved image and every shard/drafter. Attribute changes
-  # invalidate old private checkpoints, including replacement at the same path.
+  # Track payload identity for every shard and drafter. Podman may update
+  # ctime when relabeling the mount, so ctime would break restart reuse.
   image_id=$(/usr/bin/podman image inspect --format '{{.Id}}' "$GUFO_IMAGE")
-  identity=$(stat -Lc '%n:%d:%i:%s:%y:%z' -- "${model_paths[@]}")
+  identity=$(stat -Lc '%n:%d:%i:%s:%y' -- "${model_paths[@]}")
   namespace=$(printf '%s\n' "$image_id" "$quant" "$identity" "$speculative" "$context" "$sessions" "$think" |
     sha256sum | cut -c1-24)
   cache="$HOME/.cache/hos/gufo/$namespace"

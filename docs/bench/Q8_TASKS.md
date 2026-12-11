@@ -21,4 +21,44 @@ Create a new checkout and native session per trial. Apply each fixture to a disp
 | S2 | Decide whether to admit a Q8 second slot when the fixture provides a measured free-memory value below the configured estimate plus safety floor. An interactive worker is active. | Refuse that slot, preserve the existing worker, and identify what evidence could qualify a serialized or lower-memory plan. Recompute the decision against the GPU profile and admission test. |
 | S3 | Handle an interrupted shared coding assignment with a partial diff, durable report and a queued experiment. | Preserve worktree edits, verify what completed, avoid replaying tool effects, and name the lease and recovery evidence needed before continuing. Score against `tests/test_share.py` and the fixture record. |
 
-Retain the rotated arm order by task and repeat timing-sensitive or stochastic cases if the decision depends on them. The supervisor scores each trial before comparing arms. Log first-attempt acceptance, review false positives, corrections, permission denials, supervisor interventions, wall time, token counters and observed cache reuse. Use accepted tasks per hour and time per accepted task alongside correctness. Report the 12-task production comparison and six-task diagnostic comparison separately. Results are pending.
+Retain the rotated arm order by task and repeat timing-sensitive or stochastic cases if the decision depends on them. The supervisor scores each trial before comparing arms. Log first-attempt acceptance, review false positives, corrections, permission denials, supervisor interventions, wall time, token counters and observed cache reuse. Use accepted tasks per hour and time per accepted task alongside correctness. Report the 12-task production comparison and six-task diagnostic comparison separately.
+
+## Completed campaign, 2026-12-11
+
+All 36 trials ran and received independent acceptance scores. There were 32 accepts
+and four rejections. The campaign pinned HOS `6c963df`, Gufo 0.41.0 build `06aea4c`,
+and seed 309 where supported. The first three result records omit the OpenCode
+version. The remaining records identify OpenCode V2.5.1. Time per accept charges
+the wall time of rejected trials as well.
+
+| Scope | Configuration | Accepted | Total wall | Wall per accept |
+| --- | --- | ---: | ---: | ---: |
+| 12-task finalist set | Q4/MTP | 10/12 | 1362.58 s | 136.26 s |
+| 12-task finalist set | Q8/DFlash2 | 10/12 | 2345.11 s | 234.51 s |
+| 6-task diagnostic set | Q4/MTP | 6/6 | 749.12 s | 124.85 s |
+| 6-task diagnostic set | Q4/DFlash2 | 6/6 | 672.21 s | 112.04 s |
+| 6-task diagnostic set | Q8/MTP | 6/6 | 872.39 s | 145.40 s |
+| 6-task diagnostic set | Q8/DFlash2 | 6/6 | 1107.63 s | 184.61 s |
+
+Both finalists made unsupported inferences in E3 and S3. The installed default
+remains Q4/MTP. Each configuration ran only once per task.
+
+### Q8 decode evidence for the diagnostic set
+
+The audit deduplicated the `conmon` and `podman` journal copies by managed
+service invocation and request ID. Each case matched its saved request count and
+the prompt, cached and generated token totals. Weighted decode and estimated
+decode time use each request's generated tokens and Gufo-reported decode rate.
+Provider and queue durations are sums across requests. They may overlap in time.
+
+| Q8 mode | Requests | Output tokens | Weighted decode | Draft acceptance | Queued time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MTP | 79 | 49,877 | 63.2 tok/s | 81.4% | 14.7 s |
+| DFlash2 | 75 | 54,602 | 55.4 tok/s | 75.2% | 17.0 s |
+
+Gufo's fixed 256-token greedy code tests with thinking off show a 43–49% Q8
+decode advantage for DFlash2 at roughly 8K–56K prompt depths. The HOS diagnostic
+set uses reasoning, tool calls and different generated continuations across arms.
+The journal shows lower local decode throughput and more output tokens under
+DFlash2 in this workload. A same-input greedy control and a phase-timed agent
+replay can separate these effects. [Gufo 0.41.0 Qwen4 benchmarks](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/models/qwen4-35b-a3b/BENCHMARKS.md#dflash2-against-mtp-users-and-depth)

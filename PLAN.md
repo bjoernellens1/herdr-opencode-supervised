@@ -60,9 +60,9 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
 - [x] Establish Q8 256K one-session admission and smoke; measure cold/warm memory and complete unload {#q8-smoke}
   by: codex
   tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
-- [~] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
+- [x] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
   by: codex
-  tech: All four short-input API arms passed. The compact matrix keeps 12 paired tasks for Q4/MTP and Q8/DFlash2 plus a six-task paired subset for each diagnostic arm. On the six scored Q8 speculation pairs both modes accepted 6/6, and MTP took 872.39 s versus 1107.63 s for DFlash2. The follow-up will measure phase timing on a small counterbalanced Q8 subset. Full finalist and four-arm scoring remains in progress.
+  tech: All 36 trials are scored with 32 accepts. Q4/MTP and Q8/DFlash2 both accepted 10/12, at 136.26 and 234.51 s per accept. All four diagnostic configurations accepted 6/6. On those six tasks, Q8/MTP took 872.39 s versus 1107.63 s for Q8/DFlash2. The native journal reconciled 154 Q8 requests at 63.2 and 55.4 weighted decode tok/s respectively. The same-input control and phase-timed replay inform promotion.
 - [x] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
   by: cloud-vision
   tech: Verified mmproj-BF16.gguf at source revision 3260a77. The opt-in profile validates the path, includes projector memory and cache identity, and loaded in both MTP and DFlash2 host trials.
@@ -143,7 +143,7 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: A single 151,293-token retrieval request passed in 57.0 s. Two simultaneous requests passed in 111.6 and 115.2 s, with a 52.9 GiB available-memory minimum. Sustained agent-loop tests remain open.
 - [~] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
   by: codex
-  tech: The single-slot Q8/DFlash2 direct API recovered all three markers at 454,477 prompt tokens in 200.5 s, with a 53.1 GiB minimum available RAM. With a fake provider, actual OpenCode V2 auto-compaction retained five exact task facts and rejected the loss and malformed-summary cases. Live 512K model compaction and sustained agent loops remain open. The 512K two-slot attempt refused admission at 107.2 GiB available with a 92 GiB estimate and 16 GiB floor.
+  tech: The single-slot Q8/DFlash2 direct API recovered all three markers at 454,477 prompt tokens in 200.5 s, with a 53.1 GiB minimum available RAM. A native OpenCode V2 run on the managed Q8 profile completed automatic compaction and retained all five facts. The single giant input was compacted before it reached Gufo, and the largest observed prompt was 1,491 tokens. A staged multi-turn fixture is needed for the real working-context gate. The 512K two-slot attempt refused admission at 107.2 GiB available with a 92 GiB estimate and 16 GiB floor.
 - [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
@@ -155,7 +155,7 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
   tech: The native reserve can run under both inherited accelerator and experiment leases after CPU-tested model-plus-reserve admission. Managed cache defaults keep their fixed policy. Live pressure, eviction and recovery comparisons against the fixed cap and the SSD sizing decision remain open.
 - [~] Verify native token counting for context admission (P1) {#context-token-count}
   by: cloud-failover-signals
-  tech: The Gufo 0.41.0 fixture pairs identical rendered Chat requests with terminal usage, covering messages, tools, tool history and JSON Schema. CPU tests exercise unsupported probes, malformed telemetry and generation headroom. Real Q8 parity and a production admission decision remain open.
+  tech: Managed Q8/DFlash2 matched native count and terminal usage exactly for messages, tools, tool history and JSON Schema. Counts were 47, 189, 234 and 88 tokens. Long-input and vision qualification and a production admission decision remain open.
 - [ ] Promote 512K default only after stable agent-loop, watchdog and memory gates; otherwise retain highest safe profile {#context-default}
 - [ ] Evaluate 1M optional profile after core acceptance, only with adequate memory {#context-1m}
 
@@ -170,7 +170,7 @@ files: [scripts/hos, scripts/hos-gateway, scripts/hos-mcp, scripts/gen-opencode-
   tech: The GPU profile preview renders a finite Gufo budget only when it leaves the requested visible and tool-call reserve inside the existing role output cap. CPU tests cover invalid limits, disabled reasoning and unchanged launch defaults. Throughput, request feedback and workload quality still need live qualification.
 - [~] Qualify native constrained function arguments and JSON Schema outputs in actual HOS workflows {#structured-tools}
   by: cloud-failover-signals
-  tech: The bounded proposal fixture checks automatic strict tool selection and strict JSON output using the HOS spawn fields. Separate fixture evidence verifies ownership, revision and approval. CPU tests cover unsupported fields, malformed or incomplete output and duplicate proposals. Live Gufo and OpenCode acceptance remain open.
+  tech: Managed Q8/DFlash2 produced strictly validated function arguments and JSON Schema output for the fixture's HOS spawn proposals. An unsupported field returned HTTP 400. Separate CPU fixtures verify ownership, revision and approval. Native OpenCode workflow acceptance remains open.
 - [ ] Validate request/response sizes, progress and unsupported-field behavior {#structured-limits}
   tech: Align gateway and backend body/response limits with real long-context and image requests. 32 MiB request / 8 MiB response are test candidates only, not blanket defaults. Test bounded 400/413/429/503, streaming truncation and malformed inputs, with no private body logging.
 
@@ -239,7 +239,7 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-handover-capture, d
   tech: The existing supervisor store now supports a generation-fenced checkpoint with sequence checks, plan and evidence digests, explicit task and assignment state, and bounded report acknowledgement metadata. HOS workflow wiring and actual takeover remain open.
 - [~] Retrieve bounded verified context through native transcripts and optional memory; test absent/stale/conflicting memory {#handover-context}
   by: cloud-failover-signals
-  tech: The OpenCode capture helper verifies the plan task, assignment, Git project and session before publishing a metadata-only evidence artifact. CPU fixtures cover missing, foreign, mixed, stale and conflicting evidence and verify the result through the existing checkpoint reader. Live takeover, Claude/Codex capture and optional memory exports remain open.
+  tech: The OpenCode capture helper verifies the plan task, assignment, Git project and session before publishing a metadata-only evidence artifact. A private supervisor and MCP run preserved the exact checkpoint, report acknowledgement and fencing through activation and approved handback under missing, stale and conflicting supplemental memory. Live takeover, Claude/Codex capture and optional memory exports remain open.
 - [ ] Demonstrate local takeover continuing approved work without manually pasted transcript {#handover-test}
 
 Authoritative deterministic state must work without optional memory. Do not invent completion or repeat acknowledged work.

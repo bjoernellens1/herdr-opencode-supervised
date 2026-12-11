@@ -104,6 +104,26 @@ objects can be added to the approved checkpoint. Save it with `handover-save` an
 artifact directory for `handover-context`, which verifies the exported file's digest and
 session metadata. The capture leaves owner and checkpoint state to the fenced save.
 
-CPU fixtures verify this workflow with disposable Git worktrees and native OpenCode event
-shapes. Live capture, Claude and Codex session selection, optional memory export wiring and an
-actual takeover that continues approved work remain separate qualification steps.
+### Verify evidence across managed handover
+
+```sh
+python3 -m unittest discover -s tests -p test_handover_capture.py -v
+```
+
+The lifecycle fixture captures OpenCode event metadata on a disposable linked checkout at
+the approved revision. The real supervisor CLI commits a cloud checkpoint, transfers
+ownership to the reserved local holder using a synthetic ready receipt, then returns
+ownership to the original cloud holder using a linked quota recovery and explicit handback
+approval. New MCP processes verify the checkpoint while each receiver is pending and after
+the ownership transfer commits.
+
+All four reads recover the same plan digest, revision, task, pending decision, approved
+assignment, exact session and assistant-event count. The acknowledged report stays
+acknowledged, and the previous holder is fenced. Supplemental files are marked missing,
+stale or conflicting according to their evidence, with the original context intact.
+An unrelated logical project returns no checkpoint or reports. Raw transcript and memory
+prose stay out of the verified context.
+
+The fixture exercises durable ownership and evidence retrieval with private synthetic
+records. Live OpenCode capture and continuation, Claude and Codex session selection,
+and optional memory export wiring remain separate qualification steps.

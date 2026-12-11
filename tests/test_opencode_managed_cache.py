@@ -51,3 +51,35 @@ class ManagedCacheSmoke(unittest.TestCase):
             path.write_text("{}\n")
             with self.assertRaisesRegex(RuntimeError, "boundary changed"):
                 PROBE["receipt_rows"](path, boundary)
+
+    def test_sustained_requires_measured_cold_progress_and_warm_agreement_for_every_turn(self):
+        inspect = PROBE["inspect_receipts"]
+        turns, receipts, native = [], [], []
+        key = PROBE["DIGEST_FIELD"]
+        for index, label in enumerate(PROBE["Q8_ORDER"]):
+            session = f"ses_fixture{label}"
+            cached = 0 if index < 2 else 49700
+            turns.append((label, session, cached))
+            receipts.append({key: PROBE["digest"](session.encode()), "status": 200,
+                             "prompt_tokens": 50000, "cached_tokens": cached})
+            native.append({key: receipts[-1][key], "prompt_tokens": 50000,
+                           "gufo_cache_tokens": cached, "prefill": None if index >= 2 else
+                           {"prompt_tokens": 50000, "cached_tokens": 0, "advances": 2, "uncached_tokens": 1400}})
+        result = inspect(receipts, turns, native)
+        self.assertTrue(result["sustained_passed"])
+        self.assertIsNone(result["turns"][-1]["prefill"])
+
+        with patch.dict(native[-1], gufo_cache_tokens=None):
+            result = inspect(receipts, turns, native)
+            self.assertFalse(result["sustained_passed"])
+            self.assertIsNone(result["turns"][-1]["gufo_cache_tokens"])
+        with patch.dict(native[0]["prefill"], advances=0, uncached_tokens=0):
+            result = inspect(receipts, turns, native)
+            self.assertFalse(result["sustained_passed"])
+            self.assertEqual(result["turns"][0]["prefill"]["advances"], 0)
+        with patch.dict(native[-1], gufo_cache_tokens=49701):
+            with self.assertRaisesRegex(RuntimeError, "Gufo cache count disagrees"):
+                inspect(receipts, turns, native)
+        with patch.dict(receipts[0], prompt_tokens=2000), patch.dict(native[0], prompt_tokens=2000):
+            with self.assertRaisesRegex(RuntimeError, "measured prompt depth"):
+                inspect(receipts, turns, native)

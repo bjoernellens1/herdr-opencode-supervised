@@ -140,6 +140,43 @@ The fixture checks the selected profile, owned Gufo invocation, native session
 receipts, memory floor and GPU release. `--scripted` uses a private loopback
 provider for the missing-versus-zero receipt control.
 
+### Sustained installed Q8 gateway trial
+
+Use the installed demand-start window with a temporarily selected private
+Q8/MTP profile at 256K, one text slot, fixed 8 GiB RAM cache and SSD cache off.
+Both services must select the same explicit `HOS_HOST_ENV`. The fixture takes
+the HOS agent lease and samples the same gateway and GPU invocations, their
+active and queued counts and the memory floor throughout the turns. It waits
+for managed unload and verifies GPU lease release. The benchmark window owns
+temporary profile selection and restoration. Verify the original profile
+after removing the temporary service overrides.
+[Managed gateway ownership](GUFO_MANAGED_Q4_SHARING.md)
+
+```bash
+profile=/absolute/private/selected-q8-mtp.env
+checksum=$(sha256sum -- "$profile" | cut -d' ' -f1)
+python3 -B tests/fixtures/private_opencode_managed_cache.py \
+  --opencode /absolute/path/to/real/opencode --q8-sustained \
+  --profile "$profile" --profile-sha256 "$checksum"
+```
+
+The two private OpenCode sessions alternate eight turns each. The actual
+terminal prompt count must reach 32,000–65,000 tokens on every turn. Both
+cold turns must record zero cached tokens and two advancing native prefill
+frames before visible output. Every resumed turn must recover its own exact
+marker and reuse at least 95% of its prompt, with matching Gufo timing,
+gateway receipt and OpenCode cache counts. The fixture relay forwards the
+native stream and session aliases through the installed gateway and stores
+only numeric evidence and session digests. Missing native progress or timing
+data remains visible as missing. This controlled trial uses reasoning off
+and no tools. The generation window is capped at 180 seconds. Demand-start
+and idle unload keep their separate managed bounds.
+
+```bash
+python3 -B tests/fixtures/private_opencode_managed_cache.py \
+  --opencode /absolute/path/to/real/opencode --scripted --q8-sustained
+```
+
 ## Fixed RAM cap versus dynamic reserve
 
 Start with one pair at 256K, one text-only Q8 slot, SSD caching disabled, and

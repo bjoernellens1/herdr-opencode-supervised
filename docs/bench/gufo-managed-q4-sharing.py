@@ -237,22 +237,24 @@ def profile_contract(requested, gateway_env, gateway_unit, gpu_unit, manager_env
     return profile, home, override
 
 
-def verify_gpu_process(gpu, invocation, process_env, argv, home, override, relative):
+def verify_gpu_process(gpu, invocation, process_env, argv, home, override, relative, *, context=CONTEXT):
     require(gpu.get("ActiveState") == "active" and gpu.get("InvocationID") == invocation,
             "the managed GPU invocation changed before verification")
     require(process_env.get("HOME") == str(home) and (process_env.get("HOS_HOST_ENV") or None) == override,
             "the running GPU process has a different default HOME or profile")
-    expected = {"--speculative": "mtp", "--context": str(CONTEXT), "--sessions": "1",
+    expected = {"--speculative": "mtp", "--context": str(context), "--sessions": "1",
                 "--served-model-name": MODEL, "--model": f"/models/{relative}"}
     require("--dflash-model" not in argv and all(
         [arg for option, arg in zip(argv, argv[1:]) if option == flag] == [value]
-        for flag, value in expected.items()), "the running GPU process arguments differ from the frozen Q4 profile")
+        for flag, value in expected.items()), "the running GPU process arguments differ from the frozen profile")
 
 
-def live_probe(requested, cancel_pending=False, verify_overflow=False):
+def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cache=False):
     hos = runpy.run_path(str(ROOT / "scripts/hos"))
     gateway_port = hos["GATEWAY_PORTS"]["gpu"]
     gpu_epoch = hos["gufo_service_epoch"]
+    quantization, context = ("q8", 262144) if q8_cache else ("q4", CONTEXT)
+    shard = Q4_SHARD.replace("ud-q4_", "ud-q8_") if q8_cache else Q4_SHARD
 
     def unit_fields(name, *keys):
         details = hos["ctl"]("show", name, *(f"--property={key}" for key in keys)).stdout
@@ -292,9 +294,9 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False):
                 "the overflow trial needs an explicitly selected private profile with HOS_GPU_MAX_PENDING=1")
     relative = Path(env.get("GUFO_MODEL_REL") or "")
     require((hos["gpu_quantization"](env), hos["gpu_context"](env), hos["gpu_sessions"](env),
-             hos["gpu_speculative"](env), hos["gpu_vision"](env)) == ("q4", CONTEXT, 1, "mtp", False)
-            and relative.name.lower() == Q4_SHARD and not relative.is_absolute() and ".." not in relative.parts,
-            "profile must be pinned Qwen4 UD-Q4_K_XL 128K one-slot MTP text")
+             hos["gpu_speculative"](env), hos["gpu_vision"](env)) == (quantization, context, 1, "mtp", False)
+            and relative.name.lower() == shard and not relative.is_absolute() and ".." not in relative.parts,
+            f"profile must be pinned Qwen4 {quantization} {context} one-slot MTP text")
     floor = hos["mem_floor_gib"](env)
     ttl = float(env.get("HOS_WARM_TTL") or gateway_env.get("HOS_WARM_TTL") or 120)
     require(5 <= ttl <= 180, "expected a managed gateway warm TTL between 5 and 180 seconds")
@@ -310,7 +312,7 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False):
                 and hashlib.sha256(profile.read_bytes()).hexdigest() == config_hash,
                 "gateway or profile changed before demand-start")
         nonce = uuid.uuid4().hex[:8].upper()
-        name = f"q4-sharing-probe-{nonce.lower()}"
+        name = f"{quantization}-sharing-probe-{nonce.lower()}"
         invocation = None
         try:
             request(gateway_port, "/ready", timeout=315)
@@ -322,7 +324,7 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False):
             require(pid > 0 and gpu.get("ActiveState") == "active" and gpu.get("InvocationID") == invocation,
                     "the managed GPU invocation changed before verification")
             argv = os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes()).rstrip("\0").split("\0")
-            verify_gpu_process(gpu, invocation, process_environment(pid), argv, home, override, relative)
+            verify_gpu_process(gpu, invocation, process_environment(pid), argv, home, override, relative, context=context)
             if verify_overflow:
                 require([arg for option, arg in zip(argv, argv[1:]) if option == "--max-pending"] == ["1"],
                         "the managed GPU invocation did not attest exactly one pending request")
@@ -330,10 +332,10 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False):
             code, raw = hos["gufo_probe"]("/props")
             props = hos["telemetry_json"](raw)
             identity = hos["gufo_model_info"](raw)
-            require(code == 200 and identity == {"model": MODEL, "context_per_slot_tokens": CONTEXT,
+            require(code == 200 and identity == {"model": MODEL, "context_per_slot_tokens": context,
                                                  "configured_slots": 1, "vision": False}
                     and props.get("model_path") == f"/models/{relative}" and "0.41.0" in str(props.get("build_info", "")),
-                    "the ready Gufo service differs from the frozen Q4 profile")
+                    "the ready Gufo service differs from the frozen profile")
 
             def sample():
                 require(gateway_epoch() == initial_gateway and gpu_epoch() == ("active", invocation)

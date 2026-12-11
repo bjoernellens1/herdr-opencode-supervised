@@ -3,14 +3,14 @@
     "StopFailure": [
       {
         "hooks": [
-          { "type": "command", "command": "hos-quota-hook claude", "timeout": 3 }
+          { "type": "command", "command": "hos-quota-hook claude --pinned", "timeout": 3 }
         ]
       }
     ],
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "hos-quota-hook claude", "timeout": 3 }
+          { "type": "command", "command": "hos-quota-hook claude --pinned", "timeout": 3 }
         ]
       }
     ]

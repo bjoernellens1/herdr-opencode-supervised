@@ -62,7 +62,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
 - [x] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
   by: codex
-  tech: All 36 trials are scored with 32 accepts. Q4/MTP and Q8/DFlash2 both accepted 10/12, at 136.26 and 234.51 s per accept. All four diagnostic configurations accepted 6/6. On those six tasks, Q8/MTP took 872.39 s versus 1107.63 s for Q8/DFlash2. The native journal reconciled 154 Q8 requests at 63.2 and 55.4 weighted decode tok/s respectively. The same-input control and phase-timed replay inform promotion.
+  tech: All 36 trials are scored with 32 accepts. Q4/MTP and Q8/DFlash2 both accepted 10/12, at 136.26 and 234.51 s per accept. All four diagnostic configurations accepted 6/6. Q8/MTP took 872.39 s versus 1107.63 s for Q8/DFlash2. A two-task phase replay independently confirmed higher reasoning-task decode and lower wall time for Q8/MTP. DFlash2 averaged 2.9% higher decode throughput in two identical-input 8,224-token greedy pairs with byte-identical output. Both modes remain candidates.
 - [x] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
   by: cloud-vision
   tech: Verified mmproj-BF16.gguf at source revision 3260a77. The opt-in profile validates the path, includes projector memory and cache identity, and loaded in both MTP and DFlash2 host trials.

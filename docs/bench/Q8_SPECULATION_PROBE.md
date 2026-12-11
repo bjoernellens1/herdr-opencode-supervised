@@ -74,3 +74,23 @@ the upstream prompt corpus and its result is independent of task acceptance.
 
 [Gufo v0.41.0 server metrics](https://gufo.blog/docs/0.41.0/server#metrics) ·
 [Gufo v0.41.0 phase counters](https://github.com/gufo-org/gufo/blob/v0.41.0/src/serving/text/generation_metrics.hpp#L99)
+
+## Native result, 2026-12-11
+
+The counterbalanced probe completed all four agent trials. Both E1 traces passed
+independent review and both I3 repairs passed the frozen tests. The greedy calls
+all used an identical 8,224-token request with no reused prompt tokens. All four
+produced the same 256-token output hash.
+
+| Q8 mode | E1 wall | I3 wall | Agent output | Agent decode | Greedy decode, two runs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MTP | 70.92 s | 106.99 s | 7,369 tokens | 68.6 tok/s | 105.7, 107.7 tok/s |
+| DFlash2 | 118.92 s | 153.46 s | 11,319 tokens | 56.7 tok/s | 109.7, 109.8 tok/s |
+
+Agent decode divides generated tokens by the summed native decode timers across
+E1 and I3. The two modes used 23.38 s (MTP) and 26.27 s (DFlash2) of prefill.
+DFlash2 averaged 2.9% higher decode throughput on this greedy control. MTP
+used 34.7% less wall time on the two reasoning-and-tool tasks, with higher decode
+throughput and fewer output tokens. This control uses the HOS 256K one-slot profile
+and a synthetic code prompt. Gufo's upstream table uses its own prompts and
+service geometry. [Gufo 0.41.0 Qwen4 benchmarks](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/models/qwen4-35b-a3b/BENCHMARKS.md#dflash2-against-mtp-users-and-depth)

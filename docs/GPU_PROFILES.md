@@ -71,6 +71,23 @@ Use the Gufo 0.41.0 image and verify the model files before testing. The candida
 
 At 256K, the initial admission estimate is 66 GiB for one Q8 slot, plus 2 GiB for DFlash2 and 8 GiB for each additional slot. Explicit RAM checkpoints add their configured budget. These are starting estimates. Host measurements determine the qualified operating profile. Keep the 16 GiB system floor and check the effect of NPU coexistence separately. Use the existing `hos experiment` reservation to measure candidate settings.
 
+### Dynamic RAM cache qualification
+
+Gufo 0.41's `--cache-ram-reserve-bytes` sets an available-memory target and allows cache growth past the default 32 GiB ceiling. Its checkpoint eviction can return cache memory under pressure. Cached checkpoints are separate from model weights, projector, drafter and active inference state. [Gufo 0.41 cache documentation](https://gufo.blog/docs/0.41.0/cache)
+
+Use a private candidate profile with `HOS_GPU_CACHE_RAM_RESERVE_GIB=16` and omit `HOS_GPU_CACHE_RAM_GIB`. The reserve must meet the configured HOS memory floor. HOS keeps managed workers and the GPU service on the usual cache profiles. The native reserve is available only through the foreground qualification launcher, which verifies that it inherited both accelerator leases and both experiment reservations. It also checks both managed backends are off, shared agents have exited and current `MemAvailable` covers the model and slots plus the reserve.
+
+```bash
+hos experiment --exclusive -- env HOS_HOST_ENV=/absolute/path/to/private-candidate.env \
+  /absolute/path/to/hos-checkout/scripts/gpu-server --dynamic-cache-experiment
+```
+
+Run the foreground qualification with the same container environment as the managed GPU unit. On a host where the unit supplies `CONTAINERS_CONF_OVERRIDE` for device access, export that same qualified path for the experiment command.
+
+For a single 256K Q8 DFlash2 text session, the current 68 GiB model estimate and a 16 GiB reserve require at least 84 GiB available before the launch. `hos gpu-profile` shows the reserve separately and reports only the model and active state estimate in `gpu_footprint_gib` for this profile. Use the existing fixed 8 GiB cap at 256K for the matched comparison, and hold the model, context, sessions, prompt sequence and disk cache setting constant. Start with disk cache off for both runs.
+
+Capture Gufo's reported cache budget and hits, time to first token, `/proc/meminfo` `MemAvailable` and server residency before launch, at readiness, after warm turns, during controlled CPU memory pressure and after unloading. Compare the minimum available memory with the HOS floor, verify recovery after pressure drops and confirm model/lease cleanup. Qualify pressure behavior and any future NPU coexistence separately before considering managed dynamic reserve mode.
+
 ### Q8 vision qualification profile
 
 For a controlled vision experiment, add these settings to the private Q8 profile:

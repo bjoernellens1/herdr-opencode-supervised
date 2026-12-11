@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -50,6 +51,59 @@ class Profiles(unittest.TestCase):
         with patch.object(hos, "mem_available_gib", return_value=90.0):
             with self.assertRaises(RuntimeError):
                 hos.check_memory("gpu", {"HOS_GPU_CONTEXT":"1048576"})
+
+    def test_dynamic_ram_cache_is_headroom_and_managed_admission_refuses_it(self):
+        env = {"HOS_GPU_QUANTIZATION": "q8", "HOS_GPU_CONTEXT": "262144", "GUFO_SPECULATIVE": "dflash2",
+               "HOS_GPU_CACHE_RAM_RESERVE_GIB": "16"}
+        self.assertEqual(hos.gpu_cache_ram_reserve_gib(env), 16)
+        self.assertIsNone(hos.gpu_cache_ram_gib(env))
+        self.assertEqual(hos.footprint_gib("gpu", env), 68.0)
+        with self.assertRaisesRegex(ValueError, "hos experiment --exclusive"):
+            hos.check_memory("gpu", env)
+        with patch.object(hos, "require_exclusive_experiment_fds"), patch.object(hos, "assert_off") as off, \
+             patch.object(hos, "shared_registry", return_value=[]), patch.object(hos, "mem_available_gib") as available:
+            for free, passes in ((83.99, False), (84.0, True), (90.0, True)):
+                available.return_value = free
+                with self.subTest(free=free):
+                    if passes:
+                        hos.admit_dynamic_cache(env)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "below 16 GiB reserve"):
+                            hos.admit_dynamic_cache(env)
+        self.assertEqual([call.args for call in off.call_args_list], [("gpu",), ("npu",)] * 3)
+        for overrides in ({"HOS_GPU_CACHE_RAM_GIB": "0"}, {"HOS_GPU_CACHE_RAM_GIB": "8"},
+                          {"HOS_MEM_FLOOR_GIB": "16.1"}, {"HOS_GPU_CACHE_RAM_RESERVE_GIB": "15"},
+                          {"HOS_GPU_CACHE_RAM_RESERVE_GIB": "16GiB"}, {"HOS_GPU_CACHE_RAM_RESERVE_GIB": "1025"}):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                hos.gpu_cache_ram_reserve_gib(dict(env, **overrides))
+
+    def test_dynamic_ram_cache_requires_inherited_exclusive_experiment_locks(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(hos, "STATE", Path(temp)), contextlib.ExitStack() as locks:
+            names = ("gpu", "npu", "experiment-gpu", "experiment-npu")
+            fds = hos.acquire(locks, names)
+            hos.require_exclusive_experiment_fds()
+            loader = """
+import importlib.machinery, importlib.util, sys
+from pathlib import Path
+loader = importlib.machinery.SourceFileLoader('hos_lock_fixture', sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+hos = importlib.util.module_from_spec(spec)
+loader.exec_module(hos)
+hos.STATE = Path(sys.argv[2])
+hos.require_exclusive_experiment_fds()
+"""
+            unlocked = os.open(Path(temp) / "experiment-npu.lock", os.O_RDONLY)
+            locks.callback(os.close, unlocked)
+            for label, inherited, passes in (("exclusive", fds, True), ("one missing", fds[:-1], False),
+                                              ("unlocked duplicate", [*fds[:-1], unlocked], False),
+                                              ("unrelated caller", [], False)):
+                with self.subTest(label=label):
+                    result = subprocess.run(["bash", "-c", '"$@"', "_", sys.executable, "-c", loader,
+                                             str(ROOT / "scripts/hos"), temp],
+                                            capture_output=True, text=True, timeout=5, pass_fds=inherited)
+                    self.assertEqual(result.returncode == 0, passes, result.stderr)
+                    if not passes:
+                        self.assertIn("requires inherited hos experiment --exclusive leases", result.stderr)
 
     def test_pr_reader_is_repo_and_operation_scoped(self):
         env = {"HOS_GH_READ_REPOS":"owner/repo"}
@@ -231,7 +285,8 @@ class GpuServerValidation(unittest.TestCase):
     Q4_SHARD1 = "qwen4-35b-a3b-UD-Q4_K_XL-00001-of-00002.gguf"
     Q4_SHARD2 = "qwen4-35b-a3b-UD-Q4_K_XL-00002-of-00002.gguf"
 
-    def run_script(self, model_rel, shards=(), extra_env=None, speculative="mtp", draft_rel="", second_env=None):
+    def run_script(self, model_rel, shards=(), extra_env=None, speculative="mtp", draft_rel="", second_env=None,
+                   options=(), admit_script=None):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             home, model_dir = root / "home", root / "models"
@@ -254,7 +309,9 @@ class GpuServerValidation(unittest.TestCase):
             stub.chmod(0o700)
             launcher = root / "gpu-server"
             launcher.write_text((ROOT / "scripts/gpu-server").read_text().replace("/usr/bin/podman", str(stub)))
-            command = ["bash", str(launcher)]
+            if admit_script is not None:
+                (root / "hos").write_text(admit_script)
+            command = ["bash", str(launcher), *options]
             first = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
             if second_env is None:
                 return first
@@ -273,6 +330,38 @@ class GpuServerValidation(unittest.TestCase):
                 res = self.run_script("Daily/" + self.Q4_SHARD1, (self.Q4_SHARD1, self.Q4_SHARD2), extra)
                 self.assertEqual(res.returncode, 2)
                 self.assertIn(message, res.stderr)
+
+    def test_dynamic_cache_is_experiment_only_and_never_uses_fixed_flag(self):
+        args = ("Daily/" + self.SHARD1, (self.SHARD1, self.SHARD2))
+        env = {"HOS_GPU_QUANTIZATION": "q8", "HOS_GPU_CACHE_RAM_RESERVE_GIB": "16"}
+        managed = self.run_script(*args, env)
+        self.assertEqual(managed.returncode, 2)
+        self.assertIn("hos experiment --exclusive", managed.stderr)
+        opts = ("--dynamic-cache-experiment",)
+        admit = ("import os, sys\n"
+                 "assert sys.argv[1:] == ['_admit-dynamic-cache']\n"
+                 "assert os.environ['HOS_GPU_CACHE_RAM_RESERVE_GIB'] == '16'\n"
+                 "assert os.environ['HOS_GPU_CACHE_RAM_GIB'] == ''\n")
+        result = self.run_script(*args, env, options=opts, admit_script=admit)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = result.stdout.splitlines()
+        self.assertEqual(argv[argv.index("--cache-ram-reserve-bytes") + 1], str(16 * 1024**3))
+        self.assertNotIn("--cache-ram-bytes", argv)
+        denied = self.run_script(*args, env, options=opts, admit_script="raise SystemExit(1)\n")
+        self.assertEqual(denied.returncode, 1)
+        self.assertEqual(denied.stdout, "")
+        for override in ({"HOS_GPU_CACHE_RAM_GIB": "0"}, {"HOS_GPU_CACHE_RAM_RESERVE_GIB": "15"},
+                         {"HOS_GPU_CACHE_RAM_RESERVE_GIB": "-16"}, {"HOS_GPU_CACHE_RAM_RESERVE_GIB": "1025"},
+                         {"HOS_GPU_CACHE_RAM_RESERVE_GIB": ""}):
+            with self.subTest(override=override):
+                bad = self.run_script(*args, dict(env, **override), options=opts, admit_script=admit)
+                self.assertEqual(bad.returncode, 2, bad.stderr)
+                self.assertEqual(bad.stdout, "")
+        fixed = self.run_script(*args, {"HOS_GPU_QUANTIZATION": "q8", "HOS_GPU_CACHE_RAM_GIB": "8"})
+        self.assertEqual(fixed.returncode, 0, fixed.stderr)
+        argv = fixed.stdout.splitlines()
+        self.assertEqual(argv[argv.index("--cache-ram-bytes") + 1], str(8 * 1024**3))
+        self.assertNotIn("--cache-ram-reserve-bytes", argv)
 
     def test_native_stall_timeout_opt_in(self):
         name = "HOS_GPU_STALL_TIMEOUT_MS"

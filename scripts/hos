@@ -473,12 +473,26 @@ def gpu_vision_loaded(env):
     return isinstance(modalities, dict) and modalities.get("vision") is True
 
 def gpu_cache_ram_gib(env):
+    if gpu_cache_ram_reserve_gib(env) is not None:
+        return None
     raw = env.get("HOS_GPU_CACHE_RAM_GIB")
     if raw is None or raw == "":
         # Q8 keeps the RAM cache off by default until measured; Q4 profiles retain their defaults.
         return 0 if gpu_quantization(env) == "q8" else GPU_CONTEXT_PROFILES[gpu_context(env)][4]
     if not re.fullmatch(r"[0-9]{1,3}", raw) or int(raw) > 64:
         raise ValueError("HOS_GPU_CACHE_RAM_GIB must be 0..64 (0 disables RAM checkpoints)")
+    return int(raw)
+
+def gpu_cache_ram_reserve_gib(env):
+    raw = env.get("HOS_GPU_CACHE_RAM_RESERVE_GIB")
+    if not raw:
+        return None
+    if not re.fullmatch(r"[0-9]{1,4}", raw) or not 16 <= int(raw) <= 1024:
+        raise ValueError("HOS_GPU_CACHE_RAM_RESERVE_GIB must be 16..1024")
+    if env.get("HOS_GPU_CACHE_RAM_GIB"):
+        raise ValueError("HOS_GPU_CACHE_RAM_RESERVE_GIB conflicts with HOS_GPU_CACHE_RAM_GIB")
+    if int(raw) < mem_floor_gib(env):
+        raise ValueError("HOS_GPU_CACHE_RAM_RESERVE_GIB must meet HOS_MEM_FLOOR_GIB")
     return int(raw)
 
 def gpu_cache_disk_gib(env):
@@ -792,6 +806,7 @@ def gpu_profile(args=None):
                       "vision": gpu_vision(env),
                       "steps": gpu_step_limits(env),
                       "cache_ram_gib": gpu_cache_ram_gib(env), "cache_disk_gib": gpu_cache_disk_gib(env),
+                      "cache_ram_reserve_gib": gpu_cache_ram_reserve_gib(env),
                       "gpu_footprint_gib": footprint_gib("gpu", env), "mem_floor_gib": mem_floor_gib(env),
                       "approved_pr_repos": approved_pr_repos(env),
                       "reasoning": {"role": role, "effort": effort, "output_tokens": output,
@@ -825,12 +840,55 @@ def footprint_gib(key, env):
 
 def check_memory(key, env):
     """Unified memory is shared by both accelerators: refuse a load that would cross the floor."""
+    if key == "gpu" and gpu_cache_ram_reserve_gib(env) is not None:
+        raise ValueError("Dynamic RAM cache is available only in a hos experiment --exclusive qualification")
     floor, need, free = mem_floor_gib(env), footprint_gib(key, env), mem_available_gib()
     reserved = shared_reservation_gib(shared_registry(), env)
     if free - reserved - need < floor:
         raise RuntimeError(f"Memory admission refused for {key}: MemAvailable {free:.1f} GiB "
                            f"- shared reservations {reserved:.1f} GiB - footprint {need:.1f} GiB "
                            f"< floor {floor:.1f} GiB (HOS_MEM_FLOOR_GIB/HOS_GPU_FOOTPRINT_GIB/HOS_NPU_FOOTPRINT_GIB in host.env)")
+
+
+def require_exclusive_experiment_fds():
+    """Check this process inherited both lane leases and both experiment reservations."""
+    missing = set()
+    for backend in PORTS:
+        for name in (backend, experiment_lock(backend)):
+            path = STATE / (name + ".lock")
+            try:
+                protected = path.stat(follow_symlinks=False)
+            except FileNotFoundError as exc:
+                raise RuntimeError("Dynamic RAM cache requires inherited hos experiment --exclusive leases") from exc
+            if not stat.S_ISREG(protected.st_mode) or protected.st_nlink != 1:
+                raise RuntimeError("Invalid HOS experiment lock file")
+            missing.add((protected.st_dev, protected.st_ino))
+    for fdinfo in Path("/proc/self/fdinfo").iterdir():
+        try:
+            current = os.fstat(int(fdinfo.name))
+            identity = (current.st_dev, current.st_ino)
+            if identity in missing and re.search(r"^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+",
+                                                  fdinfo.read_text(), re.MULTILINE):
+                missing.remove(identity)
+        except OSError:
+            continue  # procfs can briefly list the descriptor used to enumerate it
+    if missing:
+        raise RuntimeError("Dynamic RAM cache requires inherited hos experiment --exclusive leases")
+
+
+def admit_dynamic_cache(env):
+    reserve = gpu_cache_ram_reserve_gib(env)
+    if reserve is None:
+        raise ValueError("Dynamic RAM cache reserve is unset")
+    require_exclusive_experiment_fds()
+    for backend in PORTS:
+        assert_off(backend)
+    if shared_registry():
+        raise RuntimeError("Dynamic RAM cache qualification requires all shared sessions to exit")
+    free, model_need = mem_available_gib(), footprint_gib("gpu", env)
+    if free - model_need < reserve:
+        raise RuntimeError(f"Dynamic RAM cache admission refused: {free:.1f} GiB available minus "
+                           f"{model_need:.1f} GiB for model and slots is below {reserve} GiB reserve")
 
 def require_opencode_v2(cli):
     version = sp.check_output([cli, "--version"], text=True, timeout=15).strip()
@@ -2672,6 +2730,7 @@ def main():
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
     gp = subs.add_parser("gpu-profile", help="Show effective GPU context, steps, cache and memory admission")
     gp.add_argument("--role", choices=(*ROLES, LOCAL_SUPERVISOR_ROLE), default="implementer")
+    subs.add_parser("_admit-dynamic-cache")
     pr = subs.add_parser("pr-read", help="Read an approved GitHub PR with fixed read-only gh commands")
     pr.add_argument("repository"); pr.add_argument("number", type=int); pr.add_argument("kind", choices=PR_READ_KINDS)
     w = subs.add_parser("worker")
@@ -2768,6 +2827,7 @@ def main():
         if args.cmd in {"doctor","status"}: doctor()
         elif args.cmd == "worktree": make_worktree(args.repo,args.task,args.ref)
         elif args.cmd == "gpu-profile": gpu_profile(args)
+        elif args.cmd == "_admit-dynamic-cache": admit_dynamic_cache(os.environ)
         elif args.cmd == "pr-read": return pr_read(args)
         elif args.cmd == "worker":
             if getattr(args, "share", False):

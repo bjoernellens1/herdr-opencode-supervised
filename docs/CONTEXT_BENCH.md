@@ -238,3 +238,11 @@ checkpoint-only recall. If OpenCode compacts preemptively, the probe can
 verify the exact approval turn at the start of the compacted user
 transcript. The two-cycle 512K acceptance uses its own
 400,000–480,000 token bounds and requires a separate run.
+
+Add `--cap-ledger-probe-fill-reasoning` to isolate the time spent reasoning
+about synthetic `Reply ACK` fill turns. The loopback relay adds Gufo's
+`reasoning_budget_tokens: 128` only when the latest user message is the
+exact synthetic fill and the request is in the fill phase. The receipt
+records the requested cap overall and marks each modified fill request.
+Approval, compaction, recall and full-window requests retain their original
+bodies. This variant keeps the same short-probe acceptance gates.

@@ -8,7 +8,8 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from urllib.request import Request, urlopen
 
 
 FIXTURE = Path(__file__).resolve().parents[1] / "scripts" / "hos-bench-compaction"
@@ -265,6 +266,53 @@ class FixtureQualification(unittest.TestCase):
                                                live=True, ordered_checkpoint=True, ledger_probe=True)
         self.assertFalse(result["phases"][0]["gates"]["compaction_sources_match_cycle"])
 
+    def test_fill_reasoning_cap_only_rewrites_exact_synthetic_probe_fill_wire(self):
+        fixture = runpy.run_path(str(FIXTURE))
+        handler = fixture["FixtureProvider"]
+        fill = {"role": "user", "content": fixture["fill_prompt"](fixture["LEDGER_PROBE_FILL_STEP"])}
+        control = {"role": "user", "content": "Ordinary native continuation"}
+        summary = {"role": "user", "content": fixture["SUMMARIZE"]}
+        cap = fixture["LEDGER_PROBE_FILL_REASONING_TOKENS"]
+        upstream = MagicMock()
+        connection = upstream.return_value
+        response = connection.getresponse.return_value.__enter__.return_value
+        response.status, response.readline.return_value = 200, b""
+        with fixture["ThreadingHTTPServer"](("127.0.0.1", 0), handler) as server:
+            server.live, server.requests, server.cycle = True, [], 1
+            server.ordered_checkpoint, server.verbatim_ledger = True, True
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                with patch.dict(handler.do_POST.__globals__, HTTPConnection=upstream):
+                    for probe, scoped, phase, messages, expected_phase, should_cap in (
+                        (True, True, "fill", [fill], "fill", True),
+                        (True, False, "fill", [fill], "fill", False),
+                        (False, True, "fill", [fill], "fill", False),
+                        (True, True, "fill", [fill, control], "fill", False),
+                        (True, True, "fill", [fill, summary], "compact", False),
+                        (True, True, "initial", [control], "initial", False),
+                        (True, True, "recall", [fill, control], "recall", False),
+                    ):
+                        with self.subTest(probe=probe, scoped=scoped, phase=phase, expected_phase=expected_phase):
+                            server.ledger_probe, server.cap_fill_reasoning, server.phase = probe, scoped, phase
+                            request_body = {"model": "hos-qwen4", "messages": messages, "reasoning_effort": "medium",
+                                            "reasoning_budget_tokens": 4096, "max_completion_tokens": 16384}
+                            raw = json.dumps(request_body, indent=2).encode()
+                            url = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+                            with urlopen(Request(url, data=raw), timeout=3) as reply:
+                                self.assertEqual(reply.status, 200)
+                            forwarded = connection.request.call_args.kwargs["body"]
+                            self.assertEqual(server.requests[-1]["phase"], expected_phase)
+                            if should_cap:
+                                self.assertEqual(json.loads(forwarded), {**request_body, "reasoning_budget_tokens": cap})
+                                self.assertEqual(server.requests[-1]["fill_reasoning_budget_tokens"], cap)
+                            else:
+                                self.assertEqual(forwarded, raw)
+                                self.assertNotIn("fill_reasoning_budget_tokens", server.requests[-1])
+            finally:
+                server.shutdown()
+                worker.join()
+
     @staticmethod
     def frames_with_checkpoint_carryover(fake_frames):
         long_reply_sent = False
@@ -289,7 +337,8 @@ class FixtureQualification(unittest.TestCase):
         return response
 
     def run_native_512k(self, *, sustained=False, ordered_checkpoint=False, split_second_cycle_fill=False,
-                        checkpoint_carryover=False, ledger_probe=False, damage_label_pairs=False):
+                        checkpoint_carryover=False, ledger_probe=False, damage_label_pairs=False,
+                        cap_fill_reasoning=False):
         fixture = runpy.run_path(str(FIXTURE))
         run = fixture["run_fixture"]
         scripted = ({"fake_frames": self.frames_with_checkpoint_carryover(fixture["fake_frames"])}
@@ -321,7 +370,8 @@ class FixtureQualification(unittest.TestCase):
                         result = run(NATIVE, state, projects, provider, PROFILE_512K, fill, sustained=sustained,
                                      ordered_checkpoint=ordered_checkpoint or ledger_probe,
                                      split_second_cycle_fill=split_second_cycle_fill,
-                                     verbatim_ledger=ledger_probe, ledger_probe=ledger_probe)
+                                     verbatim_ledger=ledger_probe, ledger_probe=ledger_probe,
+                                     cap_fill_reasoning=cap_fill_reasoning)
                 finally:
                     provider.shutdown()
                     thread.join()
@@ -363,13 +413,17 @@ class FixtureQualification(unittest.TestCase):
 
     @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
     def test_native_short_probe_identifies_formatting_swaps_and_missing_labels(self):
-        exact = self.run_native_512k(ledger_probe=True)
+        exact = self.run_native_512k(ledger_probe=True, cap_fill_reasoning=True)
         self.assertTrue(exact["passed"], exact)
         self.assertEqual(exact["qualification"], "128k-declared-format-probe")
         self.assertEqual(exact["limits"]["context"], 131072)
         self.assertEqual(exact["compaction_count"], 1)
         self.assertFalse(exact["sustained"])
         self.assertTrue(any(row.get("probe_transcript_has_original_task") for row in exact["requests"]))
+        self.assertEqual(exact["fill_reasoning_budget_tokens"], 128)
+        capped = [row for row in exact["requests"] if "fill_reasoning_budget_tokens" in row]
+        self.assertTrue(capped)
+        self.assertTrue(all(row["phase"] == "fill" and row["fill_reasoning_budget_tokens"] == 128 for row in capped))
         self.assertTrue(all(status == "literal" for status in exact["phases"][0]["recorded_checkpoint_order_labels"].values()))
 
         damaged = self.run_native_512k(ledger_probe=True, damage_label_pairs=True)

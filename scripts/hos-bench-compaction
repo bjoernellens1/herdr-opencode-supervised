@@ -42,6 +42,7 @@ LEDGER_PROBE_CONTEXT = 131072
 LEDGER_PROBE_FILL_WORDS = 105000
 LEDGER_PROBE_FILL_STEP = 17500
 LEDGER_PROBE_OCCUPANCY = (65000, 115000)
+LEDGER_PROBE_FILL_REASONING_TOKENS = 128
 # One oversized turn can take OpenCode's overflow path before any fill reaches the provider.
 MAX_FILL_TURN_WORDS = 110000
 SECOND_CYCLE_SPLIT_WORDS = 3 * MAX_FILL_TURN_WORDS
@@ -69,6 +70,10 @@ def ordered_entries(expected):
 
 def retains_order_labels(text, expected):
     return all(f"{label} {value}" in text for label, value in ordered_entries(expected))
+
+
+def fill_prompt(words):
+    return FILL_PREFIX + FILL_WORD * words + "\nReply ACK."
 
 
 def order_label_diagnostics(text, expected):
@@ -188,7 +193,8 @@ class FixtureProvider(BaseHTTPRequestHandler):
                "contains_original_task": initial in texts,
                "contains_checkpoint": "<conversation-checkpoint>" in messages,
                "fill_words_on_wire": fill_words_on_wire}
-        if getattr(self.server, "ledger_probe", False) and phase == "compact":
+        ledger_probe = getattr(self.server, "ledger_probe", False)
+        if ledger_probe and phase == "compact":
             # With a small declared window, native preemptive compaction may
             # serialize the original user turns into one transcript message.
             transcripts = [text for text in texts if text.startswith(f"[User]: {initial}\n")]
@@ -203,6 +209,13 @@ class FixtureProvider(BaseHTTPRequestHandler):
                 row["checkpoint_has_order_labels"] = retains_order_labels(checkpoint, expected)
                 if phase == "recall":
                     row["checkpoint_order_labels"] = order_label_diagnostics(checkpoint, expected)
+        if ledger_probe and getattr(self.server, "cap_fill_reasoning", False) and phase == "fill":
+            latest_user = next((message.get("content") for message in reversed(payload["messages"])
+                                if message.get("role") == "user"), None)
+            if latest_user == fill_prompt(LEDGER_PROBE_FILL_STEP):
+                payload["reasoning_budget_tokens"] = LEDGER_PROBE_FILL_REASONING_TOKENS
+                raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+                row["fill_reasoning_budget_tokens"] = LEDGER_PROBE_FILL_REASONING_TOKENS
         self.server.requests.append(row)
         if self.server.live:
             connection = HTTPConnection(*GUFO, timeout=600)
@@ -361,7 +374,7 @@ def fixture_turns(fill_words, initial=TASK, recall=RECALL, *, split_fourth_fill=
         size = min(fill_words - filled, fill_step)
         sizes = (size // 2, size - size // 2) if split_fourth_fill and filled == SECOND_CYCLE_SPLIT_WORDS else (size,)
         for count in sizes:
-            yield "fill", FILL_PREFIX + FILL_WORD * count + "\nReply ACK."
+            yield "fill", fill_prompt(count)
     yield "recall", recall
 
 
@@ -455,12 +468,13 @@ def sustained_result(compact, requests, final, errors, *, live, ordered_checkpoi
 
 
 def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustained=False, ordered_checkpoint=False,
-                split_second_cycle_fill=False, verbatim_ledger=False, ledger_probe=False):
+                split_second_cycle_fill=False, verbatim_ledger=False, ledger_probe=False, cap_fill_reasoning=False):
     config = fixture_config(provider.server_port, profile, ledger_probe=ledger_probe)
     provider.large_context = profile is not None
     provider.ordered_checkpoint = ordered_checkpoint
     provider.verbatim_ledger = verbatim_ledger
     provider.ledger_probe = ledger_probe
+    provider.cap_fill_reasoning = cap_fill_reasoning
     env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
     test_home = state / "opencode-home"
     test_home.mkdir()
@@ -518,6 +532,8 @@ def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustaine
         base["verbatim_ledger"] = True
     if ledger_probe:
         base["qualification"] = "128k-declared-format-probe"
+    if cap_fill_reasoning:
+        base["fill_reasoning_budget_tokens"] = LEDGER_PROBE_FILL_REASONING_TOKENS
     if sustained or ledger_probe:
         return {**base, **sustained_result(compact, provider.requests, final, errors, live=provider.live,
                                            ordered_checkpoint=ordered_checkpoint, ledger_probe=ledger_probe)}
@@ -551,6 +567,8 @@ def main(argv=None):
                         help="ask for plain-text label-value ledger lines without Markdown in sustained checkpoints")
     parser.add_argument("--ledger-format-probe", action="store_true",
                         help="run one 128K-declared diagnostic cycle using the reserved 512K Q8/MTP service")
+    parser.add_argument("--cap-ledger-probe-fill-reasoning", action="store_true",
+                        help="cap Gufo reasoning at 128 tokens on synthetic ledger format probe fill requests")
     parser.add_argument("--split-second-cycle-fill", action="store_true",
                         help="split cycle 2's fourth 110,000-word fill into two 55,000-word turns")
     parser.add_argument("--fill-words", type=int)
@@ -559,6 +577,8 @@ def main(argv=None):
     if args.ledger_format_probe and (not args.live or args.sustained or args.ordered_checkpoint or args.verbatim_ledger
                                     or args.split_second_cycle_fill or args.fill_words is not None):
         parser.error("--ledger-format-probe is a separate live mode with a fixed one-cycle schedule")
+    if args.cap_ledger_probe_fill_reasoning and not args.ledger_format_probe:
+        parser.error("--cap-ledger-probe-fill-reasoning requires --ledger-format-probe")
     if args.ordered_checkpoint and not args.sustained:
         parser.error("--ordered-checkpoint requires --sustained")
     if args.verbatim_ledger and not args.ordered_checkpoint:
@@ -605,7 +625,8 @@ def main(argv=None):
                                      ordered_checkpoint=args.ordered_checkpoint or args.ledger_format_probe,
                                      split_second_cycle_fill=args.split_second_cycle_fill,
                                      verbatim_ledger=args.verbatim_ledger or args.ledger_format_probe,
-                                     ledger_probe=args.ledger_format_probe)
+                                     ledger_probe=args.ledger_format_probe,
+                                     cap_fill_reasoning=args.cap_ledger_probe_fill_reasoning)
             finally:
                 provider.shutdown()
                 thread.join()

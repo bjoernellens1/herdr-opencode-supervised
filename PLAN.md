@@ -98,7 +98,9 @@ files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, 
 - [x] Implement GPU gateway request deadlines and meaningful-progress detection {#watchdog-impl}
   by: gateway-watchdog
   tech: The local worker produced the gateway patch. The supervisor integrated an independently tested version after the assignment timed out. Loopback fixtures cover initial-output, stream-idle and total deadlines, plus continued service through a shared owner. Qualify native queue/prefill telemetry and managed recovery under the related host gates.
-- [ ] Test long prefill, reasoning/tool streaming, stalls, bounded cancel, shared-user protection and reservation interactions {#watchdog-tests}
+- [~] Test long prefill, reasoning/tool streaming, stalls, bounded cancel, shared-user protection and reservation interactions {#watchdog-tests}
+  by: cloud-sharing
+  tech: The real gateway handler passed two-client CPU fixtures for readiness, long prefill, reasoning and tool progress, deadlines, disconnect, owner loss and reservation refusal. The surviving stream completes once under the original lease. Native Gufo hardware and restart gates remain open.
 - [ ] Investigate historical Q4 512K stall; isolate cache and speculation; prepare upstream report if reproducible {#watchdog-root}
 - [ ] Validate recoverable native session/assignment failures on host {#watchdog-live}
 - [x] Report the cache hits Gufo actually emits in chat completion timings {#watchdog-cache-telemetry}
@@ -118,7 +120,9 @@ files: [scripts/hos, scripts/hos-gateway, tests/**, docs/RESOURCES.md]
 - [x] Close aggregate admission/registration races and validate malformed/missing status as unknown {#sharing-races}
   by: cloud-sharing
   tech: The integrated CPU tests cover serialized reservations, shared-registration cleanup, strict gateway counters and reservation ownership. Live shared-lane lifecycle remains a separate gate.
-- [ ] Test serialized requests, independent sessions, cancel, owner exit/crash and recovery {#sharing-lifecycle}
+- [~] Test serialized requests, independent sessions, cancel, owner exit/crash and recovery {#sharing-lifecycle}
+  by: cloud-sharing
+  tech: The loopback gate confirmed independent admitted requests, isolated cancellation and owner loss without a second lease or replay. It used the real gateway and temporary HOS locks with a scripted backend. A managed live sharing window is still required.
 - [ ] Verify GPU-only and exclusive GPU/NPU reservations, drain, unknown-state refusal and stale registry recovery {#sharing-reserve}
 - [ ] Validate Q8 two-session capacity and memory floor; queue excess clients {#sharing-q8}
   tech: Two 256K slots passed the exclusive long-input test. Excess-client queue and NPU coexistence are still open.

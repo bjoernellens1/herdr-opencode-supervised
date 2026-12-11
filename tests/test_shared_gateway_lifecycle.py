@@ -1,0 +1,322 @@
+"""Concurrent CPU-only tests of production gateway request and lease ownership."""
+import contextlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import queue
+import socket
+import struct
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from test_gateway_watchdog import gw
+
+
+PROMPTS = {name: f"HOS synthetic lifecycle client {name}." for name in ("slow", "survivor", "probe")}
+
+
+def event(delta):
+    return b"data: " + json.dumps({"choices": [{"delta": delta}]}).encode() + b"\n\n"
+
+
+class ModelFixture(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        prompt = request["messages"][0]["content"]
+        script = self.server.scripts[prompt]
+        with self.server.receipts_lock:
+            self.server.receipts.append(prompt)
+        script.received.set()
+        try:
+            while True:
+                command = script.steps.get(timeout=5)
+                if command == "drop":
+                    self.close_connection = True
+                    return
+                if command == "headers":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    continue
+                if command == "finish":
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+                self.wfile.write(b"%x\r\n" % len(command) + command + b"\r\n")
+                self.wfile.flush()
+        except (OSError, queue.Empty):
+            self.close_connection = True
+        finally:
+            script.done.set()
+
+
+class Script:
+    def __init__(self):
+        self.steps = queue.Queue()
+        self.received = threading.Event()
+        self.done = threading.Event()
+
+    def feed(self, *steps):
+        for step in steps:
+            self.steps.put(step)
+
+
+@contextlib.contextmanager
+def running_server(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+class LifecycleFixture:
+    def __init__(self, stack, root):
+        self.hos = gw.load_hos()
+        self.hos.STATE = root / "runtime"
+        self.hos.CONFIG = root / "config"
+        self.hos.METRICS = root / "metrics.jsonl"
+        self.hos.host_env = lambda: {}
+        self.hos.mem_available_gib = lambda: 100.0
+        self.hos.require_local_gpu_model = lambda: None
+        self.service_state = "inactive"
+        self.service_actions = []
+        self.hos.ctl = self.control
+        self.hos.stop = self.stop
+        self.hos.ready = self.ready
+        self.hos.port_open = lambda backend: backend == "gpu" and self.service_state == "active"
+        self.elapsed = 0.0
+        self.awaiting_readiness = threading.Event()
+        self.allow_ready = threading.Event()
+        self.scripts = {name: Script() for name in PROMPTS}
+        upstream = stack.enter_context(running_server(ModelFixture))
+        upstream.scripts = {PROMPTS[name]: script for name, script in self.scripts.items()}
+        upstream.receipts = self.receipts = []
+        upstream.receipts_lock = threading.Lock()
+        self.hos.PORTS = {"gpu": upstream.server_port}
+        self.lane = gw.Lane(self.hos, "gpu", clock=lambda: self.elapsed)
+        handler = type("SharedGatewayFixture", (gw.Handler,), {
+            "lane": self.lane, "watchdog_config": {"first_output": 5.0, "idle_output": 4.0, "total": 30.0},
+        })
+        watchdog = gw.RequestWatchdog
+        stack.enter_context(patch.object(gw, "RequestWatchdog", side_effect=lambda *args: watchdog(
+            *args, clock=lambda: self.elapsed, poll=0.01,
+        )))
+        self.proxy = stack.enter_context(running_server(handler))
+        self.hos.GATEWAY_PORTS = {"gpu": self.proxy.server_port}
+        stack.callback(self.close_scripts)
+
+    def control(self, command, *_args, **_kwargs):
+        if command == "start":
+            self.service_actions.append("start")
+            self.service_state = "activating"
+        if command not in ("show", "start"):
+            raise AssertionError(f"unexpected model control call: {command}")
+        return SimpleNamespace(stdout=self.service_state)
+
+    def stop(self, backend):
+        self.service_actions.append(("stop", backend))
+        self.service_state = "inactive"
+
+    def ready(self, backend, _model=None):
+        if backend != "gpu":
+            raise AssertionError("unexpected backend readiness")
+        self.awaiting_readiness.set()
+        if not self.allow_ready.wait(timeout=5):
+            raise RuntimeError("fixture readiness gate did not open")
+        self.service_state = "active"
+
+    def close_scripts(self):
+        self.allow_ready.set()
+        for script in self.scripts.values():
+            script.feed("drop")
+        for script in self.scripts.values():
+            if script.received.is_set():
+                script.done.wait(timeout=2)
+        with self.lane.mutex:
+            if self.lane.held:
+                self.lane._release()
+
+    def request(self, stack, name):
+        connection = stack.enter_context(contextlib.closing(
+            http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=4),
+        ))
+        body = json.dumps({"model": "hos-qwen4", "stream": True,
+                           "messages": [{"role": "user", "content": PROMPTS[name]}]})
+        connection.request("POST", "/v1/chat/completions", body=body,
+                           headers={"Content-Type": "application/json"})
+        return connection
+
+    def metrics(self):
+        path = self.hos.METRICS
+        return [json.loads(row) for row in path.read_text().splitlines()] if path.exists() else []
+
+
+class SharedLifecycle(unittest.TestCase):
+    @contextlib.contextmanager
+    def fixture(self):
+        with tempfile.TemporaryDirectory() as root, contextlib.ExitStack() as stack:
+            yield LifecycleFixture(stack, Path(root)), stack
+
+    def wait_for(self, condition, message):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if condition():
+                return
+            time.sleep(0.01)
+        self.fail(message)
+
+    def read_frame(self, response):
+        first = response.readline()
+        while first == b"\n":
+            first = response.readline()
+        self.assertTrue(first.startswith(b"data: "), first)
+        return json.loads(first[6:])
+
+    def test_prefill_watchdog_cancels_only_its_client_and_reservation_rejects_new_work(self):
+        with self.fixture() as (fixture, stack), contextlib.ExitStack() as owner:
+            fixture.hos.acquire(owner, ["gpu", "agent-gpu"])
+            fixture.service_state = "active"
+            stalled_client = fixture.request(stack, "slow")
+            other_client = fixture.request(stack, "survivor")
+            slow, survivor = (fixture.scripts[name] for name in ("slow", "survivor"))
+            self.assertTrue(slow.received.wait(2))
+            self.assertTrue(survivor.received.wait(2))
+            self.assertEqual(fixture.lane.status()["passthrough_active"], 2)
+            slow.feed("headers", b": keepalive during prefill\n\n")
+            survivor.feed("headers", b": separate long prefill\n\n")
+            stalled = stack.enter_context(stalled_client.getresponse())
+            response = stack.enter_context(other_client.getresponse())
+            self.assertEqual((stalled.status, response.status), (200, 200))
+            self.assertIn(b"keepalive", stalled.readline())
+            self.assertIn(b"prefill", response.readline())
+            fixture.elapsed = 4.0
+            survivor.feed(event({"reasoning_content": "reasoning begins"}))
+            self.assertEqual(self.read_frame(response)["choices"][0]["delta"]["reasoning_content"], "reasoning begins")
+            fixture.elapsed = 5.5
+            with self.assertRaises(http.client.IncompleteRead) as interrupted:
+                stalled.read()
+            self.assertIn(b'"phase": "first_output"', interrupted.exception.partial)
+            self.wait_for(lambda: fixture.lane.status()["passthrough_active"] == 1, "stalled request did not detach")
+            self.assertEqual(fixture.hos.gateway_passthrough("gpu"), 1)
+            with contextlib.ExitStack() as reservation:
+                fixture.hos.acquire(reservation, ["experiment-gpu"])
+                probe = fixture.request(stack, "probe").getresponse()
+                with probe:
+                    self.assertEqual((probe.status, probe.getheader("Retry-After")), (503, "30"))
+                    self.assertIn("reserved for an experiment", json.loads(probe.read())["error"]["message"])
+                self.assertFalse(fixture.scripts["probe"].received.is_set())
+                fixture.elapsed = 7.0
+                survivor.feed(event({"tool_calls": [{"function": {"arguments": "{}"}}]}))
+                self.assertIn("tool_calls", self.read_frame(response)["choices"][0]["delta"])
+                fixture.elapsed = 9.0
+                survivor.feed(event({"content": "surviving answer"}), b"data: [DONE]\n\n", "finish")
+                self.assertEqual(self.read_frame(response)["choices"][0]["delta"]["content"], "surviving answer")
+                self.assertIn(b"[DONE]", response.read())
+            self.wait_for(lambda: fixture.lane.status()["passthrough_active"] == 0, "survivor did not finish")
+            self.assertCountEqual(fixture.receipts, [PROMPTS["slow"], PROMPTS["survivor"]])
+            self.assertEqual(fixture.hos.lease_status("gpu"), "held")
+            self.assertFalse(fixture.lane.held)
+            self.assertEqual(fixture.service_actions, [])
+            self.assertEqual(sum(row.get("watchdog_phase") == "first_output" for row in fixture.metrics()), 1)
+
+    def test_cold_readiness_is_separate_from_request_progress_and_owner_is_retained(self):
+        with self.fixture() as (fixture, stack):
+            client = fixture.request(stack, "survivor")
+            self.assertTrue(fixture.awaiting_readiness.wait(2))
+            self.assertEqual(fixture.hos.lease_status("gpu"), "held")
+            fixture.elapsed = 10.0
+            self.assertEqual(fixture.receipts, [])
+            fixture.allow_ready.set()
+            survivor = fixture.scripts["survivor"]
+            self.assertTrue(survivor.received.wait(2))
+            survivor.feed("headers", b": prefill\n\n")
+            with client.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                self.assertIn(b"prefill", response.readline())
+                fixture.elapsed = 14.0
+                survivor.feed(event({"content": "cold start completed"}), b"data: [DONE]\n\n", "finish")
+                self.assertEqual(self.read_frame(response)["choices"][0]["delta"]["content"], "cold start completed")
+                self.assertIn(b"[DONE]", response.read())
+            self.wait_for(lambda: fixture.lane.status()["active"] == 0, "gateway-owned request did not finish")
+            self.assertTrue(fixture.lane.held)
+            self.assertEqual(fixture.service_actions, [("stop", "gpu"), "start"])
+            self.assertFalse(any(row.get("watchdog_phase") for row in fixture.metrics()))
+            # This fixture created the fake gateway-owned model, so it can
+            # reap it after its synthetic idle TTL without an external owner.
+            fixture.elapsed = 150.0
+            self.assertTrue(fixture.lane.reap())
+            self.assertEqual(fixture.hos.lease_status("gpu"), "free")
+
+    def test_downstream_cancel_does_not_interrupt_the_other_stream(self):
+        with self.fixture() as (fixture, stack), contextlib.ExitStack() as owner:
+            fixture.hos.acquire(owner, ["gpu"])
+            fixture.service_state = "active"
+            cancelled = fixture.request(stack, "slow")
+            other = fixture.request(stack, "survivor")
+            slow, survivor = (fixture.scripts[name] for name in ("slow", "survivor"))
+            self.assertTrue(slow.received.wait(2))
+            self.assertTrue(survivor.received.wait(2))
+            slow.feed("headers", event({"content": "first client progress"}))
+            survivor.feed("headers", event({"content": "second client progress"}))
+            discarded = stack.enter_context(cancelled.getresponse())
+            response = stack.enter_context(other.getresponse())
+            self.assertIn(b"first client", discarded.readline())
+            self.assertIn(b"second client", response.readline())
+            cancelled.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            discarded.close()
+            cancelled.close()
+            slow.feed(event({"content": "late chunk after downstream disconnect"}))
+            self.wait_for(lambda: fixture.lane.status()["passthrough_active"] == 1, "disconnected request did not detach")
+            survivor.feed(event({"content": "surviving answer"}), b"data: [DONE]\n\n", "finish")
+            self.assertEqual(self.read_frame(response)["choices"][0]["delta"]["content"], "surviving answer")
+            self.assertIn(b"[DONE]", response.read())
+            self.wait_for(lambda: fixture.lane.status()["passthrough_active"] == 0, "survivor did not finish")
+            self.assertEqual(fixture.hos.lease_status("gpu"), "held")
+            self.assertEqual(fixture.service_actions, [])
+            self.assertCountEqual(fixture.receipts, [PROMPTS["slow"], PROMPTS["survivor"]])
+
+    def test_shared_owner_departure_returns_503_until_its_lease_is_released(self):
+        with self.fixture() as (fixture, stack), contextlib.ExitStack() as owner:
+            fixture.hos.acquire(owner, ["gpu", "agent-gpu"])
+            fixture.service_state = "active"
+            client = fixture.request(stack, "slow")
+            self.assertTrue(fixture.scripts["slow"].received.wait(2))
+            fixture.service_state = "failed"
+            fixture.scripts["slow"].feed("drop")
+            with client.getresponse() as failed:
+                self.assertEqual(failed.status, 503)
+                self.assertIn("no longer running", json.loads(failed.read())["error"]["message"])
+            with fixture.request(stack, "probe").getresponse() as blocked:
+                self.assertEqual(blocked.status, 503)
+                self.assertIn("accelerator reserved", json.loads(blocked.read())["error"]["message"])
+            self.assertEqual(fixture.service_actions, [])
+            self.assertFalse(fixture.lane.held)
+            self.assertEqual(fixture.receipts, [PROMPTS["slow"]])
+            self.assertEqual(fixture.hos.lease_status("gpu"), "held")
+            owner.close()
+            fixture.allow_ready.set()
+            survivor = fixture.scripts["survivor"]
+            survivor.feed("headers", event({"content": "new independent request"}), b"data: [DONE]\n\n", "finish")
+            with fixture.request(stack, "survivor").getresponse() as resumed:
+                self.assertEqual(resumed.status, 200)
+                self.assertIn(b"new independent request", resumed.read())
+            self.assertEqual(fixture.receipts, [PROMPTS["slow"], PROMPTS["survivor"]])
+            self.assertEqual(fixture.service_actions, [("stop", "gpu"), "start"])
+            self.wait_for(lambda: fixture.lane.status()["active"] == 0, "new owner request did not finish")
+            fixture.elapsed = 150.0
+            self.assertTrue(fixture.lane.reap())

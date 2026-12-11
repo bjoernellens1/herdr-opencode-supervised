@@ -131,6 +131,39 @@ Gufo reports a device loss as HTTP 503 with `device_lost` before streaming start
 
 The managed GPU unit uses `Restart=no`. The current lease owner should coordinate recovery with the supervisor, account for affected assignments and check for pending experiment reservations before releasing the lease and restarting through normal HOS admission. Automated assignment recovery and restart qualification are tracked in `PLAN.md`.
 
+#### Shared-client lifecycle qualification
+
+Run the production gateway handler and lease logic against a scripted loopback model with
+the standard library.
+
+```bash
+python3 -m unittest discover -s tests -p test_shared_gateway_lifecycle.py -v
+```
+
+The fixture uses separate sockets and prompts, temporary HOS locks and a controlled clock.
+It checks cold readiness before the request watchdog starts, long prefill with keepalives,
+reasoning and tool progress, a request deadline, and a client disconnect. The surviving
+request must finish with its own output, the fake upstream must receive each admitted
+prompt once, and the original model lease must remain held. A reservation must return
+HTTP 503 with `Retry-After` for newly arriving work while an admitted stream finishes.
+The lost-owner case checks HTTP 503 and no takeover while the old lease is held, followed
+by successful admission of a new request after release.
+
+The post-benchmark hardware window still needs evidence from the pinned managed Gufo
+invocation. Run native inference probes only in a foreground command that has inherited
+the HOS GPU experiment and accelerator locks. Verify the service invocation before and
+after the probes, then record readiness, separate prompt IDs, first meaningful output,
+completion or cancel of each request, available memory, and service/lease state. Qualify
+the one-slot queue and two-slot capacity separately. The offline fixture injects owner loss
+and stalled output. A normal hardware run can measure positive readiness, prefill and
+client cancellation without inducing a device failure.
+
+The installed gateway rejects new requests during an HOS experiment reservation. Native
+probes during that window therefore measure the reserved model directly. A positive
+two-client run through the installed gateway requires a separately authorized managed
+sharing window. Record gateway passthrough counts and service identity through both
+requests in that window before counting it as live sharing evidence.
+
 ## Autonomy policy
 
 See PERMISSIONS.md. All roles get more routine read-only shell and Git inspection. Implementer/tester additionally get normal CPU tooling: CMake/CTest/Ninja, Meson compile/test, Cargo nextest, offline uv, Make check/build, etc. Cached dependency builds are preferred (CARGO_NET_OFFLINE, PIP_NO_INDEX, UV_OFFLINE, npm offline). A needed dependency install is still a supervisor decision. CPU/build commands can execute arbitrary code; permissions and accelerator environment variables are not a security sandbox. Use trusted worktrees; no unreviewed code or production secrets. Do not use global shell allow, --auto, unrestricted GitHub API or sudo. Commit/push/merge, fetch, destructive operations, package installs, local accelerator launch and arbitrary network tools remain denied. Existing approved cluster offload remains available. Do not broaden policy merely to hide a genuinely unsafe request.

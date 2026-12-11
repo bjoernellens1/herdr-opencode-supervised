@@ -92,25 +92,26 @@ private_canary 9
                 PROBE.profiles(source)
 
     def test_budget_trials_change_only_the_preview_field_and_keep_role_limits(self):
-        order = {}
-        for block, arm, task in PROBE.BUDGET_SCHEDULE:
-            self.assertEqual(arm, "q8-mtp")
-            role = {"I3": "implementer", "R3": "reviewer"}[task]
-            hos = PROBE.load_script(f"budget_test_hos_{block}", ROOT / "scripts/hos")
-            policy = PROBE.budget_config(hos, block, role)
-            model = hos.local_opencode_config("gpu", role, "hos-gpu/worker", env={})[
-                "providers"]["hos-gpu"]["models"]["worker"]
-            order.setdefault(task, []).append((policy, model))
-        for task, entries in order.items():
-            with self.subTest(task=task):
-                self.assertEqual([policy["arm"] for policy, _ in entries],
-                                 ["control", "capped"] if task == "I3" else ["capped", "control"])
-                (finite, capped), (_, control) = sorted(entries, key=lambda pair: pair[0]["arm"])
-                budget = capped["body"].pop("reasoning_budget_tokens")
-                self.assertEqual(capped, control)
-                self.assertEqual(budget, finite["reasoning_budget_tokens"])
-                self.assertEqual(capped["body"]["max_completion_tokens"], finite["output_cap"])
-                self.assertGreaterEqual(finite["output_cap"] - budget, finite["visible_tool_reserve"])
+        for rerun in (False, True):
+            order = {}
+            for block, arm, task in PROBE.BUDGET_SCHEDULE:
+                self.assertEqual(arm, "q8-mtp")
+                role = {"I3": "implementer", "R3": "reviewer"}[task]
+                hos = PROBE.load_script(f"budget_test_hos_{block}", ROOT / "scripts/hos")
+                policy = PROBE.budget_config(hos, block, role, budget_rerun=rerun)
+                model = hos.local_opencode_config("gpu", role, "hos-gpu/worker", env={})[
+                    "providers"]["hos-gpu"]["models"]["worker"]
+                order.setdefault(task, []).append((policy, model))
+            for task, entries in order.items():
+                with self.subTest(task=task, rerun=rerun):
+                    self.assertEqual([policy["arm"] for policy, _ in entries],
+                                     ["control", "capped"] if (task == "I3") != rerun else ["capped", "control"])
+                    (finite, capped), (_, control) = sorted(entries, key=lambda pair: pair[0]["arm"])
+                    budget = capped["body"].pop("reasoning_budget_tokens")
+                    self.assertEqual(capped, control)
+                    self.assertEqual(budget, finite["reasoning_budget_tokens"])
+                    self.assertEqual(capped["body"]["max_completion_tokens"], finite["output_cap"])
+                    self.assertGreaterEqual(finite["output_cap"] - budget, finite["visible_tool_reserve"])
 
     def test_budget_usage_needs_tool_completion_a_visible_stop_and_reported_counters(self):
         policy = {"output_cap": 16384, "reasoning_budget_tokens": 384}
@@ -119,10 +120,14 @@ private_canary 9
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "native.jsonl"
 
-            def measure(rows):
-                path.write_text("\n".join(json.dumps({"type": "step_finish", "part": {
-                    "reason": reason, "tokens": counters, "message": "synthetic canary",
-                }}) for reason, counters in rows))
+            def measure(rows, *, visible_step=1, visible_text="synthetic canary"):
+                events = []
+                for step, (reason, counters) in enumerate(rows):
+                    message = f"msg-{step}"
+                    if step == visible_step:
+                        events.append({"type": "text", "part": {"messageID": message, "text": visible_text}})
+                    events.append({"type": "step_finish", "part": {"messageID": message, "reason": reason, "tokens": counters}})
+                path.write_text("\n".join(map(json.dumps, events)))
                 return PROBE.budget_completion(path, policy)
 
             good = measure(steps)
@@ -134,6 +139,10 @@ private_canary 9
             self.assertFalse(measure(steps[:-1] + [("stop", {"output": 20})])["usage_complete"])
             self.assertFalse(measure([("tool-calls", {"reasoning": 393, "output": 10}), steps[1]])[
                 "completion_qualified"])
+            for missing in (measure(steps, visible_step=0), measure(steps, visible_text="   ")):
+                self.assertTrue(missing["final_stop"])
+                self.assertFalse(missing["final_visible"])
+                self.assertFalse(missing["completion_qualified"])
 
     @unittest.skipUnless(os.environ.get("HOS_TEST_OPENCODE"), "set HOS_TEST_OPENCODE to the real V2 binary")
     def test_native_opencode_wires_both_budget_pairs_to_private_provider(self):
@@ -159,7 +168,7 @@ private_canary 9
                         project.mkdir()
                         role = {"I3": "implementer", "R3": "reviewer"}[task]
                         hos = PROBE.load_script(f"budget_wire_hos_{block}", ROOT / "scripts/hos")
-                        PROBE.budget_config(hos, block, role)
+                        PROBE.budget_config(hos, block, role, budget_rerun=True)
                         overlay = hos.local_opencode_config("gpu", role, "hos-gpu/worker",
                                                              env={"HOS_GPU_CONTEXT": "262144"})
                         cfg = fixture.fixture_config(server.server_port, {"opencode": overlay})
@@ -176,10 +185,10 @@ private_canary 9
                 server.shutdown()
                 thread.join()
         self.assertEqual(received, [
-            {"reasoning_effort": "medium", "max_completion_tokens": 16384},
             {"reasoning_effort": "medium", "max_completion_tokens": 16384, "reasoning_budget_tokens": 384},
-            {"reasoning_effort": "xhigh", "max_completion_tokens": 32768, "reasoning_budget_tokens": 3072},
+            {"reasoning_effort": "medium", "max_completion_tokens": 16384},
             {"reasoning_effort": "xhigh", "max_completion_tokens": 32768},
+            {"reasoning_effort": "xhigh", "max_completion_tokens": 32768, "reasoning_budget_tokens": 3072},
         ])
 
 

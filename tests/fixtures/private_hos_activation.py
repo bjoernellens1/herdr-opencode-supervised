@@ -22,6 +22,7 @@ from native_opencode_readiness import fixture_env, marker_ready, native_status
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 PROJECT, CLOUD, LOCAL = "activation-fixture", "codex:fixture", "local-fixture"
+DELEGATION_SCOPE = "HOS_MCP_DELEGATION_WORKTREE"
 
 
 class StaticGateway(BaseHTTPRequestHandler):
@@ -98,7 +99,13 @@ def probe(args):
         run("git", "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid",
             "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture")
         run("git", "worktree", "add", "--detach", str(checkout))
+        worker = root / "worker checkout"
+        if args.scoped:
+            run("git", "worktree", "add", "--detach", str(worker))
+            env[DELEGATION_SCOPE] = str(root / "invalid-inherited-scope")
         native("server", "start", "--json")
+        if args.scoped:
+            env[DELEGATION_SCOPE] = str(worker)
         if not Path(env["HC_SOCKET"]).is_socket():
             raise RuntimeError("Herdr did not bind the private fixture socket")
         stack.callback(native, "server", "stop", "--json")
@@ -133,6 +140,12 @@ def probe(args):
             result["verified"] = (owner["holder"] == LOCAL and owner["generation"] == 2 and marker_ready(row)
                                   and result["terminal"]["label_matches"] and result["terminal"]["owns_agent_slot"]
                                   and not gateway.posts)
+            if args.scoped:
+                intent = json.loads((root / "supervisor" / "launches" / f"{attempt['id']}.json").read_text())
+                bindings = [arg for arg in row["argv"] if arg.startswith(f"{DELEGATION_SCOPE}=")]
+                result["scope_attested"] = (row["argv"] == intent["argv"]
+                                            and bindings == [f"{DELEGATION_SCOPE}={worker}"])
+                result["verified"] &= result["scope_attested"]
         else:
             controller("check", "--holder", LOCAL, "--generation", "2", expect=3)
             result["local_fenced"] = True
@@ -147,6 +160,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True)
     parser.add_argument("--opencode", required=True)
+    parser.add_argument("--scoped", action="store_true", help="attest a separate explicitly configured worker checkout")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not all(Path(exe).is_absolute() for exe in (args.hc, args.opencode)):
@@ -158,7 +172,7 @@ def main():
         command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                    "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run/user",
                    "--", sys.executable, str(Path(__file__).resolve()), "--hc", args.hc, "--opencode", args.opencode,
-                   "--outside-netns", os.readlink("/proc/self/ns/net")]
+                   "--outside-netns", os.readlink("/proc/self/ns/net"), *(("--scoped",) if args.scoped else ())]
         return sp.run(command, timeout=60).returncode
     result = probe(args)
     print(json.dumps(result, indent=2))

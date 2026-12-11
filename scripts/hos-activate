@@ -22,6 +22,7 @@ PROJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 TERMINAL = re.compile(r"t[0-9a-z]+")
 REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 LABEL = "hos-activation"
+DELEGATION_SCOPE = "HOS_MCP_DELEGATION_WORKTREE"
 
 
 def load_hos():
@@ -127,7 +128,7 @@ def worktree_available(hos, root):
     return True
 
 
-def launch_argv(attempt, root, policy):
+def launch_argv(attempt, root, policy, delegation):
     variables = {"HOS_SUPERVISOR_POLICY": policy["policy"], "HOS_SUPERVISOR_PROJECT": attempt["project"],
                  "HOS_SUPERVISOR_ID": attempt["local_holder"], "HOS_SUPERVISOR_GEN": str(attempt["generation"]),
                  "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"]}
@@ -136,7 +137,10 @@ def launch_argv(attempt, root, policy):
     for key in ("HOS_SUPERVISOR_STATE_DIR", "HOS_HOST_ENV", "XDG_RUNTIME_DIR"):
         if value := os.environ.get(key):
             variables[key] = str(Path(value).resolve())
-    argv = ["/usr/bin/env", *(f"{key}={value}" for key, value in variables.items()),
+    unset = ("-u", DELEGATION_SCOPE) if delegation is None else ()
+    if delegation is not None:
+        variables[DELEGATION_SCOPE] = delegation
+    argv = ["/usr/bin/env", *unset, *(f"{key}={value}" for key, value in variables.items()),
             sys.executable, str(HERE / "hos"), "agent", "--role", "local-supervisor",
             "--backend", attempt["backend"], "--name", attempt["launch_name"], "--exit-after-idle", "0"]
     if attempt["backend"] == "npu":
@@ -302,6 +306,8 @@ def checkout_matches(hos, root, revision):
 
 def activate(args, hos, directory):
     root = str(hos.check_worktree(args.worktree))
+    configured = os.environ.get(DELEGATION_SCOPE)
+    delegation = None if configured is None else str(hos.delegation_worktree(Path(root), configured))
     env, profiles = qualified_lanes(hos)
     bootstrap = args.command == "bootstrap"
     if bootstrap:
@@ -334,7 +340,7 @@ def activate(args, hos, directory):
     attempt = result["attempt"]
     path = directory / (attempt["id"] + ".json")
     intent = {key: attempt[key] for key in IDENTITY}
-    intent.update(core=core, root=root, argv=launch_argv(attempt, root, args.policy), phase="prepared", terminal=None)
+    intent.update(core=core, root=root, argv=launch_argv(attempt, root, args.policy, delegation), phase="prepared", terminal=None)
     if bootstrap:
         intent["revision"] = args.revision
     save_intent(path, intent)

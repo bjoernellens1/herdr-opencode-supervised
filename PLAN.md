@@ -126,8 +126,9 @@ files: [scripts/hos, scripts/hos-gateway, tests/**, docs/RESOURCES.md]
   by: cloud-sharing
   tech: The loopback gate confirmed independent admitted requests, isolated cancellation and owner loss without a second lease or replay. It used the real gateway and temporary HOS locks with a scripted backend. A managed live sharing window is still required.
 - [ ] Verify GPU-only and exclusive GPU/NPU reservations, drain, unknown-state refusal and stale registry recovery {#sharing-reserve}
-- [ ] Validate Q8 two-session capacity and memory floor; queue excess clients {#sharing-q8}
-  tech: Two 256K slots passed the exclusive long-input test. Excess-client queue and NPU coexistence are still open.
+- [~] Validate Q8 two-session capacity and memory floor; queue excess clients {#sharing-q8}
+  by: codex
+  tech: Two 256K slots passed the exclusive long-input test. The native queue probe waits for both slots to process before sending a third client and requires observed queueing and three exact responses. Its managed run is queued after the staged 512K test. NPU coexistence remains open.
 
 Keep --share/HOS_SHARE. Do not confuse multiple conversational clients with simultaneous decoding slots. Use existing gateway and leases, not a second scheduler. Serialize admission check + reservation/registration; account for reserved yet not materialized KV memory without double charging resident memory. Test compatible model/context identity, owner lifecycle, preemption races, session isolation and bounded 503/retry. Shared workers cannot take a reserved accelerator. Harmless HOS fixtures only.
 
@@ -219,8 +220,8 @@ files: [scripts/hos-supervisor, scripts/hos-activate, scripts/hos-quota-hook, sc
   by: cloud-failover-signals
   tech: The branch has opt-in provider adapters, sanitized failure diagnostics and compare-and-check recovery. 62 CPU tests passed. Live authenticated provider transitions remain open.
 - [~] Add canonical local supervisor role, scoped delegation, XHigh GPU, initial 300 steps subject to task tests {#activation-role}
-  by: cloud-vision
-  tech: The read-only role requires a pinned native terminal and activation identity before acquiring a slot. The default is 300 steps with XHigh GPU reasoning. Installed OpenCode V2.5.1 passed six isolated scoped-tool cases with a temporary overlay. One approved send persisted its simulated receipt. Missing approval, stale generation and unauthorized tools were denied. Native actions under a managed role remain open.
+  by: cloud-sharing
+  tech: The default read-only role uses 300 steps and XHigh GPU reasoning. An explicit, verified linked worktree opts a pinned managed launch into four scoped actions. Native OpenCode V2.5.1 verified effective permissions and rejected conflicting registrations. An independent private activation attested the exact scope, claimed generation 2 and fenced generation 1 before inference. Real workload and hardware qualification remain open.
 - [~] Implement deterministic opt-in controller for logical project identity, generation-safe activation, compatible backend selection and launch rollback {#activation-controller}
   by: cloud-failover-signals
   tech: The opt-in controller persists one reservation per current quota episode and fences both holders while a launch is unsettled. The managed launcher uses Herdr's compact inventory and detailed terminal identity. CPU tests cover duplicate reservation, lane changes, readiness and rollback. An isolated command-only rehearsal verified native launch receipt, label filtering and terminal identity. Integrated launcher and live takeover remain open.

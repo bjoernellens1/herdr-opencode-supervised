@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,6 +19,7 @@ loader = importlib.machinery.SourceFileLoader("hos_activate_test", str(SCRIPT))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 launcher = importlib.util.module_from_spec(spec)
 loader.exec_module(launcher)
+delegation_worktree = launcher.load_hos().delegation_worktree
 
 
 class FakeBusy(Exception):
@@ -31,6 +33,7 @@ class NativeActivation(SupBase):
         super().setUp()
         self.env["HOS_SUPERVISOR_AUTO_FAILOVER"] = "1"
         self.env.pop("HC_TERMINAL_ID", None)
+        self.env.pop(launcher.DELEGATION_SCOPE, None)
         self.root = Path(self.tmp.name)
         self.calls = []
         self.candidate = None
@@ -56,6 +59,7 @@ class NativeActivation(SupBase):
             Busy=FakeBusy, STATE=self.root, NPU_PROFILES={"quality": "qwen"},
             host_env=lambda: {"HOS_FAILOVER_GPU_QUALIFIED": self.gpu_flag}, gpu_quantization=lambda _env: "q8",
             check_worktree=lambda _root: self.root, worktree_lock=lambda _locks, _root: None,
+            delegation_worktree=delegation_worktree,
             git=lambda _root, *_args: self.bootstrap_revision,
             preempt_requested=lambda _backend: self.blocked,
             lease_status=lambda name: "held" if name == "agent-gpu" and self.lock_held else "free",
@@ -127,15 +131,31 @@ class NativeActivation(SupBase):
         self.lock_held = False
         fcntl.flock(self.fd, fcntl.LOCK_UN)
 
-    def command(self, *argv):
+    def command(self, *argv, status=0):
         with patch.dict(os.environ, self.env, clear=True), patch.object(launcher, "hc", self.native), \
-                patch.object(launcher, "load_hos", return_value=self.hos), contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(launcher.main(["--project", self.project, *argv, "--wait", "0"]), 0)
-        return json.loads(out.getvalue())
+                patch.object(launcher, "load_hos", return_value=self.hos), contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(launcher.main(["--project", self.project, *argv, "--wait", "0"]), status, err.getvalue())
+        return err.getvalue() if status else json.loads(out.getvalue())
 
-    def start(self):
+    def start(self, *, status=0):
         return self.command("launch", "--source", "codex", "--cloud-holder", "codex:main", "--generation", "1",
-                            "--local-holder", "local-supervisor", "--worktree", str(self.root))
+                            "--local-holder", "local-supervisor", "--worktree", str(self.root), status=status)
+
+    def worker_checkout(self, repository):
+        def git(*args):
+            subprocess.run(["git", "-C", repository, "-c", "user.name=HOS fixture", "-c",
+                            "user.email=test@example.invalid", "-c", "commit.gpgsign=false", *args],
+                           capture_output=True, check=True, timeout=5)
+
+        git("init", "-q")
+        git("commit", "--allow-empty", "-m", "fixture")
+        worker = self.root / (repository.name + " scoped worker")
+        git("worktree", "add", "--detach", str(worker))
+        return worker
+
+    def intent_path(self, attempt):
+        return self.state / "launches" / f"{attempt['id']}.json"
 
     def bootstrap(self):
         return self.command("bootstrap", "--request-id", "operator-approved", "--generation", "0",
@@ -173,6 +193,61 @@ class NativeActivation(SupBase):
         self.assertEqual(self.start()["reason"], "owner_changed")
         self.assertEqual(self.command("reconcile", "--attempt", result["id"]), result)
         self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+
+    def test_scoped_launch_attests_canonical_worker_and_reconcile_uses_saved_argv(self):
+        worker = self.worker_checkout(self.root)
+        symlink = self.root / "alias"
+        symlink.symlink_to(worker, target_is_directory=True)
+        self.env[launcher.DELEGATION_SCOPE] = str(symlink)
+        self.env["GIT_DIR"] = str(self.root / "incorrect-git-dir")
+        self.app = "hos"
+        result = self.start()
+        self.assertEqual(result["state"], "needs_reconciliation")
+        saved = json.loads(self.intent_path(result).read_text())
+        self.assertEqual(saved["argv"], self.candidate["argv"])
+        self.assertIn(f"{launcher.DELEGATION_SCOPE}={worker}", saved["argv"])
+        self.assertNotIn(f"{launcher.DELEGATION_SCOPE}={symlink}", saved["argv"])
+        self.env[launcher.DELEGATION_SCOPE] = "an unrelated now-invalid value"
+        self.candidate["status"]["app"] = "opencode"
+        slot = saved["argv"].index(f"{launcher.DELEGATION_SCOPE}={worker}")
+        self.candidate["argv"][slot] = f"{launcher.DELEGATION_SCOPE}=/different-worktree"
+        self.assertEqual(self.command("reconcile", "--attempt", result["id"])["state"], "needs_reconciliation")
+        self.candidate["argv"] = saved["argv"]
+        self.assertEqual(self.command("reconcile", "--attempt", result["id"])["state"], "active")
+        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+
+    def test_absent_scope_clears_native_environment_and_old_intent_still_reconciles(self):
+        self.app = "hos"
+        attempt = self.start()
+        path = self.intent_path(attempt)
+        old = json.loads(path.read_text())
+        self.assertEqual(old["argv"][:3], ["/usr/bin/env", "-u", launcher.DELEGATION_SCOPE])
+        check = subprocess.run([*old["argv"][:3], sys.executable, "-c",
+                                f"import os; assert {launcher.DELEGATION_SCOPE!r} not in os.environ"],
+                               env={**self.env, launcher.DELEGATION_SCOPE: "/inherited-by-herdr"},
+                               capture_output=True, check=True, timeout=5)
+        self.assertEqual(check.stdout, b"")
+        del old["argv"][1:3]
+        path.write_text(json.dumps(old))
+        self.candidate["argv"] = old["argv"]
+        self.candidate["status"]["app"] = "opencode"
+        self.assertEqual(self.command("reconcile", "--attempt", attempt["id"])["state"], "active")
+
+    def test_invalid_scope_refuses_before_native_launch_or_ownership_change(self):
+        worker = self.worker_checkout(self.root)
+        other = self.root / "other"
+        other.mkdir()
+        foreign = self.worker_checkout(other)
+        duplicate = self.root / "unregistered"
+        duplicate.mkdir()
+        (duplicate / ".git").write_bytes((worker / ".git").read_bytes())
+        for value in ("", "relative/path", self.root / "missing", self.root, foreign, duplicate):
+            with self.subTest(value=value):
+                self.env[launcher.DELEGATION_SCOPE] = str(value)
+                self.assertIn(launcher.DELEGATION_SCOPE, self.start(status=1))
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(self.call("activation-status"))
+        self.assertEqual(self.call("owner")["generation"], 1)
 
     def test_blocked_lane_does_not_fence_or_stop_other_work(self):
         self.blocked = True

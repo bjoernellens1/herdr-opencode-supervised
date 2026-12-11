@@ -77,9 +77,16 @@ A trusted operator sets `HOS_SUPERVISOR_PROJECT`, `HOS_SUPERVISOR_ID`, `HOS_MCP_
 `HOS_MCP_DELEGATION_WORKTREE` when registering the MCP adapter. The project root and the distinct
 linked worker checkout must both be Git roots and share a Git common directory. A managed local
 supervisor uses its verified native terminal checkout as the project root and requires its
-original activation ID, terminal and explicit generation. Its adapter exposes delegation when
-a separate worker worktree is configured. The [OpenCode V2 permission fixture](bench/OPENCODE_SCOPED_TOOLS.md)
-checks exact tool actions in a disposable role overlay. The installed role retains its read-only permissions.
+original activation ID, terminal and explicit generation. Set `HOS_MCP_DELEGATION_WORKTREE`
+on the `hos-activate` invocation to opt into delegation for a distinct, registered linked
+worktree. The launcher validates and records the canonical path in the attested Herdr
+command. The default launch clears any inherited scope. The managed child verifies the
+reserved generation, the exclusive MCP tool namespace and the effective role permissions
+before it opens the scoped overlay. Approval for each exact action remains in the HOS ledger.
+
+The [OpenCode V2 permission fixture](bench/OPENCODE_SCOPED_TOOLS.md) checks the four
+direct actions, approval denials and stale generations. The scoped private activation fixture
+checks the actual launcher, native readiness and recorded checkout identity.
 
 Cloud-originated spawn uses the ordinary interactive worker template and its accelerator admission.
 GPU workers under the activated local supervisor use the shared path described below.

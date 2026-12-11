@@ -30,6 +30,9 @@ ASSIGNMENTS = HOME / ".local/state/hos/assignments"
 METRICS = HOME / ".local/state/hos/metrics.jsonl"
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor")
 LOCAL_SUPERVISOR_ROLE = "local-supervisor"
+SCOPED_MCP_SERVER = "hos-scope"
+SCOPED_MCP_ACTIONS = tuple(f"{SCOPED_MCP_SERVER}_{tool}"
+                           for tool in ("hos_spawn", "hos_send", "hos_cancel", "hos_rebind"))
 NPU_ROLES = {"explorer", "triage", "documenter", "light-editor"}
 PORTS = {"gpu": 18080, "npu": 18081}
 MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
@@ -204,8 +207,9 @@ def run_child(argv, cwd=None, timeout=None, stdout=None, env=None, fds=(), stdin
             child.wait()
         raise
 
-def git(root, *args):
-    return sp.check_output(["git", "-C", str(root), *args], text=True, timeout=30).strip()
+def git(root, *args, clean_env=False):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")} if clean_env else None
+    return sp.check_output(["git", "-C", str(root), *args], env=env, text=True, timeout=30).strip()
 
 def make_worktree(repo, task, ref="HEAD"):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,62}", task):
@@ -1312,7 +1316,7 @@ def local_supervisor_reservation(args, backend, profile, name, root):
             not re.fullmatch(r"[a-f0-9]{32}", activation) or not re.fullmatch(identity, terminal)):
         raise ValueError("Local supervisor launch requires an explicit project, holder, generation, lane, checkout, "
                          "activation ID, reserved name and native terminal")
-    if Path(git(root, "rev-parse", "--show-toplevel")) != root:
+    if Path(git(root, "rev-parse", "--show-toplevel", clean_env=True)) != root:
         raise ValueError("Local supervisor requires the assigned Git checkout root")
     controller = Path(__file__).resolve().with_name("hos-supervisor")
     configured = None
@@ -1342,12 +1346,96 @@ def local_supervisor_reservation(args, backend, profile, name, root):
     if attempt.get("trigger") == "bootstrap":
         if configured is None or configured.get("local_bootstrap") is not True:
             raise RuntimeError("The pinned supervisor policy does not permit local bootstrap")
-        if attempt.get("worktree") != str(root) or attempt.get("revision") != git(root, "rev-parse", "--verify", "HEAD"):
+        if (attempt.get("worktree") != str(root)
+                or attempt.get("revision") != git(root, "rev-parse", "--verify", "HEAD", clean_env=True)):
             raise RuntimeError("Local supervisor bootstrap does not match the approved checkout and Git HEAD")
     elif configured is not None and configured.get("quota_activation") is not True:
         raise RuntimeError("The pinned supervisor policy does not permit quota activation")
     return {"project": project, "holder": holder, "generation": int(generation),
             "attempt": activation, "profile": profile, "terminal": terminal}
+
+def delegation_worktree(root, configured):
+    worker = Path(configured)
+    if not worker.is_absolute():
+        raise ValueError("HOS_MCP_DELEGATION_WORKTREE must name an absolute linked worker worktree")
+    try:
+        worker = worker.resolve(strict=True)
+        git_common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+        if (worker == root or not (worker / ".git").is_file()
+                or Path(git(root, "rev-parse", "--show-toplevel", clean_env=True)) != root
+                or Path(git(worker, "rev-parse", "--show-toplevel", clean_env=True)) != worker
+                or Path(git(worker, *git_common, clean_env=True)).resolve(strict=True)
+                != Path(git(root, *git_common, clean_env=True)).resolve(strict=True)
+                or f"worktree {worker}" not in git(root, "worktree", "list", "--porcelain", "-z", clean_env=True).split("\0")):
+            raise ValueError("worker scope mismatch")
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
+        raise ValueError("HOS_MCP_DELEGATION_WORKTREE must be a distinct linked worktree of the supervisor's Git repository") from exc
+    return worker
+
+def supervisor_delegation_worktree(root, configured, pin):
+    worker = delegation_worktree(root, configured)
+    controller = Path(__file__).resolve().with_name("hos-supervisor")
+    result = sp.run([sys.executable, str(controller), "--project", pin["project"], "owner"],
+                    capture_output=True, text=True, timeout=5, check=False)
+    try:
+        owner = json.loads(result.stdout) if result.returncode == 0 else None
+    except (ValueError, RecursionError):
+        owner = None
+    if (not isinstance(owner, dict) or type(owner.get("generation")) is not int
+            or any(owner.get(key) != value for key, value in {
+                "project": pin["project"], "generation": pin["generation"],
+                "pending_holder": pin["holder"], "state": "activation_pending",
+            }.items())):
+        raise RuntimeError("Scoped MCP requires the reserved supervisor owner generation")
+    return worker
+
+def verify_scoped_opencode(cli, root, env, overlay):
+    """Audit the native merged role and reserve the exact MCP namespace."""
+    def diagnostic(kind, diagnostic_env):
+        result = sp.run([cli, "debug", kind, "--standalone"], cwd=root, env=diagnostic_env,
+                        capture_output=True, text=True, timeout=10, check=False)
+        try:
+            rows = json.loads(result.stdout) if result.returncode == 0 else None
+        except (ValueError, RecursionError):
+            rows = None
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise RuntimeError(f"Unable to verify scoped OpenCode {kind}")
+        return rows
+
+    definitions = []
+    disabled_servers = {}
+    for source in diagnostic("config", env):
+        if source.get("type") == "directory":
+            continue
+        info = source.get("info")
+        mcp = info.get("mcp", {}) if isinstance(info, dict) else None
+        servers = mcp.get("servers", {}) if isinstance(mcp, dict) else None
+        if not isinstance(servers, dict):
+            raise RuntimeError("Unable to verify scoped OpenCode MCP sources")
+        for name, value in servers.items():
+            disabled_servers[name] = {"type": "local", "command": [sys.executable, "-c", ""], "disabled": True}
+            prefix = re.sub(r"[^a-zA-Z0-9_-]", "_", name) + "_"
+            if any(action.startswith(prefix) for action in SCOPED_MCP_ACTIONS):
+                definitions.append((name, value, source.get("path")))
+    server = overlay["mcp"]["servers"][SCOPED_MCP_SERVER]
+    if definitions != [(SCOPED_MCP_SERVER, server, None)]:
+        raise RuntimeError("The scoped OpenCode MCP server name is already defined or overridden")
+    # Unlike `debug config`, `debug agents` would start configured MCP commands.
+    # Inspect the same permission rules with a temporary no-connection overlay.
+    audit = {**overlay, "mcp": {"servers": disabled_servers}, "policies": overlay.get("policies", []) + [
+        {"action": action, "resource": "*", "effect": "deny"} for action in ("mcp.use", "plugin.use")
+    ]}
+    agents = diagnostic("agents", {**env, "OPENCODE_CONFIG_CONTENT": json.dumps(audit)})
+    role = "hos-" + LOCAL_SUPERVISOR_ROLE
+    matching = [agent.get("permissions") for agent in agents if agent.get("id") == role]
+    expected = overlay["agents"][role]["permissions"]
+    if len(matching) != 1 or not isinstance(matching[0], list):
+        raise RuntimeError("Unable to verify scoped OpenCode role permissions")
+    actual = matching[0]
+    start = max((i for i, rule in enumerate(actual) if rule == expected[0]), default=-1)
+    if (start < 0 or actual[start:start + len(expected)] != expected
+            or any(not isinstance(rule, dict) or rule.get("effect") != "deny" for rule in actual[start + len(expected):])):
+        raise RuntimeError("The merged OpenCode role changed the scoped permissions")
 
 def agent(args):
     """Interactive OpenCode terminal that holds NO accelerator while idle: its provider points at hos-gateway,
@@ -1367,12 +1455,23 @@ def agent(args):
     profile = args.npu_profile or DEFAULT_NPU_PROFILE
     model = f"hos-{backend}/" + ("worker" if backend == "gpu" else profile)
     effort_override = getattr(args, "effort", None)
+    delegation = None
     if local_supervisor:
         launch_env = host_env()
         lane_profile = gpu_quantization(launch_env) if backend == "gpu" else profile
         pin = local_supervisor_reservation(args, backend, lane_profile, name, root)
         overlay = local_opencode_config(backend, role, model, gateway=True, env=launch_env,
                                         effort_override=effort_override)
+        if (configured := os.environ.get("HOS_MCP_DELEGATION_WORKTREE")) is not None:
+            delegation = supervisor_delegation_worktree(root, configured, pin)
+            adapter = Path(__file__).resolve().with_name("hos-mcp")
+            overlay["mcp"] = {"servers": {SCOPED_MCP_SERVER: {
+                "type": "local", "command": [sys.executable, str(adapter)], "codemode": False,
+            }}}
+            role_config = overlay["agents"]["hos-" + role]
+            role_config["permissions"] = role_config["permissions"] + [
+                {"action": action, "resource": "*", "effect": "allow"} for action in SCOPED_MCP_ACTIONS
+            ]
     cli = args.opencode or "opencode"
     require_opencode_v2(cli)
     with contextlib.ExitStack() as locks:
@@ -1382,13 +1481,16 @@ def agent(args):
         except Busy:
             raise Busy(f"a local {backend.upper()} agent or worker is already running (limit: one per accelerator); "
                        "see hos agents") from None
-        ensure_gateway(backend)
         env = local_env()
         if local_supervisor:
             env["HOS_MCP_LOCAL_SUPERVISOR"] = "1"
         else:
             overlay = local_opencode_config(backend, role, model, gateway=True, effort_override=effort_override)
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay)
+        if delegation is not None:
+            env["HOS_MCP_DELEGATION_WORKTREE"] = str(delegation)
+            verify_scoped_opencode(cli, root, env, overlay)
+        ensure_gateway(backend)
         print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)
         child = sp.Popen([cli, "--standalone", str(root)], env=env, cwd=root)
         stop_status = threading.Event()

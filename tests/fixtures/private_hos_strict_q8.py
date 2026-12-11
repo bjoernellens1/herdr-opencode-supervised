@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify one approved constrained native cancellation through the installed Q8 gateway."""
+"""Verify one approved constrained native cancellation or send through the installed Q8 gateway."""
 
 import argparse
 from contextlib import ExitStack, closing, contextmanager, suppress
@@ -23,16 +23,18 @@ import time
 import uuid
 
 from native_opencode_readiness import marker_ready
+import private_hos_activation as activation
 from private_hos_activation import CLOUD, DELEGATION_SCOPE, LOCAL, PROJECT, SCRIPTS, StaticGateway, load_launcher, probe
 from private_hos_continuation import contains_json_object, scripted_stream
 from private_hos_managed_q8_gateway import InstalledLane, gpu_receipts_after, metric_boundary, private_environment, require, sha
 from private_hos_running_worker_handback import actor, json_bytes, wait_for
 from private_hos_scoped_q8_worker import native_export
+from private_hos_send_recovery import MESSAGE as SEND_MARKER, START as SEND_START, setup as setup_send_target
 
 ROOT = SCRIPTS.parent
 CHAT = "/v1/chat/completions"
-TOOL = "hos-scope_hos_cancel"
 SCOPED_PREFIX = "hos-scope_"
+PLUGIN = "hos-strict-scoped-gpu"
 MANAGED = {SCOPED_PREFIX + name for name in ("hos_spawn", "hos_send", "hos_cancel", "hos_rebind")}
 
 
@@ -92,7 +94,7 @@ class WireGateway(BaseHTTPRequestHandler):
                     if previous:
                         receipt = state.read_receipt()
                         require(receipt["state"] == "applied" and contains_json_object(results, receipt),
-                                "the follow-up request did not carry the durable cancellation receipt")
+                                "the follow-up request did not carry the exact durable action receipt")
                 state.forwarded.append({"sha256": sha(raw), "bytes": size, "strict_scoped": is_primary})
         except (OSError, RuntimeError, TypeError, ValueError, AttributeError, KeyError, sp.SubprocessError) as error:
             state.errors.append(str(error))
@@ -193,21 +195,52 @@ def setup_child(root, checkout, env, args, bridge):
 class StrictTrial:
     def __init__(self, args, wire, lane=None):
         self.args, self.wire, self.lane = args, wire, lane
+        self.kind = args.action
+        self.tool = f"{SCOPED_PREFIX}hos_{self.kind}"
         self.nonce = uuid.uuid4().hex[:12]
-        self.spawn_id, self.action_id = f"fixture-spawn-{self.nonce}", f"fixture-cancel-{self.nonce}"
+        self.spawn_id, self.action_id = f"fixture-spawn-{self.nonce}", f"fixture-{self.kind}-{self.nonce}"
         self.params = {"action_id": self.action_id, "spawn_action_id": self.spawn_id}
-        self.answer = f"Accepted cancellation {self.nonce}"
-        self.prompt = (f"The operator approved one cancellation of a disposable HOS test worker. Call {TOOL} exactly once "
-                       f"with action_id {self.action_id} and spawn_action_id {self.spawn_id}. Use only this tool. "
-                       f"After its applied receipt, reply with this exact line and stop: {self.answer}")
+        if self.kind == "send":
+            self.params["text"] = SEND_MARKER
+            self.answer = f"Accepted send {self.nonce}"
+            self.prompt = (f"The operator approved sending one harmless marker to a disposable HOS test worker. "
+                           f"Call {self.tool} exactly once with these arguments: {json.dumps(self.params)}. Use only this tool. "
+                           f"After its applied receipt, reply with this exact line and stop: {self.answer}")
+        else:
+            self.answer = f"Accepted cancellation {self.nonce}"
+            self.prompt = (f"The operator approved one cancellation of a disposable HOS test worker. Call {self.tool} exactly once "
+                           f"with action_id {self.action_id} and spawn_action_id {self.spawn_id}. Use only this tool. "
+                           f"After its applied receipt, reply with this exact line and stop: {self.answer}")
+
+    def tool_receipt(self, row):
+        if self.kind == "send" and row.get("state") == "applied":
+            ref = re.fullmatch(r"[a-f0-9]{32}:t[0-9a-z]+:turn:([0-9]{1,20})", row["reference"])
+            require(ref is not None and int(ref[1]) < 2**64, "the durable send lacks an exact native submission turn")
+            return {**row, "delivery": {"submitted": True, "turn": int(ref[1])}}
+        return row
 
     def prepare(self, root, checkout, env, gateway, _controller):
         self.checkout, self.gateway = checkout, gateway
+        if self.kind == "send":
+            setup_send_target(root, checkout, env, gateway, _controller)
         setup_child(root, checkout, env, self.args, self.wire)
         if gateway is not None:
             gateway.trial, gateway.forwarded_hashes = self, []
+            home = Path(env["HOME"])
+            lib = home / ".local/lib/herdr-opencode-supervised"
+            lib.mkdir(mode=0o700, parents=True)
+            for name in ("hos", "hos-activate", "hos-supervisor", "hos-mcp"):
+                shutil.copy2(SCRIPTS / name, lib / name)
+            (lib / PLUGIN).mkdir(mode=0o700)
+            source = lib / PLUGIN / "index.js"
+            shutil.copyfile(ROOT / "opencode-plugins" / PLUGIN / "index.js", source)
+            source.chmod(0o600)
+            config = home / ".config/hos/opencode-v2/opencode"
+            config.mkdir(mode=0o700, parents=True)
+            shutil.copyfile(Path(env["XDG_CONFIG_HOME"]) / "opencode/opencode.json", config / "opencode.json")
+            activation.SCRIPTS = lib
 
-    def verify(self, _root, worker, env, native, controller, attempt):
+    def verify(self, root, worker, env, native, controller, attempt):
         generation, terminal = attempt["generation"], attempt["terminal"]
         pin = ("--holder", LOCAL, "--generation", str(generation))
         parent = native("get", terminal, "--json")
@@ -215,30 +248,38 @@ class StrictTrial:
         require(generation == 2 and attempt["profile"] == "q8" and attempt["backend"] == "gpu"
                 and f"{DELEGATION_SCOPE}={worker}" in parent["argv"] and marker_ready(parent), "activation scope or readiness differs")
         # Seed the ledger with a disposable unprivileged process observed on the
-        # private native core. The approval, model tool call and cancel are real.
+        # private native core. The approval, model tool call and native action are real.
         worktree_key = sha(os.fsencode(worker))
         labels = {"hos-project": PROJECT, "hos-action": self.spawn_id, "hos-worktree": worktree_key}
+        command = ("explorer", SEND_START) if self.kind == "send" else ("/usr/bin/sleep", str(self.args.turn_seconds + 20))
         launched = native("run", "--json", "--bg", "--name", "disposable-strict-target", "--no-notify", "--no-parent",
                           "--cwd", str(worker), *(arg for item in labels.items() for arg in ("--label", "=".join(item))),
-                          "--", "/usr/bin/sleep", str(self.args.turn_seconds + 20))
+                          "--", *command)
         address = launched["address"]
         reference, target = f"{core}:{address}", f"terminal:{core}:{address}"
         initial = native("get", address, "--json")
         require(initial["state"] == "live" and initial["labels"] == labels and initial["cwd"] == str(worker),
                 "the approved disposable worker did not match its native identity")
+        if self.kind == "send":
+            require(initial["template"] == "explorer", "approved send target is not the scripted interactive template")
+            wait_for(lambda: "WORKER READY FOR SEND" in native("read", address, "--json", "--lines", "40")["text"],
+                     "disposable scripted send target did not become ready")
         approval = (self.spawn_id, *pin, "--kind", "spawn", "--target", f"worktree:{core}:{worktree_key}",
                     "--payload-sha256", sha(json_bytes(labels)))
         controller("action-approve", *approval)
         require(controller("action-reserve", *approval)["granted"], "fixture spawn record was not reserved")
         controller("action-resolve", self.spawn_id, *pin, "--outcome", "applied", "--reference", reference)
-        digest = sha(json_bytes({"spawn_action_id": self.spawn_id, "reference": reference}))
-        controller("action-approve", self.action_id, *pin, "--kind", "cancel", "--target", target, "--payload-sha256", digest)
+        payload = {"spawn_action_id": self.spawn_id, "reference": reference}
+        if self.kind == "send":
+            payload["message_sha256"] = sha(self.params["text"].encode())
+        digest = sha(json_bytes(payload))
+        controller("action-approve", self.action_id, *pin, "--kind", self.kind, "--target", target, "--payload-sha256", digest)
         scope = {**actor(env, LOCAL, generation), "HOS_MCP_LOCAL_SUPERVISOR": "1",
                  "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"], "HC_TERMINAL_ID": terminal}
         schemas = runpy.run_path(str(ROOT / "docs/bench/opencode-scoped-tools.py"))["managed_schemas"](scope)
         require(set(schemas) == MANAGED and not self.wire.forwarded and not self.wire.errors,
                 "scope was unexpected or a request preceded approval")
-        self.wire.read_receipt = lambda: controller("action-status", self.action_id)
+        self.wire.read_receipt = lambda: self.tool_receipt(controller("action-status", self.action_id))
         self.wire.schemas, self.wire.prompt = schemas, self.prompt
         metrics = self.lane.hos["METRICS"] if self.lane else None
         boundary = metric_boundary(metrics) if metrics is not None else None
@@ -255,20 +296,38 @@ class StrictTrial:
         wait_for(completed, "strict native action did not finish in the bounded window", seconds=self.args.turn_seconds)
         row = controller("action-status", self.action_id)
         expected = {"id": self.action_id, "project": PROJECT, "holder": LOCAL, "generation": generation,
-                    "kind": "cancel", "state": "applied", "target": target, "payload_sha256": digest, "reference": reference}
+                    "kind": self.kind, "state": "applied", "target": target, "payload_sha256": digest}
         require(all(row[key] == value for key, value in expected.items()), "durable action receipt differs")
+        exported = self.tool_receipt(row)
+        if self.kind == "send":
+            turn = exported["delivery"]["turn"]
+            require(row["reference"] == f"{reference}:turn:{turn}", "the durable send targeted a different native worker")
+            delivered = root / "worker-delivery.jsonl"
+            wait_for(lambda: delivered.exists() and delivered.read_bytes().endswith(b"\n"),
+                     "native send submission did not reach the disposable worker")
+            observed = [json.loads(line) for line in delivered.read_bytes().splitlines()]
+            require(observed == [{"input": self.params["text"], "from": f"{parent['address']} {parent['name']}", "pid": initial["pid"]}],
+                    "the disposable worker did not receive exactly one approved marker from the supervisor")
         final = native("get", address, "--json")
-        require(final["address"] == address and final["state"] == "finished" and final["reason"] == "killed"
+        if self.kind == "send":
+            require(final["state"] == "live" and all(final[key] == initial[key] for key in ("pid", "template", "argv"))
+                    and final["turn"] == turn, "the approved send did not preserve the exact native worker and turn")
+            effect = {"native_worker_deliveries": 1, "native_delivery_turn": turn, "approved_text_sha256": payload["message_sha256"]}
+        else:
+            require(row["reference"] == reference and final["state"] == "finished" and final["reason"] == "killed",
+                    "the approved cancellation did not kill the exact native worker")
+            effect = {"native_target_exit": final["reason"]}
+        require(final["address"] == address
                 and final["labels"] == labels and final["cwd"] == initial["cwd"]
                 and native("server", "status", "--json")["core"]["id"] == core
                 and {item["address"] for item in native("ls", "--all", "--json")["terminals"]} == {terminal, address},
-                "the disposable worker cancellation or terminal inventory differs")
+                "the disposable worker scope or terminal inventory differs")
         _, export = native_export(self.args.opencode, self.checkout, env)
-        verify_export(export, self, row)
+        verify_export(export, self, exported)
         db_path = Path(env["HOS_SUPERVISOR_STATE_DIR"]) / "supervisor.db"
         with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
             actions = db.execute("SELECT id, kind, state FROM supervisor_actions WHERE project=? ORDER BY kind", (PROJECT,)).fetchall()
-        require(actions == [(self.action_id, "cancel", "applied"), (self.spawn_id, "spawn", "applied")]
+        require(actions == [(self.action_id, self.kind, "applied"), (self.spawn_id, "spawn", "applied")]
                 and controller("action-status") is None and controller("inbox") == [], "unexpected additional durable action or report")
         controller("check", *pin)
         for checkout in (self.checkout, worker):
@@ -284,7 +343,7 @@ class StrictTrial:
                     "the CPU endpoint did not receive the exact forwarded bytes")
         closed = {name: {**schema, "additionalProperties": False} for name, schema in schemas.items()}
         return {"strict_tools": sorted(schemas), "closed_schema_sha256": sha(json_bytes(closed)), "wire_requests": self.wire.forwarded,
-                "action_receipt": row, "action_count": 1, "native_target_exit": final["reason"],
+                "action_receipt": row, "action_count": 1, "terminal_receipt_visible": True, **effect,
                 "other_native_or_durable_effects": 0}
 
 
@@ -299,7 +358,7 @@ def verify_export(snapshot, trial, receipt):
         require(row["agent"] == "hos-local-supervisor" and row["model"]["providerID"] == "hos-gpu"
                 and row["model"]["id"] == "worker", "unexpected model or agent in private export")
     tool, = [part for part in call["content"] if part["type"] == "tool"]
-    require(call["rawFinish"] == "tool_calls" and tool["name"] == TOOL and tool["state"]["status"] == "completed"
+    require(call["rawFinish"] == "tool_calls" and tool["name"] == trial.tool and tool["state"]["status"] == "completed"
             and tool["state"]["input"] == trial.params and contains_json_object(tool["state"]["content"], receipt)
             and all(part["type"] in {"reasoning", "tool"} for part in call["content"]), "native export lacks exact scoped result")
     require(answer["rawFinish"] == "stop" and all(part["type"] in {"reasoning", "text"} for part in answer["content"])
@@ -320,7 +379,7 @@ class ScriptedGateway(StaticGateway):
             delta, finish = {"content": trial.answer}, "stop"
         else:
             delta = {"tool_calls": [{"index": 0, "id": "call_hos_strict", "type": "function",
-                                     "function": {"name": TOOL, "arguments": json.dumps(trial.params)}}]}
+                                     "function": {"name": trial.tool, "arguments": json.dumps(trial.params)}}]}
             finish = "tool_calls"
         data = scripted_stream(payload["model"], delta, finish)
         self.send_response(200)
@@ -384,6 +443,7 @@ def main():
     parser.add_argument("--relay", nargs=3, help=argparse.SUPPRESS)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--cpu", action="store_true", help="private scripted provider with real native HOS and OpenCode")
+    parser.add_argument("--action", choices=("cancel", "send"), default="cancel", help="one approved disposable-worker action")
     parser.add_argument("--approved-managed-window", action="store_true")
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--profile-sha256")
@@ -410,9 +470,12 @@ def main():
         if args.cpu:
             args.scoped = True
             operation = StrictTrial(args, wire)
-            proof = probe(args, operation.verify, evidence_key="strict", before_activation=operation.prepare,
-                          gateway_handler=ScriptedGateway, expect_model_turn=True)
-            require(proof["verified"] and "strict" in proof, "private strict activation did not pass")
+            from unittest.mock import patch
+            with patch.object(activation, "SCRIPTS", SCRIPTS):
+                proof = probe(args, operation.verify, evidence_key="strict", before_activation=operation.prepare,
+                              gateway_handler=ScriptedGateway, expect_model_turn=True)
+            require(proof["verified"] and "strict" in proof,
+                    f"private strict activation did not pass: {proof.get('terminal_screen_excerpt', '')}")
             print(json.dumps({"provider": "scripted_cpu", **proof}, indent=2))
         else:
             lane = InstalledLane(args.profile, args.profile_sha256)

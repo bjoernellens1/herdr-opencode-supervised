@@ -73,7 +73,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   from: roadmap
 - [~] Qualify Q8 visual tasks and enable vision by default after acceptance {#q8-vision-accept}
   by: cloud-vision
-  tech: MTP and DFlash2 each passed ten controlled 256K one-slot requests and all 14 facts across a six-turn native image and text session. The sessions took 28.11 and 25.24 s with 60.13 and 57.95 GiB minimum available RAM respectively. OpenCode's unconstrained MTP attempt missed the exact JSON contract. With JSON mode, it passed the first pair and reached the generation limit on the next image turn. The 512K two-slot MTP vision preview refused to start with 107.0 GiB available, a 98.0 GiB profile estimate and the 16.0 GiB floor. Harness repeatability, concurrency and larger-profile qualification remain open.
+  tech: MTP and DFlash2 each passed ten controlled 256K one-slot requests and all 14 facts across a six-turn native image and text session. The sessions took 28.11 and 25.24 s with 60.13 and 57.95 GiB minimum available RAM respectively. JSON-constrained OpenCode passed the first MTP image/text pair, then hit the generation limit. A 1,024-token reasoning-budget diagnostic completed the screenshot turn but missed its active-count fact. The 512K two-slot MTP vision preview refused to start with 107.0 GiB available, a 98.0 GiB profile estimate and the 16.0 GiB floor. Harness accuracy, concurrency and larger-profile qualification remain open.
   from: roadmap
 - [~] Promote Q8 as preferred GPU model after acceptance, retaining Q4 rollback {#q8-promote}
   by: codex
@@ -123,7 +123,9 @@ Do offline work in parallel with deployment/model download. Existing 512K Q4 MTP
 needs: [deploy]
 links: [q8, watchdog]
 files: [scripts/hos, scripts/hos-gateway, tests/**, docs/RESOURCES.md]
-- [ ] Validate Q4 supervisor + worker baseline on hardened shared path {#sharing-baseline}
+- [~] Validate Q4 supervisor + worker baseline on hardened shared path {#sharing-baseline}
+  by: codex
+  tech: The guarded Q4 gateway probe verifies the installed profile, native GPU invocation, two serialized client requests and normal unload. CPU fixtures cover wrong-profile and reservation refusal. The live gateway check and two native OpenCode roles have separate acceptance evidence.
 - [x] Close aggregate admission/registration races and validate malformed/missing status as unknown {#sharing-races}
   by: cloud-sharing
   tech: The integrated CPU tests cover serialized reservations, shared-registration cleanup, strict gateway counters and reservation ownership. Live shared-lane lifecycle remains a separate gate.

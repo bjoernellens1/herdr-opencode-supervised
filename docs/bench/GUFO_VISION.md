@@ -71,4 +71,7 @@ turns. MTP took 28.11 s and reached 60.13 GiB minimum available RAM. DFlash2
 took 25.24 s and reached 57.95 GiB. Each arm ran once with a 16 GiB floor.
 OpenCode on MTP initially failed the exact JSON check. With the Gufo JSON
 constraint enabled, it passed the first two turns and hit the 2,048-token
-generation limit on the screenshot turn. The live harness gate remains open.
+generation limit on the screenshot turn. A private follow-up held the completion
+limit at 2,048 and added a 1,024-token reasoning cap. Gufo recorded exactly
+three requests ending in `stop`. The first pair scored 5/5, and the screenshot
+scored 3/4, missing the active-count fact. The live harness gate remains open.

@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Qualify two synthetic clients on a cold managed one-slot Q4/MTP gateway."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+import uuid
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CONTEXT = 131072
+MODEL = "hos-qwen4"
+Q4_SHARD = "qwen4-35b-a3b-ud-q4_k_xl-00001-of-00002.gguf"
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def request(port, path, *, payload=None, timeout=4):
+    deadline = time.monotonic() + timeout
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)) as conn:
+        body = json.dumps(payload).encode() if payload is not None else None
+        headers = {"Content-Type": "application/json"} if body else {}
+        conn.request("POST" if body else "GET", path, body=body, headers=headers)
+        sock = conn.sock
+        response = conn.getresponse()
+        require(response.status == 200, f"{path} returned HTTP {response.status}")
+        data = bytearray()
+        while not response.isclosed():
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, f"{path} exceeded the request deadline")
+            if sock is not None:
+                sock.settimeout(remaining)
+            chunk = response.read1(min(8192, 64 * 1024 + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+            require(len(data) <= 64 * 1024, f"{path} returned an oversized response")
+        require(not response.length, f"{path} returned an incomplete response")
+        return bytes(data)
+
+
+def marker_request(port, marker):
+    lane_name = marker.split("-")[2]
+    filler = "".join(f"{lane_name} archive record {ind}: meadow folded canvas slate.\n" for ind in range(1200))
+    probe = {"model": MODEL, "max_tokens": 32, "reasoning_effort": "none", "temperature": 0, "cache_prompt": False,
+             "cache_persist": False, "stream": False, "messages": [{"role": "user", "content":
+                 f"Remember verification marker {marker}.\n{filler}\nReturn the verification marker alone."}]}
+    started = time.monotonic()
+    answer = json.loads(request(port, "/v1/chat/completions", payload=probe, timeout=120))
+    choices = answer["choices"]
+    visible = choices[0]["message"].get("content")
+    used = answer["usage"]["prompt_tokens"]
+    require(len(choices) == 1 and choices[0]["finish_reason"] == "stop" and isinstance(visible, str)
+            and visible.strip() == marker and type(used) is int and used > 1000,
+            "a client did not receive its exact distinct marker after meaningful prefill")
+    return {"marker": marker, "prompt_tokens": used, "seconds": round(time.monotonic() - started, 3)}
+
+
+def checked_status(raw):
+    row = json.loads(raw)
+    require(isinstance(row, dict) and row.get("backend") == "gpu" and type(row.get("held")) is bool
+            and type(row.get("active")) is int and row["active"] >= 0
+            and type(row.get("passthrough_active")) is int and row["passthrough_active"] == 0,
+            "cannot prove managed gateway ownership or exclusive benchmark traffic")
+    return row
+
+
+def measure_pair(sample, submit, nonce):
+    baseline = sample()
+    require((baseline["active"], baseline["pending"], baseline["processing"]) == (0, 0, 0),
+            "shared positive probe requires an idle managed model")
+    min_memory = baseline["memory"]
+    overlapping_queue = False
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = {side: pool.submit(submit, f"HOS-Q4-{side}-{nonce}") for side in ("OWNER", "WORKER")}
+        while not all(job.done() for job in future.values()):
+            observed = sample()
+            require(observed["active"] <= 2 and observed["pending"] <= 1 and observed["processing"] <= 1,
+                    "unanticipated gateway or native traffic during the managed probe")
+            overlapping_queue |= observed["active"] == 2 and observed["processing"] == 1 and observed["pending"] == 1
+            min_memory = min(min_memory, observed["memory"])
+            time.sleep(0.1)
+        results = {side.lower(): job.result() for side, job in future.items()}
+    for _ in range(20):
+        final = sample()
+        min_memory = min(min_memory, final["memory"])
+        if (final["active"], final["pending"], final["processing"]) == (0, 0, 0):
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("requests or native queue did not drain")
+    require(overlapping_queue, "did not observe two gateway requests with one native processing and one queued")
+    return {"results": results, "shared_queue_observed": True, "minimum_available_gib": round(min_memory, 3)}
+
+
+def release(sample, gpu_epoch, assert_off, gateway_epoch, initial_gateway, owned_invocation, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        require(gateway_epoch() == initial_gateway, "managed gateway instance changed before cleanup")
+        try:
+            row = sample()
+        except (OSError, http.client.HTTPException):
+            # The normal stop path can hold the gateway lock while unloading the service.
+            time.sleep(0.5)
+            continue
+        state = gpu_epoch()
+        if owned_invocation is None and row["held"] and state[0] == "active":
+            owned_invocation = state[1]
+        require(state[0] != "unknown" and (state[1] is None or state[1] == owned_invocation),
+                "managed GPU invocation became unidentifiable or changed before cleanup")
+        if not row["held"] and row["active"] == 0 and state[0] in {"inactive", "failed"}:
+            assert_off()
+            require(state[0] == "inactive", "GPU lease released but Gufo finished in failed state")
+            return
+        time.sleep(0.5)
+    raise RuntimeError("could not verify normal GPU idle unload before the cleanup deadline")
+
+
+def environment(assignments):
+    variables = {}
+    for assignment in assignments:
+        key, sep, value = assignment.partition("=")
+        if sep:
+            require(key not in variables, "ambiguous managed process environment")
+            variables[key] = value
+    return variables
+
+
+def process_environment(pid):
+    return environment(os.fsdecode(value) for value in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"))
+
+
+def profile_contract(requested, gateway_env, gateway_unit, gpu_unit, manager_env):
+    home = Path(gateway_env.get("HOME") or "")
+    require(home.is_absolute(), "installed HOS gateway has no absolute HOME")
+    default = home / ".config/hos/host.env"
+    override = gateway_env.get("HOS_HOST_ENV") or None
+    chosen = Path(override) if override else default
+    require(chosen.is_absolute() and "Environment" in gpu_unit
+            and all(key in gpu_unit and not gpu_unit[key]
+                    for key in ("EnvironmentFiles", "PassEnvironment", "UnsetEnvironment")),
+            "GPU unit has an unverified profile or environment overlay")
+    gpu_env = environment(shlex.split(gpu_unit["Environment"]))
+    require(gpu_env.get("HOME", str(home)) == str(home) and manager_env.get("HOME", str(home)) == str(home)
+            and (gpu_env.get("HOS_HOST_ENV") or None) == override
+            and (manager_env.get("HOS_HOST_ENV") or None) in (None, override),
+            "gateway, GPU unit and user manager do not agree on the HOS profile and HOME")
+    if override is None:
+        require(gateway_unit.get("EnvironmentFiles") == f"{default} (ignore_errors=yes)",
+                "standard gateway must load exactly HOME/.config/hos/host.env as its optional EnvironmentFile")
+    profile = chosen.resolve(strict=True)
+    require(profile.is_file() and (requested is None or requested.resolve(strict=True) == profile),
+            "requested profile differs from the installed managed profile")
+    return profile, home, override
+
+
+def verify_gpu_process(gpu, invocation, process_env, argv, home, override, relative):
+    require(gpu.get("ActiveState") == "active" and gpu.get("InvocationID") == invocation,
+            "the managed GPU invocation changed before verification")
+    require(process_env.get("HOME") == str(home) and (process_env.get("HOS_HOST_ENV") or None) == override,
+            "the running GPU process has a different default HOME or profile")
+    expected = {"--speculative": "mtp", "--context": str(CONTEXT), "--sessions": "1",
+                "--served-model-name": MODEL, "--model": f"/models/{relative}"}
+    require("--dflash-model" not in argv and all(
+        [arg for option, arg in zip(argv, argv[1:]) if option == flag] == [value]
+        for flag, value in expected.items()), "the running GPU process arguments differ from the frozen Q4 profile")
+
+
+def live_probe(requested):
+    hos = runpy.run_path(str(ROOT / "scripts/hos"))
+    gateway_port = hos["GATEWAY_PORTS"]["gpu"]
+    gpu_epoch = hos["gufo_service_epoch"]
+
+    def unit_fields(name, *keys):
+        details = hos["ctl"]("show", name, *(f"--property={key}" for key in keys)).stdout
+        return dict(line.split("=", 1) for line in details.splitlines() if "=" in line)
+
+    def gateway_epoch():
+        unit = unit_fields("hos-gateway.service", "ActiveState", "InvocationID", "MainPID")
+        pid = int(unit.get("MainPID") or 0)
+        epoch = unit.get("InvocationID", "")
+        require(unit.get("ActiveState") == "active" and pid > 0 and re.fullmatch(r"[a-f0-9]{32}", epoch)
+                and epoch != "0" * 32, "the installed HOS gateway must already be running")
+        return epoch, pid
+
+    def status():
+        return checked_status(request(gateway_port, "/hos/status"))
+
+    initial_gateway = gateway_epoch()
+    gateway_env = process_environment(initial_gateway[1])
+
+    def selected_profile():
+        return profile_contract(
+            requested, gateway_env, unit_fields("hos-gateway.service", "EnvironmentFiles"),
+            unit_fields("hos-gpu.service", "Environment", "EnvironmentFiles", "PassEnvironment", "UnsetEnvironment"),
+            environment(hos["ctl"]("show-environment").stdout.splitlines()),
+        )
+
+    profile, home, override = selected_profile()
+    runtime = Path(gateway_env.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    require(home == hos["HOME"] and runtime.is_absolute() and runtime.resolve() == hos["STATE"].parent.resolve(),
+            "gateway and probe must share the same HOS home and runtime lease directory")
+    config_hash = hashlib.sha256(profile.read_bytes()).hexdigest()
+    os.environ["HOS_HOST_ENV"] = str(profile)
+    os.environ.pop("HOS_WARM_TTL", None)
+    env = hos["host_env"]()
+    relative = Path(env.get("GUFO_MODEL_REL") or "")
+    require((hos["gpu_quantization"](env), hos["gpu_context"](env), hos["gpu_sessions"](env),
+             hos["gpu_speculative"](env), hos["gpu_vision"](env)) == ("q4", CONTEXT, 1, "mtp", False)
+            and relative.name.lower() == Q4_SHARD and not relative.is_absolute() and ".." not in relative.parts,
+            "profile must be pinned Qwen4 UD-Q4_K_XL 128K one-slot MTP text")
+    floor = hos["mem_floor_gib"](env)
+    ttl = float(env.get("HOS_WARM_TTL") or gateway_env.get("HOS_WARM_TTL") or 120)
+    require(5 <= ttl <= 180, "expected a managed gateway warm TTL between 5 and 180 seconds")
+
+    with ExitStack() as owner_slot:
+        hos["acquire"](owner_slot, ["agent-gpu"])
+        cold = status()
+        require(not cold["held"] and cold["active"] == 0 and gpu_epoch()[0] in {"inactive", "failed"}
+                and hos["lease_status"]("gpu") == "free" and not hos["preempt_requested"]("gpu")
+                and not hos["shared_active"]("gpu"), "GPU lane is not cold, free and unreserved")
+        hos["assert_off"]("gpu")
+        require(gateway_epoch() == initial_gateway and selected_profile() == (profile, home, override)
+                and hashlib.sha256(profile.read_bytes()).hexdigest() == config_hash,
+                "gateway or profile changed before demand-start")
+        nonce = uuid.uuid4().hex[:8].upper()
+        name = f"q4-sharing-probe-{nonce.lower()}"
+        invocation = None
+        try:
+            request(gateway_port, "/ready", timeout=315)
+            state, invocation = gpu_epoch()
+            require(state == "active" and invocation is not None and status()["held"]
+                    and hos["lease_status"]("gpu") == "held", "could not attribute the demand-start to the managed gateway")
+            gpu = unit_fields("hos-gpu.service", "ActiveState", "InvocationID", "MainPID")
+            pid = int(gpu.get("MainPID") or 0)
+            require(pid > 0 and gpu.get("ActiveState") == "active" and gpu.get("InvocationID") == invocation,
+                    "the managed GPU invocation changed before verification")
+            argv = os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes()).rstrip("\0").split("\0")
+            verify_gpu_process(gpu, invocation, process_environment(pid), argv, home, override, relative)
+            require(gpu_epoch() == ("active", invocation), "the managed GPU invocation changed after verification")
+            code, raw = hos["gufo_probe"]("/props")
+            props = hos["telemetry_json"](raw)
+            identity = hos["gufo_model_info"](raw)
+            require(code == 200 and identity == {"model": MODEL, "context_per_slot_tokens": CONTEXT,
+                                                 "configured_slots": 1, "vision": False}
+                    and props.get("model_path") == f"/models/{relative}" and "0.41.0" in str(props.get("build_info", "")),
+                    "the ready Gufo service differs from the frozen Q4 profile")
+
+            def sample():
+                require(gateway_epoch() == initial_gateway and gpu_epoch() == ("active", invocation)
+                        and not hos["preempt_requested"]("gpu") and hos["lease_status"]("gpu") == "held",
+                        "managed gateway or GPU invocation or lease changed during the trial")
+                observed = status()
+                mem = hos["mem_available_gib"]()
+                m_code, metrics = hos["gufo_probe"]("/metrics")
+                s_code, slots = hos["gufo_probe"]("/slots")
+                pending = hos["gufo_metric_totals"](metrics)["queued_requests"]
+                slot = hos["gufo_slot_totals"](slots)
+                require(observed["held"] and mem >= floor and (m_code, s_code) == (200, 200)
+                        and slot["slots"] == 1 and type(pending) is int, "managed sampler lost ownership, memory or slot proof")
+                return {"active": observed["active"], "pending": pending, "processing": slot["processing_slots"],
+                        "memory": mem}
+
+            with ExitStack() as worker:
+                attached = hos["shared_attach"]("gpu", SimpleNamespace(name=name), "worker")
+                worker.callback(hos["shared_unregister"], attached)
+                require(attached == name and hos["shared_names"]("gpu") == [name], "expected exactly one probe registration")
+                result = measure_pair(sample, lambda marker: marker_request(gateway_port, marker), nonce)
+            require(not hos["shared_active"]("gpu"), "shared worker registration remains after the probe")
+        finally:
+            # Release the registration before waiting. The gateway owns the model and unloads through its normal TTL.
+            def assert_released():
+                hos["assert_off"]("gpu")
+                require(hos["lease_status"]("gpu") == "free", "GPU lease did not release")
+
+            release(status, gpu_epoch, assert_released, gateway_epoch, initial_gateway, invocation, ttl + 55)
+    require(hashlib.sha256(profile.read_bytes()).hexdigest() == config_hash, "profile changed during the trial")
+    return {**result, "gpu_invocation": invocation, "gateway_invocation": initial_gateway[0],
+            "profile_source": "explicit" if override else "installed-default", "profile_sha256": config_hash,
+            "memory_floor_gib": floor, "gpu_released": True, "passed": True}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--approved-managed-window", action="store_true", help="confirm a dedicated live HOS benchmark window")
+    parser.add_argument("--profile", type=Path, help="optionally assert the absolute profile path selected by both units")
+    args = parser.parse_args()
+    if not args.approved_managed_window or (args.profile is not None and not args.profile.is_absolute()):
+        parser.error("requires an approved managed window and an absolute --profile when supplied")
+
+    def interrupt(_signal, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGHUP, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        report = live_probe(args.profile)
+    except KeyboardInterrupt:
+        print("managed Q4 probe interrupted", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, RuntimeError, TypeError, AttributeError, IndexError, KeyError,
+            subprocess.SubprocessError, http.client.HTTPException) as error:
+        print(f"managed Q4 probe: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

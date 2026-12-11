@@ -231,6 +231,14 @@ Both pinned native CLIs passed the private `--adapter` lifecycle fixture.
 It verified empty hook output, an exact private receipt, and an unchanged
 approved checkpoint with a scripted loopback provider.
 
+Codex 0.177.1 also discovered per-launch SessionStart and SessionEnd hooks
+supplied as config overrides in a private loopback run. It listed both under
+the session-flags source with untrusted status, completed the scripted
+provider turn, and skipped both hooks. Existing private user settings and
+hooks stayed byte-identical. An enrolled Codex launch needs native review
+of the exact hook definitions before using those hooks.
+[Codex hook review and trust](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks)
+
 ### Capture metadata from a registered Claude Code session
 
 Use the same trusted registration fields with `source: claude` and include

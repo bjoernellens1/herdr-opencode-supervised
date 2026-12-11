@@ -68,3 +68,34 @@ Only 22,110 tokens remained for the reserve control, so the fixture refused to s
 it against a 32,768-token reserve. The count used the same request bytes as each submitted
 completion. Use parity for this pinned Gufo build in qualification and explicit admission
 previews. Gateway admission policy and saturation behavior remain separate checks.
+
+## Two-slot high-occupancy pilot
+
+Run the pilot from the existing exclusive HOS experiment after the managed
+text-only Q8/MTP profile is ready with 524,288 tokens per slot and two slots.
+Disable fixed and dynamic RAM checkpoints and SSD checkpoints in that candidate
+profile. The operator's existing experiment owns service cleanup. From its
+reserved command, run
+
+```bash
+invocation=$(systemctl --user show hos-gpu.service --property=InvocationID --value)
+timeout --signal=TERM --kill-after=10s 1150s python3 docs/bench/gufo-native-queue.py \
+  --high-occupancy --invocation "$invocation"
+```
+
+The probe renders and counts two different prompts using Gufo's native count
+route. It submits exactly one pair together, with 390,000–435,000 rendered
+tokens per request and up to 900 seconds for generation. A counted prompt
+must match the decoder's terminal usage. Both completions must report zero
+cache reuse and return their own exact markers. A pass also needs a native
+sample with two processing slots, at least 16 GiB available RAM or the higher
+configured floor throughout sampling, and zero active and pending requests
+afterward. The sampler reports available active and processed prompt totals
+during overlap. A failed runtime or memory sample aborts both probe clients.
+[Gufo 0.41.0 server](https://gufo.blog/docs/0.41.0/server)
+
+On 2026-12-11, the managed admission check refused the staged pilot. The host
+reported 96.0 GiB available with no shared HOS reservations. The candidate
+requires a 90 GiB footprint plus a 16 GiB floor. No GPU service was started.
+The focused CPU tests passed the scripted transport and refusal cases. Actual
+near-limit overlap remains unmeasured.

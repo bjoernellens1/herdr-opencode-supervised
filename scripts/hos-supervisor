@@ -508,11 +508,11 @@ def cmd_signal(args):
     ):
         raise Usage("--expect-unmanaged requires Codex exhaustion or matched recovery without an owner pin")
     if expected_pin != (None, None) and (
-        args.source != "codex" or expected_pin[0] is None or activation_provider(expected_pin[0]) != "codex"
+        args.source not in ("codex", "claude") or expected_pin[0] is None or activation_provider(expected_pin[0]) != args.source
         or expected_pin[1] is None or not 1 <= expected_pin[1] < 2**63
         or (args.kind != "quota_exhausted" and expected is None)
     ):
-        raise Usage("quota ownership pins require a Codex holder, a positive generation and exhaustion or matched recovery")
+        raise Usage("quota ownership pins require a matching cloud holder, positive generation and exhaustion or matched recovery")
     pin = UNMANAGED_QUOTA_PIN if args.expect_unmanaged else expected_pin
     pinned = pin != (None, None)
     detail = args.detail if args.detail is not None else "{}"
@@ -570,8 +570,8 @@ def cmd_signal(args):
             ).fetchone()
             display_key = f"{dedupe}#e{epoch}" if epoch else dedupe
             if pinned:
-                # The holder's identical windows can legitimately recur after an ownership transfer.
-                natural_key = "\x00" + json.dumps(["codex-owner", *pin, dedupe], separators=(",", ":"))
+                # The holder's identical observations can recur after an ownership transfer.
+                natural_key = "\x00" + json.dumps([f"{args.source}-owner", *pin, dedupe], separators=(",", ":"))
                 storage_key = "\x00" + json.dumps([recovery_id, natural_key], separators=(",", ":"))
             else:
                 storage_key = display_key
@@ -1513,18 +1513,24 @@ def require_handback_checkpoint(db, args, local_holder):
 
 def require_handback_recovery(db, activation, signal_id, now):
     row = db.execute(
-        "SELECT s.id, s.kind, s.ts, e.id AS exhausted_id, e.ts AS exhausted_at "
+        "SELECT s.id, s.kind, s.ts, e.id AS exhausted_id, e.ts AS exhausted_at, "
+        "original.holder AS original_holder, original.generation AS original_generation, "
+        "observed.holder AS observed_holder, observed.generation AS observed_generation "
         "FROM signals s LEFT JOIN quota_recoveries r ON r.signal_id=s.id "
         "LEFT JOIN signals e ON e.id=r.exhausted_id AND e.project=s.project AND e.source=s.source "
         "AND e.kind='quota_exhausted' "
+        "LEFT JOIN quota_owner_pins original ON original.signal_id=? "
+        "LEFT JOIN quota_owner_pins observed ON observed.signal_id=e.id "
         "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) ORDER BY s.ts DESC, s.id DESC LIMIT 1",
-        (activation["project"], activation["source"], *QUOTA_KINDS),
+        (activation["signal_id"], activation["project"], activation["source"], *QUOTA_KINDS),
     ).fetchone()
     if (row is None or row["id"] != signal_id or row["kind"] != "quota_recovered"
             or type(row["ts"]) not in (int, float) or type(row["exhausted_at"]) not in (int, float)
             or not 0 <= now - row["ts"] < DEFAULT_QUOTA_MAX_AGE or row["ts"] < activation["updated"]
             or row["exhausted_id"] is None or not activation["signal_id"] <= row["exhausted_id"] < row["id"]
-            or not row["exhausted_at"] <= row["ts"]):
+            or not row["exhausted_at"] <= row["ts"]
+            or (row["original_holder"] is not None and (row["observed_holder"], row["observed_generation"]) !=
+                (row["original_holder"], row["original_generation"]))):
         raise Conflict("original cloud source has no matching fresh recovery linked to its exhaustion")
 
 

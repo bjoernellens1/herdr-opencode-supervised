@@ -11,6 +11,7 @@ SUP = SCRIPTS / "hos-supervisor"
 HOOK = SCRIPTS / "hos-quota-hook"
 CLAUDE_STOP = {"hook_event_name": "Stop", "session_id": "s1", "stop_hook_active": False,
                "last_assistant_message": "Finished."}
+CLAUDE_LIMIT = {"hook_event_name": "StopFailure", "session_id": "s1", "error": "rate_limit"}
 
 _ld = importlib.machinery.SourceFileLoader("hos_sup_quota", str(SUP))
 _spec = importlib.util.spec_from_loader("hos_sup_quota", _ld)
@@ -482,6 +483,81 @@ class SignalLogCLI(QuotaBase):
         self.hook("claude", json.dumps(CLAUDE_STOP))
         self.assertEqual(self.quota_status("claude")["status"], "ok")
         self.assertNotIn("Finished.", self.signal_rows()[-1]["detail"])
+
+    def test_pinned_claude_hook_never_rebinds_to_a_replacement_owner(self):
+        self.env["HOS_SUPERVISOR_PROJECT"] = "claude-pinned-quota"
+        self.sup("init", "--holder", "claude:old")
+        overlay = json.loads((SCRIPTS.parent / "claude" / "quota-hooks.json").read_text())["hooks"]
+        for event in ("StopFailure", "Stop"):
+            self.assertEqual(overlay[event][0]["hooks"][0]["command"], "hos-quota-hook claude --pinned")
+        for overrides in ({}, {"HOS_SUPERVISOR_ID": "claude:old"}, {"HOS_SUPERVISOR_GEN": "1"},
+                          {"HOS_SUPERVISOR_ID": "codex:other", "HOS_SUPERVISOR_GEN": "1"}):
+            with self.subTest(overrides=overrides):
+                self.hook("claude", json.dumps(CLAUDE_LIMIT), "--pinned", env={**self.env, **overrides},
+                          stderr="cannot establish project owner pin")
+        self.assertEqual(self.signal_rows(), [])
+        original = dict(self.env, HOS_SUPERVISOR_ID="claude:old", HOS_SUPERVISOR_GEN="1")
+        self.sup("transfer", "--to", "claude:new")
+        self.hook("claude", json.dumps(CLAUDE_LIMIT), "--pinned", env=original)
+        self.assertEqual(self.signal_rows(), [])
+        replacement = dict(self.env, HOS_SUPERVISOR_ID="claude:new", HOS_SUPERVISOR_GEN="2")
+        for _ in range(2):
+            self.hook("claude", json.dumps(CLAUDE_LIMIT), "--pinned", env=replacement)
+        self.hook("claude", json.dumps(CLAUDE_STOP), "--pinned", env=original)
+        self.hook("claude", json.dumps(CLAUDE_STOP))
+        latest = self.quota_status("claude", "--include-signal")
+        self.assertEqual(latest["owner_pin"], {"holder": "claude:new", "generation": 2})
+        self.assertEqual(latest["status"], "exhausted")
+        self.assertEqual(len(self.signal_rows()), 1)
+
+    def pinned_claude_takeover(self):
+        self.env.update(HOS_SUPERVISOR_PROJECT="claude-handback", HOS_SUPERVISOR_AUTO_FAILOVER="1")
+        self.sup("init", "--holder", "claude:original")
+        pin = dict(self.env, HOS_SUPERVISOR_ID="claude:original", HOS_SUPERVISOR_GEN="1")
+        self.hook("claude", json.dumps(CLAUDE_LIMIT), "--pinned", env=pin)
+        exhausted = self.quota_status("claude")["signal_id"]
+        attempt = self.sup_json("activation-reserve", "--source", "claude", "--cloud-holder", "claude:original",
+                                "--local-holder", "local-supervisor", "--generation", "1", "--signal-id", str(exhausted),
+                                "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')["attempt"]
+        receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        self.assertEqual(self.sup_json("activation-finalize", "--receipt",
+                                       json.dumps(dict(receipt, outcome="ready", terminal="fixture-local")))["state"], "active")
+        checkpoint = {"repository": "team/hos", "revision": "a" * 40, "plan": {"path": "PLAN.md", "sha256": "a" * 64},
+                      "tasks": [], "assignments": [], "pending_decisions": [], "evidence": []}
+        save = subprocess.run([sys.executable, str(SUP), "handover-save", "--holder", "local-supervisor",
+                               "--generation", "2", "--expect-sequence", "0"], env=self.env,
+                              input=json.dumps(checkpoint), text=True, capture_output=True, timeout=5)
+        self.assertEqual(save.returncode, 0, save.stderr)
+        stage = ("handback-stage", "--attempt", attempt["id"], "--holder", "local-supervisor", "--generation", "2",
+                 "--checkpoint-sequence", "1", "--pending", "preserve", "--approve", "--recovery-signal")
+        return pin, exhausted, stage
+
+    def test_original_pinned_claude_session_can_recover_during_local_takeover(self):
+        pin, exhausted, stage = self.pinned_claude_takeover()
+        for wrong in (dict(pin, HOS_SUPERVISOR_ID="claude:different-account"), dict(pin, HOS_SUPERVISOR_GEN="2")):
+            self.hook("claude", json.dumps(CLAUDE_STOP), "--pinned", env=wrong)
+        self.hook("claude", json.dumps(dict(CLAUDE_STOP, session_id="unrelated")), "--pinned", env=pin)
+        self.hook("claude", json.dumps(dict(CLAUDE_LIMIT, session_id="late")), "--pinned", env=pin)
+        self.assertEqual([row["id"] for row in self.signal_rows()], [exhausted])
+        for _ in range(2):
+            self.hook("claude", json.dumps(CLAUDE_STOP), "--pinned", env=pin)
+        _, recovered = self.signal_rows()
+        self.assertEqual(recovered["dedupe_key"], f"ok|{exhausted}")
+        owner = self.sup_json(*stage, str(recovered["id"]))["owner"]
+        self.assertEqual((owner["holder"], owner["generation"], owner["pending_holder"]),
+                         ("local-supervisor", 2, "claude:original"))
+
+    def test_pinned_activation_refuses_handback_from_later_unpinned_claude_episode(self):
+        _, exhausted, stage = self.pinned_claude_takeover()
+        self.hook("claude", json.dumps(dict(CLAUDE_LIMIT, session_id="legacy")))
+        self.hook("claude", json.dumps(dict(CLAUDE_STOP, session_id="legacy")))
+        original, unrelated, recovery = self.signal_rows()
+        self.assertEqual(original["id"], exhausted)
+        self.assertEqual(recovery["dedupe_key"], f"ok|{unrelated['id']}")
+        refused = self.sup(*stage, str(recovery["id"]), expect=4)
+        self.assertIn("no matching fresh recovery", refused.stderr)
+        owner = self.sup_json("owner")
+        self.assertEqual((owner["holder"], owner["generation"], owner["state"]), ("local-supervisor", 2, "active"))
 
     def test_codex_sparse_stale_or_other_bucket_does_not_clear_exhaustion(self):
         full = {"limitId": "codex", "primary": {"usedPercent": 20, "resetsAt": 10, "windowDurationMins": 60},

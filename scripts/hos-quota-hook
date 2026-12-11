@@ -88,7 +88,7 @@ def event_id(value):
     return value if isinstance(value, str) and EVENT_ID.fullmatch(value) else None
 
 
-def handle_claude(payload):
+def handle_claude(payload, *, pin=None):
     event = payload.get("hook_event_name")
     session = event_id(payload.get("session_id"))
     if session is None:
@@ -97,14 +97,15 @@ def handle_claude(payload):
         error = payload.get("error")
         if isinstance(error, str) and error in CLAUDE_ERRORS:
             kind = "quota_exhausted" if error in {"rate_limit", "billing_error"} else "api_error"
-            signal("claude", kind, f"{session}|{error}", {"error": error, "session_id": session})
+            signal("claude", kind, f"{session}|{error}", {"error": error, "session_id": session},
+                   pin=pin if kind == "quota_exhausted" else None)
     elif event == "Stop":
         message = payload.get("last_assistant_message")
         if payload.get("stop_hook_active") is not False or not isinstance(message, str) or not message.strip():
             return
-        expected, detail = exhaustion("claude")
+        expected, detail = exhaustion("claude", pin)
         if expected is not None and detail.get("session_id") == session:
-            signal("claude", "quota_recovered", f"ok|{expected}", {"session_id": session}, expected)
+            signal("claude", "quota_recovered", f"ok|{expected}", {"session_id": session}, expected, pin)
 
 
 def number(value):
@@ -342,6 +343,14 @@ def watch_codex_connection(process, pin=None):
                         buffer.extend(part)
 
 
+def owner_pin(source, holder, generation):
+    if (event_id(holder) is None or holder.partition(":")[0] != source or holder.endswith(":")
+            or not isinstance(generation, str) or re.fullmatch(r"[1-9][0-9]{0,18}", generation) is None
+            or int(generation) >= 2**63):
+        raise ValueError(f"invalid {source} owner pin")
+    return {"holder": holder, "generation": int(generation)}
+
+
 def watch_owner_pin():
     holder = os.environ.get("HOS_SUPERVISOR_ID")
     generation = os.environ.get("HOS_SUPERVISOR_GEN")
@@ -355,11 +364,7 @@ def watch_owner_pin():
         if not isinstance(owner, dict) or owner.get("state") != "active":
             raise ValueError("project ownership is changing")
         holder, generation = owner.get("holder"), str(owner.get("generation"))
-    if (event_id(holder) is None or holder.partition(":")[0] != "codex" or holder.endswith(":")
-            or not isinstance(generation, str) or re.fullmatch(r"[1-9][0-9]{0,18}", generation) is None
-            or int(generation) >= 2**63):
-        raise ValueError("invalid Codex owner pin")
-    return {"holder": holder, "generation": int(generation)}
+    return owner_pin("codex", holder, generation)
 
 
 def watch_codex():
@@ -406,10 +411,18 @@ def main(argv):
                         line = sys.stdin.readline(MAX_INPUT + 1)
                     continue
                 handle_json(line, handle_codex)
-        elif args in (["claude"], ["codex"]):
+        elif args in (["claude"], ["claude", "--pinned"], ["codex"]):
+            handler = handle_claude if args[0] == "claude" else handle_codex
+            if args == ["claude", "--pinned"]:
+                try:
+                    pin = owner_pin("claude", os.environ.get("HOS_SUPERVISOR_ID"), os.environ.get("HOS_SUPERVISOR_GEN"))
+                except ValueError:
+                    diagnostic("claude", "hook", "cannot establish project owner pin")
+                    return 0
+                handler = lambda payload: handle_claude(payload, pin=pin)
             raw = sys.stdin.read(MAX_INPUT + 1)
             if len(raw) <= MAX_INPUT:
-                handle_json(raw, handle_claude if args[0] == "claude" else handle_codex)
+                handle_json(raw, handler)
     except (OSError, UnicodeError):
         pass
     return 0

@@ -69,12 +69,21 @@ from an epoch suffix. Recovery CAS still checks the current unexpired exhaustion
 
 ### Claude Code hooks
 
-Start a supervisor session with the bundled opt-in settings overlay. Use the same logical project
-key as the supervisor store and expose the installed `hos-quota-hook` on the session's PATH.
+Start a supervisor session with the bundled opt-in settings overlay. Use the
+project's active Claude holder and generation at launch. Select the corresponding
+Claude account before starting the session and expose `hos-quota-hook` on PATH.
 
 ```sh
-HOS_SUPERVISOR_PROJECT=project-name claude --settings /absolute/path/to/claude/quota-hooks.json
+HOS_SUPERVISOR_PROJECT=project-name HOS_SUPERVISOR_ID=claude:owner HOS_SUPERVISOR_GEN=1 \
+  claude --settings /absolute/path/to/claude/quota-hooks.json
 ```
+
+The overlay passes `--pinned` for both hooks. A missing, incomplete or invalid
+pin produces a short diagnostic and no quota write. The session keeps its
+original holder and generation through takeover. The ledger refuses new
+exhaustion from a retired holder and allows the original observer to recover
+only the matching current episode. This ties evidence to the HOS holder
+selected at launch. Account authentication remains the Claude client's responsibility.
 
 The overlay observes the native [Claude Code hook events](https://code.claude.com/docs/en/hooks).
 `StopFailure` records quota exhaustion for the documented rate-limit and billing errors, and
@@ -156,6 +165,10 @@ latest current quota signal for the same project and source. It performs the che
 transaction. A stale attempt returns `{"stale":true}` and leaves the journal untouched. Operator
 signals and the default `quota-status` output remain available. Use `quota-status --include-signal`
 when the current record's evidence is needed.
+
+For an activation started from pinned evidence, managed handback also checks
+that the exhausted signal linked to the recovery carries the original
+activation's holder and generation pin.
 
 One-shot and stream adapters produce no stdout and exit zero. A failed store operation emits a
 short stderr diagnostic with the operation and exit status or timeout. Each store call has a

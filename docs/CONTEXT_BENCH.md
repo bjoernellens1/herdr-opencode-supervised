@@ -147,3 +147,24 @@ the sustained run. A label failure identifies a checkpoint representation loss.
 If labels survive but the answer differs, the field diagnostics show which
 values the model rendered. A pass qualifies this explicit-order variant.
 The offline native fixture proves the gates with scripted responses.
+
+On 2026-12-11, installed OpenCode 2.5.1 completed the reserved
+`--ordered-checkpoint` run on one Q8/MTP 512K slot. Both automatic
+compactions finished without provider or CLI errors. Both stored checkpoints
+and recall inputs retained the exact labels and facts, and both final answers
+matched.
+
+The first cycle met all its gates at 442,685 input tokens. The second
+compaction received 333,134 input tokens and did not contain the exact
+approval-update message. It missed both the occupancy and source gates. The
+first cycle also emitted one post-compaction continuation that reached the
+16,384-token output limit and took 134.33 seconds. This measured time gives
+a specific target for shortening the next diagnostic while preserving the
+compaction and recall budgets.
+
+The reservation and cleanup took 12 minutes 59.61 seconds. Minimum sampled
+RAM availability was 36.45 GiB against a 16 GiB floor. The original host
+profile digest matched, the private drop-in and container were removed, both
+managed units unloaded and all six checked leases were free. The exact recall
+improvement applies to this labeled fixture. The full sustained 512K
+qualification remains open.

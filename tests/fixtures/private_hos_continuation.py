@@ -131,9 +131,10 @@ class ContinuationGateway(StaticGateway):
 
 class Trial:
     def __init__(self, *, marker=None, turn_seconds=10, provider_name="private_scripted_sse", context=None,
-                 optional_memory=False):
+                 optional_memory=False, verify_checkout_revision=False):
         self.marker, self.turn_seconds, self.provider_name, self.context = marker, turn_seconds, provider_name, context
         self.optional_memory = optional_memory
+        self.verify_checkout_revision = verify_checkout_revision
 
     def setup(self, root, checkout, env, gateway, controller):
         self.gateway, self.checkout = gateway, checkout
@@ -198,6 +199,33 @@ class Trial:
             with Path(env["HOS_HOST_ENV"]).open("a") as host:
                 host.write(f"HOS_GPU_CONTEXT={self.context}\nGUFO_SPECULATIVE=mtp\n")
 
+    def verify_unrelated_head(self, env, pinned, call, controller, expected):
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(self.checkout), "-c", "user.name=HOS fixture",
+                 "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", *args],
+                env=env, text=True, timeout=8,
+            ).strip()
+
+        approved = self.checkpoint["revision"]
+        tree = git("rev-parse", "HEAD^{tree}")
+        unrelated = git("commit-tree", tree, "-m", "Unapproved private root commit")
+        fail_unless(unrelated != approved and git("rev-list", "--parents", "-n", "1", unrelated) == unrelated,
+                    "fixture did not create an unrelated commit with the same tree")
+        git("update-ref", "--no-deref", "HEAD", unrelated, approved)
+        try:
+            fail_unless(git("rev-parse", "HEAD^{tree}") == tree
+                        and controller("handover-context", "--artifact-root", str(self.checkout)) == expected,
+                        "moving HEAD changed the checkpoint or its byte-verification results")
+            failure = rpc(pinned, call)[0]
+            fail_unless(failure["isError"] and "could not be verified in the activated checkout" in
+                        failure["content"][0]["text"] and self.gateway.marker not in json.dumps(failure),
+                        "an unrelated HEAD could disclose the approved checkpoint")
+        finally:
+            git("update-ref", "--no-deref", "HEAD", approved, unrelated)
+        fail_unless(body(rpc(pinned, call)[0]) == expected,
+                    "restoring the approved HEAD did not restore the exact verified read")
+
     def continue_once(self, _root, _worker, env, native, controller, attempt):
         provider, terminal = self.gateway, attempt["terminal"]
         expected = controller("handover-context", "--artifact-root", str(self.checkout))
@@ -229,6 +257,8 @@ class Trial:
                         "a conflicting artifact could disclose the approved checkpoint")
         finally:
             artifact.write_bytes(approved)
+        if self.verify_checkout_revision:
+            self.verify_unrelated_head(env, pinned, call, controller, expected)
         fail_unless(not provider.posts, "gateway saw a model request before readiness and verified scope")
         ready = native("get", terminal, "--json")
         fail_unless(marker_ready(ready) and ready["status"]["state"] == "idle", "local terminal is not ready for first input")
@@ -254,6 +284,8 @@ class Trial:
                   "provider": self.provider_name, "approved_checkpoint_received_via_mcp": True}
         if self.optional_memory:
             result["optional_memory"] = self.memory_verification
+        if self.verify_checkout_revision:
+            result["unrelated_head_fenced_and_approved_head_restored"] = True
         return result
 
 
@@ -309,7 +341,7 @@ def main():
                                "--tmpfs", "/run/user", "--", sys.executable, str(Path(__file__).resolve()),
                                "--hc", args.hc, "--opencode", args.opencode,
                                "--outside-netns", os.readlink("/proc/self/ns/net")], timeout=60).returncode
-    trial = Trial(optional_memory=True)
+    trial = Trial(optional_memory=True, verify_checkout_revision=True)
     result = probe(args, trial.continue_once, evidence_key="continuation", before_activation=trial.setup,
                    gateway_handler=ContinuationGateway, expect_model_turn=True)
     print(json.dumps(result, indent=2))

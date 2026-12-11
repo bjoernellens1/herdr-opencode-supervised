@@ -333,7 +333,9 @@ private gateway received zero inference requests.
 
 Use the approved checkpoint to carry active assignments, native session IDs and pending decisions
 back to the cloud. The local holder saves it at its current generation with `handover-save`.
-Review the saved sequence through `handover-context` before staging. Inspect the original cloud
+Set `HOS_HANDOVER_ARTIFACT_ROOT` to the approved plan and evidence root for checkpoint verification.
+Use the same root in the resumed supervisor's MCP environment. Review the saved sequence through
+`handover-context` before staging. Inspect the original cloud
 source with `quota-status --include-signal`. Its latest quota signal must be a fresh recovery
 recorded through `--expect-exhausted` after the local activation. This binds recovery to the
 original project's cloud quota feed and a specific exhausted observation.

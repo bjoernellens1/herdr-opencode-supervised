@@ -69,6 +69,7 @@ GPU_QUANTIZATIONS = ("q4", "q8")
 GPU_THINK_MODES = ("auto", "on", "off")
 GPU_SPECULATIVE_MODES = ("mtp", "off", "dflash2")
 GPU_MAX_SESSIONS = 8
+GPU_MAX_PENDING = 16  # HOS caps explicit queue depth at the Gufo 0.41 native default.
 GPU_STEPS = {"implementer": 200, "tester": 160, "reviewer": 160, "explorer": 100,
              "triage": 80, "documenter": 80, "light-editor": 60, LOCAL_SUPERVISOR_ROLE: 300}
 # Role-specific GPU reasoning defaults: (effort, output_tokens)
@@ -412,6 +413,14 @@ def gpu_sessions(env):
         raise ValueError(f"HOS_GPU_SESSIONS must be 1..{GPU_MAX_SESSIONS}")
     return int(raw)
 
+def gpu_max_pending(env):
+    raw = env.get("HOS_GPU_MAX_PENDING")
+    if raw is None:
+        return None
+    if not re.fullmatch(r"[0-9]{1,2}", raw) or not 1 <= int(raw) <= GPU_MAX_PENDING:
+        raise ValueError(f"HOS_GPU_MAX_PENDING must be 1..{GPU_MAX_PENDING} when set")
+    return int(raw)
+
 def gpu_think(env):
     """Server thinking mode (gufo --think). auto retains the per-request role reasoning_effort."""
     raw = env.get("HOS_GPU_THINK") or "auto"
@@ -753,6 +762,7 @@ def local_opencode_config(backend, role, model, gateway=False, env=None, effort_
     gpu_cache_disk_gib(settings)
     gpu_quantization(settings)
     gpu_sessions(settings)
+    gpu_max_pending(settings)
     gpu_think(settings)
     gpu_stall_timeout_ms(settings)
     gpu_speculative(settings)
@@ -836,6 +846,7 @@ def gpu_profile(args=None):
     preview_reasoning_budget(overlay, reasoning, getattr(args, "reasoning_budget_tokens", None),
                              getattr(args, "completion_reserve_tokens", None))
     print(json.dumps({"context": context, "quantization": gpu_quantization(env), "sessions": gpu_sessions(env),
+                      "max_pending": gpu_max_pending(env),
                       "think": gpu_think(env), "speculative": gpu_speculative(env),
                       "stall_timeout_ms": gpu_stall_timeout_ms(env),
                       "vision": gpu_vision(env),
@@ -2892,7 +2903,7 @@ def main():
     subs.add_parser("status")
     w = subs.add_parser("worktree")
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
-    gp = subs.add_parser("gpu-profile", help="Show effective GPU context, steps, cache and memory admission")
+    gp = subs.add_parser("gpu-profile", help="Show GPU context, queue limit, steps, cache and memory admission")
     gp.add_argument("--role", choices=(*ROLES, LOCAL_SUPERVISOR_ROLE), default="implementer")
     gp.add_argument("--reasoning-budget-tokens", type=int, help="preview a finite Gufo reasoning budget for qualification")
     gp.add_argument("--completion-reserve-tokens", type=int,

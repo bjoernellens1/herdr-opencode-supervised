@@ -58,6 +58,16 @@ configured native queue limit and never has more than two clients in flight.
 If the original finishes before cancellation is observed, the trial is
 inconclusive. [Gufo 0.41.0 slot and queue telemetry](https://gufo.blog/docs/0.41.0/server#metrics)
 
+For overflow qualification, select a private managed profile with
+`HOS_GPU_MAX_PENDING=1` in both units. Pass its exact absolute path to the
+benchmark. It verifies the native launch flag before requiring HTTP 429 on
+a third request while the original task and existing waiter stay in place.
+
+```bash
+python3 -B docs/bench/gufo-managed-q4-sharing.py --approved-managed-window \
+  --profile /absolute/path/to/private-profile.env --cancel-pending --verify-overflow
+```
+
 ## Installed Q4 evidence
 
 On 2026-12-11, the installed default Q4/MTP 128K one-slot profile passed.

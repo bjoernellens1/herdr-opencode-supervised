@@ -34,6 +34,14 @@ class ScriptedQueue(BaseHTTPRequestHandler):
         state = self.server.state
         with state.lock:
             state.receipts.append(role)
+            if role == "OVERFLOW":
+                assert state.active == 2 and state.pending == 1 and state.task_id == 17
+                body = b'{"error":{"message":"queue full"}}'
+                self.send_response(429)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             state.active += 1
             if role == "HOLDER":
                 state.task_id = 17
@@ -110,8 +118,8 @@ class ManagedQ4SharingProbeTest(unittest.TestCase):
             probe.measure_pair(snapshot, lambda marker: {"marker": marker}, "SYNTHETIC")
 
     def test_pending_cancel_requires_reset_and_the_same_active_native_task(self):
-        for swap_task in (False, True):
-            with self.subTest(swap_task=swap_task), running_server(ScriptedQueue) as server:
+        for swap_task, verify_overflow in ((False, False), (True, False), (False, True)):
+            with self.subTest(swap_task=swap_task, verify_overflow=verify_overflow), running_server(ScriptedQueue) as server:
                 state = server.state = SimpleNamespace(lock=threading.Lock(), release_holder=threading.Event(),
                                                        holder_done=threading.Event(),
                                                        active=0, pending=0, task_id=None, receipts=[], reset=False,
@@ -123,7 +131,8 @@ class ManagedQ4SharingProbeTest(unittest.TestCase):
                                 "task_id": state.task_id}
 
                 def exercise():
-                    return probe.measure_pending_cancel(sample, server.server_port, "SYNTHETIC", transition_timeout=0.8)
+                    return probe.measure_pending_cancel(sample, server.server_port, "SYNTHETIC", transition_timeout=0.8,
+                                                        verify_overflow=verify_overflow)
 
                 if swap_task:
                     with self.assertRaisesRegex(RuntimeError, "active native task changed"):
@@ -134,7 +143,9 @@ class ManagedQ4SharingProbeTest(unittest.TestCase):
                     cancel = result["native_pending_cancellation"]
                     self.assertEqual((cancel["task_id"], cancel["pending_before"], cancel["pending_after"]), (17, 1, 0))
                     self.assertTrue(cancel["holder_processing"])
-                    self.assertEqual(state.receipts, ["HOLDER", "WAITER", "REPLACEMENT"])
+                    expected = ["HOLDER", "WAITER"] + (["OVERFLOW"] if verify_overflow else []) + ["REPLACEMENT"]
+                    self.assertEqual(state.receipts, expected)
+                    self.assertEqual(result.get("native_queue_overflow_status"), 429 if verify_overflow else None)
                     self.assertEqual(set(result["results"]), {"holder", "replacement"})
                 self.assertTrue(state.reset, "native fixture did not receive a TCP reset")
 

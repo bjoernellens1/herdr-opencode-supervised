@@ -127,6 +127,26 @@ supervisor verified its artifact at the captured revision and reported it stale
 after the checkpoint advanced. Automatic session registration and live cloud
 handback remain separate checks.
 
+### Capture metadata from a registered Claude Code session
+
+Use the same trusted registration fields with `source: claude` and include
+`log_sha256`, the SHA-256 of the completed native JSONL file. The native rows
+identify the session, working directory and branch. The registered full Git
+revision and transcript digest tie those exact bytes to the approved checkout.
+
+```sh
+scripts/hos-handover-capture --project team-hos --repo /path/to/hos-plan-worktree \
+  --task approved-task-id --artifact-root /path/to/approved-evidence \
+  --claude-project-dir /absolute/path/to/selected-claude-project
+```
+
+The helper opens the exact `<session>.jsonl` file in the registered project
+directory and verifies main-session conversation records. It publishes only
+assistant event markers and provenance. Installed Claude Code 2.1.345 produced
+a native transcript using one scripted loopback response. The supervisor
+verified the artifact at the registered revision and reported it stale after
+the checkpoint advanced.
+
 ### Verify evidence across managed handover
 
 ```sh

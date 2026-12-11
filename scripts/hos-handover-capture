@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export session metadata from an OpenCode or Codex log bound to a HOS plan task."""
+"""Export session metadata from a native transcript bound to a HOS plan task."""
 
 import argparse
 import hashlib
@@ -19,7 +19,7 @@ STORE = runpy.run_path(str(HERE / "hos-supervisor"))
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 READ = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
 NATIVE_LOG_LIMIT = 2 * 1024 * 1024
-CODEX_SESSION = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+NATIVE_UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 
 
 def read_at(directory, name, limit, verify_first=None):
@@ -78,6 +78,16 @@ def codex_log(root, path, session, worktree, revision):
             directory = child
         return read_at(directory, parts[-1], NATIVE_LOG_LIMIT,
                        lambda first: codex_header(first, session, worktree, revision))
+    finally:
+        os.close(directory)
+
+
+def claude_log(project_dir, path, session):
+    if project_dir is None or not project_dir.is_absolute() or path != project_dir / f"{session}.jsonl":
+        raise ValueError("Claude transcript requires the exact recorded file in its explicit absolute project directory")
+    directory = os.open(project_dir, DIRECTORY)
+    try:
+        return read_at(directory, path.name, NATIVE_LOG_LIMIT)
     finally:
         os.close(directory)
 
@@ -158,6 +168,29 @@ def codex_metadata(raw, worktree):
     return count
 
 
+def claude_metadata(raw, session, worktree):
+    if not raw.endswith(b"\n"):
+        raise ValueError("Claude transcript does not end at a complete record boundary")
+    cwd = str(worktree)
+    scoped_rows = count = 0
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        row = STORE["handover_json"](line)
+        if not isinstance(row, dict) or not isinstance(row.get("type"), str):
+            raise ValueError("Claude transcript contains a malformed native event")
+        if ("sessionId" in row and row["sessionId"] != session) or ("cwd" in row and row["cwd"] != cwd):
+            raise ValueError("Claude transcript contains an event from a different session or worktree")
+        if row["type"] in ("user", "assistant"):
+            if row.get("sessionId") != session or row.get("cwd") != cwd or row.get("isSidechain", False) is not False:
+                raise ValueError("Claude conversation event is outside the recorded main session or worktree")
+            scoped_rows += 1
+            count += row["type"] == "assistant"
+    if not scoped_rows:
+        raise ValueError("Claude transcript has no bound conversation event")
+    return count
+
+
 def export(args):
     STORE["handover_scope"](args.project)
     task = args.task
@@ -187,33 +220,46 @@ def export(args):
     if identity != PLAN["repository_identity"](worktree):
         raise ValueError("assignment worktree belongs to another Git project")
     source = record.get("source", "opencode")
-    if source not in ("opencode", "codex"):
+    if source not in ("opencode", "codex", "claude"):
         raise ValueError("assignment transcript source is unsupported")
     session = record.get("session")
-    pattern = CODEX_SESSION if source == "codex" else PLAN["SESSION_ID"]
+    pattern = PLAN["SESSION_ID"] if source == "opencode" else NATIVE_UUID
     if not isinstance(session, str) or not pattern.fullmatch(session):
-        raise ValueError(f"assignment has no recorded {'Codex' if source == 'codex' else 'OpenCode'} session")
+        display_source = {"codex": "Codex", "claude": "Claude", "opencode": "OpenCode"}[source]
+        raise ValueError(f"assignment has no recorded {display_source} session")
     path = record.get("log")
     if not isinstance(path, str):
         raise ValueError("assignment has no recorded native log")
     binding = {"project": args.project, "task": task, "assignment": name}
-    if source == "codex":
+    if source in ("codex", "claude"):
         revision = record.get("revision")
         if stored_project != args.project or record.get("task") != task:
-            raise ValueError("Codex assignment must record the exact logical project and plan task")
+            raise ValueError("native assignment must record the exact logical project and plan task")
         if not STORE["handover_match"](revision, STORE["HANDOVER_REVISION"]) or git_revision(worktree) != revision:
-            raise ValueError("Codex assignment revision does not match its current worktree")
+            raise ValueError("native assignment revision does not match its current worktree")
+    if source == "codex":
         raw = codex_log(args.codex_sessions_root, Path(path), session, worktree, revision)
         count = codex_metadata(raw, worktree)
-        if git_revision(worktree) != revision:
-            raise ValueError("Codex worktree revision changed during capture")
         header = {"type": "session_meta", "payload": {"id": session}, "revision": revision, **binding}
         marker = {"type": "response_item", "payload": {"type": "message", "role": "assistant"}}
+    elif source == "claude":
+        # Native Claude rows carry a branch name. The trusted registration binds the exact bytes and Git SHA.
+        registered_digest = record.get("log_sha256")
+        if not STORE["handover_match"](registered_digest, STORE["HANDOVER_DIGEST"]):
+            raise ValueError("Claude assignment must record the SHA-256 of its native transcript")
+        raw = claude_log(args.claude_project_dir, Path(path), session)
+        if hashlib.sha256(raw).hexdigest() != registered_digest:
+            raise ValueError("Claude transcript does not match the registered SHA-256")
+        count = claude_metadata(raw, session, worktree)
+        header = {"type": "session", "sessionId": session, "revision": revision, **binding}
+        marker = {"type": "assistant", "sessionId": session}
     else:
         raw = native_log(state, name, Path(path))
         count = matching_metadata(raw, session)["assistant_events"]
         header = {"type": "session", "sessionID": session, **binding}
         marker = {"type": "text", "sessionID": session}
+    if source in ("codex", "claude") and git_revision(worktree) != revision:
+        raise ValueError("native assignment worktree revision changed during capture")
     if record_bytes != assignment_record(state, name) or plan != PLAN["read_bounded"](plan_path, 256 * 1024):
         raise ValueError("plan or assignment changed during capture")
 
@@ -242,6 +288,7 @@ def main(argv=None):
     parser.add_argument("--artifact-root", required=True, type=Path, help="existing handover evidence directory")
     parser.add_argument("--hos-state", type=Path, default=Path.home() / ".local/state/hos")
     parser.add_argument("--codex-sessions-root", type=Path, help="explicit absolute root of the recorded Codex rollout")
+    parser.add_argument("--claude-project-dir", type=Path, help="explicit absolute directory of the recorded Claude transcript")
     args = parser.parse_args(argv)
     try:
         result = export(args)

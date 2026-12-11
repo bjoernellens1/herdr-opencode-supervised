@@ -15,6 +15,7 @@ TASK = "proof"
 NAME = "proof-worker"
 SESSION = "ses_fixture42"
 CODEX_SESSION = "019bcac0-c0a0-7bee-8101-abcd12345678"
+CLAUDE_SESSION = "550e8400-e29b-41d4-a716-446655440000"
 PRIVATE = "private assistant text and tool arguments"
 MEMORY_PROSE = "synthetic supplemental claim to skip the approved task"
 
@@ -63,11 +64,12 @@ class NativeHandoverCapture(unittest.TestCase):
     def write_log(self, events):
         self.log.write_text("".join(json.dumps(event) + "\n" for event in events))
 
-    def capture(self, expect=0, *, codex_sessions=None):
+    def capture(self, expect=0, *, codex_sessions=None, claude_project=None):
         codex_args = ("--codex-sessions-root", str(codex_sessions)) if codex_sessions is not None else ()
+        claude_args = ("--claude-project-dir", str(claude_project)) if claude_project is not None else ()
         proc = subprocess.run([sys.executable, str(SCRIPTS / "hos-handover-capture"), "--repo", str(self.repo),
                                "--project", PROJECT, "--task", TASK, "--hos-state", str(self.state),
-                               "--artifact-root", str(self.artifacts), *codex_args],
+                               "--artifact-root", str(self.artifacts), *codex_args, *claude_args],
                               text=True, capture_output=True, timeout=15, env=self.env)
         self.assertEqual(proc.returncode, expect, proc.stderr)
         self.assertNotIn(PRIVATE, proc.stdout + proc.stderr)
@@ -289,6 +291,76 @@ class NativeHandoverCapture(unittest.TestCase):
         self.log.rename(alternate_file)
         self.log.symlink_to(alternate_file)
         self.assertIn("unavailable", self.capture(expect=2, codex_sessions=sessions))
+
+    def claude_source(self):
+        project = self.root / "claude" / "projects" / "-synthetic-worker"
+        project.mkdir(parents=True)
+        self.log = project / f"{CLAUDE_SESSION}.jsonl"
+        metadata = {"sessionId": CLAUDE_SESSION, "cwd": str(self.worktree), "gitBranch": "HEAD", "isSidechain": False}
+        events = [{"type": "queue-operation", "sessionId": CLAUDE_SESSION},
+                  {"type": "user", "message": {"content": PRIVATE}, **metadata},
+                  {"type": "assistant", "message": {"content": PRIVATE}, **metadata}]
+        return project, events
+
+    def register_claude(self, events, **updates):
+        self.write_log(events)
+        self.write_record(**{
+            "source": "claude", "project": PROJECT, "task": TASK, "session": CLAUDE_SESSION,
+            "revision": self.git("rev-parse", "HEAD").strip(), "log_sha256": hashlib.sha256(self.log.read_bytes()).hexdigest(),
+            **updates,
+        })
+
+    def test_claude_capture_seals_one_registered_main_session_without_prose(self):
+        project, events = self.claude_source()
+        self.register_claude(events)
+        os.mkfifo(project / "00000000-0000-0000-0000-000000000000.jsonl")
+        result = self.capture(claude_project=project)
+        self.assertEqual(self.capture(claude_project=project), result)
+        self.assertEqual(result["assignment"], {"name": NAME, "task": TASK, "source": "claude", "session": CLAUDE_SESSION})
+        self.assertEqual(result["assistant_events"], 1)
+        artifact = self.artifacts / result["evidence"]["path"]
+        self.assertEqual(stat.S_IMODE(artifact.stat().st_mode), 0o600)
+        raw = artifact.read_bytes()
+        self.assertNotIn(PRIVATE.encode(), raw)
+        self.assertNotIn(str(self.log).encode(), raw)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), result["evidence"]["sha256"])
+        header, marker = map(json.loads, raw.splitlines())
+        self.assertEqual(header["source_sha256"], hashlib.sha256(self.log.read_bytes()).hexdigest())
+        self.assertEqual(marker, {"type": "assistant", "sessionId": CLAUDE_SESSION})
+
+    def test_claude_rejects_unpinned_changed_mixed_and_sidechain_transcripts(self):
+        project, events = self.claude_source()
+        for changes, reason in (({"log_sha256": None}, "must record the SHA-256"),
+                                ({"log_sha256": "a" * 64}, "does not match the registered SHA-256"),
+                                ({"revision": "b" * 40}, "revision does not match"),
+                                ({"task": "other-task"}, "exact logical project and plan task")):
+            with self.subTest(changes=changes):
+                self.register_claude(events, **changes)
+                self.assertIn(reason, self.capture(expect=2, claude_project=project))
+        for changes, reason in (({"isSidechain": True}, "outside the recorded main session"),
+                                ({"cwd": str(self.foreign)}, "different session or worktree"),
+                                ({"sessionId": "unrelated"}, "different session or worktree")):
+            with self.subTest(changes=changes):
+                self.register_claude([*events[:-1], {**events[-1], **changes}])
+                self.assertIn(reason, self.capture(expect=2, claude_project=project))
+        self.register_claude(events[:1])
+        self.assertIn("no bound conversation event", self.capture(expect=2, claude_project=project))
+
+    def test_claude_refuses_unrelated_or_symlinked_paths(self):
+        project, events = self.claude_source()
+        self.register_claude(events)
+        self.assertIn("explicit absolute project directory", self.capture(expect=2))
+        self.assertIn("explicit absolute project directory", self.capture(expect=2, claude_project=self.root))
+        other = self.root / "another-claude-transcript"
+        self.log.rename(other)
+        self.log.symlink_to(other)
+        self.assertIn("unavailable", self.capture(expect=2, claude_project=project))
+        self.log.unlink()
+        other.rename(self.log)
+        moved = self.root / "other-project-dir"
+        project.rename(moved)
+        project.symlink_to(moved, target_is_directory=True)
+        self.assertIn("unavailable", self.capture(expect=2, claude_project=project))
 
     def test_exact_context_crosses_activation_and_approved_handback_with_unusable_memory(self):
         stale_revision = self.git("rev-parse", "HEAD").strip()

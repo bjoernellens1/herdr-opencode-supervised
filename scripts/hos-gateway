@@ -10,7 +10,9 @@ import http.client
 import importlib.machinery
 import importlib.util
 import json
+import math
 import os
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
@@ -250,9 +252,218 @@ def record_metric(hos, backend, seconds, status, usage, request=None, source="ag
     except OSError:
         pass
 
+WATCHDOG_ENV = {
+    "HOS_GATEWAY_WATCHDOG_FIRST_OUTPUT": "first_output",
+    "HOS_GATEWAY_WATCHDOG_IDLE_OUTPUT": "idle_output",
+    "HOS_GATEWAY_WATCHDOG_TOTAL": "total",
+}
+GENERATION_ROUTES = {"/v1/chat/completions", "/v1/completions", "/v1/responses",
+                     "/v1/messages", "/completion"}
+RESPONSES_DELTAS = {"response.output_text.delta", "response.reasoning_text.delta",
+                    "response.reasoning_summary_text.delta", "response.function_call_arguments.delta"}
+
+def watchdog_deadlines(env):
+    """Read opt-in GPU request deadlines in seconds."""
+    config = {}
+    for name, key in WATCHDOG_ENV.items():
+        raw = (env.get(name) or "").strip()
+        if raw:
+            try:
+                value = float(raw)
+            except ValueError:
+                value = 0
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a positive finite number of seconds")
+            config[key] = value
+    return config
+
+def _delta_progress(delta):
+    """Nonempty text / reasoning / tool-argument content inside one chat-completions delta."""
+    for key in ("content", "reasoning_content", "reasoning", "text"):
+        value = delta.get(key)
+        if isinstance(value, str) and value != "":
+            return True
+    calls = delta.get("tool_calls")
+    if not isinstance(calls, list):
+        return False
+    for call in calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        arguments = function.get("arguments") if isinstance(function, dict) else None
+        if isinstance(arguments, str) and arguments != "":
+            return True
+    return False
+
+def sse_frame_progress(frame):
+    """True only when a parsed SSE frame carries meaningful generation progress: nonempty text,
+    reasoning or tool-call arguments. Role-only deltas, usage/timing frames, error frames,
+    [DONE] sentinels and malformed payloads are not progress."""
+    if not isinstance(frame, dict) or frame.get("error") is not None:
+        return False
+    choices = frame.get("choices")
+    for choice in choices if isinstance(choices, list) else ():
+        if isinstance(choice, dict) and isinstance(choice.get("text"), str) and choice["text"]:
+            return True
+        delta = choice.get("delta") if isinstance(choice, dict) else None
+        if isinstance(delta, dict) and _delta_progress(delta):
+            return True
+    kind = frame.get("type")
+    if kind == "content_block_delta":  # Anthropic-style streaming
+        delta = frame.get("delta")
+        if isinstance(delta, dict):
+            kind = delta.get("type")
+            if kind == "input_json_delta":
+                value = delta.get("partial_json")
+            elif kind in ("text_delta", "thinking_delta"):
+                value = delta.get("text", delta.get("thinking"))
+            else:
+                value = None
+            return isinstance(value, str) and value != ""
+    value = frame.get("delta")
+    return isinstance(kind, str) and kind in RESPONSES_DELTAS and isinstance(value, str) and value != ""
+
+class SSEProgress:
+    """Bounded incremental scan of an SSE byte stream for meaningful progress.
+
+    Frames are only judged on complete lines, so a frame split across chunks (even mid-line)
+    stays buffered until it finishes. A line longer than MAX_LINE is dropped instead of grown,
+    keeping parsing memory bounded regardless of what the upstream sends."""
+
+    MAX_LINE = 1 << 20  # 1 MiB
+
+    def __init__(self):
+        self.pending = bytearray()
+        self.discarding = False
+
+    def feed(self, chunk):
+        progressed = False
+        self.pending += chunk
+        while (newline := self.pending.find(b"\n")) >= 0:
+            line = bytes(self.pending[:newline])
+            del self.pending[:newline + 1]
+            if not self.discarding and len(line) <= self.MAX_LINE:
+                progressed = self._line(line) or progressed
+            self.discarding = False
+        if len(self.pending) > self.MAX_LINE:
+            self.pending.clear()
+            self.discarding = True
+        return progressed
+
+    def _line(self, line):
+        line = line.rstrip(b"\r")
+        if not line or line.startswith(b":"):
+            return False  # event separator or comment keepalive: never counts as progress
+        if not line.startswith(b"data:"):
+            return False  # event:/id:/retry: fields carry no payload
+        payload = line[5:].strip()
+        if not payload or payload == b"[DONE]":
+            return False
+        try:
+            frame = json.loads(payload)
+        except ValueError:
+            return False  # malformed frame: ignored
+        return sse_frame_progress(frame)
+
+class _WatchdogAborted(Exception):
+    """Internal: the request watchdog cut this request's own upstream connection."""
+
+    def __init__(self, phase):
+        super().__init__("watchdog " + phase + " deadline exceeded")
+        self.phase = phase
+
+class RequestWatchdog:
+    """Per-request progress watchdog for one accepted GPU generation POST (owned or passthrough).
+
+    A daemon thread watches this request only: on a breached deadline it records a body-free
+    metric and shuts down this request's own upstream socket so the blocked handler wakes. It
+    never touches the lane lease, restarts the model, replays a request or signals any other
+    connection. Deadlines (seconds, from watchdog_deadlines): first_output bounds prefill and
+    time to the first meaningful output; idle_output bounds the gap between meaningful outputs
+    (comment keepalives never reset it); total bounds the whole request. Non-stream responses
+    are allowed to complete within first_output and total; idle_output does not apply to them."""
+
+    def __init__(self, hos, backend, config, source="agent", clock=time.monotonic, poll=0.05):
+        self.hos, self.backend, self.config = hos, backend, config
+        self.source, self.clock, self.poll = source, clock, poll
+        self.started = clock()
+        self.mutex = threading.Lock()
+        self.done = False
+        self.fired = None       # phase string once a deadline was breached
+        self.sock = None        # this request's upstream socket, attached after connect
+        self.streaming = None   # None until response headers are in
+        self.first_seen = False
+        self.last_progress = self.started
+        self.stop_event = threading.Event()
+
+    def start(self):
+        threading.Thread(target=self._run, name="hos-gateway-watchdog", daemon=True).start()
+
+    def attach(self, sock):
+        with self.mutex:
+            if self.fired is not None:
+                raise _WatchdogAborted(self.fired)
+            self.sock = sock
+
+    def set_streaming(self, streaming):
+        with self.mutex:
+            self.streaming = streaming
+
+    def mark(self):
+        """A meaningful output arrived: first output seen, idle window restarts from now."""
+        with self.mutex:
+            self.first_seen = True
+            self.last_progress = self.clock()
+
+    def stop(self):
+        """Handler-side teardown. Once it returns, the watchdog can never touch the socket
+        again -- call it before closing the connection so a recycled fd is never shut down."""
+        with self.mutex:
+            self.done = True
+            self.sock = None
+            phase = self.fired
+        self.stop_event.set()
+        return phase
+
+    @property
+    def phase(self):
+        with self.mutex:
+            return self.fired
+
+    def _breach(self, now):
+        elapsed = now - self.started
+        total = self.config.get("total")
+        if total is not None and elapsed >= total:
+            return "total"
+        if not self.first_seen:
+            first = self.config.get("first_output")
+            return "first_output" if first is not None and elapsed >= first else None
+        idle = self.config.get("idle_output")
+        if self.streaming and idle is not None and now - self.last_progress >= idle:
+            return "idle_output"
+        return None
+
+    def _run(self):
+        while not self.stop_event.wait(self.poll):
+            with self.mutex:
+                if self.done:
+                    return
+                phase = self._breach(self.clock())
+                if phase is None:
+                    continue
+                self.fired = phase
+                elapsed = self.clock() - self.started
+                if self.sock is not None:
+                    # Shut down only this request's socket, under the same lock stop() uses to
+                    # clear the reference: a finished request can never be hit via a recycled fd.
+                    with contextlib.suppress(OSError):
+                        self.sock.shutdown(socket.SHUT_RDWR)
+            record_metric(self.hos, self.backend, elapsed, 504, {"watchdog_phase": phase},
+                          source=self.source)
+            return
+
 class Handler(BaseHTTPRequestHandler):
     lane = None
     protocol_version = "HTTP/1.1"
+    watchdog_config = None  # opt-in deadline config from watchdog_deadlines(); None = legacy behavior
 
     def log_message(self, *args):
         pass
@@ -330,46 +541,92 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
         conn = None
         headers_sent = False
+        streaming = False
+        watchdog = None
         try:
             started = time.monotonic()
             tail = bytearray()
-            conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=300 if source == "observer" else 3600)
+            timeout = 300 if source == "observer" else 3600
+            route = (target or self.path).partition("?")[0]
+            config = self.watchdog_config
+            if config and self.command == "POST" and lane.backend == "gpu" and route in GENERATION_ROUTES:
+                watchdog = RequestWatchdog(lane.hos, lane.backend, config, source)
+                connect_timeout = min(timeout, config.get("first_output", timeout), config.get("total", timeout))
+                conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=connect_timeout)
+                watchdog.start()
+                conn.connect()
+                watchdog.attach(conn.sock)
+                conn.sock.settimeout(timeout)
+            else:
+                conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=timeout)
             headers = {k: v for k, v in self.headers.items() if k.lower() not in {"host", "connection", "content-length"}}
             conn.request(self.command, target or self.path, body=data, headers=headers)
             res = conn.getresponse()
             headers_sent = True
+            streaming = "text/event-stream" in (res.getheader("Content-Type") or "").lower()
+            if watchdog is not None:
+                watchdog.set_streaming(streaming)
             self.send_response(res.status)
             for key, value in res.getheaders():
                 if key.lower() not in {"transfer-encoding", "connection", "content-length"}:
                     self.send_header(key, value)
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
+            parser = SSEProgress() if watchdog is not None and streaming else None
             while chunk := res.read1(8192):
+                if parser is not None and parser.feed(chunk):
+                    watchdog.mark()
                 tail += chunk
                 del tail[:-262144]
                 self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
                 self.wfile.flush()
+            if watchdog is not None:
+                phase = watchdog.stop()
+                if phase is not None:
+                    raise _WatchdogAborted(phase)
             self.wfile.write(b"0\r\n\r\n")
             conn.close()
             if data:
                 record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status,
                               extract_usage(bytes(tail), strict=(source == "observer")), extract_request(data), source)
-        except OSError:
+        except _WatchdogAborted as exc:
+            self._watchdog_abort(exc.phase, headers_sent, streaming)
+        except (OSError, http.client.HTTPException):
             self.close_connection = True
-            if passthrough and not headers_sent:
+            phase = watchdog.phase if watchdog is not None else None
+            if phase is not None:
+                self._watchdog_abort(phase, headers_sent, streaming)
+            elif passthrough and not headers_sent:
                 # shared mode: the owner's model server died before answering; clean 503, no lease churn
                 return self.reply(503, {"error": {"message": "model server for " + lane.backend +
                                                                " is no longer running"}},
                                   [("Retry-After", "5")])
         finally:
+            if watchdog is not None:
+                watchdog.stop()  # before conn.close(): never shut down a recycled fd
             if conn is not None:
                 conn.close()
             lane.end(passthrough)
 
-def serve(hos, backend, ttl, observer_profile=None):
+    def _watchdog_abort(self, phase, headers_sent, streaming):
+        """A deadline was breached: 504 with a machine-readable phase while the response is still
+        unwritten; otherwise tear the started stream down with an error frame and no final chunk,
+        so clients see a clearly detectable incomplete stream."""
+        payload = {"error": {"message": "hos-gateway watchdog: " + phase + " deadline exceeded",
+                             "type": "watchdog_timeout", "phase": phase}}
+        if not headers_sent:
+            return self.reply(504, payload)
+        self.close_connection = True
+        if streaming:
+            frame = b"data: " + json.dumps(payload).encode() + b"\n\n"
+            with contextlib.suppress(OSError):
+                self.wfile.write(b"%x\r\n" % len(frame) + frame + b"\r\n")
+                self.wfile.flush()
+
+def serve(hos, backend, ttl, observer_profile=None, watchdog_config=None):
     lane = Lane(hos, backend, ttl)
     lane.observer_profile = observer_profile if backend == "npu" else None
-    handler = type("H_" + backend, (Handler,), {"lane": lane})
+    handler = type("H_" + backend, (Handler,), {"lane": lane, "watchdog_config": watchdog_config})
     server = ThreadingHTTPServer(("127.0.0.1", GATEWAY_PORTS[backend]), handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -379,6 +636,7 @@ def main():
     hos = load_hos()
     ttl = float(hos.host_env().get("HOS_WARM_TTL") or os.environ.get("HOS_WARM_TTL") or 120)
     env = hos.host_env()
+    watchdog = watchdog_deadlines({**os.environ, **env})
     profile = None
     if env.get("HOS_CONTEXT_OBSERVER", "0") == "1":
         candidate = env.get("HOS_CONTEXT_OBSERVER_PROFILE", "balanced")
@@ -386,8 +644,10 @@ def main():
             print("hos-gateway: invalid observer profile; observer disabled", file=sys.stderr)
         else:
             profile = candidate
-    lanes = [serve(hos, b, ttl, observer_profile=profile) for b in ("gpu", "npu")]
+    lanes = [serve(hos, b, ttl, observer_profile=profile, watchdog_config=watchdog) for b in ("gpu", "npu")]
     print("hos-gateway: context observer " + (profile or "disabled"), flush=True)
+    print("hos-gateway: gpu watchdog " + (", ".join(f"{name}={value:g}s" for name, value in sorted(watchdog.items()))
+                                          if watchdog else "disabled"), flush=True)
     print(f"hos-gateway: gpu :{GATEWAY_PORTS['gpu']} npu :{GATEWAY_PORTS['npu']} warm ttl {ttl:.0f}s", flush=True)
     try:
         while True:

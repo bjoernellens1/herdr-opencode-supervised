@@ -1,0 +1,128 @@
+import contextlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.machinery
+import importlib.util
+import pathlib
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader('hos_gateway_watchdog_fixture', str(ROOT / 'scripts/hos-gateway'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+gw = importlib.util.module_from_spec(spec)
+loader.exec_module(gw)
+
+class Upstream(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *_):
+        pass
+
+    def send_frame(self, frame):
+        self.wfile.write(b'%x\r\n' % len(frame) + frame + b'\r\n')
+        self.wfile.flush()
+
+    def do_POST(self):
+        mode = self.rfile.read(int(self.headers['content-length'])).decode()
+        with contextlib.suppress(OSError):
+            if mode == 'quiet':
+                time.sleep(.6)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json' if mode == 'nonstream' else 'text/event-stream')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            if mode == 'nonstream':
+                time.sleep(.6)
+            if mode == 'progress':
+                self.send_frame(b'data: {"choices":[{"delta":{"reasoning_content":"r')
+                self.send_frame(b'"}}]}\n\n')
+            if mode in {'keepalive', 'progress', 'total'}:
+                for _ in range(13):
+                    frame = b'data: {"choices":[{"delta":{"content":"w"}}]}\n\n' if mode == 'total' else b': keepalive\n\n'
+                    self.send_frame(frame)
+                    time.sleep(.04)
+            self.wfile.write(b'0\r\n\r\n')
+            self.wfile.flush()
+
+class Lane:
+    backend = 'gpu'
+    def __init__(self, path, port):
+        self.hos = SimpleNamespace(METRICS=path, PORTS={'gpu': port})
+        self.active = 0
+    def begin(self, _):
+        self.active += 1
+        return True
+    def end(self, _):
+        self.active -= 1
+
+def fixture(mode, deadlines, status, expected_phase):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / 'metrics.jsonl'
+        with ThreadingHTTPServer(('127.0.0.1',0), Upstream) as upstream:
+            upstream.daemon_threads = True
+            lane = Lane(path, upstream.server_port)
+            handler = type('Gateway', (gw.Handler,), {'lane':lane, 'watchdog_config':deadlines})
+            with ThreadingHTTPServer(('127.0.0.1',0), handler) as proxy:
+                for server in (proxy, upstream):
+                    threading.Thread(target=server.serve_forever, kwargs={'poll_interval':.02}, daemon=True).start()
+                client=http.client.HTTPConnection('127.0.0.1',proxy.server_port,timeout=2)
+                started=time.monotonic()
+                try:
+                    client.request('POST','/v1/chat/completions',body=mode)
+                    response=client.getresponse()
+                    assert response.status == status
+                    try:
+                        data=response.read()
+                        assert status==504
+                    except http.client.IncompleteRead as exc:
+                        data=exc.partial
+                        assert status==200
+                    if mode != 'nonstream':
+                        assert expected_phase.encode() in data, data
+                    assert time.monotonic() - started < 1
+                    rows = []
+                    for _ in range(100):
+                        rows = path.read_text().splitlines() if path.exists() else []
+                        if lane.active == 0 and rows:
+                            break
+                        time.sleep(.01)
+                    assert lane.active == 0
+                    assert len(rows) == 1 and expected_phase in rows[0], rows
+                finally:
+                    client.close()
+                    proxy.shutdown()
+                    upstream.shutdown()
+
+class WatchdogTests(unittest.TestCase):
+    def test_request_deadlines(self):
+        cases = (
+            ('quiet', {'first_output': .16}, 504, 'first_output'),
+            ('nonstream', {'first_output': .16}, 200, 'first_output'),
+            ('keepalive', {'first_output': .20, 'idle_output': .08}, 200, 'first_output'),
+            ('progress', {'first_output': .25, 'idle_output': .10}, 200, 'idle_output'),
+            ('total', {'first_output': .25, 'idle_output': .15, 'total': .23}, 200, 'total'),
+        )
+        for mode, deadlines, status, phase in cases:
+            with self.subTest(mode=mode):
+                fixture(mode, deadlines, status, phase)
+
+    def test_generation_progress_frames(self):
+        parser = gw.SSEProgress()
+        self.assertFalse(parser.feed(b': keepalive\n\ndata: {"choices":[{"delta":{"role":"assistant"}}]}\n'))
+        self.assertFalse(parser.feed(b'data: {"choices":1}\ndata: {"type":[]}\n'))
+        self.assertFalse(parser.feed(b'data: {"choices":[{"delta":{"tool_calls":7}}]}\n'))
+        self.assertTrue(parser.feed(b'data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{"}}]}}]}\n'))
+        self.assertTrue(parser.feed(b'data: {"type":"response.output_text.delta","delta":"token"}\n'))
+        self.assertFalse(parser.feed(b'data: {"type":"unrecognized","delta":"metadata only"}\n'))
+
+    def test_deadlines_reject_misconfiguration(self):
+        self.assertEqual(gw.watchdog_deadlines({}), {})
+        name = "HOS_GATEWAY_WATCHDOG_FIRST_OUTPUT"
+        for value in ("0", "-1", "nan", "inf", "bad"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, name):
+                gw.watchdog_deadlines({name: value})
+        self.assertEqual(gw.watchdog_deadlines({name: "120"}), {"first_output": 120.0})

@@ -61,8 +61,8 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
   by: codex
   tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
 - [~] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
-  by: q8-benchmark-matrix
-  tech: The local worker is drafting the four-arm matrix. Agent-loop runs and independent scoring follow.
+  by: codex
+  tech: docs/bench/Q8_TASKS.md defines 12 matched tasks. The NPU drafting assignment reached its deadline. Initial API smoke runs are underway and paired agent-loop scoring remains open.
 - [ ] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
   tech: Verify mmproj-BF16.gguf against the pinned model revision and pass its validated path with --mmproj. Keep a text-only comparison arm and include projector memory in admission.
   from: roadmap
@@ -92,9 +92,9 @@ links: [q8, sharing]
 files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, tests/**, docs/bench/**, docs/VALIDATION.md]
 - [ ] Qualify Gufo's native --stall-timeout-ms and device_lost recovery through the existing managed GPU service {#watchdog-native}
   tech: Start with a controlled opt-in 300000 ms candidate, never a proven default. Native detection can terminate the entire model server (exit 75); test with both shared clients and long prefill. Keep restart limits and resource ownership authoritative; no independent always-restart loop.
-- [~] Implement request deadlines and meaningful-progress detection {#watchdog-impl}
+- [x] Implement GPU gateway request deadlines and meaningful-progress detection {#watchdog-impl}
   by: gateway-watchdog
-  tech: Use return_progress where supported to distinguish genuine prefill progress from a stalled stream. Use native request deadlines where useful. Avoid duplicating native GPU-level detection; missing telemetry is unknown.
+  tech: The opt-in request watchdog bounds initial output, stream idle time and total time after backend admission. Loopback fixtures cover silent stalls, keepalive floods, reasoning and tool progress, and JSON response bounds. Qualify native queue/prefill telemetry and managed recovery under the related host gates.
 - [ ] Test long prefill, reasoning/tool streaming, stalls, bounded cancel, shared-user protection and reservation interactions {#watchdog-tests}
 - [ ] Investigate historical Q4 512K stall; isolate cache and speculation; prepare upstream report if reproducible {#watchdog-root}
 - [ ] Validate recoverable native session/assignment failures on host {#watchdog-live}
@@ -125,7 +125,9 @@ needs: [q8, watchdog, sharing]
 files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH.md, docs/bench/**]
 - [x] Preserve previous Q4 128K/512K retrieval, cache and agent-loop evidence {#context-q4}
   tech: docs/CONTEXT_BENCH.md, docs/VALIDATION.md, docs/bench/.
-- [ ] Validate Q8 256K at useful occupancy with one and then two slots {#context-256}
+- [~] Validate Q8 256K at useful occupancy with one and then two slots {#context-256}
+  by: codex
+  tech: Two-slot long-input fixture queued under the existing HOS reservation.
 - [ ] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
 - [ ] Qualify fixed RAM prefix caching and post-restart SSD reuse (P0) {#context-cache}
   tech: Measure cold and warm cache behavior and record Gufo timings.cache_n wherever emitted. Use a private 64 GiB SSD checkpoint budget in the first persistence arm.

@@ -30,7 +30,7 @@ python3 docs/bench/gufo-vision.py --live --invocation ACTUAL_INVOCATION_ID \
 
 Match 256K one-slot MTP and DFlash2 using the same seeds, two image orders, reasoning effort `high`, temperature 1.0, top-p 0.95 and top-k 20. Use `--context 524288 --slots 2` only after admission approves the vision profile. That profile failed admission at the measured host headroom. The text-only profile passed its separate queue test. The runner records status, wall time, reported request token counts, per-fact results and sampled minimum host memory. The wall time includes prefill and generation. Require every fact and control to pass and the sampled HOS memory floor to hold. Record the private runtime and hardware measurements used for any performance decision. [Earlier admission evidence](../VALIDATION.md)
 
-### Sustained 256K session
+### Sustained vision session
 
 `--sustained` runs three consecutive image and text pairs without resetting
 conversation history. It submits a dashboard and plot together, then a
@@ -40,7 +40,9 @@ hop with a dashboard status from an earlier pair. Across six turns the checks
 require 14 exact facts, with strict JSON keys and types. The first failing turn
 ends the run. The same candidate invocation must stay active and all samples
 must meet the existing HOS memory floor. Memory is sampled before each turn,
-every 250 ms, and at the end. Use the same one-slot 256K profile for each arm.
+every 250 ms, and at the end. Use matching contexts for comparisons across
+speculation modes. The OpenCode model limit follows the verified managed
+context, so the same fixture also runs at 512K.
 
 ```bash
 # Run inside the approved existing managed service owner's reserved command.
@@ -106,3 +108,12 @@ still require qualification.
 At 512K with one slot, the native Q8/MTP arm passed two rounds of five
 requests with all 28 exact facts. It took 37.36 s and kept at least 55.82 GiB
 available. The two-slot 512K admission result remains separate.
+
+Two fresh 512K one-slot OpenCode V2.5.1 sessions on Q8/MTP both passed all
+14 facts across six turns, with one complete native `stop` response per turn.
+The runner used the same six-turn workload, the 1,024-token reasoning cap and
+the 2,048-token total generation cap. The sessions ran serially on one managed
+GPU invocation and took 38.34 s and 33.02 s. The minimum available memory was
+55.28 GiB. The GPU unloaded after the reservation. These sessions qualify the
+512K configuration with the bounded fixture. High context occupancy and the
+two-slot vision profile still require separate evidence.

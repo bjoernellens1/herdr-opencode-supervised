@@ -125,13 +125,13 @@ needs: [q8, watchdog, sharing]
 files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH.md, docs/bench/**]
 - [x] Preserve previous Q4 128K/512K retrieval, cache and agent-loop evidence {#context-q4}
   tech: docs/CONTEXT_BENCH.md, docs/VALIDATION.md, docs/bench/.
-- [ ] Validate Q8 256K at useful occupancy with one and two slots {#context-256}
+- [~] Validate Q8 256K at useful occupancy with one and two slots {#context-256}
   by: codex
-  tech: Both simultaneous 151,293-token requests returned the exact markers at 256K with two slots. Available RAM stayed above 52.9 GiB. Separate one-slot long-input timing and repeatability remain open.
+  tech: Both simultaneous 151,293-token requests returned the exact markers at 256K with two slots. Available RAM stayed above 52.9 GiB. A separate one-slot long-input run is active. Repeatability measurements remain open.
 - [ ] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
-- [~] Qualify fixed RAM prefix caching and post-restart SSD reuse (P0) {#context-cache}
+- [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex
-  tech: A private 8 GiB RAM and 64 GiB SSD checkpoint candidate is running the cold, warm and restart comparison.
+  tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
 - [ ] Qualify stable session prefixes and cache-aware context management (P0) {#context-prefix}
   tech: Keep role, reasoning effort, system prefix, tool definitions/order and response schema stable within each native session. Append evidence and task updates rather than rewrite history; preserve appropriate thinking items per API. Correctness, permission changes and required compaction override cache optimization. Test exact same-session reuse, cross-agent common prefixes and controlled invalidation; measure actual prompt_n/cache_n rather than assume hits.
 - [ ] Compare fixed RAM caching with Gufo dynamic reserve and assess a larger SSD budget (P1) {#context-cache-budget}

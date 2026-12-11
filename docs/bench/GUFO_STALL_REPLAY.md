@@ -142,6 +142,21 @@ qualified overlap and prior prefix history. The controls then use the exact
 calibrated request bytes with separate private cache directories. The report
 keeps expected and observed counters, request digests and service evidence.
 
+On 2026-12-11, the managed synthetic replay completed all nine requests and
+qualified the one-processing, one-pending overlap and its subsequent drain.
+All nine counted prompt sizes and reuse frontiers met their tolerances. The
+final request counted 25,915 prompt tokens, reused 25,236 against the 25,500
+target, started output after 0.308 s and completed after 5.872 s. Gufo showed
+no correlated device loss. Neither conditional comparison ran. The whole
+reservation lasted 56.638 s. Both managed units were inactive afterward,
+the private container and drop-in were removed, the four checked leases were
+free, and the original profile digest was unchanged.
+
+The preceding attempt stopped before sending requests because systemd exposed
+the main PID before its staged environment was readable. The verified private
+invocation was cleaned up. The retry pinned the first fresh invocation and
+waited for the exact staged environment before admitting requests.
+
 The following manual procedure supports separate controls outside the managed campaign.
 
 After other benchmarks release the accelerators, use `hos experiment --exclusive`

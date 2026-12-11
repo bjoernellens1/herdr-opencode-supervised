@@ -127,13 +127,45 @@ def prepare(root, image, models, run_id, *, cold_prefill=False, historical_shape
     write_json(root / "plan.json", plan)
 
 
-def control(*args):
-    return subprocess.check_output(["systemctl", "--user", *args], text=True, timeout=60, stderr=subprocess.DEVNULL)
+def control(*args, timeout=60):
+    return subprocess.check_output(["systemctl", "--user", *args], text=True, timeout=timeout, stderr=subprocess.DEVNULL)
 
 
-def service():
+def service(*, timeout=60):
     fields = ("ActiveState", "InvocationID", "MainPID", "ExecMainCode", "ExecMainStatus")
-    return dict(line.split("=", 1) for line in control("show", UNIT, "--property=" + ",".join(fields)).splitlines())
+    raw = control("show", UNIT, "--property=" + ",".join(fields), timeout=timeout)
+    return dict(line.split("=", 1) for line in raw.splitlines())
+
+
+def startup_invocation(previous, envfile):
+    """Wait for Type=simple exec without adopting a replacement invocation."""
+    deadline = time.monotonic() + 2
+    expected = os.fsencode("HOS_HOST_ENV=" + str(envfile))
+    invocation = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        current = service(timeout=remaining)
+        epoch = current.get("InvocationID", "")
+        if invocation is not None and epoch != invocation:
+            raise RuntimeError("managed GPU invocation changed during startup attribution")
+        if INVOCATION.fullmatch(epoch) and epoch != "0" * 32 and epoch != previous:
+            invocation = epoch
+            pid = int(current.get("MainPID", "0"))
+            if pid > 0 and current.get("ActiveState") in {"active", "activating"}:
+                # MainPID exists before exec inherits the staged service environment.
+                with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                    observed = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+                    if [value for value in observed if value.startswith(b"HOS_HOST_ENV=")] == [expected]:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        confirmed = service(timeout=remaining)
+                        if confirmed.get("InvocationID") != invocation:
+                            raise RuntimeError("managed GPU invocation changed during startup attribution")
+                        if (confirmed.get("MainPID") == current.get("MainPID")
+                                and confirmed.get("ActiveState") in {"active", "activating"}):
+                            return invocation
+        time.sleep(min(.05, max(0, deadline - time.monotonic())))
+    return None
 
 
 def dropin_content(start, envfile, container, guard):
@@ -166,7 +198,6 @@ def managed_invocation(hos, root, source, settings, container, guard):
     # This function is called only under the checked HOS GPU/NPU experiment leases.
     hos["assert_off"]("gpu")
     container_absent(container)
-    before = service()
     envfile = root / "arm.env"
     envfile.write_text("".join(f"{key}={shlex.quote(value)}\n" for key, value in settings.items()))
     start = root / "gpu-server"
@@ -195,20 +226,19 @@ def managed_invocation(hos, root, source, settings, container, guard):
                 or f"stop -t 15 {container} ;" not in effective or f"rm -f {container} ;" not in effective):
             raise RuntimeError("private drop-in was not selected by systemd")
         hos["assert_off"]("gpu")
+        before = service()
+        if before.get("ActiveState") not in {"inactive", "failed"}:
+            raise RuntimeError("GPU unit is no longer inactive before replay startup")
         try:
             control("start", UNIT)
         finally:
-            after = service()
-            epoch = after.get("InvocationID", "")
-            pid = int(after.get("MainPID", "0"))
-            if pid > 0 and INVOCATION.fullmatch(epoch) and epoch != before.get("InvocationID"):
-                with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                    if os.fsencode("HOS_HOST_ENV=" + str(envfile)) in (
-                            Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")):
-                        invocation = epoch
+            invocation = startup_invocation(before.get("InvocationID"), envfile)
         if invocation is None:
             raise RuntimeError("private managed GPU invocation could not be verified")
         hos["ready"]("gpu")
+        after = service()
+        if after.get("ActiveState") != "active" or after.get("InvocationID") != invocation:
+            raise RuntimeError("managed GPU invocation changed before replay readiness")
         yield invocation
     finally:
         if original is None:

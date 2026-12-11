@@ -204,24 +204,28 @@ class ManagedStallReplay(unittest.TestCase):
             REPLAY["stage_launcher"](SOURCE.replace("--pull=never", "--pull=always"), "private")
 
     def test_only_the_owned_invocation_is_stopped_and_dropin_removed(self):
-        for replace_owner in (False, True):
-            with self.subTest(replace_owner=replace_owner):
-                runtime = self.root / f"runtime-{replace_owner}"
+        for scenario in ("delayed-exec", "replacement-during-exec", "replacement-after-ready"):
+            with self.subTest(scenario=scenario):
+                replaced = scenario != "delayed-exec"
+                runtime = self.root / f"runtime-{scenario}"
                 runtime.mkdir()
-                scratch = self.root / f"scratch-{replace_owner}"
+                scratch = self.root / f"scratch-{scenario}"
                 scratch.mkdir()
-                container = f"hos-gufo-stall-{str(replace_owner).lower()}"
+                container = f"hos-gufo-stall-{scenario}"
                 dropin = runtime / "systemd/user/hos-gpu.service.d" / f"99-{container}.conf"
                 profile = scratch / "arm.env"
                 launcher = scratch / "gpu-server"
                 state = {"ActiveState": "inactive", "InvocationID": "0" * 32, "MainPID": "0"}
                 calls = []
+                env_reads = []
+                guard_command = []
 
                 def ctl(action, *_args):
                     calls.append(action)
                     if action == "show":
                         guard = next(line.partition("=")[2] for line in dropin.read_text().splitlines()
                                      if line.startswith("ExecCondition="))
+                        guard_command.extend(guard.split())
                         return (f"DropInPaths={dropin}\nExecStart={{ path={launcher} ; }}\nRestart=no\n"
                                 f"ExecCondition={{ {guard} ; }}\n"
                                 f"ExecStop={{ stop -t 15 {container} ; }}\nExecStopPost={{ rm -f {container} ; }}\n")
@@ -233,25 +237,48 @@ class ManagedStallReplay(unittest.TestCase):
                 def assert_off(backend):
                     self.assertEqual((backend, state["ActiveState"]), ("gpu", "inactive"))
 
+                def process_environment(path):
+                    self.assertEqual(path, Path(f"/proc/{os.getpid()}/environ"))
+                    env_reads.append(state["InvocationID"])
+                    if len(env_reads) == 1:
+                        if scenario == "replacement-during-exec":
+                            state["InvocationID"] = "b" * 32
+                        return b""
+                    return os.fsencode(f"HOS_HOST_ENV={profile}") + b"\0"
+
                 manage = REPLAY["managed"]
-                overrides = {"control": ctl, "service": lambda: dict(state), "container_absent": lambda _: None}
-                expected = self.assertRaisesRegex(RuntimeError, "unowned") if replace_owner else contextlib.nullcontext()
+                overrides = {"control": ctl, "service": lambda **_: dict(state), "container_absent": lambda _: None}
+                expected = self.assertRaisesRegex(RuntimeError, "unowned") if replaced else contextlib.nullcontext()
                 with patch.dict(REPLAY["managed_invocation"].__wrapped__.__globals__, overrides), \
                      patch.dict(os.environ, XDG_RUNTIME_DIR=str(runtime)), \
-                     patch.object(Path, "read_bytes", return_value=os.fsencode(f"HOS_HOST_ENV={profile}") + b"\0"):
+                     patch.object(Path, "read_bytes", autospec=True, side_effect=process_environment):
                     with expected, manage({"assert_off": assert_off, "ready": lambda _: None}, scratch, SOURCE,
                                           {"HOS_REPLAY_CACHE": str(scratch / "cache")}, container) as invocation:
+                        self.assertNotEqual(scenario, "replacement-during-exec")
                         self.assertEqual(invocation, "a" * 32)
                         self.assertTrue(dropin.is_file())
-                        guard = next(line.partition("=")[2].split() for line in dropin.read_text().splitlines()
-                                     if line.startswith("ExecCondition="))
-                        self.assertEqual(subprocess.run(guard, timeout=2).returncode, 0)
-                        if replace_owner:
+                        self.assertEqual(subprocess.run(guard_command, timeout=2).returncode, 0)
+                        if replaced:
                             state["InvocationID"] = "b" * 32
-                self.assertEqual("stop" in calls, not replace_owner)
-                self.assertEqual(dropin.exists(), replace_owner)
-                self.assertEqual((scratch / "released").exists(), not replace_owner)
-                self.assertEqual(subprocess.run(guard, timeout=2).returncode, 1)
+                self.assertEqual(env_reads, ["a" * 32] * (1 if scenario == "replacement-during-exec" else 2))
+                self.assertEqual("stop" in calls, not replaced)
+                self.assertEqual(dropin.exists(), replaced)
+                self.assertEqual((scratch / "released").exists(), not replaced)
+                self.assertEqual(subprocess.run(guard_command, timeout=2).returncode, 1)
+
+    def test_startup_pins_new_epoch_even_without_pid_and_rechecks_after_proc_read(self):
+        wait = REPLAY["startup_invocation"]
+        envfile = self.root / "arm.env"
+        initial = {"InvocationID": "a" * 32, "ActiveState": "activating", "MainPID": "0"}
+        same = {**initial, "ActiveState": "active", "MainPID": "123"}
+        replacement = {**same, "InvocationID": "b" * 32}
+        expected = os.fsencode(f"HOS_HOST_ENV={envfile}") + b"\0"
+        for states, reads in (([initial, replacement], 0), ([initial, same, replacement], 1)):
+            with self.subTest(states=states), patch.dict(wait.__globals__, {"service": lambda **_: states.pop(0)}), \
+                    patch.object(Path, "read_bytes", return_value=expected) as environ:
+                with self.assertRaisesRegex(RuntimeError, "changed during startup attribution"):
+                    wait("0" * 32, envfile)
+                self.assertEqual(environ.call_count, reads)
 
     def test_controls_wait_for_corroborated_baseline(self):
         for recurrence in (False, True):

@@ -2,7 +2,7 @@
 
 State: SQLite at `~/.local/state/hos/supervisor/supervisor.db` (0700 dir, 0600 file). One **logical** supervisor per
 project (`HOS_SUPERVISOR_PROJECT`, default `default`) with `holder` (claude, codex, local-qwen4 ...), a monotonically
-increasing `generation`, and a state machine `active -> handback_pending -> active`. Reports are durable rows keyed by
+increasing `generation`. Ownership can be active, pending handback or pending activation. Reports are durable rows keyed by
 `(project, id)`; every mutation is `BEGIN IMMEDIATE` + a journal row.
 
 | Command | Effect |
@@ -16,6 +16,8 @@ increasing `generation`, and a state machine `active -> handback_pending -> acti
 | `signal --source S --kind K [--dedupe KEY] [--detail JSON]` | record a quota/API signal; kinds `quota_exhausted`, `quota_recovered`, `api_error`; repeating `(source, kind, dedupe)` is a no-op `{"duplicate": true}` |
 | `signals [--source S] [--tail N]` | list the project's signals, newest last |
 | `quota-status --source S [--max-age SECONDS]` | deterministic quota state from the signal log (default max age 21600 s) |
+| `activation-plan` / `activation-reserve` | choose a qualified lane for a current quota exhaustion and reserve a new generation once |
+| `activation-status` / `activation-finalize` | inspect the latest or a named reservation and apply a trusted launch observation |
 
 ## Fencing in the HOS MCP server
 `HOS_SUPERVISOR_ID` makes a `hos-mcp` server *managed*: `hos_spawn`, `hos_send`, `hos_cancel`, `hos_ack` run `check` first
@@ -113,3 +115,39 @@ Malformed inputs are ignored. Adapter evidence does not transfer ownership on it
 The installed Codex schema and Claude flag have been checked. The fixtures cover native message
 shapes, proxy sequencing and stale recovery. Authenticated account quota transitions and the
 interactive Claude quota-wait notification still require live qualification.
+
+## Staged local activation (F4)
+
+Use the same explicit logical project for the cloud supervisor, hook adapters and activator.
+The cloud holder is named for its quota source (`codex` or `claude`, optionally with a `:label`).
+Reservation and finalization require `HOS_SUPERVISOR_AUTO_FAILOVER=1`. The current owner generation
+must match the generation passed to the planner. Reports from the same source that arrive less
+than six hours apart and have no intervening recovery count as one exhaustion episode.
+
+1. Call `activation-plan` with `--source`, `--cloud-holder`, `--generation`, `--local-holder` and
+   `--lanes`. The lanes parameter is a JSON object keyed by `gpu` and/or `npu`. Each includes
+   `state` (`ready`, `busy`, `blocked` or `unavailable`), a named `profile` and a boolean
+   `qualified`. HOS prefers qualified GPU Q8, then a qualified NPU profile. If neither is ready
+   it returns `queued`, with ownership intact.
+2. Send the same arguments and the returned `--signal-id` to `activation-reserve`. Only the caller
+   receiving `reserved` may launch the candidate. A reservation atomically fences both holders and
+   returns the new generation and a stable `launch_name`. A process that finds an existing
+   reservation must inspect its status and reconcile the launch before taking further action.
+3. The trusted launcher must recheck the selected profile and lane through ordinary HOS admission.
+   The candidate needs the reserved name and pinned `HOS_SUPERVISOR_PROJECT`, `HOS_SUPERVISOR_ID`
+   and `HOS_SUPERVISOR_GEN`. The launcher verifies the native terminal, its initial readiness and
+   the reservation identity before reporting an outcome.
+4. Pass `activation-finalize --receipt` a JSON object with the reserved `id`, `project`,
+   `generation`, `local_holder`, `backend`, `profile`, plus `outcome` and `terminal`. A `ready`
+   receipt includes the verified terminal ID and grants ownership if the original episode
+   persists. An `absent` receipt has a null terminal and restores the cloud holder at a newer
+   generation. Its MCP session must call `hos_claim` to adopt that generation. Use `absent`
+   only after confirming that the named candidate and its resources are absent. An `unknown`
+   outcome, or changed quota evidence at readiness, leaves both holders fenced. Reconcile
+   under the same reservation after checking the candidate's actual state.
+
+`activation-status` returns the latest attempt, or the specified `--attempt`, within the project.
+`owner` reports current ownership. The controller persists observations from trusted local
+callers and does not launch or inspect Herdr terminals itself. CPU fixtures cover the controller
+and simulated launch outcomes. The native launcher and live terminal verification require
+separate qualification.

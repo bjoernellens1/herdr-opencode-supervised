@@ -199,6 +199,7 @@ files: [scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-mcp, scripts
 - [ ] Add canonical local supervisor role, scoped delegation, XHigh GPU, initial 300 steps subject to task tests {#activation-role}
 - [~] Implement deterministic opt-in controller for logical project identity, generation-safe activation, compatible backend selection and launch rollback {#activation-controller}
   by: cloud-failover-signals
+  tech: The opt-in controller persists one reservation per current quota episode and fences both holders while a launch is unsettled. CPU tests verify lane selection, concurrent reservation, readiness, rollback and evidence changes. Native launcher integration and live terminal verification are pending.
 - [ ] Simulate quota exhaustion, busy/blocked lanes, duplicate signals and native supervisor visibility {#activation-test}
 
 Use current F1–F3 store and Herdr lifecycle. No repeated upstream search for complete alternative; prior research found none adequate. Select validated GPU Q8 or suitable NPU, queue if unavailable; preserve shared execution. Offline design may proceed before hardware gates. No unsafe permission expansion or automatic unapproved actions.

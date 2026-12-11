@@ -5,12 +5,13 @@ a quota/API signal log (F3).
 State lives in $HOS_SUPERVISOR_STATE_DIR (default ~/.local/state/hos/supervisor), sqlite file
 `supervisor.db` (dir mode 0700, db 0600). Project = --project, else $HOS_SUPERVISOR_PROJECT, else
 "default". Every mutation runs in BEGIN IMMEDIATE and journals a row in the same transaction.
-Exit codes: 0 ok, 2 usage/not found, 3 FENCED, 4 conflict. No automatic transitions: ownership
-changes only via init/transfer/handback/claim.
+Exit codes: 0 ok, 2 usage/not found, 3 FENCED, 4 conflict. Ownership changes via manual
+commands or the opt-in staged activation protocol. The controller does not start processes.
 """
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -47,11 +48,21 @@ CREATE TABLE IF NOT EXISTS journal(
 CREATE TABLE IF NOT EXISTS signals(
     id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, ts REAL, source TEXT, kind TEXT,
     dedupe_key TEXT, detail TEXT, UNIQUE(project, source, kind, dedupe_key));
+CREATE TABLE IF NOT EXISTS activations(
+    id TEXT PRIMARY KEY, project TEXT NOT NULL, signal_id INTEGER NOT NULL, source TEXT NOT NULL,
+    cloud_holder TEXT NOT NULL, cloud_generation INTEGER NOT NULL,
+    local_holder TEXT NOT NULL, generation INTEGER NOT NULL,
+    backend TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, terminal TEXT, reason TEXT,
+    created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(project, signal_id));
+CREATE INDEX IF NOT EXISTS signals_recent ON signals(project, source, ts DESC, id DESC);
 """
 
 SIGNAL_KINDS = ("quota_exhausted", "quota_recovered", "api_error")
 QUOTA_KINDS = ("quota_exhausted", "quota_recovered")
 DEFAULT_QUOTA_MAX_AGE = 21600.0
+ACTIVATION_PROFILES = {"gpu": {"q8"}, "npu": {"light", "balanced", "fast", "quality"}}
+ACTIVATION_PENDING = ("reserved", "needs_reconciliation")
+IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 
 
 def state_dir():
@@ -212,6 +223,8 @@ def cmd_transfer(args):
         row = owner_row(db, args.project)
         if row is None:
             raise NotFound(f"project {args.project!r} has no owner row (run init)")
+        if row["state"] == "activation_pending":
+            raise Conflict("local activation is pending; reconcile the launch before transfer")
         if args.h_from is not None and args.h_from != row["holder"]:
             raise Conflict(f"--from {args.h_from!r} does not match the current holder {row['holder']!r}")
         if args.to == row["holder"]:
@@ -407,6 +420,229 @@ def cmd_quota_status(args):
     return EXIT_OK
 
 
+def activation_scope(args, mutate=False):
+    if not args.project_explicit or args.project == "default" or not IDENTITY.fullmatch(args.project):
+        raise Usage("activation requires an explicit logical project other than 'default'")
+    if mutate and os.environ.get("HOS_SUPERVISOR_AUTO_FAILOVER") != "1":
+        raise Usage("activation mutations require HOS_SUPERVISOR_AUTO_FAILOVER=1")
+
+
+def activation_object(raw, label):
+    if len(raw.encode()) > 4096:
+        raise Usage(f"{label} must be at most 4096 bytes")
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        value = None
+    if not isinstance(value, dict):
+        raise Usage(f"{label} must be a JSON object")
+    return value
+
+
+def choose_activation_lane(lanes):
+    if any(backend not in ACTIVATION_PROFILES for backend in lanes):
+        raise Usage("lanes may include only gpu and npu")
+    compatible = {}
+    for backend, lane in lanes.items():
+        if (not isinstance(lane, dict) or set(lane) != {"state", "profile", "qualified"} or
+                lane["state"] not in ("ready", "busy", "blocked", "unavailable") or
+                not isinstance(lane["profile"], str) or not IDENTITY.fullmatch(lane["profile"]) or
+                type(lane["qualified"]) is not bool):
+            raise Usage(f"invalid {backend} lane: expected state, profile and boolean qualified")
+        if lane["qualified"] and lane["profile"] in ACTIVATION_PROFILES[backend]:
+            compatible[backend] = lane
+    for backend in ACTIVATION_PROFILES:
+        lane = compatible.get(backend)
+        if lane is not None and lane["state"] == "ready":
+            return {"backend": backend, "profile": lane["profile"]}, None
+    return None, "compatible_lanes_unavailable" if compatible else "no_compatible_lane"
+
+
+def quota_episode(db, project, source, now):
+    """Return one stable ID for consecutive reports of the same exhaustion."""
+    episode = None
+    latest = now
+    for row in db.execute(
+        "SELECT id, kind, ts FROM signals WHERE project=? AND source=? AND kind IN (?,?) AND ts<=? "
+        "ORDER BY ts DESC, id DESC", (project, source, *QUOTA_KINDS, now),
+    ):
+        if row["kind"] == "quota_recovered" or latest - row["ts"] >= DEFAULT_QUOTA_MAX_AGE:
+            break
+        episode = row["id"]
+        latest = row["ts"]
+    return episode
+
+
+def activation_attempt(row):
+    attempt = dict(row)
+    attempt["launch_name"] = "failover-" + row["id"][:23]
+    return attempt
+
+
+def activation_provider(holder):
+    provider, separator, label = holder.partition(":")
+    if provider in ("claude", "codex") and (not separator or IDENTITY.fullmatch(label)):
+        return provider
+    return None
+
+
+def check_activation_request(args):
+    if not IDENTITY.fullmatch(args.cloud_holder) or not IDENTITY.fullmatch(args.local_holder):
+        raise Usage("activation holder IDs must be 1..128 characters of letters, digits, dot, colon, dash or underscore")
+    if activation_provider(args.cloud_holder) != args.source:
+        raise Usage("the cloud holder must match the source (provider or provider:label)")
+    if args.local_holder.partition(":")[0] in ("claude", "codex") or args.generation < 1:
+        raise Usage("activation requires a local holder and a positive cloud generation")
+    return choose_activation_lane(activation_object(args.lanes, "lanes"))
+
+
+def activation_decision(db, args, lane, unavailable_reason, now, expected_signal_id=None):
+    owner = owner_row(db, args.project)
+    if owner is None:
+        return {"status": "idle", "reason": "unmanaged_project"}
+    if owner["state"] == "activation_pending":
+        return {"status": "idle", "reason": "activation_pending"}
+    if (owner["state"], owner["holder"], owner["generation"]) != ("active", args.cloud_holder, args.generation):
+        return {"status": "idle", "reason": "owner_changed"}
+    signal_id = quota_episode(db, args.project, args.source, now)
+    if signal_id is None:
+        return {"status": "idle", "reason": "no_current_exhaustion"}
+    if expected_signal_id is not None and signal_id != expected_signal_id:
+        return {"status": "idle", "reason": "quota_signal_changed"}
+    prior = db.execute("SELECT * FROM activations WHERE project=? AND signal_id=?",
+                       (args.project, signal_id)).fetchone()
+    if prior is not None:
+        return {"status": "already_attempted", "attempt": activation_attempt(prior)}
+    if lane is None:
+        return {"status": "queued", "reason": unavailable_reason, "signal_id": signal_id}
+    return {"status": "ready", "signal_id": signal_id, **lane}
+
+
+def cmd_activation_plan(args):
+    activation_scope(args)
+    lane, reason = check_activation_request(args)
+    with connect(args.project) as db:
+        db.execute("BEGIN")
+        print(json.dumps(activation_decision(db, args, lane, reason, time.time())))
+    return EXIT_OK
+
+
+def cmd_activation_reserve(args):
+    activation_scope(args, mutate=True)
+    lane, reason = check_activation_request(args)
+    if args.signal_id < 1:
+        raise Usage("activation requires a positive signal ID from activation-plan")
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        prior = db.execute("SELECT * FROM activations WHERE project=? AND signal_id=?",
+                           (args.project, args.signal_id)).fetchone()
+        if prior is not None:
+            decision = {"status": "already_attempted", "attempt": activation_attempt(prior)}
+        else:
+            now = time.time()
+            decision = activation_decision(db, args, lane, reason, now, args.signal_id)
+            if decision["status"] == "ready":
+                attempt_id = uuid.uuid4().hex
+                generation = args.generation + 1
+                db.execute(
+                    "INSERT INTO activations (id, project, signal_id, source, cloud_holder, cloud_generation, "
+                    "local_holder, generation, backend, profile, state, created, updated) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,'reserved',?,?)",
+                    (attempt_id, args.project, args.signal_id, args.source, args.cloud_holder, args.generation,
+                     args.local_holder, generation, lane["backend"], lane["profile"], now, now),
+                )
+                db.execute("UPDATE owner SET generation=?, state='activation_pending', pending_holder=?, updated=? "
+                           "WHERE project=?", (generation, args.local_holder, now, args.project))
+                journal(db, args.project, "activation_reserved",
+                        {"id": attempt_id, "signal_id": args.signal_id, "generation": generation, **lane})
+                attempt = db.execute("SELECT * FROM activations WHERE id=?", (attempt_id,)).fetchone()
+                decision = {"status": "reserved", "attempt": activation_attempt(attempt)}
+    print(json.dumps(decision))
+    return EXIT_OK
+
+
+def cmd_activation_status(args):
+    activation_scope(args)
+    db = connect(args.project)
+    if args.attempt is None:
+        row = db.execute("SELECT * FROM activations WHERE project=? ORDER BY rowid DESC LIMIT 1",
+                         (args.project,)).fetchone()
+    else:
+        row = db.execute("SELECT * FROM activations WHERE project=? AND id=?",
+                         (args.project, args.attempt)).fetchone()
+    print(json.dumps(activation_attempt(row) if row is not None else None))
+    return EXIT_OK
+
+
+def activate_outcome(db, attempt, outcome, terminal, now):
+    """Apply a trusted launch observation to the exact pending generation."""
+    final = {"ready": "active", "absent": "rolled_back"}.get(outcome)
+    if attempt["state"] not in ACTIVATION_PENDING:
+        if attempt["state"] == final and attempt["terminal"] == terminal:
+            return attempt
+        raise Conflict("activation already has a different terminal outcome")
+    if attempt["terminal"] is not None and terminal is not None and attempt["terminal"] != terminal:
+        raise Conflict("activation already recorded a different candidate terminal")
+
+    project = attempt["project"]
+    row = owner_row(db, project)
+    if row is None or (row["holder"], row["pending_holder"], row["generation"], row["state"]) != (
+            attempt["cloud_holder"], attempt["local_holder"], attempt["generation"], "activation_pending"):
+        raise Conflict("activation no longer owns the pending generation")
+
+    reason = None
+    if outcome == "unknown":
+        reason = "launch_outcome_unknown"
+    elif outcome == "ready":
+        signal_id = quota_episode(db, project, attempt["source"], now)
+        if signal_id != attempt["signal_id"]:
+            reason = "quota_signal_changed"
+
+    if reason is not None:
+        state = "needs_reconciliation"
+        generation = attempt["generation"]
+        # Keep the candidate's ID for the reconciler without granting it ownership.
+        terminal = terminal or attempt["terminal"]
+    else:
+        state = final
+        holder = attempt["local_holder"] if outcome == "ready" else attempt["cloud_holder"]
+        generation = attempt["generation"] + (outcome == "absent")
+        db.execute("UPDATE owner SET holder=?, generation=?, state='active', pending_holder=NULL, updated=? "
+                   "WHERE project=?", (holder, generation, now, project))
+    if (attempt["state"], attempt["terminal"], attempt["reason"]) != (state, terminal, reason):
+        db.execute("UPDATE activations SET state=?, terminal=?, reason=?, updated=? WHERE id=?",
+                   (state, terminal, reason, now, attempt["id"]))
+        journal(db, project, "activation_" + state,
+                {"id": attempt["id"], "generation": generation, "terminal": terminal, "reason": reason})
+    return db.execute("SELECT * FROM activations WHERE id=?", (attempt["id"],)).fetchone()
+
+
+def cmd_activation_finalize(args):
+    activation_scope(args, mutate=True)
+    receipt = activation_object(args.receipt, "receipt")
+    identity_keys = {"id", "project", "generation", "local_holder", "backend", "profile"}
+    outcome = receipt.get("outcome")
+    terminal = receipt.get("terminal")
+    if (set(receipt) != identity_keys | {"outcome", "terminal"} or
+            not isinstance(receipt.get("id"), str) or not re.fullmatch(r"[a-f0-9]{32}", receipt["id"]) or
+            type(receipt.get("generation")) is not int or
+            outcome not in ("ready", "absent", "unknown") or
+            (terminal is not None and (not isinstance(terminal, str) or not IDENTITY.fullmatch(terminal))) or
+            (outcome == "ready" and terminal is None) or (outcome == "absent" and terminal is not None)):
+        raise Usage("invalid activation receipt")
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        attempt = db.execute("SELECT * FROM activations WHERE project=? AND id=?",
+                             (args.project, receipt["id"])).fetchone()
+        if attempt is None:
+            raise NotFound("no such activation in this project")
+        if any(receipt[key] != attempt[key] for key in identity_keys):
+            raise Conflict("launch receipt does not match the reserved project, generation and lane")
+        result = activation_attempt(activate_outcome(db, attempt, outcome, terminal, time.time()))
+    print(json.dumps(result))
+    return EXIT_OK
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="hos-supervisor", description=__doc__.splitlines()[0])
     p.add_argument("--project", default=None, help="project name (default: $HOS_SUPERVISOR_PROJECT or 'default')")
@@ -452,12 +688,32 @@ def main(argv=None):
     s.add_argument("--source", required=True)
     s.add_argument("--max-age", dest="max_age", type=float, default=DEFAULT_QUOTA_MAX_AGE)
     s.add_argument("--include-signal", action="store_true", help="include detail for the current quota signal")
+    for command, purpose in (
+        ("activation-plan", "plan opt-in activation without changing ownership"),
+        ("activation-reserve", "reserve one staged activation for a current exhaustion"),
+    ):
+        s = sub.add_parser(command, help=purpose)
+        s.add_argument("--source", choices=("claude", "codex"), required=True)
+        s.add_argument("--cloud-holder", required=True)
+        s.add_argument("--local-holder", required=True)
+        s.add_argument("--generation", type=int, required=True, help="expected active cloud generation")
+        s.add_argument("--lanes", required=True, help="trusted preflight JSON for gpu/npu lanes")
+        if command == "activation-reserve":
+            s.add_argument("--signal-id", required=True, type=int, help="exhaustion ID from activation-plan")
+    s = sub.add_parser("activation-status", help="inspect the latest or a named staged activation")
+    s.add_argument("--attempt", help="inspect this activation ID")
+    s = sub.add_parser("activation-finalize", help="reconcile a trusted launch outcome")
+    s.add_argument("--receipt", required=True, help="identity-bound JSON from the launcher or reconciler")
     args = p.parse_args(argv)
-    args.project = args.project or os.environ.get("HOS_SUPERVISOR_PROJECT") or "default"
+    project = args.project or os.environ.get("HOS_SUPERVISOR_PROJECT")
+    args.project_explicit = project is not None
+    args.project = project or "default"
     handlers = {"init": cmd_init, "owner": cmd_owner, "report": cmd_report, "inbox": cmd_inbox,
                 "ack": cmd_ack, "check": cmd_check, "transfer": cmd_transfer, "handback": cmd_handback,
                 "claim": cmd_claim, "journal": cmd_journal, "signal": cmd_signal, "signals": cmd_signals,
-                "quota-status": cmd_quota_status}
+                "quota-status": cmd_quota_status, "activation-plan": cmd_activation_plan,
+                "activation-reserve": cmd_activation_reserve, "activation-status": cmd_activation_status,
+                "activation-finalize": cmd_activation_finalize}
     try:
         return handlers[args.cmd](args)
     except Fenced as exc:

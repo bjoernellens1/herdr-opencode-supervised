@@ -480,6 +480,20 @@ the reservation, and the worker records one exact input from the expected
 native terminal. The test verifies explicit reconciliation, generation-3
 claim and fencing of the old adapter.
 
+The operator headless recovery fixture uses a private native Herdr core and
+installed OpenCode with a scripted provider. The active request survives loss
+of its parent terminal. `hos cancel` disconnects the request and preserves its
+session ID. One `hos steer` resumes that exact ID in a new native terminal.
+The fixture records two native user turns, two primary provider calls, one
+exact follow-up reply and release of the private worktree lease and shared
+registration. Managed `hos_send` requires a live interactive worker. Operator
+`hos steer` runs outside managed generation fencing and retry guarantees.
+
+```bash
+python3 -B tests/fixtures/private_hos_headless_resume.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
 ```bash
 python3 -B tests/fixtures/private_hos_send_recovery.py \
   --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode

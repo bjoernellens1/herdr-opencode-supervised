@@ -222,9 +222,27 @@ synthetic input once on the primary model and one auxiliary small-model request.
 The primary reply appeared in the terminal.
 
 This qualifies the installed binaries' native startup marker and interactive dispatch in
-the fixture. The HOS role, qualified GPU lane, production service and ownership transition
-still need their own integrated acceptance. The probe fails when the native marker is
-absent, and a missing marker leaves the real launcher fenced.
+the fixture. HOS checks that marker alongside assignment identity and lane ownership
+before granting activation. A missing marker leaves the reservation fenced.
+
+### Private managed activation check
+
+The composition fixture runs `hos-activate`, the SQLite controller and the actual
+`hos agent` role in the same kind of disposable Herdr/OpenCode namespace. A static
+gateway occupies the private loopback endpoint. The fixture supplies simulated available
+memory and a qualified profile in scratch state. It uses real HOS admission flocks.
+
+```bash
+python3 tests/fixtures/private_hos_activation.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+In the recorded run, a synthetic cloud exhaustion activated the local supervisor at
+generation 2. Herdr reported native OpenCode idle with the reserved activation label,
+and HOS verified the terminal process held the agent slot. The controller accepted the
+local holder's check and fenced the original cloud generation. The private gateway received
+zero POST requests. This checks the managed ownership transition with a synthetic lane.
+The installed production service and hardware qualification remain separate.
 
 ## Approved cloud handback (F6)
 

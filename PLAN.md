@@ -224,7 +224,7 @@ files: [scripts/hos-supervisor, scripts/hos-activate, scripts/hos-quota-hook, sc
   tech: The opt-in controller persists one reservation per current quota episode and fences both holders while a launch is unsettled. The managed launcher uses Herdr's compact inventory and detailed terminal identity. CPU tests cover duplicate reservation, lane changes, readiness and rollback. An isolated command-only rehearsal verified native launch receipt, label filtering and terminal identity. Integrated launcher and live takeover remain open.
 - [~] Simulate quota exhaustion, busy/blocked lanes, duplicate signals and native supervisor visibility {#activation-test}
   by: cloud-sharing
-  tech: Installed Herdr-core 0.1.23 and OpenCode V2.5.1 reported the native idle marker in 0.609 s with no inference request. A guarded send generated exactly one primary request and one auxiliary title request to a fake provider. The integrated controller and real inference gates remain open.
+  tech: Installed Herdr-core 0.1.23 and OpenCode V2.5.1 reported native idle before inference. A guarded send generated one primary request and one auxiliary title request to a fake provider. An independent private HOS run then reserved and claimed generation 2 under a real agent-slot lock, fenced cloud generation 1 and sent zero provider requests. Real inference and live workload continuity remain open.
 
 Use current F1–F3 store and Herdr lifecycle. No repeated upstream search for complete alternative; prior research found none adequate. Select validated GPU Q8 or suitable NPU, queue if unavailable; preserve shared execution. Offline design may proceed before hardware gates. No unsafe permission expansion or automatic unapproved actions.
 

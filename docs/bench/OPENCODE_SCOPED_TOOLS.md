@@ -72,5 +72,19 @@ installed local plugin checks these pins before closing the arguments.
 The HOS controller continues to approve and record every action. The flag
 defaults to `0`, and live Gufo grammar acceptance remains an independent gate.
 
+Run the private native activation fixture to verify launch, wire and receipt
+behavior together. It uses real Herdr and OpenCode with a scripted loopback
+provider and a private approved cancellation target.
+
+```bash
+python3 -B tests/fixtures/private_hos_strict_activation.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/opencode-v2-executable
+```
+
+Herdr 0.1.23 and OpenCode 2.5.1 activated generation 2 and carried the exact
+four schemas on both requests in the first turn. The native MCP adapter
+cancelled the disposable target, committed the approved receipt and fenced
+generation 1. The fixture simulates inference and memory admission.
+
 The [OpenCode MCP permission documentation](https://opencode.ai/docs/mcp-servers/#permissions)
 describes direct tool action names and Code Mode configuration.

@@ -79,7 +79,8 @@ request returned HTTP 200 and Gufo's exact requested reply. A declaration
 one byte larger returned HTTP 413 before the client sent any body. The
 default-queue saturation step subsequently lost sampler telemetry during
 the burst, so overflow status remains unqualified. A separate diagnostic
-with an extended sampler deadline ended before the saturation proof as well.
+received HTTP 503 from Gufo's `/metrics` and `/slots` under the same burst,
+with the gateway still holding the GPU and 65.61 GiB available.
 
 A GPU-only reservation also drained a live 48,441-token request through the
 installed gateway. A later request received HTTP 503 with `Retry-After: 30`.

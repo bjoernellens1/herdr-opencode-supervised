@@ -4,12 +4,17 @@ import importlib.machinery
 import importlib.util
 import json
 from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from test_supervisor import SCRIPTS, SUP, SupBase
+
+
+RECOVERY_CHILD = Path(__file__).with_name("fixtures") / "recovery_process.py"
 
 
 NATIVE = '''
@@ -130,6 +135,60 @@ class LocalRebind(SupBase):
         self.action("action-reserve", generation=3)
         self.assertEqual(self.call("action-status", "old-action")["state"], "approved")
         self.assertEqual(self.call("owner"), before)
+        self.assertEqual([row["generation"] for row in self.journal()], [3])
+
+    def test_sigkill_after_rebind_commit_requires_retry_before_native_adoption(self):
+        self.action("action-approve")
+        self.abort()
+        checkpoint = self.call("handover-read")["handover"]
+        receipts = []
+        project_action = self.mcp.project_action
+
+        def lose_rebind_reply(project, command, *args):
+            if command != "activation-rebind":
+                return project_action(project, command, *args)
+            self.assertEqual(project, self.project)
+            invoke = [sys.executable, "-B", "-u", str(RECOVERY_CHILD), "after-commit", str(self.root),
+                      "--project", project, command, *args]
+            with subprocess.Popen(invoke, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    self.assertTrue(select.select([process.stdout], [], [], 10)[0],
+                                    "rebind did not reach the post-commit boundary")
+                    line = process.stdout.readline()
+                    self.assertTrue(line, "rebind exited before committing its receipt")
+                    boundary = json.loads(line)
+                    self.assertEqual(boundary["boundary"], "after-commit")
+                    receipts.append(boundary["value"])
+                    self.assertEqual([row["generation"] for row in self.journal()], [3])
+                    process.kill()
+                    self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+                    self.assertEqual(process.stdout.read(), "")
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate(timeout=5)
+            raise RuntimeError("rebind controller exited before its reply")
+
+        with patch.dict("os.environ", self.env, clear=True):
+            self.mcp.adopt_generation()
+            with patch.object(self.mcp, "project_action", side_effect=lose_rebind_reply):
+                with self.assertRaisesRegex(RuntimeError, "exited before its reply"):
+                    self.mcp.t_local_rebind({"generation": 3})
+            self.assertEqual(self.mcp.GEN, 2)
+            self.assertEqual(set(self.mcp.active_tools()), {"hos_rebind"})
+            with self.assertRaisesRegex(RuntimeError, "FENCED"):
+                self.mcp.require_current()
+            (committed,) = receipts
+            self.assertEqual((committed["generation"], committed["terminal"], committed["core"]), (3, "t9", self.core))
+            self.assertEqual(json.loads(self.mcp.t_local_rebind({"generation": 3})), committed)
+            self.assertEqual(self.mcp.GEN, 3)
+            self.mcp.require_current()
+
+        self.action("action-reserve")
+        self.action("action-reserve", generation=3)
+        self.assertEqual(self.call("action-status", "old-action")["state"], "approved")
+        self.assertEqual(self.call("handover-read")["handover"], checkpoint)
         self.assertEqual([row["generation"] for row in self.journal()], [3])
 
     def test_rebind_requires_original_native_core_and_command(self):

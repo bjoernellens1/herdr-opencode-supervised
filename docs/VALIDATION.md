@@ -230,3 +230,36 @@ restarted on the new runtime and both model routes responded with the GPU and NP
 services unloaded. Q4/MTP at 128K with one slot remains the installed baseline.
 Cloud productivity, native GPU/NPU overlap, and complete failover and handback
 remain open.
+
+### Packaged handback and scoped memory rollout, 2026-12-12
+
+`hos-install` activated reviewed main `fc755b3` after the offline suite passed.
+Compared all 18 installed runtime scripts and the packaged extension catalog
+against that revision. The sealed rollback inventory saved 40 regular files
+and five symlinks, with six previously absent entries recorded for cleanup.
+The host profile, isolated OpenCode config, Claude settings, Codex config and
+operator extension catalog retained their original checksums. `hos doctor`
+passed. Both gateway routes were healthy and both managed backends were unloaded.
+[Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48900752474)
+
+The installed Claude launcher resumed the original native session and
+acknowledged the exact pending report in generation 3. The native Codex fixture
+resumed the original thread and rollout, checked the sealed checkpoint and inbox,
+and acknowledged the report under separate tool approval. A different existing
+session or thread was denied all three scoped tools. Both lifecycles used private
+scripted providers. The installed `hos-context memex-find` recovered the expected
+alpha record from the approved linked worktree with Memex 0.37.0. One managed inbox
+call carried it into the native receiving session without the beta project marker.
+[Claude launcher](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/110) · [Codex attestation](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/111) · [Scoped retrieval](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/112)
+
+The installed profile remains Q4/MTP at 128K with one inference slot. Q8/MTP
+accepted the same 10 of 12 tasks and took 205.73 s per accepted task against
+136.26 s for Q4/MTP. The one-slot 512K Q8/MTP fixture completed both exact
+compaction cycles. Text-only production promotion still requires the matched
+quality and time gate. Two-slot operation and enabling vision by default
+each have separate qualification checks.
+[Matched trials](bench/Q8_TASKS.md) · [512K fixture](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/107)
+
+Remaining release evidence includes authenticated cloud continuation and paired
+productivity, real GPU device-loss recovery, physical NPU coexistence and stop
+from the Agent Chat panel bound to the exact managed execution.

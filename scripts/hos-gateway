@@ -176,29 +176,47 @@ class Lane:
         return False
 
 def extract_usage(body, strict=False):
-    """Token usage from an OpenAI-style JSON body or an SSE stream (last chunk carrying `usage`)."""
+    """Report usage and Gufo cache hits from JSON or terminal SSE frames."""
     candidates = []
     try:
         candidates.append(json.loads(body))
     except ValueError:
-        for line in body.decode(errors="replace").splitlines():
-            if line.startswith("data:") and "usage" in line:
+        for line in body.splitlines():
+            if line.startswith(b"data:") and (b'"usage"' in line or b'"timings"' in line):
                 with contextlib.suppress(ValueError):
                     candidates.append(json.loads(line[5:].strip()))
+
+    usage = cache_hits = None
     for item in reversed(candidates):
-        usage = item.get("usage") if isinstance(item, dict) else None
-        if isinstance(usage, dict):
-            details = usage.get("prompt_tokens_details") or {}
-            out = usage.get("completion_tokens_details") or {}
-            if strict:
-                reported = {"prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage.get("completion_tokens"),
-                            "cached_tokens": details.get("cached_tokens") if isinstance(details, dict) else None}
-                return {k: v for k, v in reported.items() if type(v) is int and v >= 0}
-            return {"prompt_tokens": usage.get("prompt_tokens", 0), "completion_tokens": usage.get("completion_tokens", 0),
-                    "cached_tokens": details.get("cached_tokens", 0) if isinstance(details, dict) else 0,
-                    # Only what the provider reports; never derived from completion_tokens.
-                    "reasoning_tokens": out.get("reasoning_tokens") if isinstance(out, dict) else None}
-    return {}
+        if not isinstance(item, dict):
+            continue
+        if usage is None and isinstance(item.get("usage"), dict):
+            usage = item["usage"]
+        timings = item.get("timings")
+        if cache_hits is None and isinstance(timings, dict):
+            hits = timings.get("cache_n")
+            if type(hits) is int and hits >= 0:
+                cache_hits = hits
+
+    if usage is None:
+        return {"cached_tokens": cache_hits} if cache_hits is not None else {}
+    if cache_hits is None:
+        details = usage.get("prompt_tokens_details")
+        hits = details.get("cached_tokens") if isinstance(details, dict) else None
+        if type(hits) is int and hits >= 0:
+            cache_hits = hits
+
+    if strict:
+        reported = {"prompt_tokens": usage.get("prompt_tokens"),
+                    "completion_tokens": usage.get("completion_tokens"), "cached_tokens": cache_hits}
+        return {key: value for key, value in reported.items() if type(value) is int and value >= 0}
+    out = usage.get("completion_tokens_details")
+    result = {"prompt_tokens": usage.get("prompt_tokens", 0), "completion_tokens": usage.get("completion_tokens", 0),
+              "reasoning_tokens": out.get("reasoning_tokens") if isinstance(out, dict) else None}
+    if cache_hits is not None:
+        result["cached_tokens"] = cache_hits
+    return result
+
 
 def extract_request(data):
     """Requested reasoning settings from a request body (Chat Completions / Responses / Messages shapes).

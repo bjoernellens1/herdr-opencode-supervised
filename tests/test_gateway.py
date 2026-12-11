@@ -226,9 +226,18 @@ class ProxyTests(Base):
         c.request("POST", "/v1/chat/completions", json.dumps({"model": "hos-qwen4"}), {"Content-Type": "application/json"})
         r = c.getresponse(); self.assertEqual(r.status, 503); self.assertIn("Retry-After", dict(r.getheaders()))
 
+    def test_gufo_cache_timing_may_arrive_separately_from_usage(self):
+        usage = b'data: {"usage":{"prompt_tokens":9,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":5}}}\n\n'
+        timing = b'data: {"timings":{"cache_n":7}}\n\n'
+        self.assertEqual(gw.extract_usage(usage + timing)["cached_tokens"], 7)
+        self.assertEqual(gw.extract_usage(timing), {"cached_tokens": 7})
+        self.assertEqual(gw.extract_usage(b'{"timings":{"cache_n":0}}'), {"cached_tokens": 0})
+        self.assertEqual(gw.extract_usage(b'{"timings":{"cache_n":false}}'), {})
+        self.assertEqual(gw.extract_usage(usage + b'data: {"timings":{"cache_n":-1}}\n\n')["cached_tokens"], 5)
+
     def test_extract_usage_from_sse_stream(self):
         body = b'data: {"choices":[]}\n\ndata: {"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
-        self.assertEqual(gw.extract_usage(body), {"prompt_tokens": 4, "completion_tokens": 2, "cached_tokens": 0, "reasoning_tokens": None})
+        self.assertEqual(gw.extract_usage(body), {"prompt_tokens": 4, "completion_tokens": 2, "reasoning_tokens": None})
         self.assertEqual(gw.extract_usage(body, strict=True), {"prompt_tokens": 4, "completion_tokens": 2})
         self.assertEqual(gw.extract_usage(b"not json"), {})
 

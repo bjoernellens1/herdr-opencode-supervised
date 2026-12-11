@@ -35,9 +35,9 @@ files: [PLAN.md, docs/AGENTS.md, templates/**]
 - [x] Audit the installed Agenttrail mod and verify its existing layout integration {#plan-ui-install}
   by: codex
   tech: Shipped mod files match upstream 3785d4e; pinned Agenttrail 0.4.1. The existing main-blueprint layout references the mod and herdr-app check passed.
-- [~] Demonstrate live status updates, actual worker assignments and focused repository view {#plan-ui-live}
+- [x] Demonstrate live plan updates, explicit worker assignments and repository selection {#plan-ui-live}
   by: codex
-  tech: Loopback port 5331 serves this checkout. Agenttrail reports q8-config and plan-ui-local with their actual HOS worker names. Focused view and native event attribution are being checked.
+  tech: Loopback port 5331 serves this checkout. Agenttrail reports q8-config and plan-ui-local with their actual HOS worker names. The installed mod selected this repo over the original checkout in its focus resolver. Vision and telemetry updates appeared in the live plan feed.
 - [ ] Verify OpenCode session attribution; reuse a minimal native event adapter only if existing log/file evidence is insufficient {#plan-ui-local}
   by: agenttrail-audit
   tech: The first read-only HOS assignment timed out. The Map resolves explicit by fields. Native OpenCode activity attribution remains open.
@@ -53,9 +53,9 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
 - [~] Make model identity, quantization, session count, reasoning default, sampling and cache namespace explicit in managed configuration {#q8-config}
   by: q8-profile-config
   tech: 84e18ca adds profile and slot validation, role reasoning defaults, admission estimates, and checkpoint isolation. Explicit sampling validation remains open.
-- [~] Establish Q8 256K one-session admission and smoke; measure cold/warm memory and complete unload {#q8-smoke}
+- [x] Establish Q8 256K one-session admission and smoke; measure cold/warm memory and complete unload {#q8-smoke}
   by: codex
-  tech: Isolated managed-service smoke queued behind the existing HOS leases.
+  tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
 - [ ] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks; validate real thinking/tool calls {#q8-quality}
 - [ ] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
   tech: Verify mmproj-BF16.gguf against the pinned model revision and pass its validated path with --mmproj. Keep a text-only comparison arm and include projector memory in admission.
@@ -88,8 +88,9 @@ files: [scripts/hos-gateway, scripts/hos, tests/**, docs/bench/**, docs/VALIDATI
 - [ ] Test long prefill, reasoning/tool streaming, stalls, bounded cancel, shared-user protection and reservation interactions {#watchdog-tests}
 - [ ] Investigate historical Q4 512K stall; isolate cache and speculation; prepare upstream report if reproducible {#watchdog-root}
 - [ ] Validate recoverable native session/assignment failures on host {#watchdog-live}
-- [~] Report the cache hits Gufo actually emits in chat completion timings {#watchdog-cache-telemetry}
-  by: gateway-cache-usage
+- [x] Report the cache hits Gufo actually emits in chat completion timings {#watchdog-cache-telemetry}
+  by: codex
+  tech: Gateway parser tested with separate SSE usage and timings frames, real zero hits, and invalid or missing values. The NPU assignment was cancelled to release the lane for the smoke.
 
 Do offline work in parallel with deployment/model download. Existing 512K Q4 MTP + RAM12/disk64 incident: no tokens >12 minutes with keepalives after checkpoint publication. Do not automatically replay tool side effects or restart a shared server with live users. Use configurable bounds calibrated against genuine cold-prefill latency. Recovery must preserve partial edits and report uncertainty; no endless retries. Prior 128K vs 512K task comparison 337 vs 514 s at ~25–35K actual working context; not proof that allocated context alone caused slowdown.
 

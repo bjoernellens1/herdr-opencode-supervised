@@ -50,6 +50,21 @@ The verifier checks the binary digest and version and starts it under Bubblewrap
 
 Live retrieval should use an explicitly reviewed corpus and the absolute checkout via `search --cwd`. Keep the source path and session/record IDs when retrieving the original. The pinned `usage` CLI has no `--cwd` filter and can scan sources to cache counters. Give it only the approved project corpus and a private writable index. Treat reconstructed counters as usage evidence alongside native logs. For the isolated OpenCode V2 profile, the reviewed corpus source derives from `~/.local/share/hos/opencode-v2/opencode` and is exposed through `OPENCODE_DATA_DIR`. HOS worker stdout JSONL and the OpenCode V2 database are distinct sources.
 
+When a linked checkout needs evidence captured in another checkout, use the
+approved source cwd and exact shared Git revision.
+
+```bash
+hos-context memex-find --source-checkout "$source_checkout" --worktree "$linked_checkout" \
+  --expect-revision "$approved_head" --index-root "$private_index" \
+  --memex "$verified_memex" --query "$search_phrase"
+```
+
+The operator supplies the canonical absolute paths and an owner-only index.
+HOS verifies both registered worktrees and the pinned Memex binary. It runs a
+bounded lexical search with the approved index mounted read-only in a private
+network namespace, then rechecks both worktrees before printing JSONL records.
+Each record carries the native source, session, record ID and source path.
+
 Native Memex tools can search across projects. Worker MCP permissions, global indexing and daemon enablement remain behind live scope and lifecycle qualification. Verify actual HOS OpenCode records and project/session identity before enabling capture or resume on live work. Keep native transcripts authoritative.
 
 ### 3.2 Claude-Mem — one local worker, all three runtimes

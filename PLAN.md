@@ -141,8 +141,9 @@ files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH
 - [x] Verify fixed RAM prefix reuse and post-restart SSD recovery on a controlled fixture (P0) {#context-cache}
   by: codex
   tech: Q8/DFlash2 with 8 GiB RAM budget and 64 GiB SSD cap reused 9,849 of 9,849 tokens warm and 9,844 after restart. Gufo reported the disk hit. Pressure and cross-agent behavior remain in the related gates.
-- [ ] Qualify stable session prefixes and cache-aware context management (P0) {#context-prefix}
-  tech: Keep role, reasoning effort, system prefix, tool definitions/order and response schema stable within each native session. Append evidence and task updates rather than rewrite history; preserve appropriate thinking items per API. Correctness, permission changes and required compaction override cache optimization. Test exact same-session reuse, cross-agent common prefixes and controlled invalidation; measure actual prompt_n/cache_n rather than assume hits.
+- [~] Qualify stable session prefixes and cache-aware context management (P0) {#context-prefix}
+  by: cloud-failover-signals
+  tech: The native timing fixture measures exact replay, a common prefix from two peer sockets, and isolated tool, schema, system and effort changes. CPU tests preserve missing counts and measurable zero as distinct results. Live Q8 counters, backend peer identity and sustained cache-aware agent turns remain open.
 - [~] Compare fixed RAM caching with Gufo dynamic reserve and assess a larger SSD budget (P1) {#context-cache-budget}
   by: cloud-vision
   tech: The native reserve can run under both inherited accelerator and experiment leases after CPU-tested model-plus-reserve admission. Managed cache defaults keep their fixed policy. Live pressure, eviction and recovery comparisons against the fixed cap and the SSD sizing decision remain open.

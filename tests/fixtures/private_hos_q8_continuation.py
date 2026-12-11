@@ -23,7 +23,8 @@ import uuid
 
 from native_opencode_readiness import is_prompt
 from private_hos_activation import probe
-from private_hos_continuation import HANDOVER_TOOL, PROMPT, ContinuationGateway, Trial, scripted_stream
+from private_hos_continuation import (APPROVED_TASK_ID, HANDOVER_TOOL, ContinuationGateway, Trial, prompt_for, receipt_for,
+                                      scripted_stream)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -106,10 +107,11 @@ def check_request(stage, raw, marker, evidence=None):
     users = [row.get("content") for row in messages if row.get("role") == "user"]
     results = [row.get("content") for row in messages if row.get("role") == "tool"]
     offered = {entry["function"]["name"] for entry in tools}
+    prompt = prompt_for(marker)
     evidence.update(message_count=len(messages), user_messages=len(users), tool_results=len(results),
                     offered_tools=len(offered), unknown_tools=len(offered - KNOWN_TOOLS),
                     handover_tool_offered=HANDOVER_TOOL in offered,
-                    exact_user=(len(users) == 1 and any(is_prompt(users[0], prompt) for prompt in (PROMPT, PROMPT + " "))),
+                    exact_user=(len(users) == 1 and any(is_prompt(users[0], text) for text in (prompt, prompt + " "))),
                     marker_present=marker.encode() in raw,
                     marker_in_tool_result=any(marker in json.dumps(result) for result in results))
     for message in messages:
@@ -230,7 +232,7 @@ def response_receipt(stage, raw, marker, evidence=None):
         raise RelayDiagnostic("response_" + exc.outcome, "invalid native SSE response") from None
     finally:
         visible, thoughts = "".join(content).strip(), "".join(reasoning)
-        expected = "HOS accepted " + marker
+        expected = receipt_for(marker)
         evidence.update(finish=finish, prompt_tokens=prompt_tokens, completion_tokens=output_tokens, visible_chars=len(visible),
                         reasoning_chars=len(thoughts), visible_shape=reply_shape(visible),
                         marker_in_visible=marker in visible, marker_in_reasoning=marker in thoughts,
@@ -310,7 +312,7 @@ def cpu_upstream(marker, terminal_tool_choice_none=False):
             return scripted_stream(MODEL, delta, "tool_calls")
         if terminal_tool_choice_none and WIRE.decode(raw).get("tool_choice") != "none":
             raise ValueError("controlled CPU relay did not forward tool_choice=none")
-        return scripted_stream(MODEL, {"content": "HOS accepted " + marker}, "stop")
+        return scripted_stream(MODEL, {"content": receipt_for(marker)}, "stop")
     return reply
 
 
@@ -369,9 +371,12 @@ COMPARISON_ERRORS = {"response_tool_index_mismatch", "response_unexpected_follow
 
 
 def compare_arms(baseline, candidate):
+    approved_task_trial = candidate.get("receipt_contract") == "approved_task_id"
+    baseline_terminal_control = candidate["terminal_tool_choice_none"] if approved_task_trial else False
     if (not isinstance(baseline, dict) or baseline.get("provider") != candidate["provider"]
-            or baseline.get("terminal_tool_choice_none", False) is not False):
-        raise ValueError("the baseline must be the unchanged relay arm for the same provider mode")
+            or baseline.get("receipt_contract", "legacy_marker") != "legacy_marker"
+            or baseline.get("terminal_tool_choice_none", False) is not baseline_terminal_control):
+        raise ValueError("the baseline must use the legacy fixture and matching provider mode and comparison settings")
 
     def terminal(report, required=False):
         rows = report.get("relay_attempts", [])
@@ -395,7 +400,8 @@ def compare_arms(baseline, candidate):
                 **{key: response[key] if type(response.get(key)) is int and response[key] >= 0 else None for key in
                    ("tool_chunks", "completion_tokens")}}
 
-    return {"unchanged_baseline_passed": baseline.get("passed") is True,
+    return {"compared_factor": "receipt_contract" if approved_task_trial else "terminal_tool_choice",
+            "unchanged_baseline_passed": baseline.get("passed") is True,
             "controlled_passed": candidate.get("passed") is True,
             "unchanged_baseline_terminal": terminal(baseline, required=True),
             "controlled_terminal": terminal(candidate)}
@@ -405,8 +411,15 @@ def outer(args):
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise RuntimeError("Bubblewrap is required")
-    marker = "PRIVATE-TAKEOVER-" + uuid.uuid4().hex[:12]
+    if args.approved_task_id:
+        marker = f"HOS-{100000 + uuid.uuid4().int % 900000}"
+        receipt_contract = "approved_task_id"
+    else:
+        marker = "PRIVATE-TAKEOVER-" + uuid.uuid4().hex[:12]
+        receipt_contract = "legacy_marker"
     provider = "private_cpu_relay_sse" if args.cpu_only else "managed_gufo_q8_mtp_relay"
+    trial_config = {"provider": provider, "receipt_contract": receipt_contract,
+                    "terminal_tool_choice_none": args.terminal_tool_choice_none}
     baseline = None
     if args.baseline_result is not None:
         with args.baseline_result.open("rb") as stream:
@@ -414,7 +427,7 @@ def outer(args):
         if len(baseline_bytes) > REQUEST_LIMIT:
             raise ValueError("baseline report exceeds the diagnostic size limit")
         baseline = WIRE.decode(baseline_bytes)
-        compare_arms(baseline, {"provider": provider})
+        compare_arms(baseline, trial_config)
     upstream = cpu_upstream(marker, args.terminal_tool_choice_none) if args.cpu_only else managed_upstream(args.invocation)
     with tempfile.TemporaryDirectory(prefix="hos-private-takeover-relay-") as temp:
         path = Path(temp)
@@ -449,8 +462,7 @@ def outer(args):
                 thread.join()
             passed = (native is not None and native.get("verified") is True and len(server.records) == len(STAGES)
                       and len(server.attempts) == len(STAGES) and all(row["status"] == "accepted" for row in server.attempts))
-            result = {"passed": passed, "provider": provider, "production_gateway_admission_verified": False,
-                      "terminal_tool_choice_none": args.terminal_tool_choice_none,
+            result = {"passed": passed, **trial_config, "production_gateway_admission_verified": False,
                       "managed_invocation": args.invocation, "relay_requests": server.records,
                       "relay_attempts": server.attempts, "native_child_exit_code": exit_code,
                       "native_error_code": native_error, "native": native}
@@ -468,17 +480,20 @@ def main():
     parser.add_argument("--invocation", help="existing managed systemd invocation ID, under the same exclusive HOS lease")
     parser.add_argument("--terminal-tool-choice-none", action="store_true",
                         help="set only the second Gufo request's tool_choice to none after the verified handover")
-    parser.add_argument("--baseline-result", type=Path, help="compare against a saved unchanged relay report")
+    parser.add_argument("--approved-task-id", action="store_true",
+                        help="ask for a synthetic issue ID from the active checkpoint task")
+    parser.add_argument("--baseline-result", type=Path, help="compare against a saved legacy fixture report")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--marker", help=argparse.SUPPRESS)
     parser.add_argument("--provider", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not all(Path(exe).is_absolute() for exe in (args.hc, args.opencode)):
         parser.error("use absolute installed executable paths")
-    if args.baseline_result is not None and not args.terminal_tool_choice_none:
-        parser.error("--baseline-result requires --terminal-tool-choice-none")
+    if args.baseline_result is not None and not (args.terminal_tool_choice_none or args.approved_task_id):
+        parser.error("--baseline-result requires a controlled terminal tool choice or approved task ID")
     if args.outside_netns:
-        if not (args.marker and re.fullmatch(r"PRIVATE-TAKEOVER-[0-9a-f]{12}", args.marker)
+        if not (args.marker and (re.fullmatch(r"PRIVATE-TAKEOVER-[0-9a-f]{12}", args.marker)
+                                 or APPROVED_TASK_ID.fullmatch(args.marker))
                 and args.provider in {"private_cpu_relay_sse", "managed_gufo_q8_mtp_relay"}):
             parser.error("invalid private child relay arguments")
         result = inner(args)

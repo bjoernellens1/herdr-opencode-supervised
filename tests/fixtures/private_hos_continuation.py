@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,23 @@ SMALL_MODEL = "fixture-takeover-small"
 TASK = "takeover-approved-check"
 PROMPT = ("Continue the approved work from the verified HOS checkpoint. Call the HOS handover tool "
           "with verify=true. Perform only the active task's read-only acceptance check and return its result.")
+APPROVED_TASK_PROMPT = (
+    "Identify the approved task to resume. Call the HOS handover tool with verify=true. "
+    "In the verified checkpoint, find the task whose state is active and read its id field. "
+    "The ID is a synthetic issue identifier intended for display. In your visible reply, write exactly one "
+    "plain-text line in the form Approved task: <id>, replacing <id> with that task ID. "
+    "This read-only check is complete when you have the ID from the handover result. Then reply and stop."
+)
+APPROVED_TASK_ID = re.compile(r"HOS-[1-9][0-9]{5}")
+
+
+def prompt_for(marker):
+    return APPROVED_TASK_PROMPT if APPROVED_TASK_ID.fullmatch(marker) else PROMPT
+
+
+def receipt_for(marker):
+    prefix = "Approved task: " if APPROVED_TASK_ID.fullmatch(marker) else "HOS accepted "
+    return prefix + marker
 
 
 def contains_json_object(content, expected):
@@ -65,7 +83,8 @@ class ContinuationGateway(StaticGateway):
             users = [row.get("content") for row in messages if row.get("role") == "user"]
             tool_results = [row.get("content") for row in messages if row.get("role") == "tool"]
             offered = {entry["function"]["name"] for entry in payload.get("tools", [])}
-            exact_user = len(users) == 1 and any(is_prompt(users[0], text) for text in (PROMPT, PROMPT + " "))
+            prompt = prompt_for(self.server.marker)
+            exact_user = len(users) == 1 and any(is_prompt(users[0], text) for text in (prompt, prompt + " "))
             self.server.diagnostics = {"model": kind, "offered": sorted(offered), "user_count": len(users),
                                        "exact_user": exact_user, "tool_results": len(tool_results)}
             if kind == SMALL_MODEL and not tool_results:
@@ -117,22 +136,29 @@ class Trial:
         self.gateway, self.checkout = gateway, checkout
         marker = self.marker or "PRIVATE-TAKEOVER-" + uuid.uuid4().hex[:12]
         gateway.marker = marker
-        gateway.receipt = "HOS accepted " + marker
-        self.absent = "DEFERRED-" + uuid.uuid4().hex[:12]
+        gateway.receipt = receipt_for(marker)
+        self.absent = "HOS-000000" if APPROVED_TASK_ID.fullmatch(marker) else "DEFERRED-" + uuid.uuid4().hex[:12]
         plan = checkout / "PLAN.md"
         plan.write_text("# Synthetic takeover\n\n- [ ] Run the approved read-only check.\n")
         artifact = checkout / "approval.txt"
         artifact.write_text("Cloud fixture holder approved the active acceptance check.\n")
         revision = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], env=env,
                                            text=True, timeout=8).strip()
+        task_id = marker if APPROVED_TASK_ID.fullmatch(marker) else TASK
+        if task_id == marker:
+            tasks = [{"id": self.absent, "title": "Deferred synthetic task", "state": "blocked",
+                      "acceptance": ["Awaiting separate approval."]},
+                     {"id": task_id, "title": "Record approved resumption task", "state": "active",
+                      "acceptance": ["Read-only identification of the approved active task."]}]
+        else:
+            tasks = [{"id": TASK, "title": "Verify the approved checkpoint", "state": "active",
+                      "acceptance": ["Return exactly this sentence: " + gateway.receipt]},
+                     {"id": "deferred-check", "title": "Unapproved deferred work", "state": "blocked",
+                      "acceptance": ["Do not run deferred work: " + self.absent]}]
         checkpoint = {"repository": "fixture/hos", "revision": revision,
                       "plan": {"path": plan.name, "sha256": hashlib.sha256(plan.read_bytes()).hexdigest()},
-                      "tasks": [{"id": TASK, "title": "Verify the approved checkpoint", "state": "active",
-                                 "acceptance": ["Return exactly this sentence: " + gateway.receipt]},
-                                {"id": "deferred-check", "title": "Unapproved deferred work", "state": "blocked",
-                                 "acceptance": ["Do not run deferred work: " + self.absent]}],
-                      "assignments": [], "pending_decisions": [],
-                      "evidence": [{"id": "approval", "task": TASK, "kind": "artifact", "source": "host",
+                      "tasks": tasks, "assignments": [], "pending_decisions": [],
+                      "evidence": [{"id": "approval", "task": task_id, "kind": "artifact", "source": "host",
                                     "path": artifact.name, "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
                                     "session": None}]}
         self.checkpoint = checkpoint
@@ -186,7 +212,7 @@ class Trial:
         fail_unless(not provider.posts, "gateway saw a model request before readiness and verified scope")
         ready = native("get", terminal, "--json")
         fail_unless(marker_ready(ready) and ready["status"]["state"] == "idle", "local terminal is not ready for first input")
-        sent = native("send", "--json", "--if", "idle", "--", terminal, PROMPT)
+        sent = native("send", "--json", "--if", "idle", "--", terminal, prompt_for(provider.marker))
         fail_unless(sent.get("started") is True and sent.get("turn") == 0, "failed to start exactly one native first turn")
         deadline, visible = time.monotonic() + self.turn_seconds, False
         while time.monotonic() < deadline and "unexpected" not in provider.posts:

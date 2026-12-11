@@ -111,6 +111,39 @@ arms. Fresh runs use a fresh synthetic acceptance marker, so the comparison
 concerns the outcome and the proven one-field intervention, with separate body
 hashes for each run. This flag applies only to the fixture relay.
 
+### Approved task ID trial
+
+The controlled tool-choice trial produced no follow-up tool calls. The marker
+appeared in reasoning only, and the visible response failed the exact receipt
+check. In the legacy fixture, the user turn asks for a general acceptance check
+and the tool data supplies the exact phrase as an instruction. The revised task
+puts the request and its output format in the native user turn. The verified
+checkpoint supplies a synthetic issue ID as the active task's `id` and places a
+blocked task before it. The model must reply with a single visible line of the
+form `Approved task: <id>` using the active ID. The ID is absent from the user
+turn and reaches the model through the exact verified MCP result.
+
+Use the same reserved Q8 profile and terminal tool choice as the earlier trial.
+The saved baseline must use the same provider mode and terminal tool choice.
+
+```bash
+# Run inside the approved existing managed service owner's reserved command.
+invocation=$(systemctl --user show --value --property=InvocationID hos-gpu.service)
+python3 tests/fixtures/private_hos_q8_continuation.py \
+  --invocation "$invocation" --terminal-tool-choice-none --approved-task-id \
+  --baseline-result /private/path/terminal-tool-control-result.json \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode \
+  > /private/path/approved-task-id-result.json
+```
+
+The report identifies `receipt_contract: approved_task_id` and compares
+sanitized outcomes with the saved baseline. The first request still must
+select `hos-handover_hos_handover` with `verify=true`. The checkpoint, artifact,
+checkout, generation, and terminal checks still apply. The model must finish
+with the exact visible line and zero additional tool calls. The relay records
+only hashes, counts, and fixed diagnostic fields. The comparison tests the
+revised task wording and checkpoint layout as a pair.
+
 This path measures real model behavior after private native activation. The
 private readiness endpoint is synthetic and requests go to the reserved native
 Gufo endpoint through the relay. The separate production gateway-admission gate

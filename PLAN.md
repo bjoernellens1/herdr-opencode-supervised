@@ -185,7 +185,9 @@ files: [scripts/hos, scripts/hos-mcp, scripts/hos-acp, scripts/hos-mirror, herdr
 - [~] Demonstrate Claude, Codex and local supervisors delegating native GPU/NPU workers {#native-delegation}
   by: cloud-sharing
   tech: The shared GPU worker path verifies the approved native action, terminal, checkout and Q8 lane before joining the HOS registry. CPU fixtures preserve the supervisor slot and assign durable reports to the same project. Live deployment and both accelerator paths still require qualification.
-- [ ] Demonstrate attach, steer, cancel, durable report, session recovery and parent disappearance {#native-recovery}
+- [~] Demonstrate attach, steer, cancel, durable report, session recovery and parent disappearance {#native-recovery}
+  by: cloud-sharing
+  tech: The real Herdr server canceled the exact scoped disposable worker. A private run killed the MCP adapter before it could record the receipt. Restart and reconciliation preserved the cancellation and the supervisor terminal. Remaining operations and sustained workload behavior still need qualification.
 
 Use exact pinned worktrees/HEAD and scoped assignments. Do not use hc send for TUI slash commands. Preserve one interactive native session per logical agent. No cloud model fallback.
 
@@ -267,8 +269,10 @@ files: [scripts/hos-supervisor, scripts/hos-mcp, scripts/hos-quota-hook, tests/*
   tech: The additive SQLite index distinguishes exhaustion by natural key and recovery epoch while retaining legacy signal rows. Terminal-linked report retries reuse the stored identity and acknowledgment. CPU tests cover history migration, simultaneous retries and stale recovery checks. External notifications can still repeat.
 - [~] Test crashes at each transition, duplicate/lost notification, ack-before-action, DB failure/contention, restart and malformed signal {#recovery-inject}
   by: cloud-sharing
-  tech: The acceptance fixture sends SIGKILL at reservation, simulated delivery and commit-reply boundaries. It verifies reconciliation after process quiescence, owner fencing, retry deduplication, report and ACK durability, and real SQLite writer contention. Actual native delivery and end-to-end recovery remain open.
-- [ ] Verify no lost durable reports or duplicate committed dispatch; document direct native/CLI actions outside managed fencing {#recovery-accept}
+  tech: The acceptance fixture sends SIGKILL at reservation, simulated delivery and commit-reply boundaries. It verifies reconciliation after process quiescence, owner fencing, retry deduplication, report and ACK durability, and real SQLite writer contention. A separate private native cancellation verified the journey from actual dispatch to an unresolved receipt, recovery and a fenced retired holder.
+- [~] Verify no lost durable reports or duplicate committed dispatch; document direct native/CLI actions outside managed fencing {#recovery-accept}
+  by: cloud-sharing
+  tech: Native cancellation dispatched once. The restarted adapter returned the pending reservation, which blocked transfer. Operator reconciliation persisted the exact receipt, the retry did not dispatch again, and the next generation fenced the old supervisor. The end-to-end workload gate remains open.
 
 At-least-once messaging with idempotent effects; do not promise exactly-once external actions without proof. Review F3 Stop/SessionStart recovery evidence and Codex manually-fed parser limitations before automatic transfer.
 

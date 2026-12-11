@@ -56,7 +56,7 @@ def load_launcher():
     return launcher
 
 
-def probe(args):
+def probe(args, after_activation=None):
     if (args.outside_netns == os.readlink("/proc/self/ns/net")
             or {name for _, name in socket.if_nameindex()} != {"lo"}
             or any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel"))):
@@ -146,6 +146,9 @@ def probe(args):
                 result["scope_attested"] = (row["argv"] == intent["argv"]
                                             and bindings == [f"{DELEGATION_SCOPE}={worker}"])
                 result["verified"] &= result["scope_attested"]
+            if result["verified"] and after_activation is not None:
+                result["recovery"] = after_activation(root, worker, env, native, controller, attempt)
+                result["verified"] &= not gateway.posts
         else:
             controller("check", "--holder", LOCAL, "--generation", "2", expect=3)
             result["local_fenced"] = True

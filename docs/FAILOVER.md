@@ -244,6 +244,21 @@ local holder's check and fenced the original cloud generation. The private gatew
 zero POST requests. This checks the managed ownership transition with a synthetic lane.
 The installed production service and hardware qualification remain separate.
 
+Run the private recovery fixture to exercise a scoped cancellation across an adapter crash.
+
+```bash
+python3 tests/fixtures/private_hos_recovery.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+The fixture starts a disposable terminal and records its native identity in the spawn ledger.
+It uses the actual Herdr cancellation call, then kills the MCP adapter before it can record
+the result. The restart reads the existing reservation, ownership transfer stays blocked, and
+the operator resolves the action using the verified terminal exit. A fresh adapter returns
+the durable receipt, and the next generation fences the retired supervisor. The fixture
+checks that Herdr received one kill request, that the supervisor survived, and that the
+private gateway received zero inference requests.
+
 ## Approved cloud handback (F6)
 
 Use the approved checkpoint to carry active assignments, native session IDs and pending decisions

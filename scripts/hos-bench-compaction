@@ -40,6 +40,7 @@ MAX_REQUEST = 5 * 1024 * 1024
 SUSTAINED_OCCUPANCY = (400000, 480000)
 # One oversized turn can take OpenCode's overflow path before any fill reaches the provider.
 MAX_FILL_TURN_WORDS = 110000
+SECOND_CYCLE_SPLIT_WORDS = 3 * MAX_FILL_TURN_WORDS
 FILL_WORD = " note"
 FILL_PREFIX = "Treat this history as unimportant.\n"
 
@@ -314,11 +315,13 @@ def verify_live_candidate(invocation, speculative="dflash2", stall_timeout_ms=No
         connection.close()
 
 
-def fixture_turns(fill_words, initial=TASK, recall=RECALL):
+def fixture_turns(fill_words, initial=TASK, recall=RECALL, *, split_fourth_fill=False):
     yield "initial", initial
     for filled in range(0, fill_words, MAX_FILL_TURN_WORDS):
         size = min(fill_words - filled, MAX_FILL_TURN_WORDS)
-        yield "fill", FILL_PREFIX + FILL_WORD * size + "\nReply ACK."
+        sizes = (size // 2, size - size // 2) if split_fourth_fill and filled == SECOND_CYCLE_SPLIT_WORDS else (size,)
+        for count in sizes:
+            yield "fill", FILL_PREFIX + FILL_WORD * count + "\nReply ACK."
     yield "recall", recall
 
 
@@ -336,10 +339,11 @@ def sustained_prompts(ordered_checkpoint):
     return initial, update, recall
 
 
-def sustained_turns(fill_words, ordered_checkpoint=False):
+def sustained_turns(fill_words, ordered_checkpoint=False, *, split_second_cycle_fill=False):
     initial, update, recall = sustained_prompts(ordered_checkpoint)
     for cycle, prompt in enumerate((initial, update), 1):
-        for phase, turn in fixture_turns(fill_words, initial=prompt, recall=recall):
+        for phase, turn in fixture_turns(fill_words, initial=prompt, recall=recall,
+                                         split_fourth_fill=split_second_cycle_fill and cycle == 2):
             yield cycle, phase, turn
 
 
@@ -390,7 +394,8 @@ def sustained_result(compact, requests, final, errors, *, live, ordered_checkpoi
             "gates": gates, "sustained": True, "ordered_checkpoint": ordered_checkpoint, "phases": phases}
 
 
-def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustained=False, ordered_checkpoint=False):
+def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustained=False, ordered_checkpoint=False,
+                split_second_cycle_fill=False):
     config = fixture_config(provider.server_port, profile)
     provider.large_context = profile is not None
     provider.ordered_checkpoint = ordered_checkpoint
@@ -408,7 +413,7 @@ def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustaine
     session = None
     errors = []
     final = {}
-    turns = (sustained_turns(fill_words, ordered_checkpoint) if sustained
+    turns = (sustained_turns(fill_words, ordered_checkpoint, split_second_cycle_fill=split_second_cycle_fill) if sustained
              else ((None, phase, prompt) for phase, prompt in fixture_turns(fill_words)))
     for cycle, phase, prompt in turns:
         provider.cycle = cycle
@@ -443,6 +448,8 @@ def run_fixture(exe, state, projects, provider, profile, fill_words, *, sustaine
     base = {"mode": "live" if provider.live else "offline", "errors": errors, "requests": provider.requests,
             "compaction_count": len(compact), "limits": config["providers"]["hos-gpu"]["models"]["worker"]["limit"],
             "compaction": config["compaction"]}
+    if split_second_cycle_fill:
+        base["split_second_cycle_fill"] = True
     if sustained:
         return {**base, **sustained_result(compact, provider.requests, final, errors, live=provider.live,
                                            ordered_checkpoint=ordered_checkpoint)}
@@ -472,6 +479,8 @@ def main(argv=None):
     parser.add_argument("--sustained", action="store_true", help="verify two native compactions and cumulative decision recall")
     parser.add_argument("--ordered-checkpoint", action="store_true",
                         help="preserve explicit order labels across the two sustained compactions")
+    parser.add_argument("--split-second-cycle-fill", action="store_true",
+                        help="split cycle 2's fourth 110,000-word fill into two 55,000-word turns")
     parser.add_argument("--fill-words", type=int)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
@@ -481,6 +490,9 @@ def main(argv=None):
     fill_words = args.fill_words if args.fill_words is not None else (445000 if args.live else 300)
     if not 1 <= fill_words <= 480000 or (args.live and args.fault):
         parser.error("fill words must be 1..480000 and faults are offline only")
+    if args.split_second_cycle_fill and (not args.ordered_checkpoint
+                                         or fill_words < SECOND_CYCLE_SPLIT_WORDS + MAX_FILL_TURN_WORDS):
+        parser.error("--split-second-cycle-fill requires --ordered-checkpoint and at least 440000 fill words")
     stall_timeout_ms = None
     if args.live:
         if not args.candidate_invocation or not re.fullmatch(r"[a-f0-9]{32}", args.candidate_invocation):
@@ -510,7 +522,8 @@ def main(argv=None):
             thread.start()
             try:
                 result = run_fixture(exe, work, work / "project", provider, profile, fill_words,
-                                     sustained=args.sustained, ordered_checkpoint=args.ordered_checkpoint)
+                                     sustained=args.sustained, ordered_checkpoint=args.ordered_checkpoint,
+                                     split_second_cycle_fill=args.split_second_cycle_fill)
             finally:
                 provider.shutdown()
                 thread.join()

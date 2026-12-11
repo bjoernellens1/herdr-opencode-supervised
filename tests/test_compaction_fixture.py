@@ -203,8 +203,46 @@ class FixtureQualification(unittest.TestCase):
         requests[-1]["checkpoint_has_order_labels"] = False
         self.assertFalse(reduce(checkpoints, requests, answers, [], live=False, ordered_checkpoint=True)["passed"])
 
-    def run_native_512k(self, *, sustained=False, ordered_checkpoint=False):
+    def test_split_second_cycle_changes_only_the_fourth_fill_turn(self):
         fixture = runpy.run_path(str(FIXTURE))
+
+        def schedule(split):
+            return [(cycle, phase, text.count(fixture["FILL_WORD"]) if phase == "fill" else text)
+                    for cycle, phase, text in fixture["sustained_turns"](445000, True, split_second_cycle_fill=split)]
+
+        original = schedule(False)
+        split_at = [position for position, row in enumerate(original) if row == (2, "fill", 110000)][3]
+        self.assertEqual(schedule(True), original[:split_at] + [(2, "fill", 55000)] * 2 + original[split_at + 1:])
+
+    @staticmethod
+    def frames_with_checkpoint_carryover(fake_frames):
+        long_reply_sent = False
+
+        def response(payload, phase, fault, messages, _usage, expected, **options):
+            nonlocal long_reply_sent
+            # Approximate usage from wire content and simulate the retained
+            # 16K completion from the ordered live trace. These counters are
+            # scripted and exercise OpenCode's native compaction decision.
+            usage = 115 + sum(len(str(item.get("content", ""))) for item in payload["messages"]) // 5
+            if " rest" in messages:
+                usage += 3300
+            frames = list(fake_frames(payload, phase, fault, messages, usage, expected, **options))
+            if (not long_reply_sent and phase == "fill" and "<conversation-checkpoint>" in messages
+                    and len(expected.get("decisions", ())) == 1):
+                long_reply_sent = True
+                frames[0]["choices"][0]["delta"]["content"] = " rest" * 16000
+                frames[-1]["usage"].update(completion_tokens=16384, total_tokens=usage + 16384)
+            frames[-1]["usage"]["prompt_tokens_details"] = {"cached_tokens": max(0, usage - 110100)}
+            return frames
+
+        return response
+
+    def run_native_512k(self, *, sustained=False, ordered_checkpoint=False, split_second_cycle_fill=False,
+                        checkpoint_carryover=False):
+        fixture = runpy.run_path(str(FIXTURE))
+        run = fixture["run_fixture"]
+        scripted = ({"fake_frames": self.frames_with_checkpoint_carryover(fixture["fake_frames"])}
+                    if checkpoint_carryover else {})
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
             projects = state / "project"
@@ -214,8 +252,9 @@ class FixtureQualification(unittest.TestCase):
                 thread = threading.Thread(target=provider.serve_forever)
                 thread.start()
                 try:
-                    result = fixture["run_fixture"](NATIVE, state, projects, provider, PROFILE_512K, 445000,
-                                                    sustained=sustained, ordered_checkpoint=ordered_checkpoint)
+                    with patch.dict(run.__globals__, scripted):
+                        result = run(NATIVE, state, projects, provider, PROFILE_512K, 445000, sustained=sustained,
+                                     ordered_checkpoint=ordered_checkpoint, split_second_cycle_fill=split_second_cycle_fill)
                 finally:
                     provider.shutdown()
                     thread.join()
@@ -254,6 +293,29 @@ class FixtureQualification(unittest.TestCase):
         for phase in result["phases"]:
             self.assertTrue(phase["gates"]["recorded_checkpoint_retains_order_labels"])
             self.assertTrue(phase["gates"]["recall_checkpoint_retains_order_labels"])
+
+    @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
+    def test_native_512k_split_retains_standalone_approval_with_checkpoint_carryover(self):
+        common = {"sustained": True, "ordered_checkpoint": True, "checkpoint_carryover": True}
+        original = self.run_native_512k(**common)
+        split = self.run_native_512k(**common, split_second_cycle_fill=True)
+        self.assertFalse(original["passed"], original)
+        self.assertTrue(split["passed"], split)
+        self.assertTrue(split["split_second_cycle_fill"])
+        for result in (original, split):
+            self.assertEqual(result["compaction_count"], 2)
+            self.assertTrue(any(row.get("completion_tokens") == 16384 for row in result["requests"]))
+            first, second = result["phases"]
+            self.assertTrue(400000 <= first["compaction_prompt_tokens"] <= 480000)
+            self.assertEqual(second["recall_answer"]["status"], "exact")
+        self.assertLess(original["phases"][1]["compaction_prompt_tokens"], 400000)
+        self.assertFalse(original["phases"][1]["gates"]["compaction_sources_match_cycle"])
+        self.assertTrue(400000 <= split["phases"][1]["compaction_prompt_tokens"] <= 480000)
+        self.assertTrue(split["phases"][1]["gates"]["compaction_sources_match_cycle"])
+        for result, standalone in ((original, False), (split, True)):
+            second, = [row for row in result["requests"] if row["phase"] == "compact" and row["cycle"] == 2]
+            self.assertTrue(second["contains_all_facts"])
+            self.assertEqual(second["contains_approval_update"], standalone)
 
     @unittest.skipUnless(NATIVE, "set HOS_TEST_OPENCODE to the actual OpenCode V2 executable")
     def test_native_compaction_fixture(self):

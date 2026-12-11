@@ -9,12 +9,15 @@ Exit codes: 0 ok, 2 usage/not found, 3 FENCED, 4 conflict. Ownership changes via
 commands or the opt-in staged activation protocol. The controller does not start processes.
 """
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 import uuid
@@ -75,6 +78,10 @@ CREATE TABLE IF NOT EXISTS exhaustion_keys(
 CREATE TABLE IF NOT EXISTS handovers(
     project TEXT PRIMARY KEY, sequence INTEGER NOT NULL, holder TEXT NOT NULL,
     generation INTEGER NOT NULL, updated REAL NOT NULL, checkpoint TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cloud_session_enrollments(
+    project TEXT NOT NULL, generation INTEGER NOT NULL, holder TEXT NOT NULL, id TEXT NOT NULL,
+    sequence INTEGER NOT NULL, pins TEXT NOT NULL, session TEXT, transcript TEXT,
+    PRIMARY KEY(project, generation));
 CREATE TABLE IF NOT EXISTS managed_handbacks(
     project TEXT NOT NULL, generation INTEGER NOT NULL, activation_id TEXT NOT NULL,
     local_holder TEXT NOT NULL, cloud_holder TEXT NOT NULL, checkpoint_sequence INTEGER NOT NULL,
@@ -118,6 +125,10 @@ HANDOVER_REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 HANDOVER_CHECKPOINT_BYTES = 32 * 1024
 HANDOVER_ARTIFACT_BYTES = 128 * 1024
 HANDOVER_REPORTS = 50
+CLOUD_HOOK_BYTES = 16 * 1024
+CLOUD_SESSION = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+CODEX_ROLLOUT = re.compile(
+    r"rollout-([0-9]{4})-([0-9]{2})-([0-9]{2})T[0-9]{2}-[0-9]{2}-[0-9]{2}-(.+)\.jsonl")
 HANDOVER_SOURCES = {
     "artifact": ("host",),
     "transcript": ("claude", "codex", "opencode"),
@@ -1089,6 +1100,225 @@ def cmd_handover_save(args):
     return EXIT_OK
 
 
+def cloud_scope(args):
+    handover_scope(args.project)
+    if (not handover_match(args.holder, IDENTITY) or activation_provider(args.holder) != args.source
+            or not 1 <= args.generation <= 2**63 - 1):
+        raise Usage("cloud session requires a matching cloud holder, provider and positive generation")
+
+
+def require_cloud_owner(db, args):
+    if require_current(db, args.project, args.holder, args.generation) is None:
+        raise Fenced("FENCED: cloud session enrollment requires a managed project")
+
+
+def cloud_checkpoint_row(db, project):
+    return db.execute("SELECT * FROM handovers WHERE project=?", (project,)).fetchone()
+
+
+def cloud_checkpoint(db, args, sequence, task, assignment):
+    row = cloud_checkpoint_row(db, args.project)
+    if row is None or (row["sequence"], row["holder"], row["generation"]) != (
+            sequence, args.holder, args.generation):
+        raise Conflict("cloud enrollment requires the exact checkpoint reviewed by the current owner")
+    checkpoint = json.loads(row["checkpoint"])
+    expected = {"name": assignment, "task": task, "source": args.source, "session": None}
+    if (checkpoint["plan"]["path"] != "PLAN.md" or expected not in checkpoint["assignments"]
+            or not any(entry["id"] == task and entry["state"] == "active" for entry in checkpoint["tasks"])):
+        raise Conflict("checkpoint does not approve this active task and pending cloud assignment")
+    return row, checkpoint
+
+
+def cloud_absolute(value):
+    if not handover_prose(value, 4096):
+        raise Usage("cloud enrollment requires bounded canonical absolute paths")
+    path = Path(value)
+    if path.anchor != "/" or str(path) != value or ".." in path.parts or path == Path("/"):
+        raise Usage("cloud enrollment requires bounded canonical absolute paths")
+    return path
+
+
+def cloud_directory(path):
+    if path.resolve(strict=True) != path:
+        raise Conflict("cloud enrollment directory contains a symbolic link")
+    info = path.stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise Conflict("cloud enrollment requires existing directories")
+    return [info.st_dev, info.st_ino]
+
+
+def cloud_git(path):
+    clean_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    command = ["git", "-C", str(path), "rev-parse", "--path-format=absolute",
+               "--show-toplevel", "--git-common-dir", "HEAD"]
+    result = subprocess.run(command, env=clean_env, capture_output=True, text=True, timeout=2)
+    parts = result.stdout.splitlines()
+    if result.returncode or len(parts) != 3 or parts[0] != str(path) or not HANDOVER_REVISION.fullmatch(parts[2]):
+        raise Conflict("cloud enrollment requires exact Git worktree roots and a full revision")
+    return str(Path(parts[1]).resolve(strict=True)), parts[2]
+
+
+def cloud_transcript(source, root, value, session):
+    path = cloud_absolute(value)
+    if not path.is_relative_to(root):
+        raise Conflict("native transcript path is outside the approved provider root")
+    relative = path.relative_to(root)
+    if source == "codex":
+        match = CODEX_ROLLOUT.fullmatch(relative.name)
+        matches = match is not None and (*relative.parts[:-1], session) == match.groups()
+    else:
+        matches = relative.parts == (session + ".jsonl",)
+    if not matches or path.resolve(strict=False) != path:
+        raise Conflict("native transcript path does not match the approved session")
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise Conflict("native transcript path must point to a regular file")
+    except FileNotFoundError:
+        pass  # The startup hook can report its final pathname before creating the transcript.
+    return str(relative)
+
+
+def cloud_files(pins, hook=None):
+    repo, worktree, root = (cloud_absolute(pins[key]) for key in ("repo", "worktree", "provider_root"))
+    transcript = None
+
+    def snapshot():
+        return ([cloud_directory(path) for path in (repo, worktree, root)],
+                cloud_git(repo), cloud_git(worktree), artifact_bytes(str(repo), "PLAN.md"))
+
+    try:
+        before = snapshot()
+        (directories, (repo_common, _), (worktree_common, revision), (status, plan)) = before
+        if (repo_common != worktree_common or revision != pins["revision"] or status != "present"
+                or hashlib.sha256(plan).hexdigest() != pins["plan_sha256"]):
+            raise Conflict("cloud enrollment files do not match the approved project, revision and plan")
+        if hook is not None and hook["transcript_path"] is not None:
+            transcript = cloud_transcript(pins["source"], root, hook["transcript_path"], hook["session_id"])
+        if before != snapshot():
+            raise Conflict("cloud enrollment files changed during verification")
+    except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError):
+        raise Conflict("cloud enrollment files or Git metadata are unavailable") from None
+    return {"git_common": repo_common, "directories": directories}, transcript
+
+
+def cloud_enrollment(db, args):
+    return db.execute("SELECT * FROM cloud_session_enrollments WHERE project=? AND generation=?",
+                      (args.project, args.generation)).fetchone()
+
+
+def cloud_enrollment_identity(row):
+    return tuple(row[key] for key in ("project", "generation", "holder", "id", "sequence", "pins")) if row else None
+
+
+def begin_cloud_write(db, args, checkpoint):
+    db.execute("BEGIN IMMEDIATE")
+    require_cloud_owner(db, args)
+    if cloud_checkpoint_row(db, args.project) != checkpoint:
+        raise Conflict("checkpoint changed during cloud enrollment verification")
+    return cloud_enrollment(db, args)
+
+
+def cloud_enrollment_result(row):
+    return {"id": row["id"], "generation": row["generation"], "sequence": row["sequence"],
+            "session": row["session"], "path_bound": row["transcript"] is not None}
+
+
+def cmd_cloud_enroll(args):
+    cloud_scope(args)
+    if (not handover_match(args.task, IDENTITY) or not handover_match(args.assignment, IDENTITY)
+            or not 1 <= args.expect_sequence <= 2**63 - 1):
+        raise Usage("cloud enrollment requires an exact checkpoint sequence, task and assignment")
+    with closing(connect(args.project)) as db, db:
+        db.execute("BEGIN")
+        require_cloud_owner(db, args)
+        checkpoint_row, checkpoint = cloud_checkpoint(db, args, args.expect_sequence, args.task, args.assignment)
+        existing = cloud_enrollment(db, args)
+        db.commit()
+        pins = {"repo": args.repo, "worktree": args.worktree, "provider_root": args.provider_root,
+                "source": args.source, "task": args.task, "assignment": args.assignment,
+                "revision": checkpoint["revision"], "plan_sha256": checkpoint["plan"]["sha256"]}
+        filesystem, _ = cloud_files(pins)
+        pins.update(filesystem)
+        row = begin_cloud_write(db, args, checkpoint_row)
+        if existing is not None and cloud_enrollment_identity(existing) != cloud_enrollment_identity(row):
+            raise Conflict("cloud enrollment changed during verification")
+        if row is None:
+            db.execute("INSERT INTO cloud_session_enrollments (project,generation,holder,id,sequence,pins) "
+                       "VALUES (?,?,?,?,?,?)",
+                       (args.project, args.generation, args.holder, uuid.uuid4().hex,
+                        args.expect_sequence, json.dumps(pins)))
+            row = cloud_enrollment(db, args)
+            journal(db, args.project, "cloud_session_enrolled",
+                    {"id": row["id"], "generation": args.generation, "sequence": args.expect_sequence})
+        elif (row["holder"], row["sequence"], json.loads(row["pins"])) != (args.holder, args.expect_sequence, pins):
+            raise Conflict("owner generation already has a different cloud enrollment")
+        result = cloud_enrollment_result(row)
+    print(json.dumps(result))
+    return EXIT_OK
+
+
+def read_cloud_hook():
+    raw = sys.stdin.buffer.read(CLOUD_HOOK_BYTES + 1)
+    if len(raw) > CLOUD_HOOK_BYTES:
+        raise Usage("cloud hook payload exceeds 16 KiB")
+    try:
+        hook = handover_json(raw)
+    except (ValueError, RecursionError):
+        raise Usage("cloud hook payload must be valid JSON") from None
+    if (not isinstance(hook, dict) or not handover_match(hook.get("session_id"), CLOUD_SESSION)
+            or hook.get("agent_id") is not None or hook.get("is_sidechain", False) is not False
+            or not handover_prose(hook.get("cwd"), 4096) or "transcript_path" not in hook):
+        raise Usage("cloud hook requires root session metadata")
+    if (hook.get("hook_event_name") != "SessionEnd"
+            and (hook.get("hook_event_name"), hook.get("source")) != ("SessionStart", "startup")):
+        raise Usage("cloud hook requires a fresh SessionStart or the bound session's SessionEnd")
+    return hook
+
+
+def cmd_cloud_bind(args):
+    cloud_scope(args)
+    if not re.fullmatch(r"[a-f0-9]{32}", args.enrollment):
+        raise Usage("cloud bind requires the enrollment receipt ID")
+    hook = read_cloud_hook()
+    with closing(connect(args.project)) as db, db:
+        db.execute("BEGIN")
+        require_cloud_owner(db, args)
+        row = cloud_enrollment(db, args)
+        if row is None or (row["id"], row["holder"]) != (args.enrollment, args.holder):
+            raise Conflict("cloud hook does not match this owner's enrollment")
+        pins = json.loads(row["pins"])
+        if (pins["source"] != args.source or hook["cwd"] != pins["worktree"]
+                or row["session"] not in (None, hook["session_id"])):
+            raise Conflict("cloud hook does not match the enrolled provider, worktree and session")
+        if row["session"] is None and hook["hook_event_name"] != "SessionStart":
+            raise Conflict("cloud hook cannot bind a session without its fresh startup")
+        checkpoint, _ = cloud_checkpoint(db, args, row["sequence"], pins["task"], pins["assignment"])
+        db.commit()
+        filesystem, transcript = cloud_files(pins, hook)
+        if any(pins[key] != value for key, value in filesystem.items()):
+            raise Conflict("cloud enrollment directory or Git identity changed")
+        if transcript is not None and row["transcript"] not in (None, transcript):
+            raise Conflict("cloud hook transcript conflicts with the bound path")
+        session, transcript = hook["session_id"], transcript or row["transcript"]
+        current = begin_cloud_write(db, args, checkpoint)
+        if current != row:
+            # A matching concurrent retry may already have completed this bind.
+            if (cloud_enrollment_identity(current) != cloud_enrollment_identity(row)
+                    or current["session"] != session
+                    or (transcript is not None and current["transcript"] != transcript)):
+                raise Conflict("cloud enrollment changed during verification")
+            row = current
+        elif (session, transcript) != (row["session"], row["transcript"]):
+            db.execute("UPDATE cloud_session_enrollments SET session=?, transcript=? WHERE project=? AND generation=?",
+                       (session, transcript, args.project, args.generation))
+            journal(db, args.project, "cloud_session_bound",
+                    {"id": row["id"], "generation": args.generation, "path_bound": transcript is not None})
+            row = cloud_enrollment(db, args)
+        result = cloud_enrollment_result(row)
+    print(json.dumps(result))
+    return EXIT_OK
+
+
 def require_handback_checkpoint(db, args, local_holder):
     row = db.execute("SELECT holder, generation, sequence FROM handovers WHERE project=?",
                      (args.project,)).fetchone()
@@ -1661,6 +1891,25 @@ def main(argv=None):
     s = sub.add_parser("handover-context", help="also verify local checkpoint evidence")
     s.add_argument("--artifact-root", help="trusted directory (default: $HOS_HANDOVER_ARTIFACT_ROOT)")
     for command, purpose in (
+        ("cloud-session-enroll", "approve one native cloud session for the current checkpoint and owner"),
+        ("cloud-session-bind", "bind root lifecycle metadata from a trusted native hook on stdin"),
+    ):
+        s = sub.add_parser(command, help=purpose)
+        s.add_argument("--holder", required=True)
+        s.add_argument("--generation", type=int, required=True)
+        s.add_argument("--source", choices=("codex", "claude"), required=True)
+        if command == "cloud-session-enroll":
+            s.add_argument("--expect-sequence", type=int, required=True)
+            s.add_argument("--task", required=True)
+            s.add_argument("--assignment", required=True)
+            s.add_argument("--repo", required=True, help="canonical Git worktree holding PLAN.md")
+            s.add_argument("--worktree", required=True, help="exact Git worktree for the native session")
+            s.add_argument("--provider-root", required=True,
+                           help="approved Codex sessions root or exact Claude project directory")
+            s.add_argument("--approve", required=True, action="store_true")
+        else:
+            s.add_argument("--enrollment", required=True, help="receipt supplied by the approved launcher")
+    for command, purpose in (
         ("handback-stage", "fence local delegation and stage the approved checkpoint for cloud handback"),
         ("handback-claim", "activate the approved cloud holder after verifying the staged authority"),
         ("handback-abort", "restore the local holder at a new generation"),
@@ -1706,6 +1955,7 @@ def main(argv=None):
                 "activation-finalize": cmd_activation_finalize, "activation-rebind": cmd_activation_rebind,
                 "handover-save": cmd_handover_save,
                 "handover-read": cmd_handover_read, "handover-context": cmd_handover_read,
+                "cloud-session-enroll": cmd_cloud_enroll, "cloud-session-bind": cmd_cloud_bind,
                 "handback-stage": cmd_managed_handback, "handback-claim": cmd_managed_handback,
                 "handback-abort": cmd_managed_handback,
                 "action-approve": lambda args: action_authorization(args, reserve=False),

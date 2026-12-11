@@ -1,17 +1,48 @@
 # Project-scoped HOS delegation
 
-For a named managed project, the MCP adapter exposes `hos_spawn` through the F7 action ledger.
+For a named managed project, the MCP adapter exposes `hos_spawn` and `hos_cancel` through the F7 action ledger.
 It also keeps the project's durable inbox, handover reader, acknowledgement and claim tools for cloud supervisors.
 The named-project interface omits commands that would address a worker by a global Herdr name.
 An unmanaged adapter and the legacy default-project interface keep their previous behavior.
+
+## Cancel an approved worker
+
+Pass `action_id` for the newly approved cancellation and `spawn_action_id` for the worker's
+existing applied spawn. The ledger reference supplies the exact Herdr core and address.
+The adapter checks that core, the native terminal's address and checkout, and the original
+project, spawn and worktree labels. A current holder can approve cancellation of a worker
+spawned by an earlier owner generation of the same project.
+
+Approve `--kind cancel` with `--target terminal:<reference>`. The payload digest is SHA-256
+of the UTF-8 encoding of compact JSON with sorted keys and the two fields `reference`
+and `spawn_action_id`. Obtain the reference from `action-status SPAWN_ID` in the same project.
+For example, the following prints the digest for the inspected values.
+
+```bash
+python3 - "$spawn_action_id" "$reference" <<'PY'
+import hashlib
+import json
+import sys
+
+payload = {"spawn_action_id": sys.argv[1], "reference": sys.argv[2]}
+print(hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
+PY
+```
+
+Only a newly granted cancellation can call `hc kill`. A matching finished terminal already
+satisfies the cancellation. A lost kill response or an unverified exit leaves a durable
+uncertain action. Use `action-status` and verify the same terminal before recording an outcome.
+Retries never send another kill. The worker's normal HOS cleanup releases its own resources.
+
+## Spawn a worker
 
 A trusted operator sets `HOS_SUPERVISOR_PROJECT`, `HOS_SUPERVISOR_ID`, `HOS_MCP_PROJECT_ROOT` and
 `HOS_MCP_DELEGATION_WORKTREE` when registering the MCP adapter. The project root and the distinct
 linked worker checkout must both be Git roots and share a Git common directory. A managed local
 supervisor uses its verified native terminal checkout as the project root and requires its
-original activation ID, terminal and explicit generation. Its adapter exposes spawn only when
-a separate worker worktree is configured. The local OpenCode role needs a separately qualified
-permission for this tool before the model can call it.
+original activation ID, terminal and explicit generation. Its adapter exposes delegation when
+a separate worker worktree is configured. The local OpenCode role needs separately qualified
+tool permissions before the model can call them.
 
 Cloud-originated spawn uses the ordinary interactive worker template and its accelerator admission.
 GPU workers under the activated local supervisor use the shared path described below.

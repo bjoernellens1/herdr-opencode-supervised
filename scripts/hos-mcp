@@ -289,6 +289,91 @@ def t_scoped_spawn(a):
                                      "--outcome", "applied", "--reference", f"{core}:{address}"))
 
 
+def observed_spawn_worker(project, spawn_id, core, address, worktree):
+    if native_core() != core:
+        raise RuntimeError("recorded worker belongs to a different Herdr core")
+    terminal = json_object(hc("get", address, "--json", timeout=5))
+    labels = terminal.get("labels")
+    cwd = terminal.get("cwd")
+    state = terminal.get("state")
+    expected_labels = {"hos-project": project, "hos-action": spawn_id, "hos-worktree": worktree}
+    if (terminal.get("address") != address or state not in ("live", "finished")
+            or not isinstance(cwd, str) or not Path(cwd).is_absolute()
+            or hashlib.sha256(os.fsencode(cwd)).hexdigest() != worktree
+            or not isinstance(labels, dict) or any(labels.get(k) != v for k, v in expected_labels.items())
+            or "hos-activation" in labels or terminal.get("keep", False) is not False):
+        raise RuntimeError("native terminal does not match the recorded project worker")
+    if state == "finished" and terminal.get("reason") not in (
+            "exited", "killed", "signaled", "host_shutdown", "server_stop", "stopped_by_restart"):
+        raise RuntimeError("native worker has no verified terminal exit")
+    return state
+
+
+def t_scoped_cancel(args):
+    """Cancel only the verified terminal from a same-project approved spawn."""
+    require_current()
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+    if not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder) or GEN is None:
+        raise RuntimeError("FENCED: managed cancellation requires an explicit project and holder generation")
+    if (not isinstance(args, dict) or set(args) != {"action_id", "spawn_action_id"}
+            or not all(isinstance(value, str) and IDENTITY.fullmatch(value) for value in args.values())
+            or args["action_id"] == args["spawn_action_id"]):
+        raise ValueError("managed cancellation requires distinct action_id and spawn_action_id values")
+    action_id, spawn_id = args["action_id"], args["spawn_action_id"]
+    scope = scoped_parent(project, holder, GEN)
+    spawn = project_action(project, "action-status", spawn_id)
+    reference = spawn.get("reference")
+    match = re.fullmatch(r"([a-f0-9]{32}):(t[0-9a-z]+)", reference) if isinstance(reference, str) else None
+    spawn_target = spawn.get("target")
+    if (spawn.get("project") != project or spawn.get("id") != spawn_id or spawn.get("kind") != "spawn"
+            or spawn.get("state") != "applied" or match is None or not isinstance(spawn_target, str)
+            or type(spawn.get("generation")) is not int or not 1 <= spawn["generation"] <= GEN):
+        raise RuntimeError("cancellation requires an applied spawn in this project")
+    core, address = match.groups()
+    target_match = re.fullmatch(rf"worktree:{core}:([a-f0-9]{{64}})", spawn_target)
+    if target_match is None:
+        raise RuntimeError("spawn worktree identity does not match the recorded Herdr core")
+    worktree = target_match[1]
+    target = f"terminal:{reference}"
+    payload = {"spawn_action_id": spawn_id, "reference": reference}
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    pin = ("--holder", holder, "--generation", str(GEN))
+    reservation = project_action(project, "action-reserve", action_id, *pin,
+                                 "--kind", "cancel", "--target", target, "--payload-sha256", digest)
+    row = reservation.get("action")
+    identity = {"id": action_id, "project": project, "holder": holder, "generation": GEN,
+                "kind": "cancel", "target": target, "payload_sha256": digest}
+    if not isinstance(row, dict) or any(row.get(k) != v for k, v in identity.items()):
+        raise RuntimeError("invalid managed cancellation reservation; inspect action-status")
+    if reservation.get("granted") is not True:
+        return json.dumps(row)
+    if row.get("state") != "reserved":
+        raise RuntimeError("invalid managed cancellation grant; inspect action-status")
+
+    try:
+        require_current()
+        if scoped_parent(project, holder, GEN) != scope:
+            raise RuntimeError("supervisor scope changed after reservation")
+        state = observed_spawn_worker(project, spawn_id, core, address, worktree)
+        if state == "live" and native_core() != core:
+            raise RuntimeError("Herdr core changed before cancellation")
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+        project_action(project, "action-resolve", action_id, *pin, "--outcome", "absent")
+        raise RuntimeError(f"managed cancellation refused before delivery: {exc}") from exc
+
+    if state == "live":
+        try:
+            hc("kill", address, "--json", timeout=10)
+            if observed_spawn_worker(project, spawn_id, core, address, worktree) != "finished":
+                raise RuntimeError("worker has no verified terminal exit after cancellation")
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+            project_action(project, "action-resolve", action_id, *pin, "--outcome", "unknown")
+            raise RuntimeError("managed cancellation outcome is uncertain; reconcile the native worker") from exc
+    return json.dumps(project_action(project, "action-resolve", action_id, *pin,
+                                     "--outcome", "applied", "--reference", reference))
+
+
 def t_send(a):
     require_current()
     text = a.get("text", "")
@@ -380,9 +465,12 @@ TOOLS = {
 
 SCOPED_SPAWN_FIELDS = {"action_id": STR, "role": {"type": "string", "enum": list(WORKER_ROLES)},
                        "name": STR, "task": STR, "expected_head": STR}
+SCOPED_CANCEL_FIELDS = {"action_id": STR, "spawn_action_id": STR}
 SCOPED_TOOLS = {
     "hos_spawn": ("Start one preapproved worker on this project's configured worktree.", SCOPED_SPAWN_FIELDS,
                   list(SCOPED_SPAWN_FIELDS), t_scoped_spawn),
+    "hos_cancel": ("Cancel the worker from a recorded spawn after separate approval.", SCOPED_CANCEL_FIELDS,
+                   list(SCOPED_CANCEL_FIELDS), t_scoped_cancel),
     "hos_inbox": TOOLS["hos_inbox"],
     "hos_handover": TOOLS["hos_handover"],
     "hos_ack": TOOLS["hos_ack"],
@@ -394,7 +482,8 @@ def active_tools():
     local = os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") == "1"
     if os.environ.get("HOS_SUPERVISOR_ID") and os.environ.get("HOS_SUPERVISOR_PROJECT", "default") != "default":
         if local:
-            return {"hos_spawn": SCOPED_TOOLS["hos_spawn"]} if os.environ.get("HOS_MCP_DELEGATION_WORKTREE") else {}
+            return {name: SCOPED_TOOLS[name] for name in ("hos_spawn", "hos_cancel")} \
+                if os.environ.get("HOS_MCP_DELEGATION_WORKTREE") else {}
         return SCOPED_TOOLS
     return {} if local else TOOLS
 

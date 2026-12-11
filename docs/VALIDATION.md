@@ -114,12 +114,26 @@ exact reply, with the first visible output at 15.18 s. A 3-second diagnostic
 had timed out before progress arrived. The test restored the original gateway
 settings and released the managed GPU lease.
 
+`tests/fixtures/private_opencode_prefill.py --opencode /path/to/opencode` checks
+native client compatibility with an isolated scripted Gufo provider. Installed
+OpenCode 2.5.1 displayed the exact final reply through the real gateway after
+three advancing frames extended a logical 1.0-second deadline to the first
+visible output at 2.2 seconds. The HTTP control without opt-in timed out. The
+fixture runs with loopback-only networking and no accelerator access.
+
 After PR #38, `hos-install` deployed merged `54478de` at an idle boundary
 using a sealed snapshot of 39 files and four symlinks. All 14 installed
 runtime scripts matched that commit. The host profile and isolated OpenCode
 configuration matched the snapshot byte-for-byte, with Q4/MTP, 128K and one
 slot still selected. `hos doctor` succeeded. The restarted gateway answered
 on both routes with the managed GPU and NPU units unloaded. [Merged main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48842256920)
+
+Installed main `893a425` from a new sealed snapshot and verified all 14 runtime
+scripts, the restarted gateway, and the original Q4/MTP 128K one-slot profile.
+The installed gateway returned 413 immediately for a Content-Length of
+8,388,609 bytes without receiving the body. A deliberately truncated request
+declaring exactly 8,388,608 bytes reached the reader and returned 400. Neither
+request loaded a backend. [Merged main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48846962829)
 
 PR #29 merged at `3391c82`, with the same source tree as tested head `b08532f`.
 Both exact-head GitHub checks and merged main CI passed. The local suite ran 638

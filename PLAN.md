@@ -2,7 +2,7 @@
 
 HOS only. Do not modify, review or benchmark SceneWeave. Native Herdr-core remains the orchestration foundation; reuse the current HOS gateway, leases, supervisor store, native sessions and context tools. This is the single active planning register; docs/VALIDATION.md and benchmark artifacts hold evidence, not a second roadmap.
 
-Snapshot: 2026-12-11, main c25bd11; PRs #24–28 merged. PR #29 carries the active Q8 qualification branch. The gateway and profile suite passed 353 tests and 1,185 subtests. Q4/MTP with one slot serves production. Q8/DFlash2 passed a short-input smoke at 256K with one slot. Long-context, concurrent-slot and paired workload qualification are open. Check actual remote/local revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced, not that an entire feature is production-ready; [~] means active work, [!] a known blocker, [ ] outstanding. Stable IDs are for Agenttrail. Supervisors update status, by: (actual agent name), evidence and decisions as work proceeds. Do not fabricate assignments or mark tasks done on code presence alone.
+Snapshot: 2026-12-11, main c25bd11; PRs #24–28 merged. PR #29 carries the active Q8 qualification branch. The gateway and profile suite passed 353 tests and 1,185 subtests. Q4/MTP with one slot serves production. All four short-input API arms and a Q8/DFlash2 two-slot 151K-token retrieval fixture passed at 256K. Paired agent trials, repeatability and 512K qualification are open. Check actual remote/local revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced, not that an entire feature is production-ready; [~] means active work, [!] a known blocker, [ ] outstanding. Stable IDs are for Agenttrail. Supervisors update status, by: (actual agent name), evidence and decisions as work proceeds. Do not fabricate assignments or mark tasks done on code presence alone.
 
 ## Integrated foundation {#foundation}
 files: [scripts/hos, scripts/hos-mcp, scripts/hos-supervisor, scripts/hos-quota-hook, scripts/hos-gateway, config/**]
@@ -60,7 +60,7 @@ files: [scripts/gpu-server, scripts/hos, scripts/hos-gateway, config/host.env.ex
 - [x] Establish Q8 256K one-session admission and smoke; measure cold/warm memory and complete unload {#q8-smoke}
   by: codex
   tech: Managed Gufo 0.41.0 served two reasoning and tool-call fixtures. Ready 14.2 s, minimum available memory approximately 58.8 GiB, and 104.5 GiB after unload. Initial smoke used 182-token prompts.
-- [~] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
+- [ ] Compare Q4/Q8 and MTP/DFlash2 on matched HOS coding and review tasks {#q8-quality}
   by: codex
   tech: docs/bench/Q8_TASKS.md defines 12 matched tasks. The NPU drafting assignment reached its deadline. All four short-input API arms passed. Paired agent-loop scoring remains open.
 - [ ] Pin the matching BF16 vision projector and expose a managed vision toggle {#q8-vision-projector}
@@ -125,12 +125,13 @@ needs: [q8, watchdog, sharing]
 files: [scripts/hos, scripts/gpu-server, scripts/hos-gateway, docs/CONTEXT_BENCH.md, docs/bench/**]
 - [x] Preserve previous Q4 128K/512K retrieval, cache and agent-loop evidence {#context-q4}
   tech: docs/CONTEXT_BENCH.md, docs/VALIDATION.md, docs/bench/.
-- [~] Validate Q8 256K at useful occupancy with one and then two slots {#context-256}
+- [ ] Validate Q8 256K at useful occupancy with one and two slots {#context-256}
   by: codex
-  tech: Two-slot long-input fixture queued under the existing HOS reservation.
+  tech: Both simultaneous 151,293-token requests returned the exact markers at 256K with two slots. Available RAM stayed above 52.9 GiB. Separate one-slot long-input timing and repeatability remain open.
 - [ ] Validate Q8 512K with real >100K working contexts, retrieval near usable limit and compaction retention {#context-512}
-- [ ] Qualify fixed RAM prefix caching and post-restart SSD reuse (P0) {#context-cache}
-  tech: Measure cold and warm cache behavior and record Gufo timings.cache_n wherever emitted. Use a private 64 GiB SSD checkpoint budget in the first persistence arm.
+- [~] Qualify fixed RAM prefix caching and post-restart SSD reuse (P0) {#context-cache}
+  by: codex
+  tech: A private 8 GiB RAM and 64 GiB SSD checkpoint candidate is running the cold, warm and restart comparison.
 - [ ] Qualify stable session prefixes and cache-aware context management (P0) {#context-prefix}
   tech: Keep role, reasoning effort, system prefix, tool definitions/order and response schema stable within each native session. Append evidence and task updates rather than rewrite history; preserve appropriate thinking items per API. Correctness, permission changes and required compaction override cache optimization. Test exact same-session reuse, cross-agent common prefixes and controlled invalidation; measure actual prompt_n/cache_n rather than assume hits.
 - [ ] Compare fixed RAM caching with Gufo dynamic reserve and assess a larger SSD budget (P1) {#context-cache-budget}

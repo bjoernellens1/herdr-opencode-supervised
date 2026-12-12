@@ -71,8 +71,9 @@ previews. Gateway admission policy and saturation behavior remain separate check
 
 ## Two-slot high-occupancy pilot
 
-Run the pilot from the existing exclusive HOS experiment after the managed
-text-only Q8/MTP profile is ready with 524,288 tokens per slot and two slots.
+This completed pilot used an exclusive HOS experiment and a managed
+text-only Q8/MTP profile with 524,288 tokens per slot and two slots. The
+setup below records how the pilot was run.
 Disable fixed and dynamic RAM checkpoints and SSD checkpoints in that candidate
 profile. The operator's existing experiment owns service cleanup. From its
 reserved command, run
@@ -118,5 +119,5 @@ configuration matched its pre-run state, and all HOS leases released.
 External NPU holders were the same before and after the pilot.
 
 This establishes cold text capacity for one bounded pair at the measured
-occupancy. Sustained native agent loops on both slots, two-slot vision and
-production profile selection remain separate acceptance gates.
+occupancy. The roadmap uses one slot for 512K qualification and 256K for
+concurrency testing.

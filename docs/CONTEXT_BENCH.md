@@ -13,7 +13,7 @@ GTT back to 0 after stop, 24 GiB on NVMe after the run. Decode at depth 108–17
 variable because MTP acceptance depends on output). After a full server restart the 354K prompt was
 re-served with 264K tokens cached from disk: TTFT 58 s vs 136 s cold, answer correct.
 
-Not yet measured: 1M, agent-loop quality at 512K, compaction behaviour, NPU overlap.
+At this point, 512K agent-loop quality, compaction behaviour and NPU overlap still needed measurement.
 
 ## Agent-loop comparison and default
 Identical implementation task (see `docs/VALIDATION.md`): 128K finished in 337 s, 512K in 514 s, both accepted on the first
@@ -166,8 +166,8 @@ The reservation and cleanup took 12 minutes 59.61 seconds. Minimum sampled
 RAM availability was 36.45 GiB against a 16 GiB floor. The original host
 profile digest matched, the private drop-in and container were removed, both
 managed units unloaded and all six checked leases were free. The exact recall
-improvement applies to this labeled fixture. The full sustained 512K
-qualification remains open.
+improvement applies to this labeled fixture. This run missed the full sustained
+one-slot 512K qualification gate.
 
 ### Split one fill before the second compaction
 

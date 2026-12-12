@@ -665,3 +665,19 @@ python3 -B tests/fixtures/private_hos_headless_resume.py \
 python3 -B tests/fixtures/private_hos_send_recovery.py \
   --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
 ```
+
+Run the pre-delivery arm to kill the private adapter after reservation and
+before forwarding the exact send to Herdr.
+
+```bash
+python3 -B tests/fixtures/private_hos_send_recovery.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode \
+  --crash-before-delivery
+```
+
+With Herdr 0.1.23, a restarted adapter returned the exact reservation and
+managed handback refused it with the pending action's diagnostic. The same
+worker on the same core received zero inputs before reconciliation and new
+approval. The old approval replayed the recorded `absent` result. A fresh
+approval sent one exact input to that worker, and replay preserved both
+receipts. The fixture uses a scripted worker on a private core.

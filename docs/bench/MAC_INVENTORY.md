@@ -140,6 +140,34 @@ no rerun. CPU-and-ANE was the requested mode. The run ended before a
 per-device execution sample could be collected. The complete smoke,
 ANE placement for this model and safe-tier admission remain open.
 
+### Smaller Qwen3.5 Core ML candidate
+
+Pin the Apache 2.0 Qwen3.5-0.8B MLKV conversion at `82700f499b705c64c594c42deff684ec0321bcce`.
+The runtime-compatible `qwen3_5_0_8b_decode_chunks_mlkv` directory contains
+four model packages and one embedding sidecar. The publisher lists 13 files
+totaling 1,261,991,992 bytes, about 56% smaller on disk than the tested 2B
+conversion. The three separately pinned tokenizer and configuration files
+total 12,827,598 bytes. The earlier smaller LFM bundle failed during Core ML
+execution-plan construction. These file sizes describe storage.
+[Pinned 0.8B conversion tree](https://huggingface.co/mlboydaisuke/qwen3.5-0.8B-CoreML/tree/82700f499b705c64c594c42deff684ec0321bcce/qwen3_5_0_8b_decode_chunks_mlkv) · [Pinned 0.8B tokenizer files](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/2fc06364715b967f1860aea9cf38778875588b17)
+
+Use the reviewed runtime at `930f45aa63490a0bf49e59fd1558254ec1d07cb7`
+with `Qwen35MLKVGenerator.Config.default0_8B`. The code resolves the MLKV
+directory explicitly and configures 2,048 positions with CPU and ANE allowed.
+The publisher's separate monolithic 128-position package uses an older layout
+that the pinned `Qwen35Generator` rejects. Verify the four selected chunks,
+their embedding sidecar and the tokenizer against the immutable repository
+metadata. Point `setModelFolder` at the private directory before loading.
+[Pinned MLKV loader](https://github.com/anubis770/coreml-llm/blob/930f45aa63490a0bf49e59fd1558254ec1d07cb7/Sources/CoreMLLLM/Qwen35MLKVGenerator.swift) · [Retired monolithic layouts](https://github.com/anubis770/coreml-llm/blob/930f45aa63490a0bf49e59fd1558254ec1d07cb7/Sources/CoreMLLLM/Qwen35Generator.swift)
+
+Once native pressure is normal, use the existing private Core ML guard for
+one short source-based prompt and a 16-token generation cap. Score the exact
+visible reply independently and sample the owned process for ANE prediction
+while it generates. Record the loaded graph, compiled context metadata, timing,
+memory pressure and swap. Stop the owned run at the existing warning guard.
+The read-only review selected and pinned the candidate. Model loading,
+placement and task acceptance remain pending.
+
 ## Next acceptance gates
 
 Prepare matched synthetic tasks and independent checks using the existing
@@ -215,3 +243,11 @@ reported a 935,199,584-byte dynamic ceiling (0.871 GiB), a 6 GiB reserve, an
 detached afterward. Retry the single short smoke once the safe-tier preview
 has room for the model estimate plus runtime overhead, using a fresh receipt
 directory. [Pinned oMLX memory preview implementation](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/process_memory_enforcer.py#L320-L363)
+
+A later read-only preview on 2026-12-12 measured a 268,174,128-byte
+(0.250 GiB) safe-tier dynamic ceiling with the same 6 GiB reserve and 18 GiB
+static cap. The staged 10.61 GiB model still exceeded admission. macOS
+reported 51% system-wide memory free and dispatch pressure level 2, warning,
+with 1,055.44 MiB existing swap use. The Core ML guard requires normal
+pressure before a start. The read-only disk image detached after the preview.
+[XNU pressure sysctl mapping](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_memorystatus_notify.c#L1651-L1778) · [XNU dispatch pressure flags](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/event_private.h#L299-L304)

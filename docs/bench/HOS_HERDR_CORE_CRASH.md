@@ -82,5 +82,27 @@ the exact manager stop and scope removal.
 The host run used fixture `b744bf4`. Its private
 `native-holder-cgroup-witness.qT5oMK/verification.json` receipt has SHA-256
 `7fd5ee71c9d32c9585dd7aae844aa225e3fd8c367c7e7697d73a78e651bf9ade`.
-The production HOS launcher still needs to record this boundary before
-launch and verify attributable exit during reconciliation.
+The scope-enabled launcher records the boundary before it executes the
+agent. Attributable exit during reconciliation has a separate gate.
+
+## Scoped native activation
+
+```sh
+python3 -B tests/fixtures/private_hos_scoped_activation.py \
+  --hc "$HOME/.local/bin/hc" --opencode /absolute/path/to/opencode
+```
+
+In the private loopback fixture, Herdr 0.1.23 launched OpenCode v2.5.1
+with `hos-activate launch --linux-scope` under the actual user systemd
+manager. The simulated quota episode reserved one activation. The launcher
+wrote a durable scope witness before agent exec. Herdr reported the original
+terminal PID and OpenCode idle, the terminal retained the exact agent-slot
+lock, and both the terminal and OpenCode child matched the anchored cgroup.
+Generation 2 went active and fenced the old cloud owner. The scripted
+gateway received zero inference requests. Stopping the private core released
+the scope.
+
+The private `native-scoped-activation.R2RUEb/verification.json` receipt
+has SHA-256 `f8e3062f774c5f5a8140a37637c0eb9fa4f601f45659eabcfbebca45c2679cd8`.
+A finished scoped terminal stays in reconciliation pending independent
+exit evidence.

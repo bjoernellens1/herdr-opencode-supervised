@@ -10,8 +10,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import socket
+import stat
+import struct
 import subprocess as sp
 import sys
+import tempfile
 import time
 import uuid
 
@@ -24,6 +29,14 @@ TERMINAL = re.compile(r"t[0-9a-z]+")
 REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 LABEL = "hos-activation"
 DELEGATION_SCOPE = "HOS_MCP_DELEGATION_WORKTREE"
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+SCOPE_RUN = "/usr/bin/systemd-run"
+SCOPE_START = "_start-scope"
+SCOPE_ENTRY = "_enroll-scope"
+SCOPE_PIN = "HOS_ACTIVATION_SCOPE_ID"
+SCOPE_PROPERTIES = "Id,LoadState,ActiveState,Transient,Delegate,KillMode,ControlGroup,InvocationID"
+
 
 
 def load_hos():
@@ -129,14 +142,15 @@ def worktree_available(hos, root):
     return True
 
 
-def launch_argv(attempt, root, policy, delegation):
+def launch_argv(attempt, root, policy, delegation, *, state_dir=None):
     variables = {"HOS_SUPERVISOR_POLICY": policy["policy"], "HOS_SUPERVISOR_PROJECT": attempt["project"],
                  "HOS_SUPERVISOR_ID": attempt["local_holder"], "HOS_SUPERVISOR_GEN": str(attempt["generation"]),
                  "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"]}
     if policy["source"] == "legacy-opt-in":
         variables["HOS_SUPERVISOR_AUTO_FAILOVER"] = "1"
     for key in ("HOS_SUPERVISOR_STATE_DIR", "HOS_HOST_ENV", "XDG_RUNTIME_DIR"):
-        if value := os.environ.get(key):
+        value = state_dir if key == "HOS_SUPERVISOR_STATE_DIR" and state_dir is not None else os.environ.get(key)
+        if value:
             variables[key] = str(Path(value).resolve())
     unset = ("-u", DELEGATION_SCOPE) if delegation is None else ()
     if delegation is not None:
@@ -146,7 +160,19 @@ def launch_argv(attempt, root, policy, delegation):
             "--backend", attempt["backend"], "--name", attempt["launch_name"], "--exit-after-idle", "0"]
     if attempt["backend"] == "npu":
         argv.extend(("--npu-profile", attempt["profile"]))
-    return [*argv, root]
+    argv.append(root)
+    if os.environ.get(SCOPE_PIN) == attempt["id"]:
+        # The strict-role verifier also calls this from the already enrolled agent process.
+        path = launch_dir().resolve() / (attempt["id"] + ".json")
+        intent = scoped_json(path)
+        if any(attempt.get(key) != intent.get(key) for key in IDENTITY) or scoped_argv(intent, path) != argv:
+            raise scope_failure("the enrolled command does not match the reserved agent")
+        address = os.environ.get("HC_TERMINAL_ID", "")
+        if not TERMINAL.fullmatch(address) or intent.get("phase") != "submitted" or intent.get("terminal") not in (None, address):
+            raise scope_failure("the enrolled agent lost its exact native terminal")
+        verify_scope_witness(path, intent, {"pid": os.getpid(), "address": address})
+        return intent["argv"]
+    return argv
 
 
 def launch_dir():
@@ -168,6 +194,284 @@ def save_intent(path, intent):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+
+def scope_failure(message):
+    return RuntimeError(f"Linux activation scope: {message}")
+
+
+def current_boot():
+    value = BOOT_ID.read_text().strip()
+    if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", value):
+        raise scope_failure("cannot verify the host boot identity")
+    return value
+
+
+def scope_bus_path():
+    return Path("/run/user") / str(os.getuid()) / "bus"
+
+
+def scope_namespace_pids(pid):
+    fields = [line.split()[1:] for line in (Path("/proc") / str(pid) / "status").read_text().splitlines()
+              if line.startswith("NSpid:")]
+    if len(fields) != 1 or not fields[0] or not all(re.fullmatch(r"[1-9][0-9]*", value) for value in fields[0]):
+        raise scope_failure("cannot verify process PID namespace ancestry")
+    return tuple(map(int, fields[0]))
+
+
+def same_scope_bus_namespace():
+    # SO_PEERCRED supplies the peer PID as visible to this process. A singleton
+    # NSpid for both processes excludes a descendant peer and an ancestor-mounted procfs.
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(3)
+        connection.connect(str(scope_bus_path()))
+        peer = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        pid, uid, _gid = struct.unpack("3i", peer)
+        if (pid <= 1 or uid != os.getuid() or scope_namespace_pids("self") != (os.getpid(),)
+                or scope_namespace_pids(pid) != (pid,)):
+            raise scope_failure("systemd user bus is in a different PID namespace")
+
+
+def scope_manager_env():
+    bus = scope_bus_path()
+    # Local systemctl also resolves the user's private manager socket through
+    # XDG_RUNTIME_DIR. The enrolled agent's argv restores its original runtime.
+    return {**os.environ, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}", "XDG_RUNTIME_DIR": str(bus.parent)}
+
+
+def scope_properties(unit):
+    result = sp.check_output(["/usr/bin/systemctl", "--user", "show", "--property=" + SCOPE_PROPERTIES, "--", unit],
+                             text=True, timeout=5, env=scope_manager_env())
+    return dict(line.split("=", 1) for line in result.splitlines())
+
+
+def scope_host():
+    if sys.platform != "linux" or not (CGROUP_ROOT / "cgroup.controllers").is_file() or not os.access(SCOPE_RUN, os.X_OK):
+        raise scope_failure("requires Linux cgroup v2 and systemd-run")
+    fs = sp.check_output(["/usr/bin/stat", "-f", "--format=%T", str(CGROUP_ROOT)], text=True, timeout=3).strip()
+    if fs != "cgroup2fs":
+        raise scope_failure("requires a unified cgroup v2 mount")
+    same_scope_bus_namespace()
+    sp.check_output(["/usr/bin/systemctl", "--user", "show", "--property=Version", "--value"], text=True, timeout=5,
+                    env=scope_manager_env())
+
+
+def scope_unit(attempt_id):
+    return f"hos-activation-{attempt_id}.scope"
+
+
+def scope_start_prefix(path):
+    return [sys.executable, str(HERE / "hos-activate"), SCOPE_START, str(path), "--"]
+
+
+def scope_prefix(scope):
+    return [*scope_start_prefix(scope["intent_path"]), SCOPE_RUN, "--user", "--scope", "--quiet", "--unit=" + scope["unit"],
+            "--property=Delegate=no", "--property=KillMode=control-group", "--", sys.executable,
+            str(HERE / "hos-activate"), SCOPE_ENTRY, scope["intent_path"], "--"]
+
+
+def scope_plan(path, attempt_id):
+    executable = shutil.which(os.environ.get("HOS_HC") or "hc")
+    if executable is None:
+        raise scope_failure("the selected Herdr CLI is unavailable")
+    unit = scope_unit(attempt_id)
+    if scope_properties(unit).get("LoadState") != "not-found":
+        raise scope_failure("generated scope name is already in use")
+    return {"unit": unit, "boot_id": current_boot(), "hc": str(Path(executable).resolve()),
+            "intent_path": str(path.resolve())}
+
+
+def scoped_argv(intent, path):
+    scope, argv = intent.get("scope"), intent.get("argv")
+    if (not isinstance(scope, dict) or set(scope) != {"unit", "boot_id", "hc", "intent_path"}
+            or not all(isinstance(value, str) for value in scope.values())
+            or not isinstance(intent.get("id"), str) or not ATTEMPT_ID.fullmatch(intent["id"])
+            or scope["unit"] != scope_unit(intent["id"]) or not Path(scope["hc"]).is_absolute()
+            or scope["intent_path"] != str(path) or not isinstance(argv, list)):
+        raise scope_failure("invalid prepared scope identity")
+    prefix = scope_prefix(scope)
+    if argv[:len(prefix)] != prefix or len(argv) <= len(prefix) or argv[len(prefix)] != "/usr/bin/env":
+        raise scope_failure("the exact scoped launch command changed")
+    return argv[len(prefix):]
+
+
+def scope_requested(intent):
+    return "scope" in intent or SCOPE_START in intent["argv"][:3]
+
+
+def scoped_json(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 65536:
+            raise scope_failure("expected a bounded private state file")
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        raise scope_failure("private state file exceeded its bound")
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise scope_failure("duplicate key in private state")
+        return result
+
+    value = json.loads(raw, object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise scope_failure("malformed private state object")
+    return value
+
+
+def scope_witness_path(path):
+    return path.with_suffix(".scope.json")
+
+
+def scope_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def verify_scope_witness(path, intent, row, *, child=None):
+    saved = scoped_json(scope_witness_path(path))
+    if scope_json(saved) != scope_json(scope_identity(intent, row, child=child)):
+        raise scope_failure("durable scope witness does not match the live native candidate")
+
+
+def save_scope_witness(path, witness):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".scope-", delete=False) as staged:
+        temp = Path(staged.name)
+        try:
+            json.dump(witness, staged)
+            staged.flush()
+            os.fsync(staged.fileno())
+            # Publish atomically and never replace evidence from an earlier enrollment.
+            os.link(temp, path, follow_symlinks=False)
+        finally:
+            temp.unlink()
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def scope_process(pid):
+    if type(pid) is not int or pid < 2:
+        raise scope_failure("invalid candidate process identity")
+    path = Path("/proc") / str(pid)
+    fields = (path / "stat").read_text().rsplit(")", 1)[1].split()
+    groups = (path / "cgroup").read_text().splitlines()
+    if len(fields) <= 19 or fields[0] in {"Z", "X"} or not re.fullmatch(r"[0-9]+", fields[19]):
+        raise scope_failure("candidate process is no longer live")
+    if len(groups) != 1 or not groups[0].startswith("0::/"):
+        raise scope_failure("candidate has no verifiable unified cgroup")
+    return fields[19], groups[0][3:]
+
+
+def scope_identity(intent, row, *, child=None, alone=False):
+    scope = intent["scope"]
+    pid = row["pid"]
+    start, group = scope_process(pid)
+    properties = scope_properties(scope["unit"])
+    invocation = properties.get("InvocationID", "")
+    location = Path(group)
+    if (not re.fullmatch(r"[a-f0-9]{32}", invocation) or invocation == "0" * 32
+            or properties.get("Id") != scope["unit"] or properties.get("LoadState") != "loaded"
+            or properties.get("ActiveState") != "active" or properties.get("Transient") != "yes"
+            or properties.get("Delegate") != "no" or properties.get("KillMode") != "control-group"
+            or properties.get("ControlGroup") != group or not location.is_absolute() or group.startswith("//")
+            or location.as_posix() != group or ".." in location.parts or location.name != scope["unit"]):
+        raise scope_failure("candidate is not in the exact active, nondelegated systemd scope")
+    boot = current_boot()
+    if boot != scope["boot_id"]:
+        raise scope_failure("host boot changed since preparation")
+    cgroup = CGROUP_ROOT / location.relative_to("/")
+    before = cgroup.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(before.st_mode):
+        raise scope_failure("control group is not a real cgroup directory")
+    with (cgroup / "cgroup.procs").open() as stream:
+        listing = stream.read(65537)
+    if len(listing) > 65536:
+        raise scope_failure("scope membership exceeds the receipt bound")
+    members = {int(member) for member in listing.split()}
+    if pid not in members or (alone and members != {pid}):
+        raise scope_failure("the candidate is outside its expected pre-exec scope membership")
+    if child is not None and (child["pid"] == pid or child["pid"] not in members
+                              or scope_process(child["pid"]) != (child["start"], group)):
+        raise scope_failure("the OpenCode process is outside the anchored scope")
+    after = cgroup.stat(follow_symlinks=False)
+    if ((before.st_dev, before.st_ino) != (after.st_dev, after.st_ino) or scope_process(pid) != (start, group)):
+        raise scope_failure("candidate or cgroup identity changed during observation")
+    digest = hashlib.sha256(scope_intent(intent).encode()).hexdigest()
+    return {"version": 1, **{key: intent[key] for key in IDENTITY}, "core": intent["core"],
+            "terminal": row["address"], "intent_sha256": digest, "unit": scope["unit"], "boot_id": boot,
+            "pid": pid, "start": start, "invocation": invocation, "cgroup": group,
+            "cgroup_device": before.st_dev, "cgroup_inode": before.st_ino}
+
+
+def scope_intent(intent):
+    return scope_json({key: value for key, value in intent.items() if key not in ("phase", "terminal")})
+
+
+def scope_reservation(intent, address):
+    attempt = controller(intent["project"], "activation-status", "--attempt", intent["id"])
+    if (not isinstance(attempt, dict) or attempt.get("state") != "reserved"
+            or any(attempt.get(key) != intent.get(key) for key in IDENTITY)
+            or attempt.get("terminal") not in (None, address) or core_id() != intent["core"]):
+        raise scope_failure("reservation or native core no longer matches the scope intent")
+    return attempt
+
+
+def start_scope(path, command):
+    intent = scoped_json(path)
+    scoped_argv(intent, path)
+    if (intent.get("id") != path.stem or intent.get("phase") != "submitted"
+            or intent["argv"][len(scope_start_prefix(path)):] != command
+            or str(Path.cwd().resolve()) != intent.get("root")):
+        raise scope_failure("no exact submitted scope command for this native process")
+    scope_native_candidate(intent, path)
+    same_scope_bus_namespace()
+    if current_boot() != intent["scope"]["boot_id"] or scope_properties(intent["scope"]["unit"]).get("LoadState") != "not-found":
+        raise scope_failure("host boot or generated scope changed before systemd invocation")
+    os.execve(command[0], command, scope_manager_env())
+
+
+def enroll_scope(path, argv):
+    if not path.is_absolute() or not ATTEMPT_ID.fullmatch(path.stem) or path.suffix != ".json" or path.parent.name != "launches":
+        raise scope_failure("invalid private launch intent path")
+    intent = scoped_json(path)
+    if (intent.get("id") != path.stem or intent.get("phase") != "submitted" or scoped_argv(intent, path) != argv
+            or str(Path.cwd().resolve()) != intent.get("root")):
+        raise scope_failure("no exact submitted scope intent for this execution")
+    row = scope_native_candidate(intent, path)
+    witness = scope_identity(intent, row, alone=True)
+    current = scoped_json(path)
+    if (scope_intent(current) != scope_intent(intent) or current.get("phase") != "submitted"
+            or current.get("terminal") not in (None, row["address"])):
+        raise scope_failure("native launch changed before enrollment")
+    scope_reservation(current, row["address"])
+    save_scope_witness(scope_witness_path(path), witness)
+    # exec preserves the native PID and makes it the HOS agent-slot lock owner.
+    os.environ[SCOPE_PIN] = intent["id"]
+    os.execv(argv[0], argv)
+
+
+def scope_native_candidate(intent, path):
+    address, socket_path = os.environ.get("HC_TERMINAL_ID", ""), Path(os.environ.get("HC_TERMINAL_SOCKET", ""))
+    if not TERMINAL.fullmatch(address) or not socket_path.is_absolute() or not socket_path.is_socket():
+        raise scope_failure("candidate lacks the native local Herdr terminal identity")
+    os.environ.update(HOS_HC=intent["scope"]["hc"], HC_SOCKET=str(socket_path), HOS_SUPERVISOR_STATE_DIR=str(path.parent.parent))
+    attempt = scope_reservation(intent, address)
+    deadline = time.monotonic() + 4
+    while True:
+        row = object_output(hc("get", address, "--json"))
+        if (row.get("address") != address or row.get("state") != "live" or not matching_terminal(attempt, intent, row)
+                or (row.get("pid") is not None and row["pid"] != os.getpid())):
+            raise scope_failure("the native launch is not this exact terminal process")
+        if row.get("pid") == os.getpid():
+            break
+        if time.monotonic() >= deadline:
+            raise scope_failure("native candidate PID did not become available")
+        time.sleep(.05)
+    return row
 
 
 def matching_terminal(attempt, intent, row):
@@ -240,6 +544,9 @@ def observe(hos, attempt, intent):
                 or rec.get("interactive") is not True or rec.get("supervisor") != expected):
             return "unknown", None
     if row.get("state") == "finished":
+        # Even a normal terminal exit can leave a scoped descendant active.
+        if scope_requested(intent):
+            return "unknown", address
         if (row.get("reason") in {"exited", "killed", "signaled", "stopped_by_restart"}
                 and (rec is None or not running_pid(hos, rec))
                 and hos.lease_status("agent-" + attempt["backend"]) == "free"
@@ -254,6 +561,12 @@ def observe(hos, attempt, intent):
             or row.get("reported") is not True or type(pid) is not int or pid < 1
             or rec is None or rec.get("state") != "running" or not running_pid(hos, rec)):
         return "unknown", address
+    if scope_requested(intent):
+        path = (launch_dir() / (attempt["id"] + ".json")).resolve()
+        scoped_argv(intent, path)
+        if scope_json(scoped_json(path)) != scope_json(intent):
+            raise scope_failure("the durable launch intent changed before readiness")
+        verify_scope_witness(path, intent, row, child=rec)
     if attempt.get("trigger") == "bootstrap" and not checkout_matches(hos, intent["root"], attempt["revision"]):
         return "unknown", address
     if intent.get("verified_feed") is True and (
@@ -397,11 +710,16 @@ def submit_activation(args, hos, directory, *, watched_core=None, watch_deadline
                "launch_name": "failover-" + attempt_id[:23]}
     path = directory / (attempt_id + ".json")
     intent = {key: planned[key] for key in IDENTITY}
-    intent.update(core=core, root=root, argv=launch_argv(planned, root, args.policy, delegation), phase="prepared", terminal=None)
+    scope_options = {"state_dir": path.parent.parent} if getattr(args, "linux_scope", False) else {}
+    intent.update(core=core, root=root, argv=launch_argv(planned, root, args.policy, delegation, **scope_options),
+                  phase="prepared", terminal=None)
     if bootstrap or watching:
         intent["revision"] = args.revision
     if watching:
         intent["verified_feed"] = True
+    if scope_options:
+        intent["scope"] = scope_plan(path, attempt_id)
+        intent["argv"] = [*scope_prefix(intent["scope"]), *intent["argv"]]
     # A committed reservation can lose its reply. Keep the exact pre-submission proof durable first.
     save_intent(path, intent)
     if watching and time.monotonic() >= watch_deadline:
@@ -509,6 +827,17 @@ def watch(args, hos, directory, lock):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in (SCOPE_START, SCOPE_ENTRY):
+        try:
+            if len(argv) < 4 or argv[2] != "--":
+                raise scope_failure("missing scope enrollment arguments")
+            operation = start_scope if argv[0] == SCOPE_START else enroll_scope
+            operation(Path(argv[1]), argv[3:])
+            return 0
+        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+            print(f"hos-activate: {exc}", file=sys.stderr)
+            return 1
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, help="explicit logical project configured for the quota hook")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -536,6 +865,8 @@ def main(argv=None):
     recovery = sub.add_parser("reconcile", help="observe an existing attempt without launching a second terminal")
     recovery.add_argument("--attempt", required=True)
     recovery.add_argument("--cancel", action="store_true", help="stop only this attempt's verified native terminal")
+    for command in (start, watcher, local):
+        command.add_argument("--linux-scope", action="store_true", help="enroll the exact candidate in a private Linux user scope")
     for command in (start, watcher, recovery, local):
         command.add_argument("--wait", type=int, default=20, help="readiness polling interval limit in seconds (0..60)")
     args = parser.parse_args(argv)
@@ -565,6 +896,8 @@ def main(argv=None):
                 parser.error("watch requires the auto-failover supervisor policy")
             if not isinstance(args.policy, dict) or args.policy.get(feature) is not True:
                 parser.error("effective supervisor policy prohibits " + feature.replace("_", " "))
+        if getattr(args, "linux_scope", False):
+            scope_host()
         hos = load_hos()
         directory = launch_dir()
         lock = directory / (hashlib.sha256(args.project.encode()).hexdigest() + ".lock")

@@ -2530,8 +2530,8 @@ def action_row(db, project, action_id):
 
 def action_receipt(row):
     result = dict(row)
-    if result["checkpoint_sequence"] is None:
-        del result["checkpoint_sequence"]
+    if result.get("checkpoint_sequence") is None:
+        result.pop("checkpoint_sequence", None)
     return result
 
 

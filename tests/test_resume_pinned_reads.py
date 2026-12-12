@@ -157,6 +157,16 @@ class ResumePinnedReads(SupBase):
         self.assertNotIn("checkpoint_sequence", grant["action"])
         with closing(sqlite3.connect(self.state / "supervisor.db")) as db:
             db.execute("ALTER TABLE supervisor_actions DROP COLUMN checkpoint_sequence")
+        controller = runpy.run_path(str(SUP))
+        connect = controller["connect"]
+        status = controller["cmd_action_status"]
+        args = SimpleNamespace(project=self.project, project_explicit=True, id=action[0])
+        with patch.dict(os.environ, self.env, clear=True), redirect_stdout(io.StringIO()) as output:
+            with patch.dict(status.__globals__, connect=lambda project, **_: connect(project, readonly=True)):
+                self.assertEqual(status(args), 0)
+            self.assertEqual(json.loads(output.getvalue()), grant["action"])
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db:
+            self.assertNotIn("checkpoint_sequence", {row[1] for row in db.execute("PRAGMA table_info(supervisor_actions)")})
         self.save(1)  # Migration leaves the pre-existing reserved action unbound.
         self.assertEqual(self.call("action-status", action[0]), grant["action"])
         self.assertIn("not bound", self.call("action-reserve", *action, *self.pins(sequence=2), expect=4))

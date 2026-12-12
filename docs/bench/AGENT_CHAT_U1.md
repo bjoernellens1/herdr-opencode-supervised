@@ -67,7 +67,25 @@ action uncertain and fences retry and owner transfer. Both turns use the
 same native OpenCode session and verified terminal address. The terminal is a
 passive anchor in this fixture.
 
-The pinned Agent Chat preview rendered in a separate Xvfb window with an
-isolated app home and software rendering. A real mouse click dismissed the
-welcome modal. U1 still requires the live panel to drive the approved parent
-on the same managed terminal and qualified HOS provider route.
+## Private Agent Chat window acceptance
+
+```bash
+python3 -B tests/fixtures/private_agent_chat_managed_acp.py \
+  --herdr-app /absolute/path/to/herdr-app --hc /absolute/path/to/hc \
+  --opencode /absolute/path/to/opencode --mod /absolute/path/to/mods/agent-chat \
+  --display-tools /absolute/path/to/display/usr --output-dir /new/absolute/receipt
+```
+
+The display tool directory contains `bin/Xvfb` and `bin/xdotool`. The
+fixture checks the pinned Agent Chat source hash and the exact installed
+Herdr and OpenCode versions. It launches a private app window with software
+rendering and uses a test-only adapter to deliver actions through the real
+supervisor ledger and managed broker.
+
+Real pointer clicks sent and stopped turn A, sent turn B, and replayed the
+old Stop. The provider disconnected A. B stayed active after the replay and
+returned the expected reply. The original Herdr core, terminal, process and
+OpenCode session stayed live. The run recorded three broker dispatches and
+two scripted provider requests. The receipt and screenshots show the exact
+tested sequence. The production panel still needs the operator approval,
+status and provider wiring exercised here by the private adapter.

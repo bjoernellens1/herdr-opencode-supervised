@@ -32,6 +32,8 @@ HEX_ID = re.compile(r"[a-f0-9]{32}")
 WORKER = re.compile(r"[a-f0-9]{32}:t[0-9a-z]+")
 REVISION = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 SESSION = re.compile(r"ses_[0-9A-Za-z]+")
+PI_SESSION = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+NATIVE_ENDPOINTS = {"opencode": ("2.5.1", SESSION), "pi": ("1.10.0", PI_SESSION)}
 MODEL = re.compile(r"hos-(?:gpu|npu)/[a-z][a-z0-9-]*")
 AGENT = re.compile(r"hos-[a-z][a-z0-9-]*")
 TERMINAL_REASONS = {"end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"}
@@ -181,6 +183,7 @@ class Broker:
         self.counter = itertools.count(1)
         self.invocation = uuid.uuid4().hex
         self.session = args.session
+        self.harness = getattr(args, "harness", "opencode")
         self.native = None
         self.active = None
         self.history = {}
@@ -208,8 +211,9 @@ class Broker:
             request = next(self.counter)
             native.send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}, request=request)
             result = native.wait(request, 15)
-            if result.get("protocolVersion") != 1 or result.get("agentInfo", {}).get("version") != "2.5.1":
-                raise RuntimeError("managed ACP requires OpenCode 2.5.1 with protocol version 1")
+            version, session_pattern = NATIVE_ENDPOINTS[self.harness]
+            if result.get("protocolVersion") != 1 or result.get("agentInfo", {}).get("version") != version:
+                raise RuntimeError(f"managed ACP requires {self.harness} {version} with protocol version 1")
             params = {"cwd": str(self.args.worktree), "mcpServers": []}
             method = "session/new"
             if self.session is not None:
@@ -219,7 +223,7 @@ class Broker:
             native.send(method, params, request=request)
             result = native.wait(request, 15)
             session = result.get("sessionId", self.session)
-            if not isinstance(session, str) or not SESSION.fullmatch(session) or (self.session is not None and session != self.session):
+            if not isinstance(session, str) or not session_pattern.fullmatch(session) or (self.session is not None and session != self.session):
                 raise RuntimeError("native ACP returned a different session")
             selected = {row.get("id"): row.get("currentValue") for row in result.get("configOptions", [])}
             if (selected.get("model"), selected.get("mode")) != (self.args.model, self.args.agent):
@@ -235,7 +239,7 @@ class Broker:
 
     def describe(self):
         return dict(self.scope(), worktree=str(self.args.worktree), revision=self.args.expect_head,
-                    model=self.args.model, agent=self.args.agent)
+                    model=self.args.model, agent=self.args.agent, harness=self.harness)
 
     def execution(self, params, *, prompt=False):
         allowed = {"worker", "session", "invocation", "execution"}
@@ -366,6 +370,7 @@ class Broker:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opencode", type=Path, required=True)
+    parser.add_argument("--harness", choices=NATIVE_ENDPOINTS, default="opencode")
     parser.add_argument("--worktree", type=Path, required=True)
     parser.add_argument("--expect-head", required=True)
     parser.add_argument("--worker", required=True, help="verified Herdr core:terminal address supplied by the caller")
@@ -376,7 +381,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if (not args.opencode.is_absolute() or not args.worktree.is_absolute() or args.worktree.resolve() != args.worktree
             or not REVISION.fullmatch(args.expect_head) or not WORKER.fullmatch(args.worker) or not MODEL.fullmatch(args.model)
-            or not AGENT.fullmatch(args.agent) or (args.session is not None and not SESSION.fullmatch(args.session))
+            or not AGENT.fullmatch(args.agent)
+            or (args.session is not None and not NATIVE_ENDPOINTS[args.harness][1].fullmatch(args.session))
             or not 1 <= args.timeout <= 3600):
         parser.error("explicit absolute paths, exact worker/head/model/role, and bounded timeout are required")
     broker = Broker(args)

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 
 
 PACKAGE = Path("node_modules/@earendil-works/pi-coding-agent")
@@ -78,8 +79,12 @@ class Provider(BaseHTTPRequestHandler):
 
 
 def exercise(checkout, provider):
-    transport = runpy.run_path("/fixture/hos-managed-acp")["NativeACP"]
+    managed = runpy.run_path("/fixture/hos-managed-acp")
     adapter = Path("/fixture/hos-pi-acp")
+    for args in (("init", "-q"), ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                   "commit", "--allow-empty", "-qm", "seed")):
+        subprocess.run(["git", *args], cwd=checkout, check=True, timeout=5)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True, timeout=5).strip()
     chunks = []
 
     def collect(params):
@@ -95,26 +100,30 @@ def exercise(checkout, provider):
         else:
             raise RuntimeError("An unauthorized native request was accepted")
 
+    native = managed["NativeACP"](adapter, checkout)
+    try:
+        native.send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}, request=0)
+        native.wait(0, 8)
+        native.send("session/new", {"cwd": str(checkout), "mcpServers": [{"name": "fixture-prohibited"}]}, request=1)
+        rejected(native, 1)
+    finally:
+        require(native.retire(), "The managed ACP transport did not retire the refused endpoint")
+
     @contextlib.contextmanager
-    def open_endpoint(init, opened, sid=None):
-        native = transport(adapter, checkout)
+    def open_endpoint(sid=None):
+        broker = managed["Broker"](SimpleNamespace(opencode=adapter, worktree=checkout, expect_head=revision,
+                                                   harness="pi", model=f"{PROVIDER}/{MODEL}", agent="fixture-text",
+                                                   session=sid, worker="a" * 32 + ":t42", timeout=8))
         try:
-            native.send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}, request=init)
-            result = native.wait(init, 8)
-            require(result["protocolVersion"] == 1 and result["agentInfo"] == {"name": "Pi", "version": "1.10.0"},
-                    "ACP endpoint did not identify the pinned Pi build")
-            params = {"cwd": str(checkout), "mcpServers": []}
-            if sid is not None:
-                params["sessionId"] = sid
-            else:
-                native.send("session/new", dict(params, mcpServers=[{"name": "fixture-prohibited"}]), request=1)
-                rejected(native, 1)
-            native.send("session/resume" if sid is not None else "session/new", params, request=opened)
-            result = native.wait(opened, 8)
-            require(sid is None or result["sessionId"] == sid, "ACP reopen changed the native Pi session")
-            yield native, result["sessionId"]
+            native = broker.open()
+            scope = broker.describe()
+            require(scope["harness"] == "pi" and scope["revision"] == revision
+                    and (sid is None or scope["session"] == sid), "Managed ACP changed the pinned harness or session")
+            yield native, scope["session"]
         finally:
-            require(native.retire(), "The managed ACP transport did not retire the private Pi adapter")
+            broker.close()
+            if broker.native is not None:
+                require(broker.native.child.poll() is not None, "The managed ACP broker did not retire the private Pi adapter")
 
     def prompt(native, request, text):
         native.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}, request=request)
@@ -123,14 +132,14 @@ def exercise(checkout, provider):
         prompt(native, request, "This must never reach the provider.")
         rejected(native, request)
 
-    with open_endpoint(0, 2) as (native, sid):
+    with open_endpoint() as (native, sid):
         prompt(native, 3, SEED)
         require(native.wait(3, 8, handle_update=collect)["stopReason"] == "end_turn" and chunks == ["Saved."],
                 "Native seed prompt did not stream and persist")
     transcript, = (Path(os.environ["HOS_PI_ACP_PROFILE"]) / "sessions").iterdir()
     seed = transcript.read_bytes()
     chunks.clear()
-    with open_endpoint(4, 5, sid) as (native, _):
+    with open_endpoint(sid) as (native, _):
         prompt(native, 6, HOLD)
         require(provider.hold_ready.wait(5), "Interruptible Pi turn never reached the private provider")
         native.send("$/cancel_request", {"requestId": 3})
@@ -143,7 +152,7 @@ def exercise(checkout, provider):
     cancelled = transcript.read_bytes()
     require(len(cancelled) > len(seed) and cancelled.startswith(seed), "Cancellation changed earlier native transcript bytes")
     chunks.clear()
-    with open_endpoint(8, 9, sid) as (native, _):
+    with open_endpoint(sid) as (native, _):
         prompt(native, 10, NEXT)
         require(provider.next_ready.wait(5), "Explicit next prompt never reached the reopened session")
         native.send("$/cancel_request", {"requestId": 6})

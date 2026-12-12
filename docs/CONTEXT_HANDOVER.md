@@ -152,6 +152,22 @@ file and command output. Save the emitted `assignment` and `evidence` objects wi
 `handover-save`. Use the same artifact directory for `handover-context` to verify them.
 The capture leaves owner and checkpoint state to the fenced save.
 
+### Capture metadata from a completed Pi assignment
+
+Assign the stable plan task to the exact HOS worker name and use the same
+capture command. HOS records a completed Pi assignment's native UUID,
+checkout identity, Git revision, and transcript fingerprint. A continuation
+can include its preceding turns when they still match the last fingerprint
+at the same revision. Capture verifies the private native JSONL file and
+exports only the session header, provenance, and assistant-event markers.
+Pi transcripts larger than 2 MiB are outside this capture path.
+
+The private native replay used two turns of one Pi 1.10.0 session. The real
+controller verified the resulting checkpoint. Capture refused a replacement
+file with identical bytes after its inode changed. Run it with
+`tests/fixtures/private_hos_pi_launcher.py --operator-default --handover-capture`
+and the pinned `--pi-prefix` and native `--hc` arguments.
+
 ### Capture metadata from a registered Codex rollout
 
 For a Codex assignment, use a trusted HOS assignment record containing `name`,

@@ -227,6 +227,20 @@ superseded continuation source. It also drops the first reply immediately
 after a real SQLite commit, then verifies an idempotent report retry and
 resumes the committed native session. It exercises no accelerator.
 
+```bash
+python3 -B tests/fixtures/private_hos_pi_launcher.py --native-scoped \
+  --opencode /absolute/path/to/native/opencode \
+  --pi-prefix /absolute/path/to/pi-installation --hc /absolute/path/to/hc
+```
+
+The private native replay activates an OpenCode NPU supervisor using the
+normal launcher and calls its real scoped MCP tool. One separately approved
+Pi assignment reaches the private registered Q4 lane. The fixture verifies
+the exact Herdr ancestry, separate agent locks, the Pi UUID and transcript
+fingerprint in the durable report, and cleanup. The same active scope
+refuses Pi delegation when the package option is absent. The retired cloud
+generation is also fenced. Both providers use scripted loopback responses.
+
 To expose the opt-in scoped candidate, the operator supplies a canonical
 absolute `HOS_MCP_PI_PACKAGE` for the managed cloud MCP process or the
 local NPU supervisor environment. The Pi candidate reuses an already-owned

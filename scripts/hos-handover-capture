@@ -22,12 +22,16 @@ NATIVE_LOG_LIMIT = 2 * 1024 * 1024
 NATIVE_UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 
 
-def read_at(directory, name, limit, verify_first=None):
+def read_at(directory, name, limit, verify_first=None, *, private_pin=None):
     fd = os.open(name, READ, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
             raise ValueError("evidence input must be a bounded regular file")
+        if private_pin is not None and (private_pin != [before.st_size, before.st_dev, before.st_ino]
+                                        or before.st_uid != os.getuid() or before.st_nlink != 1
+                                        or before.st_mode & 0o077):
+            raise ValueError("Pi transcript no longer matches its completed assignment")
         first = stream.readline(limit + 1) if verify_first is not None else b""
         if verify_first is not None:
             verify_first(first)
@@ -141,6 +145,52 @@ def matching_metadata(raw, session):
             if not bound:
                 raise ValueError("native log has an assistant event without the recorded session identity")
     return metadata
+
+
+def pi_metadata(state, record, worktree, session):
+    seal = record.get("pi_transcript")
+    job = record.get("pi_job_id")
+    if (record.get("state") != "done" or type(record.get("rc")) is not int or record["rc"] != 0
+            or not isinstance(job, str) or not re.fullmatch(r"[a-f0-9]{32}", job)
+            or not isinstance(seal, dict) or seal.keys() != {"revision", "checkout", "session", "evidence"}
+            or seal["session"] != session):
+        raise ValueError("Pi capture requires a completed assignment with recorded native evidence")
+    revision, evidence = seal["revision"], seal["evidence"]
+    info = worktree.stat()
+    if (seal["checkout"] != [info.st_dev, info.st_ino]
+            or not STORE["handover_match"](revision, STORE["HANDOVER_REVISION"])
+            or git_revision(worktree) != revision or not isinstance(evidence, list) or len(evidence) != 4
+            or not all(type(value) is int and value > 0 for value in evidence[:3])
+            or not STORE["handover_match"](evidence[3], STORE["HANDOVER_DIGEST"])):
+        raise ValueError("Pi transcript does not match the recorded checkout revision and file identity")
+    root = state / "assignments" / ".pi" / job / "sessions"
+    directory = STORE["open_bound_directory"](root, STORE["cloud_directory"](root))
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Pi transcript directory must be private")
+        names = os.listdir(directory)
+        if len(names) != 1 or not names[0].endswith("_" + session + ".jsonl"):
+            raise ValueError("Pi assignment must contain exactly its recorded native session")
+        raw = read_at(directory, names[0], NATIVE_LOG_LIMIT, private_pin=evidence[:3])
+    finally:
+        os.close(directory)
+    if not raw.endswith(b"\n") or hashlib.sha256(raw).hexdigest() != evidence[3]:
+        raise ValueError("Pi native transcript digest changed after completion")
+    first, *events = raw.splitlines()
+    meta = STORE["handover_json"](first)
+    if (not isinstance(meta, dict) or meta.get("type") != "session" or meta.get("version") != 3
+            or meta.get("id") != session or meta.get("cwd") != "/work" or "parentSession" in meta):
+        raise ValueError("Pi native session header differs from the attested assignment")
+    count = 0
+    for line in events:
+        event = STORE["handover_json"](line)
+        if not isinstance(event, dict) or event.get("type") == "session":
+            raise ValueError("Pi native transcript contains an invalid event")
+        message = event.get("message")
+        if event.get("type") == "message" and isinstance(message, dict) and message.get("role") == "assistant":
+            count += 1
+    return revision, count, evidence[3]
 
 
 def codex_header(first, session, worktree, revision):
@@ -286,16 +336,19 @@ def export(args):
     worktree = Path(working).resolve(strict=True)
     if identity != PLAN["repository_identity"](worktree):
         raise ValueError("assignment worktree belongs to another Git project")
-    source = record.get("source", "opencode")
-    if source not in ("opencode", "codex", "claude"):
+    source = record.get("source", "pi" if record.get("harness") == "pi" else "opencode")
+    if (source not in ("opencode", "codex", "claude", "pi")
+            or (source == "pi") != (record.get("harness") == "pi")):
         raise ValueError("assignment transcript source is unsupported")
     session = record.get("session")
     pattern = PLAN["SESSION_ID"] if source == "opencode" else NATIVE_UUID
     if not isinstance(session, str) or not pattern.fullmatch(session):
-        display_source = {"codex": "Codex", "claude": "Claude", "opencode": "OpenCode"}[source]
+        display_source = {"codex": "Codex", "claude": "Claude", "opencode": "OpenCode", "pi": "Pi"}[source]
         raise ValueError(f"assignment has no recorded {display_source} session")
+    if source == "pi" and (session[14] != "7" or session[19] not in "89ab"):
+        raise ValueError("Pi capture requires its exact native UUIDv7 session")
     path = record.get("log")
-    if not isinstance(path, str):
+    if source != "pi" and not isinstance(path, str):
         raise ValueError("assignment has no recorded native log")
     binding = {"project": args.project, "task": task, "assignment": name}
     if source in ("codex", "claude"):
@@ -311,6 +364,10 @@ def export(args):
         root = args.codex_sessions_root if source == "codex" else args.claude_project_dir
         header, marker, count, source_sha256 = cloud_metadata(
             source, session, worktree, revision, root, Path(path), expected_digest=expected_digest)
+    elif source == "pi":
+        revision, count, source_sha256 = pi_metadata(state, record, worktree, session)
+        header = {"type": "session", "sessionID": session, "revision": revision}
+        marker = {"type": "text", "sessionID": session}
     else:
         revision = record.get("transcript_revision")
         if revision is not None and (not STORE["handover_match"](revision, STORE["HANDOVER_REVISION"])
@@ -325,6 +382,10 @@ def export(args):
         source_sha256 = hashlib.sha256(raw).hexdigest()
     if revision is not None and git_revision(worktree) != revision:
         raise ValueError("native assignment worktree revision changed during capture")
+    if source == "pi":
+        info = worktree.stat()
+        if record["pi_transcript"]["checkout"] != [info.st_dev, info.st_ino]:
+            raise ValueError("Pi assignment checkout changed during capture")
     if record_bytes != assignment_record(state, name) or plan != PLAN["read_bounded"](plan_path, 256 * 1024):
         raise ValueError("plan or assignment changed during capture")
 

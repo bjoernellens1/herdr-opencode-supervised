@@ -1200,7 +1200,7 @@ def pi_worker_command(spec, resume, timeout, fds, registration=None):
         argv.extend(("--shared-worker", name, "--shared-registration", token))
     return argv
 
-def worker(args, track=None, *, task_text=None, managed=None):
+def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
     """Run one worker turn holding the leases. `track(state, **fields)` reports progress to hos assign records.
     args.log appends to an existing log; args.resume_session continues the pinned harness session."""
     track = track or (lambda *_, **__: None)
@@ -1278,6 +1278,8 @@ def worker(args, track=None, *, task_text=None, managed=None):
                 ctl("start", unit(backend))
                 ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
                 gate.close()
+            if harness == "pi" and capture_pi is not None:
+                capture_pi(pi_spec, completed=False)
             track("running")
             # Explicit model, standalone runner; no --auto or cloud retry.
             # Remove common API keys, but this is not a network sandbox.
@@ -1338,6 +1340,8 @@ def worker(args, track=None, *, task_text=None, managed=None):
         if scoped_pi and rc == 0:
             verify_managed_worker(managed, root, applied=True)
             publish_managed_pi(managed, pi_spec, text)
+        if harness == "pi" and capture_pi is not None and rc == 0:
+            capture_pi(pi_spec, completed=True)
         return rc
 
 def chat(args):
@@ -2918,11 +2922,13 @@ def verify_managed_pi_registration(authority, root):
         raise RuntimeError("The scoped Pi owner or native dispatch is no longer current")
 
 
-def managed_pi_evidence(driver, spec):
+def managed_pi_evidence(driver, spec, *, max_bytes=None):
     session = driver.read_session_id(spec)
     if session is None:
         raise RuntimeError("Scoped Pi has no attested native session")
     transcript = driver.native_session(spec.state_dir / "sessions", session)
+    if transcript is None or (max_bytes is not None and transcript.stat().st_size > max_bytes):
+        raise RuntimeError("The exact Pi transcript is missing or exceeds the shared capture limit")
     return session, list(driver.transcript_prefix(transcript))
 
 
@@ -3481,6 +3487,7 @@ def lease_hold(args):
         update_record(args.name, expected_pi_turn=turn, **fields)
 
     transcript_revision = rec.get("transcript_revision")
+    pi_anchor = pi_capture = None
 
     def checkout_revision():
         try:
@@ -3488,6 +3495,29 @@ def lease_hold(args):
         except (OSError, sp.SubprocessError):
             return None
         return revision if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision) else None
+
+    def attest_pi(spec, *, completed):
+        # Called while the worker still owns the checkout lock. A continuation
+        # can attest the full transcript only if its preceding bytes were sealed.
+        nonlocal pi_anchor, pi_capture
+        try:
+            revision = checkout_revision()
+            info = spec.worktree.stat()
+            anchor = {"revision": revision, "checkout": [info.st_dev, info.st_ino]}
+            if not revision or (completed and anchor != pi_anchor):
+                return
+            if not completed and not ns.resume_session:
+                pi_anchor = anchor
+                return
+            session, evidence = managed_pi_evidence(pi_driver(), spec, max_bytes=2 * 1024 * 1024)
+            proof = {**anchor, "session": session, "evidence": evidence}
+            if completed:
+                pi_capture = proof
+            elif session == ns.resume_session and proof == rec.get("pi_transcript"):
+                pi_anchor = anchor
+        except (OSError, RuntimeError, ValueError):
+            # Missing optional handover evidence must not change worker success.
+            return
 
     def track(state, **fields):
         nonlocal transcript_revision
@@ -3506,11 +3536,12 @@ def lease_hold(args):
         update(finished=time.time(), **fields)
 
     try:
-        rc = worker(ns, track)
+        rc = worker(ns, track, capture_pi=attest_pi) if harness == "pi" else worker(ns, track)
         session = assignment_session(rec, strict=rc == 0)
         if ns.harness == "pi" and rc == 0 and not session:
             raise RuntimeError("Pi completed without a verified persisted session")
-        finish(state="done" if rc == 0 else "failed", rc=rc, session=session)
+        extra = {"pi_transcript": pi_capture if pi_capture and pi_capture["session"] == session else None} if harness == "pi" else {}
+        finish(state="done" if rc == 0 else "failed", rc=rc, session=session, **extra)
         return rc
     except Busy as exc:
         update(state="busy", error=str(exc), finished=time.time())

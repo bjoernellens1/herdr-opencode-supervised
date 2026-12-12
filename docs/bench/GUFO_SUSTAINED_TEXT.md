@@ -8,6 +8,14 @@ Each turn starts a fresh OpenCode process and resumes the same private session
 from disk after the first turn. OpenCode uses a private configuration, with
 reasoning and tools disabled for this controlled recall workload.
 
+The first 256K live attempt used label-specific repeated archive records at
+140,433–140,436 tokens. Both slots processed and the host retained 42.85 GiB
+available, but one first-turn completion hit the 64-token cap while the other
+stopped after two tokens. That attempt failed the pinned checkpoint gate. The
+current fixture uses the same delimited archive padding in both sessions and
+distinct buried markers, with a working depth just over 100K. It retains the
+same exact-stop, no-cache and independent-history checks.
+
 ## Managed live run
 
 Reuse the [Q8 two-slot cold-pair profile](GUFO_TOKEN_COUNT.md#two-slot-high-occupancy-pilot)

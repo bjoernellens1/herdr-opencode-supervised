@@ -34,11 +34,11 @@ OPENCODE_BUILD = "opencode v2.5.1"
 
 def cases(label, nonce):
     marker, update = f"HOS-{label}-{nonce[:8]}", f"UPD-{label}-{nonce[8:]}"
-    records = (f" {label.lower()} ! 9%" * 14000).strip()
+    records = " note" * 52000
     return (
-        (f"Private archive records, first half:\n{records}\n"
-         f"Archive marker: {marker}\nRemaining records:\n{records}\n"
-         "Remember only the archive marker for later. Reply exactly STORED.", "STORED"),
+        (f"Read the marker in the archive and keep it for later.\n"
+         f"[archive]{records}\nArchive marker: {marker}\n{records}\n[/archive]\n"
+         "Acknowledge this instruction with the single word STORED.", "STORED"),
         (f"Save this new revision code: {update}\nKeep the archive marker unchanged. "
          "Reply with the original archive marker alone. Do not output the revision code yet.", marker),
         ("Retrieve the original archive marker and the last revision code. "
@@ -80,9 +80,12 @@ def native_receipt(data, counted, expected):
                 cache_counts.append(WIRE.token_count(fields[key]))
     if not cache_counts or any(cache_counts):
         raise ValueError("native cache reuse is nonzero or unmeasured")
-    if (receipt["finish_reason"] != "stop" or receipt["prompt_tokens"] != counted
-            or reply_sha != hashlib.sha256(expected.encode()).hexdigest()):
-        raise ValueError("native stop, counted prompt depth or exact reply differs")
+    if receipt["finish_reason"] != "stop":
+        raise ValueError(f"native finish reason {receipt['finish_reason']!r} after {receipt['completion_tokens']} generated tokens")
+    if receipt["prompt_tokens"] != counted:
+        raise ValueError(f"native prompt usage {receipt['prompt_tokens']} differs from count {counted}")
+    if reply_sha != hashlib.sha256(expected.encode()).hexdigest():
+        raise ValueError("native reply differs from the exact expected reply")
     return {**receipt, "cached_tokens": 0, "reply_exact": True}
 
 

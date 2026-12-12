@@ -50,6 +50,7 @@ is pending. Saves take place through the generation-fenced CLI.
 | Field | Contents |
 |---|---|
 | `repository`, `revision` | Stable repository identifier and full Git commit SHA. |
+| `branch` (optional) | Exact `refs/heads/<name>` verified at save against `--checkout /absolute/worktree`. Omit for a revision-only or detached checkout. |
 | `plan` | Relative `path` and lowercase `sha256` for the approved plan. |
 | `tasks` | Up to 64 entries with `id`, `title`, `state` (`open`, `active`, `blocked` or `accepted`) and an `acceptance` list of one to eight criteria. |
 | `assignments` | Up to 32 entries with a native assignment `name`, approved `task` ID, `source` (`claude`, `codex` or `opencode`) and `session` ID or null. |
@@ -134,6 +135,11 @@ owner's reviewed checkpoint before launching the native session. The checkpoint
 must name the active task and pending assignment. The launcher supplies the
 canonical plan checkout, session worktree, and exact provider directory. Use the
 full Git revision and digest saved in that checkpoint.
+
+A checkpoint with a named branch binds enrollment to that branch in the
+session worktree. Bind, capture and cloud resume check the same ref again.
+A named checkpoint requires a matching branch pin in its enrollment. Earlier
+revision-only enrollments continue to work with revision-only checkpoints.
 
 ```sh
 scripts/hos-supervisor --project team-hos cloud-session-enroll \

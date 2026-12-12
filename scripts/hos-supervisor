@@ -1329,10 +1329,7 @@ def cmd_handover_save(args):
             raise Usage("a branch-bound checkpoint requires --checkout")
         checkout = cloud_absolute(args.checkout)
         _, revision = cloud_git(checkout)
-        clean_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        actual = subprocess.run(["git", "-C", str(checkout), "symbolic-ref", "--quiet", "--no-recurse", "HEAD"],
-                                env=clean_env, capture_output=True, text=True, timeout=2)
-        if actual.returncode or actual.stdout.strip() != branch or revision != checkpoint["revision"]:
+        if cloud_git_branch(checkout) != branch or revision != checkpoint["revision"]:
             raise Conflict("checkpoint branch and revision must match the approved Git checkout")
     elif args.checkout:
         raise Usage("--checkout requires a branch-bound checkpoint")
@@ -1434,6 +1431,22 @@ def cloud_git(path):
     return str(Path(parts[1]).resolve(strict=True)), parts[2]
 
 
+def cloud_git_branch(path):
+    clean_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    result = subprocess.run(["git", "-C", str(path), "symbolic-ref", "--quiet", "--no-recurse", "HEAD"],
+                            env=clean_env, capture_output=True, text=True, timeout=2)
+    if result.returncode == 1:
+        return None
+    if result.returncode:
+        raise Conflict("unable to verify the exact Git worktree branch")
+    return result.stdout.strip()
+
+
+def require_cloud_checkpoint_branch(checkpoint, pins):
+    if checkpoint.get("branch") != pins.get("branch"):
+        raise Conflict("cloud enrollment does not pin the approved checkpoint branch")
+
+
 def cloud_transcript(source, root, value, session):
     path = cloud_absolute(value)
     if not path.is_relative_to(root):
@@ -1460,14 +1473,17 @@ def cloud_files(pins, hook=None):
 
     def snapshot():
         return ([cloud_directory(path) for path in (repo, worktree, root)],
-                cloud_git(repo), cloud_git(worktree), artifact_bytes(str(repo), "PLAN.md"))
+                cloud_git(repo), cloud_git(worktree), artifact_bytes(str(repo), "PLAN.md"),
+                cloud_git_branch(worktree) if "branch" in pins else None)
 
     try:
         before = snapshot()
-        (directories, (repo_common, _), (worktree_common, revision), (status, plan)) = before
+        (directories, (repo_common, _), (worktree_common, revision), (status, plan), branch) = before
         if (repo_common != worktree_common or revision != pins["revision"] or status != "present"
                 or hashlib.sha256(plan).hexdigest() != pins["plan_sha256"]):
             raise Conflict("cloud enrollment files do not match the approved project, revision and plan")
+        if branch != pins.get("branch"):
+            raise Conflict("cloud enrollment worktree does not match the approved Git branch")
         if hook is not None and hook["transcript_path"] is not None:
             transcript = cloud_transcript(pins["source"], root, hook["transcript_path"], hook["session_id"])
         if before != snapshot():
@@ -1513,6 +1529,8 @@ def cmd_cloud_enroll(args):
         pins = {"repo": args.repo, "worktree": args.worktree, "provider_root": args.provider_root,
                 "source": args.source, "task": args.task, "assignment": args.assignment,
                 "revision": checkpoint["revision"], "plan_sha256": checkpoint["plan"]["sha256"]}
+        if "branch" in checkpoint:
+            pins["branch"] = checkpoint["branch"]
         filesystem, _ = cloud_files(pins)
         pins.update(filesystem)
         row = begin_cloud_write(db, args, checkpoint_row)
@@ -1571,7 +1589,8 @@ def cmd_cloud_bind(args):
             raise Conflict("cloud hook does not match the enrolled provider, worktree and session")
         if row["session"] is None and hook["hook_event_name"] != "SessionStart":
             raise Conflict("cloud hook cannot bind a session without its fresh startup")
-        checkpoint, _ = cloud_checkpoint(db, args, row["sequence"], pins["task"], pins["assignment"])
+        checkpoint, approved = cloud_checkpoint(db, args, row["sequence"], pins["task"], pins["assignment"])
+        require_cloud_checkpoint_branch(approved, pins)
         db.commit()
         filesystem, transcript = cloud_files(pins, hook)
         if any(pins[key] != value for key, value in filesystem.items()):
@@ -1618,7 +1637,8 @@ def prepare_cloud_capture(args, *, readonly=False):
         pins = json.loads(row["pins"])
         if pins["source"] != args.source:
             raise Conflict("cloud capture provider does not match the enrollment")
-        checkpoint, _ = cloud_checkpoint(db, args, row["sequence"], pins["task"], pins["assignment"])
+        checkpoint, approved = cloud_checkpoint(db, args, row["sequence"], pins["task"], pins["assignment"])
+        require_cloud_checkpoint_branch(approved, pins)
         return row, pins, checkpoint, cloud_capture_publication(db, args)
 
 
@@ -1943,6 +1963,8 @@ def verified_cloud_resume(args, event=None):
             or checkpoint["plan"]["path"] != "PLAN.md" or matching != [expected]
             or not any(task["id"] == pins["task"] and task["state"] == "active" for task in checkpoint["tasks"])):
         raise Conflict("approved checkpoint does not identify one exact original native session and revision")
+    if "branch" in checkpoint:
+        require_cloud_checkpoint_branch(checkpoint, pins)
     transcript = cloud_absolute(pins["provider_root"]) / original["transcript"]
     if event is not None and (event["session_id"], event["cwd"], event["transcript_path"]) != (
             original["session"], pins["worktree"], str(transcript)):

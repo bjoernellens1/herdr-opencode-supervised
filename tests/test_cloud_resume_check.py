@@ -53,8 +53,9 @@ class CloudResumeCheck(SupBase):
         return json.loads(result.stdout)
 
     def save(self, holder, generation, previous):
+        checkout = ("--checkout", str(self.worktree)) if "branch" in self.checkpoint else ()
         return self.call("handover-save", "--holder", holder, "--generation", str(generation),
-                         "--expect-sequence", str(previous), data=self.checkpoint)["sequence"]
+                         "--expect-sequence", str(previous), *checkout, data=self.checkpoint)["sequence"]
 
     def activate(self, provider="claude", *, enroll=True):
         self.provider, self.cloud = provider, f"{provider}:review"
@@ -121,6 +122,26 @@ class CloudResumeCheck(SupBase):
         self.assertNotIn(str(self.transcript), str(out))
         self.assertNotIn("Private transcript body", str(out))
         return out
+
+    def test_native_resume_requires_the_enrolled_branch(self):
+        self.git("switch", "-qc", "approved", cwd=self.worktree)
+        self.checkpoint["branch"] = "refs/heads/approved"
+        self.activate()
+        self.stage()
+        self.handback("handback-claim")
+        self.git("switch", "-qc", "same-revision", cwd=self.worktree)
+        self.assertIn("approved Git branch", self.check(expect=4))
+        self.assertIn("approved Git branch", self.attest(expect=4))
+        self.git("switch", "-q", "approved", cwd=self.worktree)
+        self.assertEqual(self.check()["session"], self.session)
+
+    def test_named_handback_cannot_use_an_older_branchless_enrollment(self):
+        self.activate()
+        self.git("switch", "-qc", "approved", cwd=self.worktree)
+        self.checkpoint["branch"] = "refs/heads/approved"
+        self.stage()
+        self.handback("handback-claim")
+        self.assertIn("approved checkpoint branch", self.check(expect=4))
 
     def test_exact_claimed_claude_session_is_read_only(self):
         self.activate("claude")

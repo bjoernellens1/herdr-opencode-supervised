@@ -67,8 +67,9 @@ class CloudSessionEnrollment(SupBase):
         self.save(source)
 
     def save(self, source="codex", *, generation=1, sequence=0):
+        checkout = ("--checkout", str(self.worktree)) if "branch" in self.checkpoint else ()
         return self.run_cli("handover-save", "--holder", source, "--generation", str(generation),
-                            "--expect-sequence", str(sequence), data=json.dumps(self.checkpoint))
+                            "--expect-sequence", str(sequence), *checkout, data=json.dumps(self.checkpoint))
 
     def enroll(self, source="codex", *, sequence=1, generation=1, expect=0, project=None, **changes):
         return self.run_cli(*self.enroll_command(source, sequence, generation, **changes),
@@ -289,6 +290,10 @@ class CloudSessionEnrollment(SupBase):
     def native_capture_fixture(self, source):
         self.initialize(source)
         receipt = self.enroll(source)
+        path = self.native_transcript(source)
+        return self.bind(receipt, source, transcript_path=str(path)), path
+
+    def native_transcript(self, source):
         if source == "codex":
             path = self.codex_path()
             path.parent.mkdir(parents=True)
@@ -303,7 +308,7 @@ class CloudSessionEnrollment(SupBase):
             events = [{"type": "assistant", "sessionId": self.session, "cwd": str(self.worktree),
                        "isSidechain": False, "message": "private synthetic text"}]
         path.write_text("".join(json.dumps(row) + "\n" for row in events))
-        return self.bind(receipt, source, transcript_path=str(path)), path
+        return path
 
     def assert_bound_publication(self, source):
         receipt, native = self.native_capture_fixture(source)
@@ -345,6 +350,24 @@ class CloudSessionEnrollment(SupBase):
 
     def test_claude_publication_is_exact_metadata_only_and_retries_without_writes(self):
         self.assert_bound_publication("claude")
+
+    def test_named_checkpoint_pins_branch_through_enrollment_bind_and_capture(self):
+        self.git("switch", "-qc", "approved", cwd=self.worktree)
+        self.checkpoint["branch"] = "refs/heads/approved"
+        self.initialize()
+        self.git("switch", "-qc", "same-revision", cwd=self.worktree)
+        self.assertIn("approved Git branch", self.enroll(expect=4))
+        self.git("switch", "-q", "approved", cwd=self.worktree)
+        receipt = self.enroll()
+        self.git("switch", "-q", "same-revision", cwd=self.worktree)
+        self.assertIn("approved Git branch", self.bind(receipt, expect=4))
+        self.git("switch", "-q", "approved", cwd=self.worktree)
+        path = self.native_transcript("codex")
+        bound = self.bind(receipt, transcript_path=str(path))
+        self.git("switch", "--detach", "-q", cwd=self.worktree)
+        self.assertIn("approved Git branch", self.capture(bound, "codex", expect=4))
+        self.git("switch", "-q", "approved", cwd=self.worktree)
+        self.assertEqual(self.capture(bound, "codex")["assignment"]["session"], self.session)
 
     def test_bound_publication_rejects_source_injection_and_unbound_or_substituted_path(self):
         self.initialize()

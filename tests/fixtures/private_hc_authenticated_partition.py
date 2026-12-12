@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Exercise one offline worker completion and report replay on a private Herdr peer."""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import uuid
+
+from private_hc_delegation import (
+    ACTION, APPROVED_BYTES, ORIGIN, OWNER, PROJECT, SCRIPTS, TASK_PATH, WORKER,
+    canonical, fail_unless, install_partition_peer, sha, wait_for,
+)
+from private_hc_routing import TERMINAL_PROBE, core_env
+
+
+PIN = ("--holder", OWNER, "--generation", "1")
+IDENTITY = ("pid", "cwd", "labels", "argv", "name", "state")
+VERSION = "hc 0.1.23"
+
+
+def command(argv, env=None, data=None, expect=0, timeout=12):
+    result = sp.run(argv, env=env, input=data, capture_output=True, timeout=timeout)
+    if expect is not None:
+        fail_unless(result.returncode == expect, f"private command failed ({result.returncode}): {result.stderr.decode()[-1500:]}")
+    return result
+
+
+def output(result):
+    return result.stdout.decode().strip()
+
+
+def unavailable(result):
+    return result.returncode != 0 and json.loads(result.stderr).get("error", {}).get("kind") == "unavailable"
+
+
+@contextmanager
+def destination(args, scratch, remote_pids):
+    if args.local:
+        root = str(scratch / "destination")
+        env = core_env(Path(root), str(args.hc))
+
+        def invoke(*argv, data=None, expect=0):
+            return command(argv, env=env, data=data, expect=expect)
+
+        yield root, env, None, invoke
+        return
+
+    root = "/tmp/hos-report-reconnect-" + uuid.uuid4().hex[:12]
+    env = {f"XDG_{key}": f"{root}/{key.lower()}" for key in ("CONFIG_HOME", "STATE_HOME", "DATA_HOME", "CACHE_HOME", "RUNTIME_DIR")}
+    env.update(HOME=f"{root}/home", HC_SOCKET=f"{root}/core.sock", HC_SESSION=Path(root).name, TERM="xterm-256color",
+               PATH=f"{args.remote_hc.parent}:/usr/bin:/bin")
+    prefix = ("/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()))
+    control = scratch / "ssh.sock"
+    ssh = ["ssh", "-T", "-S", str(control), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+           "-o", f"HostKeyAlias={args.ssh_host_key_alias}", "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1",
+           "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
+           "-o", "ServerAliveInterval=4", "-o", "ServerAliveCountMax=2"]
+    command([*ssh, args.ssh_host, "/usr/bin/uname -s"], timeout=8)
+    master = sp.Popen([*ssh, "-M", "-N", args.ssh_host], stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    created = False
+    try:
+        wait_for(lambda: control.is_socket() or master.poll() is not None, "fresh private SSH control socket did not open", 7)
+        fail_unless(control.is_socket() and master.poll() is None, "private strict SSH master exited")
+        transport = [*ssh, "-o", "ControlMaster=no", args.ssh_host]
+
+        def invoke(*argv, data=None, expect=0):
+            fail_unless(control.is_socket() and master.poll() is None, "private SSH master is no longer available")
+            return command([*transport, shlex.join([*prefix, *argv])], data=data, expect=expect)
+
+        fail_unless(output(invoke("/usr/bin/uname", "-s")) == "Darwin" and output(invoke(str(args.remote_hc), "-V")) == VERSION,
+                    "authenticated destination OS or Herdr version changed")
+        invoke("/bin/mkdir", "-m", "700", root)
+        created = True
+        invoke("/bin/mkdir", "-m", "700", env["HOME"], *(path for key, path in env.items() if key.startswith("XDG_")))
+        yield root, env, transport, invoke
+    finally:
+        try:
+            if created:
+                try:
+                    invoke("/bin/test", "!", "-S", env["HC_SOCKET"])
+                    for pid in remote_pids:
+                        invoke("/bin/ps", "-p", str(pid), "-o", "pid=", expect=1)
+                    invoke("/bin/rm", "-r", root)
+                    invoke("/bin/test", "!", "-e", root)
+                except (OSError, RuntimeError, sp.SubprocessError) as error:
+                    raise RuntimeError(f"private destination cleanup could not be verified at {root}: {error}") from error
+        finally:
+            if control.is_socket() and master.poll() is None:
+                command([*ssh, "-O", "exit", args.ssh_host], expect=None, timeout=5)
+            if master.poll() is None:
+                master.terminate()
+                master.wait(timeout=5)
+            fail_unless(not control.exists(), "private SSH control socket survived teardown")
+
+
+def proof(args):
+    with tempfile.TemporaryDirectory(prefix="hc-report-") as temporary:
+        scratch = Path(temporary)
+        env = core_env(scratch / "source", str(args.hc))
+        ledger = dict(env, HOS_SUPERVISOR_STATE_DIR=str(scratch / "ledger"), HOS_SUPERVISOR_POLICY="cloud-only")
+        fail_unless(output(command([args.hc, "-V"], env)) == VERSION, "source Herdr version changed")
+
+        def source(*argv, expect=0):
+            result = command([args.hc, "--json", *argv], env, expect=expect)
+            return json.loads(result.stdout) if expect == 0 else result
+
+        def controller(*argv):
+            result = command([sys.executable, "-B", SCRIPTS / "hos-supervisor", "--project", PROJECT, *argv], ledger)
+            return json.loads(result.stdout) if result.stdout else None
+
+        def screen(address):
+            return source("read", address, "--lines", "60")["text"]
+
+        remote_pids = []
+        with destination(args, scratch, remote_pids) as (root, peer_env, transport, remote), ExitStack() as cleanup:
+            def peer(*argv):
+                return json.loads(remote(str(args.remote_hc or args.hc), "--json", *argv).stdout)
+
+            def upload(path, data):
+                remote("/bin/sh", "-c", 'umask 077; /bin/cat > "$1"', "sh", path, data=data)
+
+            def stop(call, socket_path, pids, probe):
+                fail_unless(call("server", "stop").get("stopped") is True, "private core did not stop")
+                wait_for(lambda: probe("/bin/test", "!", "-S", socket_path, expect=None).returncode == 0,
+                         "private native socket survived", 3)
+                for pid in pids:
+                    wait_for(lambda: probe("/bin/ps", "-p", str(pid), "-o", "pid=", expect=None).returncode == 1,
+                             "private terminal process survived", 3)
+
+            seed = scratch / "seed"
+            command(["git", "init", "-q", seed], env)
+            (seed / TASK_PATH).write_bytes(APPROVED_BYTES)
+            git = ["git", "-C", seed]
+            command([*git, "add", TASK_PATH], env)
+            command([*git, "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid",
+                     "commit", "--no-gpg-sign", "-qm", "Private report seed"], env)
+            head = output(command([*git, "rev-parse", "HEAD"], env))
+            bundle = scratch / "seed.bundle"
+            command([*git, "bundle", "create", bundle, "HEAD"], env)
+            upload(f"{root}/seed.bundle", bundle.read_bytes())
+            upload(f"{root}/pinned-worker.py", WORKER.encode())
+            repo = f"{root}/repo"
+            remote("git", "clone", "-q", "--no-checkout", f"{root}/seed.bundle", repo)
+            remote("git", "-C", repo, "remote", "set-url", "origin", ORIGIN)
+            remote("git", "-C", repo, "worktree", "add", "-q", "--detach", f"{root}/work", head)
+            checkout = output(remote("/bin/sh", "-c", 'cd "$1" && pwd -P', "sh", f"{root}/work"))
+            common = output(remote("git", "-C", checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            peer("server", "start")
+            cleanup.callback(stop, peer, peer_env["HC_SOCKET"], remote_pids, remote)
+            source("server", "start")
+            source_pids = []
+            cleanup.callback(stop, source, env["HC_SOCKET"], source_pids, lambda *argv, **kw: command(argv, env, **kw))
+            local_core = source("server", "status")["core"]["id"]
+            remote_core = peer("server", "status")["core"]["id"]
+            fail_unless(local_core != remote_core, "the two private cores collided")
+            via = scratch / "peer-via.py"
+            install_partition_peer(via, peer_env, ssh=transport)
+            target = source("machine", "add", "--temp", "--name", "peer", "--via", shlex.join([sys.executable, str(via)]),
+                            "--session", peer_env["HC_SESSION"])
+            fail_unless(target["id"] == remote_core, "private transport reached another core")
+            terminal = scratch / "terminal-probe.py"
+            terminal.write_text(TERMINAL_PROBE)
+
+            def local_terminal(role, name):
+                row = source("run", "--bg", "--no-parent", "--no-notify", "--name", name,
+                             "--label", f"fixture={role}", "--", sys.executable, "-u", str(terminal), role)
+                source_pids.append(source("get", row["address"])["pid"])
+                return row["address"]
+
+            parent = local_terminal("source", "private-report-parent")
+            blocker = peer("run", "--bg", "--no-parent", "--no-notify", "--name", "private-peer-blocker",
+                           "--", "/bin/sleep", "90")["address"]
+            remote_pids.append(peer("get", blocker)["pid"])
+            fail_unless(blocker == parent, "expected private same-address control")
+            sentinel = local_terminal("sentinel", "private-pinned-worker")
+            sentinel_before = source("get", sentinel)
+            evidence_path = f"{root}/worker-evidence.jsonl"
+            partition = {key: f"{root}/partition-{key}" for key in ("started", "finish", "callbacks")}
+            digest = sha(checkout.encode())
+            labels = {"hos-project": PROJECT, "hos-action": ACTION, "hos-worktree": digest}
+            spec = {"project": PROJECT, "action": ACTION, "labels": labels, "source_core": local_core, "parent": parent,
+                    "destination_core": remote_core, "checkout": checkout, "git_common_dir": common, "origin": ORIGIN,
+                    "lineage": head, "revision": head, "task": TASK_PATH, "evidence": evidence_path, "partition": partition}
+            approval = (ACTION, *PIN, "--kind", "spawn", "--target", f"worktree:{remote_core}:{digest}", "--payload-sha256", sha(canonical(spec)))
+            controller("init", "--holder", OWNER)
+            authority = controller("owner")
+            controller("action-approve", *approval)
+            fail_unless(controller("action-reserve", *approval)["granted"], "private spawn had no exact grant")
+            worker = ["/usr/bin/python3", "-u", f"{root}/pinned-worker.py", canonical(spec).decode()]
+            args_labels = [value for key, label in labels.items() for value in ("--label", f"{key}={label}")]
+            grant = scratch / "approved-delegation.json"
+            grant.write_bytes(canonical(["run", "--bg", "--on", "peer", "--name", "private-pinned-worker", "--no-notify",
+                                         "--cwd", checkout, *args_labels, "--", *worker]))
+            wait_for(lambda: "READY source" in screen(parent), "private source parent was not ready")
+            source("send", parent, "HOS-START-PINNED-WORKER")
+            qualified, address = wait_for(lambda: re.search(r"(?m)^DELEGATED ADDRESS (peer/(t[0-9a-z]+))\s*$", screen(parent)),
+                                          "one approved native launch did not occur").groups()
+            original = peer("get", address)
+            remote_pids.append(original["pid"])
+            exact = f"{remote_core}/{address}"
+            reference = f"{remote_core}:{address}"
+            fail_unless(address == sentinel and not grant.exists() and original["argv"] == worker and original["labels"] == labels
+                        and original["cwd"] == checkout and source("get", exact)["parent"] == parent,
+                        "private worker did not match its approved launch and reverse parent")
+            wait_for(lambda: "PINNED-READY " + head in screen(qualified), "private worker rejected checkout or reverse grant")
+            applied = controller("action-resolve", ACTION, *PIN, "--outcome", "applied", "--reference", reference)
+            denied = {"granted": False, "action": applied}
+            receipt = {"project": PROJECT, "action": ACTION, "head": head, "sha256": sha(APPROVED_BYTES),
+                       "core": remote_core, "terminal": address}
+            marker = f'RECEIVED source <hc from="{qualified}">HOS-RESULT-{sha(canonical(receipt))[:16]}</hc>'
+
+            def exists(path):
+                return remote("/bin/test", "-f", path, expect=None).returncode == 0
+
+            def callbacks():
+                if exists(partition["callbacks"]):
+                    return [json.loads(row) for row in output(remote("/bin/cat", partition["callbacks"])).splitlines()]
+
+            source("send", exact, "HOS-EXECUTE-PINNED")
+            wait_for(lambda: exists(partition["started"]), "approved worker did not enter its synthetic task")
+            offline = scratch / "partition-peer"
+            offline.touch()
+            try:
+                wait_for((scratch / "partition-observed").is_file, "owned transport did not disconnect", 8)
+                wait_for(lambda: unavailable(source("get", exact, expect=None)), "native source did not observe peer loss")
+                fail_unless(not exists(evidence_path) and all(peer("get", address)[key] == original[key] for key in IDENTITY)
+                            and controller("action-reserve", *approval) == denied and controller("owner") == authority,
+                            "private worker, consumable grant, or authority did not survive the partition")
+                remote("/usr/bin/touch", partition["finish"])
+                failed = wait_for(callbacks, "offline worker did not attempt its native callback")
+                fail_unless(len(failed) == 1 and failed[0]["rc"] != 0 and failed[0]["error"] == "unavailable"
+                            and output(remote("/bin/cat", evidence_path)) == canonical(receipt).decode()
+                            and not controller("inbox") and marker not in screen(parent),
+                            "expected one completed offline effect and no native report delivery")
+            finally:
+                offline.unlink(missing_ok=True)
+
+            def connected():
+                result = source("get", exact, expect=None)
+                return json.loads(result.stdout) if result.returncode == 0 else None
+
+            routed = wait_for(connected, "the original private route did not reconnect", 18)
+            fail_unless(all(routed[key] == original[key] for key in IDENTITY) and routed["parent"] == parent
+                        and source("server", "status")["core"]["id"] == local_core and peer("server", "status")["core"]["id"] == remote_core,
+                        "reconnect did not restore the originally authorized cores and worker")
+            source("send", exact, "HOS-RETRY-PINNED-REPORT")
+            attempts = wait_for(lambda: (rows if (rows := callbacks()) and len(rows) >= 2 else None), "reconnected callback did not run")
+            found = wait_for(lambda: marker in screen(parent), "the original source parent did not receive the report")
+            fail_unless(found and screen(parent).count(marker) == 1 and len(attempts) == 2 and attempts[-1]["rc"] == 0
+                        and output(remote("/bin/cat", evidence_path)) == canonical(receipt).decode()
+                        and "HOS-RESULT-" not in screen(sentinel), "the report duplicated or reached an unrelated terminal")
+            report_args = ("report", "--worker", "private-pinned-worker", "--producer", "fixture:" + reference,
+                           "--text", canonical(receipt).decode())
+            report, replay = controller(*report_args), controller(*report_args)
+            fail_unless(not report["duplicate"] and replay["duplicate"] and report["id"] == replay["id"],
+                        "source report replay did not deduplicate")
+            controller("ack", report["id"], *PIN)
+            stored, = controller("inbox")
+            fail_unless(stored["id"] == report["id"] and stored["acked_generation"] == 1 and not controller("inbox", "--unacked")
+                        and controller("owner") == authority and controller("action-reserve", *approval) == denied
+                        and all(source("get", sentinel)[key] == sentinel_before[key] for key in IDENTITY)
+                        and output(remote("git", "-C", checkout, "rev-parse", "HEAD")) == head
+                        and not output(remote("git", "-C", checkout, "status", "--porcelain")),
+                        "same authority, exact report, checkout or unrelated terminal did not survive")
+    return {"verified": True, "transport": "private byte pipe" if args.local else "authenticated SSH",
+            "completed_while_disconnected": True, "offline_callback_error": "unavailable", "same_worker_and_authority": True,
+            "controlled_callback_replays": 1, "native_effects": 1, "durable_reports": 1, "report_ack_generation": 1,
+            "duplicate_launch_and_report_fenced": True, "checkout_unchanged": True, "private_teardown_complete": True}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hc", type=Path, required=True)
+    parser.add_argument("--local", action="store_true", help="exercise the exact proof with a CPU-only local peer")
+    parser.add_argument("--ssh-host")
+    parser.add_argument("--ssh-host-key-alias")
+    parser.add_argument("--remote-hc", type=Path)
+    parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not args.hc.is_absolute():
+        parser.error("--hc requires an absolute path")
+    args.hc = args.hc.resolve(strict=True)
+    if args.local and not args.outside_netns:
+        wrapper = shutil.which("bwrap")
+        fail_unless(wrapper, "Bubblewrap is required for the local control")
+        result = command([wrapper, "--unshare-net", "--unshare-pid", "--die-with-parent", "--new-session", "--clearenv",
+                          "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
+                          "--setenv", "PATH", "/usr/bin:/bin", "--", sys.executable, "-B", str(Path(__file__).resolve()),
+                          "--local", "--hc", args.hc, "--outside-netns", os.readlink("/proc/self/ns/net")], timeout=100)
+        sys.stdout.buffer.write(result.stdout)
+        return 0
+    if args.local:
+        fail_unless(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
+                    and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")), "local control is not isolated")
+    elif (any(not value or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", value)
+              for value in (args.ssh_host, args.ssh_host_key_alias)) or not args.remote_hc or not args.remote_hc.is_absolute()):
+        parser.error("require a pinned SSH host, host-key alias and absolute remote hc")
+
+    def interrupt(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGHUP, interrupt)
+    os.umask(0o077)
+    print(json.dumps(proof(args), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, sp.SubprocessError, KeyboardInterrupt) as error:
+        sys.exit(f"private authenticated report: {error or type(error).__name__}")

@@ -117,6 +117,35 @@ reapproval of the already applied action were all refused. The fixture
 exercises a local native transport partition with a scripted worker. SSH,
 cross-machine host restart and production authority remain separate gates.
 
+### Report replay under the original authority
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --hc "$(command -v hc)" --local
+```
+
+The private CPU control finishes one approved worker read during the cut.
+Its native callback returns `unavailable`. After the same worker reconnects,
+one explicit replay reaches the original parent. The source acknowledges one
+durable report under its original holder and generation, deduplicates replay,
+and refuses a second spawn grant. The unrelated same-address terminal and
+the pinned checkout stay intact. The fixture verifies both cores and their
+disposable terminal processes exit.
+
+To exercise the authenticated route, supply the operator's pinned SSH host
+and host-key alias, and the exact installed remote Herdr 0.1.23 executable.
+The fixture starts and closes its own SSH control socket and removes its
+private destination checkout.
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --hc "$(command -v hc)" --ssh-host "$HOS_TEST_SSH_HOST" \
+  --ssh-host-key-alias "$HOS_TEST_SSH_HOST_KEY_ALIAS" --remote-hc "$HOS_TEST_REMOTE_HC"
+```
+
+Authenticated report replay remains open. The pinned Mac SSH route timed out
+during preflight.
+
 ## Destination core replacement fixture
 
 ```bash

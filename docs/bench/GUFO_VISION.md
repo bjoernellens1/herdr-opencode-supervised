@@ -321,8 +321,9 @@ vision load reached readiness in 11.10 and 11.13 seconds. The adjoining
 text-only loads took 8.80–9.14 seconds. The two mixed requests took 3.21 and
 3.18 seconds.
 
-Both sampled startup differences exceeded the 4 GiB planning increment.
+Both sampled startup differences exceeded the initial 4 GiB planning
+increment. HOS now reserves at least 8 GiB for Q8 vision at admission.
 Keep projector use opt-in while qualifying representative production media
-loads and settling the admission allowance. The short controls showed no
+loads. The short controls showed no
 reproducible text latency increase. Both batches restored the original
 profile and backend states and released the managed GPU and NPU leases.

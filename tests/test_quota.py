@@ -41,7 +41,8 @@ CODEX_PROXY_STUB = textwrap.dedent(r"""
     assert source.readline() == b"GET /rpc HTTP/1.1\r\n"
     headers = {}
     while True:
-        line = source.readline()
+        line = source.readline(16384)
+        assert line
         if line == b"\r\n":
             break
         name, _, value = line.partition(b":")
@@ -665,6 +666,17 @@ class SignalLogCLI(QuotaBase):
         self.hook("codex", "", "--watch", env=env, expect=1,
                   stderr="hos-quota-hook: codex watch app-server connection closed")
         self.assertEqual([row["kind"] for row in self.signal_rows()], ["quota_exhausted"])
+
+    def test_codex_watcher_rejects_bad_upgrade_without_leaking_headers(self):
+        proxy = Path(self.tmp.name) / "codex"
+        stub = CODEX_PROXY_STUB.replace(' + accept + ', ' + b"private_invalid_nonce" + ')
+        proxy.write_text("#!" + sys.executable + "\n" + stub)
+        proxy.chmod(0o700)
+        env = dict(self.env, PATH=str(proxy.parent) + os.pathsep + os.defpath)
+        result = self.hook("codex", "", "--watch", env=env, expect=1,
+                           stderr="hos-quota-hook: codex watch invalid app-server transport")
+        self.assertNotIn("private_invalid_nonce", result.stderr)
+        self.assertEqual(self.signal_rows(), [])
 
     def test_existing_db_without_signals_table_is_upgraded(self):
         self.state.mkdir(parents=True, exist_ok=True)

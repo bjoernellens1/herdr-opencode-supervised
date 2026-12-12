@@ -511,10 +511,10 @@ def watch_codex():
     except EOFError:
         diagnostic("codex", "watch", "app-server connection closed")
         return 1
-    except (OSError, ValueError):
+    except ValueError:
         diagnostic("codex", "watch", "invalid app-server transport")
         return 1
-    except (OSError, ValueError):
+    except OSError:
         diagnostic("codex", "watch", "app-server transport failed")
         return 1
     except KeyboardInterrupt:

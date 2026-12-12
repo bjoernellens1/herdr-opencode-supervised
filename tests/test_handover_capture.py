@@ -272,6 +272,73 @@ class NativeHandoverCapture(unittest.TestCase):
         changed_digest = dict(evidence, sha256=hashlib.sha256(stripped).hexdigest())
         self.assertEqual(verify(dict(checkpoint, evidence=[changed_digest]), 4), {"status": "conflicting"})
 
+    def test_generated_memory_requires_the_exact_approved_capture_at_attachment_and_read(self):
+        sessions, events = self.codex_source()
+        original_digest = hashlib.sha256(self.log.read_bytes()).hexdigest()
+        capture = self.capture(codex_sessions=sessions)
+        original = capture["evidence"]
+        self.write_log([*events, {"type": "response_item", "payload": {
+            "type": "message", "role": "assistant", "content": "New native turn at the same revision"}}])
+        replacement = self.capture(codex_sessions=sessions)["evidence"]
+        self.assertNotEqual(original["id"], replacement["id"])
+        revision = self.codex_record["revision"]
+        checkpoint = {
+            "repository": "team/hos", "revision": revision,
+            "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(self.plan.encode()).hexdigest()},
+            "tasks": [{"id": TASK, "title": "Verify proof", "state": "active", "acceptance": ["Verify capture."]}],
+            "pending_decisions": [], "assignments": [capture["assignment"]], "evidence": [replacement],
+        }
+        pin = ("--holder", "codex", "--generation", "1")
+        artifacts = ("--artifact-root", str(self.artifacts))
+
+        def save(sequence, *refs):
+            self.supervisor("handover-save", *pin, "--expect-sequence", str(sequence),
+                            data=dict(checkpoint, evidence=list(refs)))
+
+        def exported(source, fields):
+            raw = json.dumps({"project": PROJECT, "repository": "team/hos", "revision": revision,
+                              "source": source, "task": TASK, **fields}, sort_keys=True) + "\n"
+            digest = hashlib.sha256(raw.encode()).hexdigest()
+            name = f"{source}-{digest}.json"
+            (self.artifacts / name).write_text(raw)
+            return {"id": f"{source}-{digest[:24]}", "task": TASK, "kind": "memory", "source": source,
+                    "path": name, "sha256": digest, "session": None}
+
+        def attach(ref, sequence, expect=0):
+            return self.supervisor("handover-memory-attach", *pin, "--expect-sequence", str(sequence),
+                                   "--checkout", str(self.repo), *artifacts, "--approve", "--task", TASK,
+                                   "--source", ref["source"], "--id", ref["id"], "--path", ref["path"],
+                                   "--sha256", ref["sha256"], expect=expect)
+
+        self.supervisor("init", "--holder", "codex")
+        save(0, replacement)
+        exported_refs = []
+        for source, hashes in {"memex": ("dream_sha256", "record_sha256"),
+                               "claude-mem": ("snapshot_sha256", "observation_binding_sha256")}.items():
+            with self.subTest(source=source):
+                provenance = dict.fromkeys(hashes, "a" * 64)
+                provenance.update(transcript_evidence=original["id"], transcript_sha256=original_digest)
+                ref = exported(source, {"provenance": provenance})
+                exported_refs.append(ref)
+                sequence = self.supervisor("handover-read")["handover"]["sequence"]
+                self.assertIn("stale", attach(ref, sequence, expect=4))
+                changed = exported(source, {"provenance": dict(provenance, transcript_evidence=replacement["id"])})
+                self.assertIn("conflicting", attach(changed, sequence, expect=4))
+                self.assertIn("conflicting", attach(exported(source, {}), sequence, expect=4))
+        self.assertEqual(self.supervisor("handover-read")["handover"]["sequence"], 1)
+
+        save(1, original)
+        for sequence, ref in enumerate(exported_refs, start=2):
+            self.assertTrue(attach(ref, sequence)["added"])
+        verified = self.supervisor("handover-context", *artifacts)["verification"]["evidence"]
+        self.assertTrue(all(verified[ref["id"]] == {"status": "verified"} for ref in exported_refs))
+
+        save(4, replacement, *exported_refs)
+        verified = self.supervisor("handover-context", *artifacts)["verification"]["evidence"]
+        self.assertEqual(verified[replacement["id"]]["status"], "verified")
+        self.assertTrue(all(verified[ref["id"]] == {"status": "stale"} for ref in exported_refs))
+        self.assertIn("stale", attach(exported_refs[0], 5, expect=4))
+
     def test_codex_refuses_changed_revision_or_native_scope(self):
         sessions, events = self.codex_source()
         for fields, reason in (({"task": "other-task"}, "exact logical project and plan task"),

@@ -111,8 +111,33 @@ terminal is still attributable to the same core, PID, checkout, command,
 and labels, and its native receipt records `finished` with reason `killed`.
 The source reconciles one applied event and retains the acknowledged report
 and same-address source terminal. This exercises the operator-led ledger
-and native Stop over a private byte pipe. Production remote dispatch and
-authenticated host transport require live qualification.
+and native Stop over a private byte pipe.
+
+## Authenticated Linux-to-Mac Stop
+
+On December 12, 2026, two disposable Herdr 0.1.23 cores used the verified
+SSH route over Tailscale. Linux reserved a spawn in a private HOS ledger
+and launched a scripted CPU worker in a revision-pinned Mac worktree.
+Both cores assigned the same unqualified terminal address. The source
+recorded and acknowledged one readiness report before Stop.
+
+A separate approval and reservation authorized one native `hc kill` on
+the exact destination core and terminal. The destination-local and routed
+native receipts agreed on its `finished` state and `killed` reason, and
+matched the original PID, checkout, command, name and labels. The
+source recorded one applied Stop and rejected a second delivery grant.
+The same-address Linux terminal was still live, the report remained
+acknowledged, and the destination checkout stayed clean at the approved
+revision. Both private cores stopped. The Mac scratch directory and
+SSH control socket were removed.
+
+The connected run used an operator-led ledger. The two transport cuts
+were exercised in the private byte-pipe fixture above. Live recovery
+across a transport cut, model-backed delegation, and automated
+production remote dispatch remain open.
+
+The successful receipt has SHA-256
+`e2ec69b0ebaaf85106073ad226ec6d7f0f0e0ba1032ddcb66254c238b392f36c`.
 
 ## HOS peer overview
 

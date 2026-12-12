@@ -371,6 +371,7 @@ CONTINUATION_INTENT = "continuation-intent.json"
 CONTINUATION_SCOPE = ("project", "target", "session", "job")
 CONTINUATION_FIELDS = {*CONTINUATION_SCOPE, "version", "action_id", "generation", "reference",
                        "payload_sha256", "source_action_id", "evidence"}
+CONTINUATION_WORKER_FIELDS = {"pid", "start", "boot_id", "pid_namespace"}
 
 
 def committed_fingerprint(committed):
@@ -431,8 +432,9 @@ def validate_continuation(spec, intent):
         return isinstance(intent[key], str) and re.fullmatch(pattern, intent[key])
 
     identifier = r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}"
-    require(spec.shared and isinstance(intent, dict) and intent.keys() == CONTINUATION_FIELDS
-            and type(intent["version"]) is int and intent["version"] == 1
+    require(spec.shared and isinstance(intent, dict) and type(intent.get("version")) is int
+            and ((intent["version"] == 1 and intent.keys() == CONTINUATION_FIELDS)
+                 or (intent["version"] == 2 and intent.keys() == CONTINUATION_FIELDS | {"worker"}))
             and all(matches(key, identifier) for key in ("project", "action_id", "source_action_id"))
             and intent["action_id"] != intent["source_action_id"]
             and type(intent["generation"]) is int and intent["generation"] > 0
@@ -442,6 +444,19 @@ def validate_continuation(spec, intent):
                                      + hashlib.sha256(os.fsencode(spec.worktree)).hexdigest())
             and matches("payload_sha256", r"[a-f0-9]{64}"), "invalid Pi continuation intent")
     committed_fingerprint(intent["evidence"])
+    if intent["version"] == 2:
+        validate_continuation_worker(intent["worker"])
+
+
+def validate_continuation_worker(worker):
+    require(isinstance(worker, dict) and worker.keys() == CONTINUATION_WORKER_FIELDS
+            and type(worker["pid"]) is int and 1 < worker["pid"] < 2**31
+            and isinstance(worker["start"], str) and re.fullmatch(r"[1-9][0-9]{0,19}", worker["start"])
+            and isinstance(worker["boot_id"], str)
+            and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", worker["boot_id"])
+            and isinstance(worker["pid_namespace"], list) and len(worker["pid_namespace"]) == 2
+            and all(type(value) is int and value > 0 for value in worker["pid_namespace"]),
+            "invalid scoped Pi worker process witness")
 
 
 def continuation_bytes(intent):
@@ -501,7 +516,7 @@ def continuation_transcript(spec, session_id):
     return path
 
 
-def begin_managed_continuation(spec, intent, custody, archived_action, prove_abandoned):
+def begin_managed_continuation(spec, intent, custody, archived_action, prove_abandoned, *, pin_current=None):
     """Resolve an older durable intent under the checkout and assignment locks."""
     validate_continuation(spec, intent)
     with assignment(spec), closing_fd(state_directory(spec)) as state:
@@ -519,13 +534,18 @@ def begin_managed_continuation(spec, intent, custody, archived_action, prove_aba
                         and transcript_prefix(path) == committed,
                         "pending Pi continuation does not match the committed source")
             else:
-                require(pending["action_id"] != intent["action_id"] and pending["generation"] < intent["generation"]
+                eligible_generation = pending["generation"] < intent["generation"] or (
+                    pending["generation"] == intent["generation"] and pending["version"] == intent["version"] == 2)
+                require(pending["action_id"] != intent["action_id"] and eligible_generation
                         and pending["source_action_id"] == intent["source_action_id"]
-                        and pending["evidence"] == intent["evidence"], "pending Pi continuation requires older fenced custody")
+                        and pending["evidence"] == intent["evidence"],
+                        "pending Pi continuation requires older fenced custody or a certified terminated worker")
                 prove_abandoned(pending)
                 restore_continuation_locked(spec, session, committed, archived_action(pending["action_id"]), replay=True)
             clear_continuation(state, spec, pending)
         require(transcript_prefix(path) == committed, "Scoped Pi source session changed since the approved completion")
+        if pin_current is not None:
+            pin_current()
         publish_private_bytes(state, CONTINUATION_INTENT, continuation_bytes(intent))
 
 

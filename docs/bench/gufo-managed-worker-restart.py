@@ -22,6 +22,39 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
+def native_pi_reply(output, session):
+    """Extract one attested turn from a mixed Pi stdout/stderr log segment."""
+    require(isinstance(session, str) and UUID.fullmatch(session), "invalid native Pi session")
+
+    def unique_fields(pairs):
+        row = dict(pairs)
+        require(len(row) == len(pairs), "duplicate field in a native Pi event")
+        return row
+
+    started, messages = False, []
+    for line in output.splitlines():
+        # The driver emits JSON objects, while its merged stderr is plain diagnostics.
+        if not line.lstrip().startswith(b"{"):
+            continue
+        try:
+            row = json.loads(line, object_pairs_hook=unique_fields)
+        except ValueError as exc:
+            raise RuntimeError("malformed native Pi event") from exc
+        require(row.get("sessionID") == session, "native Pi event does not match the approved session")
+        kind = row.get("type")
+        if kind == "pi_session":
+            require(not started and row.keys() == {"type", "sessionID"}, "invalid native Pi turn marker")
+            started = True
+        else:
+            part = row.get("part")
+            require(started and kind == "text" and row.keys() == {"type", "sessionID", "part"}
+                    and isinstance(part, dict) and part.keys() == {"text"} and isinstance(part["text"], str),
+                    "invalid native Pi text event")
+            messages.append(part["text"])
+    require(started, "missing native Pi turn marker")
+    return "".join(messages).strip()
+
+
 def await_evidence(observe, detail, *, timeout=90):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -155,10 +188,7 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
             return entries[0].read_bytes()
 
         def reply(data, offset):
-            output = Path(data["log"]).read_bytes()[offset:]
-            messages = [row["part"]["text"] for line in output.splitlines()
-                        if (row := json.loads(line)).get("type") == "text"]
-            return "".join(messages).strip()
+            return native_pi_reply(Path(data["log"]).read_bytes()[offset:], data.get("session"))
 
         def attest():
             keep_owner()

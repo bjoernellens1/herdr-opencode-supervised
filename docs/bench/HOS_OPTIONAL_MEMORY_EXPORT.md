@@ -79,6 +79,12 @@ prose, tool input and output, and raw transcript text stay private. Review
 the returned digest and use the separate `handover-memory-attach --approve`
 operation to attach it to the current checkpoint.
 
+Attachment and handover reads verify that generated Memex and Claude-Mem
+exports still cite the exact approved Codex capture. Replacing that capture
+at the same Git revision makes an older export stale. Manual memory artifacts
+without generated transcript provenance use the checkpoint's metadata and
+digest checks.
+
 The private native replay uses the reviewed v17.3.5 archive, Bun, Node and the
 pinned Codex executable.
 

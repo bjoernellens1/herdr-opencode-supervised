@@ -6,6 +6,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
+import select
+import signal
 import socketserver
 import sqlite3
 import subprocess
@@ -59,6 +62,26 @@ def poll(start, result, after=None):
 
 def routing_ready(**overrides):
     return {"method": "account/updated", "params": {"reason": "workspaceRoutingReady", **overrides}}
+
+
+def observe_recovery_write(mode, argv):
+    """Expose the real controller write response to the fault test parent."""
+    main = runpy.run_path(str(HOOK))["main"]
+    namespace = main.__globals__
+    run_supervisor = namespace["run_supervisor"]
+    namespace["ACCOUNT_POLL_SECONDS"] = 0.01
+
+    def observe(source, operation, *args):
+        result = run_supervisor(source, operation, *args)
+        if source == "codex" and operation == "signal" and args[:2] == ("--kind", "quota_recovered"):
+            print(json.dumps(result), flush=True)
+            if mode == "crash":
+                sys.stdin.buffer.read(1)
+                raise RuntimeError("fault fixture resumed past the recovery commit boundary")
+        return result
+
+    namespace["run_supervisor"] = observe
+    sys.exit(main(argv))
 
 
 class ScriptedAppServer(socketserver.StreamRequestHandler):
@@ -131,9 +154,10 @@ class AccountProbe(unittest.TestCase):
                     "HOS_SUPERVISOR_STATE_DIR": str(root / "state"), "HOS_SUPERVISOR_POLICY": "auto-failover"}
 
     @contextlib.contextmanager
-    def server(self, responses, *, invalid_upgrade=False):
+    def server(self, responses, *, invalid_upgrade=False, path=None):
+        path = self.socket if path is None else path
         try:
-            with socketserver.UnixStreamServer(str(self.socket), ScriptedAppServer) as server:
+            with socketserver.UnixStreamServer(str(path), ScriptedAppServer) as server:
                 server.responses = {0: [reply(0, {})], **responses}
                 server.received = []
                 server.invalid_upgrade = invalid_upgrade
@@ -145,7 +169,7 @@ class AccountProbe(unittest.TestCase):
                     server.shutdown()
                     thread.join(timeout=2)
         finally:
-            self.socket.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
 
     def run_probe(self, *options, status="matched", reason=None, path=None):
         result = subprocess.run([sys.executable, "-B", str(PROBE), "--socket", str(path or self.socket),
@@ -244,15 +268,18 @@ class AccountProbe(unittest.TestCase):
                                  env=self.env, check=True, capture_output=True, text=True, timeout=5)
         return json.loads(process.stdout)
 
-    def run_watch(self, *, status=0, reason=None, test_interval=True):
+    def watch_command(self, *, test_interval=True, path=None):
         if test_interval:
             command = [sys.executable, "-B", "-c",
                        "import runpy, sys; hook = runpy.run_path(sys.argv[1])['main']; "
                        "hook.__globals__['ACCOUNT_POLL_SECONDS'] = 0.01; sys.exit(hook(sys.argv[1:]))"]
         else:
             command = [sys.executable, "-B"]
-        process = subprocess.run([*command, str(HOOK), "codex", "--watch-account",
-                                  "--socket", str(self.socket), "--expected-scope-file", str(self.scope)],
+        return [*command, str(HOOK), "codex", "--watch-account", "--socket",
+                str(self.socket if path is None else path), "--expected-scope-file", str(self.scope)]
+
+    def run_watch(self, *, status=0, reason=None, test_interval=True, path=None):
+        process = subprocess.run(self.watch_command(test_interval=test_interval, path=path),
                                  env=self.env, capture_output=True, text=True, timeout=7)
         self.assertEqual(process.returncode, status, process.stderr)
         self.assertEqual(process.stdout, "")
@@ -435,6 +462,113 @@ class AccountProbe(unittest.TestCase):
             self.run_watch()
         self.check_reads(received, 1)
         self.assertEqual([row["kind"] for row in self.signals()], ["quota_exhausted"])
+
+    def test_scoped_recovery_survives_watcher_kill_and_overlapping_duplicate(self):
+        episode = self.start_episode()
+        exhausted = self.supervisor("quota-status", "--source", "codex", "--include-signal",
+                                    "--require-recovery-authority")
+        reset = exhausted["detail"]["windows"]["primary"]["resetsAt"]
+        attempt = self.supervisor("activation-reserve", "--source", "codex", "--cloud-holder", "codex:cloud",
+                                  "--local-holder", "local-supervisor", "--generation", "1",
+                                  "--signal-id", str(episode),
+                                  "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')["attempt"]
+        receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        self.supervisor("activation-finalize", "--receipt",
+                        json.dumps(dict(receipt, outcome="ready", terminal="fixture-local")))
+        before_owner = self.supervisor("owner")
+        self.supervisor("report", "--worker", "local-reviewer", "--id", "fixture-pending", "--text", "keep this report")
+        pending = self.supervisor("inbox", "--unacked")
+        self.env.update(HOS_SUPERVISOR_ID="codex:cloud", HOS_SUPERVISOR_GEN="1")
+        recovery = poll(1, scoped_quota(20, True, reset))
+        overlap_path = self.socket.with_name("overlap.sock")
+        overlap_started = threading.Event()
+        release_overlap = threading.Event()
+
+        def finish_duplicate_bracket():
+            overlap_started.set()
+            if not release_overlap.wait(5):
+                raise TimeoutError("test did not release the overlapping quota bracket")
+            return recovery[3]
+
+        def watch_recovery(mode, path):
+            return [sys.executable, "-B", "-u", "-c",
+                    "import runpy, sys; runpy.run_path(sys.argv[1])['observe_recovery_write'](sys.argv[2], sys.argv[3:])",
+                    __file__, mode, *self.watch_command(test_interval=False, path=path)[2:]]
+
+        with self.server({**recovery, 3: finish_duplicate_bracket}, path=overlap_path) as duplicate_reads:
+            with subprocess.Popen(watch_recovery("overlap", overlap_path), env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as duplicate:
+                try:
+                    self.assertTrue(overlap_started.wait(5), "second watcher did not start its authorized bracket")
+                    with self.server(recovery) as first_reads, subprocess.Popen(
+                            watch_recovery("crash", self.socket), env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True) as watcher:
+                        try:
+                            self.assertTrue(select.select([watcher.stdout], [], [], 5)[0],
+                                            "first watcher did not reach the post-commit boundary")
+                            line = watcher.stdout.readline()
+                            self.assertTrue(line, "first watcher exited before committing recovery")
+                            committed = json.loads(line)
+                            self.assertIs(committed["duplicate"], False)
+                            recovery_id = committed["id"]
+                            watcher.kill()
+                            self.assertEqual(watcher.wait(timeout=5), -signal.SIGKILL)
+                        finally:
+                            if watcher.poll() is None:
+                                watcher.kill()
+                                watcher.wait(timeout=5)
+                    self.check_reads(first_reads, 1)
+                    release_overlap.set()
+                    stdout, stderr = duplicate.communicate(timeout=5)
+                    self.assertEqual(stderr, "")
+                    self.assertEqual(json.loads(stdout), {"stale": True})
+                    self.assertEqual(duplicate.returncode, 0)
+                finally:
+                    release_overlap.set()
+                    if duplicate.poll() is None:
+                        duplicate.kill()
+                        duplicate.wait(timeout=5)
+        self.check_reads(duplicate_reads, 1)
+
+        with self.server(recovery) as restarted_reads:
+            self.run_watch(status=1, reason="owner_changed")
+        self.assertEqual(restarted_reads, [])
+        rows = self.signals()
+        self.assertEqual([(row["id"], row["kind"]) for row in rows],
+                         [(episode, "quota_exhausted"), (recovery_id, "quota_recovered")])
+        self.assertEqual(rows[1]["dedupe_key"], f"ok|{episode}")
+        with contextlib.closing(sqlite3.connect(Path(self.env["HOS_SUPERVISOR_STATE_DIR"]) / "supervisor.db")) as db:
+            self.assertEqual(db.execute("SELECT signal_id, exhausted_id FROM quota_recoveries").fetchall(),
+                             [(recovery_id, episode)])
+            bindings = db.execute("SELECT signal_id, scope FROM quota_account_evidence ORDER BY signal_id").fetchall()
+            self.assertEqual(bindings, [(episode, exhausted["account_scope"]), (recovery_id, exhausted["account_scope"])])
+        self.assertEqual(self.supervisor("owner"), before_owner)
+        self.assertEqual(self.supervisor("inbox", "--unacked"), pending)
+
+        checkpoint = {"repository": "team/hos", "revision": "a" * 40, "plan": {"path": "PLAN.md", "sha256": "a" * 64},
+                      "tasks": [], "assignments": [], "pending_decisions": [], "evidence": []}
+        self.supervisor("handover-save", "--holder", "local-supervisor", "--generation", "2",
+                        "--expect-sequence", "0", input_data=json.dumps(checkpoint))
+        handback = ("--attempt", attempt["id"], "--generation", "2", "--checkpoint-sequence", "1", "--approve")
+        self.supervisor("handback-stage", *handback, "--holder", "local-supervisor",
+                        "--pending", "preserve", "--recovery-signal", str(recovery_id))
+        claimed = self.supervisor("handback-claim", *handback, "--holder", "codex:cloud")["owner"]
+        self.assertEqual((claimed["holder"], claimed["generation"], claimed["state"]), ("codex:cloud", 3, "active"))
+        self.assertEqual(self.supervisor("inbox", "--unacked"), pending)
+        new_exhaustion = poll(1, scoped_quota(100, False, reset + 3600))
+        self.env["HOS_SUPERVISOR_GEN"] = "3"
+        with self.server({**new_exhaustion, 4: [{"method": "account/login/completed"}]}):
+            self.run_watch(status=1, reason="account_changed")
+        later = self.supervisor("quota-status", "--source", "codex", "--include-signal")
+        self.assertEqual(later["owner_pin"], {"holder": "codex:cloud", "generation": 3})
+        self.assertGreater(later["signal_id"], recovery_id)
+        self.env["HOS_SUPERVISOR_GEN"] = "1"
+        with self.server(recovery) as retired_reads:
+            self.run_watch(status=1, reason="owner_changed")
+        self.assertEqual(retired_reads, [])
+        signals = self.signals()
+        self.assertEqual(signals[:-1], rows)
+        self.assertEqual((signals[-1]["id"], signals[-1]["kind"]), (later["signal_id"], "quota_exhausted"))
 
     def test_routing_ready_retry_does_not_authorize_transferred_owner(self):
         self.supervisor("init", "--holder", "codex:cloud")

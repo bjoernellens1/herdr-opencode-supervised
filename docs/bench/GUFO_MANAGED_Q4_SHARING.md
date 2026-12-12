@@ -158,6 +158,44 @@ The candidate replay recorded `failed` with `rc=-9`. An explicit HOS relaunch
 reattached to the original OpenCode session, recalled its exact marker on a
 new Gufo invocation, and exited normally.
 
+## Gateway-owned process loss with a native Pi worker
+
+Use an explicitly approved normal managed benchmark window with the
+installed Q4/MTP 128K single-slot text profile already selected. The
+installed gateway must be running and cold, with no accelerator
+reservation, active GPU request, shared worker, or other HIP holder.
+Use Linux system Python with pidfd support, an absolute Herdr CLI path, and
+the verified Pi 1.10.0 npm prefix. The checked-out HOS runtime files must
+match the installed files.
+
+```bash
+/usr/bin/python3 -B docs/bench/gufo-managed-q4-sharing.py \
+  --approved-managed-window --process-loss \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pi-installation
+```
+
+The fixture takes the ordinary GPU agent-slot lock. The installed gateway
+retains ownership of its own GPU lane. An isolated Herdr core, private
+linked worktree and explicit shared Pi assignment seed a native session
+with a synthetic key. The probe waits for the next turn to hold the
+attested registration and occupy the original Gufo slot before sending
+SIGKILL through a pidfd for that exact container process.
+
+The failed turn must settle and leave the original transcript intact.
+After the request, registration and original unit drain, one ordinary
+readiness request triggers the gateway's replacement on the same lease.
+An explicit operator steer must recall the exact key in the original Pi
+session with no checkout edits. The invocation journals must show two
+worker requests on the original instance and one newly requested turn
+on the replacement. The probe then verifies idle unload. If the
+in-flight turn or process cannot be attributed, the probe fails before
+signaling it.
+
+The measurement covers one process interruption and ordinary worker
+continuation. A physical GPU reset, native HIP loss status, supervisor
+handback and durable supervisor reports are separate gates. The fixture
+does not edit the installed gateway, GPU unit or profile.
+
 ```bash
 python3 -B -m unittest discover -s tests -p test_managed_q4_sharing_probe.py -v
 python3 -B -m unittest discover -s tests -p test_shared_gateway_lifecycle.py -v

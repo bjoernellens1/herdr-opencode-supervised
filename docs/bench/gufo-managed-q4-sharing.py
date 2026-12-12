@@ -249,7 +249,7 @@ def verify_gpu_process(gpu, invocation, process_env, argv, home, override, relat
         for flag, value in expected.items()), "the running GPU process arguments differ from the frozen profile")
 
 
-def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cache=False):
+def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cache=False, process_loss=None):
     hos = runpy.run_path(str(ROOT / "scripts/hos"))
     gateway_port = hos["GATEWAY_PORTS"]["gpu"]
     gpu_epoch = hos["gufo_service_epoch"]
@@ -273,6 +273,17 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
 
     initial_gateway = gateway_epoch()
     gateway_env = process_environment(initial_gateway[1])
+    if process_loss:
+        installed = hos["HOME"] / ".local/lib/herdr-opencode-supervised"
+        for name in ("hos", "hos-gateway", "gpu-server", "hos_pi_worker.py"):
+            require((installed / name).read_bytes() == (ROOT / "scripts" / name).read_bytes(),
+                    f"installed {name} differs from the reviewed checkout")
+        command = Path(f"/proc/{initial_gateway[1]}/cmdline").read_bytes().split(b"\0")
+        require(os.fsencode(installed / "hos-gateway") in command,
+                "the running gateway does not use the installed entry point")
+        hc, package = process_loss
+        require(hc.is_file() and os.access(hc, os.X_OK), "private Herdr launcher is not executable")
+        runpy.run_path(str(installed / "hos_pi_worker.py"))["package_cli"](package)
 
     def selected_profile():
         return profile_contract(
@@ -308,17 +319,33 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                 and hos["lease_status"]("gpu") == "free" and not hos["preempt_requested"]("gpu")
                 and not hos["shared_active"]("gpu"), "GPU lane is not cold, free and unreserved")
         hos["assert_off"]("gpu")
-        require(gateway_epoch() == initial_gateway and selected_profile() == (profile, home, override)
-                and hashlib.sha256(profile.read_bytes()).hexdigest() == config_hash,
-                "gateway or profile changed before demand-start")
+        if process_loss:
+            holders = subprocess.run(["/usr/bin/fuser", "/dev/kfd"], capture_output=True, timeout=5)
+            require(holders.returncode == 1 and not (holders.stdout or holders.stderr),
+                    "the cold GPU has unrelated or unverifiable HIP holders")
         nonce = uuid.uuid4().hex[:8].upper()
         name = f"{quantization}-sharing-probe-{nonce.lower()}"
         invocation = None
-        try:
+
+        def verify_gateway():
+            require(gateway_epoch() == initial_gateway and selected_profile() == (profile, home, override)
+                    and hashlib.sha256(profile.read_bytes()).hexdigest() == config_hash,
+                    "installed gateway or profile changed")
+
+        def keep_owner():
+            verify_gateway()
+            require(not hos["preempt_requested"]("gpu") and hos["lease_status"]("gpu") == "held"
+                    and status()["held"], "the installed gateway no longer owns this unreserved lane")
+
+        def demand():
+            nonlocal invocation
+            verify_gateway()
             request(gateway_port, "/ready", timeout=315)
-            state, invocation = gpu_epoch()
-            require(state == "active" and invocation is not None and status()["held"]
+            state, selected = gpu_epoch()
+            require(state == "active" and selected is not None and selected != invocation and status()["held"]
                     and hos["lease_status"]("gpu") == "held", "could not attribute the demand-start to the managed gateway")
+            invocation = selected
+            verify_gateway()
             gpu = unit_fields("hos-gpu.service", "ActiveState", "InvocationID", "MainPID")
             pid = int(gpu.get("MainPID") or 0)
             require(pid > 0 and gpu.get("ActiveState") == "active" and gpu.get("InvocationID") == invocation,
@@ -336,7 +363,10 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                                                  "configured_slots": 1, "vision": False}
                     and props.get("model_path") == f"/models/{relative}" and "0.41.0" in str(props.get("build_info", "")),
                     "the ready Gufo service differs from the frozen profile")
+            return invocation
 
+        try:
+            demand()
             def sample():
                 require(gateway_epoch() == initial_gateway and gpu_epoch() == ("active", invocation)
                         and not hos["preempt_requested"]("gpu") and hos["lease_status"]("gpu") == "held",
@@ -357,14 +387,22 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                     counts["task_id"] = hos["telemetry_json"](slots)[0].get("id_task")
                 return counts
 
-            with ExitStack() as worker:
-                attached = hos["shared_attach"]("gpu", SimpleNamespace(name=name), "worker")
-                worker.callback(hos["shared_unregister"], attached)
-                require(attached == name and hos["shared_names"]("gpu") == [name], "expected exactly one probe registration")
-                if cancel_pending:
-                    result = measure_pending_cancel(sample, gateway_port, nonce, verify_overflow=verify_overflow)
-                else:
-                    result = measure_pair(sample, lambda marker: marker_request(gateway_port, marker), nonce)
+            if process_loss:
+                helper = runpy.run_path(str(Path(__file__).with_name("gufo-managed-worker-restart.py")))
+                result = helper["exercise"](
+                    hos=hos, installed=installed, hc=hc, package=package, profile=profile, runtime=runtime,
+                    old_invocation=invocation, nonce=nonce, keep_owner=keep_owner, status=status,
+                    sample=sample, demand_replacement=demand,
+                )
+            else:
+                with ExitStack() as worker:
+                    attached = hos["shared_attach"]("gpu", SimpleNamespace(name=name), "worker")
+                    worker.callback(hos["shared_unregister"], attached)
+                    require(attached == name and hos["shared_names"]("gpu") == [name], "expected exactly one probe registration")
+                    if cancel_pending:
+                        result = measure_pending_cancel(sample, gateway_port, nonce, verify_overflow=verify_overflow)
+                    else:
+                        result = measure_pair(sample, lambda marker: marker_request(gateway_port, marker), nonce)
             require(not hos["shared_active"]("gpu"), "shared worker registration remains after the probe")
         finally:
             # Release the registration before waiting. The gateway owns the model and unloads through its normal TTL.
@@ -385,9 +423,21 @@ def main():
     parser.add_argument("--profile", type=Path, help="optionally assert the absolute profile path selected by both units")
     parser.add_argument("--cancel-pending", action="store_true", help="qualify cancellation of one queued request")
     parser.add_argument("--verify-overflow", action="store_true", help="also require 429 from a private one-request queue")
+    parser.add_argument("--process-loss", action="store_true", help="cut only the test Gufo process during a native Pi turn")
+    parser.add_argument("--hc", type=Path, help="absolute Herdr CLI path for the disposable core")
+    parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi 1.10.0 npm prefix")
     args = parser.parse_args()
     if not args.approved_managed_window or (args.profile is not None and not args.profile.is_absolute()):
         parser.error("requires an approved managed window and an absolute --profile when supplied")
+    if args.process_loss:
+        if args.cancel_pending or args.verify_overflow or not all(
+            path is not None and path.is_absolute() for path in (args.hc, args.pi_prefix)
+        ):
+            parser.error("--process-loss requires absolute --hc and --pi-prefix and runs on its own")
+        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+            parser.error("--process-loss requires Linux Python with pidfd support, such as /usr/bin/python3")
+    elif args.hc is not None or args.pi_prefix is not None:
+        parser.error("--hc and --pi-prefix require --process-loss")
 
     def interrupt(_signal, _frame):
         raise KeyboardInterrupt
@@ -395,7 +445,8 @@ def main():
     signal.signal(signal.SIGHUP, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        report = live_probe(args.profile, args.cancel_pending, args.verify_overflow)
+        process_loss = (args.hc, args.pi_prefix) if args.process_loss else None
+        report = live_probe(args.profile, args.cancel_pending, args.verify_overflow, process_loss=process_loss)
     except KeyboardInterrupt:
         print("managed Q4 probe interrupted", file=sys.stderr)
         return 130

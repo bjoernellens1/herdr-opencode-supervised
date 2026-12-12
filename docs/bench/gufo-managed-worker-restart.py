@@ -1,0 +1,245 @@
+"""One disposable Pi assignment across loss of its gateway-owned Gufo process."""
+
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+POST = re.compile(r"\brequest=(r[1-9][0-9]{0,11}) event=received method=POST path=(\S+) body_bytes=(\d+)\b")
+UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+
+
+def require(condition, detail):
+    if not condition:
+        raise RuntimeError(detail)
+
+
+def await_evidence(observe, detail, *, timeout=90):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if result := observe():
+            return result
+        time.sleep(0.1)
+    raise RuntimeError(detail)
+
+
+def request_ids(invocation, expected):
+    require(re.fullmatch(r"[a-f0-9]{32}", invocation), "invalid Gufo invocation")
+    text = subprocess.check_output(
+        ["/usr/bin/journalctl", "--user", "-u", "hos-gpu.service", "--no-pager", "-o", "cat",
+         "_SYSTEMD_INVOCATION_ID=" + invocation], text=True, timeout=6,
+    )
+    posts = list(dict.fromkeys(match.groups() for match in POST.finditer(text)))
+    require(len(posts) == expected and all(row[1] == "/v1/chat/completions" for row in posts),
+            "Gufo journal did not prove the exact expected worker request count")
+    return [row[0] for row in posts]
+
+
+def pinned_process_loss(before, attest, in_flight):
+    """Signal only the exact container member witnessed in the running trial."""
+    container, pid, start, group = before["gufo"]
+    require(re.fullmatch(r"[a-f0-9]{64}", container)
+            and type(pid) is int and pid > 1 and start and group, "invalid Gufo process pin")
+    descriptor = os.pidfd_open(pid)
+    try:
+        # A PID reused before pidfd_open must fail the full post-open recheck.
+        require(attest() == before and in_flight() and attest() == before,
+                "Gufo ownership or worker activity changed before the injected loss")
+        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+    finally:
+        os.close(descriptor)
+
+
+def no_unrelated_hip_holders(hos, gufo):
+    _, pid, start, group = gufo
+    own = hos["overlap_scope_pids"](group, pid, start)
+    observed = subprocess.run(["/usr/bin/fuser", "/dev/kfd"], capture_output=True, timeout=5)
+    holders = observed.stdout.split()
+    require(observed.returncode == 0 and holders and all(value.isdigit() for value in holders)
+            and {int(value) for value in holders} <= own.keys(),
+            "an unrelated or unverifiable HIP holder appeared before the cut")
+
+
+@contextmanager
+def worker_scope(hc, profile, runtime):
+    """Separate home, Herdr core, Git worktree and assignments, with real HOS locks."""
+    with tempfile.TemporaryDirectory(prefix="hos-restart-") as directory:
+        root = Path(directory).resolve()
+        home, repo, checkout = root / "home", root / "repo", root / "checkout"
+        home.mkdir()
+        repo.mkdir()
+        sock = root / "hc.sock"
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color",
+               "HC_SOCKET": str(sock), "HC_SESSION": root.name, "HOS_HC": str(hc),
+               "HOS_HOST_ENV": str(profile), "XDG_RUNTIME_DIR": str(runtime),
+               "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime / 'bus'}",
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+        def run(*argv):
+            result = subprocess.run(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+            require(result.returncode == 0, f"private {Path(argv[0]).name} failed: {result.stderr[:400]}")
+            return result.stdout.strip()
+
+        def native(*args):
+            return json.loads(run(hc, "--json", *args))
+
+        run("git", "init", "-q")
+        run("git", "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Private restart fixture")
+        run("git", "worktree", "add", "--detach", str(checkout))
+        try:
+            native("server", "start")
+            require(sock.is_socket(), "private Herdr server did not bind its exact socket")
+            core = native("server", "status")["core"]["id"]
+            require(isinstance(core, str) and re.fullmatch(r"[a-f0-9]{32}", core),
+                    "private Herdr server did not report its core identity")
+            yield root, checkout, core, native, run
+        finally:
+            if sock.is_socket():
+                native("server", "stop")
+                await_evidence(lambda: not sock.exists(), "private Herdr socket survived cleanup", timeout=5)
+
+
+def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
+             nonce, keep_owner, status, sample, demand_replacement):
+    with worker_scope(hc, profile, runtime) as (root, checkout, core, native, run):
+        name = f"restart-{nonce.lower()}"
+        assignment_dir = root / "home/.local/state/hos/assignments"
+        path = assignment_dir / f"{name}.json"
+        marker = f"HOS-RESTART-{nonce}"
+        launcher = (sys.executable, "-B", installed / "hos")
+
+        def record():
+            data = json.loads(path.read_bytes())
+            require((data.get("harness"), data.get("share"), data.get("worktree"), data.get("pi_core"))
+                    == ("pi", True, str(checkout), core), "the private Pi assignment identity changed")
+            return data
+
+        def terminal(data):
+            row = native("get", data["pi_terminal"])
+            require((row["address"], row["pid"], row["name"], row["cwd"]) ==
+                    (data["pi_terminal"], data["pi_native_pid"], name, str(checkout))
+                    and row["labels"].get("hos-pi-turn") == data["pi_turn"],
+                    "the native terminal no longer matches the private assignment")
+            return row
+
+        def finished(turn):
+            data = record()
+            if data["state"] not in {"done", "failed", "busy", "cancelled"}:
+                return None
+            require(data["steers"] == turn, "the native assignment skipped an approved turn")
+            return data if terminal(data)["state"] == "finished" else None
+
+        def transcript(data):
+            session = data.get("session")
+            require(isinstance(session, str) and UUID.fullmatch(session), "invalid native Pi session")
+            job = data.get("pi_job_id")
+            require(isinstance(job, str) and re.fullmatch(r"[a-f0-9]{32}", job), "invalid Pi job")
+            entries = list((assignment_dir / ".pi" / job / "sessions").iterdir())
+            require(len(entries) == 1 and entries[0].name.endswith(f"_{session}.jsonl"),
+                    "ambiguous private Pi transcript")
+            return entries[0].read_bytes()
+
+        def reply(data, offset):
+            output = Path(data["log"]).read_bytes()[offset:]
+            messages = [row["part"]["text"] for line in output.splitlines()
+                        if (row := json.loads(line)).get("type") == "text"]
+            return "".join(messages).strip()
+
+        def attest():
+            keep_owner()
+            return hos["pi_shared_owner"]()
+
+        seed = root / "seed"
+        seed.write_text(f"Remember verification key {marker}. Reply with only that key and use no tools.\n")
+        old = attest()
+        require(old["unit"][0] == old_invocation, "Pi worker did not bind the demand-started invocation")
+        run(*launcher, "assign", "explorer", "--backend", "gpu", "--share", "--harness", "pi",
+            "--pi-package", package, "--effort", "off", "--timeout", "90",
+            "--name", name, "--worktree", checkout, "--task", seed)
+        first = await_evidence(lambda: finished(0), "the private seed did not finish")
+        require(first["state"] == "done" and reply(first, 0) == marker,
+                "the private worker failed to commit the seed marker")
+        original = transcript(first)
+        first_offset = Path(first["log"]).stat().st_size
+        require(marker.encode() in original and not hos["shared_active"]("gpu"),
+                "the original native transcript or registration was not settled")
+
+        run(*launcher, "steer", name,
+            "Write at least 500 words about mountains. Start now, and do not use tools.")
+
+        def in_flight():
+            data = record()
+            workers = [entry for entry in hos["shared_registry"]() if entry["backend"] == "gpu"]
+            if not workers:
+                return False
+            require(len(workers) == 1 and workers[0]["name"] == name,
+                    "an unrelated shared worker joined the installed benchmark lane")
+            registration = workers[0]
+            pin = registration.get("pi", {})
+            info = checkout.stat()
+            require(pin.get("owner") == old and pin.get("worktree") == str(checkout)
+                    and pin.get("checkout") == [info.st_dev, info.st_ino]
+                    and (registration["pid"], registration["start"])
+                    == (data["pi_native_pid"], data["pi_native_start"]),
+                    "the in-flight registration belongs to another checkout or Gufo owner")
+            if data["state"] != "running":
+                return False
+            require(data["steers"] == 1 and data["session"] == first["session"]
+                    and terminal(data)["state"] == "live", "the fault target is not the pending native turn")
+            counts = sample()
+            require(counts["active"] <= 1 and counts["pending"] == 0, "unexpected gateway traffic")
+            return counts["active"] == counts["processing"] == 1
+
+        await_evidence(in_flight, "the private shared turn never reached the old native slot")
+        old_posts = request_ids(old_invocation, 2)
+        no_unrelated_hip_holders(hos, old["gufo"])
+        pinned_process_loss(old, attest, in_flight)
+        interrupted = await_evidence(lambda: finished(1), "the interrupted private worker did not settle")
+        require(interrupted["state"] == "failed" and interrupted["session"] == first["session"]
+                and terminal(interrupted)["exit_code"] != 0
+                and transcript(interrupted).startswith(original)
+                and reply(interrupted, first_offset) != marker,
+                "the interruption was promoted to a successful turn or replaced the native session")
+        require(request_ids(old_invocation, 2) == old_posts, "the faulted invocation received a retry")
+
+        def drained():
+            keep_owner()
+            if status()["active"] or hos["shared_active"]("gpu"):
+                return False
+            try:
+                hos["assert_off"]("gpu")
+            except RuntimeError:
+                return False
+            return True
+
+        await_evidence(drained, "the installed lane did not drain before replacement", timeout=30)
+        previous_offset = Path(interrupted["log"]).stat().st_size
+        fresh_invocation = demand_replacement()
+        fresh = attest()
+        require(fresh["lease"] == old["lease"] and fresh["unit"][0] == fresh_invocation != old_invocation
+                and fresh["gufo"][0] != old["gufo"][0], "the gateway did not replace Gufo under its original lease")
+        request_ids(fresh_invocation, 0)
+        run(*launcher, "steer", name, "Return the verification key from the original seed. Return only that key.")
+        final = await_evidence(lambda: finished(2), "the explicitly resumed private worker did not finish")
+        require(final["state"] == "done" and final["session"] == first["session"]
+                and final["pi_job_id"] == first["pi_job_id"] and final["pi_terminal"] != interrupted["pi_terminal"]
+                and transcript(final).startswith(original) and reply(final, previous_offset) == marker
+                and not run("git", "-C", checkout, "status", "--porcelain")
+                and not hos["shared_active"]("gpu") and native("server", "status")["core"]["id"] == core,
+                "the replacement did not recover the exact committed Pi seed without edits")
+        new_posts = request_ids(fresh_invocation, 1)
+        return {"old_invocation": old_invocation, "replacement_invocation": fresh_invocation,
+                "old_request_ids": old_posts, "replacement_request_ids": new_posts,
+                "same_gateway_lease": True, "interrupted_turn_failed": True,
+                "native_session": first["session"], "seed_transcript_sha256": hashlib.sha256(original).hexdigest(),
+                "exact_marker_recalled": True, "scope": "owned Gufo process loss"}

@@ -20,12 +20,16 @@ import threading
 import time
 
 from private_agent_chat_managed_acp import absolute_path
-from private_hos_managed_chat import PROMPT, ROOT, SCRIPTS, probe, until
+from private_hos_managed_chat import LIVE_NPU_PROMPT, MODELS, ROOT, SCRIPTS, probe, until
 from private_managed_acp import require
 
 
 EVIDENCE = Path("/evidence")
 LIVE_SOCKET = ROOT / "live-gufo.sock"
+LIVE_NPU_SOCKET = ROOT / "live-flm.sock"
+NPU_STOP_GRACE_NS = 1_000_000_000
+NPU_STOP_OBSERVATION_NS = 5_000_000_000
+NPU_SAMPLE_MAX_GAP_NS = 750_000_000
 POINTER, ATOM, INTEGER = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
 
 
@@ -114,6 +118,12 @@ def wait_button(display, x, y):
         close(handle)
 
 
+def matching_stop_scope(send_target, stop_target, worker, invocation, execution, native_session):
+    scope = {"worker": worker, "invocation": invocation, "execution": execution, "session": native_session}
+    encoded = json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()
+    return send_target == stop_target == "execution:" + hashlib.sha256(encoded).hexdigest()
+
+
 def panel_driver(args):
     def drive(*, stack, env, checkout, worker, invocation, request, approve, gateway):
         root = checkout.parent / "panel"
@@ -181,7 +191,7 @@ def panel_driver(args):
         time.sleep(1.3)
         shot("before.png")
         click(540, 630)
-        prompt = gateway.prompt if args.live_q4 else PROMPT
+        prompt = gateway.prompt
         xdo("type", "--", prompt)
         wait_button(display, 433, 677)
         click(433, 665)
@@ -226,6 +236,7 @@ def panel_driver(args):
                 and not gateway.disconnected.is_set(), "Stop was delivered before the separate native click")
         shot("stop-approved.png")
         wait_button(display, 840, 678)
+        stop_delivery_ns = time.monotonic_ns()
         click(840, 666)
         if not gateway.disconnected.wait(8):
             shot("stop-unconfirmed.png")
@@ -241,11 +252,19 @@ def panel_driver(args):
         result = app_alive()
         (EVIDENCE / "app-status.json").write_text(json.dumps(result, indent=2))
         require(result.get("errors") == [], "private Agent Chat window reported errors")
-        (EVIDENCE / "panel-receipts.json").write_text(json.dumps({
+        evidence = {
             "worker": worker, "execution": send["execution"], "send": send_handle, "stop": stop_handle,
             "actual_native_clicks": ["prepare Send", "deliver Send", "prepare Stop", "deliver Stop"],
             "separate_operator_approval": True, "approval_alone_had_no_effect": True,
-        }, indent=2))
+        }
+        if args.live_npu:
+            sessions = [session for kind, session in gateway.requests if kind == "primary"]
+            require(len(sessions) == 1 and matching_stop_scope(send["target"], stop["target"], worker, invocation,
+                                                               send["execution"], sessions[0]),
+                    "the approved Send and Stop did not bind the real FastFlowLM stream's native session")
+            evidence.update(invocation=invocation, native_session=sessions[0], stop_delivery_ns=stop_delivery_ns,
+                            prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(), verified_action_scope=True)
+        (EVIDENCE / "panel-receipts.json").write_text(json.dumps(evidence, indent=2))
         return send["execution"]
 
     return drive
@@ -319,6 +338,146 @@ def gpu_drained(hos):
     return status == 200 and counters["queued_requests"] == 0 and gpu_progress(hos) == 0
 
 
+@contextmanager
+def reserved_npu():
+    npu = runpy.run_path(str(SCRIPTS.parent / "docs/bench/npu-qualification.py"))
+    hos = npu["load_script"]("panel_npu_hos", SCRIPTS / "hos")
+    hos.require_exclusive_experiment_fds("physical NPU Agent Chat fixture")
+    require(not os.environ.get("HOS_HOST_ENV"), "use the installed host profile for the NPU benchmark")
+    model = hos.NPU_PROFILES["light"]
+    require(model == MODELS["npu"], "the installed NPU light profile does not match the panel model")
+    selector = hos.STATE / "npu.env"
+    saved = npu["selection_snapshot"](selector)
+    settings = hos.host_env()
+    read_xdna = runpy.run_path(str(SCRIPTS / "hos_xdna_activity.py"))["read_xdna_activity"]
+    device = npu["NPU_DEVICE"]
+    hos.assert_off("gpu")
+    hos.assert_off("npu")
+    npu["require_npu_no_visible_holders"]()
+    require(not read_xdna(device), "the NPU still has hardware contexts before the panel trial")
+    try:
+        with ExitStack() as owner:
+            with ExitStack() as startup:
+                hos.start_admission(startup)
+                hos.guard_exclusive_start("npu")
+                hos.check_memory("light", settings)
+                epoch = owner.enter_context(npu["owned_npu_invocation"](hos, model))
+            service = hos.overlap_systemd_invocation("npu")
+            require(service[0] == epoch, "cannot attribute the running NPU service to this panel")
+            _, pid, start, group = service
+            members = hos.overlap_scope_pids(group, pid, start)
+
+            def sample():
+                started = time.monotonic_ns()
+                require(npu["require_invocation"](hos, epoch) == epoch
+                        and hos.overlap_scope_pids(group, pid, start) == members,
+                        "managed NPU invocation or process identity changed")
+                activity = read_xdna(device)
+                require(all(owner_pid in members for owner_pid, _ in activity),
+                        "a foreign XDNA hardware context appeared during the panel trial")
+                require(hos.overlap_scope_pids(group, pid, start) == members,
+                        "managed NPU process identity changed during sampling")
+                return {"started_ns": started, "ended_ns": time.monotonic_ns(),
+                        "completed": {f"{owner_pid}:{context}": counts[0]
+                                      for (owner_pid, context), counts in activity.items()}}
+
+            yield hos, model, epoch, hos.mem_floor_gib(settings), sample
+    finally:
+        hos.assert_off("npu")
+        npu["require_npu_no_visible_holders"]()
+        require(npu["selection_snapshot"](selector) == saved, "the installed NPU selector was not restored")
+
+
+def score_npu_stop(samples, started, disconnected):
+    require(type(started) is int and type(disconnected) is int and started < disconnected,
+            "cannot correlate XDNA counters without the real partial response and disconnect timestamps")
+    active = [sample["completed"] for sample in samples
+              if started <= sample["started_ns"] <= sample["ended_ns"] <= disconnected]
+    deltas = [right[key] - left[key] for left, right in zip(active, active[1:])
+              for key in left.keys() & right.keys()]
+    require(all(delta >= 0 for delta in deltas), "an attributed XDNA completion counter regressed")
+    progress = sum(deltas)
+    require(progress > 0, "no attributed XDNA completions advanced during the interrupted stream")
+    quiet = [sample for sample in samples if sample["started_ns"] >= disconnected + NPU_STOP_GRACE_NS]
+    require(len(quiet) >= 2 and quiet[-1]["ended_ns"] >= disconnected + NPU_STOP_OBSERVATION_NS
+            and quiet[0]["started_ns"] <= disconnected + NPU_STOP_GRACE_NS + NPU_SAMPLE_MAX_GAP_NS
+            and all(right["ended_ns"] - left["ended_ns"] <= NPU_SAMPLE_MAX_GAP_NS
+                    for left, right in zip(quiet, quiet[1:])),
+            "the NPU post-Stop observation window was incomplete")
+    require(quiet[0]["completed"] and all(row["completed"] == quiet[0]["completed"] for row in quiet[1:]),
+            "FastFlowLM XDNA counters kept advancing or could not be tracked after the Stop grace period")
+    return progress
+
+
+def hardware_npu_panel(argv, output):
+    samples, readings = [], []
+    try:
+        with reserved_npu() as (hos, model, epoch, floor, sample), \
+                tempfile.TemporaryDirectory(prefix="hos-panel-npu-relay-") as directory, ExitStack() as cleanup:
+            scratch = Path(directory)
+            relay_path = scratch / "flm.sock"
+            role_config = scratch / "opencode.json"
+            config = json.loads((SCRIPTS.parent / "config/opencode.json").read_text())
+            config["agents"]["hos-light-editor"]["system"] = (
+                "Draft a complete checklist in chat, starting immediately. Do not inspect files or call tools."
+            )
+            role_config.write_text(json.dumps(config))
+            relay_factory = runpy.run_path(str(SCRIPTS / "hos-managed-chat-sandbox"))["GatewayRelay"]
+            relay = cleanup.enter_context(relay_factory(str(relay_path), hos.PORTS["npu"], model))
+            thread = threading.Thread(target=relay.serve_forever, kwargs={"poll_interval": .03}, daemon=True)
+            thread.start()
+            cleanup.callback(thread.join, 2)
+            cleanup.callback(relay.shutdown)
+
+            def observe():
+                available = hos.mem_available_gib()
+                readings.append(available)
+                require(available >= floor, "hardware Agent Chat crossed the NPU memory floor")
+                samples.append(sample())
+
+            observe()
+            command = argv.index("--")
+            child = [*argv[:command], "--ro-bind", str(relay_path), str(LIVE_NPU_SOCKET),
+                     "--ro-bind", str(role_config), "/hos/config/opencode.json", *argv[command:], "--live-npu"]
+            panel = sp.Popen(child)
+            cleanup.callback(terminate, panel)
+            deadline = time.monotonic() + 110
+            while panel.poll() is None:
+                require(time.monotonic() < deadline, "native NPU Agent Chat fixture timed out")
+                observe()
+                time.sleep(.15)
+            require(panel.returncode == 0, "native NPU Agent Chat panel failed; inspect private evidence")
+            result = json.loads((output / "verification.json").read_text())
+            actions = json.loads((output / "panel-receipts.json").read_text())
+            required = ("actual_hos_agent_entrypoint", "approval_before_gateway_dispatch", "actual_hos_gateway_drained",
+                        "managed_panel_used", "matched_native_terminal_and_execution", "native_stop_disconnected_gateway",
+                        "private_runtime_removed_after_terminal_exit")
+            require(all(result.get(key) is True for key in required) and result.get("primary_requests") == 1,
+                    "expected one native approved FastFlowLM request with a drained HOS gateway")
+            started, disconnected = (result.get(key) for key in ("primary_started_ns", "primary_disconnected_ns"))
+            require(actions.get("verified_action_scope") is True
+                    and actions.get("native_session") == result["native_session"]
+                    and actions.get("prompt_sha256") == hashlib.sha256(LIVE_NPU_PROMPT.encode()).hexdigest()
+                    and type(started) is int and type(disconnected) is int
+                    and started < actions["stop_delivery_ns"] < disconnected,
+                    "the approved native Stop did not close the selected prompt, session and execution")
+            while not samples or samples[-1]["ended_ns"] < disconnected + NPU_STOP_OBSERVATION_NS:
+                observe()
+                time.sleep(.15)
+            progress = score_npu_stop(samples, started, disconnected)
+            receipt = {"model": model, "npu_invocation": epoch, "memory_floor_gib": floor,
+                       "minimum_available_gib": min(readings), "primary_requests": 1,
+                       "same_native_session_and_execution": True, "native_xdna_completions_during_stream": progress,
+                       "native_xdna_quiet_after_stop_grace_s": NPU_STOP_GRACE_NS / 1e9,
+                       "native_xdna_observation_after_disconnect_s": NPU_STOP_OBSERVATION_NS / 1e9}
+    finally:
+        (output / "npu-activity.json").write_text(json.dumps(samples, indent=2) + "\n")
+    receipt["managed_npu_released_and_selector_restored"] = True
+    (output / "hardware-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps(receipt, indent=2))
+    return 0
+
+
 def hardware_panel(argv, output):
     with reserved_gufo() as (hos, epoch, floor), tempfile.TemporaryDirectory(prefix="hos-panel-relay-") as directory:
         scratch = Path(directory)
@@ -388,7 +547,9 @@ def main():
         parser.add_argument("--" + name, required=True, type=absolute_path)
     parser.add_argument("--vulkan-icd", type=absolute_path,
                         default=Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"))
-    parser.add_argument("--live-q4", action="store_true", help="use the installed Q4/MTP service under hos experiment --exclusive")
+    live = parser.add_mutually_exclusive_group()
+    live.add_argument("--live-q4", action="store_true", help="use the installed Q4/MTP service under hos experiment --exclusive")
+    live.add_argument("--live-npu", action="store_true", help="use FastFlowLM light under hos experiment --exclusive")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.umask(0o077)
@@ -396,9 +557,10 @@ def main():
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
                 "fixture requires private loopback and no accelerator nodes")
-        if args.live_q4:
-            require(LIVE_SOCKET.is_socket(), "live fixture requires the private host Gufo relay")
-            result = probe(args.hc, args.opencode, drive=panel_driver(args), unix_upstream=LIVE_SOCKET)
+        if args.live_q4 or args.live_npu:
+            backend, relay = ("npu", LIVE_NPU_SOCKET) if args.live_npu else ("gpu", LIVE_SOCKET)
+            require(relay.is_socket(), "live fixture requires the private host model relay")
+            result = probe(args.hc, args.opencode, drive=panel_driver(args), backend=backend, unix_upstream=relay)
         else:
             result = probe(args.hc, args.opencode, drive=panel_driver(args))
         (EVIDENCE / "verification.json").write_text(json.dumps(result, indent=2))
@@ -429,11 +591,11 @@ def main():
             "--hc", "/hc", "--opencode", "/opencode", "--herdr-app", "/herdr-app", "--mod", "/upstream-agent-chat",
             "--display-tools", "/display-tools", "--vulkan-icd", "/software-icd.json", "--output-dir", str(EVIDENCE),
             "--outside-netns", os.readlink("/proc/self/ns/net")]
-    if args.live_q4:
+    if args.live_q4 or args.live_npu:
         signals = (signal.SIGTERM, signal.SIGHUP)
         previous = {sig: signal.signal(sig, interrupted) for sig in signals}
         try:
-            return hardware_panel(argv, args.output_dir)
+            return (hardware_npu_panel if args.live_npu else hardware_panel)(argv, args.output_dir)
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)

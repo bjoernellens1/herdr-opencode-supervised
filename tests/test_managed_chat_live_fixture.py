@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
+import runpy
 import socketserver
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from unittest.mock import patch
 
 with patch.object(sys, "path", [str(Path(__file__).parent / "fixtures"), *sys.path]):
     from private_hos_managed_chat import LIVE_PROMPT, LiveUpstream
+    from private_hos_managed_chat_panel import matching_stop_scope, score_npu_stop
 
 
 DELTA = b'data: {"choices":[{"delta":{"content":"1"},"finish_reason":null}]}\n\n'
@@ -122,6 +124,37 @@ class FixtureStreamEvidence(unittest.TestCase):
             self.assertEqual(response.status, 400)
             response.read()
         self.assertEqual(len(observed), 1)
+
+
+class NpuStopEvidence(unittest.TestCase):
+    def samples(self, *, post_stop=10, after_ns=0):
+        readings = [(1_200_000_000, 1), (1_500_000_000, 3), (2_000_000_000, 8),
+                    (2_400_000_000, 9), (3_600_000_000, 10)]
+        readings.extend((timestamp, post_stop if timestamp >= after_ns else 10)
+                        for timestamp in range(3_900_000_000, 7_800_000_000, 300_000_000))
+        return [{"started_ns": stamp, "ended_ns": stamp + 1_000_000, "completed": {"9001:4": count}}
+                for stamp, count in readings]
+
+    def test_quiet_after_partial_stream_and_bounded_tail(self):
+        self.assertEqual(score_npu_stop(self.samples(), 1_000_000_000, 2_500_000_000), 8)
+
+    def test_continued_hardware_work_fails_even_if_eventually_idle(self):
+        with self.assertRaisesRegex(RuntimeError, "counters kept advancing"):
+            score_npu_stop(self.samples(post_stop=15, after_ns=5_100_000_000), 1_000_000_000, 2_500_000_000)
+
+    def test_missing_window_and_unattributed_activity_fail(self):
+        with self.assertRaisesRegex(RuntimeError, "window was incomplete"):
+            score_npu_stop(self.samples()[:-3], 1_000_000_000, 2_500_000_000)
+        with self.assertRaisesRegex(RuntimeError, "no attributed XDNA completions"):
+            score_npu_stop(self.samples(), 2_399_000_000, 2_500_000_000)
+
+    def test_actions_bind_the_same_real_native_session(self):
+        identity = runpy.run_path(str(Path(__file__).parents[1] / "scripts/hos-managed-acp-parent.py"))["action_identity"]
+        scope = {"worker": "worker", "invocation": "1" * 32, "execution": "2" * 32, "session": "ses_native"}
+        send, stop = identity("send", scope, "prompt"), identity("interrupt", scope)
+        self.assertTrue(matching_stop_scope(send["target"], stop["target"], *scope.values()))
+        scope["session"] = "ses_other"
+        self.assertFalse(matching_stop_scope(send["target"], stop["target"], *scope.values()))
 
 
 if __name__ == "__main__":

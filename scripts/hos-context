@@ -379,7 +379,7 @@ def transcript_export_anchor(store, args, checkout, artifacts, directory):
     handover = review["handover"]
     checkpoint = handover["checkpoint"]
     revision = checkpoint["revision"]
-    _, head = store["cloud_git"](checkout)
+    common_dir, head = store["cloud_git"](checkout)
     branch = checkpoint.get("branch")
     if head != revision or (branch is not None and store["cloud_git_branch"](checkout) != branch):
         raise ValueError("checkout no longer matches the approved checkpoint")
@@ -398,7 +398,8 @@ def transcript_export_anchor(store, args, checkout, artifacts, directory):
                                            root_identity=directory)
     if verification["status"] != "verified":
         raise ValueError("native capture artifact does not verify")
-    return review["owner"], handover, ref, source_digest, verification["assistant_events"]
+    git_identity = (store["cloud_directory"](checkout), common_dir, store["cloud_directory"](Path(common_dir)))
+    return (review["owner"], git_identity), handover, ref, source_digest, verification["assistant_events"]
 
 
 def verify_memex_record(dream, response, args, checkout, transcript, session):
@@ -534,23 +535,25 @@ def claude_mem_observation(snapshot, observation_id, session, project, checkout)
         tables = {row["name"]: row["type"] for row in db.execute("PRAGMA table_list") if row["name"] in names}
         if tables != dict.fromkeys(names, "table"):
             raise ValueError("unexpected Claude-Mem snapshot tables")
-        observed, = db.execute("""
-            SELECT o.project AS observation_project, s.project AS session_project,
-                   s.platform_source AS session_platform, s.content_session_id AS session_id,
-                   u.project, u.platform_source, u.content_session_id, u.cwd, u.tool_name,
-                   u.tool_use_id, u.tool_input, u.tool_response
-            FROM observations o
-            JOIN sdk_sessions s ON s.memory_session_id = o.memory_session_id
-            JOIN tool_uses u ON u.observation_id = o.id AND u.memory_session_id = o.memory_session_id
-            WHERE o.id = ?
-            LIMIT 2
+        observation, = db.execute("""
+            SELECT project, memory_session_id FROM observations WHERE id = ? LIMIT 2
         """, (observation_id,)).fetchall()
+        observed, = db.execute("""
+            SELECT project, platform_source, content_session_id, cwd, tool_name, tool_use_id,
+                   tool_input, tool_response, memory_session_id
+            FROM tool_uses WHERE observation_id = ? LIMIT 2
+        """, (observation_id,)).fetchall()
+        sdk, = db.execute("""
+            SELECT project, platform_source, content_session_id
+            FROM sdk_sessions WHERE memory_session_id = ? LIMIT 2
+        """, (observation["memory_session_id"],)).fetchall()
     scope = {
-        "observation_project": project, "session_project": project, "session_platform": "codex",
-        "session_id": session, "project": project, "platform_source": "codex", "content_session_id": session,
-        "cwd": str(checkout), "tool_name": "Bash",
+        "project": project, "platform_source": "codex", "content_session_id": session,
     }
-    if any(observed[key] != value for key, value in scope.items()):
+    if (observation["project"] != project or dict(sdk) != scope
+            or observed["memory_session_id"] != observation["memory_session_id"]
+            or any(observed[key] != value for key, value in scope.items())
+            or (observed["cwd"], observed["tool_name"]) != (str(checkout), "Bash")):
         raise ValueError("the observation does not match the approved Codex scope")
     for key in ("tool_use_id", "tool_input", "tool_response"):
         if (not isinstance(observed[key], str) or not observed[key]
@@ -560,7 +563,7 @@ def claude_mem_observation(snapshot, observation_id, session, project, checkout)
 
 
 def verify_observed_codex_tool(native, observed, parse):
-    calls, outputs = [], []
+    frames = []
     for line in native.splitlines():
         if not line.strip():
             continue
@@ -570,12 +573,12 @@ def verify_observed_codex_tool(native, observed, parse):
             continue
         if item.get("call_id") != observed["tool_use_id"]:
             continue
-        if item.get("type") == "function_call":
-            calls.append(item)
-        if item.get("type") == "function_call_output":
-            outputs.append(item["output"])
-    call, = calls
-    result, = outputs
+        if item.get("type") in {"function_call", "function_call_output"}:
+            frames.append(item)
+    call, output = frames
+    if (call["type"], output["type"]) != ("function_call", "function_call_output"):
+        raise ValueError("the exact native tool call must precede its output")
+    result = output["output"]
     arguments = parse(call["arguments"])
     command = arguments.get("cmd")
     if (call.get("name") != "exec_command" or arguments.get("login") is not False

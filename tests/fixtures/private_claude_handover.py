@@ -543,6 +543,7 @@ def probe(outside_netns):
 
 
 def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_refusal=False, pi_dispatch=False,
+                          physical_pi=False,
                           npu_dispatch=False, npu_dispatch_type=None):
     require_private_runtime(outside_netns)
     native_dispatch = pi_dispatch or npu_dispatch
@@ -562,7 +563,8 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         npu_dispatch_type = npu_dispatch_type or NpuDispatch
 
     def run(*argv, data=None, expected=0, command_env=env):
-        result = subprocess.run(argv, text=True, capture_output=True, input=data, timeout=45 if native_dispatch else 18,
+        result = subprocess.run(argv, text=True, capture_output=True, input=data,
+                                timeout=55 if physical_pi else 45 if native_dispatch else 18,
                                 cwd=repo, env=command_env)
         require(result.returncode == expected,
                 f"private command expected exit {expected}, got {result.returncode}: "
@@ -733,7 +735,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
             core = "a" * 32
             if pi_dispatch:
                 provider.worker_trial = stack.enter_context(PiDispatch(run, supervisor, git, project, pi_worker, spawn,
-                                                                  saved["sequence"]).serve())
+                                                                  saved["sequence"], physical=physical_pi).serve())
                 core = provider.worker_trial.core
             common_dir = git("rev-parse", "--path-format=absolute", "--git-common-dir")
             payload = {key: spawn[key] for key in ("role", "name", "task", "expected_head")}
@@ -880,11 +882,14 @@ def main():
     mode.add_argument("--operator-npu-dispatch", action="store_true", help="dispatch one native OpenCode explorer after Claude resume")
     parser.add_argument("--hc", type=Path, help="absolute installed Herdr Core executable")
     parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi package prefix")
+    parser.add_argument("--live-q4", action="store_true", help="use one physical Pi request under hos experiment --exclusive")
     parser.add_argument("--opencode", type=Path, help="absolute native OpenCode 2.5.1 executable")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.claude.is_absolute():
         parser.error("use an absolute local Claude Code 2.1.345 binary path")
+    if args.live_q4 and not args.operator_pi_dispatch:
+        parser.error("--live-q4 requires --operator-pi-dispatch")
     if args.outside_netns:
         if args.quota_handback:
             print(json.dumps(probe_quota(args.outside_netns, handback=True), indent=2))
@@ -895,6 +900,7 @@ def main():
                                                    operator=args.operator_handback_resume,
                                                    pi_refusal=args.operator_pi_refusal,
                                                    pi_dispatch=args.operator_pi_dispatch,
+                                                   physical_pi=args.live_q4,
                                                    npu_dispatch=args.operator_npu_dispatch), indent=2))
             return 0
         run = probe_handback_resume if args.handback_resume else probe_quota if args.quota_transition else probe
@@ -934,6 +940,12 @@ def main():
             split = argv.index("--")
             argv[split:split] = mounts(SCRIPTS, args.hc, args.pi_prefix)
             argv.append("--operator-pi-dispatch")
+        if args.live_q4:
+            from private_claude_pi_dispatch import PHYSICAL_TURN
+            from private_hos_pi_launcher import hardware_shared
+
+            print(json.dumps(hardware_shared([*argv, "--live-q4"], scoped_turn=PHYSICAL_TURN), indent=2))
+            return 0
         if args.operator_npu_dispatch:
             if not all(path is not None and path.is_absolute() for path in (args.hc, args.opencode)):
                 parser.error("--operator-npu-dispatch requires absolute --hc and --opencode paths")

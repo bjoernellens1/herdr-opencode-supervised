@@ -241,6 +241,19 @@ class GufoFixture(BaseHTTPRequestHandler):
             fixture.errors.append(str(exc))
 
 
+def check_scoped_physical_request(body, prompt, effort, output):
+    messages = body["messages"]
+    require(body["model"] == MODEL and body["stream"] is True and body["reasoning_effort"] == effort
+            and type(body.get("max_tokens")) is int and body["max_tokens"] == output
+            and body.get("stream_options") == {"include_usage": True}
+            and not body.keys() - {"model", "messages", "tools", "stream", "tool_choice",
+                                   "parallel_tool_calls", "reasoning_effort", "max_tokens", "stream_options"}
+            and [row["role"] for row in messages] == ["system", "user"]
+            and not any(row.get("tool_calls") for row in messages)
+            and messages[1]["content"] in (prompt, [{"type": "text", "text": prompt}]),
+            "physical Pi request changed its bounded one-turn body")
+
+
 class PhysicalGufoBridge(BaseHTTPRequestHandler):
     timeout = 8
 
@@ -290,16 +303,21 @@ class PhysicalGufoBridge(BaseHTTPRequestHandler):
             sessions = self.headers.get_all("X-Session-Id", [])
             session = sessions[0] if len(sessions) == 1 else ""
             recovery = getattr(self.server, "parent_recovery", False)
+            prompt = getattr(self.server, "approved_prompt", PHYSICAL_PROMPT)
+            effort = getattr(self.server, "approved_effort", "none")
             turn = recovery_turn(messages) if recovery else 0
             roles = {"system", "user", "assistant"} if recovery else {"system", "user"}
             require(len(data) == int(lengths[0]) and body["model"] == MODEL and body["stream"] is True
-                    and body["reasoning_effort"] == "none"
+                    and body["reasoning_effort"] == effort
                     and all(row["role"] in roles and not row.get("tool_calls") for row in messages)
-                    and (recovery or users in ([PHYSICAL_PROMPT], [[{"type": "text", "text": PHYSICAL_PROMPT}]]))
+                    and (recovery or users in ([prompt], [[{"type": "text", "text": prompt}]]))
                     and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", session)
                     and not any(key in self.headers for key in ("Authorization", "Cookie", "X-Api-Key",
                                                                "X-HOS-Shared-Registration", "X-HOS-Shared-Worker")),
                     "physical relay refused a request outside the exact approved assignment")
+            output = getattr(self.server, "approved_output", None)
+            if output is not None:
+                check_scoped_physical_request(body, prompt, effort, output)
         except (RuntimeError, ValueError, TypeError, KeyError, AttributeError) as error:
             self.server.errors.append(str(error))
             return self.send_error(400)
@@ -322,11 +340,29 @@ class PhysicalGufoBridge(BaseHTTPRequestHandler):
                     self.end_headers()
                     if recovery and turn == 0:
                         self.recovery_seed(response)
+                    elif output is not None:
+                        self.finish_scoped_turn(response, session)
                     else:
                         while chunk := response.read1(8192):
                             self.wfile.write(chunk)
-        except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as error:
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError,
+                http.client.HTTPException, subprocess.SubprocessError) as error:
             self.server.errors.append(str(error))
+
+    def finish_scoped_turn(self, response, session):
+        complete, content, stopped = False, False, False
+        while line := response.readline(8192):
+            if line.startswith(b"data:"):
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    complete = True
+                else:
+                    for row in json.loads(data).get("choices", []):
+                        content |= bool(row.get("delta", {}).get("content"))
+                        stopped |= row.get("finish_reason") == "stop"
+            self.wfile.write(line)
+        require(complete and content and stopped, "scoped physical Gufo did not finish one text response")
+        self.server.completed.append(session)
 
     def recovery_seed(self, response):
         while line := response.readline(8192):
@@ -340,10 +376,11 @@ class PhysicalGufoBridge(BaseHTTPRequestHandler):
         require(self.server.seed_finished, "recovery seed did not finish its physical SSE stream")
 
 
-def hardware_shared(command):
+def hardware_shared(command, *, scoped_turn=None):
     from private_hos_managed_chat_panel import gpu_drained, gpu_progress, reserved_gufo
 
     recovery = "--parent-recovery" in command
+    require(not (recovery and scoped_turn), "choose a single scoped physical turn or the parent-loss replay")
     with reserved_gufo() as (hos, epoch, floor), tempfile.TemporaryDirectory(prefix="hos-physical-pi-shared-") as temporary:
         expected = hos["pi_shared_gpu_profile"]()
         require(expected["unit"][0] == epoch and gpu_drained(hos), "physical Gufo owner did not start idle")
@@ -362,6 +399,9 @@ def hardware_shared(command):
             bridge.attest, bridge.ready = attest, lambda: hos["gufo_probe"]("/ready")[0] == 200
             bridge.port, bridge.errors, bridge.sessions, bridge.guard = hos["PORTS"]["gpu"], [], [], threading.Lock()
             bridge.parent_recovery = recovery
+            if scoped_turn is not None:
+                bridge.approved_prompt, bridge.approved_effort, bridge.approved_output = scoped_turn
+                bridge.completed = []
             bridge.seed_outputs, bridge.seed_finished, bridge.gpu_processing = [], False, lambda: gpu_progress(hos)
             server = threading.Thread(target=bridge.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
             server.start()
@@ -370,7 +410,7 @@ def hardware_shared(command):
             index = command.index("--")
             argv = [*command[:index], "--ro-bind", str(path), PHYSICAL_SOCKET, *command[index:]]
             with subprocess.Popen(argv, stdout=subprocess.PIPE, text=True) as child:
-                readings, deadline = [], time.monotonic() + (80 if recovery else 55)
+                readings, deadline = [], time.monotonic() + (80 if recovery or scoped_turn is not None else 55)
                 try:
                     while child.poll() is None:
                         require(time.monotonic() < deadline, "private shared Pi physical assignment timed out")
@@ -391,7 +431,16 @@ def hardware_shared(command):
             require(child.returncode == 0, f"private shared Pi assignment failed: {bridge.errors!r}")
             result = json.loads(stdout)
             count = 2 if recovery else 1
-            require(result.get("verified") is True and bridge.sessions == [result["session"]] * count and not bridge.errors,
+            if scoped_turn is not None:
+                require(result.get("native_pi_report_read_and_acknowledged") is True
+                        and result.get("same_native_session") is True and result.get("pi_requests") == 1
+                        and bridge.completed == [result["pi_session"]],
+                        "no completed physical Pi response was acknowledged by the attested native Claude session")
+                session = result["pi_session"]
+            else:
+                require(result.get("verified") is True, "private shared Pi verification failed")
+                session = result["session"]
+            require(bridge.sessions == [session] * count and not bridge.errors,
                     f"unexpected approved physical generation count, session or relay error: {bridge.errors!r}")
             if recovery:
                 boundary = result["parent_lost_monotonic_ns"]

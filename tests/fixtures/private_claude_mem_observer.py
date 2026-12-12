@@ -3,7 +3,7 @@
 
 import argparse
 import base64
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -29,6 +29,7 @@ SCRIPTS = Path("/hos/scripts")
 WORKER = ["/runtime/bun", "--no-install", "/bundle/scripts/worker-service.cjs"]
 WORKER_PORT, GATEWAY_PORT = 38273, 38274
 MODEL = "minicpm5:15b-a2.5b"
+LLM_TIMEOUT_MS = "4000"
 MARKER = "ERROR fixture: router boundary regression; run_id=FIXTURE-R42"
 TITLE = "Router boundary regression"
 BUILD_LOG = ROOT / "alpha" / "project" / "build.log"
@@ -167,6 +168,7 @@ def native_worker(env, expected_version, port=WORKER_PORT):
                         "CLAUDE_MEM_CHROMA_ENABLED": "false", "CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER": "off",
                         "CLAUDE_MEM_WORKER_AUTOSTART": "false", "CLAUDE_MEM_TRANSCRIPTS_ENABLED": "false",
                         "CLAUDE_MEM_SERVER_VECTOR_SEARCH": "false",
+                        "CLAUDE_MEM_LLM_TIMEOUT_MS": LLM_TIMEOUT_MS,
                         "CLAUDE_MEM_OPENAI_COMPAT_BASE_URL": f"http://127.0.0.1:{GATEWAY_PORT}/observer/v1"}
             require(all(str(settings.get(key)).lower() == value for key, value in expected.items()),
                     "native worker effective settings conflict with the fixture")
@@ -287,6 +289,19 @@ def observations(data):
         return db.execute("SELECT id, title, project, facts, files_read FROM observations ORDER BY id").fetchall()
 
 
+def observer_metrics(hos):
+    if not hos.METRICS.is_file():
+        return []
+    return [json.loads(line) for line in hos.METRICS.read_text().splitlines()]
+
+
+def native_observer_counts(session, env):
+    coverage = json.loads(invoke([*WORKER, "observer", "gaps", "--session", session, "--json"], env=env))
+    require((coverage["contentSessionId"], coverage["project"]) == (session, "fixture/alpha"),
+            "native observer coverage refers to a different project or session")
+    return coverage["counts"]
+
+
 def probe(outside_netns, version, check_mcp_scope):
     require(outside_netns != os.readlink("/proc/self/ns/net")
             and {name for _, name in socket.if_nameindex()} == {"lo"}
@@ -311,6 +326,8 @@ def probe(outside_netns, version, check_mcp_scope):
         CLAUDE_MEM_WORKER_AUTOSTART="false", CLAUDE_MEM_OBSERVER_ENABLED="true",
         CLAUDE_MEM_CHROMA_ENABLED="false", CLAUDE_MEM_SERVER_VECTOR_SEARCH="false",
         CLAUDE_MEM_TRANSCRIPTS_ENABLED="false", CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE="1",
+        # Native v17.3.5 bases its transient transport retry delay on the LLM timeout.
+        CLAUDE_MEM_LLM_TIMEOUT_MS=LLM_TIMEOUT_MS,
         CLAUDE_MEM_OPENAI_COMPAT_BASE_URL=f"http://127.0.0.1:{GATEWAY_PORT}/observer/v1",
     )
     (data / "settings.json").write_text(json.dumps(settings))
@@ -324,8 +341,30 @@ def probe(outside_netns, version, check_mcp_scope):
         hos, admitted, gateway = fixture_gateway(provider.server_port)
         with gateway:
             with native_worker(env, version) as first_pid:
-                observe("alpha-run", alpha, env)
+                session = "alpha-run"
+                with ExitStack() as foreground:
+                    hos.acquire(foreground, ["agent-npu"])
+                    observe(session, alpha, env)
+                    wait_for(lambda: observer_metrics(hos), "native observer did not reach the foreground gate")
+                    require([(row["backend"], row["source"], row["status"]) for row in observer_metrics(hos)]
+                            == [("npu", "observer", 503)], "busy foreground slot did not defer the observation")
+                    require(hos.lease_status("agent-npu") == "held" and not hos.preempt_requested("npu")
+                            and not (hos.CONFIG / "context-observer.paused").exists(),
+                            "foreground slot was not the sole private preemption control")
+                    require(not admitted and not provider.requests and not observations(data),
+                            "foreground refusal allowed model admission, forwarding or native persistence")
+                    pending = native_observer_counts(session, env)
+                    require(pending["pending"] == sum(pending.values()) == 1,
+                            "native observer did not retain the single deferred tool use")
                 rows = wait_for(lambda: observations(data), "native observation was not stored")
+                wait_for(lambda: len(observer_metrics(hos)) >= 2, "gateway did not record observer recovery")
+                require([row["status"] for row in observer_metrics(hos)] == [503, 200]
+                        and provider.requests == [(MODEL, True, False)] and admitted == [MODEL],
+                        "same native event did not produce exactly one upstream request after release")
+                wait_for(lambda: hos.lease_status("agent-npu") == "free", "observer held the released foreground slot")
+                committed = native_observer_counts(session, env)
+                require(committed["committed"] == sum(committed.values()) == 1,
+                        "native observer did not commit the deferred tool use exactly once")
                 require(len(rows) == 1, "expected exactly one native observation")
                 record_id, title, project, facts, files = rows[0]
                 require((title, project) == (TITLE, "fixture/alpha") and MARKER in facts and str(BUILD_LOG) in files,
@@ -344,10 +383,11 @@ def probe(outside_netns, version, check_mcp_scope):
             require((hos.CONFIG / "context-observer.paused").is_file(), "native HOS pause marker was not created")
             with native_worker(env, version) as restarted_pid:
                 require(restarted_pid != first_pid, "native worker did not restart")
+                metric_boundary = len(observer_metrics(hos))
                 observe("alpha-paused", alpha, env)
 
                 def gateway_deferred():
-                    metrics = [json.loads(line) for line in hos.METRICS.read_text().splitlines()]
+                    metrics = observer_metrics(hos)[metric_boundary:]
                     return any(row.get("source") == "observer" and row.get("status") == 503 for row in metrics)
 
                 wait_for(gateway_deferred, "restarted worker was not deferred by the actual HOS pause gate")
@@ -357,6 +397,7 @@ def probe(outside_netns, version, check_mcp_scope):
                     "unexpected upstream request or model admission during pause")
             require(hos.lease_status("agent-npu") == "free", "observer leaked the private agent-slot lease")
     print(json.dumps({"version": version, "runtime": runtime, "native_o1": True, "same_name_context_isolation": True,
+                      "foreground_slot_deferral_and_recovery": True,
                       "gateway_pause_survived_worker_restart": True, "scripted_provider_requests": expected_requests,
                       "provider_authorization_header": False, **scope}, indent=2))
 

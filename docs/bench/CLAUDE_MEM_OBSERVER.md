@@ -124,3 +124,27 @@ and 218 output tokens. One native observation was committed. The
 owned model unloaded and the original selector was restored. The
 foreground control held the real slot lock without a competing
 generation.
+
+## Active foreground generation under an exclusive reservation
+
+Run this opt-in check only with the managed GPU and NPU idle. The current
+exclusive launcher reserves both accelerators and can unload their services.
+
+```bash
+scripts/hos experiment --exclusive -- python3 -B \
+  tests/fixtures/private_claude_mem_physical_observer.py --check-live-foreground
+```
+
+The runner verifies that it inherited the real HOS reservation and model
+leases. It starts one owned balanced MiniCPM invocation and reads a short
+synthetic completion from the managed FastFlowLM stream. After receiving
+generated content, it posts a synthetic observer request to the real private
+gateway. The check requires a reservation-gate HTTP 503 with `Retry-After:
+60`, more generated content arriving afterward, a terminal stream marker, and
+the same foreground service invocation throughout. The observer never acquires
+the service or forwards its request. The runner unloads only its own
+invocation and verifies the original selector bytes and mode.
+
+This check covers an active native foreground request under the exclusive
+reservation. The ordinary foreground `agent-npu` gate and native observer
+retry are covered separately above.

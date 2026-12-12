@@ -2,6 +2,7 @@
 """Qualify one native Claude-Mem observation on the managed physical NPU."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, ExitStack
 from http.client import HTTPConnection
 import json
@@ -15,7 +16,7 @@ from socketserver import ThreadingMixIn, UnixStreamServer
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
 
 REPO = Path(__file__).resolve().parent.parent.parent
@@ -112,7 +113,7 @@ def expect_deferred(socket_path):
                            {"Content-Type": "application/json"})
         response = connection.getresponse()
         require(response.status == 503 and response.getheader("Retry-After") == "60", "observer gate did not defer")
-        response.read()
+        return json.load(response)["error"]["message"]
 
 
 @contextmanager
@@ -163,6 +164,92 @@ def cleanup_owned_lane(lane):
         if time.monotonic() >= deadline + 5:
             raise RuntimeError("could not safely stop the owned NPU; inspect the exact invocation")
         time.sleep(.1)
+
+
+def foreground_stream(port, started, first):
+    payload = {"model": MODEL, "stream": True, "temperature": 0, "max_tokens": 128,
+               "messages": [{"role": "user", "content": "Write numbered lines 1 through 100. "
+                             "After each number write 'sample record'. Include every line."}]}
+    deadline = time.monotonic() + 60
+    last_output = None
+    try:
+        with closing(HTTPConnection("127.0.0.1", port, timeout=30)) as connection:
+            connection.request("POST", "/v1/chat/completions", json.dumps(payload),
+                               {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            require(response.status == 200 and "text/event-stream" in response.getheader("Content-Type", ""),
+                    "foreground provider did not return a successful native stream")
+            for line in response:
+                now = time.monotonic()
+                require(now < deadline, "foreground stream exceeded its deadline")
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    require(last_output is not None, "foreground stream contained no generated content")
+                    return last_output
+                for choice in json.loads(data).get("choices", []):
+                    delta = choice.get("delta", {})
+                    if delta.get("content") or delta.get("reasoning_content"):
+                        if not first:
+                            first.append(now)
+                            started.set()
+                        last_output = now
+        raise RuntimeError("foreground provider did not complete its native stream")
+    finally:
+        started.set()
+
+
+def qualify_live_foreground(scratch):
+    gateway = runpy.run_path(str(REPO / "scripts/hos-gateway"))
+    npu = runpy.run_path(str(REPO / "docs/bench/npu-qualification.py"))
+    hos = gateway["load_hos"]()
+    hos.require_exclusive_experiment_fds("Physical foreground contention")
+    require(hos.preempt_requested("npu"), "expected the inherited real NPU reservation")
+    hos.guard_exclusive_start("npu")
+    hos.assert_off("npu")
+    npu["require_npu_no_visible_holders"]()
+    profile = hos.host_env()
+    statefile = hos.STATE / "npu.env"
+    saved = npu["selection_snapshot"](statefile)
+    hos.CONFIG = scratch / "config"
+    hos.CONFIG.mkdir(mode=0o700)
+    hos.METRICS = scratch / "metrics.jsonl"
+    lane = gateway["Lane"](hos, "npu", ttl=0)
+    lane.observer_profile = "balanced"
+    socket_path = scratch / "gateway.sock"
+    handler = type("PhysicalObserverGateway", (gateway["Handler"],), {"lane": lane})
+    with ExitStack() as owner:
+        gate = hos.start_admission(owner)
+        hos.check_memory("balanced", profile)
+        epoch = owner.enter_context(npu["owned_npu_invocation"](hos, MODEL))
+        gate.close()
+        with serve(ObserverServer(str(socket_path), handler)), ThreadPoolExecutor(max_workers=1) as pool:
+            started, first = Event(), []
+            work = pool.submit(foreground_stream, hos.PORTS["npu"], started, first)
+            require(started.wait(timeout=35), "foreground provider did not emit its first content")
+            if not first:
+                work.result()
+            require(first and not work.done(), "foreground generation ended before the observer probe")
+            require(expect_deferred(socket_path) == "background memory observer paused",
+                    "observer deferral did not come from the reservation gate")
+            deferred = time.monotonic()
+            npu["require_invocation"](hos, epoch)
+            last_output = work.result(timeout=65)
+            require(first[0] < deferred < last_output, "no native foreground output followed the observer deferral")
+            npu["require_invocation"](hos, epoch)
+        metrics = [json.loads(line) for line in hos.METRICS.read_text().splitlines()]
+        require([(row["source"], row["status"]) for row in metrics] == [("observer", 503)],
+                "unexpected observer gateway request profile")
+        status = lane.status()
+        require(not (status["held"] or status["active"] or status["passthrough_active"]),
+                "observer acquired or proxied the foreground workload")
+    hos.assert_off("npu")
+    npu["require_npu_no_visible_holders"]()
+    require(npu["selection_snapshot"](statefile) == saved, "NPU selector bytes or mode changed")
+    return {"model": MODEL, "foreground_service_invocation": epoch, "observer_status": 503,
+            "foreground_output_before_and_after_deferral": True, "foreground_stream_completed": True,
+            "observer_never_owned_or_proxied": True, "owned_npu_unloaded": True, "selector_restored": True}
 
 
 def qualify(args, scratch, lock):
@@ -251,24 +338,29 @@ def main():
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--bun", type=Path)
     parser.add_argument("--node", type=Path)
+    parser.add_argument("--check-live-foreground", action="store_true",
+                        help="require inherited exclusive HOS leases and verify a competing native generation")
     parser.add_argument("--inside", nargs=2, metavar=("VERSION", "OUTER_NETNS"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.umask(0o077)
     if args.inside:
         inner(*args.inside)
         return
-    if not args.archive or any(path is None or not path.is_absolute() for path in (args.bun, args.node)):
-        parser.error("provide the pinned archive and absolute Bun and Node paths")
-    if any(shutil.which(command) is None for command in ("bwrap", "socat")):
-        parser.error("Bubblewrap and socat are required")
-    lock = json.loads((REPO / "docs/bench/claude-mem-observer.lock.json").read_text())
+    if not args.check_live_foreground:
+        if not args.archive or any(path is None or not path.is_absolute() for path in (args.bun, args.node)):
+            parser.error("provide the pinned archive and absolute Bun and Node paths")
+        if any(shutil.which(command) is None for command in ("bwrap", "socat")):
+            parser.error("Bubblewrap and socat are required")
+        lock = json.loads((REPO / "docs/bench/claude-mem-observer.lock.json").read_text())
 
     def interrupt(_signum, _frame):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupt)
     with tempfile.TemporaryDirectory(prefix="hos-physical-observer-") as directory:
-        print(json.dumps(qualify(args, Path(directory), lock), indent=2))
+        scratch = Path(directory)
+        receipt = qualify_live_foreground(scratch) if args.check_live_foreground else qualify(args, scratch, lock)
+        print(json.dumps(receipt, indent=2))
 
 
 if __name__ == "__main__":

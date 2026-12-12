@@ -76,7 +76,8 @@ GPU_CONTEXT_PROFILES = {
 GPU_Q8_BASE_GIB = {131072: 60.0, 262144: 66.0, 524288: 74.0, 1048576: 90.0}
 GPU_SESSION_EXTRA_GIB = {131072: 4.0, 262144: 8.0, 524288: 16.0, 1048576: 32.0}
 GPU_DRAFT_EXTRA_GIB = 2.0
-GPU_VISION_GIB_PER_SLOT = 4.0  # Initial allowance for projector weights and image encoding scratch.
+GPU_VISION_GIB_PER_SLOT = 4.0  # Existing allowance for projector weights and image encoding scratch.
+GPU_Q8_VISION_MIN_GIB = 8.0  # Conservative minimum after paired host startup measurements.
 GPU_QUANTIZATIONS = ("q4", "q8")
 GPU_THINK_MODES = ("auto", "on", "off")
 GPU_SPECULATIVE_MODES = ("mtp", "off", "dflash2")
@@ -887,7 +888,7 @@ def footprint_gib(key, env):
         if gpu_speculative(env) == "dflash2":
             lower += GPU_DRAFT_EXTRA_GIB
         if gpu_vision_projector(env) is not None:
-            lower += sessions * GPU_VISION_GIB_PER_SLOT
+            lower += max(GPU_Q8_VISION_MIN_GIB, sessions * GPU_VISION_GIB_PER_SLOT)
         override = float(env.get("HOS_GPU_FOOTPRINT_GIB") or lower)
         if not math.isfinite(override) or override <= 0:
             raise ValueError("HOS_GPU_FOOTPRINT_GIB must be a positive finite number")

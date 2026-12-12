@@ -204,3 +204,62 @@ class ResumePinnedReads(SupBase):
                 self.assertEqual(result["owner"]["holder"], self.holder)
                 self.assertEqual(result["handover"]["sequence"], 1)
             self.call(args.cmd if command == "cmd_handover_read" else "inbox", *self.pins(), expect=3)
+
+    def test_context_does_not_assemble_evidence_from_swapped_roots(self):
+        body = b"approved result\n"
+        self.checkpoint["tasks"] = [{"id": "review", "title": "Review", "state": "active", "acceptance": ["Verify result"]}]
+        self.checkpoint["evidence"] = [{"id": "review-result", "task": "review", "kind": "artifact", "source": "host",
+                                       "path": "result.log", "sha256": hashlib.sha256(body).hexdigest(),
+                                       "session": None}]
+        self.initialize()
+        replacement = self.root.with_name("replacement-evidence")
+        replacement.mkdir()
+        (replacement / "result.log").write_bytes(body)
+        controller = runpy.run_path(str(SUP))
+        verify = controller["artifact_check"]
+        handler = controller["cmd_handover_read"]
+
+        def verify_then_replace(root, ref, *args, **kwargs):
+            proof = verify(root, ref, *args, **kwargs)
+            if ref["path"] == "PLAN.md":
+                self.assertEqual(proof, {"status": "verified"})
+                self.root.rename(self.root.with_name("retired-evidence"))
+                replacement.rename(self.root)
+            return proof
+
+        args = SimpleNamespace(project=self.project, holder=self.holder, generation=1, expect_sequence=1,
+                               artifact_root=str(self.root), cmd="handover-context")
+        with patch.dict(os.environ, self.env, clear=True), redirect_stdout(io.StringIO()) as output, \
+                patch.dict(handler.__globals__, artifact_check=verify_then_replace):
+            self.assertEqual(handler(args), 0)
+        result = json.loads(output.getvalue())["verification"]
+        self.assertEqual(result, {"plan": {"status": "unavailable"},
+                                  "evidence": {"review-result": {"status": "unavailable"}}})
+        fresh = self.call("handover-context", "--artifact-root", str(self.root), *self.pins())
+        self.assertEqual(fresh["verification"]["plan"], {"status": "missing"})
+        self.assertEqual(fresh["verification"]["evidence"]["review-result"], {"status": "verified"})
+
+    def test_context_rechecks_scope_after_external_artifact_verification(self):
+        controller = runpy.run_path(str(SUP))
+        verify = controller["artifact_check"]
+        handler = controller["cmd_handover_read"]
+        for project, sql, error in (
+                ("owner-moved", "UPDATE owner SET holder='codex:next', generation=2 WHERE project=?", "Fenced"),
+                ("checkpoint-moved", "UPDATE handovers SET sequence=2 WHERE project=?", "Conflict")):
+            with self.subTest(project=project):
+                self.project = project
+                self.initialize()
+
+                def verify_then_move(*args, **kwargs):
+                    proof = verify(*args, **kwargs)
+                    with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+                        db.execute(sql, (project,))
+                    return proof
+
+                args = SimpleNamespace(project=project, holder=self.holder, generation=1, expect_sequence=1,
+                                       artifact_root=str(self.root), cmd="handover-context")
+                with patch.dict(os.environ, self.env, clear=True), redirect_stdout(io.StringIO()) as output, \
+                        patch.dict(handler.__globals__, artifact_check=verify_then_move):
+                    with self.assertRaises(controller[error]):
+                        handler(args)
+                self.assertEqual(output.getvalue(), "")

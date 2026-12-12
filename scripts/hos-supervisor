@@ -2504,17 +2504,49 @@ def cmd_handover_memory_attach(args):
     return EXIT_OK
 
 
+def verify_handover_artifacts(root, project, checkpoint):
+    status = "unavailable"
+    if root:
+        try:
+            root = Path(os.path.abspath(root))
+            identity = cloud_directory(root)
+            directory = open_bound_directory(root, identity)
+        except FileNotFoundError:
+            status = "missing"
+        except (Conflict, OSError, RuntimeError):
+            pass
+        else:
+            try:
+                verification = {
+                    "plan": artifact_check(root, checkpoint["plan"], project, checkpoint, root_identity=identity),
+                    "evidence": {ref["id"]: artifact_check(root, ref, project, checkpoint, root_identity=identity)
+                                 for ref in checkpoint["evidence"]},
+                }
+                # Check the directory again after the last evidence file.
+                if cloud_directory(root) == identity:
+                    return verification
+            except (Conflict, OSError, RuntimeError):
+                pass
+            finally:
+                # Holding the original directory open prevents its inode from being reused.
+                os.close(directory)
+    return {"plan": {"status": status},
+            "evidence": {ref["id"]: {"status": status} for ref in checkpoint["evidence"]}}
+
+
 def cmd_handover_read(args):
     handover_scope(args.project)
-    result = handover_read(args.project, scope=checkpoint_scope_args(args))
+    scope = checkpoint_scope_args(args)
+    result = handover_read(args.project, scope=scope)
     if args.cmd == "handover-context" and result["handover"] is not None:
         checkpoint = result["handover"]["checkpoint"]
         root = args.artifact_root or os.environ.get("HOS_HANDOVER_ARTIFACT_ROOT")
-        result["verification"] = {
-            "plan": artifact_check(root, checkpoint["plan"], args.project, checkpoint),
-            "evidence": {ref["id"]: artifact_check(root, ref, args.project, checkpoint)
-                         for ref in checkpoint["evidence"]},
-        }
+        result["verification"] = verify_handover_artifacts(root, args.project, checkpoint)
+        if scope is not None:
+            # The filesystem checks can outlive the ledger snapshot that authorized this read.
+            with closing(connect(args.project, readonly=True)) as db, db:
+                db.execute("BEGIN")
+                require_checkpoint_scope(db, args.project, scope)
     print(json.dumps(result))
     return EXIT_OK
 

@@ -166,6 +166,25 @@ core. The old action and the fresh action each produce one effect. This covers
 private process replacement with fresh native state. Host reboot, authenticated
 cross-machine transport and production remote mutation require live qualification.
 
+## Linux OpenSSH host-key replacement
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" --private-linux-ssh
+```
+
+The fixture runs two private Herdr 0.1.23 cores and a disposable OpenSSH
+listener over loopback on a single Linux host. It uses fresh host and
+client keys and a scratch `known_hosts` file. An approved worker on the
+pinned destination completed one task and returned one acknowledged
+report through its native parent.
+
+The fixture disconnected the transport and replaced the server key on
+the same listening address. Strict SSH and the native terminal lookup
+both refused the replacement. Its server log contained zero authenticated
+sessions. Restoring the original key returned the same destination core,
+worker PID, checkout, and ledger receipts. The pinned host-key file stayed
+byte-identical. Cross-host Linux qualification remains pending.
+
 ## Remote spawn without its native reply
 
 ```bash

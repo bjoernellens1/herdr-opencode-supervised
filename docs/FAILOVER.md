@@ -335,6 +335,14 @@ the durable receipt, and the next generation fences the retired supervisor. The 
 checks that Herdr received one kill request, that the supervisor survived, and that the
 private gateway received zero inference requests.
 
+Add `--crash-before-delivery` to kill the adapter before forwarding the
+native cancellation. The original core keeps the exact worker live through
+adapter restart. Reserved and uncertain receipts block transfer. After
+explicit absent reconciliation, replay of the old approval forwards zero
+cancels. Fresh exact approval then cancels that worker once, and both
+receipts replay without another cancellation. Both fixture modes use
+Herdr 0.1.23 and OpenCode 2.5.1 with zero inference requests.
+
 ## Approved cloud handback (F6)
 
 Use the approved checkpoint to carry active assignments, native session IDs and pending decisions

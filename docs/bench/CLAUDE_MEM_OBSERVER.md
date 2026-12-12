@@ -93,7 +93,7 @@ python3 -B tests/fixtures/private_claude_mem_observer.py --check-opencode-hook \
 
 The fixture copies the V2 plugin from the verified release archive into the private OpenCode plugin directory. Two scripted loopback turn requests drive one native `read` with the original synthetic file path and marker. The plugin delegates one Read observation and one separate session summary through the actual HOS observer gateway. Both upstream observer calls carry no Authorization header. The fixture verifies the observation in the native API and checks that both records link to the exact native OpenCode session ID, `opencode` source and `fixture/alpha` project in SQLite. The main Claude Code fixture continues to cover pause, foreground deferral and same-name project isolation. [Pinned OpenCode plugin integration](https://github.com/thedotmack/claude-mem/blob/v17.3.5/docs/public/platform-integration.mdx#supported-harnesses)
 
-The [native Codex fixture](CODEX_CLAUDE_MEM_OBSERVER.md) verifies private prompt, post-tool observation and Stop summary intake. Active-workload preemption, prolonged contention, production worker lifecycle and observer accuracy on real logs remain open.
+The [native Codex fixture](CODEX_CLAUDE_MEM_OBSERVER.md) verifies private prompt, post-tool observation and Stop summary intake. Prolonged contention and observer accuracy on real logs remain open.
 
 ## Physical managed NPU observation
 
@@ -182,3 +182,27 @@ received HTTP 503. The gateway recorded one successful observer request.
 It released the agent slot, reaped the owned model before its warm TTL,
 and restored the original selector. Only then did the official foreground
 child inherit both accelerator reservations.
+
+## Ordinary NPU worker contention in a private namespace
+
+```bash
+python3 -B tests/fixtures/private_claude_mem_observer.py --check-ordinary-worker \
+  --archive /absolute/path/to/claude-mem-17.3.5.tgz \
+  --bun /absolute/path/to/bun --node /absolute/path/to/node \
+  --opencode /absolute/path/to/native/opencode
+```
+
+The real `hos-gateway` reads a disposable `host.env`. An observer request
+gets 503 at the default-disabled startup. With the balanced observer
+enabled, an ordinary `hos worker --backend npu --npu-profile light` job
+starts OpenCode V2.5.1 on a linked worktree and holds the NPU, agent and
+worktree leases. While its foreground stream is active, the observer gets
+503 and retains the original event. The foreground finishes on the same
+scripted service instance, and the worker releases its service and leases.
+Claude-Mem v17.3.5 retries the original event and commits one observation
+with the exact source marker and path. The gateway's four-second fixture
+TTL retires the idle observer service and releases the remaining leases.
+
+The fixture uses loopback-only Bubblewrap with private directories, scripted
+CPU inference and a service-control shim. Production enablement and
+ordinary-worker contention on the physical NPU remain open.

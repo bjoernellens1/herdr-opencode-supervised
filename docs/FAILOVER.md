@@ -460,6 +460,13 @@ source with `quota-status --include-signal`. Its latest quota signal must be a f
 recorded through `--expect-exhausted` after the local activation. This binds recovery to the
 original project's cloud quota feed and a specific exhausted observation.
 
+For verified Claude quota, submit recovery from the same native session as
+the linked exhaustion. Staging and claiming recheck the session against the
+verified observation selected at activation, including when an earlier
+Claude session recorded the first exhaustion in that episode. A CPU
+regression refused wrong-session and malformed recovery at the ledger and
+refused a stored wrong-session recovery at stage and claim.
+
 The private Claude quota handback replay uses interactive Claude Code 2.1.345,
 a scripted loopback provider, and a stand-in local terminal receipt. A native
 `StopFailure` hook records the scripted 429 and supplies the verified feed for

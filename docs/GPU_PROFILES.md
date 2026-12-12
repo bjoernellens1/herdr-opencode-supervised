@@ -147,7 +147,7 @@ setting unset uses the native default and reports `max_pending: null` in
 
 Gufo reports a device loss as HTTP 503 with `device_lost` before streaming starts, or as a stream error once output has begun. The process exits with status 75. This affects every client of the managed GPU service. The gateway's separate request deadline closes the individual request. Qualify long prefills and two shared clients before using the native timeout on a shared service. [Gufo 0.41 server reference](https://gufo.blog/docs/0.41.0/server)
 
-The managed GPU unit uses `Restart=no`. The current lease owner should coordinate recovery with the supervisor, account for affected assignments and check for pending experiment reservations before releasing the lease and restarting through normal HOS admission. Automated assignment recovery and restart qualification are tracked in `PLAN.md`.
+The managed GPU unit uses `Restart=no`. When the gateway owns the GPU lease, a fresh request can start a replacement after previous requests drain, the old container is gone and memory admission passes. An experiment reservation blocks that startup. Earlier HTTP requests are left in their reported terminal state. An external lease owner coordinates its own replacement with the supervisor and normal HOS admission. Physical device-loss and assignment recovery qualification are tracked in `PLAN.md`.
 
 #### Shared-client lifecycle qualification
 

@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 
@@ -19,10 +20,14 @@ def load(name):
     return module
 
 
+def wait_at_boundary(boundary, value):
+    print(json.dumps({"boundary": boundary, "value": value}), flush=True)
+    return sys.stdin.buffer.read(1)
+
+
 def pause(boundary, value):
     # The test parent kills this exact process after receiving the boundary.
-    print(json.dumps({"boundary": boundary, "value": value}), flush=True)
-    sys.stdin.buffer.read(1)
+    wait_at_boundary(boundary, value)
     raise RuntimeError("recovery fixture resumed unexpectedly")
 
 
@@ -31,7 +36,17 @@ def dispatch(root, phase, action_id):
     mcp = load("hos-mcp")
     controller = mcp.project_action
 
+    def busy_supervisor(*args, timeout=30):
+        return subprocess.run([sys.executable, __file__, "busy", root, *args],
+                              capture_output=True, text=True, timeout=timeout)
+
     def project_action(project, command, *args):
+        if command == "action-resolve" and phase == "receipt-busy":
+            # Resume the real controller with a short busy timeout after the
+            # parent has acquired the SQLite writer lock.
+            if wait_at_boundary(phase, args) != b"1":
+                raise RuntimeError("receipt contention fixture was not released")
+            mcp.supervisor = busy_supervisor
         result = controller(project, command, *args)
         if command == "action-reserve" and result.get("granted") is True and phase == "before-delivery":
             pause(phase, result["action"]["id"])
@@ -95,6 +110,6 @@ def controller(phase, argv):
 
 if __name__ == "__main__":
     mode, root, *args = sys.argv[1:]
-    if mode in ("dispatch", "before-delivery", "after-delivery"):
+    if mode in ("dispatch", "before-delivery", "after-delivery", "receipt-busy"):
         sys.exit(dispatch(Path(root), mode, args[0]))
     sys.exit(controller(mode, args))

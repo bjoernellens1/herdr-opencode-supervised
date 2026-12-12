@@ -377,3 +377,99 @@ class WatchdogTests(unittest.TestCase):
                             self.assertEqual(replacement.stdout.read().splitlines(), ["fresh"])
                     self.assertEqual(hos.lease_status("gpu"), "free")
                     self.assertEqual(set(service_commands), {"show"})
+
+
+    def test_device_loss_restarts_gateway_owned_lane_without_replay(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as resources:
+            hos = gw.load_hos()
+            hos.STATE = pathlib.Path(tmp)
+            hos.METRICS = hos.STATE / "metrics.jsonl"
+            services = []
+            stops = []
+            memory_checks = []
+            cleanup_complete = False
+            shared_registered = False
+
+            def start(command, unit):
+                self.assertEqual((command, unit), ("start", "hos-gpu.service"))
+                if services:
+                    phase, port = "replacement", hos.PORTS["gpu"]
+                else:
+                    phase, port = "initial", 0
+                process, bound_port = resources.enter_context(self.private_upstream(phase, port))
+                if port:
+                    self.assertEqual(bound_port, port)
+                hos.PORTS = {"gpu": bound_port}
+                services.append(process)
+
+            def assert_off(backend):
+                self.assertEqual(backend, "gpu")
+                self.assertEqual(services[-1].poll(), 75)
+                self.assertFalse(hos.port_open(backend))
+                if not cleanup_complete:
+                    raise RuntimeError("container cleanup unverified")
+
+            hos.ctl = start
+            hos.stop = stops.append
+            hos.assert_off = assert_off
+            hos.ready = lambda backend, _model: self.assertTrue(hos.port_open(backend))
+            hos.host_env = lambda: {}
+            hos.check_memory = lambda profile, _env: memory_checks.append(profile)
+            hos.require_local_gpu_model = lambda: None
+            hos.shared_names = lambda _backend: ["registered-worker"] if shared_registered else []
+            lane = gw.Lane(hos, "gpu")
+
+            handler = type("OwnedRecoveryGateway", (gw.Handler,), {"lane": lane})
+            proxy = resources.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), handler))
+            server = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+            server.start()
+            resources.callback(server.join, 5)
+            resources.callback(proxy.shutdown)
+
+            def post(marker):
+                client = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=5)
+                resources.callback(client.close)
+                client.request("POST", "/v1/chat/completions", body=marker)
+                return client.getresponse()
+
+            peer = post("peer")
+            self.assertIn(b"peer-start", peer.readline())
+            original_stack = lane.stack
+            resources.callback(original_stack.close)
+            shared_registered = True
+            lost = post("loss")
+            self.assertIn(b"device_lost", lost.read())
+            initial = services[0]
+            self.assertEqual(initial.wait(timeout=5), 75)
+            self.assertEqual(initial.stdout.read().splitlines(), ["peer", "loss"])
+            with self.assertRaises(http.client.IncompleteRead):
+                peer.read()
+            deadline = time.monotonic() + 2
+            while lane.status()["active"] and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertEqual(lane.status()["active"], 0)
+
+            blocked = post("during-cleanup")
+            self.assertEqual(blocked.status, 503)
+            self.assertIn(b"container cleanup unverified", blocked.read())
+            cleanup_complete = True
+            with contextlib.ExitStack() as reservation:
+                hos.acquire(reservation, [hos.experiment_lock("gpu")])
+                reserved = post("during-reservation")
+                self.assertEqual(reserved.status, 503)
+                self.assertIn(b"reserved for an experiment", reserved.read())
+            self.assertEqual(memory_checks, ["gpu"])
+            self.assertEqual(len(services), 1)
+
+            fresh = post("fresh")
+            self.assertEqual(fresh.status, 200)
+            self.assertIn(b"replacement", fresh.read())
+            self.assertEqual(memory_checks, ["gpu", "gpu"])
+            self.assertIs(lane.stack, original_stack)
+            self.assertEqual(hos.lease_status("gpu"), "held")
+            self.assertEqual(stops, ["gpu"])
+            self.assertEqual(len(services), 2)
+            replacement = services[1]
+            replacement.terminate()
+            self.assertEqual(replacement.wait(timeout=5), -signal.SIGTERM)
+            self.assertEqual(replacement.stdout.read().splitlines(), ["fresh"])

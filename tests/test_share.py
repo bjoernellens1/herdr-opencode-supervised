@@ -88,6 +88,43 @@ class ShareMode(ShareBase):
             with self.assertRaises(ValueError):
                 hos.worker_locks(contextlib.ExitStack(), "gpu", "implementer")
 
+class ManagedGpuWarmup(ShareBase):
+    def test_gateway_warms_cold_and_exited_owned_service_only(self):
+        cases = (
+            (False, False, "free", True),
+            (True, False, "held", True),
+            (True, True, "held", False),
+            (False, False, "held", None),
+            (False, True, "free", None),
+        )
+        for held, listening, lease, warm in cases:
+            with (
+                self.subTest(held=held, listening=listening, lease=lease),
+                patch.object(hos, "managed_gpu_model"),
+                patch.object(hos, "ensure_gateway"),
+                patch.object(hos, "managed_gpu_status", return_value={"held": held}),
+                patch.object(hos, "port_open", return_value=listening),
+                patch.object(hos, "preempt_requested", return_value=False),
+                patch.object(hos, "lease_status", return_value=lease),
+                patch.object(hos, "verify_managed_gpu") as verify,
+                patch.object(hos.http.client, "HTTPConnection") as connect,
+            ):
+                connection = connect.return_value
+                connection.getresponse.return_value.status = 200
+                if warm is None:
+                    with self.assertRaises(hos.Busy):
+                        hos.warm_managed_gpu()
+                    verify.assert_not_called()
+                else:
+                    hos.warm_managed_gpu()
+                    verify.assert_called_once_with()
+                if warm:
+                    connect.assert_called_once_with("127.0.0.1", hos.GATEWAY_PORTS["gpu"], timeout=310)
+                    connection.request.assert_called_once_with("GET", "/ready")
+                else:
+                    connect.assert_not_called()
+
+
 class SharedWorker(ShareBase):
     def _args(self, task):
         return argparse.Namespace(worktree=str(self.root), task=str(task), backend="gpu", role="implementer",

@@ -222,3 +222,52 @@ class RecoveryInjection(SupBase):
         self.assertEqual(len(self.effects()), 1)
         self.assertTrue(self.call("ack", report, *self.pin)["acked"])
         self.assertEqual(len(self.journal_events("ack")), 1)
+
+    def test_sqlite_writer_contention_after_delivery_requires_receipt_reconciliation(self):
+        body = "Delivery observed. Awaiting acknowledgement."
+        report_id = self.call("report", "--worker", "reviewer", "--text", body)["id"]
+        pending, = self.call("inbox", "--unacked")
+        self.assertEqual((pending["id"], pending["body"], pending["generation"]), (report_id, body, 1))
+        ack = ("ack", report_id, *self.pin)
+
+        reference = f"{self.reference}:turn:17"
+        with self.parked_child("receipt-busy", self.action_id) as (dispatcher, resolution):
+            self.assertEqual(resolution, [self.action_id, *self.pin, "--outcome", "applied", "--reference", reference])
+            effect, = self.effects()
+            reserved = self.call("action-status")
+            self.assertEqual((reserved["id"], reserved["state"], reserved["reference"]),
+                             (self.action_id, "reserved", None))
+            with contextlib.closing(sqlite3.connect(self.state / "supervisor.db", timeout=1)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                dispatcher.stdin.write("1")
+                dispatcher.stdin.flush()
+                self.assertEqual(dispatcher.wait(timeout=5), 4)
+                self.assertEqual(dispatcher.stdout.read(), "")
+                self.assertIn("database is locked", dispatcher.stderr.read())
+                blocked_ack = self.run_child("busy", "--project", self.project, *ack, expect=1)
+                self.assertEqual(blocked_ack.stdout, "")
+                self.assertIn("database is locked", blocked_ack.stderr)
+                writer.rollback()
+
+            self.assertEqual(self.call("action-status"), reserved)
+            self.assertEqual(self.dispatch(), reserved)
+            self.assertEqual(self.effects(), [effect])
+            self.assertEqual(self.call("inbox", "--unacked"), [pending])
+            self.assertEqual(self.journal_events("ack"), [])
+            applied = self.reconcile(dispatcher, self.action_id)
+
+        self.assertEqual(applied["reference"], reference)
+        self.assertEqual(self.dispatch(), dict(applied, delivery={"submitted": True, "turn": 17}))
+        self.assertIsNone(self.call("action-status"))
+        self.assertEqual(self.effects(), [effect])
+        self.assertEqual([row for row in self.journal_events("action_applied") if row["id"] == self.action_id],
+                         [{"id": self.action_id, "generation": 1}])
+        self.assertEqual(self.call(*ack), {"id": report_id, "acked": True})
+        acknowledged, = self.call("inbox")
+        self.assertIsNotNone(acknowledged["acked_at"])
+        self.assertEqual(acknowledged, dict(pending, acked_by=self.holder, acked_generation=1,
+                                            acked_at=acknowledged["acked_at"]))
+        self.assertEqual(self.call(*ack), {"id": report_id, "already_acked": True})
+        self.assertEqual(self.call("inbox"), [acknowledged])
+        self.assertEqual(self.call("inbox", "--unacked"), [])
+        self.assertEqual(self.journal_events("ack"), [{"id": report_id, "by": self.holder, "generation": 1}])

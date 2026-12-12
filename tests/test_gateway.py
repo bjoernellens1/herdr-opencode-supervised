@@ -31,6 +31,7 @@ class Base(unittest.TestCase):
         for name, fn in (("stop", lambda b: self.events.append(("stop", b))),
                          ("ctl", lambda *a, **k: self.events.append(("ctl",) + a)),
                          ("ready", lambda *a, **k: self.events.append(("ready",) + a)),
+                         ("port_open", lambda _backend: True),
                          ("check_memory", lambda *a, **k: None), ("require_local_gpu_model", lambda: None),
                          ("select_npu_model", lambda tag: self.events.append(("select", tag))),
                          ("host_env", lambda: {})):
@@ -67,6 +68,19 @@ class LaneTests(Base):
         self.assertFalse(lane.reap())  # TTL counts from the last request
         self.clock.now = 1061
         self.assertTrue(lane.reap())
+
+    def test_owned_gpu_waits_for_active_requests_before_recovery(self):
+        lane = self.lane()
+        lane.begin(None)
+        self.hos.port_open = lambda _backend: False
+        with patch.object(self.hos, "assert_off") as assert_off:
+            with self.assertRaisesRegex(gw.Unavailable, "are draining"):
+                lane.begin(None)
+            assert_off.assert_not_called()
+        self.assertEqual(lane.active, 1)
+        self.assertEqual(self.hos.lease_status("gpu"), "held")
+        lane.end()
+        lane.stack.close()
 
     def test_preempt_flag_unloads_idle_model_at_once(self):
         lane = self.lane()

@@ -374,7 +374,7 @@ The installer's saved-inventory verification passed for the rollback at
 `~/.local/state/hos/repair-backups/verified-watch.2J5Su9`. It contains
 59 regular files and seven symlinks. Its manifest SHA-256 is
 `9a71a1f7707f65231ea61622821dd9e46123a248ef24daa4db5abeeb8de172ab`.
-The installer restores this version with `hos-install rollback --backup`
+The installer restores the saved state with `hos-install rollback --backup`
 and the snapshot directory.
 
 The benchmark-only Q8/MTP 256K profile passed six sustained native OpenCode

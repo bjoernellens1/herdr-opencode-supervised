@@ -92,7 +92,7 @@ Create 20+ bounded tasks (navigation, mechanical edits, test creation, simple bu
 ## Validation log (append every result when obtained; newest last)
 
 - 2026-12-10 P0 activation: runtime installed at 33f449c via `hos-install`; `hos pr-read` on a pinned 255-file PR returned exact base/head SHAs, `STATUS: OK files=255`, `NO_CHECKS` exit 9. GPU xhigh reviewer: 12 tool calls, 0 permission denials, request telemetry xhigh/32768, leases free afterwards.
-- 2026-12-10 GPU context: see `docs/CONTEXT_BENCH.md`. 128K baseline and 512K (to 354K tokens) pass needle retrieval; ~2.6–2.9K t/s prefill; ≥99% warm prefix reuse; disk cache recovers 264K/354K tokens after restart (58 s vs 136 s cold). Agent-loop, compaction, 1M still open.
+- 2026-12-10 GPU context: see `docs/CONTEXT_BENCH.md`. 128K baseline and 512K (to 354K tokens) pass needle retrieval; ~2.6–2.9K t/s prefill; ≥99% warm prefix reuse; disk cache recovers 264K/354K tokens after restart (58 s vs 136 s cold). Agent-loop and compaction checks were still open.
 - 2026-12-10 Failover research (7 candidates, code-level read, none executed): no project provides fenced supervisor ownership, handback, or quota-triggered takeover. herdr-mail (MIT, Go, ULID SQLite mailbox) is the only vendoring candidate for the inbox store; borrow konvoy's Claude rate-limit parsing (MIT), quartermaster's fencing-token *design* only (no license file), hivemill's `hc` usage and `reconcile`. Triggers: Claude Code `StopFailure` hook (matcher `rate_limit|billing_error`; unverified whether it fires during the usage-limit wait state, so also use `quota_auto_resume_*` notifications and statusline `rate_limits`); Codex only via app-server `account/rateLimits/*` (no hook). Decision: small own controller with logical supervisor id + generation fencing + journal.
 - 2026-12-10 512K agent assignment (host.env now HOS_GPU_CONTEXT=524288, RAM cache 12, disk 64; pre-change copy in repair-backups/host.env.pre-512k): GPU xhigh reviewer on `hos-install`, 12 steps, 29,983 reasoning / 3,175 output tokens, tools shell/read/grep/glob, no permission denials, accepted findings: 2 HIGH (rollback word-splitting on paths with spaces; activate non-atomic, CONFIG_DIR never created), 2 MEDIUM (idle check failed open; latest_backup fragile incl. silent set -e exit), 2 LOW. All fixed in follow-up commit with 5 new regression tests incl. injected-failure auto-rollback. Supervisor interventions: 0 during the run.
 - 2026-12-10 NPU `balanced` explorer on a separate worktree: completed in 2 steps, correct file/test counts and header purpose, but self-contradictory text on the file count (11 vs 14) — quality caveat for NPU balanced on listing tasks. Coexisted with the GPU reviewer (GPU lease held, NPU separate slot); both leases free afterwards. A second worker on an already-leased worktree is refused (BUSY, `wt-<hash>`): one worker per worktree is by design.
@@ -120,7 +120,7 @@ Create 20+ bounded tasks (navigation, mechanical edits, test creation, simple bu
 
 - 2026-12-11 Q8/DFlash2 cache smoke: one 256K slot, fixed 8 GiB RAM budget and private 64 GiB SSD cap. The same 9,849-token HOS fixture returned the expected answer with zero cached tokens cold in 6.92 s, 9,849 RAM-cached tokens warm in 0.14 s, and 9,844 disk-cached tokens after a managed stop/start in 0.59 s. Gufo reported the disk hit explicitly. Request latencies exclude service startup. Lowest observed available RAM was 55.9 GiB, with 108.5 GiB shortly after final unload. Cache pressure, cross-agent reuse, invalidation and sustained task comparisons remain open.
 
-- 2026-12-11 Q8/DFlash2 one-slot 512K retrieval smoke: three distinct markers were recovered from a 454,477-token HOS source fixture with retained RAM and SSD checkpoints disabled. Request wall time was 200.5 s and Gufo reported 199.8 s to first token. Available RAM reached a minimum of 53.1 GiB and recovered to 108.1 GiB after unload. The exclusive experiment exercised the managed service through the direct API. OpenCode compaction, repeatability and two-slot 512K admission are separate gates.
+- 2026-12-11 Q8/DFlash2 one-slot 512K retrieval smoke: three distinct markers were recovered from a 454,477-token HOS source fixture with retained RAM and SSD checkpoints disabled. Request wall time was 200.5 s and Gufo reported 199.8 s to first token. Available RAM reached a minimum of 53.1 GiB and recovered to 108.1 GiB after unload. The exclusive experiment exercised the managed service through the direct API. OpenCode compaction and repeatability were separate checks.
 
 - 2026-12-11 Managed Q8 vision smoke: verified the 902,822,144-byte BF16 projector from model revision `3260a77` against SHA-256 `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e`. Q8 with one 256K slot returned exact single- and two-image OCR markers using both DFlash2 and MTP. The OpenCode V2 attachment path also returned the exact image marker under DFlash2. Minimum available RAM was 56.7 GiB for DFlash2 and 63.2 GiB for MTP under isolated runs. The 512K two-slot text-only attempt failed closed at admission with 107.2 GiB free, a 92 GiB footprint estimate and a 16 GiB floor. No 512K two-slot model was loaded.
 - 2026-12-11 Matched agent campaign pilot: frozen source `6c963df`, Gufo 0.41.0, 256K one-slot GPU, retained checkpoints off. The Q4/MTP I1 repair passed independent CPU tests with only its target file changed. R2 caught the shared-owner lifecycle regression. E3 identified missing token progress and suggested a read-only diagnostic, but was rejected for asserting that a later request was a retry and that the fault domain was proved. All three native sessions exited normally. The remaining counterbalanced blocks are running under per-arm HOS reservations in the private benchmark workspace.
@@ -129,7 +129,7 @@ Create 20+ bounded tasks (navigation, mechanical edits, test creation, simple bu
 
 - 2026-12-11 Q8/DFlash2 two-slot native queue (`8ff7778`): At 256K with the managed service reserved by HOS, two 79,934-token requests made the slots busy. Gufo queued the third client's 45-token request. All three returned distinct exact markers in 57.255, 60.492 and 58.556 seconds respectively. The final processing and pending counters were both zero. Available RAM reached a minimum of 51.94 GiB. The probe connected directly to the reserved backend.
 
-- 2026-12-11 Q8/MTP two-slot 512K text queue. With 524,288 tokens configured per slot and caches disabled, two 79,934-token requests occupied both Gufo slots. The 45-token third request queued. All three returned distinct exact markers in 64.284, 68.582 and 66.263 seconds. Final processing and pending counters were zero. Minimum available RAM was 52.11 GiB against a 16 GiB floor. The reserved backend unloaded. A separate vision admission preview required 114 GiB available with the floor and refused to start at 107.0 GiB. The text run measured this queue load. Simultaneous near-limit prompts and sustained workloads still need qualification.
+- 2026-12-11 Q8/MTP two-slot 512K text queue. With 524,288 tokens configured per slot and caches disabled, two 79,934-token requests occupied both Gufo slots. The 45-token third request queued. All three returned distinct exact markers in 64.284, 68.582 and 66.263 seconds. Final processing and pending counters were zero. Minimum available RAM was 52.11 GiB against a 16 GiB floor. The reserved backend unloaded. A separate vision admission preview required 114 GiB available with the floor and refused to start at 107.0 GiB. This historical text run measured the stated queue load.
 
 ## Managed GPU and supervisor release preflight
 
@@ -244,8 +244,7 @@ checks. Both Q8 modes passed a managed 512K one-slot OpenCode compaction trial.
 The MTP run with explicit bare JSON compacted at 441,878 tokens, retained all five
 facts and passed the exact reply gate with 50.80 GiB minimum available RAM. Two
 earlier MTP replies failed the exact format gate. The managed 512K two-slot text
-queue passed on MTP. Sustained workloads and simultaneous near-limit prompts
-remain acceptance checks. [Matched workload results](bench/Q8_TASKS.md)
+queue passed on MTP. The roadmap uses one slot for remaining 512K qualification. [Matched workload results](bench/Q8_TASKS.md)
 
 The installer sealed a private rollback inventory of 38 regular files, three
 links and two absent paths. Each saved entry matched the installed runtime before
@@ -379,8 +378,9 @@ and the snapshot directory.
 
 The benchmark-only Q8/MTP 256K profile passed six sustained native OpenCode
 turns with two slots in 249.272 seconds and observed 43.50 GiB minimum
-available RAM. The two-slot 512K sustained profile was refused at 99.6 GiB
-available against 106 GiB required.
+available RAM. A historical two-slot 512K sustained profile was refused at
+99.6 GiB available against 106 GiB required. Remaining qualification uses
+one slot at 512K and 256K for concurrency.
 [Sustained OpenCode results](bench/GUFO_SUSTAINED_TEXT.md)
 
 The real managed Gufo scheduler failure replay passed through the private

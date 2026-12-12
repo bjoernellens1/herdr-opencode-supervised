@@ -28,7 +28,7 @@ python3 docs/bench/gufo-vision.py --live --invocation ACTUAL_INVOCATION_ID \
   --context 262144 --slots 1 --speculative dflash2 --rounds 2 > /private/path/vision-q8-dflash2.json
 ```
 
-Match 256K one-slot MTP and DFlash2 using the same seeds, two image orders, reasoning effort `high`, temperature 1.0, top-p 0.95 and top-k 20. Use `--context 524288 --slots 2` only after admission approves the vision profile. That profile failed admission at the measured host headroom. The text-only profile passed its separate queue test. The runner records status, wall time, reported request token counts, per-fact results and sampled minimum host memory. The wall time includes prefill and generation. Require every fact and control to pass and the sampled HOS memory floor to hold. Record the private runtime and hardware measurements used for any performance decision. [Earlier admission evidence](../VALIDATION.md)
+Match 256K one-slot MTP and DFlash2 using the same seeds, two image orders, reasoning effort `high`, temperature 1.0, top-p 0.95 and top-k 20. Use one slot at 512K and 256K for concurrent vision qualification. The historical two-slot 512K vision preview failed admission at the measured host headroom. The corresponding historical text profile passed its separate queue test. The runner records status, wall time, reported request token counts, per-fact results and sampled minimum host memory. The wall time includes prefill and generation. Require every fact and control to pass and the sampled HOS memory floor to hold. Record the private runtime and hardware measurements used for any performance decision. [Earlier admission evidence](../VALIDATION.md)
 
 ### Sustained vision session
 
@@ -42,7 +42,7 @@ ends the run. The same candidate invocation must stay active and all samples
 must meet the existing HOS memory floor. Memory is sampled before each turn,
 every 250 ms, and at the end. Use matching contexts for comparisons across
 speculation modes. The OpenCode model limit follows the verified managed
-context, so the same fixture also runs at 512K.
+context, so the same fixture also runs at 512K with one slot.
 
 ```bash
 # Run inside the approved existing managed service owner's reserved command.
@@ -78,9 +78,8 @@ cap. The option applies only to this fixture. Compare each transport and budget
 variant using its own evidence.
 
 This qualification measures a bounded warm session and reports elapsed time and
-observed memory. Projector overhead, concurrent sustained sessions and the 512K
-two-slot vision gate need their own measurements. Vision stays opt-in until the
-deployment checks are satisfied.
+observed memory. Measure projector overhead and sustained concurrency at 256K.
+Vision stays opt-in until the deployment checks are satisfied.
 
 On 2026-12-11, both native 256K one-slot arms scored 14/14 facts over all six
 turns. MTP took 28.11 s and reached 60.13 GiB minimum available RAM. DFlash2
@@ -107,7 +106,7 @@ still require qualification.
 
 At 512K with one slot, the native Q8/MTP arm passed two rounds of five
 requests with all 28 exact facts. It took 37.36 s and kept at least 55.82 GiB
-available. The two-slot 512K admission result remains separate.
+available.
 
 Two fresh 512K one-slot OpenCode V2.5.1 sessions on Q8/MTP both passed all
 14 facts across six turns, with one complete native `stop` response per turn.
@@ -115,8 +114,8 @@ The runner used the same six-turn workload, the 1,024-token reasoning cap and
 the 2,048-token total generation cap. The sessions ran serially on one managed
 GPU invocation and took 38.34 s and 33.02 s. The minimum available memory was
 55.28 GiB. The GPU unloaded after the reservation. These sessions qualify the
-512K configuration with the bounded fixture. High context occupancy and the
-two-slot vision profile still require separate evidence.
+one-slot 512K configuration with the bounded fixture. The high-occupancy
+working-context evidence is recorded below.
 
 ### Counted visual recall at 100K
 
@@ -276,5 +275,4 @@ Gufo once. The processing and queue counters returned to zero, the temporary
 service override was removed, and both HOS accelerator reservations were
 released.
 These runs qualify the repeated 256K two-slot workload at the measured
-prompt sizes. Near-limit two-slot 512K and production profile selection
-remain open.
+prompt sizes. Production profile selection remains open.

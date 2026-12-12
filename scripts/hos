@@ -35,6 +35,7 @@ ASSIGNMENTS = HOME / ".local/state/hos/assignments"
 METRICS = HOME / ".local/state/hos/metrics.jsonl"
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor")
 WORKER_HARNESSES = ("opencode", "pi")
+PI_READ_ONLY_ROLES = {"explorer", "reviewer", "triage"}
 # Older gateways reject unknown endpoints in this namespace before taking a model lease.
 PI_SHARED_OWNER = "/observer/pi-shared/owner"
 PI_SHARED_CHAT = "/observer/pi-shared/v1/chat/completions"
@@ -1089,6 +1090,36 @@ def worker_harness(args):
         raise ValueError("Pi package and writable files require --harness pi")
     return harness
 
+def pi_worker_gpu_profile(settings):
+    return (gpu_quantization(settings) == "q4" and gpu_speculative(settings) == "mtp"
+            and gpu_context(settings) == 131072 and gpu_sessions(settings) == 1
+            and gpu_vision_projector(settings) is None)
+
+
+def select_new_worker_harness(args):
+    """Resolve operator policy only for new public worker and assign invocations."""
+    explicit_backend = args.backend
+    args.backend = explicit_backend or "gpu"
+    if args.harness is not None:
+        return
+    args.harness = "opencode"
+    if (explicit_backend != "gpu" or args.share or share_mode()
+            or args.opencode is not None or args.npu_profile is not None
+            or (args.role not in PI_READ_ONLY_ROLES and not args.pi_writable_file)):
+        return
+    settings = host_env()
+    policy = settings.get("HOS_GPU_WORKER_HARNESS", os.environ.get("HOS_GPU_WORKER_HARNESS", "opencode"))
+    if policy not in WORKER_HARNESSES:
+        raise ValueError("HOS_GPU_WORKER_HARNESS must be opencode or pi")
+    if policy != "pi" or not pi_worker_gpu_profile(settings):
+        return
+    if args.pi_package is None:
+        args.pi_package = settings.get("HOS_PI_PACKAGE", os.environ.get("HOS_PI_PACKAGE"))
+    if not args.pi_package or not Path(args.pi_package).is_absolute():
+        raise ValueError("The Pi GPU worker policy requires an absolute HOS_PI_PACKAGE")
+    args.harness = "pi"
+
+
 def pi_worker_options(args, root):
     shared = getattr(args, "share", False)
     if args.backend != "gpu" or (share_mode() and not shared):
@@ -1101,7 +1132,7 @@ def pi_worker_options(args, root):
         raise ValueError("Pi workers require an absolute --pi-package path")
     package = Path(package).resolve(strict=True)
     writable = saved["writable_files"] if saved is not None else getattr(args, "pi_writable_file", ()) or ()
-    if writable and args.role in {"explorer", "reviewer", "triage"}:
+    if writable and args.role in PI_READ_ONLY_ROLES:
         raise ValueError(f"The {args.role} role cannot request writable files")
     for name in writable:
         relative = Path(name)
@@ -1112,10 +1143,9 @@ def pi_worker_options(args, root):
     if len(set(writable)) != len(writable):
         raise ValueError("Pi writable files must be distinct")
     settings = host_env()
-    context = gpu_context(settings)
-    if (gpu_quantization(settings) != "q4" or gpu_speculative(settings) != "mtp"
-            or context != 131072 or gpu_sessions(settings) != 1 or gpu_vision_projector(settings) is not None):
+    if not pi_worker_gpu_profile(settings):
         raise ValueError("Pi workers require the single-slot Q4/MTP 128K text profile")
+    context = gpu_context(settings)
     effort, output = gpu_reasoning(args.role, getattr(args, "effort", None))
     options = dict(package_prefix=str(package), context=context, effort=effort,
                    output_limit=min(output, context), step_limit=gpu_step_limits(settings)[args.role],
@@ -4308,7 +4338,7 @@ def main():
     pr = subs.add_parser("pr-read", help="Read an approved GitHub PR with fixed read-only gh commands")
     pr.add_argument("repository"); pr.add_argument("number", type=int); pr.add_argument("kind", choices=PR_READ_KINDS)
     w = subs.add_parser("worker")
-    w.add_argument("--backend",choices=("gpu","npu","auto"),default="gpu")
+    w.add_argument("--backend",choices=("gpu","npu","auto"))
     w.add_argument("--role",choices=ROLES,required=True)
     w.add_argument("--worktree",required=True); w.add_argument("--task",required=True)
     w.add_argument("--timeout",type=int,metavar="SECONDS",default=1800)
@@ -4330,7 +4360,7 @@ def main():
     a.add_argument("role", choices=ROLES)
     a.add_argument("--worktree", required=True); a.add_argument("--task", required=True)
     a.add_argument("--name", help="1-32 of a-z 0-9 - _ (default ROLE-xxxxxx)")
-    a.add_argument("--backend", choices=("gpu","npu","auto"), default="gpu")
+    a.add_argument("--backend", choices=("gpu","npu","auto"))
     a.add_argument("--timeout", type=int, metavar="SECONDS", default=1800)
     a.add_argument("--opencode"); a.add_argument("--npu-profile", choices=sorted(NPU_PROFILES))
     a.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")
@@ -4338,8 +4368,8 @@ def main():
                    help="share the accelerator with its current lease holder (HOS_SHARE=1) on every turn of this "
                         "assignment, so it runs alongside e.g. hos chat instead of failing BUSY")
     for headless in (w, a):
-        headless.add_argument("--harness", choices=WORKER_HARNESSES, default="opencode",
-                              help="local harness (Pi sharing requires an already-owned gateway GPU lane)")
+        headless.add_argument("--harness", choices=WORKER_HARNESSES,
+                              help="override the local harness policy for this new job")
         headless.add_argument("--pi-package", help="absolute npm prefix for pinned Pi 1.10.0")
         headless.add_argument("--pi-writable-file", action="append",
                               help="existing file relative to the worktree that Pi may edit (repeatable)")
@@ -4409,8 +4439,10 @@ def main():
     e.add_argument("command",nargs=argparse.REMAINDER)
     args = p.parse_args()
     try:
-        if args.cmd in {"worker", "assign"} and not 1 <= args.timeout <= 1800:
-            raise ValueError("Worker timeout must be between 1 and 1800 seconds.")
+        if args.cmd in {"worker", "assign"}:
+            if not 1 <= args.timeout <= 1800:
+                raise ValueError("Worker timeout must be between 1 and 1800 seconds.")
+            select_new_worker_harness(args)
         if args.cmd == "status" and args.remote_json:
             print(json.dumps(remote_overview(), indent=2))
         elif args.cmd in {"doctor","status"}: doctor()

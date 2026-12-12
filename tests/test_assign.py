@@ -466,6 +466,62 @@ class PiHeadless(Base):
                     pi_writable_file=[], opencode=None, npu_profile=None, share=False)
         return argparse.Namespace(**(args | changes))
 
+    def select_default(self, settings=None, **changes):
+        opts = {"HOS_GPU_WORKER_HARNESS": "pi", "HOS_PI_PACKAGE": str(self.package)}
+        args = self.args(**({"role": "explorer", "harness": None, "pi_package": None} | changes))
+        with patch.object(hos, "host_env", return_value=opts | (settings or {})):
+            hos.select_new_worker_harness(args)
+        return args
+
+    def test_operator_default_selects_pi_for_both_public_entry_points(self):
+        settings = {"HOS_GPU_WORKER_HARNESS": "pi", "HOS_PI_PACKAGE": str(self.package)}
+        for command in ("assign", "worker"):
+            role = ["explorer"] if command == "assign" else ["--role", "explorer"]
+            argv = ["hos", command, *role, "--backend", "gpu", "--worktree", str(self.worktree), "--task", str(self.task)]
+            with (
+                self.subTest(command=command),
+                patch.object(sys, "argv", argv),
+                patch.object(signal, "signal"),
+                patch.object(hos, command) as launch,
+                patch.object(hos, "host_env", return_value=settings),
+            ):
+                hos.main()
+                args, = launch.call_args.args
+                self.assertEqual((args.backend, args.harness, args.pi_package), ("gpu", "pi", str(self.package)))
+
+    def test_operator_default_preserves_legacy_and_explicit_selections(self):
+        ineligible = ({"backend": None}, {"backend": "auto"}, {"backend": "npu"},
+                      {"opencode": "/usr/bin/opencode"}, {"npu_profile": "light"},
+                      {"role": "implementer"}, {"share": True}, {"harness": "opencode"})
+        for changes in ineligible:
+            with self.subTest(changes=changes):
+                args = self.select_default(**changes)
+                self.assertEqual((args.harness, args.pi_package), ("opencode", None))
+                self.assertEqual(args.backend, changes.get("backend") or "gpu")
+        for share in ("all", "gpu", "npu"):
+            with self.subTest(inherited_share=share), patch.dict(os.environ, {"HOS_SHARE": share}):
+                self.assertEqual(self.select_default().harness, "opencode")
+        for settings in ({"HOS_GPU_WORKER_HARNESS": "opencode"}, {"HOS_GPU_QUANTIZATION": "q8"},
+                         {"GUFO_SPECULATIVE": "dflash2"}, {"HOS_GPU_CONTEXT": "262144"}, {"HOS_GPU_SESSIONS": "2"}):
+            with self.subTest(settings=settings):
+                self.assertEqual(self.select_default(settings).harness, "opencode")
+        explicit = self.select_default({"HOS_GPU_WORKER_HARNESS": "opencode"},
+                                       backend=None, harness="pi", pi_package=str(self.package))
+        self.assertEqual((explicit.backend, explicit.harness, explicit.pi_package), ("gpu", "pi", str(self.package)))
+
+    def test_operator_default_preserves_pi_write_scope_and_rejects_missing_package(self):
+        args = self.select_default(role="implementer", pi_writable_file=["editable.txt"])
+        self.out(hos.assign, args)
+        record = hos.load_record("pi1")
+        self.assertEqual(record["harness"], "pi")
+        self.assertEqual(record["pi_options"]["writable_files"], ["editable.txt"])
+        for path in ("missing.txt", "linked.txt"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "existing regular files"):
+                hos.assign(self.select_default(role="implementer", pi_writable_file=[path]))
+        for package in ("", "relative"):
+            with self.subTest(package=package), self.assertRaisesRegex(ValueError, "absolute HOS_PI_PACKAGE"):
+                self.select_default({"HOS_PI_PACKAGE": package})
+
     def test_assignment_uses_normal_leases_and_preserves_exact_native_identity(self):
         self.out(hos.assign, self.args(pi_writable_file=["editable.txt"]))
         initial = hos.load_record("pi1")

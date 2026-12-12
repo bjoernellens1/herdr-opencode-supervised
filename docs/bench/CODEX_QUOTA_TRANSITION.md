@@ -35,3 +35,20 @@ matching exhaustion episode using scripted JSON-RPC responses.
 [Codex in-turn event delivery](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server/src/bespoke_event_handling.rs#L1632-L1657),
 [Codex account processor](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server/src/request_processors/account_processor.rs#L1211-L1265),
 [Codex provider spend mapping](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server/src/request_processors/account_processor/usage.rs).
+
+## Authenticated read-only account snapshot
+
+On 2026-12-12, a private native Codex 0.177.3 app-server read the current
+account, requested one canonical quota snapshot and read the account
+again. The expected user and workspace came from the existing local login
+state before the app-server started. The provider attributed the snapshot
+to the expected workspace and returned the ordinary usage permission and
+fresh canonical windows. The same active session matched on both sides
+of the read. The check used HOS's existing account and quota validators
+over the app-server's native standard-input transport.
+
+The private process received the login file as a read-only mount. Its
+original bytes matched after shutdown. The check started no model turn,
+wrote no HOS signal, and retained only qualification booleans. It does
+not qualify the authenticated Unix-socket watcher, a live exhaustion
+or recovery event, or automatic handback.

@@ -141,10 +141,11 @@ def route_config(environ):
 class GatewayRelay(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, path, port, model_id, session_path=None):
+    def __init__(self, path, port, model_id, session_path=None, *, authorize_post=None):
         self.port = port
         self.model_id = model_id
         self.session_path = session_path
+        self.authorize_post = authorize_post
         self.slots = threading.BoundedSemaphore(8)
         super().__init__(path, GatewayRequest)
 
@@ -251,6 +252,11 @@ class GatewayRequest(BaseHTTPRequestHandler):
         try:
             with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=3600)) as conn:
                 conn.connect()
+                if self.command == "POST" and self.server.authorize_post is not None:
+                    try:
+                        self.server.authorize_post()
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                        return self.send_error(403, "Scoped worker authority unavailable")
                 upstream = conn.sock
                 # The relay can die while waiting for a stalled SSE frame.
                 # Make an unfinished request's close definitive to the gateway.
@@ -277,14 +283,14 @@ class GatewayRequest(BaseHTTPRequestHandler):
                     self.send_error(502)
 
 
-def sandbox_command(checkout, state, executable, relay, port, config, harness="opencode"):
+def sandbox_command(checkout, state, executable, relay, port, config, harness="opencode", *, native_report=None):
     args = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled",
             "--new-session", "--die-with-parent", "--clearenv", "--ro-bind", "/usr", "/usr",
             "--tmpfs", "/usr/local", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
             "--tmpfs", "/run", "--dir", "/hos-home", "--perms", "0700", "--dir", "/run/hos-worker",
             "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache", "--ro-bind", str(relay), "/run/hos-model.sock",
-            "--bind", str(state), "/hos-data", "--ro-bind" if harness == "pi" else "--bind",
+            "--bind", str(state), "/hos-data", "--ro-bind" if harness == "pi" or native_report else "--bind",
             str(checkout), str(checkout), "--chdir", str(checkout)]
     git_dir = checkout / ".git"
     if git_dir.is_symlink():
@@ -330,6 +336,12 @@ def sandbox_command(checkout, state, executable, relay, port, config, harness="o
         args += ["--ro-bind", str(executable), "/run/hos-opencode"]
         environment = {**WORKER_ENV, "OPENCODE_CONFIG_CONTENT": config}
         native = ["/run/hos-opencode", "acp"]
+        if native_report is not None:
+            report_socket, report_client, prompt = native_report
+            args += ["--ro-bind", str(report_socket), "/run/hos-report.sock",
+                     "--ro-bind", str(report_client), "/run/hos-worker/hos"]
+            environment["PATH"] = "/run/hos-worker:/usr/bin:/bin"
+            native = ["/run/hos-opencode", "--standalone", "run", "--format", "json", "--", prompt]
     for key, value in environment.items():
         args += ["--setenv", key, value]
     return args + ["/usr/bin/bash", "-ec", INSIDE, "managed-chat", str(port), *native]

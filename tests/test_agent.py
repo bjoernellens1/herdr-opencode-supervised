@@ -488,6 +488,53 @@ class ExitAndReport(unittest.TestCase):
         self.assertEqual(calls, [("get", "t9", "--json"), ("send", "t3", "[impl-1] all done: 3 files")])
         self.assertTrue((Path(self.tmp.name) / "sup" / "supervisor.db").exists())  # durable copy stored first
 
+    def test_scoped_report_rechecks_owner_after_readback_even_after_lost_reply(self):
+        root = Path(self.tmp.name)
+        text = "approved synthetic report"
+        request = dict(project="fixture", action_id="action", holder="codex:fixture", generation=2,
+                       name="explorer", core="a" * 32, cwd=str(root), git_common_dir=str(root / ".git"),
+                       expected_head="b" * 40, role="explorer", task="fixture", mode="native-npu-report",
+                       opencode="/opt/opencode", profile="light")
+        for lost_reply in (False, True):
+            for stale_owner in (False, True):
+                with self.subTest(lost_reply=lost_reply, stale_owner=stale_owner):
+                    generation = [request["generation"]]
+                    committed = {}
+
+                    def controller(_request, operation, *args):
+                        if operation == "report":
+                            self.assertIn("--native-provenance", args)
+                            report_id = args[args.index("--id") + 1]
+                            committed.update(project="fixture", action_id="action", report_id=report_id,
+                                             reference="a" * 32 + ":t2", holder="codex:fixture", generation=2,
+                                             worker="explorer", target="worktree:" + "a" * 32 + ":"
+                                             + hos.hashlib.sha256(os.fsencode(root)).hexdigest(),
+                                             payload_sha256=hos.managed_worker_payload_digest(request),
+                                             report_sha256=hos.hashlib.sha256(text.encode()).hexdigest())
+                            if lost_reply:
+                                raise RuntimeError("lost commit reply")
+                            return {"id": report_id, "duplicate": False}
+                        self.assertEqual((operation, *args), ("native-report-source", committed["report_id"]))
+                        if stale_owner:
+                            generation[0] += 1
+                        return committed
+
+                    def verify(_request, _root, *, applied):
+                        self.assertTrue(applied)
+                        if generation[0] != request["generation"]:
+                            raise RuntimeError("stale owner")
+
+                    with patch.dict(os.environ, {"HC_TERMINAL_ID": "t2"}), \
+                            patch.object(hos, "managed_controller", side_effect=controller), \
+                            patch.object(hos, "verify_managed_worker", side_effect=verify) as native:
+                        if stale_owner:
+                            with self.assertRaisesRegex(RuntimeError, "stale owner"):
+                                hos.publish_native_worker_report(request, root, text, "retry")
+                        else:
+                            self.assertEqual(hos.publish_native_worker_report(request, root, text, "retry"),
+                                             committed["report_id"])
+                        self.assertEqual(native.call_count, 2)
+
     def test_hos_report_errors(self):
         def no_parent(*a, **k):
             class R: stdout = json.dumps({"name": "x"})

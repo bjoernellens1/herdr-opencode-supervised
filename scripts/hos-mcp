@@ -29,6 +29,7 @@ ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter"
 WORKER_ROLES = tuple(role for role in ROLES if role != "local-chat")
 GPU_ROLES = {"implementer", "tester", "reviewer"}
 SCOPED_PI_PACKAGE = "HOS_MCP_PI_PACKAGE"
+SCOPED_NPU_OPENCODE = "HOS_MCP_NATIVE_NPU_OPENCODE"
 RESUME_MANIFEST_ENV = "HOS_MCP_CLOUD_RESUME_MANIFEST"
 RESUME_NONCE_ENV = "HOS_MCP_CLOUD_RESUME_NONCE"
 RESUME_TOOLS = ("hos_handover", "hos_inbox", "hos_ack")
@@ -274,7 +275,7 @@ def t_scoped_spawn(a):
     if not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder) or GEN is None:
         raise RuntimeError("FENCED: managed spawn requires an explicit project and holder generation")
     required = {"action_id", "role", "name", "task", "expected_head"}
-    optional = {"harness", "writable_files", "resume_action_id", "session_id"}
+    optional = {"harness", "writable_files", "resume_action_id", "session_id", "native_report"}
     if not isinstance(a, dict) or not required <= a.keys() <= required | optional:
         raise ValueError("managed spawn requires action_id, role, name, task and expected_head")
     action_id, role, name, task, expected = (a[k] for k in ("action_id", "role", "name", "task", "expected_head"))
@@ -296,10 +297,18 @@ def t_scoped_spawn(a):
                "name": name, "role": role, "task": task}
     managed_share = bool(activation and activation.get("backend") == "gpu" and role in GPU_ROLES)
     argv = [role, f"{task}\n\nRequired checkout HEAD: {expected}. Verify before doing work."]
+    native_report = "native_report" in a
+    if native_report:
+        candidate = Path(os.environ.get(SCOPED_NPU_OPENCODE, ""))
+        if (a["native_report"] is not True or activation or parent or role != "explorer" or pi is not None
+                or not candidate.is_absolute() or candidate.resolve(strict=True) != candidate
+                or not candidate.is_file() or candidate.is_relative_to(Path(cwd))):
+            raise RuntimeError("native reporting requires an opted-in scoped OpenCode NPU explorer")
+        payload.update(mode="native-npu-report", opencode=str(candidate), profile="light")
     if pi is not None:
         payload.update(mode="shared-gpu-q4-pi", pi=pi)
-    if managed_share or pi is not None:
-        if pi is None:
+    if managed_share or pi is not None or native_report:
+        if managed_share and pi is None:
             if activation.get("profile") != "q8":
                 raise RuntimeError("managed GPU dispatch requires the active qualified Q8 lane")
             payload["mode"] = "shared-gpu-q8"
@@ -312,6 +321,10 @@ def t_scoped_spawn(a):
             "HOS_SUPERVISOR_STATE_DIR", "HOS_HOST_ENV", "XDG_RUNTIME_DIR", "HC_SOCKET"
         ) if os.environ.get(key)]
         inherited.extend(f"{key}={os.environ[key]}" for key in ("HC_SESSION", "HOS_HC") if os.environ.get(key))
+        if native_report:
+            inherited.extend(f"{key}={os.environ[key]}" for key in (
+                "HOS_SUPERVISOR_POLICY", "HOS_SUPERVISOR_AUTO_FAILOVER"
+            ) if os.environ.get(key))
         argv = ["/usr/bin/env", *inherited, sys.executable, str(Path(__file__).resolve().with_name("hos")),
                 "_managed-worker", "--request=" + encoded]
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -350,8 +363,8 @@ def t_scoped_spawn(a):
         if (observed.get("address") != address or observed.get("name") != name or observed.get("cwd") != cwd or
                 not isinstance(observed_labels, dict) or any(observed_labels.get(k) != v for k, v in labels.items())):
             raise RuntimeError("native spawn receipt does not match the approved worker")
-        if (managed_share or pi is not None) and observed.get("argv") != argv:
-            raise RuntimeError("native spawn command does not match the approved GPU worker")
+        if (managed_share or pi is not None or native_report) and observed.get("argv") != argv:
+            raise RuntimeError("native spawn command does not match the approved managed worker")
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
         project_action(project, "action-resolve", action_id, *pin, "--outcome", "unknown")
         raise RuntimeError("managed spawn outcome is uncertain; reconcile the recorded action before retrying") from exc
@@ -825,18 +838,22 @@ def active_tools():
             tools = {"hos_rebind": LOCAL_REBIND}
             if os.environ.get("HOS_MCP_DELEGATION_WORKTREE"):
                 tools.update((name, SCOPED_TOOLS[name]) for name in ("hos_spawn", "hos_cancel", "hos_send"))
-            return scoped_pi_tools(tools)
-        return scoped_pi_tools(SCOPED_TOOLS)
+            return scoped_spawn_tools(tools)
+        return scoped_spawn_tools(SCOPED_TOOLS)
     return {} if local else TOOLS
 
 
-def scoped_pi_tools(tools):
-    if "hos_spawn" not in tools or not os.environ.get(SCOPED_PI_PACKAGE):
+def scoped_spawn_tools(tools):
+    if "hos_spawn" not in tools:
         return tools
-    _, properties, required, handler = tools["hos_spawn"]
-    description = ("Start one preapproved worker on this project's configured worktree. "
-                   "With harness=pi, a separately approved spawn can continue an exact prior action and native session.")
-    return dict(tools, hos_spawn=(description, {**properties, **SCOPED_PI_FIELDS}, required, handler))
+    description, properties, required, handler = tools["hos_spawn"]
+    if os.environ.get(SCOPED_PI_PACKAGE):
+        description += " With harness=pi, a separately approved spawn can continue an exact prior action and native session."
+        properties = {**properties, **SCOPED_PI_FIELDS}
+    if os.environ.get(SCOPED_NPU_OPENCODE) and os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1":
+        description += " With native_report=true, start an approved headless NPU explorer with scoped durable reporting."
+        properties = {**properties, "native_report": {"type": "boolean", "enum": [True]}}
+    return dict(tools, hos_spawn=(description, properties, required, handler))
 
 
 def handle(msg):

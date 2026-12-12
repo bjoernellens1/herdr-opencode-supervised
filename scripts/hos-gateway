@@ -480,9 +480,15 @@ class SSEProgress:
     MAX_LINE = 1 << 20  # 1 MiB
     MAX_PROMPT_TOKENS = 1 << 20  # largest managed GPU context
 
-    def __init__(self, *, prompt_route=None):
+    def __init__(self, *, prompt_route=None, watch_progress=True, check_completion=False):
         self.pending = bytearray()
         self.discarding = False
+        self.watch_progress = watch_progress
+        self.check_completion = check_completion
+        self.completed = False
+        self.finish_pending = False
+        self.event_has_data = False
+        self.done_pending = False
         self.prompt_route = prompt_route
         self.prompt_identity = None
         self.prompt_time_ms = 0
@@ -496,6 +502,9 @@ class SSEProgress:
             del self.pending[:newline + 1]
             if not self.discarding and len(line) <= self.MAX_LINE:
                 progressed = self._line(line) or progressed
+            elif self.check_completion:
+                self.event_has_data = True
+                self.done_pending = False
             self.discarding = False
         if len(self.pending) > self.MAX_LINE:
             self.pending.clear()
@@ -504,17 +513,31 @@ class SSEProgress:
 
     def _line(self, line):
         line = line.rstrip(b"\r")
-        if not line or line.startswith(b":"):
-            return False  # event separator or comment keepalive: never counts as progress
+        if not line:
+            self.completed |= self.done_pending
+            self.event_has_data = self.done_pending = False
+            return False
+        if line.startswith(b":"):
+            return False  # comment keepalive: never counts as progress
         if not line.startswith(b"data:"):
             return False  # event:/id:/retry: fields carry no payload
         payload = line[5:].strip()
+        if self.check_completion:
+            self.done_pending = not self.event_has_data and payload == b"[DONE]"
+            self.event_has_data = True
         if not payload or payload == b"[DONE]":
             return False
         try:
             frame = json.loads(payload)
         except (ValueError, RecursionError):
             return False  # malformed frame: ignored
+        if self.check_completion and isinstance(frame, dict):
+            choices = frame.get("choices")
+            if isinstance(choices, list) and any(isinstance(choice, dict) and choice.get("finish_reason") is not None
+                                                for choice in choices):
+                self.finish_pending = True
+        if not self.watch_progress:
+            return False
         if sse_frame_progress(frame):
             return True
         if self.prompt_route is not None and isinstance(frame, dict) and frame.get("error") is None:
@@ -845,7 +868,12 @@ class Handler(BaseHTTPRequestHandler):
             prompt_route = None
             if res.status == 200 and prompt_progress_requested and route in PROMPT_PROGRESS_ROUTES:
                 prompt_route = route
-            parser = SSEProgress(prompt_route=prompt_route) if watchdog is not None and streaming and config else None
+            watch_progress = bool(watchdog is not None and config)
+            check_completion = streaming and res.status == 200 and (pi_registration is not None or pi_chat)
+            parser = (SSEProgress(prompt_route=prompt_route, watch_progress=watch_progress,
+                                  check_completion=check_completion)
+                      if streaming and (watch_progress or check_completion) else None)
+            pending_finish = bytearray()
             while chunk := res.read1(8192):
                 if parser is not None:
                     prior_prefill = parser.prefill_tokens
@@ -853,6 +881,17 @@ class Handler(BaseHTTPRequestHandler):
                         watchdog.mark()
                     elif parser.prefill_tokens > prior_prefill:
                         watchdog.mark_prefill()
+                if check_completion and parser.finish_pending:
+                    # Pi can accept a finish reason before reading the HTTP terminator.
+                    # Hold the final frames until Gufo commits them with a complete SSE event.
+                    pending_finish += chunk
+                    if len(pending_finish) > SSEProgress.MAX_LINE:
+                        self.close_connection = True
+                        return
+                    if not parser.completed:
+                        continue
+                    chunk = bytes(pending_finish)
+                    pending_finish.clear()
                 tail += chunk
                 del tail[:-262144]
                 self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
@@ -867,6 +906,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if phase is not None:
                     raise _WatchdogAborted(phase)
+            if check_completion and not parser.completed:
+                # EOF can end a close-delimited upstream response after the model
+                # dies. Leave the downstream chunked response incomplete in that case.
+                self.close_connection = True
+                return
             self.wfile.write(b"0\r\n\r\n")
             conn.close()
             if data:

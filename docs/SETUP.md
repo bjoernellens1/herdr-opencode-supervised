@@ -114,3 +114,16 @@ before stopping or resuming it. The candidate runs with a private home,
 restricted tools, and one local model route. Existing OpenCode assignments
 continue through their original harness. Production qualification is tracked
 in [PLAN.md](../PLAN.md#native-pi).
+
+In the physical qualification fixture, one privately owned Q4/MTP
+invocation ran the candidate driver under the real HOS experiment,
+agent, and worktree locks. Pi changed the one approved file and recovered
+an exact conversation marker on a second turn in the same native Pi UUID.
+The candidate invocation and leases released. This check exercised the
+scoped driver without changing the active Herdr workspace.
+
+The numbered-read extension corrected the E1 citation failure in a
+separate 33.65-second Q4 replay of the frozen task. The response located the
+required record persistence, Herdr launch, lease acquisition, and terminal
+outcome anchors. The original 24-trial scores remain in the
+[matched Pi report](bench/PI_OPENCODE.md).

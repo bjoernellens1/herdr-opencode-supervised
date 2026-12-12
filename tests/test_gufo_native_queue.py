@@ -40,6 +40,10 @@ class NativeQueueProbe(unittest.TestCase):
             sample = PROBE["native_sampler"](hos, invocation, "mtp")
             load.return_value["verify_managed_speculation"].assert_called_once_with(invocation, "mtp")
             self.assertEqual(sample(), {"processing": 0, "pending": 0, "memory": 50.0})
+            hos["gpu_cache_ram_gib"] = hos["gpu_cache_disk_gib"] = lambda _: 0
+            hos["gpu_cache_ram_reserve_gib"] = lambda _: None
+            native_high = PROBE["native_sampler"](hos, invocation, "mtp", 262144, high_occupancy=True)
+            self.assertEqual(native_high(), {**sample(), "active_prompt_tokens": None, "active_prefilled_tokens": None})
 
             hos["gufo_probe"].return_value = (200, json.dumps({**props, "modalities": {"vision": True}}))
             with self.assertRaisesRegex(ValueError, "pinned Q8 256K"):

@@ -37,6 +37,11 @@ available before launch. The wrapper owns the private service override and
 should verify its owned invocation, unload and profile restoration during
 cleanup. Use the same external memory monitor as the cold-pair run.
 
+For the same working-context workload at 256K, set `HOS_GPU_CONTEXT=262144`
+and pass `--context 262144` to the probe. The model and slot estimate is
+74 GiB at 256K, so the 16 GiB floor requires at least 90 GiB available before
+launch. HOS can require more based on site settings and reservations.
+
 Once the owned candidate is ready, run inside that wrapper and keep the JSON
 with the source revision, memory log, admission and service cleanup receipts.
 The command inherits the wrapper's absolute `HOS_HOST_ENV`.

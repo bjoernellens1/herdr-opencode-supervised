@@ -98,11 +98,12 @@ class TextFixture(unittest.TestCase):
             thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": .02})
             thread.start()
             try:
-                report = BENCH["qualify"](Path(OPENCODE), Path(temp), upstream.server_port, sample)
+                report = BENCH["qualify"](Path(OPENCODE), Path(temp), upstream.server_port, sample, context=262144)
             finally:
                 upstream.shutdown()
                 thread.join()
         self.assertTrue(report["passed"])
+        self.assertEqual(report["context_per_slot_tokens"], 262144)
         self.assertEqual(report["minimum_available_gib"], 48.0)
         self.assertEqual(len(set(report["session_sha256"].values())), 2)
         self.assertEqual(len(seen), 6)

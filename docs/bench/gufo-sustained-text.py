@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify two persistent native OpenCode sessions on the reserved 512K Q8/MTP profile."""
+"""Qualify two persistent native OpenCode sessions on a reserved Q8/MTP profile."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -26,7 +26,7 @@ VISION = runpy.run_path(str(HERE / "gufo-vision.py"))
 QUEUE = runpy.run_path(str(HERE / "gufo-native-queue.py"))
 WIRE = VISION["WIRE"]
 MODEL, ROUTE = VISION["MODEL"], VISION["ROUTE"]
-CONTEXT, CAP = 524288, 64
+CONTEXTS, CAP = (QUEUE["CONTEXT"], QUEUE["HIGH_CONTEXT"]), 64
 PROMPT_MIN, PROMPT_MAX = 100000, 160000
 MAX_BODY, NATIVE_TIMEOUT = 512 << 10, 240
 OPENCODE_BUILD = "opencode v2.5.1"
@@ -156,7 +156,7 @@ def client_turn(client, relay, prompt):
                                "headerTimeout": (NATIVE_TIMEOUT + 25) * 1000},
                   "models": {"worker": {"modelID": MODEL, "name": "Private HOS text qualification",
                       "capabilities": {"input": ["text"], "output": ["text"], "tools": False},
-                      "limit": {"context": CONTEXT, "output": CAP},
+                      "limit": {"context": client.context, "output": CAP},
                       "body": {**{key: relay.expected[key] for key in ("reasoning_effort", "temperature",
                                 "max_completion_tokens", "cache_prompt", "cache_persist")},
                                "stream_options": {"include_usage": True}}}}}},
@@ -181,14 +181,14 @@ def client_turn(client, relay, prompt):
     return {**relay.receipt, "opencode_prompt_tokens": prompt_tokens}
 
 
-def qualify(opencode, work, upstream, sample):
+def qualify(opencode, work, upstream, sample, *, context=CONTEXTS[-1]):
     started = time.monotonic()
     clients = {}
     local_filesystem_free = shutil.disk_usage(work).free
     for label in ("A", "B"):
         root = work / label
         root.mkdir(mode=0o700)
-        clients[label] = VISION["OpenCodeSession"](opencode, root, upstream, CONTEXT)
+        clients[label] = VISION["OpenCodeSession"](opencode, root, upstream, context)
     version = subprocess.check_output([opencode, "--version"], env=clients["A"].env, text=True, timeout=5).strip()
     if version != OPENCODE_BUILD:
         raise ValueError(f"qualification requires {OPENCODE_BUILD}")
@@ -249,7 +249,7 @@ def qualify(opencode, work, upstream, sample):
              for label, client in clients.items()}
     return {"passed": len(rows) == 3 and all(sizes.values()) and all(
                 row["overlap_samples"] and not row["final_processing"] and not row["final_pending"] for row in rows),
-            "opencode": version, "context_per_slot_tokens": CONTEXT, "turns": rows,
+            "opencode": version, "context_per_slot_tokens": context, "turns": rows,
             "prompt_token_range": [PROMPT_MIN, PROMPT_MAX], "seconds": round(time.monotonic() - started, 3),
             "session_sha256": {label: hashlib.sha256(client.session.encode()).hexdigest() for label, client in clients.items()},
             "minimum_available_gib": minimum_memory, "opencode_data_bytes": sizes,
@@ -267,12 +267,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--invocation", required=True, help="active managed hos-gpu.service InvocationID")
     parser.add_argument("--opencode", type=Path, required=True, help="absolute real OpenCode executable")
+    parser.add_argument("--context", type=int, choices=CONTEXTS, default=CONTEXTS[-1],
+                        help="managed context per slot in tokens (default: %(default)s)")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[a-f0-9]{32}", args.invocation) or not args.opencode.is_absolute():
         parser.error("requires the actual managed invocation ID and an absolute OpenCode path")
     try:
         hos = runpy.run_path(str(ROOT / "scripts/hos"))
-        sample = QUEUE["native_sampler"](hos, args.invocation, "mtp", CONTEXT, high_occupancy=True)
+        sample = QUEUE["native_sampler"](hos, args.invocation, "mtp", args.context, high_occupancy=True)
         unit = subprocess.check_output(["systemctl", "--user", "show", "hos-gpu.service",
                                         "--property=InvocationID,MainPID"], timeout=5, text=True)
         properties = dict(line.split("=", 1) for line in unit.splitlines())
@@ -280,8 +282,8 @@ def main(argv=None):
         if properties.get("InvocationID") != args.invocation or not pid.isdecimal() or int(pid) <= 0:
             raise ValueError("managed GPU invocation changed before cache attestation")
         validate_cache_launch(Path(f"/proc/{pid}/cmdline").read_text().split("\0"))
-        with tempfile.TemporaryDirectory(prefix="hos-512k-text-") as temp:
-            report = qualify(args.opencode, Path(temp), hos["PORTS"]["gpu"], sample)
+        with tempfile.TemporaryDirectory(prefix="hos-sustained-text-") as temp:
+            report = qualify(args.opencode, Path(temp), hos["PORTS"]["gpu"], sample, context=args.context)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"sustained text qualification: {exc}", file=sys.stderr)
         return 2

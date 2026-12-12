@@ -109,7 +109,10 @@ admits inference requests and owns backend resources. The worker sandbox
 has a writable checkout and private OpenCode session data. Its network
 access is restricted to the selected HOS models and chat completion routes.
 Git metadata, host credentials, deployment caches and controller authority
-are outside the sandbox.
+are outside the sandbox. The launcher refuses a workspace that contains
+trusted executables or the operator ledger. Use an installed runtime when
+working on the HOS source checkout. The writable mounts refuse files with
+multiple hard links to keep writes within the approved workspace.
 
 Build the managed view from the pinned upstream Agent Chat source into a
 private app home's new `mods/agent-chat` directory. The builder verifies the

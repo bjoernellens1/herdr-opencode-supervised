@@ -3,9 +3,12 @@
 
 import argparse
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import runpy
 import shutil
 import socket
 import sqlite3
@@ -29,6 +32,12 @@ COMMAND = f"/usr/bin/cat {BUILD_LOG}"
 FINAL = "Read the fixture log."
 SUMMARY = "Completed the native Codex fixture read."
 HOOK_EVENTS = ("UserPromptSubmit", "PostToolUse", "Stop")
+PROJECT = "fixture/alpha"
+REMOTE = "https://example.invalid/" + PROJECT + ".git"
+EXEC_RESULT = re.compile(
+    r"Chunk ID: [a-f0-9]{6}\nWall time: [0-9]+\.[0-9]+ seconds\nProcess exited with code 0\n"
+    r"Original token count: [0-9]+\nOutput:\n(?P<stdout>.*)\Z", re.DOTALL,
+)
 
 
 class CodexResponses(Provider):
@@ -89,7 +98,99 @@ stream_max_retries = 0
     return session
 
 
-def probe(outside_netns, version):
+def native_observation_source(data, observation_id):
+    with closing(sqlite3.connect(f"{(data / 'claude-mem.db').as_uri()}?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute("""
+            SELECT t.observation_id, t.project, t.content_session_id, t.platform_source,
+                   t.tool_name, t.cwd, t.tool_use_id, t.tool_input, t.tool_response,
+                   o.project AS observation_project, s.project AS session_project,
+                   s.content_session_id AS native_session, s.platform_source AS native_platform
+            FROM tool_uses AS t
+            JOIN observations AS o ON o.id = t.observation_id AND o.memory_session_id = t.memory_session_id
+            JOIN sdk_sessions AS s ON s.memory_session_id = o.memory_session_id
+            WHERE o.id = ?
+            LIMIT 2
+        """, (observation_id,)).fetchall()
+    require(len(rows) == 1, "observation requires exactly one native triggering tool use")
+    return dict(rows[0])
+
+
+def observation_matches_tool(row, expected, command, stdout):
+    return (all(row.get(key) == value for key, value in expected.items())
+            and json.loads(row["tool_input"]) == {"command": command}
+            and json.loads(row["tool_response"]) == stdout)
+
+
+def verify_observation_binding(data, observation_id, session, checkout, revision):
+    capture = runpy.run_path("/hos/scripts/hos-handover-capture")
+    store = capture["STORE"]
+    native_root = ROOT / "codex" / "sessions"
+    rollout, = native_root.rglob(f"*{session}.jsonl")
+    native = capture["codex_log"](native_root, rollout, session, checkout, revision)
+    assistant_events = capture["codex_metadata"](native, checkout)
+    parse = store["handover_json"]
+    header, *events = [parse(line) for line in native.splitlines() if line.strip()]
+    branch = invoke(["git", "symbolic-ref", "--short", "HEAD"], cwd=checkout).strip()
+    require(header["payload"]["git"] == {"commit_hash": revision, "branch": branch, "repository_url": REMOTE}
+            and invoke(["git", "rev-parse", "--verify", "HEAD"], cwd=checkout).strip() == revision,
+            "native rollout Git identity differs from the approved fixture")
+
+    responses = [event["payload"] for event in events if event["type"] == "response_item"]
+    call, = [event for event in responses if event["type"] == "function_call"]
+    output, = [event for event in responses if event["type"] == "function_call_output"]
+    arguments = parse(call["arguments"])
+    result = EXEC_RESULT.fullmatch(output["output"])
+    require(call["name"] == "exec_command" and call["call_id"] == output["call_id"] == TOOL_CALL
+            and set(arguments) == {"cmd", "login"} and arguments["cmd"] == COMMAND
+            and arguments["login"] is False and result is not None
+            and result["stdout"].encode() == BUILD_LOG.read_bytes(),
+            "pinned native rollout did not contain the exact successful fixture call and response")
+
+    data_digest = hashlib.sha256(native).hexdigest()
+    evidence, projection = capture["project_metadata"](
+        "codex", session, {"project": "fixture-observation-binding", "task": "native-observation",
+                           "assignment": "native-codex"},
+        {"type": "session_meta", "payload": {"id": session}, "revision": revision},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant"}},
+        assistant_events, data_digest,
+    )
+    evidence_root = ROOT / "observation-evidence"
+    evidence_root.mkdir(mode=0o700)
+    ref = projection["evidence"]
+    capture["put_artifact"](evidence_root, ref["path"], evidence)
+    checkpoint = {"revision": revision, "assignments": [projection["assignment"]]}
+    verification = store["artifact_check"](
+        evidence_root, ref, "fixture-observation-binding", checkpoint, source_sha256=data_digest)
+    require(verification == {"status": "verified", "session": session, "assistant_events": 1}
+            and store["artifact_check"](evidence_root, ref, "fixture-observation-binding",
+                                        dict(checkpoint, revision="a" * 40), source_sha256=data_digest)["status"] == "stale"
+            and store["artifact_check"](evidence_root, ref, "fixture-observation-binding",
+                                        checkpoint, source_sha256="b" * 64)["status"] == "conflicting"
+            and all(value.encode() not in evidence for value in (COMMAND, MARKER, TOOL_CALL, str(rollout))),
+            "HOS projection did not retain the approved revision and metadata-only disclosure")
+
+    observed = native_observation_source(data, observation_id)
+    expected = {"observation_id": observation_id, "project": PROJECT, "observation_project": PROJECT,
+                "session_project": PROJECT, "content_session_id": session, "native_session": session,
+                "platform_source": "codex", "native_platform": "codex", "tool_name": "Bash",
+                "cwd": str(checkout), "tool_use_id": call["call_id"]}
+    require(observation_matches_tool(observed, expected, arguments["cmd"], result["stdout"]),
+            "stored observation did not match the independently pinned native call and output")
+    for field, foreign in {
+        "project": "fixture/foreign", "observation_project": "fixture/foreign", "session_project": "fixture/foreign",
+        "content_session_id": "foreign-session", "native_session": "foreign-session", "platform_source": "claude",
+        "observation_id": observation_id + 1, "tool_use_id": "foreign-use", "cwd": "/scratch/foreign",
+        "tool_input": json.dumps({"command": COMMAND + " other"}), "tool_response": json.dumps(result["stdout"] + "x"),
+    }.items():
+        require(not observation_matches_tool(dict(observed, **{field: foreign}), expected, arguments["cmd"], result["stdout"]),
+                f"observation verifier accepted a substituted {field}")
+    return {"tool_use_id_matches_rollout": True, "exact_command_and_stdout_bound": True,
+            "approved_revision_verified": True, "metadata_only_projection_verified": True,
+            "foreign_scope_and_changed_tool_bytes_refused": True}
+
+
+def probe(outside_netns, version, *, verify_binding=False):
     require(outside_netns != os.readlink("/proc/self/ns/net")
             and {name for _, name in socket.if_nameindex()} == {"lo"}
             and Path.home() == ROOT / "home"
@@ -100,8 +201,14 @@ def probe(outside_netns, version):
     checkout = BUILD_LOG.parent
     checkout.mkdir(parents=True)
     invoke(["git", "init", "-q"], cwd=checkout)
-    invoke(["git", "remote", "add", "origin", "https://example.invalid/fixture/alpha.git"], cwd=checkout)
+    invoke(["git", "remote", "add", "origin", REMOTE], cwd=checkout)
     BUILD_LOG.write_text(f"synthetic trace\n{MARKER}\n")
+    if verify_binding:
+        invoke(["git", "add", "build.log"], cwd=checkout)
+        invoke(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "approved fixture input"], cwd=checkout)
+        revision = invoke(["git", "rev-parse", "--verify", "HEAD"], cwd=checkout).strip()
+    binding = {}
     data = ROOT / "claude-mem"
     data.mkdir()
     claude_config = Path.home() / ".claude"
@@ -141,6 +248,8 @@ def probe(outside_netns, version):
             require(observed[:6] == (session, "fixture/alpha", "codex", "Bash", rows[0][0], str(checkout))
                     and str(BUILD_LOG) in observed[6] and MARKER in observed[7],
                     f"observed tool call differs: {observed}")
+            if verify_binding:
+                binding = verify_observation_binding(data, rows[0][0], session, checkout, revision)
             summaries = wait_for(lambda: session_summaries(data), "native Codex Stop did not commit a summary")
             require(summaries == [(session, "codex", "fixture/alpha", SUMMARY)],
                     "Codex summary does not match the same native thread and project")
@@ -152,18 +261,20 @@ def probe(outside_netns, version):
     print(json.dumps({"codex": CODEX_VERSION, "claude_mem": version, "codex_requests": codex.codex_requests,
                       "observer_requests": len(observer.requests), "observer_request_kinds": observer.request_kinds,
                       "observer_authorization_header": False, "committed_observation": True,
-                      "session_summaries": len(summaries), "exact_native_session": True}, indent=2))
+                      "session_summaries": len(summaries), "exact_native_session": True, **binding}, indent=2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("archive", "bun", "node", "codex"):
         parser.add_argument(f"--{name}", type=Path)
+    parser.add_argument("--verify-observation-binding", action="store_true",
+                        help="also verify exact native tool use against the approved Git revision and HOS projection")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--version", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
-        probe(args.outside_netns, args.version)
+        probe(args.outside_netns, args.version, verify_binding=args.verify_observation_binding)
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap or args.archive is None or any(path is None or not path.is_absolute()
@@ -190,13 +301,18 @@ def main():
                 "--ro-bind", str(args.codex.resolve(strict=True)), "/codex", "--setenv", "LANG", "C.UTF-8",
                 "--setenv", "PATH", "/runtime:/usr/bin:/bin", "--setenv", "HOME", "/scratch/home",
                 "--setenv", "BUN_INSTALL_CACHE_DIR", "/scratch/bun-cache", "--chdir", str(ROOT)]
-        for script in ("hos", "hos-gateway", "hos-context"):
+        scripts = ("hos", "hos-gateway", "hos-context")
+        if args.verify_observation_binding:
+            scripts += ("hos-supervisor", "hos-handover-capture", "hos-plan-attribution")
+        for script in scripts:
             argv.extend(("--ro-bind", str(repository / "scripts" / script), f"/hos/scripts/{script}"))
         for fixture in (Path(__file__).name, "private_claude_mem_observer.py", "private_cross_harness_memory.py",
                         "private_claude_handover.py", "private_codex_context_campaign.py"):
             argv.extend(("--ro-bind", str(repository / "tests/fixtures" / fixture), f"/hos/tests/fixtures/{fixture}"))
         argv.extend(("--", "/usr/bin/python3", "-B", f"/hos/tests/fixtures/{Path(__file__).name}",
                      "--outside-netns", os.readlink("/proc/self/ns/net"), "--version", lock["version"]))
+        if args.verify_observation_binding:
+            argv.append("--verify-observation-binding")
         return subprocess.run(argv, timeout=55).returncode
 
 

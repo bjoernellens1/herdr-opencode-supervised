@@ -15,8 +15,8 @@ def read_gpu_activity(
 ) -> dict[tuple[str, int, str], int]:
     """Return busy ns by PCI address, DRM client ID, and engine for attested PIDs.
 
-    An empty result means no usable counters were observed. Procfs access errors
-    propagate so callers can reject incomplete snapshots.
+    An empty result means no usable counters were observed. Skip descriptors
+    closed during sampling and propagate other procfs access errors.
     """
     activity = {}
     for pid in dict.fromkeys(pids):
@@ -25,8 +25,13 @@ def read_gpu_activity(
         for fdinfo in (proc_root / str(pid) / "fdinfo").iterdir():
             if not _UNSIGNED.fullmatch(fdinfo.name):
                 continue
+            try:
+                contents = fdinfo.read_text(encoding="ascii", errors="replace")
+            except FileNotFoundError:
+                fdinfo.parent.stat()  # A disappearing process is a snapshot error.
+                continue
             fields = {}
-            for line in fdinfo.read_text(encoding="ascii", errors="replace").splitlines():
+            for line in contents.splitlines():
                 name, separator, value = line.partition(":")
                 if separator:
                     fields[name] = value.strip()

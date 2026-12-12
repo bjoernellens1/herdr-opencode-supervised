@@ -66,6 +66,21 @@ class GpuActivityTests(unittest.TestCase):
             ("0000:c4:00.0", 20, "gfx"): 0,
         })
 
+    def test_descriptor_closed_after_listing_does_not_hide_remaining_counters(self):
+        self.fdinfo(912, 4, "drm-engine-gfx:\t3 ns")
+        self.fdinfo(912, 5, "drm-engine-compute:\t6 ns")
+        read_text = Path.read_text
+
+        def read_after_fd_close(path, **kwargs):
+            if path.name == "4":
+                path.unlink()
+            return read_text(path, **kwargs)
+
+        with patch.object(Path, "read_text", new=read_after_fd_close):
+            self.assertEqual(read_gpu_activity([912], proc_root=self.proc), {
+                ("0000:c4:00.0", 20, "compute"): 6,
+            })
+
     def test_procfs_access_errors_are_reported(self):
         self.fdinfo(912, 4, "drm-engine-gfx:\t3 ns")
         with self.assertRaises(FileNotFoundError):

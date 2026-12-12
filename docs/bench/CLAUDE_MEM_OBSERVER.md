@@ -154,3 +154,23 @@ The observer returned 503 with a 60-second retry after the first native
 output. More output followed and the stream finished on the same FastFlowLM
 invocation. The handler never acquired the NPU or forwarded an observer
 request. The owned invocation shut down and the original selector was restored.
+
+## Active observer drain before a foreground experiment
+
+Run only with the managed GPU and NPU idle and the public HOS NPU gateway
+reachable. Start the runner directly so it can schedule the official exclusive
+experiment after observing live generation.
+
+```bash
+python3 -B tests/fixtures/private_claude_mem_physical_observer.py --check-live-drain
+```
+
+The private observer gateway starts one owned balanced MiniCPM invocation.
+Once the synthetic observer request streams native output, the runner starts
+`hos experiment --exclusive`. The reservation defers a second observer
+request with 503 while the original continues on the same invocation and
+completes. The reaper releases the drained model before its warm TTL. The
+foreground child checks that it inherited both reservations and model leases
+and that the NPU service is stopped. The runner verifies exactly one successful
+observer gateway receipt and restores the original selector. The fixture uses
+only a synthetic observer request with no access to a Claude-Mem data store.

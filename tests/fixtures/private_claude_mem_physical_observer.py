@@ -150,6 +150,22 @@ def worker_command(args, scratch, lock):
     return command
 
 
+def cleanup_owned_lane(lane):
+    # The private worker and listening socket are already gone on this path.
+    # A slow upstream may not notice the disconnected peer until its next
+    # output. Give it time to drain, then retire only the owned invocation
+    # while the original NPU lease is still held.
+    deadline = time.monotonic() + 12
+    while lane.held:
+        with lane.mutex:
+            if (not lane.active or time.monotonic() >= deadline) and lane.hos.gateway_passthrough("npu") == 0:
+                if lane._release():
+                    return
+        if time.monotonic() >= deadline + 5:
+            raise RuntimeError("could not safely stop the owned NPU; inspect the exact invocation")
+        time.sleep(.1)
+
+
 def qualify(args, scratch, lock):
     gateway = runpy.run_path(str(REPO / "scripts/hos-gateway"))
     npu = runpy.run_path(str(REPO / "docs/bench/npu-qualification.py"))
@@ -221,8 +237,7 @@ def qualify(args, scratch, lock):
             require(hos.lease_status("agent-npu") == "free", "observer agent slot was not released")
             require(lane.reap(), "owned model did not reap through the gateway")
     finally:
-        if lane.held:
-            require(not lane.active and lane.reap(), "owned NPU did not drain; refusing out-of-band shutdown")
+        cleanup_owned_lane(lane)
     require(npu["npu_invocation"](hos)[0] == "inactive" and not hos.port_open("npu"), "owned NPU did not unload")
     npu["require_npu_no_visible_holders"]()
     current = npu["selection_snapshot"](statefile)

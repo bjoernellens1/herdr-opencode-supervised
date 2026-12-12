@@ -1257,6 +1257,12 @@ def read_checkpoint():
 
 def validate_checkpoint(checkpoint):
     fields = "repository revision plan tasks assignments pending_decisions evidence"
+    if isinstance(checkpoint, dict) and "branch" in checkpoint:
+        fields += " branch"
+        branch = checkpoint["branch"]
+        if (not handover_prose(branch, 255) or not branch.startswith("refs/heads/")
+                or subprocess.run(["git", "check-ref-format", branch], capture_output=True, timeout=2).returncode):
+            raise Usage("checkpoint branch must be a full Git refs/heads reference")
     if (not handover_object(checkpoint, fields) or not handover_path(checkpoint["repository"])
             or not handover_match(checkpoint["revision"], HANDOVER_REVISION)):
         raise Usage("checkpoint requires a repository, full commit SHA, plan, tasks, assignments, decisions and evidence")
@@ -1317,6 +1323,19 @@ def cmd_handover_save(args):
     if args.expect_sequence < 0:
         raise Usage("expected sequence must be zero or a positive integer")
     checkpoint = read_checkpoint()
+    branch = checkpoint.get("branch")
+    if branch is not None:
+        if not args.checkout:
+            raise Usage("a branch-bound checkpoint requires --checkout")
+        checkout = cloud_absolute(args.checkout)
+        _, revision = cloud_git(checkout)
+        clean_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        actual = subprocess.run(["git", "-C", str(checkout), "symbolic-ref", "--quiet", "--no-recurse", "HEAD"],
+                                env=clean_env, capture_output=True, text=True, timeout=2)
+        if actual.returncode or actual.stdout.strip() != branch or revision != checkpoint["revision"]:
+            raise Conflict("checkpoint branch and revision must match the approved Git checkout")
+    elif args.checkout:
+        raise Usage("--checkout requires a branch-bound checkpoint")
     with connect(args.project) as db:
         db.execute("BEGIN IMMEDIATE")
         if require_current(db, args.project, args.holder, args.generation) is None:
@@ -2409,6 +2428,7 @@ def main(argv=None):
     s.add_argument("--holder", required=True)
     s.add_argument("--generation", type=int, required=True)
     s.add_argument("--expect-sequence", type=int, required=True, help="last observed checkpoint sequence, or 0")
+    s.add_argument("--checkout", help="exact Git worktree root for a branch-bound checkpoint")
     s = sub.add_parser("handover-read", help="show the checkpoint and bounded report acknowledgement metadata")
     add_checkpoint_scope(s)
     s = sub.add_parser("handover-context", help="also verify local checkpoint evidence")

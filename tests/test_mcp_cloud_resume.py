@@ -40,6 +40,9 @@ class CloudResumeTools(unittest.TestCase):
         git_patch = patch.object(self.mcp, "git_value", side_effect=self.git)
         git_patch.start()
         self.addCleanup(git_patch.stop)
+        branch_patch = patch.object(self.mcp, "git_head_branch", return_value=None)
+        self.branch = branch_patch.start()
+        self.addCleanup(branch_patch.stop)
 
     @staticmethod
     def write(path, value):
@@ -51,6 +54,20 @@ class CloudResumeTools(unittest.TestCase):
 
     def call(self, name, arguments):
         return self.mcp.handle({"id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+
+    def test_branch_bound_checkpoint_refuses_changed_branch_in_resumed_tool(self):
+        self.write(self.receipt_path, self.receipt)
+        branch, alias = "refs/heads/approved", "refs/heads/alias"
+        checkpoint = self.handover["handover"]["checkpoint"]
+        checkpoint["branch"] = branch
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(self.handover))
+        with patch.object(self.mcp, "supervisor", return_value=result):
+            self.branch.side_effect = [alias]
+            self.assertTrue(self.call("hos_handover", {"verify": True})["isError"])
+            self.branch.side_effect = [branch, alias]
+            self.assertTrue(self.call("hos_handover", {"verify": True})["isError"])
+            self.branch.side_effect = [branch, branch]
+            self.assertFalse(self.call("hos_handover", {"verify": True}).get("isError", False))
 
     def test_receipt_is_required_each_time_on_the_same_mcp_instance(self):
         tools = self.mcp.handle({"id": 1, "method": "tools/list"})["tools"]

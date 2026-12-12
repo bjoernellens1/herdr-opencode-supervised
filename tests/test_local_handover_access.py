@@ -79,7 +79,8 @@ class LocalHandoverAccess(unittest.TestCase):
             receipt = {"project": PROJECT, "owner": {"holder": HOLDER, "generation": 2, "state": "active"},
                        "handover": {"project": PROJECT, "checkpoint": checkpoint}, "verification": verified}
             with patch.object(mcp, "native_handover_root", return_value=root) as native, \
-                    patch.object(mcp, "git_value", return_value=REVISION), patch.object(mcp, "require_current") as fence, \
+                    patch.object(mcp, "git_value", return_value=REVISION), patch.object(mcp, "git_head_branch", return_value=None), \
+                    patch.object(mcp, "require_current") as fence, \
                     patch.object(mcp, "supervisor", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(receipt))) as supervisor:
                 self.assertEqual(json.loads(mcp.t_local_handover({"verify": True})), receipt)
                 supervisor.assert_called_once_with("handover-context", "--artifact-root", str(root))
@@ -108,3 +109,27 @@ class LocalHandoverAccess(unittest.TestCase):
                     supervisor.return_value.stdout = json.dumps(bad)
                     with self.subTest(evidence=evidence_id), self.assertRaisesRegex(RuntimeError, "could not be verified"):
                         mcp.t_local_handover({"verify": True})
+
+    def test_named_branch_bound_before_and_after_verified_read(self):
+        mcp = load("hos-mcp")
+        mcp.GEN = 2
+        branch = "refs/heads/approved"
+        alias = "refs/heads/same-head-alias"
+        receipt = {"project": PROJECT, "owner": {"holder": HOLDER, "generation": 2, "state": "active"},
+                   "handover": {"project": PROJECT, "checkpoint": {"revision": REVISION, "branch": branch}},
+                   "verification": {"plan": {"status": "verified"}, "evidence": {}}}
+        with tempfile.TemporaryDirectory() as temp, patch.dict(mcp.os.environ, ENV, clear=True), \
+                patch.object(mcp, "native_handover_root", return_value=Path(temp)), \
+                patch.object(mcp, "require_current"), patch.object(mcp, "supervisor",
+                    return_value=SimpleNamespace(returncode=0, stdout=json.dumps(receipt))), \
+                patch.object(mcp, "git_value", return_value=REVISION), \
+                patch.object(mcp, "git_head_branch") as git:
+            for first in (alias, None):
+                git.side_effect = [first]
+                with self.assertRaisesRegex(RuntimeError, "branch does not match"):
+                    mcp.t_local_handover({"verify": True})
+            git.side_effect = [branch, alias]
+            with self.assertRaisesRegex(RuntimeError, "changed during handover verification"):
+                mcp.t_local_handover({"verify": True})
+            git.side_effect = [branch, branch]
+            self.assertEqual(json.loads(mcp.t_local_handover({"verify": True})), receipt)

@@ -3,6 +3,7 @@
 from contextlib import contextmanager, redirect_stderr
 import importlib.util
 import io
+import json
 from pathlib import Path
 import signal
 import subprocess
@@ -23,6 +24,35 @@ def load(name, file):
 
 RESTART = load("gufo_worker_restart", "gufo-managed-worker-restart.py")
 SHARING = load("gufo_sharing_for_restart", "gufo-managed-q4-sharing.py")
+
+
+class NativePiReply(unittest.TestCase):
+    SESSION = "019bcac0-c0a0-7bee-8101-abcd12345678"
+    FOREIGN = "019bcac0-c0a0-7bee-8101-abcd12345679"
+
+    def event(self, kind, *, session=None, **fields):
+        return json.dumps({"type": kind, "sessionID": session or self.SESSION, **fields}).encode() + b"\n"
+
+    def test_extracts_the_turn_from_driver_events_and_merged_plain_diagnostics(self):
+        log = (b"[pi] runtime diagnostic\n" + self.event("pi_session") + b"provider stderr notice\n"
+               + self.event("text", part={"text": "HOS-"}) + b"\n"
+               + self.event("text", part={"text": "RESTART-KEY"}) + b"worker cleanup notice\n")
+        self.assertEqual(RESTART.native_pi_reply(log, self.SESSION), "HOS-RESTART-KEY")
+        interrupted = self.event("pi_session") + b"Pi worker refused: fixture connection closed\n"
+        self.assertEqual(RESTART.native_pi_reply(interrupted, self.SESSION), "")
+
+    def test_rejects_missing_duplicate_foreign_or_malformed_native_evidence(self):
+        marker = self.event("pi_session")
+        text = self.event("text", part={"text": "HOS-RESTART-KEY"})
+        for log in (
+                b"HOS-RESTART-KEY\n", text, text + marker, marker + marker + text,
+                self.event("pi_session", session=self.FOREIGN) + text,
+                marker + self.event("text", session=self.FOREIGN, part={"text": "HOS-RESTART-KEY"}),
+                marker + self.event("text", part={"text": ["invalid"]}),
+                marker + b'{"type":"text"\n' + text,
+                marker + text.replace(b'"type": "text"', b'"type": "text", "type": "text"')):
+            with self.subTest(log=log), self.assertRaises(RuntimeError):
+                RESTART.native_pi_reply(log, self.SESSION)
 
 
 class PinnedGufoLoss(unittest.TestCase):

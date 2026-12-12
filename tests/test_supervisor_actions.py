@@ -1,10 +1,13 @@
 import hashlib
 import json
 import sqlite3
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 
-from test_supervisor import SupBase
+from test_supervisor import SUP, SupBase
 
 
 class ActionLedger(SupBase):
@@ -190,7 +193,7 @@ class ActionLedger(SupBase):
         return ("report", "--worker", worker, "--text", body, "--id", report,
                 "--spawn", action, "--reference", reference, *self.authority(), "--native-provenance")
 
-    def pi_recovery_fixture(self, *, committed_interrupted=False, newer=False):
+    def pi_recovery_fixture(self, *, committed_interrupted=False, newer=False, same_owner=False):
         core = "a" * 32
         target = f"worktree:{core}:" + "b" * 64
         native = {"session": "01a2658c-8169-7c8e-81fb-091e976b12cf", "job": "c" * 32,
@@ -220,10 +223,14 @@ class ActionLedger(SupBase):
             report("interrupted", interrupted, [192, 24, 42, "e" * 64])
         if newer:
             report("newer", applied("newer", "t3"), [192, 24, 42, "e" * 64])
-        self.assertEqual(self.call("transfer", "--to", successor)["generation"], 2)
-        worker = applied("successor", "t4", successor, 2)
+        if same_owner:
+            successor, generation = self.holder, 1
+        else:
+            generation = self.call("transfer", "--to", successor)["generation"]
+            self.assertEqual(generation, 2)
+        worker = applied("successor", "t4", successor, generation)
         return {
-            "action": "successor", "holder": successor, "generation": "2",
+            "action": "successor", "holder": successor, "generation": str(generation),
             "worker-reference": worker, "prior-action": "interrupted", "reference": interrupted,
             "prior-payload-sha256": self.digest, "source-action": "committed", "job": native["job"],
             "session": native["session"], "evidence": json.dumps(native["evidence"]),
@@ -257,6 +264,55 @@ class ActionLedger(SupBase):
         options, _, _ = self.pi_recovery_fixture(committed_interrupted=True)
         self.call_pi_recovery(options, expect=4)
         self.assertEqual(len(self.call("inbox")), 2)
+
+    def test_same_owner_pi_recovery_fences_reports_only_after_exact_worker_retirement(self):
+        boot = Path("/proc/sys/kernel/random/boot_id")
+        if not boot.is_file():
+            self.skipTest("same-generation worker identity requires Linux procfs")
+        options, _, native = self.pi_recovery_fixture(same_owner=True)
+        namespace = Path("/proc/self/ns/pid").stat()
+        with subprocess.Popen(["sleep", "60"]) as process:
+            try:
+                status = Path("/proc", str(process.pid), "stat").read_text()
+                worker = {"pid": process.pid, "start": status.rsplit(") ", 1)[1].split()[19],
+                          "boot_id": boot.read_text().strip(),
+                          "pid_namespace": [namespace.st_dev, namespace.st_ino]}
+                pin = ("pi-worker-pin", options["prior-action"], *self.authority(),
+                       "--reference", options["reference"], "--worker", json.dumps(worker))
+                self.assertEqual(self.call(*pin), {"worker": worker})
+                self.assertEqual(self.call(*pin), {"worker": worker})
+                self.call_pi_recovery(options, expect=4)
+                options["prior-worker"] = json.dumps(worker)
+                self.call_pi_recovery(options, expect=4)
+            finally:
+                process.kill()
+                process.wait(timeout=5)
+
+        self.call_pi_recovery({**options, "prior-worker": json.dumps({**worker, "start": "0"})}, expect=4)
+        report_id = hashlib.sha256(json.dumps(
+            ["hos-scoped-pi", self.project, options["prior-action"]], separators=(",", ":")).encode()).hexdigest()[:32]
+        report = ("report", "--id", report_id, "--worker", "pi-worker", "--text", "Late Pi report",
+                  "--spawn", options["prior-action"], "--reference", options["reference"],
+                  *self.authority(), "--pi-custody", json.dumps(native))
+
+        def result(command):
+            return subprocess.run(command, env=self.env, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=10).returncode
+
+        arguments = [arg for key, value in options.items() for arg in ("--" + key, value)]
+        prefix = [sys.executable, str(SUP), "--project", self.project]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            recovery = pool.submit(result, [*prefix, "pi-continuation-recovery", *arguments])
+            publication = pool.submit(result, [*prefix, *report])
+            winner = (recovery.result(), publication.result())
+        self.assertIn(winner, ((0, 3), (4, 0)))
+        if winner == (0, 3):
+            self.assertEqual(self.call_pi_recovery(options)["prior_worker"], worker)
+            self.call(*report, expect=3)
+            self.assertEqual(len(self.call("inbox")), 1)
+        else:
+            self.call_pi_recovery(options, expect=4)
+            self.assertEqual(len(self.call("inbox")), 2)
 
     def test_pi_recovery_refuses_superseded_source_even_if_crashed_action_has_no_report(self):
         options, _, _ = self.pi_recovery_fixture(newer=True)

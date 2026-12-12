@@ -190,32 +190,38 @@ def panel_driver(args):
               "--props", json.dumps({"hosManagedWorker": worker}))
         time.sleep(1.3)
         shot("before.png")
-        click(540, 630)
+
+        def send_from_panel(prompt, label, composer_y, send_y):
+            previous_requests = list(gateway.requests)
+            click(540, composer_y)
+            xdo("type", "--", prompt)
+            wait_button(display, 433, send_y + 12)
+            click(433, send_y)
+            time.sleep(.28)
+            shot(f"{label}-pending.png")
+            wait_button(display, 825, 678)
+            click(825, 666)
+            handle = clipboard_handle(display)
+            send = request("approval", invocation=invocation, handle=handle)
+            require(send["text"] == prompt and send["kind"] == "send" and send["worker"] == worker,
+                    "Send approval did not match the text and target selected in the native panel")
+            require(request("action", invocation=invocation, handle=handle)["state"] == "pending"
+                    and gateway.requests == previous_requests, "unapproved UI Prepare caused an inference request")
+            approve(handle)
+            time.sleep(1.2)
+            require(request("action", invocation=invocation, handle=handle)["state"] == "approved"
+                    and gateway.requests == previous_requests, "an approval delivered Send before the separate native click")
+            wait_button(display, 840, 678)
+            shot(f"{label}-approved.png")
+            wait_button(display, 840, 678)
+            click(840, 666)
+            return send, handle
+
         prompt = gateway.prompt
-        xdo("type", "--", prompt)
-        wait_button(display, 433, 677)
-        click(433, 665)
-        time.sleep(.28)
-        shot("send-pending.png")
-        wait_button(display, 825, 678)
-        click(825, 666)
-        send_handle = clipboard_handle(display)
-        send = request("approval", invocation=invocation, handle=send_handle)
-        require(send["text"] == prompt and send["kind"] == "send" and send["worker"] == worker,
-                "Send approval did not match the text and target selected in the native panel")
-        require(request("action", invocation=invocation, handle=send_handle)["state"] == "pending"
-                and not gateway.requests, "unapproved UI Prepare caused an inference request")
-        approve(send_handle)
-        time.sleep(1.2)
-        require(request("action", invocation=invocation, handle=send_handle)["state"] == "approved"
-                and not gateway.requests, "an approval delivered Send before the separate native click")
-        wait_button(display, 840, 678)
-        shot("send-approved.png")
-        wait_button(display, 840, 678)
-        click(840, 666)
+        send, send_handle = send_from_panel(prompt, "send", composer_y=630, send_y=665)
         require(gateway.admitted.wait(10), "native panel delivery did not start production-route inference")
         status = until(lambda: (row if (row := request("status", invocation=invocation))["state"] == "running" else None),
-                       "native OpenCode did not show a running execution")
+                       "the native harness did not show a running execution")
         require(status["execution"] == send["execution"], "Send status switched the approved execution")
         wait_button(display, 502, 650)
         shot("running.png")
@@ -264,8 +270,27 @@ def panel_driver(args):
                     "the approved Send and Stop did not bind the real FastFlowLM stream's native session")
             evidence.update(invocation=invocation, native_session=sessions[0], stop_delivery_ns=stop_delivery_ns,
                             prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(), verified_action_scope=True)
-        (EVIDENCE / "panel-receipts.json").write_text(json.dumps(evidence, indent=2))
-        return send["execution"]
+        receipts = EVIDENCE / "panel-receipts.json"
+        receipts.write_text(json.dumps(evidence, indent=2))
+
+        def continue_from_panel(text):
+            # The delivered Stop receipt adds a row below the composer.
+            continued, handle = send_from_panel(text, "continuation", composer_y=603, send_y=638)
+            require(handle not in (send_handle, stop_handle) and continued["execution"] != send["execution"],
+                    "native continuation reused the stopped execution or its action receipt")
+            until(lambda: request("action", invocation=invocation, handle=handle)["state"] == "applied",
+                  "panel continuation did not leave an applied receipt")
+            until(lambda: (status := request("status", invocation=invocation))["state"] == "finished"
+                  and status["execution"] == continued["execution"], "the panel's continuation did not finish")
+            time.sleep(1.2)
+            shot("continued.png")
+            require(app_alive().get("errors") == [], "private Agent Chat window reported errors during continuation")
+            evidence["actual_native_clicks"].extend(("prepare continuation", "deliver continuation"))
+            evidence.update(continuation=handle, continuation_execution=continued["execution"])
+            receipts.write_text(json.dumps(evidence, indent=2))
+            return continued
+
+        return send["execution"], continue_from_panel
 
     return drive
 
@@ -543,8 +568,11 @@ def interrupted(signum, _frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("hc", "opencode", "herdr-app", "mod", "display-tools", "output-dir"):
+    for name in ("hc", "herdr-app", "mod", "display-tools", "output-dir"):
         parser.add_argument("--" + name, required=True, type=absolute_path)
+    runtimes = parser.add_mutually_exclusive_group(required=True)
+    runtimes.add_argument("--opencode", type=absolute_path)
+    runtimes.add_argument("--pi-package", type=absolute_path, help="run the pinned Pi package with scripted inference")
     parser.add_argument("--vulkan-icd", type=absolute_path,
                         default=Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"))
     live = parser.add_mutually_exclusive_group()
@@ -552,6 +580,11 @@ def main():
     live.add_argument("--live-npu", action="store_true", help="use FastFlowLM light under hos experiment --exclusive")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.pi_package and (args.live_q4 or args.live_npu):
+        parser.error("--pi-package requires the scripted inference route")
+    runtime = args.pi_package or args.opencode
+    runtime_arg = "--pi-package" if args.pi_package else "--opencode"
+    runtime_mount = "/pi-package" if args.pi_package else "/opencode"
     os.umask(0o077)
     if args.outside_netns:
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
@@ -562,7 +595,7 @@ def main():
             require(relay.is_socket(), "live fixture requires the private host model relay")
             result = probe(args.hc, args.opencode, drive=panel_driver(args), backend=backend, unix_upstream=relay)
         else:
-            result = probe(args.hc, args.opencode, drive=panel_driver(args))
+            result = probe(args.hc, args.opencode, drive=panel_driver(args), pi_package=args.pi_package)
         (EVIDENCE / "verification.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result, indent=2))
         return 0
@@ -580,7 +613,7 @@ def main():
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--ro-bind-try", "/etc/fonts", "/etc/fonts",
             "--ro-bind", str(SCRIPTS.parent), "/hos", "--ro-bind", str(args.hc.resolve(strict=True)), "/hc",
-            "--ro-bind", str(args.opencode.resolve(strict=True)), "/opencode",
+            "--ro-bind", str(runtime.resolve(strict=True)), runtime_mount,
             "--ro-bind", str(args.herdr_app.resolve(strict=True)), "/herdr-app",
             "--ro-bind", str(args.mod.resolve(strict=True)), "/upstream-agent-chat",
             "--ro-bind", str(args.display_tools.resolve(strict=True)), "/display-tools",
@@ -588,7 +621,7 @@ def main():
             "--bind", str(args.output_dir.resolve()), str(EVIDENCE),
             "--setenv", "LANG", "C.UTF-8", "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(ROOT),
             "--", "/usr/bin/python3", "-B", f"/hos/tests/fixtures/{Path(__file__).name}",
-            "--hc", "/hc", "--opencode", "/opencode", "--herdr-app", "/herdr-app", "--mod", "/upstream-agent-chat",
+            "--hc", "/hc", runtime_arg, runtime_mount, "--herdr-app", "/herdr-app", "--mod", "/upstream-agent-chat",
             "--display-tools", "/display-tools", "--vulkan-icd", "/software-icd.json", "--output-dir", str(EVIDENCE),
             "--outside-netns", os.readlink("/proc/self/ns/net")]
     if args.live_q4 or args.live_npu:

@@ -41,6 +41,35 @@ def no_hip_holder():
             "unable to verify an idle HIP device")
 
 
+def container_exists(reference):
+    status = sp.run(["/usr/bin/podman", "container", "exists", reference],
+                    capture_output=True, timeout=5).returncode
+    require(status in (0, 1), "cannot verify the private Gufo container state")
+    return status == 0
+
+
+def reap_launcher(process):
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=10)
+    except sp.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+def file_pin(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+        def metadata():
+            info = os.fstat(stream.fileno())
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+        before = metadata()
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        require(metadata() == before, "private executable changed while hashing")
+    return before, digest
+
+
 def wait_ready(probe, verify, stopped, timeout):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline and not stopped.is_set():
@@ -85,14 +114,15 @@ class Host:
         self.model_identity = runpy.run_path(str(BENCH / "gufo-ssd-restart.py"))["model_identity"]
         self.q8_weights = self.model_identity(self.gpu)
         self.gpu_props = runpy.run_path(str(BENCH / "gufo-prefix-budget.py"))["verify_props"]
-        pin = output("/usr/bin/podman", "image", "inspect", "--format",
-                     '{{.Digest}} {{index .Labels "org.gufo.engine.revision"}}', GPU_IMAGE)
-        require(pin == f"{GPU_IMAGE.split('@')[1]} {GPU_ENGINE}", "local Gufo image identity changed")
+        image, digest, engine = output("/usr/bin/podman", "image", "inspect", "--format",
+                                      '{{.Id}} {{.Digest}} {{index .Labels "org.gufo.engine.revision"}}', GPU_IMAGE).split()
+        self.gpu_image_id = image.removeprefix("sha256:")
+        require(re.fullmatch(r"[a-f0-9]{64}", self.gpu_image_id)
+                and (digest, engine) == (GPU_IMAGE.split("@")[1], GPU_ENGINE), "local Gufo image identity changed")
         self.flm = flm.resolve(strict=True)
         require(self.flm == Path.home() / ".local/lib/fastflowlm-1.0.15/flm"
                 and self.flm.is_file() and os.access(self.flm, os.X_OK), "use the pinned private FastFlowLM 1.0.15 binary")
-        with self.flm.open("rb") as stream:
-            self.flm_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        self.flm_metadata, self.flm_sha = file_pin(self.flm)
         self.check_cold()
         self.gufo_launch = runpy.run_path(str(BENCH / "gufo-stall-replay.py"))["stage_launcher"]
         self.minimum = self.hos["mem_available_gib"]()
@@ -131,14 +161,41 @@ class Host:
             self.hos["require_exclusive_experiment_fds"]("Native scoped chain cleanup")
             self.check_cold()
 
-    def gpu_inspect(self, name, cid_path, tag):
-        cid = cid_path.read_text().strip()
-        require(re.fullmatch(r"[a-f0-9]{64}", cid), "private Gufo CID receipt is malformed")
-        row, = json.loads(output("/usr/bin/podman", "container", "inspect", cid))
-        require(row.get("Id") == cid and row.get("Name") == name
+    def gpu_inspect(self, reference, name, tag):
+        require(reference == name or re.fullmatch(r"[a-f0-9]{64}", reference), "private Gufo CID receipt is malformed")
+        row, = json.loads(output("/usr/bin/podman", "container", "inspect", reference))
+        cid = row.get("Id", "")
+        require(re.fullmatch(r"[a-f0-9]{64}", cid) and reference in (cid, name) and row.get("Name") == name
+                and row.get("Image", "").removeprefix("sha256:") == self.gpu_image_id
                 and (row.get("Config", {}).get("Labels") or {}).get("io.hos.native-chain") == tag,
                 "the Gufo CID no longer matches the private launch")
         return cid, row["State"]
+
+    def cleanup_gpu(self, process, name, cid_file, tag):
+        cid = None
+        joined = False
+        try:
+            reference = None
+            with suppress(FileNotFoundError, UnicodeError):
+                reference = cid_file.read_text().strip()
+            if not reference or not re.fullmatch(r"[a-f0-9]{64}", reference):
+                # Do not resolve the name while the exact launcher can still
+                # create or publish the container.
+                reap_launcher(process)
+                joined = True
+                reference = name
+            if container_exists(reference):
+                cid, state = self.gpu_inspect(reference, name, tag)
+                if state.get("Running") is True:
+                    output("/usr/bin/podman", "stop", "-t", "8", cid, timeout=14)
+        finally:
+            if not joined:
+                reap_launcher(process)
+        if cid is not None and container_exists(cid):
+            _, stopped = self.gpu_inspect(cid, name, tag)
+            require(stopped.get("Running") is False, "private Gufo is still running after stop")
+            output("/usr/bin/podman", "rm", cid, timeout=8)
+        require(not container_exists(name), "private Gufo container survived cleanup")
 
     @contextmanager
     def gpu_process(self):
@@ -152,8 +209,7 @@ class Host:
                 "HOS_GPU_CACHE_RAM_GIB", "HOS_GPU_CACHE_DISK_GIB", "HOS_GPU_VISION", "HOS_GPU_STALL_TIMEOUT_MS",
                 "HOS_GPU_FOOTPRINT_GIB", "HOS_MEM_FLOOR_GIB")
         profile.write_text("".join(f"{key}={shlex.quote(self.gpu[key])}\n" for key in keys if key in self.gpu))
-        require(sp.run(["/usr/bin/podman", "container", "exists", name], capture_output=True,
-                       timeout=5).returncode == 1, "private Gufo container name is not free")
+        require(not container_exists(name), "private Gufo container name is not free")
         launch = self.root / "gpu-launch"
         launcher = self.gufo_launch((SCRIPTS / "gpu-server").read_text(), name)
         anchor = f"--name {name} --pull=never"
@@ -174,7 +230,9 @@ class Host:
 
                 def identify():
                     alive()
-                    cid, state = self.gpu_inspect(name, cid_file, nonce)
+                    reference = cid_file.read_text().strip()
+                    require(re.fullmatch(r"[a-f0-9]{64}", reference), "private Gufo CID receipt is malformed")
+                    cid, state = self.gpu_inspect(reference, name, nonce)
                     pid = state.get("Pid")
                     require(state.get("Running") is True and type(pid) is int and pid > 1,
                             "private Gufo container is not running")
@@ -203,28 +261,7 @@ class Host:
 
                 yield identity, verify
             finally:
-                try:
-                    if cid_file.exists():
-                        cid = cid_file.read_text().strip()
-                        require(re.fullmatch(r"[a-f0-9]{64}", cid), "invalid private Gufo CID during cleanup")
-                        found = sp.run(["/usr/bin/podman", "container", "exists", cid],
-                                       capture_output=True, timeout=5).returncode
-                        if found == 0:
-                            cid, state = self.gpu_inspect(name, cid_file, nonce)
-                            if state.get("Running") is True:
-                                output("/usr/bin/podman", "stop", "-t", "8", cid, timeout=14)
-                        else:
-                            require(found == 1, "cannot verify the owned Gufo container state")
-                finally:
-                    if process.poll() is None:
-                        process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except sp.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-                require(sp.run(["/usr/bin/podman", "container", "exists", name],
-                               capture_output=True, timeout=5).returncode == 1, "private Gufo container survived cleanup")
+                self.cleanup_gpu(process, name, cid_file, nonce)
 
     @contextmanager
     def npu_process(self):
@@ -258,6 +295,8 @@ class Host:
                     "flm_sha256": self.flm_sha}
 
         require(unit_row().get("ActiveState") in {"inactive", "none"}, "private NPU unit name is not free")
+        require(file_pin(self.flm) == (self.flm_metadata, self.flm_sha),
+                "FastFlowLM executable changed before the transient launch")
         owned = None
         try:
             output("/usr/bin/systemd-run", "--user", "--collect", "--unit", unit, "--description", token,

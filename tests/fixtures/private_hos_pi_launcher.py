@@ -26,6 +26,7 @@ import uuid
 HOS = "/candidate/lib/hos"
 GATEWAY = "/candidate/lib/hos-gateway"
 SUPERVISOR = "/candidate/lib/hos-supervisor"
+REAL_SUPERVISOR = "/fixture/hos-supervisor"
 MCP = "/candidate/lib/hos-mcp"
 HC = "/fixture/hc"
 SELF = "/fixture/private_hos_pi_launcher.py"
@@ -315,7 +316,7 @@ def scoped_trial(hos, host, repo, checkout):
     cloud_env = dict(env, HOS_SUPERVISOR_ID=cloud, HOS_SUPERVISOR_GEN="1")
 
     def controller(*args, check=True):
-        result = run(SUPERVISOR, "--project", project, *args, check=check, env=env)
+        result = run(sys.executable, "-B", SUPERVISOR, "--project", project, *args, check=check, env=env)
         return json.loads(result.stdout) if check else result
 
     def arguments(action, name, task, **options):
@@ -366,7 +367,11 @@ def scoped_trial(hos, host, repo, checkout):
     finished(first)
     require(spawn(seed, cloud_env) == first, "A replay changed the initial dispatch")
     first_report, = controller("inbox")
-    receipt = json.loads(hos.managed_pi_receipt(project, seed["action_id"]).read_text())
+    receipt = controller("pi-custody", seed["action_id"])
+    fault = Path.home() / ".lost-pi-report-reply.json"
+    replies = [json.loads(line) for line in fault.read_text().splitlines()]
+    require(replies == [{"id": first_report["id"], "duplicate": False}, {"id": first_report["id"], "duplicate": True}],
+            "The committed report reply was not lost and retried idempotently")
     sid = receipt["session"]
     session_dir = hos.ASSIGNMENTS / ".pi" / receipt["job"] / "sessions"
     transcript, = session_dir.iterdir()
@@ -400,7 +405,7 @@ def scoped_trial(hos, host, repo, checkout):
     require(row["parent"] == parent["address"] and spawn(follow, local_env) == resumed,
             "The NPU supervisor's approved dispatch did not retain the exact native parent and replay receipt")
     reports = controller("inbox")
-    second = json.loads(hos.managed_pi_receipt(project, follow["action_id"]).read_text())
+    second = controller("pi-custody", follow["action_id"])
     require(len(reports) == 2 and reports[-1]["generation"] == 2 and ANSWER in reports[-1]["body"]
             and second["session"] == sid and second["job"] == receipt["job"] and list(session_dir.iterdir()) == [transcript]
             and transcript.read_bytes().startswith(original) and transcript.stat().st_size > len(original),
@@ -426,7 +431,8 @@ def scoped_trial(hos, host, repo, checkout):
             and not hos.shared_registry() and not run("git", "status", "--porcelain", cwd=checkout).stdout,
             "A superseded action reached Gufo, left a lease or published a report")
     return {"scoped_pi": True, "cloud_to_npu_supervisor": True, "legacy_and_stale_approval_refused": True,
-            "durable_reports": 2, "same_native_session": True, "provider_requests": 2, "stale_gateway_generation_fenced": True}
+            "durable_reports": 2, "same_native_session": True, "provider_requests": 2,
+            "stale_gateway_generation_fenced": True, "lost_committed_reply_recovered": True}
 
 
 def probe(outside_netns, shared, scoped=False):
@@ -556,6 +562,25 @@ def probe(outside_netns, shared, scoped=False):
 
 
 def main():
+    if sys.argv[0] == SUPERVISOR:
+        args = sys.argv[1:]
+        command = [REAL_SUPERVISOR, *args]
+        if args[2:3] == ["report"] and "--pi-custody" in args and args[args.index("--spawn") + 1] == "pi-seed":
+            result = subprocess.run(command, capture_output=True, timeout=10)
+            if result.returncode == 0:
+                marker = Path.home() / ".lost-pi-report-reply.json"
+                try:
+                    with marker.open("xb") as stream:
+                        stream.write(result.stdout)
+                except FileExistsError:
+                    with marker.open("ab") as stream:
+                        stream.write(result.stdout)
+                else:
+                    return 79  # SQLite committed, but the worker never receives the reply.
+            sys.stdout.buffer.write(result.stdout)
+            sys.stderr.buffer.write(result.stderr)
+            return result.returncode
+        os.execv(REAL_SUPERVISOR, command)
     if sys.argv[1:2] == ["--unit-shim"]:
         return unit_shim(sys.argv[2:])
     if sys.argv[1:2] == ["--podman-shim"]:
@@ -583,6 +608,9 @@ def main():
              "/candidate/lib/hos-numbered-read.mjs": repo / "pi-extensions/hos-numbered-read.mjs",
              "/candidate/lib/context/managed-chat-opencode.json": repo / "config/opencode.json",
              "/package": args.pi_prefix.resolve(strict=True)}
+    if args.scoped:
+        files[REAL_SUPERVISOR] = files[SUPERVISOR]
+        files[SUPERVISOR] = self
     command = [bwrap, "--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session",
                "--clearenv", "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local", "--symlink", "usr/bin", "/bin",
                "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",

@@ -131,7 +131,9 @@ for an NPU supervisor. One separately approved continuation keeps the
 same native Pi session and appends to the original transcript. The fixture
 checks durable reports for both generations, replay without a duplicate
 dispatch, and rejection of an old approval, a stale owner, and a
-superseded continuation source. It exercises no accelerator.
+superseded continuation source. It also drops the first reply immediately
+after a real SQLite commit, then verifies an idempotent report retry and
+resumes the committed native session. It exercises no accelerator.
 
 To expose the opt-in scoped candidate, the operator supplies a canonical
 absolute `HOS_MCP_PI_PACKAGE` for the managed cloud MCP process or the
@@ -158,4 +160,6 @@ approved checkout. For a continuation, approve a fresh spawn action and
 terminal name and replace both nulls with the previous completed action
 and exact native session UUID from its report. Use the same checkout,
 role, package, and file scope. The current action remains subject to
-normal approval, generation fencing and gateway admission.
+normal approval, generation fencing and gateway admission. The controller
+commits the report and its native transcript evidence in one transaction
+and verifies that pair before a continuation can use it.

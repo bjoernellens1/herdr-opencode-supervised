@@ -2812,10 +2812,6 @@ def managed_pi_action_id(project, action_id):
     return hashlib.sha256(json.dumps(["hos-scoped-pi", project, action_id], separators=(",", ":")).encode()).hexdigest()[:32]
 
 
-def managed_pi_receipt(project, action_id):
-    return ASSIGNMENTS / ".pi-scoped" / (managed_pi_action_id(project, action_id) + ".json")
-
-
 def managed_pi_authority(request):
     state = Path(os.environ.get("HOS_SUPERVISOR_STATE_DIR") or HOME / ".local/state/hos/supervisor")
     database = (state / "supervisor.db").resolve(strict=True)
@@ -2872,20 +2868,11 @@ def prepare_managed_pi(args, root, request):
     if source is None:
         return prepare_pi_job(root, args.role, job, options), None
     driver = pi_driver()
-    path = managed_pi_receipt(project, source)
-    driver.private(path.parent, True, mode=0o700)
-    driver.private(path, False, mode=0o600)
-    if path.stat().st_size > 8192:
-        raise RuntimeError("Scoped Pi completion receipt is too large")
-    prior = managed_object(path.read_text())
-    action = managed_controller(request, "action-status", source)
+    prior = managed_controller(request, "pi-custody", source)
     target = f"worktree:{request['core']}:{hashlib.sha256(os.fsencode(root)).hexdigest()}"
-    if (prior.keys() != {"project", "action_id", "reference", "session", "evidence", "job"}
-            or prior["project"] != project or prior["action_id"] != source or prior["session"] != resume
-            or action.get("project") != project or action.get("id") != source or action.get("kind") != "spawn"
-            or action.get("state") != "applied" or action.get("target") != target
-            or action.get("reference") != prior["reference"]
-            or type(action.get("generation")) is not int or not 1 <= action["generation"] <= request["generation"]):
+    if (prior.get("project") != project or prior.get("action_id") != source or prior.get("session") != resume
+            or prior.get("target") != target or prior.get("report_id") != managed_pi_action_id(project, source)
+            or type(prior.get("generation")) is not int or not 1 <= prior["generation"] <= request["generation"]):
         raise RuntimeError("Scoped Pi continuation does not match the approved source action and native session")
     spec = prepare_pi_job(root, args.role, prior["job"], options)
     if managed_pi_evidence(driver, spec) != (resume, prior["evidence"]):
@@ -2901,17 +2888,24 @@ def publish_managed_pi(request, spec, text):
     report_id = managed_pi_action_id(project, action_id)
     header = f"Pi action {action_id}, native session {session}.\n"
     body = header + text.encode()[:4000 - len(header.encode())].decode(errors="ignore")
-    receipt = {"project": project, "action_id": action_id, "reference": reference, "session": session,
-               "evidence": evidence, "job": spec.state_dir.name}
-    path = managed_pi_receipt(project, action_id)
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    driver.private(path.parent, True, mode=0o700)
-    result = managed_controller(request, "report", "--worker", request["name"], "--text=" + body,
-                                "--id", report_id, "--spawn", action_id, "--reference", reference,
-                                "--holder", request["holder"], "--generation", str(request["generation"]))
-    if result.get("id") != report_id:
-        raise RuntimeError("Scoped Pi action report was not committed")
-    driver.write_json(path, receipt)
+    native = {"session": session, "evidence": evidence, "job": spec.state_dir.name}
+    encoded = json.dumps(native, sort_keys=True, separators=(",", ":"))
+    command = ("report", "--worker", request["name"], "--text=" + body, "--id", report_id,
+               "--spawn", action_id, "--reference", reference, "--holder", request["holder"],
+               "--generation", str(request["generation"]), "--pi-custody", encoded)
+    try:
+        managed_controller(request, *command)
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError):
+        # A committed report can outlive a lost controller reply or a subsequent generation change.
+        with contextlib.suppress(OSError, RuntimeError, ValueError, sp.SubprocessError):
+            managed_controller(request, *command)
+    stored = managed_controller(request, "pi-custody", action_id)
+    expected = dict(native, project=project, action_id=action_id, report_id=report_id, reference=reference,
+                    target=f"worktree:{request['core']}:{hashlib.sha256(os.fsencode(spec.worktree)).hexdigest()}",
+                    worker=request["name"], generation=request["generation"],
+                    report_sha256=hashlib.sha256(body.encode()).hexdigest())
+    if any(stored.get(key) != value for key, value in expected.items()):
+        raise RuntimeError("Scoped Pi action report and native custody do not match")
 
 
 def managed_gpu_status():

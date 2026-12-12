@@ -134,7 +134,7 @@ class LinkedQuota:
         return signals[1]
 
 
-def provider_free_check(trial):
+def provider_free_check(trial, *, worker=None):
     script = runpy.run_path("/hos/tests/test_codex_account_binding.py")
     scope = (script["USER"], script["WORKSPACE"])
     SCOPE_FILE.write_text(json.dumps(dict(zip(("userId", "workspaceAccountId"), scope))))
@@ -160,7 +160,8 @@ def provider_free_check(trial):
             quota.attest()
             trial.controller("init", "--holder", CLOUD)
             trial.save(CLOUD, 1, 0)
-            claimed, _, sequence = trial.claim_handback("00000000-0000-4000-8000-000000000001", None, quota=quota)
+            claimed, _, sequence = trial.claim_handback(
+                "00000000-0000-4000-8000-000000000001", None, quota=quota, worker=worker)
             require(tuple(claimed["owner"][key] for key in ("holder", "generation", "state", "pending_holder"))
                     == (CLOUD, 3, "active", None) and sequence == 2,
                     "private scripted recovery did not return authority to the selected owner")

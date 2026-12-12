@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import tempfile
 
 from private_codex_attested_resume import CLOUD, PROJECT, REPORT, ROOT, SCRIPTS, TASK, Trial, require, system_hooks
 from private_codex_linked_quota import ACCOUNT_DIR, SCOPE_FILE, LinkedQuota, native_socket, provider_free_check
+from private_codex_native_worker import RELAY, run_with_gufo, worker_report
 
 HERE = Path(__file__).resolve().parent
 PROFILE = "hos-authenticated-fixture"
@@ -82,6 +84,9 @@ trust_level = "trusted"
 "/scratch/supervisor" = "deny"
 "/scratch/operator-tmp" = "deny"
 "{ACCOUNT_DIR}" = "deny"
+"/hc" = "deny"
+"/opencode" = "deny"
+"{RELAY}" = "deny"
 "/hos" = "deny"
 
 [permissions.{PROFILE}.network]
@@ -108,12 +113,13 @@ def verify_permissions(trial):
                   'test -r PLAN.md && test ! -w PLAN.md && test ! -r "$CODEX_HOME/credential-canary" '
                   '&& test ! -r "$CODEX_HOME/auth.json" && test ! -r /scratch/supervisor/ledger-canary '
                   '&& test ! -r /scratch/quota-account/scope-canary '
+                  '&& test ! -x /hc && test ! -x /opencode && test ! -S /live-gufo.sock '
                   '&& test ! -r /hos/scripts/hos-supervisor && netns="$(readlink /proc/self/ns/net)" '
                   '&& test -n "$netns" && test "$netns" != "$1"',
                   "hos-sandbox", namespace)
 
 
-def authenticated_trial(trial, model, config, *, quota=None):
+def authenticated_trial(trial, model, config, *, quota=None, worker=None, worker_record=None):
     original_profile = config.read_bytes()
     hook = Path("/etc/codex/hooks.json")
     original_hook = hook.read_bytes()
@@ -141,11 +147,12 @@ def authenticated_trial(trial, model, config, *, quota=None):
     require(trial.enroll() == dict(enrollment, session=session, path_bound=True),
             "startup hook did not durably bind the real native thread")
 
-    approved = trial.handback(session, None, quota=quota)
+    approved = trial.handback(session, None, quota=quota, worker=worker)
     require(approved["session"] == session and approved["enrollment"] == enrollment["id"],
             "handback did not nominate the exact enrolled native session")
     pending, = trial.controller("inbox", "--unacked")
-    require(pending["id"] == REPORT and pending["generation"] == 2, "wrong durable fixture report before resume")
+    report_id = worker_record["report_id"] if worker is not None else REPORT
+    require(pending["id"] == report_id and pending["generation"] == 2, "wrong durable fixture report before resume")
     prompt = ("Use only the three HOS tools. Call hos_handover with verify=true and then "
               "hos_inbox with unacked=true. Verify this checkpoint and acknowledge the exact "
               "pending report using hos_ack once. Reply with the acknowledgment. Use no other tools.")
@@ -166,7 +173,7 @@ def authenticated_trial(trial, model, config, *, quota=None):
     require(tools == [("hos", tool, "completed") for tool in ("hos_handover", "hos_inbox", "hos_ack")],
             "authenticated resume did not complete the exact HOS tool sequence")
     report, = trial.controller("inbox")
-    require((report["id"], report["acked_by"], report["acked_generation"]) == (REPORT, CLOUD, 3)
+    require((report["id"], report["acked_by"], report["acked_generation"]) == (report_id, CLOUD, 3)
             and trial.controller("inbox", "--unacked") == [], "authenticated resume did not durably acknowledge the exact report")
     require(trial.controller("handover-read")["handover"]["checkpoint"] == trial.checkpoint,
             "authenticated resume changed the approved checkpoint")
@@ -182,6 +189,9 @@ def authenticated_trial(trial, model, config, *, quota=None):
                 "private credential mount changed during approved resume")
         result.update(quota_and_local_takeover="synthetic exhaustion and local activation",
                       authenticated_same_account_linked_recovery=True)
+    if worker is not None:
+        require(report["body"] == worker_record["body"], "acknowledgment changed the native worker receipt")
+        result["local_worker"] = worker_record["evidence"]
     return result
 
 
@@ -202,17 +212,31 @@ def inner(args):
         require(trial.version == "codex-cli 0.177.3", "linked account watcher requires Codex 0.177.3")
     config = configure(trial, args.model)
     verify_permissions(trial)
+    worker_record = {}
+
+    def produce_worker_report(active_trial, activation):
+        pending, evidence = worker_report(active_trial, activation, live=not args.check_only)
+        worker_record.update(report_id=pending["id"], body=pending["body"], evidence=evidence)
+        return pending["id"]
+
+    worker = produce_worker_report if args.with_local_worker else None
     if args.check_only:
         result = {"sandbox_permissions_verified": True, "provider_run": False}
         if args.with_account_watcher:
             require(not (trial.home / "auth.json").exists(), "provider-free check received a credential file")
-            result.update(provider_free_check(trial))
+            result.update(provider_free_check(trial, worker=worker))
+        if worker is not None:
+            pending, = trial.controller("inbox", "--unacked")
+            require(pending["id"] == worker_record["report_id"] and pending["body"] == worker_record["body"]
+                    and pending["generation"] == 2, "generation-3 claim changed the pending native worker report")
+            result["local_worker"] = worker_record["evidence"]
         print(json.dumps(result))
         return 0
     require(Path(os.environ["CODEX_HOME"], "auth.json").is_file(), "private read-only credential mount is missing")
     if args.with_account_watcher:
         with native_socket(trial) as path:
-            result = authenticated_trial(trial, args.model, config, quota=LinkedQuota(path))
+            result = authenticated_trial(trial, args.model, config, quota=LinkedQuota(path),
+                                         worker=worker, worker_record=worker_record)
     else:
         result = authenticated_trial(trial, args.model, config)
     print(json.dumps(result, indent=2))
@@ -231,6 +255,12 @@ def outer(args):
         raise RuntimeError("--expected-scope-file applies only to the live linked watcher")
     if args.check_only and args.auth_file:
         raise RuntimeError("--check-only accepts no credential file")
+    if args.with_local_worker:
+        require(args.with_account_watcher and all(path is not None and path.is_absolute()
+                    for path in (args.hc, args.opencode)),
+                "native worker mode requires linked watcher and absolute --hc and --opencode executables")
+    elif args.hc or args.opencode:
+        raise RuntimeError("--hc and --opencode apply only to --with-local-worker")
     executable = args.codex.resolve(strict=True)
     tool_host = executable.with_name("codex-code-mode-host")
     if not tool_host.is_file():
@@ -253,10 +283,20 @@ def outer(args):
                 "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/scratch/fixture-home",
                 "--setenv", "CODEX_HOME", "/scratch/fixture-home/.codex", "--chdir", str(ROOT)]
         for name in (Path(__file__).name, "private_codex_linked_quota.py", "private_codex_attested_resume.py",
+                     "private_codex_native_worker.py",
                      "private_cloud_session_lifecycle.py", "private_claude_handover.py"):
             argv.extend(("--ro-bind", str(HERE / name), "/hos/tests/fixtures/" + name))
+        if args.with_local_worker:
+            argv.extend(("--ro-bind", str(args.hc.resolve(strict=True)), "/hc",
+                         "--ro-bind", str(args.opencode.resolve(strict=True)), "/opencode",
+                         "--ro-bind", str(HERE), "/hos/worker-fixtures"))
         if args.check_only:
             argv.append("--unshare-net")
+            if args.with_local_worker:
+                marker = private / "unconnected-relay.sock"
+                with socket.socket(socket.AF_UNIX) as probe:
+                    probe.bind(str(marker))
+                argv.extend(("--ro-bind", str(marker), str(RELAY)))
             if args.with_account_watcher:
                 argv.extend(("--ro-bind", str(HERE.parent / "test_codex_account_binding.py"),
                              "/hos/tests/test_codex_account_binding.py"))
@@ -287,6 +327,10 @@ def outer(args):
             argv.append("--check-only")
         if args.with_account_watcher:
             argv.append("--with-account-watcher")
+        if args.with_local_worker:
+            argv.append("--with-local-worker")
+            if not args.check_only:
+                return run_with_gufo(argv, 350)
         return subprocess.run(argv, timeout=270 if args.with_account_watcher else 220).returncode
 
 
@@ -302,6 +346,9 @@ def main():
                         help="require one scoped quota watcher recovery before authenticated native resume")
     parser.add_argument("--expected-scope-file", type=Path,
                         help="owner-only JSON file declaring expected userId and workspaceAccountId")
+    parser.add_argument("--with-local-worker", action="store_true", help="use a native OpenCode worker for the report")
+    parser.add_argument("--hc", type=Path)
+    parser.add_argument("--opencode", type=Path)
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9._-]{1,80}", args.model):

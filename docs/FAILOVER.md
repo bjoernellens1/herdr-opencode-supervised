@@ -688,9 +688,33 @@ python3 -B tests/fixtures/private_codex_authenticated_handback.py \
   --model gpt-6.2-sol
 ```
 
-Exhaustion, local takeover and the report were synthetic. Natural provider
-transitions, automatic resume and a combined handback with an installed
-live GPU worker remain open.
+Exhaustion, local takeover and the first fixture's report were synthetic.
+
+A second private run combined the same authenticated handback with a real
+worker report. The approved `hos_spawn` created one native Herdr/OpenCode
+2.5.1 worker. Its exact transcript matched one Gufo Q4/MTP request at 128K
+and one slot. The report committed under generation 2 in the same private
+ledger used for the authenticated watcher and generation-3 claim. The
+resumed Codex thread acknowledged that report, and its body was preserved.
+The worker's sandbox used a private loopback gateway that relayed the approved
+request. The selected
+login bytes were preserved, available memory stayed above 75.47 GiB, and the
+GPU slot, queue and experiment leases released. The redacted receipt
+SHA-256 was `51e6fa067b745b05d9c734f7f7c5d997e8b6a510dabd676d68813a2f8ea781d5`.
+
+```bash
+hos experiment --exclusive -- python3 -B tests/fixtures/private_codex_authenticated_handback.py \
+  --codex /absolute/path/to/codex --with-account-watcher --with-local-worker --approve-ack \
+  --hc /absolute/path/to/hc --opencode /absolute/path/to/opencode \
+  --auth-file /absolute/path/to/selected/auth.json \
+  --expected-scope-file /absolute/path/to/expected-scope.json \
+  --model gpt-6.2-sol
+```
+
+The worker finished before the claim. This run used synthetic exhaustion
+and local activation plus a private gateway. Natural provider transitions,
+automatic resume and authenticated continuation with a still-running
+worker through the installed shared gateway remain open.
 
 Run the matching test with a worker still active in a separate linked worktree.
 

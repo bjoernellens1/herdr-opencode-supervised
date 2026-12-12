@@ -176,6 +176,22 @@ resumed the original assignment after switching the private policy to
 OpenCode. The replay verified exact lease release and teardown. Real
 standalone Q4 inference is covered by the hardware checks above.
 
+### Headless cancellation and session recovery
+
+```bash
+python3 -B tests/fixtures/private_hos_pi_launcher.py --operator-default --cancel-recovery \
+  --pi-prefix /absolute/path/to/pi-installation --hc /absolute/path/to/hc
+```
+
+The private CPU fixture runs one assignment with the eligible standalone
+default. After a successful seed, `hos steer` starts a held turn. The exact
+provider stream emits a partial response, then closes before its terminal
+frame when `hos cancel` retires the native Pi terminal. An unrelated private
+terminal stays live, and the scripted service and GPU, agent, and worktree
+leases release. One subsequent `hos steer` returns the exact key from a new
+terminal using the original assignment, checkout, Pi UUID, and transcript.
+The provider receives exactly three requests.
+
 ## Managed launcher check
 
 ```bash

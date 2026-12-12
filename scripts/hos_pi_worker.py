@@ -1,0 +1,751 @@
+"""Opt-in native Pi adapter for an already-owned HOS GPU worker."""
+
+import argparse
+from contextlib import ExitStack, contextmanager, closing
+from dataclasses import dataclass
+from enum import Enum
+import fcntl
+from fnmatch import fnmatchcase
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import socketserver
+import stat
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import uuid
+
+
+VERSION = "1.10.0"
+PACKAGE = "@earendil-works/pi-coding-agent"
+INTEGRITY = "sha512-9300XHCA+1ZeRH8QeDhA2JVKhDhRAtyUZ5/goIzDMy0dfmNH+K4/wtLZczrSy10KyULW3c2a6E8XLmHqr6rArg=="
+NODE = "/usr/bin/node"
+SCRIPTS = Path(__file__).resolve().parent
+MODEL = "hos-qwen4"
+BRIDGE_PORT = 18377
+MAX_JSON = 8 * 1024 * 1024
+BASE_TOOLS = ("read", "grep", "find", "ls", "bash")
+ROLES = {"implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor"}
+WRITE_ROLES = {"implementer", "tester", "documenter", "light-editor"}
+PRIVATE_ENTRIES = {".git", ".pi"}
+SESSION_BOOT = """
+import {SessionManager} from 'file:///package/node_modules/@earendil-works/pi-coding-agent/dist/index.js';
+console.log(SessionManager.create('/work', '/session').getSessionId());
+"""
+RELAY_ENTRY = r'''set -eu
+umask 077
+/usr/bin/socat "TCP4-LISTEN:$1,bind=127.0.0.1,reuseaddr,fork,max-children=2" UNIX-CONNECT:/model.sock &
+relay=$!
+/usr/bin/python3 - "$1" "$relay" <<'WAIT'
+import os, socket, sys, time
+port, relay = map(int, sys.argv[1:])
+for _ in range(50):
+    os.kill(relay, 0)
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=.1):
+            break
+    except OSError:
+        time.sleep(.025)
+else:
+    raise SystemExit('Pi model relay did not become ready')
+WAIT
+shift
+exec "$@"
+'''
+SHELL_GUARD = r'''#!/usr/bin/python3 -I
+from fnmatch import fnmatchcase
+import json
+import os
+import re
+import shlex
+import sys
+
+def refuse():
+    sys.exit("HOS Pi role denied the shell command")
+
+if len(sys.argv) != 3 or sys.argv[1] != "-c":
+    refuse()
+command = sys.argv[2]
+if "\n" in command or "\r" in command or "\0" in command or re.search(r"`|\$\(", command):
+    refuse()
+lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+lexer.whitespace_split = True
+lexer.commenters = ""
+try:
+    args = list(lexer)
+except ValueError:
+    refuse()
+# One native read/test command per tool call. No shell expansion or compound
+# commands. Execute argv directly after applying the trusted HOS role rules.
+if not args or any(re.fullmatch(r"[();<>|&]+", token) for token in args):
+    refuse()
+if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*", args[0]):
+    refuse()
+effect = "deny"
+for rule in json.load(open("/control/shell-rules.json")):
+    if fnmatchcase(command.strip(), rule["resource"]):
+        effect = rule["effect"]
+if effect != "allow":
+    refuse()
+os.execvpe(args[0], args, os.environ)
+'''
+
+
+class PiBackend(Enum):
+    GPU = "gpu"
+
+
+@dataclass(frozen=True)
+class PiWorkerSpec:
+    worktree: Path
+    state_dir: Path
+    package_prefix: Path
+    role: str
+    context: int
+    effort: str
+    output_limit: int
+    step_limit: int
+    writable_files: tuple[Path, ...] = ()
+    backend: PiBackend = PiBackend.GPU
+
+
+@dataclass(frozen=True)
+class PiRunResult:
+    status: int
+    session_id: str | None
+
+
+def require(condition, detail):
+    if not condition:
+        raise ValueError(detail)
+
+
+def native_uuid(value):
+    try:
+        parsed = uuid.UUID(value)
+        return isinstance(value, str) and str(parsed) == value and parsed.variant == uuid.RFC_4122 and parsed.version == 7
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
+def canonical(path):
+    path = Path(path)
+    require(path.is_absolute() and path.resolve(strict=True) == path, "Pi requires canonical absolute paths")
+    return path
+
+
+def private(path, directory, *, mode=None):
+    info = path.lstat()
+    right_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    require(right_type and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) & 0o077 == 0
+            and (mode is None or stat.S_IMODE(info.st_mode) == mode), "Pi state must be private and user-owned")
+    return info
+
+
+def role_policy(role):
+    source = SCRIPTS.parent / "config/opencode.json"
+    if not source.is_file():
+        source = SCRIPTS / "context/managed-chat-opencode.json"
+    require(source.is_file(), "trusted HOS role policy is missing")
+    return json.loads(canonical(source).read_text())["agents"]["hos-" + role]
+
+
+def numbered_read_extension():
+    source = SCRIPTS.parent / "pi-extensions/hos-numbered-read.mjs"
+    if not source.is_file():
+        source = SCRIPTS / "hos-numbered-read.mjs"
+    require(source.is_file(), "trusted HOS numbered-read extension is missing")
+    return canonical(source).read_bytes()
+
+
+def permits(policy, action, relative, *, directory=False):
+    # Match the role's workspace-relative file rules. Also supply an explicit
+    # relative prefix so */.ssh/* covers a checkout-root credential directory.
+    value = relative.as_posix() + ("/" if directory else "")
+    effect = "deny"
+    for rule in policy["permissions"]:
+        if rule["action"] in {action, "*"} and any(
+            fnmatchcase(path, rule["resource"]) for path in (value, "./" + value)
+        ):
+            effect = rule["effect"]
+    return effect == "allow"
+
+
+def readable(policy, relative, *, directory=False):
+    return (not PRIVATE_ENTRIES.intersection(relative.parts)
+            and all(permits(policy, "read", parent, directory=True) for parent in relative.parents if parent != Path("."))
+            and permits(policy, "read", relative, directory=directory))
+
+
+def validate(spec):
+    require(spec.backend is PiBackend.GPU and spec.role in ROLES, "unsupported Pi backend or role")
+    require(spec.context in {131072, 262144} and spec.effort in {"off", "low", "medium", "high", "xhigh"}
+            and type(spec.output_limit) is int and 1 <= spec.output_limit <= 32768
+            and type(spec.step_limit) is int and 1 <= spec.step_limit <= 200,
+            "unsupported Pi context, reasoning or role limits")
+    worktree, package = canonical(spec.worktree), canonical(spec.package_prefix)
+    state = Path(spec.state_dir)
+    require(state.is_absolute() and canonical(state.parent) / state.name == state,
+            "Pi state parent must be an existing canonical directory")
+    for first, second in ((worktree, state), (worktree, package), (state, package)):
+        require(not first.is_relative_to(second) and not second.is_relative_to(first), "Pi mounts must be separate")
+    require(not SCRIPTS.is_relative_to(worktree) and worktree.is_dir() and package.is_dir(),
+            "Pi requires a workspace separate from its trusted runtime")
+    require(not spec.writable_files or spec.role in WRITE_ROLES, "read-only Pi role cannot modify workspace files")
+    policy = role_policy(spec.role)
+    writes = tuple(Path(item) for item in spec.writable_files)
+    require(len(writes) == len(set(writes)) and len(writes) <= 64, "invalid Pi writable file scope")
+    for relative in writes:
+        require(not relative.is_absolute() and relative.parts and ".." not in relative.parts
+                and ".git" not in relative.parts and ".pi" not in relative.parts, "invalid Pi writable file")
+        require(readable(policy, relative) and permits(policy, "edit", relative),
+                "HOS role policy denies the requested Pi writable file")
+        path = canonical(worktree / relative)
+        info = path.stat()
+        require(path.is_file() and info.st_nlink == 1 and info.st_uid == os.getuid(), "Pi can edit only owned existing files")
+    work_info = worktree.stat()
+    return {"backend": spec.backend.value, "workspace": str(worktree), "workspace_identity": [work_info.st_dev, work_info.st_ino],
+            "role": spec.role, "context": spec.context, "effort": spec.effort, "output_limit": spec.output_limit,
+            "step_limit": spec.step_limit, "writable_files": sorted(map(str, writes)), "package": str(package),
+            "pi_version": VERSION,
+            "role_policy_sha256": hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest(),
+            "numbered_read_sha256": hashlib.sha256(numbered_read_extension()).hexdigest()}
+
+
+def check_mounts(root):
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        mount = Path(re.sub(r"\\([0-7]{3})", lambda value: chr(int(value[1], 8)), line.split()[4]))
+        require(mount == root or not mount.is_relative_to(root), "Pi mount contains a nested mount")
+    for directory, folders, files in os.walk(root, followlinks=False):
+        folders[:] = [name for name in folders if name not in PRIVATE_ENTRIES]
+        for name in files:
+            require(not stat.S_ISSOCK((Path(directory) / name).lstat().st_mode), "Pi workspace contains a Unix socket")
+
+
+def check_leases(worktree, fds):
+    state = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hos"
+    worktree_id = hashlib.sha1(str(worktree).encode()).hexdigest()[:16]
+    expected = set()
+    for name in ("gpu", "agent-gpu", "wt-" + worktree_id):
+        info = (state / (name + ".lock")).lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid(),
+                "invalid HOS lock file")
+        expected.add((info.st_dev, info.st_ino))
+    for fd in fds:
+        info = os.fstat(fd)
+        lines = Path(f"/proc/self/fdinfo/{fd}").read_text()
+        if re.search(r"^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+", lines, re.MULTILINE):
+            expected.discard((info.st_dev, info.st_ino))
+    require(not expected, "Pi candidate requires the HOS GPU, agent-gpu and worktree leases")
+
+
+def package_cli(package):
+    pin = json.loads((package / "package-lock.json").read_text())["packages"]["node_modules/" + PACKAGE]
+    root = package / "node_modules" / PACKAGE
+    module = json.loads((root / "package.json").read_text())
+    require(pin.get("version") == module.get("version") == VERSION and pin.get("integrity") == INTEGRITY
+            and module.get("name") == PACKAGE, "Pi runtime is not the pinned npm release")
+    entry = module["bin"]["pi"] if isinstance(module["bin"], dict) else module["bin"]
+    require(Path(entry) == Path("dist/bundle/cli.js") and canonical(root / entry).is_file(),
+            "unexpected Pi native entry point")
+    return [NODE, "/package/node_modules/" + PACKAGE + "/" + entry]
+
+
+def owner_record(spec, identity):
+    path = spec.state_dir / "owner.json"
+    if not path.exists() and not path.is_symlink():
+        return None
+    private(path, False, mode=0o600)
+    require(path.stat().st_size <= 16 * 1024, "oversized Pi owner record")
+    record = json.loads(path.read_text())
+    require(record.keys() == {"identity", "session_id"} and record["identity"] == identity
+            and native_uuid(record["session_id"]), "Pi session is owned by a different assignment specification")
+    return record
+
+
+def native_session(directory, session_id):
+    private(directory, True, mode=0o700)
+    entries = list(directory.iterdir())
+    if not entries:
+        return None
+    require(len(entries) == 1, "Pi assignment has ambiguous native session files")
+    path = entries[0]
+    private(path, False)
+    require(path.name.endswith("_" + session_id + ".jsonl"), "Pi session filename does not match the owned UUID")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+                and stat.S_IMODE(info.st_mode) & 0o077 == 0, "unsafe Pi transcript open")
+        raw = stream.readline(4097)
+    require(len(raw) <= 4096 and raw.endswith(b"\n"), "invalid Pi native session header")
+    header = json.loads(raw)
+    require(header.get("type") == "session" and header.get("version") == 3 and header.get("id") == session_id
+            and header.get("cwd") == "/work" and "parentSession" not in header, "Pi native session identity does not match")
+    return path
+
+
+def transcript_prefix(path, size=None):
+    """Bind the preceding session bytes before Pi appends a resumed turn."""
+    digest = hashlib.sha256()
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid(),
+                "unsafe Pi transcript fingerprint")
+        length = info.st_size if size is None else size
+        remaining = length
+        while remaining:
+            piece = stream.read(min(remaining, 1024 * 1024))
+            require(bool(piece), "Pi replaced or truncated the preceding session")
+            digest.update(piece)
+            remaining -= len(piece)
+        return (length, info.st_dev, info.st_ino, digest.hexdigest())
+
+
+def read_session_id(spec):
+    """Return the exact native UUID once its owned Pi transcript exists."""
+    identity = validate(spec)
+    if not spec.state_dir.exists() and not spec.state_dir.is_symlink():
+        return None
+    private(spec.state_dir, True, mode=0o700)
+    owner = owner_record(spec, identity)
+    if owner is None:
+        return None
+    session_id = owner["session_id"]
+    return session_id if native_session(spec.state_dir / "sessions", session_id) is not None else None
+
+
+def write_json(path, value):
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w") as stream:
+        json.dump(value, stream, sort_keys=True)
+        stream.write("\n")
+
+
+@contextmanager
+def assignment(spec):
+    spec.state_dir.mkdir(mode=0o700, exist_ok=True)
+    private(spec.state_dir, True, mode=0o700)
+    descriptor = os.open(spec.state_dir / "run.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        private(spec.state_dir / "run.lock", False, mode=0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    except BlockingIOError as exc:
+        raise RuntimeError("another Pi turn owns this assignment") from exc
+    finally:
+        os.close(descriptor)
+
+
+def configure(control, spec):
+    policy = role_policy(spec.role)
+    config = control / "pi"
+    config.mkdir(mode=0o700)
+    (control / "role.txt").write_text(policy["system"])
+    (control / "hos-numbered-read.mjs").write_bytes(numbered_read_extension())
+    (control / "shell").write_text(SHELL_GUARD)
+    (control / "shell").chmod(0o500)
+    write_json(control / "shell-rules.json", [rule for rule in policy["permissions"] if rule["action"] in ("shell", "*")])
+    write_json(config / "settings.json", {"shellPath": "/control/shell", "quietStartup": True})
+    model = {"id": MODEL, "name": MODEL, "reasoning": spec.effort != "off", "input": ["text"],
+             "contextWindow": spec.context, "maxTokens": spec.output_limit}
+    write_json(config / "models.json", {"providers": {"hos": {"baseUrl": f"http://127.0.0.1:{BRIDGE_PORT}/v1",
+               "apiKey": "local-placeholder", "api": "openai-completions", "models": [model]}}})
+
+
+def snapshot_workspace(spec, view, policy, mounts):
+    """Copy allowed checkout bytes without exposing denied inodes to any child."""
+    root = spec.worktree
+    view.mkdir(mode=0o700)
+    omitted, links, writable = set(), [], {}
+    for directory, folders, files, dirfd in os.fwalk(root, follow_symlinks=False):
+        relative = Path(directory).relative_to(root)
+        for name in folders + files:
+            path = relative / name
+            info = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+            is_dir = stat.S_ISDIR(info.st_mode)
+            if not readable(policy, path, directory=is_dir):
+                omitted.add(path)
+                if name in folders:
+                    folders.remove(name)
+                continue
+            destination = view / path
+            if is_dir:
+                destination.mkdir(mode=0o700)
+            elif stat.S_ISLNK(info.st_mode):
+                links.append(path)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+                with os.fdopen(descriptor, "rb") as source, destination.open("xb") as target:
+                    opened = os.fstat(source.fileno())
+                    require(stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1
+                            and (opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino),
+                            "Pi workspace file changed during policy projection")
+                    shutil.copyfileobj(source, target)
+                    target.flush()
+                    os.fchmod(target.fileno(), (info.st_mode & 0o500) | 0o400)
+                    if path in spec.writable_files:
+                        writable[path] = os.dup(source.fileno())
+                        mounts.callback(os.close, writable[path])
+            else:
+                omitted.add(path)
+    for path in links:
+        try:
+            target = (root / path).resolve(strict=True).relative_to(root)
+        except (OSError, ValueError, RuntimeError):
+            omitted.add(path)
+            continue
+        if readable(policy, target) and (view / target).exists():
+            (view / path).symlink_to(os.path.relpath(target, path.parent))
+        else:
+            omitted.add(path)
+    require(writable.keys() == set(spec.writable_files), "Pi writable file was excluded by the workspace policy")
+    return omitted, writable
+
+
+def sandbox(spec, control, argv, relay=None, *, writable=None):
+    args = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled",
+            "--die-with-parent", "--new-session", "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local", "--symlink", "usr/bin", "/bin",
+            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+            "--ro-bind", str(control / "work"), "/work", "--ro-bind", str(spec.package_prefix), "/package",
+            "--ro-bind", str(control), "/control", "--bind", str(spec.state_dir / "sessions"), "/session",
+            "--tmpfs", "/agent", "--tmpfs", "/home/pi", "--chdir", "/work"]
+    for name in ("models.json", "settings.json"):
+        args += ["--ro-bind", str(control / "pi" / name), "/agent/" + name]
+    for path, descriptor in (writable or {}).items():
+        require((control / "work" / path).is_file() and not (control / "work" / path).is_symlink(),
+                "Pi writable file was excluded by the workspace policy")
+        args += ["--bind", f"/proc/self/fd/{descriptor}", "/work/" + str(path)]
+    env = {"HOME": "/home/pi", "LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "TERM": "dumb", "PI_OFFLINE": "1",
+           "PI_CODING_AGENT_DIR": "/agent", "XDG_CACHE_HOME": "/tmp", "XDG_STATE_HOME": "/tmp",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
+           "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    if (control / "git").is_dir():
+        env.update(GIT_DIR="/control/git", GIT_WORK_TREE="/work")
+    for key, value in env.items():
+        args += ["--setenv", key, value]
+    if relay is None:
+        return args + ["--", *argv]
+    args += ["--ro-bind", str(relay), "/model.sock", "--", "/usr/bin/bash", "-ec",
+             RELAY_ENTRY, "pi-relay", str(BRIDGE_PORT), *argv]
+    return args
+
+
+def git_view(worktree, target, policy, omitted):
+    env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0"}
+    common = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    actual = sp.check_output(common + ["rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}"], cwd=worktree, env=env,
+                             timeout=10, text=True).splitlines()
+    require(len(actual) == 3 and actual[0] == str(worktree) and all(re.fullmatch(r"[a-f0-9]{40}", ref) for ref in actual[1:]),
+            "Pi requires an exact Git workspace and committed HEAD")
+    head, tree = actual[1:]
+    objects, denied, hidden = {head, tree}, set(), []
+    entries = sp.check_output(common + ["ls-tree", "-r", "-t", "-z", "--full-tree", head],
+                              cwd=worktree, env=env, timeout=15)
+    blobs = []
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        description, path = entry.split(b"\t", 1)
+        _, kind, oid = description.decode("ascii").split()
+        require(re.fullmatch(r"[a-f0-9]{40}", oid), "invalid private Git object id")
+        if kind == "tree":
+            objects.add(oid)
+        elif kind == "blob":
+            relative = Path(os.fsdecode(path))
+            blocked = not readable(policy, relative) or relative in omitted or any(
+                parent in omitted for parent in relative.parents)
+            if blocked:
+                denied.add(oid)
+            blobs.append((oid, path, blocked))
+    for oid, path, blocked in blobs:
+        if blocked or oid in denied:
+            hidden.append(path)
+        else:
+            objects.add(oid)
+    sp.run(common + ["init", "-q", "--bare", str(target)], env=env, check=True, timeout=10)
+    git = common + ["--git-dir", str(target)]
+    # Pack exactly the selected object IDs, without traversal or reusing
+    # deltas that could include an excluded file as their base.
+    with tempfile.TemporaryFile() as pack:
+        sp.run(common + ["pack-objects", "--stdout", "--window=0", "--no-reuse-object", "--no-reuse-delta"],
+               cwd=worktree, env=env, input=("\n".join(sorted(objects)) + "\n").encode(),
+               stdout=pack, check=True, timeout=30)
+        pack.seek(0)
+        sp.run(git + ["index-pack", "--stdin"], env=env, stdin=pack, stdout=sp.DEVNULL, check=True, timeout=20)
+    (target / "shallow").write_text(head + "\n")
+    sp.run(git + ["update-ref", "HEAD", head], env=env, check=True, timeout=10)
+    sp.run(git + ["config", "core.bare", "false"], env=env, check=True, timeout=10)
+    sp.run(git + ["read-tree", head], env=env, check=True, timeout=10)
+    if hidden:
+        sp.run(git + ["update-index", "--skip-worktree", "-z", "--stdin"], env=env,
+               input=b"\0".join(hidden) + b"\0", check=True, timeout=10)
+    return {Path(os.fsdecode(path)) for oid, path, blocked in blobs if not blocked and oid in denied}
+
+
+def valid_messages(messages):
+    if not isinstance(messages, list) or not messages:
+        return False
+    for item in messages:
+        if not isinstance(item, dict) or item.get("role") not in {"system", "developer", "user", "assistant", "tool"}:
+            return False
+        content = item.get("content")
+        if content is None and item["role"] == "assistant":
+            continue
+        if isinstance(content, str):
+            continue
+        if not isinstance(content, list) or not all(isinstance(part, dict) and part.get("type") == "text"
+                                                    and isinstance(part.get("text"), str) for part in content):
+            return False
+    return True
+
+
+class ModelRelay(BaseHTTPRequestHandler):
+    timeout = 15
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path != "/v1/models":
+            return self.send_error(404)
+        body = json.dumps({"object": "list", "data": [{"id": MODEL, "object": "model"}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        lengths = self.headers.get_all("Content-Length", [])
+        if (self.path != "/v1/chat/completions" or self.headers.get_all("Transfer-Encoding")
+                or self.headers.get_all("Expect") or len(lengths) != 1 or not re.fullmatch(r"[1-9][0-9]{0,7}", lengths[0])):
+            return self.send_error(400)
+        size = int(lengths[0])
+        if size > MAX_JSON:
+            return self.send_error(413)
+        try:
+            raw = self.rfile.read(size)
+            request = json.loads(raw)
+            tools = request.get("tools") or []
+            names = [entry["function"]["name"] for entry in tools]
+            valid = (len(raw) == size and request.get("model") == MODEL and request.get("stream") is True
+                     and valid_messages(request.get("messages")) and len(set(names)) == len(names)
+                     and set(names) <= self.server.tools)
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            return self.send_error(400)
+        if not valid:
+            return self.send_error(400)
+        if not self.server.admit.acquire(blocking=False):
+            return self.send_error(429)
+        try:
+            if self.server.requests >= self.server.spec.step_limit + 1:
+                return self.send_error(429)
+            self.server.requests += 1
+            self.forward(request)
+        finally:
+            self.server.admit.release()
+
+    def forward(self, request):
+        spec = self.server.spec
+        # The worker does not select endpoint, model, reasoning level or completed output bound.
+        request = {key: request[key] for key in ("model", "messages", "tools", "stream", "tool_choice",
+                                                 "parallel_tool_calls") if key in request}
+        request.update(reasoning_effort="none" if spec.effort == "off" else spec.effort,
+                       max_tokens=spec.output_limit, stream_options={"include_usage": True})
+        started = False
+        peer = None
+        try:
+            with closing(http.client.HTTPConnection("127.0.0.1", 18080, timeout=5)) as upstream:
+                upstream.connect()
+                peer = upstream.sock
+                peer.settimeout(self.server.upstream_timeout)
+                peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                with self.server.connections_lock:
+                    if self.server.closing:
+                        return
+                    self.server.connections.add(peer)
+                upstream.request("POST", "/v1/chat/completions", json.dumps(request),
+                                 {"Content-Type": "application/json", "X-Session-Id": self.server.session_id})
+                with upstream.getresponse() as response:
+                    content = response.getheader("Content-Type") or ""
+                    started = True
+                    self.send_response(response.status)
+                    self.send_header("Content-Type", content)
+                    self.end_headers()
+                    while block := response.read1(8192):
+                        self.wfile.write(block)
+                        self.wfile.flush()
+                    peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0))
+        except (OSError, http.client.HTTPException):
+            if not started:
+                self.send_error(502)
+        finally:
+            with self.server.connections_lock:
+                self.server.connections.discard(peer)
+
+
+@contextmanager
+def model_relay(path, spec, tools, session_id, timeout):
+    class PrivateRelay(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    with PrivateRelay(str(path), ModelRelay) as server:
+        server.spec, server.tools, server.session_id = spec, set(tools), session_id
+        server.requests, server.admit, server.upstream_timeout = 0, threading.Lock(), timeout
+        server.connections, server.connections_lock, server.closing = set(), threading.Lock(), False
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .025}, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            with server.connections_lock:
+                server.closing = True
+                for peer in server.connections:
+                    try:
+                        peer.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            server.shutdown()
+            thread.join(2)
+
+
+def normalized_output(lines, stream, session_id):
+    error = False
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "message_end":
+            continue
+        message = row.get("message", {})
+        if message.get("role") != "assistant":
+            continue
+        error |= message.get("stopReason") in {"error", "aborted"} or bool(message.get("errorMessage"))
+        for part in message.get("content", []):
+            if part.get("type") == "text" and isinstance(part.get("text"), str):
+                print(json.dumps({"type": "text", "sessionID": session_id, "part": {"text": part["text"]}}),
+                      file=stream, flush=True)
+    return error
+
+
+def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fds=()):
+    """Run one private Pi worker turn while the HOS caller holds both leases."""
+    identity = validate(spec)
+    require(isinstance(prompt, str) and bool(prompt.strip()) and len(prompt.encode()) <= 32000 and "\0" not in prompt,
+            "Pi requires a bounded nonempty worker prompt")
+    timeout = 420 if timeout is None else timeout
+    require(type(timeout) in (float, int) and math.isfinite(timeout) and 0 < timeout <= 3600, "invalid Pi timeout")
+    require(session_id is None or native_uuid(session_id), "Pi resume requires an exact canonical native UUID")
+    check_leases(spec.worktree, lease_fds)
+    check_mounts(spec.worktree)
+    pi = package_cli(spec.package_prefix)
+    with assignment(spec), tempfile.TemporaryDirectory(prefix="hos-pi-worker-") as directory, ExitStack() as mounts:
+        owner = owner_record(spec, identity)
+        sessions = spec.state_dir / "sessions"
+        previous = None
+        if owner is None:
+            require(session_id is None, "no owned session exists for this Pi resume")
+            sessions.mkdir(mode=0o700, exist_ok=True)
+            private(sessions, True, mode=0o700)
+            require(not any(sessions.iterdir()), "unowned Pi transcripts exist")
+        else:
+            require(session_id == owner["session_id"], "Pi assignment already exists; resume its exact native session")
+            previous = native_session(sessions, session_id)
+            require(previous is not None, "the native transcript for this Pi assignment is missing")
+            prefix = transcript_prefix(previous)
+        control = Path(directory) / "control"
+        control.mkdir(mode=0o700)
+        configure(control, spec)
+        policy = role_policy(spec.role)
+        view = control / "work"
+        omitted, writable = snapshot_workspace(spec, view, policy, mounts)
+        for alias in git_view(spec.worktree, control / "git", policy, omitted):
+            entry = view / alias
+            if entry.is_file() or entry.is_symlink():
+                entry.unlink()
+            require(alias not in writable, "Pi writable file aliases an object excluded by the workspace policy")
+        if owner is None:
+            create = sandbox(spec, control, [NODE, "--input-type=module", "-e", SESSION_BOOT])
+            session_id = sp.check_output(create, text=True, timeout=15).strip()
+            require(native_uuid(session_id), "Pi SDK did not return a canonical native UUID")
+            write_json(spec.state_dir / "owner.json", {"identity": identity, "session_id": session_id})
+        print(json.dumps({"type": "pi_session", "sessionID": session_id}), file=stdout, flush=True)
+        tools = BASE_TOOLS + (("edit", "write") if spec.writable_files else ())
+        selector = ["--session", "/session/" + previous.name] if previous is not None else ["--session-id", session_id]
+        cli = [*pi, "--mode", "json", "--provider", "hos", "--model", MODEL, "--thinking", spec.effort,
+               "--append-system-prompt", "/control/role.txt", "--session-dir", "/session", *selector,
+               "--tools", ",".join(tools), "--offline", "--no-approve", "--no-extensions",
+               "--extension", "/control/hos-numbered-read.mjs", "--no-skills",
+               "--no-mcp", "--no-context-files", "--no-prompt-templates", "--no-themes", "--", prompt]
+        relay = Path(directory) / "model.sock"
+        with model_relay(relay, spec, tools, session_id, timeout), tempfile.TemporaryFile() as raw:
+            child = sp.Popen(sandbox(spec, control, cli, relay, writable=writable), stdin=sp.DEVNULL,
+                             stdout=raw, stderr=stderr, env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
+                             pass_fds=tuple(writable.values()))
+            try:
+                status = child.wait(timeout=timeout)
+            except sp.TimeoutExpired:
+                status = 124
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=3)
+                    except sp.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+            raw.seek(0)
+            error = normalized_output(raw, stdout, session_id)
+        attested = native_session(sessions, session_id)
+        if previous is not None:
+            require(attested == previous and transcript_prefix(attested, prefix[0]) == prefix,
+                    "resumed Pi turn replaced or modified the preceding session")
+        if status == 0 and (error or attested is None):
+            status = 1
+        return PiRunResult(status, session_id if attested else None)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for path in ("worktree", "state-dir", "package-prefix"):
+        parser.add_argument("--" + path, type=Path, required=True)
+    parser.add_argument("--role", choices=sorted(ROLES), required=True)
+    parser.add_argument("--context", type=int, required=True)
+    parser.add_argument("--effort", required=True)
+    parser.add_argument("--output-limit", type=int, required=True)
+    parser.add_argument("--step-limit", type=int, required=True)
+    parser.add_argument("--lease-fd", type=int, action="append", default=[])
+    parser.add_argument("--writable-file", type=Path, action="append", default=[])
+    parser.add_argument("--session-id")
+    parser.add_argument("--timeout", type=float)
+    args = parser.parse_args()
+    spec = PiWorkerSpec(args.worktree, args.state_dir, args.package_prefix, args.role, args.context,
+                        args.effort, args.output_limit, args.step_limit, tuple(args.writable_file))
+    try:
+        prompt = sys.stdin.buffer.read(32001).decode("utf-8")
+        result = run(spec, prompt, sys.stdout, sys.stderr, session_id=args.session_id,
+                     timeout=args.timeout, lease_fds=args.lease_fd)
+        return result.status
+    except (OSError, KeyError, ValueError, RuntimeError, sp.SubprocessError) as error:
+        print(f"Pi worker refused: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    raise SystemExit(main())

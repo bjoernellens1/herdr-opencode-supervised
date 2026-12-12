@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -412,6 +413,202 @@ if event == "initial progress":
         self.assertEqual(hos.load_record("w1")["resume_turn"], "ses_2")
         with self.assertRaises(ValueError):
             hos.steer(argparse.Namespace(name="w1", text="  "))
+
+
+class PiHeadless(Base):
+    native_session = "6b080d16-b791-4a2d-a0ca-1414ee9a95df"
+    native_core = "9" * 32
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, {"HOS_SHARE": "off"}))
+        self.package = self.root / "package"
+        metadata = self.package / "node_modules/@earendil-works/pi-coding-agent/package.json"
+        metadata.parent.mkdir(parents=True)
+        metadata.write_text('{"name":"@earendil-works/pi-coding-agent","version":"1.10.0"}')
+        (self.worktree / "editable.txt").write_text("old\n")
+        (self.worktree / "linked.txt").symlink_to(self.worktree / "editable.txt")
+        self.driver = self.enterContext(patch.object(hos, "pi_driver")).return_value
+        self.driver.PiWorkerSpec.side_effect = argparse.Namespace
+        self.driver.read_session_id.return_value = self.native_session
+        self.terminals = {}
+        self.next_terminal = 1
+        self.worker_pid = os.getpid()
+
+    def fake_hc(self, *args, check=True):
+        self.hc_calls.append(args)
+        if args[:2] == ("server", "status"):
+            data = {"core": {"id": self.native_core}}
+        elif args[0] == "ls":
+            data = {"terminals": list(self.terminals.values())}
+        elif args[0] == "get":
+            data = self.terminals[args[1]]
+            if any(proc.pid == data["pid"] and proc.poll() is not None for proc in self.procs):
+                data["state"] = "finished"
+        elif args[0] == "run":
+            address = f"t{self.next_terminal}"
+            self.next_terminal += 1
+            data = {"address": address, "name": args[args.index("--name") + 1], "state": "live", "pid": self.worker_pid,
+                    "cwd": args[args.index("--cwd") + 1], "argv": list(args[args.index("--") + 1:]),
+                    "labels": {"hos-pi-turn": args[args.index("--label") + 1].split("=")[1]}}
+            self.terminals[address] = data
+        elif args[0] == "rm":
+            self.assertEqual(self.terminals[args[1]]["state"], "finished")
+            self.terminals.pop(args[1])
+            data = {}
+        else:
+            self.fail(f"Unexpected native terminal mutation: {args}")
+        return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
+
+    def args(self, **changes):
+        args = dict(name="pi1", role="light-editor", backend="gpu", worktree=str(self.worktree),
+                    task=str(self.task), timeout=60, harness="pi", pi_package=str(self.package),
+                    pi_writable_file=[], opencode=None, npu_profile=None, share=False)
+        return argparse.Namespace(**(args | changes))
+
+    def test_assignment_uses_normal_leases_and_preserves_exact_native_identity(self):
+        self.out(hos.assign, self.args(pi_writable_file=["editable.txt"]))
+        initial = hos.load_record("pi1")
+        calls = []
+
+        def pi_run(argv, **kwargs):
+            self.assertEqual(hos.lease_status("gpu"), "held")
+            self.assertEqual(hos.lease_status("agent-gpu"), "held")
+            self.assertEqual(hos.lease_status("npu"), "free")
+            self.assertEqual(hos.lease_status("wt-" + hos.hashlib.sha1(os.fsencode(self.worktree)).hexdigest()[:16]), "held")
+            self.assertEqual(len(kwargs["fds"]), 3)
+            self.assertEqual(tuple(int(argv[i + 1]) for i, flag in enumerate(argv) if flag == "--lease-fd"),
+                             tuple(kwargs["fds"]))
+            self.assertTrue(argv[2].endswith("/hos_pi_worker.py"))
+            calls.append((argv, kwargs["stdin"].read()))
+            kwargs["stdout"].write('{"type":"text","sessionID":"forged","part":{"text":"Pi answer"}}\n')
+            return 0
+
+        def hold():
+            rec = hos.load_record("pi1")
+            self.assertEqual(hos.lease_hold(argparse.Namespace(name="pi1", pi_turn=rec["pi_turn"])), 0)
+            self.terminals[rec["pi_terminal"]]["state"] = "finished"
+            hos.update_record("pi1", pid=None, start=None)
+
+        with patch.object(hos, "require_local_gpu_model"), patch.object(hos, "stop"), patch.object(hos, "ready"), \
+             patch.object(hos, "run_child", side_effect=pi_run), patch.object(hos, "require_opencode_v2") as opencode:
+            first_report = self.out(hold)
+            finished = hos.load_record("pi1")
+            self.assertEqual((finished["harness"], finished["session"], finished["state"]),
+                             ("pi", self.native_session, "done"))
+            self.out(hos.steer, argparse.Namespace(name="pi1", text="continue exactly once"))
+            self.out(hold)
+            opencode.assert_not_called()
+        first, second = [call[0] for call in calls]
+        self.assertIn("Pi answer", first_report)
+        self.assertNotIn("--session-id", first)
+        self.assertEqual(second[second.index("--session-id") + 1], self.native_session)
+        self.assertIn("continue exactly once", calls[1][1])
+        self.assertNotIn("continue exactly once", second)
+        self.assertEqual(first[first.index("--state-dir") + 1], second[second.index("--state-dir") + 1])
+        self.assertEqual(hos.load_record("pi1")["pi_job_id"], initial["pi_job_id"])
+        self.assertEqual(hos.lease_status("gpu"), "free")
+        self.assertEqual(hos.lease_status("agent-gpu"), "free")
+
+    def test_refuses_missing_or_changed_native_session_before_stopping_worker(self):
+        self.out(hos.assign, self.args())
+        rec = hos.load_record("pi1")
+        Path(rec["log"]).write_text('{"sessionID":"forged"}\n')
+        cases = ((None, None), (self.native_session, "different"))
+        for observed, pinned in cases:
+            with self.subTest(observed=observed, pinned=pinned):
+                previous = hos.update_record("pi1", state="running", session=pinned)
+                self.driver.read_session_id.return_value = observed
+                with patch.object(hos, "stop_holder") as stop, self.assertRaises(RuntimeError):
+                    hos.steer(argparse.Namespace(name="pi1", text="continue"))
+                stop.assert_not_called()
+                self.assertEqual(hos.load_record("pi1"), previous)
+        previous = hos.update_record("pi1", harness="opencode")
+        with patch.object(hos, "stop_holder") as stop, self.assertRaises(ValueError):
+            hos.steer(argparse.Namespace(name="pi1", text="continue"))
+        stop.assert_not_called()
+        self.assertEqual(hos.load_record("pi1"), previous)
+
+    def test_rejects_unsupported_options_before_creating_an_assignment(self):
+        incompatible = ({"backend": "auto"}, {"backend": "npu"}, {"share": True}, {"opencode": "opencode"},
+                        {"pi_package": "relative"}, {"harness": "opencode"}, {"pi_writable_file": ["linked.txt"]},
+                        {"role": "explorer", "pi_writable_file": ["editable.txt"]})
+        for changes in incompatible:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                hos.assign(self.args(**changes))
+        with patch.object(hos, "host_env", return_value={"HOS_GPU_QUANTIZATION": "q8"}), self.assertRaises(ValueError):
+            hos.assign(self.args())
+        self.assertFalse(hos.record_path("pi1").exists())
+        self.assertEqual(self.hc_calls, [])
+
+    def test_operator_lock_refuses_stale_steer_cancel_and_reassignment(self):
+        self.out(hos.assign, self.args())
+        initial = hos.load_record("pi1")
+        self.terminals[initial["pi_terminal"]]["state"] = "finished"
+        hos.update_record("pi1", state="done", session=self.native_session)
+        checked = threading.Event()
+        proceed = threading.Event()
+        failures = []
+
+        def verify():
+            checked.set()
+            self.assertTrue(proceed.wait(2))
+            return self.native_session
+
+        def steer():
+            try:
+                hos.steer(argparse.Namespace(name="pi1", text="first update"))
+            except BaseException as exc:
+                failures.append(exc)
+
+        with patch.object(self.driver, "read_session_id", side_effect=lambda spec: verify()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            thread = threading.Thread(target=steer)
+            thread.start()
+            try:
+                self.assertTrue(checked.wait(2))
+                for operation, args in ((hos.steer, argparse.Namespace(name="pi1", text="stale update")),
+                                        (hos.cancel, argparse.Namespace(name="pi1")), (hos.assign, self.args())):
+                    with self.assertRaises(hos.Busy):
+                        operation(args)
+                self.assertEqual(hos.load_record("pi1")["pi_turn"], initial["pi_turn"])
+            finally:
+                proceed.set()
+                thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(failures, [])
+        replacement = hos.load_record("pi1")
+        self.assertEqual(replacement["steers"], 1)
+        self.assertEqual(Path(replacement["task_file"]).read_text(), "first update")
+        self.assertNotEqual(replacement["pi_turn"], initial["pi_turn"])
+        self.assertNotEqual(replacement["pi_terminal"], initial["pi_terminal"])
+        with self.assertRaises(RuntimeError):
+            hos.lease_hold(argparse.Namespace(name="pi1", pi_turn=initial["pi_turn"]))
+        self.assertEqual(hos.load_record("pi1"), replacement)
+
+    def test_cancel_signals_only_the_pidfd_for_the_exact_native_terminal(self):
+        pid, start = self.holder()
+        other_pid, other_start = self.holder()
+        self.worker_pid = pid
+        self.out(hos.assign, self.args())
+        hos.update_record("pi1", state="running", pid=pid, start=start)
+        with patch.object(hos, "stop"):
+            self.out(hos.cancel, argparse.Namespace(name="pi1"))
+        self.assertFalse(hos.holder_alive({"pid": pid, "start": start}))
+        self.assertTrue(hos.holder_alive({"pid": other_pid, "start": other_start}))
+        self.assertEqual(hos.load_record("pi1")["state"], "cancelled")
+        self.assertEqual(hos.load_record("pi1")["session"], self.native_session)
+
+    def test_cancel_refuses_reused_terminal_before_mutating_record(self):
+        self.out(hos.assign, self.args())
+        previous = hos.load_record("pi1")
+        old = self.terminals.pop(previous["pi_terminal"])
+        self.terminals["t9"] = dict(old, address="t9")
+        with patch.object(hos, "pidfd_api") as signal_candidate, self.assertRaises(RuntimeError):
+            hos.cancel(argparse.Namespace(name="pi1"))
+        signal_candidate.assert_not_called()
+        self.assertEqual(hos.load_record("pi1"), previous)
+
 
 class Cli(unittest.TestCase):
     def test_sighup_runs_the_same_cleanup_as_sigterm(self):

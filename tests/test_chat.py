@@ -23,7 +23,9 @@ class Chat(unittest.TestCase):
                 cfg = json.loads(k["env"]["OPENCODE_CONFIG_CONTENT"])
                 calls.append((argv, k, cfg)); test.assertEqual(hos.lease_status(cfg["model"].split("/")[0][4:]), "held")
             def wait(self):
-                rec = hos.load_record("chat-" + calls[-1][2]["model"].split("/")[0][4:])
+                name = "chat-" + calls[-1][2]["model"].split("/")[0][4:]
+                with hos.assignment_operator(name):
+                    rec = hos.load_record(name)
                 test.assertEqual(hos.effective_state(rec), "running")  # visible to hos agents / hos cancel
                 return child_rc
         with patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "stop") as stop, \
@@ -64,6 +66,30 @@ class Chat(unittest.TestCase):
         calls, _ = self.run_chat(backend="npu")
         self.assertEqual(calls[0][2], {"model": "hos-npu/quality", "default_agent": "hos-light-editor",
                                        "providers":{"hos-npu":{"settings":{"baseURL":"http://127.0.0.1:18081/v1"}}}})
+
+    def test_reserved_chat_names_cannot_replace_resumable_pi_records(self):
+        for backend in ("gpu", "npu"):
+            name = "chat-" + backend
+            previous = {"name": name, "backend": "gpu", "harness": "pi", "state": "done",
+                        "session": "019b85a4-ab96-7e00-8000-0123456789ab", "pi_job_id": "a" * 32}
+            hos.save_record(previous)
+            args = argparse.Namespace(dir=self.tmp.name, backend=backend, role=None, npu_profile=None, opencode=None)
+            with self.subTest(backend=backend), patch.dict(os.environ, {"HOS_SHARE": "off"}), \
+                 patch.object(hos, "stop") as stop, patch.object(hos, "ctl") as control, \
+                 patch.object(hos.sp, "Popen") as launch, self.assertRaisesRegex(ValueError, "belongs to Pi"):
+                hos.chat(args)
+            self.assertEqual(hos.load_record(name), previous)
+            stop.assert_not_called()
+            control.assert_not_called()
+            launch.assert_not_called()
+
+    def test_finished_chat_keeps_its_name_when_reopened(self):
+        self.run_chat()
+        old = hos.load_record("chat-gpu")
+        self.run_chat()
+        reopened = hos.load_record("chat-gpu")
+        self.assertEqual((reopened["state"], reopened["chat"]), ("done", True))
+        self.assertNotEqual(reopened["foreground"], old["foreground"])
 
     def test_parser_defaults_to_npu(self):
         with patch("sys.argv", ["hos", "chat"]), patch.object(hos, "chat", return_value=0) as chat:

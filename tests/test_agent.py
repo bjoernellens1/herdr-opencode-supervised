@@ -1,4 +1,4 @@
-import argparse, json, importlib.machinery, importlib.util, os, tempfile, threading, unittest
+import argparse, contextlib, json, importlib.machinery, importlib.util, os, tempfile, threading, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -36,7 +36,8 @@ class Agent(unittest.TestCase):
             def wait(self):
                 # while the terminal is open the agent holds no accelerator and is registered as interactive
                 test.assertEqual((hos.lease_status("gpu"), hos.lease_status("npu")), ("free", "free"))
-                rec = hos.load_record(args.name)
+                with hos.assignment_operator(args.name):
+                    rec = hos.load_record(args.name)
                 test.assertTrue(rec["interactive"])
                 seen["agents"] = rec
                 return 0
@@ -56,6 +57,47 @@ class Agent(unittest.TestCase):
         self.assertEqual(cfg["providers"]["hos-gpu"]["settings"]["baseURL"], "http://127.0.0.1:18090/v1")
         self.assertEqual(seen["kw"]["env"]["HIP_VISIBLE_DEVICES"], "-1")
         self.assertEqual(hos.load_record("impl-1")["state"], "done")
+
+    def test_npu_agent_cannot_replace_a_live_pi_assignment_on_the_gpu_lane(self):
+        previous = {"name": "existing-pi", "backend": "gpu", "harness": "pi", "state": "running",
+                    "session": None, "pi_job_id": "a" * 32}
+        hos.save_record(previous)
+        args = argparse.Namespace(dir=self.tmp.name, backend="npu", role="explorer", name=previous["name"],
+                                  npu_profile=None, opencode=None)
+        with contextlib.ExitStack() as locks, patch.object(hos, "ensure_gateway") as gateway, \
+             patch.object(hos.sp, "Popen") as launch:
+            hos.acquire(locks, ["gpu", "agent-gpu"])
+            with self.assertRaisesRegex(ValueError, "belongs to Pi"):
+                hos.agent(args)
+            self.assertEqual(hos.lease_status("agent-npu"), "free")
+        gateway.assert_not_called()
+        launch.assert_not_called()
+        self.assertEqual(hos.load_record(previous["name"]), previous)
+
+    def test_agent_rechecks_name_before_spawn_when_pi_is_assigned_during_preflight(self):
+        replacement = {"name": "existing-pi", "backend": "gpu", "harness": "pi", "state": "starting",
+                       "session": None, "pi_job_id": "a" * 32}
+        args = argparse.Namespace(dir=self.tmp.name, backend="npu", role="explorer", name=replacement["name"],
+                                  npu_profile=None, opencode=None)
+
+        def claim_name(_backend):
+            with hos.assignment_operator(replacement["name"]):
+                hos.save_record(replacement)
+
+        with patch.object(hos, "require_opencode_v2"), patch.object(hos, "host_env", return_value={}), \
+             patch.object(hos, "ensure_gateway", side_effect=claim_name), \
+             patch.object(hos.sp, "Popen") as launch, self.assertRaisesRegex(ValueError, "belongs to Pi"):
+            hos.agent(args)
+        launch.assert_not_called()
+        self.assertEqual(hos.load_record(replacement["name"]), replacement)
+
+    def test_finished_interactive_agent_can_reopen_its_name(self):
+        self.run_agent()
+        old = hos.load_record("impl-1")
+        self.run_agent()
+        reopened = hos.load_record("impl-1")
+        self.assertEqual((reopened["state"], reopened["interactive"]), ("done", True))
+        self.assertNotEqual(reopened["foreground"], old["foreground"])
 
     def test_auto_light_role_uses_npu_gateway(self):
         seen = self.run_agent(role="explorer", name="exp-1")
@@ -357,7 +399,7 @@ class ExitAndReport(unittest.TestCase):
         self.assertFalse(hos.idle_watch("gpu", 250, Stop(), lambda: closed.append(1), probe=lambda _: "idle", clock=lambda: t["now"]))
         self.assertEqual(closed, [])
 
-    def run_closed_agent(self, text="final answer"):
+    def run_closed_agent(self, text="final answer", replacement=None):
         import io, contextlib
         removed = []
         test = self
@@ -374,12 +416,18 @@ class ExitAndReport(unittest.TestCase):
             def wait(self): self.event.wait(5); return -15
         def fake_watch(backend, seconds, stop, on_close, **kw):
             on_close(); return True
+        def capture(*_):
+            if replacement is not None:
+                with hos.assignment_operator(replacement["name"]):
+                    self.assertEqual(hos.load_record(replacement["name"])["state"], "done")
+                    hos.save_record(replacement)
+            return "ses_abc", text
         args = argparse.Namespace(dir=self.tmp.name, backend="npu", role="explorer", name="exp-1", npu_profile=None,
                                   opencode=None, exit_after_idle=300)
         out = io.StringIO()
         with patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "ensure_gateway"), \
              patch.object(hos.sp, "Popen", FakeChild), patch.object(hos, "idle_watch", fake_watch), \
-             patch.object(hos, "capture_result", return_value=("ses_abc", text)), \
+             patch.object(hos, "capture_result", side_effect=capture), \
              patch.object(hos, "schedule_terminal_removal", side_effect=lambda d: removed.append(d) or True), \
              contextlib.redirect_stdout(out):
             code = hos.agent(args)
@@ -393,6 +441,15 @@ class ExitAndReport(unittest.TestCase):
         self.assertIn("hos result exp-1", out); self.assertIn("opencode -s ses_abc", out); self.assertIn("final answer", out)
         self.assertEqual(removed, [60])
         self.assertEqual(hos.lease_status("agent-npu"), "free")  # slot released with the terminal
+
+    def test_idle_result_cannot_overwrite_replacement_pi_incarnation(self):
+        replacement = {"name": "exp-1", "state": "starting", "harness": "pi", "backend": "gpu",
+                       "pi_job_id": "a" * 32}
+        _, out, removed = self.run_closed_agent(replacement=replacement)
+        self.assertEqual(hos.load_record("exp-1"), replacement)
+        self.assertFalse((hos.RESULTS / "exp-1.md").exists())
+        self.assertNotIn("hos result exp-1", out)
+        self.assertEqual(removed, [])
 
     def test_capture_result_picks_last_assistant_text(self):
         export = {"messages": [{"type": "user", "text": "task"},

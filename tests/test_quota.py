@@ -837,6 +837,120 @@ class SignalLogCLI(QuotaBase):
         self.assertEqual((outcome["state"], outcome["reason"]), ("needs_reconciliation", "quota_signal_changed"))
         self.assertEqual(self.sup_json("owner")["state"], "activation_pending")
 
+
+    def durable_codex_takeover(self, *, pinned=True):
+        self.env.update(HOS_SUPERVISOR_PROJECT="durable-codex-quota", HOS_SUPERVISOR_POLICY="auto-failover")
+        self.sup("init", "--holder", "codex:original")
+        if pinned:
+            self.private_codex_watch("""
+                result(1, snapshot(100, 60), allowed=False)
+                update(snapshot(100, 70))
+            """)
+        else:
+            self.sup("signal", "--source", "codex", "--kind", "quota_exhausted")
+        signals = self.signal_rows()
+        attempt = self.sup_json("activation-reserve", "--source", "codex", "--cloud-holder", "codex:original",
+                                "--local-holder", "local-supervisor", "--generation", "1",
+                                "--signal-id", str(signals[0]["id"]),
+                                "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')["attempt"]
+        receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        self.assertEqual(self.sup_json("activation-finalize", "--receipt",
+                                       json.dumps(dict(receipt, outcome="ready", terminal="fixture-local")))["state"], "active")
+        elapsed = 3 * 86400
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE signals SET ts=ts-?", (elapsed,))
+            db.execute("UPDATE activations SET created=created-?, updated=updated-?", (elapsed, elapsed))
+            db.execute("UPDATE owner SET updated=updated-?", (elapsed,))
+        return attempt, signals[0]["id"], signals[-1]["id"]
+
+    def test_codex_durable_episode_recovers_through_claim_after_three_days(self):
+        attempt, anchor, episode = self.durable_codex_takeover()
+        self.assertNotEqual(anchor, episode)
+        self.assertEqual(self.quota_status("codex")["status"], "unknown")
+        status = self.quota_status("codex", "--include-signal", "--for-recovery")
+        self.assertEqual((status["signal_id"], status["owner_pin"]),
+                         (episode, {"holder": "codex:original", "generation": 1}))
+        self.assertEqual(status["detail"]["windows"]["primary"]["resetsAt"], 70)
+        recover = ("signal", "--source", "codex", "--kind", "quota_recovered", "--expect-holder", "codex:original")
+        self.assertEqual(self.sup_json(*recover, "--expect-generation", "1", "--expect-exhausted", str(anchor)),
+                         {"stale": True})
+        self.assertEqual(self.sup_json(*recover, "--expect-generation", "2", "--expect-exhausted", str(episode)),
+                         {"stale": True})
+
+        self.env.update(HOS_SUPERVISOR_ID="codex:original", HOS_SUPERVISOR_GEN="1")
+        self.private_codex_watch("""
+            result(1, snapshot(10, 65), allowed=False)
+            update(sparse(65))  # older than the most recent exhaustion
+            quiet()
+            update(sparse(80))
+            assert read() == {"id": 2, "method": "account/rateLimits/read"}
+            result(2, snapshot(10, 80), allowed=True)
+        """)
+        recovered = self.signal_rows()[-1]
+        self.assertEqual((recovered["kind"], recovered["dedupe_key"]), ("quota_recovered", f"ok|{episode}"))
+        self.assertLess(time.time() - recovered["ts"], 30)
+
+        checkpoint = {"repository": "team/hos", "revision": "a" * 40, "plan": {"path": "PLAN.md", "sha256": "a" * 64},
+                      "tasks": [], "assignments": [], "pending_decisions": [], "evidence": []}
+        save = subprocess.run([sys.executable, str(SUP), "handover-save", "--holder", "local-supervisor",
+                               "--generation", "2", "--expect-sequence", "0"], env=self.env,
+                              input=json.dumps(checkpoint), text=True, capture_output=True, timeout=5)
+        self.assertEqual(save.returncode, 0, save.stderr)
+        scope = ("--attempt", attempt["id"], "--generation", "2", "--checkpoint-sequence", "1", "--approve")
+        stage = self.sup_json("handback-stage", *scope, "--holder", "local-supervisor",
+                              "--pending", "preserve", "--recovery-signal", str(recovered["id"]))
+        self.assertEqual(stage["owner"]["state"], "managed_handback_pending")
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE signals SET ts=ts-? WHERE id=?", (sup.DEFAULT_QUOTA_MAX_AGE + 1, recovered["id"]))
+        claim = ("handback-claim", *scope, "--holder", "codex:original")
+        self.assertIn("no matching fresh recovery", self.sup(*claim, expect=4).stderr)
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE signals SET ts=? WHERE id=?", (recovered["ts"], recovered["id"]))
+        owner = self.sup_json(*claim)["owner"]
+        self.assertEqual((owner["holder"], owner["generation"], owner["state"]), ("codex:original", 3, "active"))
+
+    def test_codex_aged_exhaustion_without_active_takeover_stays_ineligible(self):
+        self.env.update(HOS_SUPERVISOR_PROJECT="expired-codex-quota", HOS_SUPERVISOR_POLICY="auto-failover")
+        self.sup("init", "--holder", "codex:original")
+        pin = ("--source", "codex", "--expect-holder", "codex:original", "--expect-generation", "1")
+        exhausted = self.sup_json("signal", *pin, "--kind", "quota_exhausted")["id"]
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE signals SET ts=ts-?", (sup.DEFAULT_QUOTA_MAX_AGE + 1,))
+        plan = self.sup_json("activation-plan", "--source", "codex", "--cloud-holder", "codex:original",
+                             "--local-holder", "local-supervisor", "--generation", "1",
+                             "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')
+        self.assertEqual(plan["reason"], "no_current_exhaustion")
+        self.assertEqual(self.quota_status("codex", "--for-recovery")["status"], "unknown")
+        self.assertEqual(self.sup_json("signal", *pin, "--kind", "quota_recovered",
+                                       "--expect-exhausted", str(exhausted)), {"stale": True})
+
+    def test_codex_durable_episode_refuses_legacy_exhaustion(self):
+        _, _, exhausted = self.durable_codex_takeover(pinned=False)
+        self.assertEqual(self.quota_status("codex", "--for-recovery")["status"], "unknown")
+        self.assertEqual(self.sup_json("signal", "--source", "codex", "--kind", "quota_recovered",
+                                       "--expect-exhausted", str(exhausted)), {"stale": True})
+
+    def test_codex_durable_episode_cannot_skip_a_later_unpinned_signal(self):
+        _, _, exhausted = self.durable_codex_takeover()
+        newer = self.sup_json("signal", "--source", "codex", "--kind", "quota_exhausted")["id"]
+        self.assertEqual(self.quota_status("codex", "--for-recovery")["signal_id"], newer)
+        self.assertEqual(self.sup_json("signal", "--source", "codex", "--kind", "quota_recovered",
+                                       "--expect-holder", "codex:original", "--expect-generation", "1",
+                                       "--expect-exhausted", str(exhausted)), {"stale": True})
+        self.assertEqual(self.sup_json("owner")["holder"], "local-supervisor")
+
+    def test_codex_durable_episode_refuses_replaced_episode_and_owner(self):
+        _, _, exhausted = self.durable_codex_takeover()
+        self.sup("transfer", "--to", "codex:replacement")
+        self.assertEqual(self.quota_status("codex", "--for-recovery")["status"], "unknown")
+        pin = ("--source", "codex", "--expect-holder", "codex:original", "--expect-generation", "1")
+        recover = ("signal", *pin, "--kind", "quota_recovered", "--expect-exhausted", str(exhausted))
+        self.assertEqual(self.sup_json(*recover), {"stale": True})
+        newer = self.sup_json("signal", "--source", "codex", "--kind", "quota_exhausted",
+                              "--expect-holder", "codex:replacement", "--expect-generation", "3")["id"]
+        self.assertEqual(self.quota_status("codex", "--for-recovery")["signal_id"], newer)
+        self.assertEqual(self.sup_json(*recover), {"stale": True})
+
     def test_codex_watcher_does_not_repeat_an_attempt_after_same_holder_rollback(self):
         self.env.update(HOS_SUPERVISOR_PROJECT="codex-rollback-fixture", HOS_SUPERVISOR_POLICY="auto-failover")
         self.sup("init", "--holder", "codex:original")

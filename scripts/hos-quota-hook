@@ -75,8 +75,9 @@ def signal(source, kind, dedupe, detail, expected=None, pin=None):
 
 
 def exhaustion(source, pin=None):
-    current = run_supervisor(source, "quota-status", "--include-signal")
     owner_pin = None if pin is UNMANAGED_WATCH_PIN else pin
+    recovery_options = ("--for-recovery",) if owner_pin is not None else ()
+    current = run_supervisor(source, "quota-status", "--include-signal", *recovery_options)
     if (current and current.get("status") == "exhausted" and current.get("owner_pin") == owner_pin
             and (current.get("observed_unmanaged") is True) == (pin is UNMANAGED_WATCH_PIN)):
         sid = current.get("signal_id")

@@ -48,6 +48,7 @@ LOCAL_SUPERVISOR_ROLE = "local-supervisor"
 HANDOVER_MCP_SERVER = "hos-handover"
 HANDOVER_MCP_ACTION = f"{HANDOVER_MCP_SERVER}_hos_handover"
 SCOPED_MCP_SERVER = "hos-scope"
+LOCAL_GPU_NPU_OPENCODE = "HOS_MCP_LOCAL_GPU_NATIVE_NPU_OPENCODE"
 SCOPED_MCP_ACTIONS = tuple(f"{SCOPED_MCP_SERVER}_{tool}"
                            for tool in ("hos_spawn", "hos_send", "hos_cancel", "hos_rebind"))
 STRICT_SCOPED_SETTING = "HOS_OPENCODE_STRICT_SCOPED_GPU"
@@ -157,6 +158,7 @@ def local_env():
     Not a network sandbox."""
     env = dict(os.environ)
     env.pop(STRICT_SCOPED_MANIFEST, None)
+    env.pop(LOCAL_GPU_NPU_OPENCODE, None)
     for key in list(env):
         if key.endswith("_API_KEY") or key in {"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"}:
             env.pop(key, None)
@@ -1995,6 +1997,20 @@ def verify_managed_chat_gateway(backend, harness="opencode"):
             raise RuntimeError("Managed Agent Chat could not verify the selected HOS gateway lane")
 
 
+def local_gpu_npu_opencode(settings, profile, strict, root, delegation):
+    configured = settings.get(LOCAL_GPU_NPU_OPENCODE)
+    if (not configured or profile != "q8" or settings.get("HOS_FAILOVER_GPU_QUALIFIED") != "1"
+            or delegation is None or os.environ.get("HOS_MCP_HANDOVER_ONLY") == "1"):
+        return None
+    if strict:
+        raise ValueError(f"{LOCAL_GPU_NPU_OPENCODE} cannot be combined with {STRICT_SCOPED_SETTING}")
+    candidate = Path(configured)
+    if (not candidate.is_absolute() or candidate.resolve() != candidate or not candidate.is_file()
+            or not os.access(candidate, os.X_OK) or any(candidate.is_relative_to(path) for path in (root, delegation))):
+        raise ValueError(f"{LOCAL_GPU_NPU_OPENCODE} must name a canonical executable outside both worktrees")
+    return str(candidate)
+
+
 def agent(args):
     """Interactive OpenCode terminal that holds NO accelerator while idle: its provider points at hos-gateway,
     which takes the lease and loads the model per request and unloads after the warm TTL. Meant to run inside an
@@ -2026,6 +2042,7 @@ def agent(args):
     effort_override = getattr(args, "effort", None)
     delegation = None
     strict_scoped = False
+    native_npu_opencode = None
     if local_supervisor:
         launch_env = host_env()
         lane_profile = gpu_quantization(launch_env) if backend == "gpu" else profile
@@ -2047,6 +2064,8 @@ def agent(args):
             role_config["permissions"] = role_config["permissions"] + [
                 {"action": action, "resource": "*", "effect": "allow"} for action in SCOPED_MCP_ACTIONS
             ]
+        if backend == "gpu":
+            native_npu_opencode = local_gpu_npu_opencode(launch_env, lane_profile, strict_scoped, root, delegation)
         if strict_scoped:
             if lane_profile != "q8" or delegation is None or os.environ.get("HOS_MCP_HANDOVER_ONLY") == "1":
                 raise ValueError("Strict scoped tools require Q8 and an approved worker checkout")
@@ -2094,6 +2113,8 @@ def agent(args):
             env["HOS_MCP_LOCAL_SUPERVISOR"] = "1"
             if backend == "gpu":
                 env.pop("HOS_MCP_PI_PACKAGE", None)
+                if native_npu_opencode is not None:
+                    env[LOCAL_GPU_NPU_OPENCODE] = native_npu_opencode
             elif package := launch_env.get("HOS_MCP_PI_PACKAGE"):
                 env["HOS_MCP_PI_PACKAGE"] = package
         elif managed_chat:
@@ -2490,8 +2511,10 @@ def host_env():
         raise ValueError(f"HOS_HOST_ENV does not name a file: {path}")
     if not path.is_file():
         return {}
+    settings_env = dict(os.environ)
+    settings_env.pop(LOCAL_GPU_NPU_OPENCODE, None)
     out = sp.run(["bash","-c",'set -a; source "$1" >/dev/null; env -0',"_",str(path)],
-                 check=True, capture_output=True, timeout=15).stdout
+                 check=True, capture_output=True, timeout=15, env=settings_env).stdout
     return dict(item.split("=",1) for item in out.decode().split("\0") if "=" in item)
 
 def npu_selection_bytes(tag):
@@ -2765,6 +2788,8 @@ def managed_worker_payload_digest(request):
         payload["pi"] = request["pi"]
     if request["mode"] == "native-npu-report":
         payload.update(opencode=request["opencode"], profile=request["profile"])
+        if "local_parent" in request:
+            payload["local_parent"] = request["local_parent"]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -2802,7 +2827,7 @@ def verify_managed_worker(request, root, *, applied=False):
         if (type(launch_generation) is not int or not 1 <= launch_generation <= request["generation"]
                 or any(activation.get(key) != value for key, value in expected.items())):
             raise RuntimeError("native worker's local supervisor activation changed")
-        if launch_generation != request["generation"] or scoped_pi:
+        if launch_generation != request["generation"] or scoped_pi or "local_parent" in request:
             verify_managed_parent(request, activation, launch_generation)
     terminal = managed_object(hc("get", address, "--json").stdout)
     labels = terminal.get("labels")
@@ -2824,6 +2849,10 @@ def verify_managed_parent(request, activation, launch_generation):
             or labels.get("hos-activation") != request["activation_id"] or not isinstance(argv, list)
             or not argv or not all(isinstance(item, str) for item in argv)):
         raise RuntimeError("native worker's supervisor identity changed")
+    if pin := request.get("local_parent"):
+        pid = parent.get("pid")
+        if pid != pin["pid"] or proc_start(pid, live=True) != pin["start"]:
+            raise RuntimeError("native worker's pinned local supervisor process changed")
     if launch_generation == request["generation"]:
         return
     proof = {"id": request["activation_id"], "holder": request["holder"], "launch_generation": launch_generation,
@@ -3108,6 +3137,8 @@ def managed_worker(raw):
     scoped_pi = request.get("mode") == "shared-gpu-q4-pi"
     native_report = request.get("mode") == "native-npu-report"
     extras = {"pi"} if scoped_pi else {"opencode", "profile"} if native_report else set()
+    if native_report and "local_parent" in request:
+        extras.add("local_parent")
     if (request.keys() != keys | extras
             or type(request["generation"]) is not int or request["generation"] < 1
             or not all(isinstance(request[key], str) for key in keys - {"generation"})
@@ -3128,9 +3159,17 @@ def managed_worker(raw):
         if key.startswith("GIT_"):
             os.environ.pop(key)
     if native_report:
-        if (request["role"] != "explorer" or request["profile"] != "light" or request["activation_id"] or request["parent"]
-                or not isinstance(request["opencode"], str)):
+        if request["role"] != "explorer" or request["profile"] != "light" or not isinstance(request["opencode"], str):
             raise ValueError("invalid scoped native NPU worker request")
+        if request["activation_id"]:
+            pin = request.get("local_parent")
+            if (not isinstance(pin, dict) or pin.keys() != {"activation_id", "terminal", "pid", "start"}
+                    or (pin["activation_id"], pin["terminal"]) != (request["activation_id"], request["parent"])
+                    or type(pin["pid"]) is not int or pin["pid"] <= 1 or not isinstance(pin["start"], str)
+                    or not re.fullmatch(r"[1-9][0-9]*", pin["start"])):
+                raise ValueError("invalid local native NPU supervisor pin")
+        elif "local_parent" in request:
+            raise ValueError("cloud native NPU requests cannot include a local supervisor pin")
         return managed_native_npu_worker(request)
     os.environ["HOS_SHARE"] = "gpu"
     args = argparse.Namespace(worktree=request["cwd"], role=request["role"], backend="gpu",
@@ -3236,10 +3275,11 @@ def update_record(name, *, expected_pi_turn=None, **fields):
     save_record(rec)
     return rec
 
-def proc_start(pid):
+def proc_start(pid, *, live=False):
     """Start time of pid from /proc (guards against pid reuse); None if it is gone."""
     try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return None if live and fields[0] in ("X", "Z") else fields[19]
     except (OSError, IndexError):
         return None
 

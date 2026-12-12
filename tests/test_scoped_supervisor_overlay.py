@@ -142,6 +142,49 @@ class ScopedSupervisorOverlay(SupBase):
                          hos.load_base_agent("local-supervisor")["permissions"] + [
                              {"action": "hos-handover_hos_handover", "effect": "allow", "resource": "*"}])
 
+    def test_native_npu_opt_in_comes_from_qualified_non_strict_host_config(self):
+        executable = self.root / "native-opencode"
+        executable.touch(mode=0o700)
+        key = hos.LOCAL_GPU_NPU_OPENCODE
+        self.env[key] = "/ambient-wrong-opencode"
+        self.assertEqual(self.run_agent(), 0)
+        self.assertNotIn(key, self.child_envs[-1])
+
+        self.host_settings[key] = str(executable)
+        self.assertEqual(self.run_agent(), 0)
+        self.assertNotIn(key, self.child_envs[-1])
+        self.host_settings["HOS_FAILOVER_GPU_QUALIFIED"] = "1"
+        self.assertEqual(self.run_agent(), 0)
+        self.assertEqual(self.child_envs[-1][key], str(executable))
+        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
+        for enabled, env in zip((False, False, True), self.child_envs):
+            reply = subprocess.run([sys.executable, str(SCRIPTS / "hos-mcp")], input=request,
+                                   env=env, capture_output=True, text=True, timeout=10, check=True)
+            tools = json.loads(reply.stdout)["result"]["tools"]
+            spawn, = [tool for tool in tools if tool["name"] == "hos_spawn"]
+            self.assertEqual("native_report" in spawn["inputSchema"]["properties"], enabled)
+
+        self.host_settings[hos.STRICT_SCOPED_SETTING] = "1"
+        with self.assertRaisesRegex(ValueError, "cannot be combined with HOS_OPENCODE_STRICT_SCOPED_GPU"):
+            self.run_agent()
+        self.assertEqual(len(self.child_envs), 3)
+
+    def test_native_npu_setting_does_not_change_q4_or_handover_only_activation(self):
+        settings = {hos.LOCAL_GPU_NPU_OPENCODE: "/configured-opencode", "HOS_FAILOVER_GPU_QUALIFIED": "1"}
+        self.assertIsNone(hos.local_gpu_npu_opencode(settings, "q4", False, self.supervisor, self.worker))
+        self.assertIsNone(hos.local_gpu_npu_opencode(settings, "q8", False, self.supervisor, None))
+        with patch.dict(os.environ, {"HOS_MCP_HANDOVER_ONLY": "1"}):
+            self.assertIsNone(hos.local_gpu_npu_opencode(settings, "q8", False, self.supervisor, self.worker))
+
+    def test_native_npu_opt_in_is_not_read_from_an_ambient_variable(self):
+        config = self.root / "host.env"
+        config.write_text("")
+        key = hos.LOCAL_GPU_NPU_OPENCODE
+        with patch.dict(os.environ, {"HOS_HOST_ENV": str(config), key: "/ambient-opencode"}):
+            self.assertNotIn(key, hos.host_env())
+            config.write_text(f"{key}=/configured-opencode\n")
+            self.assertEqual(hos.host_env()[key], "/configured-opencode")
+
     def test_invalid_or_unregistered_worktrees_refuse_launch(self):
         outside = self.root / "outside"
         outside.mkdir()

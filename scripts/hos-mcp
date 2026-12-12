@@ -30,6 +30,7 @@ WORKER_ROLES = tuple(role for role in ROLES if role != "local-chat")
 GPU_ROLES = {"implementer", "tester", "reviewer"}
 SCOPED_PI_PACKAGE = "HOS_MCP_PI_PACKAGE"
 SCOPED_NPU_OPENCODE = "HOS_MCP_NATIVE_NPU_OPENCODE"
+LOCAL_GPU_NPU_OPENCODE = "HOS_MCP_LOCAL_GPU_NATIVE_NPU_OPENCODE"
 RESUME_MANIFEST_ENV = "HOS_MCP_CLOUD_RESUME_MANIFEST"
 RESUME_NONCE_ENV = "HOS_MCP_CLOUD_RESUME_NONCE"
 RESUME_TOOLS = ("hos_handover", "hos_inbox", "hos_ack")
@@ -226,6 +227,31 @@ def scoped_parent(project, holder, generation):
     return Path(native["cwd"]), native["address"], row
 
 
+def scoped_npu_opencode():
+    local = os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") == "1"
+    return os.environ.get(LOCAL_GPU_NPU_OPENCODE if local else SCOPED_NPU_OPENCODE)
+
+
+def local_npu_parent_pin(activation, parent):
+    if (activation.get("backend"), activation.get("profile")) != ("gpu", "q8"):
+        raise RuntimeError("local native NPU reporting requires an active qualified Q8 GPU supervisor")
+    native = json_object(hc("get", parent, "--json", timeout=5))
+    labels = native.get("labels")
+    pid = native.get("pid")
+    if (native.get("address") != parent or native.get("state") != "live" or native.get("keep") is not False
+            or native.get("name") != activation.get("launch_name") or not isinstance(labels, dict)
+            or labels.get("hos-activation") != activation["id"] or type(pid) is not int or pid <= 1):
+        raise RuntimeError("FENCED: local native NPU reporting requires the exact live supervisor process")
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        start = fields[19]
+    except (OSError, IndexError) as exc:
+        raise RuntimeError("FENCED: cannot pin the local native supervisor process") from exc
+    if fields[0] in ("X", "Z") or not re.fullmatch(r"[1-9][0-9]*", start):
+        raise RuntimeError("FENCED: the local native supervisor process is no longer live")
+    return {"activation_id": activation["id"], "terminal": parent, "pid": pid, "start": start}
+
+
 def native_core():
     core = json_object(hc("server", "status", "--json", timeout=5)).get("core")
     if not isinstance(core, dict) or not isinstance(core.get("id"), str) or not re.fullmatch(r"[a-f0-9]{32}", core["id"]):
@@ -298,13 +324,18 @@ def t_scoped_spawn(a):
     managed_share = bool(activation and activation.get("backend") == "gpu" and role in GPU_ROLES)
     argv = [role, f"{task}\n\nRequired checkout HEAD: {expected}. Verify before doing work."]
     native_report = "native_report" in a
+    local_report_parent = None
     if native_report:
-        candidate = Path(os.environ.get(SCOPED_NPU_OPENCODE, ""))
-        if (a["native_report"] is not True or activation or parent or role != "explorer" or pi is not None
+        candidate = Path(scoped_npu_opencode() or "")
+        if (a["native_report"] is not True or role != "explorer" or pi is not None
                 or not candidate.is_absolute() or candidate.resolve(strict=True) != candidate
-                or not candidate.is_file() or candidate.is_relative_to(Path(cwd))):
+                or not candidate.is_file() or candidate.is_relative_to(Path(cwd))
+                or (activation is not None and candidate.is_relative_to(project_root))):
             raise RuntimeError("native reporting requires an opted-in scoped OpenCode NPU explorer")
         payload.update(mode="native-npu-report", opencode=str(candidate), profile="light")
+        if activation is not None:
+            local_report_parent = local_npu_parent_pin(activation, parent)
+            payload["local_parent"] = local_report_parent
     if pi is not None:
         payload.update(mode="shared-gpu-q4-pi", pi=pi)
     if managed_share or pi is not None or native_report:
@@ -343,7 +374,8 @@ def t_scoped_spawn(a):
 
     try:
         if (native_core() != core or scoped_parent(project, holder, GEN) != (project_root, parent, activation) or
-                scoped_worktree(project_root, expected) != checkout):
+                scoped_worktree(project_root, expected) != checkout or
+                (local_report_parent is not None and local_npu_parent_pin(activation, parent) != local_report_parent)):
             raise RuntimeError("scope changed after reservation")
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
         project_action(project, "action-resolve", action_id, *pin, "--outcome", "absent")
@@ -365,6 +397,8 @@ def t_scoped_spawn(a):
             raise RuntimeError("native spawn receipt does not match the approved worker")
         if (managed_share or pi is not None or native_report) and observed.get("argv") != argv:
             raise RuntimeError("native spawn command does not match the approved managed worker")
+        if local_report_parent is not None and observed.get("parent") != parent:
+            raise RuntimeError("native NPU worker does not have the approved supervisor parent")
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
         project_action(project, "action-resolve", action_id, *pin, "--outcome", "unknown")
         raise RuntimeError("managed spawn outcome is uncertain; reconcile the recorded action before retrying") from exc
@@ -850,7 +884,7 @@ def scoped_spawn_tools(tools):
     if os.environ.get(SCOPED_PI_PACKAGE):
         description += " With harness=pi, a separately approved spawn can continue an exact prior action and native session."
         properties = {**properties, **SCOPED_PI_FIELDS}
-    if os.environ.get(SCOPED_NPU_OPENCODE) and os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1":
+    if scoped_npu_opencode():
         description += " With native_report=true, start an approved headless NPU explorer with scoped durable reporting."
         properties = {**properties, "native_report": {"type": "boolean", "enum": [True]}}
     return dict(tools, hos_spawn=(description, properties, required, handler))

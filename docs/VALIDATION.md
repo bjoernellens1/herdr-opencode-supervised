@@ -477,3 +477,38 @@ under the next supervisor generation. The original authority was fenced.
 The fixture recorded exactly two provider requests and two durable reports.
 Live shared GPU admission and authenticated supervisor routing remain
 open. [Scoped delegation and custody](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/202)
+
+### Installed model and harness baseline, 2026-12-12
+
+The workstation activated `59c648f34c6e16933af4e27ebce24a45c2a5a25a`
+after main CI and the offline release suite passed. The HOS CLI, gateway,
+supervisor, MCP bridge, Pi driver, two managed ACP entry points and GPU
+launcher matched that revision. The host configuration and isolated
+OpenCode configuration kept their previous bytes. The idle gateway was
+restarted, both accelerator services were inactive, and `hos doctor`
+passed. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48986688348)
+
+The sealed rollback at
+`~/.local/state/hos/repair-backups/20261212-153948-3478880` contains 62
+regular files and seven symlinks. The installer's read-only inventory
+check reverified the saved bytes, modes and symlink targets. The manifest
+SHA-256 is `b47a6cb3cbe2f43e6613e13e80a841c00b502657dd4fa5d3193f621698e5e05c`.
+Use `scripts/hos-install rollback --backup <snapshot-directory>` to
+restore the previous runtime in an idle maintenance window.
+
+The production GPU profile is Q4/MTP at 128K with one slot and text input.
+Eligible new standalone jobs select Pi 1.10.0. Shared GPU, NPU and
+automatic routing use OpenCode. The optional Q8/MTP 256K one-slot profile
+selects vision when the projector is provisioned. The explicit text
+setting passed the installed preview. The live OpenCode vision run
+returned all six facts from three fresh screenshots in 11.45 seconds.
+[Model policy](bench/Q8_TASKS.md) · [Vision evidence](bench/GUFO_VISION.md)
+
+The matched 256K Q4 benchmark measured 97.15 seconds per strict accept
+for Pi and 151.40 for OpenCode, with 8/12 and 9/12 accepts respectively.
+The installed default additionally passed the focused 128K native E1 and
+I1 checks. The default-selection and rollback fixture preserved the exact
+native Pi session. Ordinary shared GPU operation has a scripted
+qualification and awaits a live managed gateway window. Authenticated
+cloud handback remains a separate production acceptance item.
+[Matched harness results and scope](bench/PI_OPENCODE.md)

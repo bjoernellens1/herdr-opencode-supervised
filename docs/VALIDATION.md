@@ -389,9 +389,9 @@ the reserved request received 503 without reaching upstream, and one fresh
 request triggered the clean replacement. The native holder-loss replay
 preserved durable custody and both owner fences. A separate Linux scope
 fixture verified that a detached child stayed in the anchored cgroup and
-could be retired by an exact-scope stop. Production launcher integration
-for this evidence, physical GPU resets and NPU overlap, and authenticated
-handover and productivity remain open.
+could be retired by an exact-scope stop. Live validation of the deployed path,
+physical GPU resets and NPU overlap, and authenticated handover and
+productivity remain open.
 [Managed gateway recovery](bench/GUFO_STALL_REPLAY.md#gateway-owned-replacement-after-native-scheduler-loss)
 · [Native holder and Linux scope evidence](bench/HOS_HERDR_CORE_CRASH.md)
 

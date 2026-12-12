@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -32,14 +33,45 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def command(label, argv, *, env=None, cwd=None, data=None, timeout=15):
+def native_failure_hint(result, envelope):
+    # Inspect bounded text in memory and return fixed labels, never provider text.
+    evidence = result.stdout[:32768] + "\n" + result.stderr[:32768]
+    patterns = (
+        ("cli_flags", r"unknown option|unrecognized argument|invalid option|unexpected argument"),
+        ("tls", r"certificate verify|certificate has expired|self[- ]signed certificate|unable to verify.{0,30}certificate|\bTLS handshake"),
+        ("first_party_routing", r"first.party|cannot use OAuth|OAuth.{0,80}(?:endpoint|base URL|not supported)|base URL.{0,80}OAuth"),
+        ("quota_or_rate_limit", r"rate.limit|quota exhausted|usage limit|insufficient credits|\b429\s+\{|HTTP\s+429"),
+        ("authentication_or_access", r"authentication.error|invalid.api.key|invalid grant|token expired|not logged in|please (?:run /login|log in)|unauthorized|permission.error|forbidden|HTTP\s+40[13]|\b40[13]\s+\{"),
+        ("model_availability", r"model.{0,80}(?:not found|not available|not supported)|invalid model|model_not_found"),
+        ("network", r"ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|network error|connection timed out|could not resolve"),
+    )
+    category = next((name for name, pattern in patterns if re.search(pattern, evidence, re.IGNORECASE)), "unclassified")
+    value = envelope.get("is_error") if isinstance(envelope, dict) else None
+    flag = "true" if value is True else "false" if value is False else "unknown"
+    return f"native_error={flag}, hint={category}"
+
+
+def command(label, argv, *, env=None, cwd=None, data=None, timeout=15, native_json=False):
     try:
-        result = subprocess.run(argv, env=env, cwd=cwd, input=data, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+        result = subprocess.run(argv, env=env, cwd=cwd, input=data, text=True, errors="replace",
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE if native_json else subprocess.DEVNULL,
+                                timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"{label} timed out") from exc
-    require(result.returncode == 0, f"{label} failed (exit {result.returncode})")
-    return result.stdout.strip()
+    if not native_json:
+        require(result.returncode == 0, f"{label} failed (exit {result.returncode})")
+        return result.stdout.strip()
+    envelope = None
+    if len(result.stdout) <= 32768:
+        try:
+            envelope = json.loads(result.stdout)
+        except (ValueError, RecursionError):
+            pass
+    if result.returncode or not isinstance(envelope, dict) or envelope.get("is_error") is not False:
+        hint = native_failure_hint(result, envelope)
+        raise RuntimeError(f"{label} failed (exit {result.returncode}; {hint})")
+    return envelope
 
 
 def verify_resume_tools(raw, *, plan_digest, report, body):
@@ -132,12 +164,12 @@ def probe(check_only):
     settings = command("native enrollment hook settings",
                        (sys.executable, "-I", "-B", str(SCRIPTS / "hos-cloud-session-hook"),
                         "--manifest", str(manifest), "--claude-settings"), env=env, cwd=CHECKOUT)
-    seed = json.loads(command("authenticated Claude seed turn",
+    seed = command("authenticated Claude seed turn",
                               ("/claude", "--print", "--output-format", "json", "--model", MODEL,
                                "--tools", "", "--setting-sources", "", "--strict-mcp-config",
                                "--mcp-config", '{"mcpServers":{}}', "--session-id", session,
                                "--settings", settings, "--", f"Use no tools. Reply with this exact marker: {marker}"),
-                              env=env, cwd=CHECKOUT, timeout=45))
+                              env=env, cwd=CHECKOUT, timeout=45, native_json=True)
     require(seed.get("is_error") is False and seed.get("session_id") == session
             and seed.get("result", "").strip() == marker, "authenticated seed did not persist the intended reply")
     transcript = provider_root / (session + ".jsonl")
@@ -173,12 +205,12 @@ def probe(check_only):
     prompt = ("Call hos_handover with verify=true. Then call hos_inbox with unacked=true. "
               "Acknowledge the single report ID returned by the inbox using hos_ack. "
               "After all three succeed, reply with only the exact marker from your first assistant reply.")
-    resumed = json.loads(command("authenticated Claude operator resume",
+    resumed = command("authenticated Claude operator resume",
                                  (sys.executable, "-I", "-B", str(SCRIPTS / "hos-cloud-resume"), "--project", PROJECT,
                                   "--holder", CLOUD, "--generation", "3", "--attempt", attempt["id"],
                                   "--expect-sequence", str(saved["sequence"]), "--artifact-root", str(CHECKOUT),
                                   "--approve", "--claude", "/claude", "--model", MODEL, "--prompt", prompt),
-                                 env=env, cwd=CHECKOUT, timeout=100))
+                                 env=env, cwd=CHECKOUT, timeout=100, native_json=True)
     require(resumed.get("is_error") is False and resumed.get("session_id") == session
             and resumed.get("result", "").strip() == marker, "authenticated resume did not recover the seed reply")
     after = transcript.read_bytes()
@@ -191,7 +223,7 @@ def probe(check_only):
             "the exact native report acknowledgement did not persist at generation three")
     require(supervisor("handover-read")["handover"]["checkpoint"] == checkpoint,
             "the authenticated turn changed the approved checkpoint")
-    return {"claude": version, "model": MODEL, "authenticated_provider": "https://api.anthropic.com",
+    return {"claude": version, "model": MODEL, "authenticated_provider": "claude_code_default",
             "provider_turns": 2, "quota_and_local_takeover": "synthetic_private_controller",
             "same_native_session_and_rollout": True, "prior_seed_reply_recalled": True,
             "scoped_native_tools_verified": TOOLS, "durable_ack_generation": 3,
@@ -236,7 +268,6 @@ def outer(args):
                          "--setenv", "NODE_EXTRA_CA_CERTS", "/etc/hos-ca.crt",
                          "--ro-bind", str(Path("/etc/resolv.conf").resolve(strict=True)), "/etc/resolv.conf",
                          "--ro-bind", "/etc/hosts", "/etc/hosts",
-                         "--setenv", "ANTHROPIC_BASE_URL", "https://api.anthropic.com",
                          "--setenv", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1",
                          "--setenv", "CLAUDE_CODE_MAX_RETRIES", "0", "--setenv", "API_TIMEOUT_MS", "30000"))
             fd = private_credential_fd(args.credentials)

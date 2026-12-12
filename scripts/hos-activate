@@ -234,7 +234,10 @@ def same_scope_bus_namespace():
 
 
 def scope_manager_env():
-    return {**os.environ, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={scope_bus_path()}"}
+    bus = scope_bus_path()
+    # Local systemctl also resolves the user's private manager socket through
+    # XDG_RUNTIME_DIR. The enrolled agent's argv restores its original runtime.
+    return {**os.environ, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}", "XDG_RUNTIME_DIR": str(bus.parent)}
 
 
 def scope_properties(unit):

@@ -542,6 +542,16 @@ class NativeActivation(SupBase):
                         with self.assertRaisesRegex(RuntimeError, "different PID namespace"):
                             launcher.same_scope_bus_namespace()
 
+    def test_scope_manager_uses_canonical_runtime_without_mutating_the_agent_environment(self):
+        manager_bus = Path("/run/user/42/bus")
+        with patch.object(launcher, "scope_bus_path", return_value=manager_bus), \
+                patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/private/agent", "DBUS_SESSION_BUS_ADDRESS": "private"}):
+            control = launcher.scope_manager_env()
+            self.assertEqual(control["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/42/bus")
+            self.assertEqual(control["XDG_RUNTIME_DIR"], "/run/user/42")
+            self.assertEqual(os.environ["XDG_RUNTIME_DIR"], "/private/agent")
+            self.assertEqual(os.environ["DBUS_SESSION_BUS_ADDRESS"], "private")
+
     def test_scope_start_checks_native_process_namespace_before_systemd_exec(self):
         fake_root, groups = self.private_scope()
         with patch.object(launcher, "reconcile", side_effect=lambda _hos, attempt, _intent, _wait: attempt):

@@ -131,6 +131,26 @@ the running Gufo model, speculation mode, context, slots and vision setting
 before starting Pi. Sharing and managed Pi Chat use Q4/MTP at 128K. A Q8
 assignment needs the Q8 profile again when it resumes.
 
+### PNG attachments on standalone Q8
+
+Use the Q8/MTP 256K one-slot profile with `HOS_GPU_VISION=1` and the
+provisioned `GUFO_MMPROJ_REL` BF16 projector. Attach screenshots explicitly
+with `--harness pi --pi-image` on a new `hos worker` or `hos assign`.
+
+```bash
+hos assign explorer --backend gpu --harness pi \
+  --worktree /absolute/path/to/linked-worktree --task /absolute/path/to/task.txt \
+  --pi-image screenshots/dashboard.png --pi-image screenshots/latency.png \
+  --name inspect-screenshots
+```
+
+Attach up to three PNGs from paths the role may read in the linked
+worktree. The limit is 2 MiB combined and 4,096 pixels on either side of
+each image. Pi saves the initial images in its private session. A text
+follow-up via `hos steer` uses that session and the same Q8 vision
+profile. The images already approved for the session are the only ones
+the relay permits in its history.
+
 ### Operator policy for new GPU workers
 
 Set the following in `~/.config/hos/host.env` to select Pi by default for

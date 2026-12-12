@@ -18,7 +18,7 @@ import tempfile
 from threading import Thread
 import time
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parent.parent.parent
 FIXTURE = Path(__file__).with_name("private_claude_mem_observer.py")
 MODEL = "minicpm5:15b-a2.5b"
 PORT = 38274

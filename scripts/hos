@@ -906,7 +906,7 @@ def check_memory(key, env):
                            f"< floor {floor:.1f} GiB (HOS_MEM_FLOOR_GIB/HOS_GPU_FOOTPRINT_GIB/HOS_NPU_FOOTPRINT_GIB in host.env)")
 
 
-def require_exclusive_experiment_fds():
+def require_exclusive_experiment_fds(purpose="Dynamic RAM cache"):
     """Check this process inherited both lane leases and both experiment reservations."""
     missing = set()
     for backend in PORTS:
@@ -915,7 +915,7 @@ def require_exclusive_experiment_fds():
             try:
                 protected = path.stat(follow_symlinks=False)
             except FileNotFoundError as exc:
-                raise RuntimeError("Dynamic RAM cache requires inherited hos experiment --exclusive leases") from exc
+                raise RuntimeError(f"{purpose} requires inherited hos experiment --exclusive leases") from exc
             if not stat.S_ISREG(protected.st_mode) or protected.st_nlink != 1:
                 raise RuntimeError("Invalid HOS experiment lock file")
             missing.add((protected.st_dev, protected.st_ino))
@@ -929,7 +929,7 @@ def require_exclusive_experiment_fds():
         except OSError:
             continue  # procfs can briefly list the descriptor used to enumerate it
     if missing:
-        raise RuntimeError("Dynamic RAM cache requires inherited hos experiment --exclusive leases")
+        raise RuntimeError(f"{purpose} requires inherited hos experiment --exclusive leases")
 
 
 def admit_dynamic_cache(env):
@@ -3117,6 +3117,10 @@ def evaluate_worker_overlap(report, th):
     overlapping = sum(0 < (r.get("request_overlap_s") or 0) < math.inf for r in rounds)
     checks.append(check("rounds with overlapping requests", overlapping, len(rounds),
                         bool(rounds) and overlapping == len(rounds)))
+    if report.get("device_progress_required"):
+        measured = sum(r.get("device_progress", {}).get("qualified") is True for r in rounds)
+        checks.append(check("rounds with attributed GPU and NPU progress", measured, len(rounds),
+                            bool(rounds) and measured == len(rounds)))
     for side in ("gpu", "npu"):
         alone, both = side + "_alone", side + "_both"
         drops = [-pct_change(r[both], r[alone]) for r in rounds
@@ -3261,10 +3265,169 @@ def validate_overlap(args):
         finish_validation(report, evaluate_overlap(report, th), out, name)
     return 0
 
+OVERLAP_NPU = Path("/dev/accel/accel0")
+OVERLAP_SAMPLE_SECONDS = 0.25
+
+
+def require_idle_overlap_npu(device):
+    if not stat.S_ISCHR(device.stat().st_mode):
+        raise RuntimeError("Physical overlap requires an accelerator character device")
+    result = sp.run(["fuser", str(device)], capture_output=True, timeout=5,
+                    env={**os.environ, "LC_ALL": "C"})
+    pids = result.stdout.split()
+    if result.returncode == 0 and pids and all(re.fullmatch(rb"[1-9][0-9]*", pid) for pid in pids):
+        raise RuntimeError(f"Physical overlap refused: {len(set(pids))} visible NPU device holder(s)")
+    if result.returncode != 1 or pids or result.stderr.strip():
+        raise RuntimeError("Physical overlap could not verify visible NPU device holders")
+
+
+def overlap_systemd_invocation(backend):
+    result = sp.run(["systemctl", "--user", "show", "-p", "ActiveState", "-p", "InvocationID",
+                     "-p", "MainPID", "-p", "ControlGroup", unit(backend)],
+                    capture_output=True, text=True, check=True, timeout=3)
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    epoch, pid, group = (values.get(key, "") for key in ("InvocationID", "MainPID", "ControlGroup"))
+    if (values.get("ActiveState") != "active" or not re.fullmatch(r"[a-f0-9]{32}", epoch)
+            or epoch == "0" * 32 or not re.fullmatch(r"[1-9][0-9]*", pid)
+            or Path(group).name != unit(backend)):
+        raise RuntimeError(f"Cannot attest the active managed {backend} invocation")
+    start = proc_start(int(pid))
+    if start is None:
+        raise RuntimeError(f"Managed {backend} service process disappeared")
+    return epoch, int(pid), start, group
+
+
+def overlap_process_group(pid, *, proc_root=Path("/proc")):
+    unified = [line[3:] for line in (proc_root / str(pid) / "cgroup").read_text().splitlines()
+               if line.startswith("0::")]
+    if len(unified) != 1:
+        raise RuntimeError("Physical overlap requires one unified cgroup membership")
+    return unified[0]
+
+
+def overlap_gpu_container(service_group):
+    result = sp.run(["/usr/bin/podman", "container", "inspect", "--format", "{{.Id}} {{.State.Pid}} {{.State.Running}}",
+                     "hos-gufo"], capture_output=True, text=True, check=True, timeout=5)
+    match = re.fullmatch(r"([a-f0-9]{64}) ([1-9][0-9]*) true\s*", result.stdout)
+    if not match:
+        raise RuntimeError("Cannot attest the running HOS Gufo container")
+    container, pid_text = match.groups()
+    pid = int(pid_text)
+    start, group = proc_start(pid), overlap_process_group(pid)
+    path = Path(group)
+    scope_names = {f"libpod-{container}.scope", f"libpod-{container}"}
+    in_service_payload = path.is_relative_to(Path(service_group)) and f"libpod-payload-{container}" in path.parts
+    if start is None or not (scope_names.intersection(path.parts) or in_service_payload):
+        raise RuntimeError("Gufo process does not belong to its container cgroup")
+    return container, pid, start, group
+
+
+def overlap_scope_pids(group, anchor, start, *, cgroup_root=Path("/sys/fs/cgroup")):
+    path = Path(group)
+    if not path.is_absolute() or path.as_posix() != group or ".." in path.parts or path == Path("/"):
+        raise RuntimeError("Invalid managed cgroup scope")
+    listing = (cgroup_root / path.relative_to("/") / "cgroup.procs").read_text().split()
+    if not listing or any(not re.fullmatch(r"[1-9][0-9]*", item) for item in listing):
+        raise RuntimeError("Managed cgroup has no verifiable host processes")
+    pids = {int(item) for item in listing}
+    identities = {pid: proc_start(pid) for pid in sorted(pids)}
+    if (identities.get(anchor) != start or any(value is None for value in identities.values())
+            or any(overlap_process_group(pid) != group for pid in identities)):
+        raise RuntimeError("Managed process or cgroup membership changed")
+    return identities
+
+
+class OverlapDeviceProgress:
+    """Collect only while the worker-overlap runner owns both accelerator leases."""
+
+    def __init__(self):
+        scripts = Path(__file__).resolve().parent
+        self.read_gpu = runpy.run_path(str(scripts / "hos_gpu_activity.py"))["read_gpu_activity"]
+        self.read_npu = runpy.run_path(str(scripts / "hos_xdna_activity.py"))["read_xdna_activity"]
+        self.measure = runpy.run_path(str(scripts / "hos_overlap_measure.py"))["measure_device_progress"]
+
+    def require_idle(self):
+        require_idle_overlap_npu(OVERLAP_NPU)
+        require_exclusive_experiment_fds("Physical overlap")
+        if self.read_npu(OVERLAP_NPU):
+            raise RuntimeError("Physical overlap refused: the NPU still has hardware contexts")
+
+    def gpu_control_snapshot(self):
+        require_exclusive_experiment_fds("Physical overlap")
+        service = overlap_systemd_invocation("gpu")
+        gufo = overlap_gpu_container(service[3])
+        _, pid, start, group = gufo
+        members = overlap_scope_pids(group, pid, start)
+        counters = self.read_gpu(members)
+        if overlap_scope_pids(group, pid, start) != members:
+            raise RuntimeError("Managed GPU process identity changed during the GPU-only control")
+        return (service, gufo, members), counters
+
+    def confirm_gpu_control(self, before):
+        before_owner, before_counters = before
+        after_owner, after_counters = self.gpu_control_snapshot()
+        if after_owner != before_owner:
+            raise RuntimeError("Managed GPU ownership changed across the GPU-only control")
+        delta = sum(max(0, after_counters[key] - before_counters[key])
+                    for key in before_counters.keys() & after_counters.keys())
+        if not delta:
+            raise RuntimeError("GPU-only control did not expose advancing attributed busy-time counters")
+        return delta
+
+    @staticmethod
+    def ownership():
+        gpu, npu = overlap_systemd_invocation("gpu"), overlap_systemd_invocation("npu")
+        gufo = overlap_gpu_container(gpu[3])
+        return gpu, npu, gufo, OverlapDeviceProgress.members(gufo, npu)
+
+    @staticmethod
+    def members(gufo, npu):
+        _, gpu_pid, gpu_start, gpu_group = gufo
+        _, npu_pid, npu_start, npu_group = npu
+        return (overlap_scope_pids(gpu_group, gpu_pid, gpu_start),
+                overlap_scope_pids(npu_group, npu_pid, npu_start))
+
+    def sample(self, ownership):
+        require_exclusive_experiment_fds("Physical overlap")
+        _, npu_service, gufo, expected_members = ownership
+        started = time.monotonic()
+        gpu_members, npu_members = self.members(gufo, npu_service)
+        if (gpu_members, npu_members) != expected_members:
+            raise RuntimeError("Managed accelerator process identity changed before sampling")
+        gpu = self.read_gpu(gpu_members)
+        npu = self.read_npu(OVERLAP_NPU)
+        if any(pid not in npu_members for pid, _ in npu):
+            raise RuntimeError("Foreign NPU hardware context appeared during physical overlap")
+        if self.members(gufo, npu_service) != expected_members:
+            raise RuntimeError("Managed accelerator process identity changed during sampling")
+        return {"started": started, "ended": time.monotonic(), "gpu": gpu, "npu": npu}
+
+    def collect(self, ownership, seconds):
+        deadline = time.monotonic() + seconds
+        samples = []
+        while time.monotonic() < deadline:
+            samples.append(self.sample(ownership))
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(OVERLAP_SAMPLE_SECONDS, remaining))
+        return samples
+
+    def score(self, ownership, samples, drivers):
+        if self.ownership() != ownership:
+            raise RuntimeError("Managed accelerator invocation changed before scoring")
+        result = self.measure(samples, drivers["gpu"].request_spans, drivers["npu"].request_spans)
+        gpu, npu, gufo, _ = ownership
+        return {**result, "samples": len(samples), "gpu_invocation": gpu[0], "npu_invocation": npu[0],
+                "container": gufo[0], "native_context_error_counters": "unavailable"}
+
+
 def validate_worker_overlap(args):
     """GPU LLM server and NPU LLM server: tokens/s each alone vs both together."""
     if args.pairs < 1:
         raise ValueError("--pairs must be at least 1")
+    physical = getattr(args, "device_progress", False)
+    if physical and (not math.isfinite(args.load_seconds) or args.load_seconds <= 0):
+        raise ValueError("Physical overlap requires a finite positive --load-seconds")
     env = host_env()
     th = thresholds(args, env, max_drop=args.max_tps_drop)
     npu_model, gpu_model = NPU_PROFILES[args.npu_profile], MODELS["gpu"]
@@ -3273,43 +3436,74 @@ def validate_worker_overlap(args):
     cleanup = {"verified": False, "errors": []}
     report = {"title": "hos validate worker-overlap: GPU LLM + NPU LLM at the same time", "status": "running",
               "rounds": [], "meta": validation_meta(args, th), "cleanup": cleanup}
+    if physical:
+        report["device_progress_required"] = True
     since, sampler = time.strftime("%Y-%m-%d %H:%M:%S"), MemSampler()
     try:
+        if physical:
+            require_idle_overlap_npu(OVERLAP_NPU)  # Check before requesting a drain of any managed service.
+            progress = OverlapDeviceProgress()
         with validation_session(cleanup=cleanup) as (_, start):
+            if physical:
+                progress.require_idle()
             need = footprint_gib("gpu", env) + footprint_gib(args.npu_profile, env)
             if mem_available_gib() - need < th["floor"]:
                 raise RuntimeError(f"Memory admission refused: MemAvailable {mem_available_gib():.1f} GiB - both "
                                    f"footprints {need:.1f} GiB < floor {th['floor']:.1f} GiB")
             require_local_gpu_model()
-            select_npu_model(npu_model)
+            if not physical:
+                select_npu_model(npu_model)
             sampler.start()
             for i in range(args.pairs):
                 start("gpu", gpu_model)
                 chat_request("gpu", gpu_model, "warm up")
+                if physical:
+                    gpu_control = progress.gpu_control_snapshot()
                 gpu_alone = drive("gpu", gpu_model, args.load_seconds)
+                if physical:
+                    gpu_control_busy = progress.confirm_gpu_control(gpu_control)
+                    progress.require_idle()
+                    select_npu_model(npu_model)
                 start("npu", npu_model)
+                if physical:
+                    progress.sample(progress.ownership())  # Refuse foreign observable contexts before warmup.
                 chat_request("npu", npu_model, "warm up")
+                if physical:
+                    ownership = progress.ownership()
                 both = {"gpu": LoadDriver("gpu", gpu_model, track_requests=True),
                         "npu": LoadDriver("npu", npu_model, track_requests=True)}
                 try:
                     for d in both.values():
                         d.start()
-                    both["gpu"].halt.wait(args.load_seconds)
+                    if physical:
+                        samples = progress.collect(ownership, args.load_seconds)
+                    else:
+                        both["gpu"].halt.wait(args.load_seconds)
                 finally:
                     for d in both.values():
                         d.halt.set()
                     for d in both.values():
                         if d.ident is not None:
                             d.finish()
+                if physical:
+                    if any(d.is_alive() for d in both.values()):
+                        raise RuntimeError("Physical overlap requests did not drain")
+                    progress.sample(ownership)
+                    device_progress = progress.score(ownership, samples, both)
+                    device_progress["gpu_only_busy_ns"] = gpu_control_busy
                 stop("gpu")
                 npu_alone = drive("npu", npu_model, args.load_seconds)
                 stop("npu")
+                if physical:
+                    progress.require_idle()
                 drivers = [gpu_alone, npu_alone, *both.values()]
                 overlap_s = longest_request_overlap(both["gpu"].request_spans, both["npu"].request_spans)
                 report["rounds"].append({"round": i + 1, "gpu_alone": gpu_alone.tps, "npu_alone": npu_alone.tps,
                                          "gpu_both": both["gpu"].tps, "npu_both": both["npu"].tps,
                                          "request_overlap_s": overlap_s,
                                          "errors": [e for d in drivers for e in d.errors]})
+                if physical:
+                    report["rounds"][-1]["device_progress"] = device_progress
         if not cleanup["verified"]:
             raise RuntimeError("Final GPU/NPU server cleanup could not be verified")
         report["status"] = "completed"
@@ -3320,7 +3514,7 @@ def validate_worker_overlap(args):
         report["mem"] = sampler.finish()
         report["kernel_log_available"], report["kernel_errors"] = kernel_log_since(since)
         finish_validation(report, evaluate_worker_overlap(report, th), out, name)
-    return 0
+    return 1 if physical and not report["within_reference"] else 0
 
 def validate(args):
     return validate_overlap(args) if args.what == "overlap" else validate_worker_overlap(args)
@@ -3456,6 +3650,7 @@ def main():
     validation_args(vw)
     vw.add_argument("--load-seconds", type=float, default=60, help="load duration per measurement")
     vw.add_argument("--max-tps-drop", type=float, default=15.0, metavar="PCT")
+    vw.add_argument("--device-progress", action="store_true", help="require attributed GPU busy time and XDNA completions")
     c = subs.add_parser("chat", help="Talk to a local OpenCode model interactively (holds the lease until you quit)")
     c.add_argument("--backend", choices=["gpu","npu","auto"], default="npu",
                    help="npu (default): the always-on NPU; gpu: the Gufo worker model; auto: NPU first for light roles")

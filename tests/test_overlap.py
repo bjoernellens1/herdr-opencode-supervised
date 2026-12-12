@@ -205,6 +205,15 @@ class Evaluation(unittest.TestCase):
             with self.subTest(cleanup=cleanup):
                 self.assertFalse(self.passed(hos.evaluate_worker_overlap(self.worker_report(cleanup=cleanup), self.TH)))
 
+    def test_physical_overlap_requires_attributed_progress_in_every_round(self):
+        report = self.worker_report(device_progress_required=True)
+        self.assertFalse(self.passed(hos.evaluate_worker_overlap(report, self.TH)))
+        for row in report["rounds"]:
+            row["device_progress"] = {"qualified": True}
+        self.assertTrue(self.passed(hos.evaluate_worker_overlap(report, self.TH)))
+        report["rounds"][0]["device_progress"]["qualified"] = False
+        self.assertFalse(self.passed(hos.evaluate_worker_overlap(report, self.TH)))
+
     def test_request_overlap_requires_a_positive_intersection(self):
         self.assertEqual(hos.longest_request_overlap([(0, 2), (4, 7)], [(2, 4), (7, 8)]), 0)
         self.assertEqual(hos.longest_request_overlap([(0, 2), (4, 7)], [(1, 5), (5, 8)]), 2)
@@ -327,6 +336,62 @@ class Validation(Base):
         self.assertEqual(self.events[-2:], ["stop-npu", "stop-gpu"])
         self.assertIn("ctl-start-hos-gpu.service", self.events)
 
+    def test_physical_overlap_refuses_busy_npu_before_service_drain(self):
+        args = argparse.Namespace(pairs=1, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,
+                                  load_seconds=1, max_tps_drop=15.0, what="worker-overlap", device_progress=True)
+        with (patch.object(hos, "require_idle_overlap_npu", side_effect=RuntimeError("visible NPU device holder")),
+              patch.object(hos, "validation_session") as session, patch("sys.stdout", new_callable=io.StringIO)):
+            with self.assertRaisesRegex(RuntimeError, "visible NPU device holder"):
+                hos.validate(args)
+            session.assert_not_called()
+        report = json.loads(next((self.root / "w").glob("*.json")).read_text())
+        self.assertEqual(report["status"], "aborted")
+        self.assertFalse(report["within_reference"])
+
+    def test_physical_overlap_checks_gpu_before_selecting_or_starting_npu(self):
+        args = argparse.Namespace(pairs=1, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,
+                                  load_seconds=0.05, max_tps_drop=15.0, what="worker-overlap", device_progress=True)
+        with (patch.object(hos, "require_idle_overlap_npu"), patch.object(hos, "require_local_gpu_model"),
+              patch.object(hos, "select_npu_model") as select, patch.object(hos, "OverlapDeviceProgress") as collector,
+              patch("sys.stdout", new_callable=io.StringIO)):
+            collector.return_value.confirm_gpu_control.side_effect = RuntimeError("no advancing busy-time counters")
+            with self.assertRaisesRegex(RuntimeError, "no advancing busy-time counters"):
+                hos.validate(args)
+            select.assert_not_called()
+        self.assertIn("ctl-start-hos-gpu.service", self.events)
+        self.assertNotIn("ctl-start-hos-npu.service", self.events)
+
+    def test_physical_overlap_reports_missing_device_progress_and_exits_nonzero(self):
+        args = argparse.Namespace(pairs=1, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,
+                                  load_seconds=0.05, max_tps_drop=15.0, what="worker-overlap", device_progress=True)
+        concurrent = threading.Event()
+        pair = threading.Barrier(2, action=concurrent.set)
+
+        def request(_backend, _model, prompt):
+            if prompt.startswith("[0]") and self.events[-1] == "ctl-start-hos-npu.service":
+                pair.wait(timeout=1)
+            return 100, 5.0
+
+        def collect(_ownership, _seconds):
+            hos.require_exclusive_experiment_fds("Physical overlap test")
+            self.assertTrue(concurrent.wait(timeout=2))
+            return []
+
+        with (patch.object(hos, "require_idle_overlap_npu"), patch.object(hos, "require_local_gpu_model"),
+              patch.object(hos, "OverlapDeviceProgress") as collector,
+              patch.object(hos, "chat_request", side_effect=request), patch("sys.stdout", new_callable=io.StringIO)):
+            collector.return_value.collect.side_effect = collect
+            collector.return_value.confirm_gpu_control.return_value = 800
+            collector.return_value.score.return_value = {"qualified": False, "reason": "no_device_delta"}
+            self.assertEqual(hos.validate(args), 1)
+        report = json.loads(next((self.root / "w").glob("*.json")).read_text())
+        self.assertEqual(report["rounds"][0]["device_progress"],
+                         {"qualified": False, "reason": "no_device_delta", "gpu_only_busy_ns": 800})
+        self.assertEqual(report["cleanup"], {"verified": True, "errors": []})
+        self.assertFalse(report["within_reference"])
+        for name in ("gpu", "npu", hos.experiment_lock("gpu"), hos.experiment_lock("npu")):
+            self.assertEqual(hos.lease_status(name), "free")
+
     def test_worker_overlap_aborts_when_final_cleanup_fails(self):
         args = argparse.Namespace(pairs=1, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,
                                   load_seconds=0.05, max_tps_drop=15.0, what="worker-overlap")
@@ -381,6 +446,66 @@ class Validation(Base):
         self.assertEqual(report["cleanup"]["errors"][0]["backend"], "npu")
         self.assertEqual(self.events[-2:], ["stop-npu", "stop-gpu"])
         self.assertEqual(hos.lease_status("gpu"), "free")
+
+
+class PhysicalOwnership(Base):
+    def test_gpu_control_requires_an_advancing_matched_counter(self):
+        progress = object.__new__(hos.OverlapDeviceProgress)
+        key = ("0000:c4:00.0", 12, "gfx")
+        before = ("owner", {key: 100})
+        with patch.object(progress, "gpu_control_snapshot", return_value=("owner", {key: 101})):
+            self.assertEqual(progress.confirm_gpu_control(before), 1)
+        with patch.object(progress, "gpu_control_snapshot", return_value=("owner", {})):
+            with self.assertRaisesRegex(RuntimeError, "did not expose advancing"):
+                progress.confirm_gpu_control(before)
+        with patch.object(progress, "gpu_control_snapshot", return_value=("replacement", {key: 101})):
+            with self.assertRaisesRegex(RuntimeError, "ownership changed"):
+                progress.confirm_gpu_control(before)
+
+    def test_podman_accepts_exact_scope_and_nested_managed_payload(self):
+        container = "a" * 64
+        service = "/app.slice/hos-gpu.service"
+        observed = subprocess.CompletedProcess([], 0, stdout=f"{container} 11 true\n")
+        with (patch.object(hos.sp, "run", return_value=observed), patch.object(hos, "proc_start", return_value="71"),
+              patch.object(hos, "overlap_process_group") as group):
+            for path in (f"/app.slice/libpod-{container}.scope/container", f"{service}/libpod-payload-{container}"):
+                group.return_value = path
+                self.assertEqual(hos.overlap_gpu_container(service), (container, 11, "71", path))
+            group.return_value = f"/app.slice/other.service/libpod-payload-{container}"
+            with self.assertRaisesRegex(RuntimeError, "does not belong"):
+                hos.overlap_gpu_container(service)
+
+    def test_scope_read_rejects_reused_or_outside_pid(self):
+        group = "/worker.slice/hos-npu.service"
+        cgroup = self.root / group.lstrip("/")
+        cgroup.mkdir(parents=True)
+        (cgroup / "cgroup.procs").write_text("20\n21\n")
+        with (patch.object(hos, "proc_start", side_effect={20: "71", 21: "72"}.get),
+              patch.object(hos, "overlap_process_group", return_value=group) as membership):
+            self.assertEqual(hos.overlap_scope_pids(group, 20, "71", cgroup_root=self.root), {20: "71", 21: "72"})
+            with self.assertRaisesRegex(RuntimeError, "membership changed"):
+                hos.overlap_scope_pids(group, 20, "old", cgroup_root=self.root)
+            membership.side_effect = (group, "/worker.slice/other.service")
+            with self.assertRaisesRegex(RuntimeError, "membership changed"):
+                hos.overlap_scope_pids(group, 20, "71", cgroup_root=self.root)
+
+    def test_sample_requires_real_private_leases_and_rejects_foreign_context(self):
+        progress = object.__new__(hos.OverlapDeviceProgress)
+        ownership = (("gpu-epoch", 10, "1", "/gpu.service"), ("npu-epoch", 20, "2", "/npu.service"),
+                     ("container", 11, "3", "/gufo.scope"), ({11: "3"}, {20: "2"}))
+        npu_reads = iter(({(20, 1): (8, None)}, {(99, 2): (10, None)}))
+        progress.read_npu = lambda _device: next(npu_reads)
+        progress.read_gpu = lambda _pids: {("0000:c4:00.0", 12, "gfx"): 800}
+        with self.assertRaisesRegex(RuntimeError, "Physical overlap requires inherited"):
+            progress.sample(ownership)
+        groups = {"/npu.service": {20: "2"}, "/gufo.scope": {11: "3"}}
+        leases = ("gpu", "npu", hos.experiment_lock("gpu"), hos.experiment_lock("npu"))
+        with (contextlib.ExitStack() as stack,
+              patch.object(hos, "overlap_scope_pids", side_effect=lambda group, *_: groups[group])):
+            hos.acquire(stack, leases)
+            self.assertEqual(progress.sample(ownership)["npu"], {(20, 1): (8, None)})
+            with self.assertRaisesRegex(RuntimeError, "Foreign NPU"):
+                progress.sample(ownership)
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,9 +58,19 @@ hos validate worker-overlap --pairs 3 --npu-profile balanced --load-seconds 60
 
 Procedure, per round: start the GPU model (Qwen4, `hos-qwen4`) and drive it alone for `--load-seconds`; start the NPU model and drive both at once; stop the GPU model and drive the NPU alone; stop it. Fixed prompts with a counter nonce, one stream per model, tokens/s from the API's `usage`. Reference thresholds: median tokens/s drop of each side (alone to together) <= 15 % (`--max-tps-drop`), no request or kernel errors, MemAvailable floor held. It refuses to start if both footprints plus the floor do not fit. Expected runtime about 10 to 11 minutes for 3 rounds. Rerun with `--npu-profile quality` to check the largest combination (about 78 GiB for both models). Use `hos experiment --exclusive` for latency-sensitive or low-memory experiments.
 
-Each round requires positive throughput for both models in their solo and concurrent phases. The report records `request_overlap_s`, the longest interval when successful GPU and NPU requests were both in flight as measured by the client. A round needs positive request overlap to pass. Use GPU and XRT telemetry during physical qualification to verify device activity and rule out unrelated workloads.
+Each round requires positive throughput for both models in their solo and concurrent phases. The report records `request_overlap_s`, the longest interval when successful GPU and NPU requests were both in flight as measured by the client. A round needs positive request overlap to pass.
 
-The report also requires verified final shutdown of both managed services. It records cleanup errors by backend and preserves the original error if the run was already interrupted or failed.
+For direct device evidence, use a dedicated hardware window on Linux x86-64 with cgroup v2.
+
+```bash
+hos validate worker-overlap --device-progress --pairs 3 --npu-profile balanced --load-seconds 60
+```
+
+This mode uses the validation runner's exclusive HOS accelerator reservations. A visible NPU holder blocks entry before any HOS service drain. After acquisition, the read-only XDNA query checks for remaining hardware contexts. The runner attests both service invocations and the Gufo container, checks for advancing per-client AMDGPU busy time in the GPU-only control, and verifies its process identities across sampling. A valid round shows an increase in both attributed GPU busy time and XDNA command completions within a sample bracket of at most one second, inside successful requests on both lanes. The JSON report records each qualifying window and its per-client or per-context deltas. [Linux DRM usage statistics](https://docs.kernel.org/gpu/drm-usage-stats.html) · [XDNA context query in Linux 7.2.13](https://github.com/gregkh/linux/blob/v7.2.13/drivers/accel/amdxdna/aie2_pci.c#L1059-L1091)
+
+The XDNA query can resume the device and request firmware health. Its per-context error field is unavailable on the checked kernel, so the existing kernel journal check remains required. These samples establish progress within the same interval. Keep the hardware window free of other work because `fuser` and sampled contexts have limited visibility. A Gufo HIP workload or kernel may expose unavailable or static DRM engine counters. The GPU-only control then refuses the physical mode before loading the NPU. The hardware path still needs a reserved run.
+
+The report also requires verified final shutdown of both managed services. It records cleanup errors by backend and preserves the original error if the run was already interrupted or failed. The physical mode exits nonzero if any reference check fails.
 
 ## F. Token economy and quality
 

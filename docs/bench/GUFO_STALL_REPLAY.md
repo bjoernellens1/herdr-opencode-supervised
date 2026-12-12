@@ -296,5 +296,46 @@ The helper recorded injection and confirmation without dead-context cleanup.
 A separate managed invocation with the ordinary launcher completed a new
 64-token request. Both invocations released, and the normal service states
 and external NPU holders matched the pre-run checks. The injected request
-was sent once. Physical reset, scheduler-stall expiry, and automatic gateway
-replacement after a real GPU failure remain separate acceptance checks.
+was sent once. Physical reset and automatic gateway replacement after a real
+GPU failure remain separate acceptance checks.
+
+### Blocked-writer probe on the pinned image
+
+A 2026-12-12 host run tried the pinned upstream blocked-writer case with the
+same managed Q4/MTP profile. The warm request and the streaming request
+completed, including all 128 requested streaming tokens. The writer-block
+marker was absent, so the wrapper left the fault disarmed.
+The service and all four leases returned to their pre-run state.
+
+The pinned server uses the asynchronous Rust HTTP transport. Qualification
+of its blocked-writer shutdown path remains open. This outcome leaves the
+verified buffered device loss and the configurable scheduler timer as
+separate tests. [Pinned upstream case](https://github.com/gufo-org/gufo/blob/06aea4c2a05a199eb053e10a14ec6ee4b858673f/tests/functional/device_loss.py)
+
+### Managed scheduler timer expiry
+
+```bash
+hos experiment --exclusive -- python3 -B docs/bench/gufo-managed-scheduler-stall.py \
+  --output /absolute/private/new-receipt
+```
+
+The runner checks the exact pinned image and executable, then builds a private
+helper for one Qwen4 scheduler call. The helper pauses its own process just
+before the HIP upload. The Gufo scheduler monitor continues running. The
+managed Q4/MTP 128K single-slot profile uses `--stall-timeout-ms 60000` and
+disables both checkpoint caches. HOS holds all four experiment leases.
+
+On 2026-12-12 the release control resumed after 1.043 seconds and completed
+32 tokens in the original invocation. The sustained hold ran on the same
+scheduler thread. Gufo recorded its native scheduler-loss reason 70.934
+seconds after the held upload and exited normally with status 75. The request
+opened a native SSE stream and emitted zero model output. A separately
+started clean invocation generated 64 tokens. Both managed invocations,
+the four leases, the original configuration and the unrelated NPU holders
+were verified after cleanup. Automatic gateway replacement remains open.
+
+The initial held run also recorded native expiry at 72.129 seconds and exit
+75. Duplicate journal lines with different line endings caused its receipt
+to fail before replacement. The completed rerun used the corrected parser.
+Its private `native-gufo-scheduler-stall.VO5lD1/run/verification.json` receipt
+has SHA-256 `ab6934d09de11a7b9852b6e46172c2658ea883217efd677ae8ad5e1ebae04e2d`.

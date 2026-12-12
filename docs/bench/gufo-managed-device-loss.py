@@ -27,6 +27,7 @@ BINARY = "/nix/store/0jzn0iq9mylvcgi5293iawli858p9w5w-gufo-0.41.0/bin/.gufo-wrap
 ROCM = "/nix/store/88jjsz00km321bcl9851aiwwdig79b4l-rocm-runtime-10.1/lib"
 MARKERS = "/hos-loss/markers"
 PRELOAD = "/hos-loss/libdevice_loss_faults.so"
+RECEIVED_POST = re.compile(r"\brequest=(r[1-9][0-9]{0,11}) event=received method=POST path=(\S+) body_bytes=(\d+)\b")
 
 
 def require(condition, message):
@@ -34,11 +35,15 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def completion_payload(prompt, tokens, *, stream):
+    return json.dumps({"model": "hos-qwen4", "prompt": prompt, "stream": stream, "ignore_eos": True,
+                       "temperature": 0, "max_tokens": tokens, "cache_prompt": False}).encode()
+
+
 def request(prompt, *, tokens=64):
-    payload = {"model": "hos-qwen4", "prompt": prompt, "stream": False, "ignore_eos": True,
-               "temperature": 0, "max_tokens": tokens, "cache_prompt": False}
     with closing(http.client.HTTPConnection("127.0.0.1", 18080, timeout=15)) as conn:
-        conn.request("POST", "/v1/completions", json.dumps(payload), {"Content-Type": "application/json"})
+        conn.request("POST", "/v1/completions", completion_payload(prompt, tokens, stream=False),
+                     {"Content-Type": "application/json"})
         with conn.getresponse() as response:
             data = response.read(65537)
             require(len(data) <= 65536, "oversized native completion response")

@@ -210,6 +210,32 @@ mode uses no daemon startup, thread attachment, or agent turns. Use
 reviewed approval for handback. An authenticated provider transition is
 still an open qualification. [Pinned Codex account protocol](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L330-L364)
 
+### Watch for verified exhaustion
+
+The explicit watch command requires the effective auto-failover policy, the
+current cloud holder and generation, and the approved full HEAD of a linked
+worktree on the current native core. Start it alongside the relevant native
+quota hook or scoped Codex account watcher.
+
+```bash
+HOS_SUPERVISOR_POLICY=auto-failover hos-activate --project project-name watch \
+  --source codex --cloud-holder codex:main --generation 7 \
+  --local-holder local-supervisor --worktree /absolute/approved-linked-checkout \
+  --revision "$approved_git_head" --watch-timeout 300
+```
+
+The watch requires matching pinned native Claude hook evidence or scoped
+Codex account evidence. It leaves the cloud owner active while the lane is
+busy or the evidence is unavailable. Reservation binds the verified episode
+and newest observation, and readiness rechecks that evidence. The command
+uses the same one-attempt ledger as explicit launch. It stops on ownership
+change or a terminal attempt outcome. A pending attempt with uncertain
+native effects requires reconciliation. Watched supervisors start with
+read-only authority and no inherited worker delegation. Handback and cloud
+resume use their separate approved operations. The private native fixture
+verified this path using a simulated scoped Codex observation. Authenticated
+provider activation still requires a live qualification.
+
 ### Signal writes and recovery guard
 
 `hos-supervisor signal --expect-exhausted ID` records a recovery only if that exhaustion remains the

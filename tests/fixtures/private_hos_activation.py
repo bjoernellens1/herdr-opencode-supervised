@@ -57,7 +57,7 @@ def load_launcher():
 
 
 def probe(args, after_activation=None, *, evidence_key="recovery", before_activation=None,
-          gateway_handler=StaticGateway, expect_model_turn=False):
+          gateway_handler=StaticGateway, expect_model_turn=False, launch_activation=None):
     if (args.outside_netns == os.readlink("/proc/self/ns/net")
             or {name for _, name in socket.if_nameindex()} != {"lo"}
             or any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel"))):
@@ -114,7 +114,6 @@ def probe(args, after_activation=None, *, evidence_key="recovery", before_activa
         if not Path(env["HC_SOCKET"]).is_socket():
             raise RuntimeError("Herdr did not bind the private fixture socket")
         stack.callback(native, "server", "stop", "--json")
-        controller("signal", "--source", "codex", "--kind", "quota_exhausted", "--dedupe", "fixture")
         with patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()) as out:
             launcher = load_launcher()
             hos = launcher.load_hos()
@@ -122,8 +121,12 @@ def probe(args, after_activation=None, *, evidence_key="recovery", before_activa
             # current host memory load. The only server is the static gateway.
             hos.mem_available_gib = lambda: 100.0
             launcher.load_hos = lambda: hos
-            rc = launcher.main(["--project", PROJECT, "launch", "--source", "codex", "--cloud-holder", CLOUD,
-                                "--generation", "1", "--local-holder", LOCAL, "--worktree", str(checkout), "--wait", "12"])
+            if launch_activation is None:
+                controller("signal", "--source", "codex", "--kind", "quota_exhausted", "--dedupe", "fixture")
+                rc = launcher.main(["--project", PROJECT, "launch", "--source", "codex", "--cloud-holder", CLOUD,
+                                    "--generation", "1", "--local-holder", LOCAL, "--worktree", str(checkout), "--wait", "12"])
+            else:
+                rc = launch_activation(checkout, env, native, controller, launcher)
         if rc:
             raise RuntimeError(f"private HOS launcher returned {rc}")
         attempt = json.loads(out.getvalue())

@@ -1,3 +1,5 @@
+from contextlib import closing
+import hashlib
 import json
 import select
 import signal
@@ -12,6 +14,8 @@ from test_supervisor import SupBase
 
 
 RECOVERY_CHILD = Path(__file__).with_name("fixtures") / "recovery_process.py"
+QUOTA_HOOK = Path(__file__).resolve().parents[1] / "scripts" / "hos-quota-hook"
+SCOPE_DIGEST = "b" * 64
 
 
 class ActivationController(SupBase):
@@ -26,9 +30,9 @@ class ActivationController(SupBase):
     def call(self, *args, **kwargs):
         return self.sup_json("--project", self.project, *args, **kwargs)
 
-    def request(self, command, *args, lanes=None, generation=1, source="codex", **kwargs):
+    def request(self, command, *args, lanes=None, generation=1, source="codex", cloud_holder="codex:default", **kwargs):
         return self.call(
-            command, "--source", source, "--cloud-holder", "codex:default", "--local-holder", "local-supervisor",
+            command, "--source", source, "--cloud-holder", cloud_holder, "--local-holder", "local-supervisor",
             "--generation", str(generation), "--lanes", json.dumps({"gpu": self.gpu} if lanes is None else lanes),
             *args, **kwargs,
         )
@@ -47,6 +51,145 @@ class ActivationController(SupBase):
         owner = self.call("owner")
         self.assertEqual((owner["holder"], owner["generation"], owner["state"], owner["pending_holder"]),
                          (holder, generation, state, pending))
+
+    def codex_quota_detail(self, reset_offset=3600):
+        return {"windows": {"primary": {"resetsAt": int(time.time()) + reset_offset, "windowDurationMins": 300}},
+                "exhausted": ["primary"], "reached": None}
+
+    def codex_quota_key(self, detail, scope=SCOPE_DIGEST):
+        signature = hashlib.sha256(json.dumps(dict(detail, account_scope=scope), sort_keys=True).encode()).hexdigest()[:16]
+        return f"{detail['windows']['primary']['resetsAt']}|{signature}"
+
+    def scoped_codex_signal(self, reset_offset=3600, generation=1, holder="codex:default"):
+        detail = self.codex_quota_detail(reset_offset)
+        return self.call("signal", "--source", "codex", "--kind", "quota_exhausted", "--expect-holder", holder,
+                         "--expect-generation", str(generation), "--account-scope", SCOPE_DIGEST,
+                         "--dedupe", self.codex_quota_key(detail), "--detail", json.dumps(detail))["id"]
+
+    def claude_hook(self, event):
+        env = dict(self.env, HOS_SUPERVISOR_PROJECT=self.project,
+                   HOS_SUPERVISOR_ID="claude:cloud", HOS_SUPERVISOR_GEN="1")
+        result = subprocess.run([sys.executable, "-B", QUOTA_HOOK, "claude", "--pinned"],
+                                input=json.dumps(event), env=env, text=True, capture_output=True,
+                                timeout=5, check=True)
+        self.assertEqual((result.stdout, result.stderr), ("", ""))
+
+    def test_verified_feed_refuses_manual_observations_and_unscoped_codex(self):
+        manual = self.signal("operator")
+        self.assertEqual(self.request("activation-plan")["signal_id"], manual)
+        refusal = {"status": "idle", "reason": "unverified_quota_feed"}
+        self.assertEqual(self.request("activation-plan", "--verified-feed"), refusal)
+        self.assertEqual(self.request("activation-reserve", "--verified-feed", "--signal-id", str(manual)), refusal)
+        pinned = ("--expect-holder", "codex:default", "--expect-generation", "1")
+        self.call("signal", "--source", "codex", "--kind", "quota_exhausted", "--dedupe", "unscoped", *pinned)
+        self.assertEqual(self.request("activation-plan", "--verified-feed"), refusal)
+        self.call("signal", "--source", "codex", "--kind", "quota_exhausted", "--account-scope", SCOPE_DIGEST,
+                  "--dedupe", "manually asserted scope", *pinned)
+        self.assertEqual(self.request("activation-plan", "--verified-feed"), refusal)
+        self.verify_owner("codex:default", 1)
+        self.assertIsNone(self.call("activation-status"))
+
+    def test_verified_feed_reserves_stable_anchor_and_exact_latest_observation(self):
+        first = self.scoped_codex_signal()
+        latest = self.scoped_codex_signal(7200)
+        plan = self.request("activation-plan", "--verified-feed")
+        self.assertEqual((plan["status"], plan["signal_id"], plan["observed_signal_id"]), ("ready", first, latest))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.request("activation-reserve", "--verified-feed",
+                                                           "--signal-id", str(first)), range(4)))
+        reserved, = [result["attempt"] for result in results if result["status"] == "reserved"]
+        self.assertEqual({result["attempt"]["id"] for result in results}, {reserved["id"]})
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db:
+            binding = db.execute("SELECT observation_id, account_scope FROM verified_activation_feeds WHERE attempt_id=?",
+                                 (reserved["id"],)).fetchone()
+        self.assertEqual(binding, (latest, SCOPE_DIGEST))
+        active = self.call("activation-finalize", "--receipt", self.outcome(reserved, "ready", "terminal-1"))
+        self.assertEqual(active["state"], "active")
+        self.verify_owner("local-supervisor", 2)
+
+    def test_verified_feed_rechecks_latest_provenance_after_plan(self):
+        exhausted = self.scoped_codex_signal()
+        self.assertEqual(self.request("activation-plan", "--verified-feed")["signal_id"], exhausted)
+        self.signal("more recent manual observation")
+        self.assertEqual(self.request("activation-reserve", "--verified-feed", "--signal-id", str(exhausted))["reason"],
+                         "unverified_quota_feed")
+        self.verify_owner("codex:default", 1)
+
+    def test_verified_feed_refuses_passed_reset_and_malformed_classification(self):
+        expired = self.scoped_codex_signal(-1)
+        self.assertEqual(self.request("activation-plan", "--verified-feed")["reason"], "no_current_exhaustion")
+        self.assertEqual(self.request("activation-reserve", "--verified-feed", "--signal-id", str(expired))["reason"],
+                         "no_current_exhaustion")
+        detail = dict(self.codex_quota_detail(), reached=[])
+        self.call("signal", "--source", "codex", "--kind", "quota_exhausted", "--expect-holder", "codex:default",
+                  "--expect-generation", "1", "--account-scope", SCOPE_DIGEST,
+                  "--dedupe", self.codex_quota_key(detail), "--detail", json.dumps(detail))
+        self.assertEqual(self.request("activation-plan", "--verified-feed")["reason"], "unverified_quota_feed")
+        self.verify_owner("codex:default", 1)
+
+    def test_verified_feed_rejects_expired_and_retired_observations(self):
+        old = self.scoped_codex_signal()
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE signals SET ts=? WHERE id=?", (time.time() - 7 * 3600, old))
+        self.assertEqual(self.request("activation-plan", "--verified-feed")["reason"], "no_current_exhaustion")
+        retired = self.scoped_codex_signal(7200)
+        self.call("transfer", "--to", "codex:replacement")
+        self.assertEqual(self.request("activation-plan", "--verified-feed", generation=2,
+                                      cloud_holder="codex:replacement")["reason"], "unverified_quota_feed")
+        self.assertEqual(self.request("activation-reserve", "--verified-feed", "--signal-id", str(retired),
+                                      generation=2, cloud_holder="codex:replacement")["reason"], "unverified_quota_feed")
+        self.verify_owner("codex:replacement", 2)
+
+    def test_verified_feed_cannot_adopt_an_existing_legacy_reservation(self):
+        exhausted = self.scoped_codex_signal()
+        self.assertEqual(self.reserve(exhausted)["status"], "reserved")
+        result = self.request("activation-reserve", "--verified-feed", "--signal-id", str(exhausted))
+        self.assertEqual(result, {"status": "idle", "reason": "unverified_quota_feed"})
+
+    def test_verified_feed_finalization_does_not_follow_replaced_scope(self):
+        exhausted = self.scoped_codex_signal()
+        result = self.request("activation-reserve", "--verified-feed", "--signal-id", str(exhausted))
+        self.assertEqual(result["status"], "reserved")
+        attempt = result["attempt"]
+        scope = "e" * 64
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            detail, = db.execute("SELECT detail FROM signals WHERE id=?", (exhausted,)).fetchone()
+            db.execute("UPDATE quota_account_evidence SET scope=? WHERE signal_id=?", (scope, exhausted))
+            db.execute("UPDATE quota_owner_pins SET natural_key=? WHERE signal_id=?",
+                       (self.codex_quota_key(json.loads(detail), scope), exhausted))
+        finalized = self.call("activation-finalize", "--receipt", self.outcome(attempt, "ready", "terminal-1"))
+        self.assertEqual((finalized["state"], finalized["reason"]), ("needs_reconciliation", "quota_signal_changed"))
+        self.verify_owner("codex:default", 2, "activation_pending", "local-supervisor")
+
+    def test_verified_feed_finalization_does_not_fall_back_to_older_observation(self):
+        anchor = self.scoped_codex_signal()
+        latest = self.scoped_codex_signal(7200)
+        attempt = self.request("activation-reserve", "--verified-feed", "--signal-id", str(anchor))["attempt"]
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE signals SET ts=? WHERE id=?", (time.time() - 7 * 3600, latest))
+        finalized = self.call("activation-finalize", "--receipt", self.outcome(attempt, "ready", "terminal-1"))
+        self.assertEqual((finalized["state"], finalized["reason"]), ("needs_reconciliation", "quota_signal_changed"))
+        self.verify_owner("codex:default", 2, "activation_pending", "local-supervisor")
+
+    def test_verified_claude_feed_rechecks_native_recovery_before_finalizing(self):
+        self.project = "hos-claude"
+        self.call("init", "--holder", "claude:cloud")
+        source = {"source": "claude", "cloud_holder": "claude:cloud"}
+        self.call("signal", "--source", "claude", "--kind", "quota_exhausted",
+                  "--expect-holder", "claude:cloud", "--expect-generation", "1")
+        self.assertEqual(self.request("activation-plan", "--verified-feed", **source)["reason"], "unverified_quota_feed")
+        session = "quota-fixture-native-claude"
+        self.claude_hook({"hook_event_name": "StopFailure", "error": "rate_limit", "session_id": session})
+        plan = self.request("activation-plan", "--verified-feed", **source)
+        self.assertEqual(plan["status"], "ready")
+        self.assertEqual(plan["signal_id"], plan["observed_signal_id"])
+        attempt = self.request("activation-reserve", "--verified-feed", "--signal-id", str(plan["signal_id"]),
+                               **source)["attempt"]
+        self.claude_hook({"hook_event_name": "Stop", "stop_hook_active": False, "session_id": session,
+                          "last_assistant_message": "Fixture complete."})
+        finalized = self.call("activation-finalize", "--receipt", self.outcome(attempt, "ready", "terminal-1"))
+        self.assertEqual((finalized["state"], finalized["reason"]), ("needs_reconciliation", "quota_signal_changed"))
+        self.verify_owner("claude:cloud", 2, "activation_pending", "local-supervisor")
 
     def test_requires_project_and_opt_in_with_matching_source(self):
         signal = self.signal("initial")

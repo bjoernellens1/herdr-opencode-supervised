@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in launch and reconciliation for one managed HOS supervisor reservation."""
+"""Opt-in watch, launch and reconciliation for one managed HOS supervisor reservation."""
 import argparse
 import contextlib
 import fcntl
@@ -256,6 +256,9 @@ def observe(hos, attempt, intent):
         return "unknown", address
     if attempt.get("trigger") == "bootstrap" and not checkout_matches(hos, intent["root"], attempt["revision"]):
         return "unknown", address
+    if intent.get("verified_feed") is True and (
+            not checkout_matches(hos, intent["root"], intent["revision"], clean_env=True) or core_id() != intent["core"]):
+        return "unknown", address
     env, lanes = qualified_lanes(hos)
     if (lanes.get(attempt["backend"]) != attempt["profile"]
             or lane_state(hos, attempt["backend"], attempt["profile"], env, agent_pid=pid) != "ready"):
@@ -269,12 +272,14 @@ def finalize(attempt, outcome, address=None):
                       json.dumps(dict(receipt, outcome=outcome, terminal=address)))
 
 
-def reconcile(hos, attempt, intent, wait, *, cancel=False):
+def reconcile(hos, attempt, intent, wait, *, cancel=False, lock=None):
     if not isinstance(intent, dict) or any(intent.get(key) != attempt[key] for key in IDENTITY):
         raise RuntimeError("launch intent does not match the reserved project and generation")
     if attempt.get("trigger") == "bootstrap" and (intent.get("root"), intent.get("revision")) != (
             attempt["worktree"], attempt["revision"]):
         raise RuntimeError("bootstrap intent does not match the reserved checkout and revision")
+    if intent.get("verified_feed") is True and not REVISION.fullmatch(str(intent.get("revision", ""))):
+        raise RuntimeError("watched activation has no approved full Git HEAD in its launch intent")
     if attempt["state"] not in PENDING:
         return attempt
     if cancel and intent["phase"] == "submitted":
@@ -289,25 +294,59 @@ def reconcile(hos, attempt, intent, wait, *, cancel=False):
                 pass  # Verify the terminal's observed outcome even after a lost response.
     deadline = time.monotonic() + wait
     while True:
+        with launch_lock(lock) if lock else contextlib.nullcontext(True) as acquired:
+            if acquired:
+                if lock:
+                    current = controller(attempt["project"], "activation-status", "--attempt", attempt["id"])
+                    if not isinstance(current, dict) or any(current.get(key) != attempt[key] for key in IDENTITY):
+                        raise RuntimeError("activation changed before watch reconciliation")
+                    if current["state"] != "reserved":
+                        return current
+                    attempt = current
+                try:
+                    outcome, address = observe(hos, attempt, intent)
+                except (OSError, RuntimeError, ValueError, sp.SubprocessError):
+                    outcome, address = "unknown", None
+                if cancel and outcome == "ready":
+                    outcome = "unknown"
+                if lock and outcome != "absent" and not watch_allowed(controller(attempt["project"], "policy")):
+                    return finalize(attempt, "unknown", address)
+                if outcome != "unknown" or time.monotonic() >= deadline:
+                    return finalize(attempt, outcome, address)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 and not acquired:
+            raise RuntimeError(f"launcher busy after native submission; reconcile attempt {attempt['id']}")
+        time.sleep(max(0, min(0.25, remaining)))
+
+
+def checkout_matches(hos, root, revision, **git_options):
+    return (str(hos.check_worktree(root)) == root
+            and hos.git(root, "rev-parse", "--verify", "HEAD", **git_options) == revision)
+
+
+@contextlib.contextmanager
+def launch_lock(path):
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as guard:
         try:
-            outcome, address = observe(hos, attempt, intent)
-        except (OSError, RuntimeError, ValueError, sp.SubprocessError):
-            outcome, address = "unknown", None
-        if cancel and outcome == "ready":
-            outcome = "unknown"
-        if outcome != "unknown" or time.monotonic() >= deadline:
-            break
-        time.sleep(0.25)
-    return finalize(attempt, outcome, address)
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
 
 
-def checkout_matches(hos, root, revision):
-    return str(hos.check_worktree(root)) == root and hos.git(root, "rev-parse", "--verify", "HEAD") == revision
+def watch_allowed(policy):
+    return isinstance(policy, dict) and policy.get("policy") == "auto-failover" and policy.get("quota_activation") is True
 
 
-def activate(args, hos, directory):
+def idle(reason):
+    return {"status": "idle", "reason": reason}
+
+
+def submit_activation(args, hos, directory, *, watched_core=None, watch_deadline=None):
     root = str(hos.check_worktree(args.worktree))
-    configured = os.environ.get(DELEGATION_SCOPE)
+    watching = watched_core is not None
+    configured = None if watching else os.environ.get(DELEGATION_SCOPE)
     delegation = None if configured is None else str(hos.delegation_worktree(Path(root), configured))
     env, profiles = qualified_lanes(hos)
     bootstrap = args.command == "bootstrap"
@@ -328,12 +367,29 @@ def activate(args, hos, directory):
                    *(("--holder", args.holder) if args.holder else ()))
     else:
         kind = "activation"
-        request = (*common, "--source", args.source, "--cloud-holder", args.cloud_holder)
+        request = (*common, "--source", args.source, "--cloud-holder", args.cloud_holder,
+                   *(("--verified-feed",) if watching else ()))
     plan = controller(args.project, kind + "-plan", *request)
+    if not isinstance(plan, dict) or "status" not in plan:
+        raise RuntimeError("activation controller returned an invalid plan")
     if plan["status"] != "ready":
-        return plan
+        return plan, None
+    if watching:
+        backend = plan.get("backend")
+        if (type(plan.get("signal_id")) is not int or plan["signal_id"] <= 0 or not isinstance(backend, str)
+                or states.get(backend) != {"profile": plan.get("profile"), "qualified": True, "state": "ready"}):
+            raise RuntimeError("watch received a plan without an exact ready lane and quota signal")
     core = core_id()
     terminals()  # Confirm a reachable, parseable native inventory before fencing.
+    if watching:
+        if core != watched_core or core_id() != watched_core:
+            raise RuntimeError("Herdr server changed while watching for activation")
+        if not checkout_matches(hos, args.worktree, args.revision, clean_env=True):
+            raise RuntimeError("watch requires the operator-approved full Git HEAD in a linked worktree")
+        if not watch_allowed(controller(args.project, "policy")):
+            return idle("policy_changed"), None
+        if time.monotonic() >= watch_deadline:
+            return {**idle("watch_timeout"), "watch_timed_out": True}, None
     approval = ("--approve",) if bootstrap else ("--signal-id", str(plan["signal_id"]))
     attempt_id = uuid.uuid4().hex
     planned = {"id": attempt_id, "project": args.project, "generation": args.generation + 1,
@@ -342,34 +398,47 @@ def activate(args, hos, directory):
     path = directory / (attempt_id + ".json")
     intent = {key: planned[key] for key in IDENTITY}
     intent.update(core=core, root=root, argv=launch_argv(planned, root, args.policy, delegation), phase="prepared", terminal=None)
-    if bootstrap:
+    if bootstrap or watching:
         intent["revision"] = args.revision
+    if watching:
+        intent["verified_feed"] = True
     # A committed reservation can lose its reply. Keep the exact pre-submission proof durable first.
     save_intent(path, intent)
+    if watching and time.monotonic() >= watch_deadline:
+        path.unlink()
+        return idle("watch_timeout"), None
     result = controller(args.project, kind + "-reserve", *request, *approval, "--attempt-id", attempt_id)
+    if not isinstance(result, dict):
+        raise RuntimeError("reservation returned an invalid result; prepared launch intent retained")
     status = result.get("status")
     if status in ("idle", "queued", "already_attempted"):
         if (result.get("attempt") or {}).get("id") != attempt_id:
             path.unlink()
-        return result
+        return result, None
     if status != "reserved":
         raise RuntimeError("reservation returned an unrecognized status; prepared launch intent retained")
-    attempt = result["attempt"]
-    if (any(attempt.get(key) != value for key, value in planned.items()) or attempt.get("state") != "reserved"
-            or attempt.get("terminal") is not None
-            or (bootstrap and (attempt.get("worktree"), attempt.get("revision")) != (root, args.revision))):
+    attempt = result.get("attempt")
+    if (not isinstance(attempt, dict) or any(attempt.get(key) != value for key, value in planned.items())
+            or attempt.get("state") != "reserved" or attempt.get("terminal") is not None
+            or (bootstrap and (attempt.get("worktree"), attempt.get("revision")) != (root, args.revision))
+            or (watching and (attempt.get("source"), attempt.get("cloud_holder"), attempt.get("cloud_generation"),
+                              attempt.get("signal_id")) != (args.source, args.cloud_holder, args.generation, plan["signal_id"]))):
         raise RuntimeError("reservation does not match the prepared launch intent")
     env, profiles = qualified_lanes(hos)
     backend, profile = attempt["backend"], attempt["profile"]
     collision = candidate_addresses(attempt)
     if (core_id() != core or profiles.get(backend) != profile or lane_state(hos, backend, profile, env) != "ready"
             or not worktree_available(hos, root) or collision or
-            (bootstrap and not checkout_matches(hos, root, args.revision))):
-        return reconcile(hos, attempt, intent, 0)
+            (bootstrap and not checkout_matches(hos, root, args.revision)) or
+            (watching and (not checkout_matches(hos, args.worktree, args.revision, clean_env=True)
+                           or not watch_allowed(controller(args.project, "policy")) or core_id() != watched_core))):
+        return reconcile(hos, attempt, intent, 0), None
     intent["phase"] = "submitted"
     save_intent(path, intent)
+    if watching and core_id() != watched_core:
+        return finalize(attempt, "unknown"), None
     try:
-        parent = os.environ.get("HC_TERMINAL_ID")
+        parent = None if watching else os.environ.get("HC_TERMINAL_ID")
         ancestry = ("--parent", parent, "--outlive-parent") if parent and TERMINAL.fullmatch(parent) else ("--no-parent",)
         row = object_output(hc("run", "--json", "--bg", "--name", attempt["launch_name"], "--cwd", root,
                                "--no-notify", *ancestry, "--label", f"{LABEL}={attempt['id']}", "--", *intent["argv"]))
@@ -382,10 +451,61 @@ def activate(args, hos, directory):
             save_intent(path, intent)
         else:
             # A contradictory successful reply is not equivalent to a lost reply.
-            return finalize(attempt, "unknown")
+            return finalize(attempt, "unknown"), None
     except (OSError, RuntimeError, ValueError, sp.SubprocessError):
         pass  # The response alone cannot establish that the native mutation failed.
-    return reconcile(hos, attempt, intent, args.wait)
+    return attempt, intent
+
+
+def activate(args, hos, directory):
+    result, intent = submit_activation(args, hos, directory)
+    return reconcile(hos, result, intent, args.wait) if intent is not None else result
+
+
+def watch(args, hos, directory, lock):
+    deadline = time.monotonic() + args.watch_timeout
+    core = None
+    result = idle("watch_timeout")
+    while time.monotonic() < deadline:
+        if not checkout_matches(hos, args.worktree, args.revision, clean_env=True):
+            raise RuntimeError("watch requires the operator-approved full Git HEAD in a linked worktree")
+        policy = controller(args.project, "policy")
+        if not watch_allowed(policy):
+            if not isinstance(policy, dict) or policy.get("policy") is None:
+                raise RuntimeError("watch cannot verify the supervisor policy")
+            return idle("policy_changed")
+        owner = controller(args.project, "owner")
+        if (not isinstance(owner, dict) or type(owner.get("generation")) is not int
+                or not {"holder", "state"} <= owner.keys()):
+            raise RuntimeError("watch cannot verify the managed project owner")
+        if (owner["holder"], owner["generation"], owner["state"]) != (args.cloud_holder, args.generation, "active"):
+            return idle("owner_changed")
+        if core is None:
+            core = core_id()
+        with launch_lock(lock) as acquired:
+            if time.monotonic() >= deadline:
+                break
+            if acquired:
+                result, intent = submit_activation(args, hos, directory, watched_core=core, watch_deadline=deadline)
+            else:
+                result, intent = idle("launcher_busy"), None
+        if intent is not None:
+            return reconcile(hos, result, intent, args.wait, lock=lock)
+        if not isinstance(result, dict):
+            raise RuntimeError("unexpected watch activation response")
+        status, reason = result.get("status"), result.get("reason")
+        if status == "already_attempted" or result.get("state") in {"active", "rolled_back", "needs_reconciliation"}:
+            return result
+        if status == "idle" and reason in {"owner_changed", "activation_pending", "unmanaged_project", "policy_changed"}:
+            return result
+        if status != "queued" and (status != "idle" or reason not in {
+                "launcher_busy", "no_current_exhaustion", "unverified_quota_feed", "quota_signal_changed", "watch_timeout"}):
+            raise RuntimeError("unrecognized watch activation status; refusing another attempt")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or result.get("watch_timed_out") is True:
+            return {**result, "watch_timed_out": True}
+        time.sleep(min(args.poll_interval, remaining))
+    return {**result, "watch_timed_out": True}
 
 
 def main(argv=None):
@@ -393,11 +513,16 @@ def main(argv=None):
     parser.add_argument("--project", required=True, help="explicit logical project configured for the quota hook")
     sub = parser.add_subparsers(dest="command", required=True)
     start = sub.add_parser("launch", help="plan and run one staged activation")
-    start.add_argument("--source", choices=("codex", "claude"), required=True)
-    start.add_argument("--cloud-holder", required=True)
-    start.add_argument("--generation", type=int, required=True)
-    start.add_argument("--local-holder", required=True)
-    start.add_argument("--worktree", required=True)
+    watcher = sub.add_parser("watch", help="wait for verified quota exhaustion and launch one staged activation")
+    for command in (start, watcher):
+        command.add_argument("--source", choices=("codex", "claude"), required=True)
+        command.add_argument("--cloud-holder", required=True)
+        command.add_argument("--generation", type=int, required=True)
+        command.add_argument("--local-holder", required=True)
+        command.add_argument("--worktree", required=True)
+    watcher.add_argument("--revision", required=True, help="operator-approved full Git HEAD")
+    watcher.add_argument("--watch-timeout", type=int, default=300, help="watch polling window in seconds (1..3600)")
+    watcher.add_argument("--poll-interval", type=int, default=2, help="quota and lane polling interval in seconds (1..30)")
     local = sub.add_parser("bootstrap", help="start one approved proactive local supervisor")
     local.add_argument("--request-id", required=True)
     local.add_argument("--holder", help="expected current holder; omit for an unowned project")
@@ -411,7 +536,7 @@ def main(argv=None):
     recovery = sub.add_parser("reconcile", help="observe an existing attempt without launching a second terminal")
     recovery.add_argument("--attempt", required=True)
     recovery.add_argument("--cancel", action="store_true", help="stop only this attempt's verified native terminal")
-    for command in (start, recovery, local):
+    for command in (start, watcher, recovery, local):
         command.add_argument("--wait", type=int, default=20, help="readiness polling interval limit in seconds (0..60)")
     args = parser.parse_args(argv)
     if not PROJECT.fullmatch(args.project) or args.project == "default":
@@ -420,35 +545,48 @@ def main(argv=None):
         parser.error("--wait must be in 0..60")
     if args.command == "reconcile" and not ATTEMPT_ID.fullmatch(args.attempt):
         parser.error("invalid activation attempt ID")
-    if args.command == "bootstrap" and not REVISION.fullmatch(args.revision):
-        parser.error("bootstrap requires a full lowercase Git HEAD")
+    if args.command in ("bootstrap", "watch") and not REVISION.fullmatch(args.revision):
+        parser.error(f"{args.command} requires a full lowercase Git HEAD")
+    if args.command == "watch":
+        if not os.path.isabs(args.worktree) or not 1 <= args.generation <= 2**63 - 3:
+            parser.error("watch requires an absolute worktree and a positive cloud generation")
+        if not 1 <= args.watch_timeout <= 3600 or not 1 <= args.poll_interval <= 30:
+            parser.error("watch timeout and poll interval must be in 1..3600 and 1..30 seconds")
+        provider, _, label = args.cloud_holder.partition(":")
+        if (provider != args.source or not PROJECT.fullmatch(args.cloud_holder)
+                or (args.cloud_holder != provider and not PROJECT.fullmatch(label))
+                or not PROJECT.fullmatch(args.local_holder) or args.local_holder.partition(":")[0] in {"codex", "claude"}):
+            parser.error("watch requires a cloud holder matching the source and an explicit local holder")
     try:
-        if args.command in ("launch", "bootstrap"):
+        if args.command in ("launch", "bootstrap", "watch"):
             args.policy = controller(args.project, "policy")
             feature = "local_bootstrap" if args.command == "bootstrap" else "quota_activation"
+            if args.command == "watch" and not watch_allowed(args.policy):
+                parser.error("watch requires the auto-failover supervisor policy")
             if not isinstance(args.policy, dict) or args.policy.get(feature) is not True:
                 parser.error("effective supervisor policy prohibits " + feature.replace("_", " "))
         hos = load_hos()
         directory = launch_dir()
         lock = directory / (hashlib.sha256(args.project.encode()).hexdigest() + ".lock")
-        with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as guard:
-            try:
-                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                print(json.dumps({"status": "idle", "reason": "launcher_busy"}))
-                return 0
-            if args.command in ("launch", "bootstrap"):
-                result = activate(args, hos, directory)
-            else:
-                attempt = controller(args.project, "activation-status", "--attempt", args.attempt)
-                if attempt is None:
-                    raise RuntimeError("no such activation in this project")
-                try:
-                    intent = json.loads((directory / (args.attempt + ".json")).read_text())
-                except FileNotFoundError as exc:
-                    raise RuntimeError("activation has no durable launch intent; verify candidate and resources "
-                                       "independently before manual reconciliation") from exc
-                result = reconcile(hos, attempt, intent, args.wait, cancel=args.cancel)
+        if args.command == "watch":
+            result = watch(args, hos, directory, lock)
+        else:
+            with launch_lock(lock) as acquired:
+                if not acquired:
+                    print(json.dumps(idle("launcher_busy")))
+                    return 0
+                if args.command in ("launch", "bootstrap"):
+                    result = activate(args, hos, directory)
+                else:
+                    attempt = controller(args.project, "activation-status", "--attempt", args.attempt)
+                    if attempt is None:
+                        raise RuntimeError("no such activation in this project")
+                    try:
+                        intent = json.loads((directory / (args.attempt + ".json")).read_text())
+                    except FileNotFoundError as exc:
+                        raise RuntimeError("activation has no durable launch intent; verify candidate and resources "
+                                           "independently before manual reconciliation") from exc
+                    result = reconcile(hos, attempt, intent, args.wait, cancel=args.cancel)
         print(json.dumps(result))
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
         print(f"hos-activate: {exc}", file=sys.stderr)

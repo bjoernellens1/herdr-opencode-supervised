@@ -325,6 +325,10 @@ def scope_witness_path(path):
     return path.with_suffix(".scope.json")
 
 
+def scope_exit_path(path):
+    return path.with_suffix(".scope-exit.json")
+
+
 def scope_json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
@@ -409,6 +413,144 @@ def scope_identity(intent, row, *, child=None, alone=False):
 
 def scope_intent(intent):
     return scope_json({key: value for key, value in intent.items() if key not in ("phase", "terminal")})
+
+
+def scope_exit_witness(path, intent, row):
+    scoped_argv(intent, path)
+    if scope_json(scoped_json(path)) != scope_json(intent):
+        raise scope_failure("the durable launch intent changed before cancellation")
+    witness = scoped_json(scope_witness_path(path))
+    expected = {"version": 1, **{key: intent[key] for key in IDENTITY}, "core": intent["core"],
+                "terminal": row["address"], "intent_sha256": hashlib.sha256(scope_intent(intent).encode()).hexdigest(),
+                "unit": intent["scope"]["unit"], "boot_id": current_boot()}
+    extra = {"pid", "start", "invocation", "cgroup", "cgroup_device", "cgroup_inode"}
+    if (witness.keys() != expected.keys() | extra or type(witness["version"]) is not int
+            or any(witness[key] != value for key, value in expected.items())
+            or witness["boot_id"] != intent["scope"]["boot_id"]
+            or not isinstance(witness["invocation"], str)
+            or not ATTEMPT_ID.fullmatch(witness["invocation"]) or witness["invocation"] == "0" * 32
+            or type(witness["pid"]) is not int or witness["pid"] < 2
+            or not isinstance(witness["start"], str) or not re.fullmatch(r"[0-9]+", witness["start"])
+            or any(type(witness[key]) is not int or witness[key] < 1 for key in ("cgroup_device", "cgroup_inode"))
+            or not isinstance(witness["cgroup"], str)):
+        raise scope_failure("invalid durable scope witness for cancellation")
+    group = Path(witness["cgroup"])
+    if (not group.is_absolute() or group.as_posix() != witness["cgroup"] or witness["cgroup"].startswith("//")
+            or ".." in group.parts or group.name != witness["unit"]):
+        raise scope_failure("invalid anchored scope location")
+    return witness, CGROUP_ROOT / group.relative_to("/")
+
+
+def exit_scope_manager(witness, *, active=False):
+    current = scope_properties(witness["unit"])
+    if not active and current.get("LoadState") == "not-found" and current.get("ActiveState") == "inactive":
+        return False
+    expected = {"Id": witness["unit"], "ControlGroup": witness["cgroup"], "InvocationID": witness["invocation"],
+                "LoadState": "loaded", "Transient": "yes", "Delegate": "no", "KillMode": "control-group"}
+    states = {"active"} if active else {"active", "deactivating", "inactive", "failed"}
+    if any(current.get(key) != value for key, value in expected.items()) or current.get("ActiveState") not in states:
+        raise scope_failure("systemd scope identity changed during cancellation")
+    return True
+
+
+def scope_empty(events):
+    os.lseek(events, 0, os.SEEK_SET)
+    raw = os.read(events, 4097)
+    value = [line.split()[1:] for line in raw.splitlines() if line.split()[:1] == [b"populated"]]
+    if len(raw) > 4096 or value not in ([[b"0"]], [[b"1"]]):
+        raise scope_failure("cannot prove recursive cgroup population")
+    return value == [[b"0"]]
+
+
+def pinned_scope_events(guards, location, witness):
+    directory = os.open(location, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    guards.callback(os.close, directory)
+    info = os.fstat(directory)
+    if (info.st_dev, info.st_ino) != (witness["cgroup_device"], witness["cgroup_inode"]):
+        raise scope_failure("anchored cgroup directory was replaced")
+    events = os.open("cgroup.events", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+    guards.callback(os.close, events)
+    return directory, events
+
+
+def scope_cancel_tree(attempt, intent, row, path, witness, location, deadline):
+    with contextlib.ExitStack() as pinned:
+        directory, events = pinned_scope_events(pinned, location, witness)
+        exit_scope_manager(witness, active=True)
+        if not scope_empty(events):
+            own_group = Path("/proc/self/cgroup").read_text().splitlines()
+            if (len(own_group) != 1 or not own_group[0].startswith("0::/")
+                    or Path(own_group[0][3:]).is_relative_to(witness["cgroup"])):
+                raise scope_failure("refusing to cancel from inside the anchored cgroup")
+            # The descriptor pins the kernel object across the action. A stop
+            # by systemd unit name could instead address a replacement scope.
+            kill = os.open("cgroup.kill", os.O_WRONLY | os.O_NOFOLLOW, dir_fd=directory)
+            pinned.callback(os.close, kill)
+            if (native_candidate(attempt, intent) != row
+                    or scope_exit_witness(path, intent, row) != (witness, location)):
+                raise scope_failure("native cancellation evidence changed before cgroup kill")
+            exit_scope_manager(witness, active=True)
+            if os.write(kill, b"1") != 1:
+                raise scope_failure("could not cancel the exact cgroup")
+            while not scope_empty(events):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(.025, remaining))
+        # A disappeared scope or unreadable event before population zero is
+        # observed never establishes exit.
+        return True
+
+
+def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
+    path = (launch_dir() / (attempt["id"] + ".json")).absolute()
+    receipt = scope_exit_path(path)
+    if not cancel and not receipt.exists():
+        return None
+    scope_host()
+    row = native_candidate(attempt, intent)
+    if (row is None or row.get("address") != address or row.get("state") != "finished"
+            or row.get("reason") not in {"holder_lost", "exited", "killed", "signaled", "stopped_by_restart"}):
+        return None
+    witness, location = scope_exit_witness(path, intent, row)
+    proof = {"version": 1, "observation": "anchored_recursive_population_zero",
+             "witness_sha256": hashlib.sha256(scope_json(witness).encode()).hexdigest()}
+    try:
+        saved = scoped_json(receipt)
+    except FileNotFoundError:
+        if not cancel:
+            return None
+        saved = None
+    if saved is not None and scope_json(saved) != scope_json(proof):
+        raise scope_failure("scope exit receipt no longer matches the original witness")
+    with contextlib.ExitStack() as guards:
+        backend = attempt["backend"]
+        hos.acquire(guards, ["agent-" + backend, backend])
+        root = str(hos.check_worktree(intent["root"]))
+        if root != intent["root"] or hos.preempt_requested(backend) or hos.port_open(backend):
+            return None
+        hos.worktree_lock(guards, Path(root))
+        if "revision" in intent and not checkout_matches(hos, root, intent["revision"], clean_env=True):
+            return None
+        if saved is None and not scope_cancel_tree(attempt, intent, row, path, witness, location, deadline):
+            return None
+        if (native_candidate(attempt, intent) != row
+                or scope_exit_witness(path, intent, row) != (witness, location)):
+            raise scope_failure("native cancellation evidence changed before finalization")
+        # Population zero must be seen through a pinned handle at least once.
+        # An unloaded scope is eligible here only with that positive proof.
+        if exit_scope_manager(witness):
+            _, events = pinned_scope_events(guards, location, witness)
+            if not scope_empty(events):
+                return None
+        if saved is None:
+            save_scope_witness(receipt, proof)
+        rec = assignment(hos, attempt["launch_name"])
+        if (hos.proc_start(witness["pid"]) == witness["start"]
+                or (rec is not None and (not matching_assignment(attempt, intent, address, rec) or running_pid(hos, rec)))
+                or hos.port_open(backend)):
+            return None
+        return finalize(attempt, "absent")
 
 
 def scope_reservation(intent, address):
@@ -507,6 +649,15 @@ def running_pid(hos, record):
     return hos.proc_start(pid) == start
 
 
+def matching_assignment(attempt, intent, address, rec):
+    expected = {"project": attempt["project"], "holder": attempt["local_holder"],
+                "generation": attempt["generation"], "attempt": attempt["id"],
+                "profile": attempt["profile"], "terminal": address}
+    return (rec.get("name") == attempt["launch_name"] and rec.get("backend") == attempt["backend"]
+            and rec.get("worktree") == intent["root"] and rec.get("role") == "local-supervisor"
+            and rec.get("interactive") is True and rec.get("supervisor") == expected)
+
+
 def native_candidate(attempt, intent):
     if core_id() != intent["core"]:
         raise RuntimeError("Herdr server does not match the recorded launch")
@@ -535,14 +686,8 @@ def observe(hos, attempt, intent):
     if intent["phase"] != "submitted":
         return "unknown", None
     address = row["address"]
-    if rec is not None:
-        expected = {"project": attempt["project"], "holder": attempt["local_holder"],
-                    "generation": attempt["generation"], "attempt": attempt["id"],
-                    "profile": attempt["profile"], "terminal": address}
-        if (rec.get("name") != attempt["launch_name"] or rec.get("backend") != attempt["backend"]
-                or rec.get("worktree") != intent["root"] or rec.get("role") != "local-supervisor"
-                or rec.get("interactive") is not True or rec.get("supervisor") != expected):
-            return "unknown", None
+    if rec is not None and not matching_assignment(attempt, intent, address, rec):
+        return "unknown", None
     if row.get("state") == "finished":
         # Even a normal terminal exit can leave a scoped descendant active.
         if scope_requested(intent):
@@ -585,7 +730,7 @@ def finalize(attempt, outcome, address=None):
                       json.dumps(dict(receipt, outcome=outcome, terminal=address)))
 
 
-def reconcile(hos, attempt, intent, wait, *, cancel=False, lock=None):
+def reconcile(hos, attempt, intent, wait, *, cancel=False, cancel_scope=False, lock=None):
     if not isinstance(intent, dict) or any(intent.get(key) != attempt[key] for key in IDENTITY):
         raise RuntimeError("launch intent does not match the reserved project and generation")
     if attempt.get("trigger") == "bootstrap" and (intent.get("root"), intent.get("revision")) != (
@@ -593,6 +738,8 @@ def reconcile(hos, attempt, intent, wait, *, cancel=False, lock=None):
         raise RuntimeError("bootstrap intent does not match the reserved checkout and revision")
     if intent.get("verified_feed") is True and not REVISION.fullmatch(str(intent.get("revision", ""))):
         raise RuntimeError("watched activation has no approved full Git HEAD in its launch intent")
+    if cancel_scope and not scope_requested(intent):
+        raise scope_failure("scope cancellation requires an enrolled launch")
     if attempt["state"] not in PENDING:
         return attempt
     if cancel and intent["phase"] == "submitted":
@@ -606,6 +753,7 @@ def reconcile(hos, attempt, intent, wait, *, cancel=False, lock=None):
             except (OSError, sp.SubprocessError):
                 pass  # Verify the terminal's observed outcome even after a lost response.
     deadline = time.monotonic() + wait
+    force_once = cancel_scope
     while True:
         with launch_lock(lock) if lock else contextlib.nullcontext(True) as acquired:
             if acquired:
@@ -620,7 +768,15 @@ def reconcile(hos, attempt, intent, wait, *, cancel=False, lock=None):
                     outcome, address = observe(hos, attempt, intent)
                 except (OSError, RuntimeError, ValueError, sp.SubprocessError):
                     outcome, address = "unknown", None
-                if cancel and outcome == "ready":
+                if outcome == "unknown" and address is not None and scope_requested(intent):
+                    try:
+                        settled = reconcile_scoped_exit(hos, attempt, intent, address, deadline, cancel=force_once)
+                    except (hos.Busy, OSError, RuntimeError, ValueError, sp.SubprocessError):
+                        settled = None
+                    if settled is not None:
+                        return settled
+                    force_once = False
+                if (cancel or cancel_scope) and outcome == "ready":
                     outcome = "unknown"
                 if lock and outcome != "absent" and not watch_allowed(controller(attempt["project"], "policy")):
                     return finalize(attempt, "unknown", address)
@@ -864,7 +1020,10 @@ def main(argv=None):
     local.add_argument("--approve", action="store_true", required=True)
     recovery = sub.add_parser("reconcile", help="observe an existing attempt without launching a second terminal")
     recovery.add_argument("--attempt", required=True)
-    recovery.add_argument("--cancel", action="store_true", help="stop only this attempt's verified native terminal")
+    cancellation = recovery.add_mutually_exclusive_group()
+    cancellation.add_argument("--cancel", action="store_true", help="stop only this attempt's verified native terminal")
+    cancellation.add_argument("--cancel-scope", action="store_true",
+                              help="force-stop the exact enrolled Linux cgroup for a finished terminal")
     for command in (start, watcher, local):
         command.add_argument("--linux-scope", action="store_true", help="enroll the exact candidate in a private Linux user scope")
     for command in (start, watcher, recovery, local):
@@ -919,7 +1078,8 @@ def main(argv=None):
                     except FileNotFoundError as exc:
                         raise RuntimeError("activation has no durable launch intent; verify candidate and resources "
                                            "independently before manual reconciliation") from exc
-                    result = reconcile(hos, attempt, intent, args.wait, cancel=args.cancel)
+                    result = reconcile(hos, attempt, intent, args.wait, cancel=args.cancel,
+                                       cancel_scope=args.cancel_scope)
         print(json.dumps(result))
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
         print(f"hos-activate: {exc}", file=sys.stderr)

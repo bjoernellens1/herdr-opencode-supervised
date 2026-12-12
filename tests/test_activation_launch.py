@@ -69,12 +69,17 @@ class NativeActivation(SupBase):
             git=lambda _root, *_args: self.bootstrap_revision,
             preempt_requested=lambda _backend: self.blocked,
             lease_status=lambda name: "held" if name == "agent-gpu" and self.lock_held else "free",
+            acquire=self.acquire_test_leases,
             port_open=lambda _backend: False, check_memory=lambda _profile, _env: None,
             require_local_gpu_model=lambda: None, record_path=lambda _name: self.record,
             proc_start=lambda _pid: "7" if self.child_alive else None,
         )
         self.call("init", "--holder", "codex:main")
         self.call("signal", "--source", "codex", "--kind", "quota_exhausted", "--dedupe", "fixture")
+
+    def acquire_test_leases(self, _guards, names):
+        if any(self.hos.lease_status(name) != "free" for name in names):
+            raise FakeBusy("fixture lease busy")
 
     def call(self, *args):
         return self.sup_json("--project", self.project, *args)
@@ -472,8 +477,61 @@ class NativeActivation(SupBase):
         launcher.save_intent(path, {key: value for key, value in intent.items() if key != "scope"})
         self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
         launcher.save_intent(path, intent)
+        self.assertEqual(self.command(*reconcile, "--cancel-scope")["state"], "needs_reconciliation")
         self.assertEqual(self.command(*reconcile)["state"], "active")
         self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+
+    def finished_private_scope(self):
+        fake_root, groups = self.private_scope()
+        attempt = self.start(linux_scope=True)
+        path, intent, listing = self.fill_private_scope(attempt, fake_root, groups)
+        witness = launcher.scope_identity(intent, self.candidate)
+        launcher.save_scope_witness(launcher.scope_witness_path(path), witness)
+        self.finish("holder_lost")
+        events = listing.parent / "cgroup.events"
+        events.write_text("populated 1\nfrozen 0\n")
+        kill = listing.parent / "cgroup.kill"
+        kill.write_bytes(b"")
+        return attempt, path, events, kill
+
+    def test_explicit_scope_cancel_records_positive_exit_once(self):
+        attempt, path, events, kill = self.finished_private_scope()
+        reconcile = ("reconcile", "--attempt", attempt["id"])
+        receipt = launcher.scope_exit_path(path)
+        self.assertEqual(self.command(*reconcile, "--cancel")["state"], "needs_reconciliation")
+        self.assertFalse(receipt.exists())
+        self.assertEqual(kill.read_bytes(), b"")
+        write = os.write
+
+        def finish(fd, payload):
+            self.assertEqual(os.fstat(fd).st_ino, kill.stat().st_ino)
+            self.assertFalse(receipt.exists())
+            events.write_text("populated 0\nfrozen 0\n")
+            return write(fd, payload)
+
+        with patch.object(launcher.os, "write", side_effect=finish) as stop:
+            rolled_back = self.command(*reconcile, "--cancel-scope")
+            self.assertEqual(self.command(*reconcile, "--cancel-scope"), rolled_back)
+            stop.assert_called_once()
+        self.assertEqual(rolled_back["state"], "rolled_back")
+        self.assertEqual(self.call("owner")["generation"], 3)
+        self.assertEqual(launcher.scoped_json(receipt)["observation"], "anchored_recursive_population_zero")
+        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+        self.assertNotIn("kill", [call[0] for call in self.calls])
+
+    def test_scope_cancel_leaves_busy_missing_or_indeterminate_scope_pending(self):
+        attempt, path, events, kill = self.finished_private_scope()
+        reconcile = ("reconcile", "--attempt", attempt["id"], "--cancel-scope")
+        self.lock_held = True
+        self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+        self.assertEqual(kill.read_bytes(), b"")
+        self.lock_held = False
+        self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+        self.assertEqual(kill.read_bytes(), b"1")
+        events.parent.rename(events.parent.with_name("old-scope"))
+        self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+        self.assertFalse(launcher.scope_exit_path(path).exists())
+        self.assertEqual(self.call("owner")["generation"], 2)
 
     def test_scope_enrollment_publishes_one_exact_proof_before_agent_exec(self):
         fake_root, groups = self.private_scope()

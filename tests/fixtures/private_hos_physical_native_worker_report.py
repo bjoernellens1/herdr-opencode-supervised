@@ -38,7 +38,7 @@ def distinct_fields(pairs):
     return value
 
 
-def matched_tool_call(stream):
+def native_stream_tool(stream, name):
     frames = [line[5:].strip() for line in stream.splitlines() if line.startswith(b"data:")]
     require(len(stream) <= MAX_STREAM and frames and frames[-1] == b"[DONE]", "incomplete native tool stream")
     identifiers, finishes, names, fragments = set(), [], [], []
@@ -55,15 +55,19 @@ def matched_tool_call(stream):
                 function = call.get("function") or {}
                 names.append(function.get("name") or "")
                 fragments.append(function.get("arguments") or "")
-    require(len(identifiers) == 1 and "".join(names) == "shell" and finishes == ["tool_calls"],
-            "FastFlowLM did not select one native shell tool")
+    require(len(identifiers) == 1 and "".join(names) == name and finishes == ["tool_calls"],
+            "provider did not select the single expected native tool")
     identifier, = identifiers
     require(isinstance(identifier, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,192}", identifier),
             "invalid native tool identity")
-    arguments = json.loads("".join(fragments), object_pairs_hook=distinct_fields)
+    return identifier, json.loads("".join(fragments), object_pairs_hook=distinct_fields)
+
+
+def matched_tool_call(stream, worktree=ROOT / "worker"):
+    identifier, arguments = native_stream_tool(stream, "shell")
     require(isinstance(arguments, dict) and arguments.get("command") == COMMAND
             and arguments.keys() <= {"command", "description", "workdir", "background", "timeout"}
-            and arguments.get("workdir", str(ROOT / "worker")) == str(ROOT / "worker")
+            and arguments.get("workdir", str(worktree)) == str(worktree)
             and arguments.get("background", False) is False,
             "FastFlowLM shell arguments differ from the approved report command")
     timeout = arguments.get("timeout", 10000)

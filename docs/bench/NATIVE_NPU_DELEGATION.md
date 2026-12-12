@@ -114,5 +114,61 @@ agent lease while the approved native child owned the separate NPU agent
 lease. Two native shell calls returned the same durable generation-2 report.
 After transfer, the retired worker's next report was refused and zero stale
 requests reached the scripted NPU backend. The NPU agent lease was released.
-This replay used no GPU requests. Physical inference with a model-backed local
-supervisor remains an acceptance gate.
+This replay used scripted NPU responses and no GPU requests. The physical
+trial below verifies the model-backed chain.
+
+### Single-turn physical supervisor chain
+
+The private chain starts one Herdr supervisor turn and accepts one Q8-generated
+tool call matching an operator-approved native NPU spawn. The approved child
+then consumes one FastFlowLM `light` response and executes the shell report
+unchanged. Both final acknowledgements are scripted. The fixture checks the
+applied action, both agent leases, native ancestry, and one durable report under
+the current generation.
+
+```bash
+scratch=$(mktemp -d)
+python3 -B tests/fixtures/private_hos_physical_native_chain.py --replay \
+  --hc "$HOME/.local/bin/hc" --opencode /absolute/path/to/native/opencode \
+  --output "$scratch/replay.json"
+hos experiment --exclusive -- python3 -B tests/fixtures/private_hos_physical_native_chain.py --live \
+  --hc "$HOME/.local/bin/hc" --opencode /absolute/path/to/native/opencode \
+  --gpu-profile /absolute/path/to/approved/private/q8-mtp.env \
+  --output "$scratch/physical.json"
+```
+
+The profile pins the reviewed Gufo image, Q8/MTP, 256K context, and one slot.
+Both backends use private loopback relays. Gufo is released after its response
+is fully received. The NPU starts when its approved request reaches the second
+relay. The receipt binds native request intervals and unchanged stream digests
+to the owned processes. A live run requires positive XDNA progress inside
+the NPU interval and verified cleanup of both services.
+
+On 2026-12-12, the scripted replay completed the exact native spawn and
+worker-authored report with one request per lane. The leased physical attempt
+stopped at Q8 cold load before either model received a request. The host audit
+recorded three enforced denials of `map` on `/dev/kfd` for the pinned Gufo
+container, and Gufo exited after reporting a HIP memory fault. The conflict
+matches [the Gufo Podman SELinux report](https://github.com/gufo-org/gufo/issues/264).
+The container was removed, both accelerator leases were released, and the
+installed gateway process and configuration digests verified against baseline.
+
+The private diagnostic receipt SHA-256 is
+`1a8bfba13fb486dc8f3c8d5525ea0b7fb3ac7b24cd1526bbc58994b61bec0eda`.
+
+The runner adopted the installed Gufo service's existing dedicated Podman
+configuration for the retry. It also pinned the portable FastFlowLM launcher
+and verified the bundled executable that the launcher starts. The final
+physical trial used source `eb3ec24` with Herdr 0.1.23 and OpenCode 2.5.1.
+Gufo completed the approved spawn response in 6.829 s. FastFlowLM completed
+the approved report response in 3.731 s with 518 attributed XDNA completions
+across 114 in-request samples. Both streams reached their native tools
+unchanged. The generation-2 worker report committed once, the lowest measured
+available memory was 62.71 GiB against a 16 GiB floor, and both backends and
+leases released. The installed gateway invocation and configuration digests
+verified against baseline.
+
+The private accepted receipt SHA-256 is
+`c2c43e6f2a2ac660f61e43b99c693872e8ed4c627077aac721ef1e47795b2433`.
+This verifies serial GPU-to-NPU delegation under private experiment
+reservations. Ordinary installed gateway routing remains a separate gate.

@@ -645,6 +645,18 @@ python3 -B tests/fixtures/private_codex_attested_resume.py \
   --codex /absolute/path/to/codex
 ```
 
+The private native Claude delegation replay used the original Claude session
+and a claimed checkpoint to launch one approved Pi worker. Claude read the
+new report through `hos_inbox` and acknowledged it through `hos_ack` under
+the claimed generation. The fixture verifies the native terminal, Pi session
+and transcript digest, and release of the private gateway and leases.
+
+```bash
+python3 -B tests/fixtures/private_claude_handover.py --operator-pi-dispatch \
+  --claude /absolute/path/to/claude --hc /absolute/path/to/hc \
+  --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
 The private native fixture runs Codex 0.177.1 or 0.177.3 with a trusted fixture hook and a
 scripted provider. A different existing thread reaches the provider and all
 three HOS tools refuse it. The approved thread keeps its original rollout,

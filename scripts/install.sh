@@ -16,7 +16,8 @@ install -m 755 scripts/hos scripts/hos-supervisor scripts/hos-activate scripts/h
   scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-gateway scripts/hos-mcp \
   scripts/hos-acp scripts/hos-transcript-follow scripts/hos-context scripts/hos-context-eval \
   scripts/hos-cloud-resume scripts/hos-cloud-session-hook scripts/hos-handover-capture scripts/hos-plan-attribution \
-  scripts/hos-managed-chat scripts/hos-managed-chat-sandbox scripts/hos-managed-acp scripts/hos-managed-acp-parent.py "$lib/"
+  scripts/hos-managed-chat scripts/hos-managed-chat-sandbox scripts/hos-managed-acp scripts/hos-managed-acp-parent.py \
+  scripts/hos_gpu_activity.py scripts/hos_xdna_activity.py scripts/hos_overlap_measure.py "$lib/"
 ln -sfn "$lib/hos" "$HOME/.local/bin/hos"
 ln -sfn "$lib/hos-activate" "$HOME/.local/bin/hos-activate"
 for name in hos-quota-hook hos-cloud-resume hos-managed-chat; do

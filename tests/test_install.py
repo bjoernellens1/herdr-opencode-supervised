@@ -64,7 +64,8 @@ class InstallRoundTrip(unittest.TestCase):
         scripts = ("hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash "
                    "hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval "
                    "hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution "
-                   "hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py")
+                   "hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py "
+                   "hos_gpu_activity.py hos_xdna_activity.py hos_overlap_measure.py")
         for n in scripts.split():
             (repo / "scripts" / n).write_text("#!/bin/sh\necho NEW\n")
         (repo / "scripts" / "opencode-wrapper.sh").write_text("#!/bin/sh\necho NEW\n")

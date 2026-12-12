@@ -128,6 +128,16 @@ physical check covered one turn. Physical continuation in the same
 session, the installed user-facing panel, and ordinary shared assignment
 admission remain outside this evidence.
 
+## Installed standalone default
+
+The workstation activation of HOS `59c648f` preserved the selected Pi
+1.10.0 package and the Q4/MTP 128K one-slot text profile. A fresh private
+replay with the reviewed launcher selected Pi implicitly, completed two
+scripted requests in the same native Pi session, refused a stale turn, and
+resumed the original assignment after switching the private policy to
+OpenCode. The replay verified exact lease release and teardown. Real
+standalone Q4 inference is covered by the hardware checks above.
+
 ## Managed launcher check
 
 ```bash

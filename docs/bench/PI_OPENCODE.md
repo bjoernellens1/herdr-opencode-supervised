@@ -316,3 +316,21 @@ could publish a report or restore the transcript. The freshly approved
 successor kept the same Pi UUID and made the third scripted request with
 the committed history and new prompt. Its durable report committed once.
 The original report and exact abandoned transcript bytes were retained.
+
+The same-generation recovery path requires a fresh approved action and the
+exact finished Herdr terminal record. HOS checks that the pinned Linux
+process has exited and commits a retirement fence in the same ledger that
+accepts worker reports. Before restoring the committed prefix it verifies
+the source custody and archives the abandoned append. Older intent records
+continue to require a newer generation.
+
+```bash
+python3 -B tests/fixtures/private_hos_pi_launcher.py --scoped --same-owner-worker-death \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
+In the private scripted replay, the supervisor stayed at generation 1.
+The attempt preserved the original report and 8,370-byte committed prefix,
+sealed the 9,390-byte abandoned transcript, and rejected a late report
+from the retired action. The newly approved worker resumed the original
+Pi UUID in a new terminal and committed one report from one new request.

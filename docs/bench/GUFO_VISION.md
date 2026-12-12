@@ -323,7 +323,39 @@ text-only loads took 8.80–9.14 seconds. The two mixed requests took 3.21 and
 
 Both sampled startup differences exceeded the initial 4 GiB planning
 increment. HOS now reserves at least 8 GiB for Q8 vision at admission.
-Keep projector use opt-in while qualifying representative production media
-loads. The short controls showed no
-reproducible text latency increase. Both batches restored the original
-profile and backend states and released the managed GPU and NPU leases.
+The short controls showed no reproducible text latency increase. Both
+batches restored the original profile and backend states and released the
+managed GPU and NPU leases.
+
+### Bounded 256K one-slot medium media check
+
+One reserved Q8/MTP run on 2026-12-12 used Gufo 0.41.0 (`06aea4c`), the
+verified BF16 projector, one 256K slot, medium reasoning, and disabled
+prompt reuse and retained checkpoints. The runner placed the pinned
+dashboard, chart, and route diagram within three privately generated
+1920 × 1080 screenshots. Each screenshot had a distinct audit ID present
+only in its pixels. The request contained three inline PNG image parts and
+one text instruction. It sent no workstation screenshots or live project
+data. The positive request went directly to the owned native Gufo endpoint.
+
+| Measurement | Result |
+| --- | ---: |
+| Total image pixels | 6,220,800 |
+| Encoded request | 358,896 bytes |
+| Exact facts in visible JSON | 6/6 |
+| Native prompt / completion tokens | 6,236 / 271 |
+| Reasoning tokens in the completion | 222 |
+| Native time to first token / wall time | 8.90 s / 12.66 s |
+| Lowest sampled host memory available | 54.48 GiB |
+
+The visible JSON returned the three audit IDs, queue count, warm latency,
+and first route hop. Gufo kept reasoning in a separate field. The model
+passed the configured 16 GiB availability floor and the native slot and
+queue drained after the request.
+
+Before starting Gufo, the installed HOS gateway returned HTTP 413 for a
+declared 8,388,609-byte body with zero body bytes sent. The gateway stayed
+idle and the inference service stayed inactive. The private run released
+both accelerator reservations and restored the original Q4/MTP 128K,
+one-slot text profile. Vision remains opt-in pending the production profile
+decision and user-facing harness qualification for the denser attachments.

@@ -100,6 +100,32 @@ The verified primary HOS configuration remains managed OpenCode with
 Q4/MTP at 128K and one slot. Pi's full production qualification has
 separate permission, native lifecycle, and model-backed vision gates.
 
+## Managed Pi hardware checks, 2026-12-12
+
+These focused checks used native Pi 1.10.0 and Gufo on the Linux GPU with
+Q4/MTP, a 128K context, and one slot. Each GPU run used a reserved,
+private managed Gufo invocation and released it afterward.
+
+| Check | Result | Client wall time |
+| --- | --- | ---: |
+| E1 with numbered reads | Cited all four required source anchors for the assignment record, `_lease-hold` invocation, worker lease, and final state. The worktree stayed clean. | 40.558 s |
+| I1 with the frozen prompt | Changed only `scripts/hos` and passed the frozen GPU-profile tests. An independent check found that the patch accepted `0131072`, which the shell launcher rejects. | 42.064 s |
+| I1 with the shell contract made explicit | Changed only `scripts/hos`. Passed the frozen GPU-profile tests and independent checks covering the allowed spellings, the default, and eight malformed values including zero-padded input. | 48.657 s |
+
+Both I1 patches passed the frozen 16 tests and 19 subtests. The replay
+added an explicit requirement to match the shell launcher's accepted
+spellings. These 128K checks leave the 256K first-attempt scores above
+unchanged.
+
+The private Agent Chat fixture exercised one approved Send and Stop
+through the actual HOS agent entry point, native Pi terminal, private
+gateway, and managed Gufo. The gateway observed one primary request and
+no title requests. Stop disconnected the request, the gateway drained,
+and the private runtime and owned GPU invocation were released. The
+physical check covered one turn. Physical continuation in the same
+session, the installed user-facing panel, and ordinary shared assignment
+admission remain outside this evidence.
+
 ## Managed launcher check
 
 ```bash

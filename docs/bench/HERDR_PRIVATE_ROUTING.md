@@ -119,3 +119,23 @@ to the destination while disconnected. After reconnection, the source
 withholds that sample until the reporter answers a fresh challenge.
 Production reporting still requires a trusted configured peer and current
 measurements from its actual hardware.
+
+### Installed overview check
+
+Pass `--installed-hos` with the directory containing the active HOS scripts.
+The private fixture verifies the installed `hos`, `hos-dash` and
+`hos-supervisor` bytes against the reviewed checkout before exercising them.
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" \
+  --partition --installed-hos "$HOME/.local/lib/herdr-opencode-supervised"
+```
+
+The installed JSON, human status and dashboard agreed while connected,
+partitioned, reconnected and after a fresh private resource challenge.
+The same receipt-bound worker returned after reconnect. During the
+partition the overview displayed unavailable worker inventory and omitted
+worker rows. Production resources were unavailable in all four phases.
+The separate native document probe verified the private challenge, while
+physical resource collection and authenticated cross-machine transport
+remain open.

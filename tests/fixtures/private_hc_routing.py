@@ -70,6 +70,9 @@ for line in sys.stdin:
         print('REPLY SUBMITTED', flush=True)
 """
 
+INSTALLED_RUNTIME = ("hos", "hos-dash", "hos-supervisor")
+PRIVATE_RUNTIME = Path("/tmp/installed-hos")
+
 
 def fail_unless(condition, message):
     if not condition:
@@ -193,7 +196,7 @@ def probe(args):
             from private_hc_delegation import delegation
             return delegation(root, source_env, destination_env, source_core, destination_core, left, right,
                               run, native, collision, screen, await_screen, partition=args.partition,
-                              peer_restart=args.peer_restart)
+                              peer_restart=args.peer_restart, installed_runtime=args.installed_hos)
 
         native(source_env, "send", left, "HOS-START-CHILD")
         launched = await_screen(source_env, left, "CHILD ADDRESS ")
@@ -237,17 +240,31 @@ def main():
     fault = parser.add_mutually_exclusive_group()
     fault.add_argument("--partition", action="store_true", help="disconnect the private pipe during approved delegation")
     fault.add_argument("--peer-restart", action="store_true", help="replace the destination core behind the private pipe")
+    parser.add_argument("--installed-hos", type=Path, help="directory containing the installed HOS scripts to verify")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not Path(args.hc).is_absolute():
         parser.error("use an absolute installed hc path")
+    if args.installed_hos is not None and (not args.partition or not args.installed_hos.is_absolute()):
+        parser.error("--installed-hos requires --partition and an absolute directory")
     if args.outside_netns is None:
         bwrap = shutil.which("bwrap")
         if not bwrap:
             parser.error("Bubblewrap is required")
         argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                 "--clearenv", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-                "--tmpfs", "/run", "--", sys.executable, "-B", str(Path(__file__).resolve()), "--hc", args.hc,
+                "--tmpfs", "/run"]
+        if args.installed_hos is not None:
+            argv += ["--dir", str(PRIVATE_RUNTIME)]
+            for name in INSTALLED_RUNTIME:
+                try:
+                    source = (args.installed_hos / name).resolve(strict=True)
+                except OSError as error:
+                    parser.error(f"installed runtime is incomplete: {error}")
+                if not source.is_file():
+                    parser.error(f"installed runtime entry {name} must be a regular file")
+                argv += ["--ro-bind", str(source), str(PRIVATE_RUNTIME / name)]
+        argv += ["--", sys.executable, "-B", str(Path(__file__).resolve()), "--hc", args.hc,
                 "--outside-netns", os.readlink("/proc/self/ns/net")]
         if args.delegation:
             argv.append("--delegation")
@@ -255,6 +272,8 @@ def main():
             argv.append("--partition")
         if args.peer_restart:
             argv.append("--peer-restart")
+        if args.installed_hos is not None:
+            argv += ["--installed-hos", str(PRIVATE_RUNTIME)]
         return subprocess.run(argv, timeout=50).returncode
     print(json.dumps(probe(args), indent=2))
     return 0

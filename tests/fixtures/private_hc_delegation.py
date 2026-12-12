@@ -12,7 +12,7 @@ import subprocess as sp
 import sys
 import time
 
-from private_hc_routing import core_env, fail_unless
+from private_hc_routing import INSTALLED_RUNTIME, PRIVATE_RUNTIME, core_env, fail_unless
 
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
@@ -250,7 +250,7 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
         fail_unless(disconnected.returncode != 0 and not Path(spec["evidence"]).exists()
                     and native(destination_env, "get", remote_id)["pid"] == remote["pid"],
                     "remote route was still reachable or the worker finished before partition")
-        observe(connected=False)
+        observe(connected=False, phase="partitioned")
         offline_wire = resources["routed"]()
         fail_unless(offline_wire.get("error", {}).get("data", {}).get("kind") == "unavailable"
                     and resources["local"]() == first_sample,
@@ -284,13 +284,14 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
                 and native(source_env, "server", "status")["core"]["id"] == spec["source_core"]
                 and native(destination_env, "server", "status")["core"]["id"] == spec["destination_core"],
                 "the reconnected worker or either native core changed identity")
-    observe(connected=True)
+    observe(connected=True, phase="reconnected")
     fresh_nonce = secrets.token_hex(16)
     fail_unless(resources["routed"]().get("result") == first_sample and resources["verify"](fresh_nonce) is None,
                 "reconnection did not preserve the old document and reject its old scope")
     second_sample = resources["sample"](fresh_nonce, 18)
     fail_unless(second_sample["version"] == first_sample["version"] + 1,
                 "the reconnected reporter failed to publish a new native document")
+    observe(connected=True, phase="fresh_resource_document")
     controller("action-reserve", *approval, expect=3)
     native(source_env, "send", qualified, "HOS-RETRY-PINNED-REPORT")
     receipt_attempts = wait_for(lambda: (rows if len(rows := callbacks()) == 2 else None),
@@ -439,7 +440,22 @@ def finish_across_peer_restart(root, authority_env, destination_env, native, scr
 
 
 def delegation(root, source_env, destination_env, source_core, destination_core, parent, destination_peer,
-               run, native, collision, screen, await_screen, *, partition=False, peer_restart=False):
+               run, native, collision, screen, await_screen, *, partition=False, peer_restart=False,
+               installed_runtime=None):
+    scripts = SCRIPTS
+    installed_evidence = {}
+    if installed_runtime is not None:
+        fail_unless(partition and installed_runtime == PRIVATE_RUNTIME,
+                    "the installed scripts must be mounted in the private partition fixture")
+        scripts = installed_runtime
+        manifest = {}
+        for name in INSTALLED_RUNTIME:
+            data = (scripts / name).read_bytes()
+            fail_unless(data == (SCRIPTS / name).read_bytes(), f"installed {name} differs from reviewed source")
+            manifest[name] = sha(data)
+        (Path(source_env["HOME"]).parent / "bin/hos").symlink_to(scripts / "hos")
+        installed_evidence = {"installed_runtime_sha256": manifest, "installed_overview": {}}
+
     source_repo = Path(source_env["HOME"]) / "repository"
     remote_repo = Path(destination_env["HOME"]) / "repository"
     checkout = remote_repo.parent / "linked-worktree"
@@ -471,7 +487,7 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     authority_env = {**source_env, "HOS_SUPERVISOR_STATE_DIR": str(supervisor_state), "HOS_SUPERVISOR_POLICY": "cloud-only"}
 
     def controller(*args, expect=0):
-        result = sp.run([sys.executable, "-B", str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, *args],
+        result = sp.run([sys.executable, "-B", str(scripts / "hos-supervisor"), "--project", PROJECT, *args],
                         env=authority_env, text=True, capture_output=True, timeout=8)
         fail_unless(result.returncode == expect, f"source controller {args[0]} returned {result.returncode}: {result.stderr[:250]}")
         return json.loads(result.stdout) if result.stdout else None
@@ -520,11 +536,12 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                 "core": destination_core, "terminal": remote_id}
     expected_receipt = f'RECEIVED source <hc from="{qualified}">HOS-RESULT-{sha(canonical(expected))[:16]}</hc>'
 
-    def observe(*, connected):
-        snapshot = json.loads(sp.check_output([sys.executable, "-B", str(SCRIPTS / "hos"), "status", "--remote-json"],
+    def observe(*, connected, phase=None):
+        snapshot = json.loads(sp.check_output([sys.executable, "-B", str(scripts / "hos"), "status", "--remote-json"],
                                               env=authority_env, timeout=5))
         peer, = snapshot["peers"]
-        fail_unless(peer["name"] == "peer" and peer["core"] == destination_core and peer["resources"] is None,
+        fail_unless(snapshot["peer_inventory"] == "observed" and peer["name"] == "peer"
+                    and peer["core"] == destination_core and peer["resources"] is None,
                     "remote overview lost the pinned peer or claimed unavailable resource readings")
         if connected:
             worker, = [item for item in peer["workers"] if item["address"] == qualified]
@@ -535,6 +552,24 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
         else:
             fail_unless(peer["connection"] != "connected" and peer["worker_inventory"] == "unavailable" and peer["workers"] == [],
                         "remote overview classified a partition as an observed or idle remote worker")
+        if installed_evidence and phase is not None:
+            options = {"cwd": authority_env["HOME"], "env": authority_env, "text": True, "timeout": 8}
+            status = sp.check_output([scripts / "hos", "status"], **options)
+            dashboard = sp.check_output([scripts / "hos-dash"], **options)
+            status_lines = [line for line in status.splitlines() if line.startswith("remote:")]
+            dash_lines = [line for line in dashboard.splitlines() if line.startswith("remote:")]
+            summary = f"remote: peer {peer['connection']}, worker inventory {peer['worker_inventory']}, resources unavailable"
+            fail_unless(status_lines == dash_lines and summary in status_lines,
+                        "installed status and dashboard disagreed with the observed peer")
+            if connected:
+                fail_unless(any(line.startswith(f"remote: {qualified} ") and f"HOS project {PROJECT}" in line
+                                for line in status_lines), "installed status and dashboard omitted the verified worker")
+            else:
+                fail_unless(status_lines == [summary], "installed status or dashboard showed a worker during the partition")
+            installed_evidence["installed_overview"][phase] = {
+                "core": peer["core"], "connection": peer["connection"], "worker_inventory": peer["worker_inventory"],
+                "resources": peer["resources"], "cli_and_dashboard_agree": True, "remote_lines": status_lines,
+            }
 
     def routed_resources():
         return resource_rpc(source_env["HC_SOCKET"], "doc.get",
@@ -576,6 +611,7 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     if partition:
         observe(connected=True)
         first_sample = take_resources(secrets.token_hex(16), 17)
+        observe(connected=True, phase="connected")
     command = "HOS-EXECUTE-PINNED"
     if peer_restart:
         payload = {"spawn_action_id": ACTION, "reference": reference, "message_sha256": sha(command.encode())}
@@ -644,4 +680,4 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
             "source_parent_replies": 1, "durable_source_report_id": report["id"], "report_ack_generation": int(pin[3]),
             "collision_isolated": True, "reverse_access_to_same_address_peer_denied": True,
             "transport": "private local byte pipe", "worker": "scripted CPU", "verified": True,
-            **fault_evidence, **partition_evidence}
+            **fault_evidence, **partition_evidence, **installed_evidence}

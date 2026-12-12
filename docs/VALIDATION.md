@@ -70,7 +70,7 @@ This mode uses the validation runner's exclusive HOS accelerator reservations. A
 
 The XDNA query can resume the device and request firmware health. Its per-context error field is unavailable on the checked kernel, so the existing kernel journal check remains required. These samples establish progress within the same interval. Keep the hardware window free of other work because `fuser` and sampled contexts have limited visibility. A Gufo HIP workload or kernel may expose unavailable or static DRM engine counters. The GPU-only control then refuses the physical mode before loading the NPU. The hardware path still needs a reserved run.
 
-The report also requires verified final shutdown of both managed services. It records cleanup errors by backend and preserves the original error if the run was already interrupted or failed. The physical mode exits nonzero if any reference check fails.
+The report also requires verified final shutdown of both managed services. After verifying the NPU is stopped, the runner restores the previous selector's contents and file mode, or removes the temporary selector if the file was absent. It holds both accelerator reservations during rollback and leaves an externally changed selector in place. The report records cleanup errors by backend and preserves the original error if the run was already interrupted or failed. The physical mode exits nonzero if any reference check fails.
 
 ## F. Token economy and quality
 

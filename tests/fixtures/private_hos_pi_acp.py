@@ -7,7 +7,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import queue
 import runpy
 import selectors
 import shutil
@@ -16,7 +15,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import uuid
 
 
 PACKAGE = Path("node_modules/@earendil-works/pi-coding-agent")
@@ -31,179 +29,6 @@ ANSWER = "HOS-ACP-7"
 def require(condition, detail):
     if not condition:
         raise RuntimeError(detail)
-
-
-def read_lines(stream, output):
-    try:
-        with stream:
-            for line in stream:
-                output.put(json.loads(line))
-    finally:
-        output.put(None)
-
-
-def send(stream, row):
-    stream.write(json.dumps(row, separators=(",", ":")) + "\n")
-    stream.flush()
-
-
-class PiACP:
-    """The broker's native ACP methods only. This endpoint advertises no tools or consent delegation."""
-
-    def __init__(self):
-        require_namespace(os.environ["FIXTURE_OUTSIDE_NETNS"])
-        self.checkout = Path.cwd()
-        self.profile = Path(os.environ["FIXTURE_PI_PROFILE"])
-        self.incoming, self.events = queue.Queue(), queue.Queue()
-        self.child = None
-        self.active = None
-        self.session = None
-        self.seen = set()
-        self.initialized = False
-
-    def reply(self, request, *, result=None, error=None):
-        if error is not None:
-            send(sys.stdout, {"jsonrpc": "2.0", "id": request, "error": {"code": -32602, "message": error}})
-        else:
-            send(sys.stdout, {"jsonrpc": "2.0", "id": request, "result": result})
-
-    def open(self, requested):
-        sessions = self.profile / "sessions"
-        entries = list(sessions.iterdir())
-        cli = ["/usr/bin/node", str(Path("/package") / PACKAGE / "dist/bundle/cli.js"),
-               "--mode", "rpc", "--provider", PROVIDER, "--model", MODEL, "--thinking", "off",
-               "--agent-dir", str(self.profile), "--session-dir", str(sessions), "--no-tools",
-               "--offline", "--no-approve", "--no-extensions", "--no-skills", "--no-mcp",
-               "--no-prompt-templates", "--no-context-files"]
-        if requested is None:
-            require(not entries, "A new fixture session requires empty private state")
-        else:
-            require(str(uuid.UUID(requested)) == requested and len(entries) == 1, "Invalid Pi resume identity")
-            path, = entries
-            require(path.is_file() and not path.is_symlink() and path.name.endswith(f"_{requested}.jsonl"),
-                    "Resume did not resolve to the private native transcript")
-            with path.open() as stream:
-                header = json.loads(stream.readline())
-            require((header.get("type"), header.get("id"), header.get("cwd")) == ("session", requested, str(self.checkout)),
-                    "Pi native transcript header did not match the requested session")
-            cli += ["--session", str(path)]
-        self.child = subprocess.Popen(cli, cwd=self.checkout, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        threading.Thread(target=read_lines, args=(self.child.stdout, self.events), daemon=True).start()
-        send(self.child.stdin, {"type": "get_state", "id": "open"})
-        state = self.events.get(timeout=8)
-        require(state and state.get("id") == "open" and state.get("success") is True, "Pi did not attest its open session")
-        data = state["data"]
-        sid = data["sessionId"]
-        require(str(uuid.UUID(sid)) == sid and Path(data["sessionFile"]).parent == sessions
-                and (data["model"]["provider"], data["model"]["id"]) == (PROVIDER, MODEL)
-                and (requested is None or (sid, Path(data["sessionFile"])) == (requested, entries[0])),
-                "Pi selected a different native session or provider")
-        self.session = sid
-        return {"sessionId": sid, "configOptions": [
-            {"id": "model", "currentValue": f"{PROVIDER}/{MODEL}"}, {"id": "mode", "currentValue": "fixture-text"}]}
-
-    def receive(self, row):
-        request, method, params = row.get("id"), row.get("method"), row.get("params")
-        if row.get("jsonrpc") != "2.0" or not isinstance(params, dict):
-            return
-        if request is None and method == "$/cancel_request":
-            active = self.active
-            if (active and type(params.get("requestId")) is int and params == {"requestId": active["request"]}
-                    and not active["abort"] and active["settled"] is None):
-                active["abort"] = True
-                send(self.child.stdin, {"type": "abort", "id": f"abort-{active['request']}"})
-            return
-        if type(request) is not int or request in self.seen:
-            if type(request) is int:
-                self.reply(request, error="Repeated ACP request ID")
-            return
-        self.seen.add(request)
-        if method == "initialize" and params.get("protocolVersion") == 1 and not self.initialized:
-            self.initialized = True
-            self.reply(request, result={"protocolVersion": 1, "agentInfo": {"name": "Pi", "version": "1.10.0"},
-                                        "agentCapabilities": {"loadSession": True}})
-        elif method in {"session/new", "session/resume", "session/load"} and self.initialized and self.child is None:
-            resume = method != "session/new"
-            expected = {"cwd", "mcpServers", "sessionId"} if resume else {"cwd", "mcpServers"}
-            if params.keys() != expected or params["cwd"] != str(self.checkout) or params["mcpServers"] != []:
-                self.reply(request, error="Unsupported checkout or MCP resources")
-                return
-            try:
-                result = self.open(params["sessionId"] if resume else None)
-            except (ValueError, RuntimeError, OSError, KeyError) as exc:
-                self.reply(request, error=str(exc))
-                return
-            self.reply(request, result=result)
-        elif method == "session/prompt" and self.session is not None and not self.active:
-            parts = params.get("prompt")
-            if (params.get("sessionId") != self.session or not isinstance(parts, list) or len(parts) != 1
-                    or not isinstance(parts[0], dict) or parts[0].keys() != {"type", "text"}
-                    or parts[0]["type"] != "text" or not isinstance(parts[0]["text"], str)
-                    or not parts[0]["text"].strip() or parts[0]["text"].lstrip().startswith("/")
-                    or "\0" in parts[0]["text"] or len(parts[0]["text"].encode()) > 24000):
-                self.reply(request, error="Prompt is outside the pinned text session")
-                return
-            self.active = dict(request=request, abort=False, abort_received=False, accepted=False, settled=None, error=False)
-            send(self.child.stdin, {"type": "prompt", "id": f"prompt-{request}", "message": parts[0]["text"]})
-        else:
-            self.reply(request, error="Unsupported or busy ACP method")
-
-    def native_event(self, row):
-        require(row is not None, "Pi closed the RPC stream before adapter shutdown")
-        active = self.active
-        if not active:
-            return
-        request = active["request"]
-        kind = row["type"]
-        if kind == "response":
-            if row.get("id") == f"prompt-{request}" and row.get("success") is True:
-                active["accepted"] = True
-            elif row.get("id") == f"abort-{request}" and active["abort"] and row.get("success") is True:
-                active["abort_received"] = True
-            else:
-                self.reply(request, error="Pi refused the pinned native operation")
-                self.active = None
-                return
-        elif kind == "message_update":
-            delta = row.get("assistantMessageEvent", {})
-            if delta.get("type") == "text_delta":
-                send(sys.stdout, {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": self.session,
-                                  "update": {"sessionUpdate": "agent_message_chunk",
-                                             "content": {"type": "text", "text": delta["delta"]}}}})
-        elif kind == "message_end":
-            message = row.get("message", {})
-            active["error"] |= message.get("role") == "assistant" and message.get("stopReason") == "error"
-        elif kind == "agent_settled":
-            active["settled"] = row["aborted"]
-        if active["accepted"] and active["settled"] is not None and (not active["abort"] or active["abort_received"]):
-            if active["error"] or active["settled"] != active["abort"]:
-                self.reply(request, error="Pi terminal event did not match the requested operation")
-            else:
-                self.reply(request, result={"stopReason": "cancelled" if active["abort"] else "end_turn"})
-            self.active = None
-
-    def run(self):
-        threading.Thread(target=read_lines, args=(sys.stdin, self.incoming), daemon=True).start()
-        try:
-            while True:
-                try:
-                    row = self.incoming.get(timeout=.01)
-                except queue.Empty:
-                    pass
-                else:
-                    if row is None:
-                        return
-                    self.receive(row)
-                while not self.events.empty():
-                    self.native_event(self.events.get_nowait())
-        finally:
-            if self.child is not None:
-                self.child.stdin.close()
-                try:
-                    self.child.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    self.child.kill()
-                    self.child.wait(timeout=2)
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -254,7 +79,7 @@ class Provider(BaseHTTPRequestHandler):
 
 def exercise(checkout, provider):
     transport = runpy.run_path("/fixture/hos-managed-acp")["NativeACP"]
-    adapter = Path("/fixture/private_hos_pi_acp.py")
+    adapter = Path("/fixture/hos-pi-acp")
     chunks = []
 
     def collect(params):
@@ -282,8 +107,8 @@ def exercise(checkout, provider):
             if sid is not None:
                 params["sessionId"] = sid
             else:
-                native.send("session/new", dict(params, mcpServers=[{"name": "fixture-prohibited"}]), request=0)
-                rejected(native, 0)
+                native.send("session/new", dict(params, mcpServers=[{"name": "fixture-prohibited"}]), request=1)
+                rejected(native, 1)
             native.send("session/resume" if sid is not None else "session/new", params, request=opened)
             result = native.wait(opened, 8)
             require(sid is None or result["sessionId"] == sid, "ACP reopen changed the native Pi session")
@@ -298,11 +123,11 @@ def exercise(checkout, provider):
         prompt(native, request, "This must never reach the provider.")
         rejected(native, request)
 
-    with open_endpoint(1, 2) as (native, sid):
+    with open_endpoint(0, 2) as (native, sid):
         prompt(native, 3, SEED)
         require(native.wait(3, 8, handle_update=collect)["stopReason"] == "end_turn" and chunks == ["Saved."],
                 "Native seed prompt did not stream and persist")
-    transcript, = (Path(os.environ["FIXTURE_PI_PROFILE"]) / "sessions").iterdir()
+    transcript, = (Path(os.environ["HOS_PI_ACP_PROFILE"]) / "sessions").iterdir()
     seed = transcript.read_bytes()
     chunks.clear()
     with open_endpoint(4, 5, sid) as (native, _):
@@ -346,8 +171,9 @@ def probe(outside_netns):
         checkout.mkdir()
         profile.mkdir()
         (profile / "sessions").mkdir()
-        os.environ["FIXTURE_PI_PROFILE"] = str(profile)
-        os.environ["FIXTURE_OUTSIDE_NETNS"] = outside_netns
+        os.environ["HOS_PI_ACP_PROFILE"] = str(profile)
+        os.environ.update(HOS_PI_ACP_PROVIDER=PROVIDER, HOS_PI_ACP_MODEL=MODEL,
+                          HOS_PI_ACP_ALIAS=f"{PROVIDER}/{MODEL}", HOS_PI_ACP_ROLE="fixture-text")
         model = {"id": MODEL, "name": MODEL, "reasoning": False, "input": ["text"], "contextWindow": 8192, "maxTokens": 256}
         (profile / "models.json").write_text(json.dumps({"providers": {PROVIDER: {
             "baseUrl": f"http://127.0.0.1:{provider.server_port}/v1", "apiKey": "local-unused",
@@ -373,9 +199,6 @@ def probe(outside_netns):
 
 
 def main():
-    if sys.argv[1:] == ["acp"]:
-        PiACP().run()
-        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pi-prefix", type=Path, help="directory containing the pinned npm node_modules tree")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
@@ -391,7 +214,9 @@ def main():
     if not (bwrap := shutil.which("bwrap")):
         parser.error("Bubblewrap is required")
     fixture = Path(__file__).resolve()
-    broker = fixture.parents[2] / "scripts/hos-managed-acp"
+    scripts = fixture.parents[2] / "scripts"
+    broker = scripts / "hos-managed-acp"
+    adapter = scripts / "hos-pi-acp"
     command = [bwrap, "--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled",
                "--die-with-parent", "--new-session", "--clearenv", "--ro-bind", "/usr", "/usr",
                "--tmpfs", "/usr/local", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
@@ -399,7 +224,7 @@ def main():
                "--dir", "/sandbox-home", "--setenv", "HOME", "/sandbox-home", "--setenv", "PATH", "/usr/bin:/bin",
                "--setenv", "LANG", "C.UTF-8", "--setenv", "PI_OFFLINE", "1", "--chdir", "/tmp",
                "--ro-bind", str(args.pi_prefix), "/package", "--ro-bind", str(broker), "/fixture/hos-managed-acp",
-               "--ro-bind", str(fixture), "/fixture/private_hos_pi_acp.py", "--", "/usr/bin/python3", "-B",
+               "--ro-bind", str(adapter), "/fixture/hos-pi-acp", "--ro-bind", str(fixture), "/fixture/private_hos_pi_acp.py", "--", "/usr/bin/python3", "-B",
                "/fixture/private_hos_pi_acp.py", "--outside-netns", os.readlink("/proc/self/ns/net")]
     return subprocess.run(command, check=False, timeout=60).returncode
 

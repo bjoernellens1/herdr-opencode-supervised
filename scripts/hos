@@ -551,7 +551,12 @@ def gpu_speculative(env):
     return raw
 
 def gpu_vision(env):
-    raw = env.get("HOS_GPU_VISION") or "0"
+    raw = env.get("HOS_GPU_VISION")
+    if raw is None:
+        # A supplied projector opts the qualified Q8 lane into vision by default.
+        return (bool(env.get("GUFO_MMPROJ_REL")) and gpu_quantization(env) == "q8"
+                and gpu_speculative(env) == "mtp" and gpu_context(env) == 262144 and gpu_sessions(env) == 1)
+    raw = raw or "0"
     if raw not in ("0", "1"):
         raise ValueError("HOS_GPU_VISION must be 0 or 1")
     if raw == "1" and gpu_quantization(env) != "q8":

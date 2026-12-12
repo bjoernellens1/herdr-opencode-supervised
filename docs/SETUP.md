@@ -49,6 +49,16 @@ Download the two UD-Q4_K_XL shards from https://huggingface.co/unsloth/Qwen4-35B
 
 Edit ~/.config/hos/host.env: set GUFO_MODEL_REL to the actual first shard relative to GUFO_MODEL_DIR; GUFO_DRAFT_REL to the actual drafter. MTP is the default baseline. After acceptance, set GUFO_SPECULATIVE=dflash2 and repeat. Do not mount arbitrary project folders as the model directory; :Z relabels the dedicated directory. The container uses only GPU devices, one session, 128K context, loopback port 18080. No autostart.
 
+For the optional Q8/MTP profile at 262,144 tokens and one slot, set
+`GUFO_MMPROJ_REL` to the provisioned `mmproj-BF16.gguf` path relative to
+`GUFO_MODEL_DIR`. With that path configured and `HOS_GPU_VISION` omitted,
+HOS enables the projector and budgets its memory. Set `HOS_GPU_VISION=0`
+to force text only or `HOS_GPU_VISION=1` to enable vision explicitly on
+Q8. Other profiles and Q8 without a provisioned path default to text.
+Keep the projector separate from the model shards so Gufo cannot
+auto-discover it in text mode. OpenCode advertises image input after the
+running Gufo model reports its vision capability. [Gufo 0.41.0 server readiness](https://gufo.blog/docs/0.41.0/server)
+
 ## 4. FastFlowLM (NPU)
 
 Use the portable Linux build from https://github.com/ROCm/FastFlowLM/releases (`fastflowlm_<ver>_linux.tar.gz`, tested with 1.0.15 on Fedora 44, kernel 7.2, in-tree amdxdna 0.10, NPU firmware 1.1.2.65). It bundles its own XRT runtime, so it needs no root and does not touch a system XRT:

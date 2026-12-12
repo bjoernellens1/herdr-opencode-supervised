@@ -142,7 +142,7 @@ def capsule(outside_netns, live):
     return result
 
 
-def physical(command):
+def physical(command, *, attempt_path=None):
     samples, readings = [], []
     with reserved_npu() as (hos, model, epoch, floor, sample), \
             tempfile.TemporaryDirectory(prefix="hos-npu-delegation-relay-") as temporary, ExitStack() as stack:
@@ -165,15 +165,33 @@ def physical(command):
             readings.append(hos.mem_available_gib())
             require(time.monotonic() < deadline and readings[-1] >= floor, "NPU trial exceeded time or memory guard")
             time.sleep(.035)
-        require(child.returncode == 0, "private FastFlowLM fixture failed")
+        accepted = child.returncode == 0
+        if attempt_path is None:
+            require(accepted, "private FastFlowLM fixture failed")
         sample()  # Reconfirm ownership before the controlled service teardown.
-        result = json.loads(child.stdout.read())
-        started, ended = result["request_interval_ns"]
-        active = [row["completed"] for row in samples if started <= row["started_ns"] <= row["ended_ns"] <= ended]
+        if accepted:
+            result = json.loads(child.stdout.read())
+        elif attempt_path.is_file():
+            result = json.loads(attempt_path.read_text())
+        else:
+            result = {"attempt_stage": "native-launch-before-relay"}
+        active = []
+        if interval := result.get("request_interval_ns"):
+            started, ended = interval
+            active = [row["completed"] for row in samples if started <= row["started_ns"] <= row["ended_ns"] <= ended]
         deltas = [right[key] - left[key] for left, right in zip(active, active[1:]) for key in left.keys() & right.keys()]
-        require(all(delta >= 0 for delta in deltas) and sum(deltas) > 0,
-                f"no valid XDNA progress in the worker turn ({len(active)} samples, {len(deltas)} matched counters)")
-        result.update(native_xdna_completions=sum(deltas), npu_invocation=epoch, minimum_available_gib=min(readings),
+        scored = bool(deltas) and all(delta >= 0 for delta in deltas)
+        progressed = scored and sum(deltas) > 0
+        if attempt_path is None:
+            require(progressed, f"no valid XDNA progress in the worker turn ({len(active)} samples)")
+        else:
+            if accepted and not progressed:
+                result["attempt_stage"] = "native-xdna-progress-unverified"
+            elif not accepted and result.get("attempt_stage") == "native-tool-matched":
+                result["attempt_stage"] = "native-worker-receipt-failed"
+            result["accepted"] = accepted and progressed
+        result.update(native_xdna_completions=sum(deltas) if scored else None, npu_invocation=epoch,
+                      minimum_available_gib=min(readings) if readings else hos.mem_available_gib(),
                       memory_floor_gib=floor, native_xdna_samples_in_request=len(active))
     return dict(result, managed_npu_released_and_selector_restored=True)
 

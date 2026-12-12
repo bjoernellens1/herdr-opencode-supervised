@@ -50,3 +50,27 @@ The OpenCode shell invokes `hos report` in the worker sandbox. A dedicated socke
 ```
 
 The CPU test uses a credential-free scripted loopback gateway. It exercises the real OpenCode shell twice, checks the same durable receipt both times, and refuses a same-user process from outside the worker. A generation change during an admitted request leaves the response in flight, but the retired worker's next report is refused and its next generation request never reaches the provider. The default inbox and checkout stay clean, and the private runtime is removed. Physical qualification of this worker-authored route remains outstanding.
+
+### One-request physical trial
+
+The trial forwards only the approved synthetic prompt and the single native shell schema to FastFlowLM `light`. It accepts a single streamed tool call whose command matches the approved `hos report` invocation. OpenCode executes that response unchanged and returns the committed report ID through the native tool result. The acknowledgement and any title generation are scripted locally.
+
+Replay the same tool-stream and report checks with a scripted Unix endpoint first.
+
+```bash
+scratch=$(mktemp -d)
+/usr/bin/python3 -B tests/fixtures/private_hos_physical_native_worker_report.py --replay \
+  --hc "$HOME/.local/bin/hc" --opencode "$HOME/.npm-global/bin/opencode" \
+  --output "$scratch/verification.json"
+```
+
+The physical trial requires both inherited HOS experiment reservations. The same receipt additionally records positive XDNA completions during the real request and verification that the service stopped and the original NPU selector was restored.
+
+```bash
+scratch=$(mktemp -d)
+hos experiment --exclusive -- /usr/bin/python3 -B tests/fixtures/private_hos_physical_native_worker_report.py --live \
+  --hc "$HOME/.local/bin/hc" --opencode "$HOME/.npm-global/bin/opencode" \
+  --output "$scratch/verification.json"
+```
+
+A failed tool trial writes a private diagnostic receipt after managed teardown. It distinguishes a provider HTTP refusal that names tool fields, transport or SSE failure, a streamed tool response that fails command matching, and an OpenCode receipt failure after a matched response. XDNA completions are recorded only where sampled counters can be matched within the request interval. An interval too short for matching yields an unavailable count.

@@ -207,10 +207,35 @@ SHA-256 is
 `55854f4b4dae97aebf6afee5aedc098176c935b093e93bc6e76b298f08e69b07`.
 The receipt SHA-256 is
 `0bd75582cccc329c083628d0d47ae47df2fbc50ccdb65f8a3c33fe11fcaa5543`.
-A cut after successful Stop and before source receipt commit remains
-verified on the private byte pipe. Physical post-Stop reconciliation,
-host restart, destination resource isolation, and model-backed production
-dispatch remain open.
+
+## Authenticated cut after Stop and before its receipt
+
+On December 12, 2026, two disposable Herdr 0.1.23 cores used the verified
+Linux-to-Mac SSH route and a private source SQLite ledger. A one-shot
+proxy delivered the approved Stop to the exact destination core and
+terminal. It obtained the successful native reply, withheld it from
+the caller, and closed only the private Herdr relay before the source
+recorded the receipt.
+
+While the route was unavailable, an independent destination-local
+observation verified the original Mac terminal's `finished/killed`
+receipt and exact PID, checkout, command and labels. The source kept
+the action reserved, refused a second delivery grant and fenced
+transfer. Reconnection preserved both native cores and the same
+terminal receipt. Exact reconciliation recorded one applied Stop and
+an identical retry reused that result. The original acknowledged
+report, clean checkout and same-address Linux terminal stayed intact.
+Both private cores stopped. The Mac scratch and SSH control socket
+were removed. The run took 6.00 seconds.
+
+The private runner reused the authenticated Stop fixture and the
+relay inhibit pattern in `--stop-reconnect`. Its SHA-256 is
+`a36b21be79dce1b8b9f2200096422aae8067977880368c3305c9af84b13c6d12`.
+The receipt SHA-256 is
+`2259c263d605fb0494ae5a8d7339f6c7379446ab2653d904df710ba741fec8ff`.
+The fault ran on the disposable transport and a scripted CPU worker.
+Physical host restart, destination resource isolation, model-backed
+delegation and automated production remote dispatch remain open.
 
 ## HOS peer overview
 

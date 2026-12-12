@@ -6,10 +6,12 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import stat
 import subprocess
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -410,6 +412,91 @@ class Validation(Base):
         self.assertFalse(report["within_reference"])
         for name in ("gpu", "npu", hos.experiment_lock("gpu"), hos.experiment_lock("npu")):
             self.assertEqual(hos.lease_status(name), "free")
+
+    def run_profiled_fixture(self, *, witness=True, cleanup_failure=False):
+        args = argparse.Namespace(pairs=1, npu_profile="light", out=str(self.root / "profile"),
+                                  mem_floor_gib=None, load_seconds=0.05, max_tps_drop=15.0,
+                                  what="worker-overlap", device_progress=True, gpu_progress_source="rocprofiler")
+        counters = runpy.run_path(str(Path(hos.__file__).with_name("hos_overlap_measure.py")))
+        sampler = iter((0, 1, 2, 3))
+        shared = {"gpu": SimpleNamespace(tps=20.0, request_spans=[(100.0, 101.0)], errors=[]),
+                  "npu": SimpleNamespace(tps=20.0, request_spans=[(100.0, 101.0)], errors=[])}
+        alone = SimpleNamespace(tps=20.0, request_spans=[(100.0, 101.0)], errors=[], is_alive=lambda: False)
+        invocation_receipt = SimpleNamespace(service=("gpu-invocation",), pci_address="0000:c4:00.0")
+
+        @contextlib.contextmanager
+        def managed(operations, trace, *, start, gpu_model, cleanup):
+            phase = trace.parent.name
+            operations["require_exclusive_experiment_fds"]("profiler fixture")
+            self.events.append(f"open-{phase}")
+            start("gpu", gpu_model)
+            instance = SimpleNamespace(owner=invocation_receipt, verify=lambda: invocation_receipt,
+                                       dispatches=lambda *_: [(100_150_000_000, 100_155_000_000)] if witness else [])
+            yield instance
+            if cleanup_failure and phase == "paired":
+                cleanup["errors"].append({"backend": "gpu", "error": "replacement container"})
+                raise RuntimeError("replacement container")
+            self.events.append(f"exact-close-{phase}")
+
+        def initialize(collector, env, out, cleanup, *, npu_profile, floor):
+            collector.env, collector.out, collector.cleanup = env, out, cleanup
+            collector.npu_profile = npu_profile
+            collector.capture_clock = lambda _, directory: self.events.append(f"clock-{directory.parent.name}-{directory.name}")
+            collector.clock_bounds = lambda *_: (0, 1, [-1, 1])
+            collector.count_requests = counters["dispatches_in_requests"]
+            collector.measure_dispatches = counters["measure_dispatch_progress"]
+            collector.managed_gufo = managed
+
+        def sample(_, ownership, *, drm=True):
+            self.assertFalse(drm)
+            index = next(sampler)
+            stamp = [100.01, 100.10, 100.20, 100.30][index]
+            return {"started": stamp, "ended": stamp + 0.01, "npu": {(8, 1): (index, 0)}}
+
+        ownership = (("gpu-invocation",), ("npu-invocation",), ("contained-cid",), ())
+        with (patch.object(hos, "require_idle_overlap_npu"), patch.object(hos, "require_local_gpu_model"),
+              patch.object(hos.OverlapRocpProgress, "__init__", initialize),
+              patch.object(hos.OverlapRocpProgress, "require_idle"),
+              patch.object(hos.OverlapRocpProgress, "ownership", return_value=ownership),
+              patch.object(hos.OverlapRocpProgress, "sample", sample),
+              patch.object(hos, "drive", return_value=alone),
+              patch.object(hos, "check_memory"),
+              patch.object(hos, "collect_overlap_samples", side_effect=lambda _, read: [read(), read()]),
+              patch.object(hos, "drive_worker_pair", side_effect=lambda *a: (shared, a[-1](args.load_seconds))),
+              patch("sys.stdout", new_callable=io.StringIO)):
+            if cleanup_failure:
+                with self.assertRaisesRegex(RuntimeError, "replacement container"):
+                    hos.validate(args)
+            elif not witness:
+                with self.assertRaisesRegex(RuntimeError, "GPU-only control"):
+                    hos.validate(args)
+            else:
+                self.assertEqual(hos.validate(args), 0)
+        return json.loads(next(Path(args.out).glob("*.json")).read_text())
+
+    def test_profile_control_precedes_npu_and_reports_calibrated_progress(self):
+        report = self.run_profiled_fixture()
+        self.assertTrue(report["within_reference"])
+        self.assertEqual(report["meta"]["gpu_progress_source"], "rocprofiler")
+        evidence = report["rounds"][0]["device_progress"]
+        self.assertEqual(evidence["gpu_only_dispatches_by_request"], [1])
+        self.assertEqual(evidence["windows"][0]["npu_completions"], 1)
+        self.assertLess(self.events.index("clock-solo-after"), self.events.index("ctl-start-hos-npu.service"))
+        self.assertLess(self.events.index("exact-close-paired"), self.events.index("clock-paired-after"))
+        self.assertEqual(self.events.count("stop-gpu"), 1)  # Initial drain only.
+
+    def test_missing_profiler_solo_evidence_never_starts_npu(self):
+        report = self.run_profiled_fixture(witness=False)
+        self.assertEqual(report["status"], "aborted")
+        self.assertNotIn("ctl-start-hos-npu.service", self.events)
+        self.assertEqual(self.events.count("stop-gpu"), 1)
+
+    def test_profiler_cleanup_refusal_is_preserved_without_name_based_gpu_stop(self):
+        report = self.run_profiled_fixture(cleanup_failure=True)
+        self.assertEqual(report["status"], "aborted")
+        self.assertFalse(report["cleanup"]["verified"])
+        self.assertEqual(self.events.count("stop-gpu"), 1)
+        self.assertFalse((hos.STATE / "npu.env").exists())
 
     def test_worker_overlap_aborts_when_final_cleanup_fails(self):
         args = argparse.Namespace(pairs=1, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,

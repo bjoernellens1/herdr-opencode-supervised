@@ -3097,14 +3097,36 @@ class LoadDriver(threading.Thread):
     def tps(self):
         return self.tokens / self.seconds if self.seconds else None
 
-def drive(backend, model, seconds):
-    driver = LoadDriver(backend, model)
+def drive(backend, model, seconds, *, track_requests=False):
+    driver = LoadDriver(backend, model, track_requests=track_requests)
     driver.start()
     try:
         driver.halt.wait(seconds)
     finally:
         driver.finish()
     return driver
+
+
+def drive_worker_pair(gpu_model, npu_model, seconds, sample=None):
+    both = {"gpu": LoadDriver("gpu", gpu_model, track_requests=True),
+            "npu": LoadDriver("npu", npu_model, track_requests=True)}
+    try:
+        for driver in both.values():
+            driver.start()
+        if sample is None:
+            both["gpu"].halt.wait(seconds)
+            samples = []
+        else:
+            samples = sample(seconds)
+    finally:
+        for driver in both.values():
+            driver.halt.set()
+        for driver in both.values():
+            if driver.ident is not None:
+                driver.finish()
+    if sample is not None and any(driver.is_alive() for driver in both.values()):
+        raise RuntimeError("Physical overlap requests did not drain")
+    return both, samples
 
 def merge_load(drivers):
     tokens, secs = sum(d.tokens for d in drivers), sum(d.seconds for d in drivers)
@@ -3347,6 +3369,17 @@ OVERLAP_NPU = Path("/dev/accel/accel0")
 OVERLAP_SAMPLE_SECONDS = 0.25
 
 
+def collect_overlap_samples(seconds, sample):
+    deadline = time.monotonic() + seconds
+    samples = []
+    while time.monotonic() < deadline:
+        samples.append(sample())
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(OVERLAP_SAMPLE_SECONDS, remaining))
+    return samples
+
+
 def require_idle_overlap_npu(device):
     if not stat.S_ISCHR(device.stat().st_mode):
         raise RuntimeError("Physical overlap requires an accelerator character device")
@@ -3465,14 +3498,14 @@ class OverlapDeviceProgress:
         return (overlap_scope_pids(gpu_group, gpu_pid, gpu_start),
                 overlap_scope_pids(npu_group, npu_pid, npu_start))
 
-    def sample(self, ownership):
+    def sample(self, ownership, *, drm=True):
         require_exclusive_experiment_fds("Physical overlap")
         _, npu_service, gufo, expected_members = ownership
         started = time.monotonic()
         gpu_members, npu_members = self.members(gufo, npu_service)
         if (gpu_members, npu_members) != expected_members:
             raise RuntimeError("Managed accelerator process identity changed before sampling")
-        gpu = self.read_gpu(gpu_members)
+        gpu = self.read_gpu(gpu_members) if drm else None
         npu = self.read_npu(OVERLAP_NPU)
         if any(pid not in npu_members for pid, _ in npu):
             raise RuntimeError("Foreign NPU hardware context appeared during physical overlap")
@@ -3481,14 +3514,7 @@ class OverlapDeviceProgress:
         return {"started": started, "ended": time.monotonic(), "gpu": gpu, "npu": npu}
 
     def collect(self, ownership, seconds):
-        deadline = time.monotonic() + seconds
-        samples = []
-        while time.monotonic() < deadline:
-            samples.append(self.sample(ownership))
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                time.sleep(min(OVERLAP_SAMPLE_SECONDS, remaining))
-        return samples
+        return collect_overlap_samples(seconds, lambda: self.sample(ownership))
 
     def score(self, ownership, samples, drivers):
         if self.ownership() != ownership:
@@ -3499,11 +3525,114 @@ class OverlapDeviceProgress:
                 "container": gufo[0], "native_context_error_counters": "unavailable"}
 
 
+class OverlapRocpProgress(OverlapDeviceProgress):
+    """Run calibrated solo and paired Gufo traces under the existing exclusive leases."""
+
+    def __init__(self, env, out, cleanup, *, npu_profile, floor):
+        if gpu_cache_disk_gib(env) or gpu_cache_ram_reserve_gib(env) is not None:
+            raise RuntimeError("ROCprofiler overlap requires persistent SSD cache and dynamic RAM reserve to be disabled")
+        super().__init__()
+        scripts = Path(__file__).resolve().parent
+        measurement = runpy.run_path(str(scripts / "hos_overlap_measure.py"))
+        clock = runpy.run_path(str(scripts / "hos_rocp_clock.py"))
+        self.capture_clock = clock["capture_clock"]
+        self.clock_bounds = clock["clock_bounds"]
+        self.count_requests = measurement["dispatches_in_requests"]
+        self.measure_dispatches = measurement["measure_dispatch_progress"]
+        self.managed_gufo = runpy.run_path(str(scripts / "hos_rocp_lifecycle.py"))["managed_gufo"]
+        self.env = {**env, "HOS_MEM_FLOOR_GIB": str(floor)}
+        self.out, self.cleanup, self.npu_profile = out, cleanup, npu_profile
+
+    def prepare(self):
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.artifacts = Path(tempfile.mkdtemp(prefix="rocprofiler-", dir=self.out.resolve()))
+        return str(self.artifacts)
+
+    def start_gpu(self, backend, model):
+        if backend != "gpu":
+            raise ValueError("Profiler launch expected the GPU service")
+        with contextlib.ExitStack() as stack:
+            start_admission(stack)
+            check_memory("gpu", self.env)
+            ctl("start", unit("gpu"))
+            ready("gpu", model)
+
+    @contextlib.contextmanager
+    def profile(self, root, gpu_model):
+        root.mkdir(mode=0o700)
+        before = self.capture_clock(globals(), root / "before")
+        trace = root / "gufo"
+        trace.mkdir(mode=0o700)
+        # This temporary override owns exact CID cleanup. The validation
+        # session tracks only the separately started, ordinary NPU service.
+        with self.managed_gufo(globals(), trace, start=self.start_gpu,
+                               gpu_model=gpu_model, cleanup=self.cleanup) as invocation:
+            yield invocation, before
+
+    def read_profile(self, root, invocation, before, spans):
+        after = self.capture_clock(globals(), root / "after")
+        offset, uncertainty, bounds = self.clock_bounds(before, after, spans)
+        return invocation.dispatches(offset, uncertainty), bounds
+
+    def run_round(self, index, seconds, gpu_model, npu_model, npu_selection, start):
+        root = self.artifacts / f"round-{index}"
+        root.mkdir(mode=0o700)
+        solo_root, paired_root = root / "solo", root / "paired"
+        with self.profile(solo_root, gpu_model) as (solo, before):
+            chat_request("gpu", gpu_model, "warm up")
+            gpu_alone = drive("gpu", gpu_model, seconds, track_requests=True)
+            if gpu_alone.is_alive() or not gpu_alone.request_spans or gpu_alone.errors:
+                raise RuntimeError("ROCprofiler GPU-only requests did not complete successfully")
+            solo.verify()
+        solo_dispatches, solo_bounds = self.read_profile(solo_root, solo, before, gpu_alone.request_spans)
+        solo_counts = self.count_requests(solo_dispatches, gpu_alone.request_spans)
+        if not solo_counts or not all(solo_counts):
+            raise RuntimeError("GPU-only control did not expose a calibrated dispatch in every successful request")
+        self.require_idle()
+
+        with self.profile(paired_root, gpu_model) as (paired, before):
+            chat_request("gpu", gpu_model, "warm up")
+            self.require_idle()
+            with contextlib.ExitStack() as stack:
+                start_admission(stack)
+                check_memory(self.npu_profile, self.env)
+                npu_selection.select()
+                start("npu", npu_model)
+            self.sample(self.ownership(), drm=False)
+            chat_request("npu", npu_model, "warm up")
+            ownership = self.ownership()
+
+            def sample():
+                paired.verify()
+                return self.sample(ownership, drm=False)
+
+            both, samples = drive_worker_pair(gpu_model, npu_model, seconds,
+                                               lambda elapsed: collect_overlap_samples(elapsed, sample))
+            sample()
+            if self.ownership() != ownership:
+                raise RuntimeError("Managed accelerator invocation changed before profiler trace finalization")
+
+        spans = both["gpu"].request_spans
+        dispatches, bounds = self.read_profile(paired_root, paired, before, spans)
+        result = self.measure_dispatches(samples, dispatches, spans, both["npu"].request_spans)
+        gpu, npu, gufo, _ = ownership
+        evidence = {**result, "source": "rocprofiler", "samples": len(samples), "dispatches": len(dispatches),
+                    "clock_offset_bounds_ns": bounds, "gpu_only_clock_offset_bounds_ns": solo_bounds,
+                    "gpu_only_dispatches_by_request": solo_counts, "gpu_only_invocation": solo.owner.service[0],
+                    "gpu_invocation": gpu[0], "npu_invocation": npu[0], "container": gufo[0],
+                    "gpu_pci": paired.owner.pci_address, "native_context_error_counters": "unavailable"}
+        return gpu_alone, both, evidence
+
+
 def validate_worker_overlap(args):
     """GPU LLM server and NPU LLM server: tokens/s each alone vs both together."""
     if args.pairs < 1:
         raise ValueError("--pairs must be at least 1")
     physical = getattr(args, "device_progress", False)
+    requested_source = getattr(args, "gpu_progress_source", None)
+    if requested_source is not None and not physical:
+        raise ValueError("--gpu-progress-source requires --device-progress")
+    profiled = requested_source == "rocprofiler"
     if physical and (not math.isfinite(args.load_seconds) or args.load_seconds <= 0):
         raise ValueError("Physical overlap requires a finite positive --load-seconds")
     env = host_env()
@@ -3516,11 +3645,13 @@ def validate_worker_overlap(args):
               "rounds": [], "meta": validation_meta(args, th), "cleanup": cleanup}
     if physical:
         report["device_progress_required"] = True
+        report["meta"]["gpu_progress_source"] = requested_source or "drm"
     since, sampler = time.strftime("%Y-%m-%d %H:%M:%S"), MemSampler()
     try:
         if physical:
             require_idle_overlap_npu(OVERLAP_NPU)  # Check before requesting a drain of any managed service.
-            progress = OverlapDeviceProgress()
+            progress = (OverlapRocpProgress(env, out, cleanup, npu_profile=args.npu_profile, floor=th["floor"])
+                        if profiled else OverlapDeviceProgress())
         npu_selection = OverlapNpuSelection(npu_model)
         with validation_session(cleanup=cleanup, npu_selection=npu_selection) as (_, start):
             if physical:
@@ -3530,45 +3661,37 @@ def validate_worker_overlap(args):
                 raise RuntimeError(f"Memory admission refused: MemAvailable {mem_available_gib():.1f} GiB - both "
                                    f"footprints {need:.1f} GiB < floor {th['floor']:.1f} GiB")
             require_local_gpu_model()
+            if profiled:
+                report["meta"]["profiler_artifacts"] = progress.prepare()
             sampler.start()
             for i in range(args.pairs):
-                start("gpu", gpu_model)
-                chat_request("gpu", gpu_model, "warm up")
-                if physical:
-                    gpu_control = progress.gpu_control_snapshot()
-                gpu_alone = drive("gpu", gpu_model, args.load_seconds)
-                if physical:
-                    gpu_control_busy = progress.confirm_gpu_control(gpu_control)
-                    progress.require_idle()
-                npu_selection.select()
-                start("npu", npu_model)
-                if physical:
-                    progress.sample(progress.ownership())  # Refuse foreign observable contexts before warmup.
-                chat_request("npu", npu_model, "warm up")
-                if physical:
-                    ownership = progress.ownership()
-                both = {"gpu": LoadDriver("gpu", gpu_model, track_requests=True),
-                        "npu": LoadDriver("npu", npu_model, track_requests=True)}
-                try:
-                    for d in both.values():
-                        d.start()
+                if profiled:
+                    gpu_alone, both, device_progress = progress.run_round(
+                        i + 1, args.load_seconds, gpu_model, npu_model, npu_selection, start)
+                else:
+                    start("gpu", gpu_model)
+                    chat_request("gpu", gpu_model, "warm up")
                     if physical:
-                        samples = progress.collect(ownership, args.load_seconds)
-                    else:
-                        both["gpu"].halt.wait(args.load_seconds)
-                finally:
-                    for d in both.values():
-                        d.halt.set()
-                    for d in both.values():
-                        if d.ident is not None:
-                            d.finish()
-                if physical:
-                    if any(d.is_alive() for d in both.values()):
-                        raise RuntimeError("Physical overlap requests did not drain")
-                    progress.sample(ownership)
-                    device_progress = progress.score(ownership, samples, both)
-                    device_progress["gpu_only_busy_ns"] = gpu_control_busy
-                stop("gpu")
+                        gpu_control = progress.gpu_control_snapshot()
+                    gpu_alone = drive("gpu", gpu_model, args.load_seconds)
+                    if physical:
+                        gpu_control_busy = progress.confirm_gpu_control(gpu_control)
+                        progress.require_idle()
+                    npu_selection.select()
+                    start("npu", npu_model)
+                    if physical:
+                        progress.sample(progress.ownership())  # Reject foreign contexts before warmup.
+                    chat_request("npu", npu_model, "warm up")
+                    take_samples = None
+                    if physical:
+                        ownership = progress.ownership()
+                        take_samples = lambda elapsed: progress.collect(ownership, elapsed)
+                    both, samples = drive_worker_pair(gpu_model, npu_model, args.load_seconds, take_samples)
+                    if physical:
+                        progress.sample(ownership)
+                        device_progress = progress.score(ownership, samples, both)
+                        device_progress["gpu_only_busy_ns"] = gpu_control_busy
+                    stop("gpu")
                 npu_alone = drive("npu", npu_model, args.load_seconds)
                 stop("npu")
                 if physical:
@@ -3727,7 +3850,9 @@ def main():
     validation_args(vw)
     vw.add_argument("--load-seconds", type=float, default=60, help="load duration per measurement")
     vw.add_argument("--max-tps-drop", type=float, default=15.0, metavar="PCT")
-    vw.add_argument("--device-progress", action="store_true", help="require attributed GPU busy time and XDNA completions")
+    vw.add_argument("--device-progress", action="store_true", help="require attributed GPU activity and XDNA completions")
+    vw.add_argument("--gpu-progress-source", choices=("drm", "rocprofiler"),
+                    help="GPU evidence source for --device-progress (default: drm)")
     c = subs.add_parser("chat", help="Talk to a local OpenCode model interactively (holds the lease until you quit)")
     c.add_argument("--backend", choices=["gpu","npu","auto"], default="npu",
                    help="npu (default): the always-on NPU; gpu: the Gufo worker model; auto: NPU first for light roles")

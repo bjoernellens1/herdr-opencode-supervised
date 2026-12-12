@@ -480,14 +480,17 @@ def pi_shared_gpu_profile():
 def attest_pi_gpu_profile(relative, context):
     identity = pi_shared_gpu_identity()
     argv = os.fsdecode(Path(f"/proc/{identity['unit'][1]}/cmdline").read_bytes()).rstrip("\0").split("\0")
-    path = f"/models/{relative}"
-    expected = {"--speculative": "mtp", "--context": str(context), "--sessions": "1",
-                "--served-model-name": MODELS["gpu"], "--model": path}
+    path = Path("/models") / relative
+    arguments = list(zip(argv, argv[1:]))
+    models = [Path(arg) for option, arg in arguments if option == "--model"]
+    sessions = [arg for option, arg in arguments if option == "--sessions"]
+    expected = {"--speculative": "mtp", "--context": str(context), "--served-model-name": MODELS["gpu"]}
     code, raw = gufo_probe("/props")
     props = telemetry_json(raw)
-    if ("--dflash-model" in argv or not all([arg for option, arg in zip(argv, argv[1:]) if option == flag] == [value]
-                for flag, value in expected.items()) or code != 200 or not isinstance(props, dict)
-            or props.get("model_path") != path or gufo_model_info(raw) != {
+    model_path = props.get("model_path") if isinstance(props, dict) else None
+    if ("--dflash-model" in argv or models != [path] or sessions not in (["1"], ["01"])
+            or not all([arg for option, arg in arguments if option == flag] == [value] for flag, value in expected.items())
+            or code != 200 or not isinstance(model_path, str) or Path(model_path) != path or gufo_model_info(raw) != {
                 "model": MODELS["gpu"], "context_per_slot_tokens": context, "configured_slots": 1, "vision": False}
             or pi_shared_gpu_identity() != identity):
         raise RuntimeError("The active Gufo invocation does not match the approved Pi profile")

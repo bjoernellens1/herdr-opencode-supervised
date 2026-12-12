@@ -512,6 +512,8 @@ class HostFixture:
         self.native_scope = None
         self.gpu = None
         self.props_model = MODEL_REL
+        self.argv_model = MODEL_REL if shared else "./" + MODEL_REL.replace("/", "//")
+        self.argv_sessions = "1" if shared else "01"
         self.unit_process = self.container_process = None
         self.invocation = self.container_id = ""
         self.requests, self.transitions, self.errors = [], [], []
@@ -549,7 +551,8 @@ class HostFixture:
         self.invocation = uuid.uuid4().hex
         self.unit_process = subprocess.Popen([
             "/usr/bin/python3", "-c", "import time; time.sleep(120)", "--speculative", "mtp",
-            "--context", "131072", "--sessions", "1", "--served-model-name", MODEL, "--model", "/models/" + MODEL_REL,
+            "--context", "131072", "--sessions", self.argv_sessions, "--served-model-name", MODEL,
+            "--model", "/models/" + self.argv_model,
         ])
         self.replace_container()
 
@@ -1060,7 +1063,8 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
         for path in (home, bin_dir, repo):
             path.mkdir(mode=0o700)
         env = scratch / "host.env"
-        gpu_settings = f"HOS_MEM_FLOOR_GIB=0\nGUFO_MODEL_REL={MODEL_REL}\n"
+        gpu_settings = (f"HOS_MEM_FLOOR_GIB=0\nGUFO_MODEL_REL={host.argv_model}\n"
+                        f"HOS_GPU_SESSIONS={host.argv_sessions}\n")
         env.write_text(gpu_settings + ("HOS_GPU_WORKER_HARNESS=pi\nHOS_PI_PACKAGE=/package\n" if operator_default else ""))
         os.environ.update(HOME=str(home), PATH=f"{bin_dir}:/usr/bin:/bin", XDG_RUNTIME_DIR=str(host.runtime),
                           XDG_CONFIG_HOME=str(home / ".config"), XDG_STATE_HOME=str(home / ".local/state"),

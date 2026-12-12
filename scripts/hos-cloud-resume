@@ -53,10 +53,24 @@ def resume_preflight(args, env, provider="claude"):
             approved["attempt"], approved["checkpoint_sequence"]) != (
             args.project, args.holder, provider, args.generation, args.attempt, args.expect_sequence):
         raise ValueError("Supervisor returned a different approved handback")
+    checkout = canonical_directory(Path(approved["worktree"]))
+    mcp = runpy.run_path(str(HERE / "hos-mcp"))
+
+    def checkout_ref():
+        if mcp["git_value"](checkout, "--show-toplevel") != str(checkout):
+            raise ValueError("The approved checkout is not the Git worktree root")
+        return (mcp["git_value"](checkout, "--verify", "HEAD"), mcp["git_head_branch"](checkout))
+
+    revision, branch = checkout_ref()
+    if revision != approved["revision"]:
+        raise ValueError("The approved checkout no longer matches the handback revision")
     verified = helper_json("hos-supervisor", ("--project", args.project, "handover-context", *scope,
                                              "--artifact-root", env["HOS_HANDOVER_ARTIFACT_ROOT"]), env)
-    check_handover = runpy.run_path(str(HERE / "hos-mcp"))["require_verified_handover"]
-    check_handover(verified, args.project, args.holder, args.generation, approved["revision"])
+    branch_bound = mcp["require_verified_handover"](verified, args.project, args.holder, args.generation,
+                                                    revision, branch)
+    latest_revision, latest_branch = checkout_ref()
+    if latest_revision != revision or (branch_bound and latest_branch != branch):
+        raise ValueError("The approved checkout changed during handback verification")
     return approved
 
 

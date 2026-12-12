@@ -235,8 +235,17 @@ prediction the controller stops and reaps the owned child if pressure
 leaves normal or the 120-second deadline expires. It then removes its
 scratch directory. Use `receipt.json` and `runner.log` for the scoped
 answer and timing evidence. Associate any separate ANE measurements with
-the recorded PID during generation. The launcher leaves ANE placement
-unverified.
+the recorded PID during generation.
+
+The fixture's provider-free checks run on Linux with standard-library
+test discovery:
+
+```sh
+python3 -B -m unittest discover -s tests -p test_mac_mlkv_smoke.py -v
+```
+
+The fixture's live macOS pressure handling, Seatbelt enforcement, native
+Swift build, model execution and ANE placement remain unverified.
 
 ## Next acceptance gates
 

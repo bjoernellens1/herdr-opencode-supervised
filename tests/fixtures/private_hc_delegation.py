@@ -162,17 +162,22 @@ raise RuntimeError('the private worker lost input before the drift check')
 '''
 
 
-def install_partition_peer(path, destination_env):
+def install_partition_peer(path, destination_env, ssh=None):
     """Use the native byte pipe verbatim, but allow terminating the owned relay."""
     stop = str(path.with_name("partition-peer"))
     lost = str(path.with_name("partition-observed"))
-    path.write_text(f"""import contextlib, os, select, signal, subprocess, sys
+    path.write_text(f"""import contextlib, os, select, shlex, signal, subprocess, sys
 from pathlib import Path
 
 stop, lost = Path({stop!r}), Path({lost!r})
 if stop.exists():
     sys.exit(75)
-peer = subprocess.Popen(['/bin/sh', '-c', sys.argv[-1]], env={destination_env!r},
+command = ['/bin/sh', '-c', sys.argv[-1]]
+environment = {destination_env!r}
+ssh = {ssh!r}
+if ssh:
+    command = [*ssh, shlex.join(['/usr/bin/env', '-i', *[f'{{key}}={{value}}' for key, value in environment.items()], *command])]
+peer = subprocess.Popen(command, env=None if ssh else environment,
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
 routes = {{0: peer.stdin.fileno(), peer.stdout.fileno(): 1}}
 try:
@@ -184,12 +189,13 @@ try:
                 sys.exit(0)
             while data:
                 data = data[os.write(routes[handle], data):]
-    lost.touch()
     sys.exit(75)
 finally:
     with contextlib.suppress(ProcessLookupError):
         os.killpg(peer.pid, signal.SIGTERM)
     peer.wait(timeout=3)
+    if stop.exists():
+        lost.touch()
 """)
 
 

@@ -20,13 +20,33 @@ original text, both unchanged images, the exact prior assistant reply and no
 new attachment. Both turns return scripted text. The check measures transport
 and session replay on CPU.
 
-For live Q8 qualification, use the same prompts, PNG hashes and scoring
-against a candidate checked by `verify_candidate` in `gufo-vision.py`. Keep
-the existing exclusive HOS leases, exact invocation and BF16 projector checks,
-and the single loopback Gufo destination. Replace the scripted response with
-the existing bounded Gufo relay and terminal response validation. The relay
-must account for the exact file reference lines Pi adds to `@file` prompts
-when comparing expected user text. Forward only the validated Chat
-Completions payload and omit the local placeholder header. Match the Gufo
-workload's cap and sampling settings on the wire and score the model's real
-replies with the existing `score_response` checks.
+## Managed Gufo Q8 qualification
+
+Run inside the existing [managed candidate owner](GUFO_VISION.md#sustained-vision-session)
+under `hos experiment --exclusive`. Export its absolute `HOS_HOST_ENV`
+and use the invocation ID of its ready vision-enabled Gufo service.
+
+```bash
+invocation=$(systemctl --user show --value --property=InvocationID hos-gpu.service)
+python3 -B docs/bench/pi-vision-forwarding.py --pi-package /path/to/pinned/pi-installation \
+  --live --invocation "$invocation" --context 262144 --speculative mtp
+```
+
+The runner verifies the inherited exclusive leases, managed Gufo invocation,
+Q8 profile, one-slot configuration, BF16 projector checksum and native vision
+readiness. Pi's private relay requires the exact canonical prompts and images,
+Pi's file-reference lines, one request per turn and matched sampling. It
+forwards only the validated Chat Completions body to `127.0.0.1:18080`.
+No authorization or other Pi request headers go to Gufo. Both responses must
+provide native usage, finish with `stop` and deliver the same visible text to
+Pi. The original rubric requires all five facts from the mixed image task
+and its continuation. The report includes the fact scores, native token counts,
+and minimum sampled host memory. This workload uses a short two-turn session.
+
+The owner handles cleanup. After its command returns and the exclusive
+reservation is released, verify the managed services and leases with a
+read-only check.
+
+```bash
+python3 -B docs/bench/pi-vision-forwarding.py --check-unloaded
+```

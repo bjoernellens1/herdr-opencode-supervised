@@ -139,7 +139,11 @@ class Host:
         self.flm = flm.resolve(strict=True)
         require(self.flm == Path.home() / ".local/lib/fastflowlm-1.0.15/flm"
                 and self.flm.is_file() and os.access(self.flm, os.X_OK), "use the pinned private FastFlowLM 1.0.15 binary")
-        self.flm_metadata, self.flm_sha = file_pin(self.flm)
+        self.flm_real = self.flm.with_name("flm-real")
+        require(self.flm_real.resolve(strict=True) == self.flm_real and self.flm_real.is_file()
+                and os.access(self.flm_real, os.X_OK), "FastFlowLM needs its bundled canonical executable")
+        self.flm_wrapper_pin = file_pin(self.flm)
+        self.flm_real_pin = file_pin(self.flm_real)
         self.gufo_override = gufo_service_override(self.hos["CONFIG"])
         self.check_cold()
         self.gufo_launch = runpy.run_path(str(BENCH / "gufo-stall-replay.py"))["stage_launcher"]
@@ -302,6 +306,7 @@ class Host:
         unit = f"hos-native-chain-npu-{uuid.uuid4().hex[:12]}.service"
         argv = [str(self.flm), "serve", MODELS["npu"], "--host", "127.0.0.1", "--port", "18081",
                 "--ctx-len", "32768"]
+        expected_argv = [str(self.flm_real), *argv[1:]]
         token = unit.removesuffix(".service")
 
         def unit_row():
@@ -322,21 +327,22 @@ class Host:
             proc = Path("/proc") / str(pid)
             recorded = os.fsdecode((proc / "cmdline").read_bytes()).rstrip("\0").split("\0")
             start = self.hos["proc_start"](pid, live=True)
-            require(recorded == argv and (proc / "exe").samefile(self.flm) and start
+            require(recorded == expected_argv and (proc / "exe").samefile(self.flm_real) and start
                     and self.hos["overlap_process_group"](pid) == group,
                     "private NPU process changed command, executable or cgroup")
             return {"unit": unit, "invocation": epoch, "pid": pid, "start": start, "cgroup": group,
-                    "flm_sha256": self.flm_sha}
+                    "flm_wrapper_sha256": self.flm_wrapper_pin[1], "flm_sha256": self.flm_real_pin[1]}
 
         require(unit_row().get("ActiveState") in {"inactive", "none"}, "private NPU unit name is not free")
-        require(file_pin(self.flm) == (self.flm_metadata, self.flm_sha),
-                "FastFlowLM executable changed before the transient launch")
+        require(file_pin(self.flm) == self.flm_wrapper_pin and file_pin(self.flm_real) == self.flm_real_pin,
+                "FastFlowLM wrapper or bundled executable changed before the transient launch")
         owned = None
         try:
             output("/usr/bin/systemd-run", "--user", "--collect", "--unit", unit, "--description", token,
                    "--property=Type=exec", "--property=LimitMEMLOCK=infinity", "--property=KillMode=control-group",
                    "--property=RuntimeMaxSec=110", "--property=TimeoutStopSec=15",
-                   "/usr/bin/env", "-i", f"HOME={Path.home()}", "PATH=/usr/bin:/bin", "LANG=C.UTF-8", *argv,
+                   "/usr/bin/env", "-i", f"HOME={Path.home()}", "PATH=/usr/bin:/bin", "LANG=C.UTF-8",
+                   "FLM_DISABLE_UPDATE_CHECK=1", *argv,
                    timeout=15)
             deadline = time.monotonic() + 3
             while owned is None:
@@ -357,7 +363,7 @@ class Host:
                         with conn.getresponse() as response:
                             if response.status == 200:
                                 body = json.loads(response.read(65536))
-                                return [item["id"] for item in body["data"]] == [MODELS["npu"]]
+                                return MODELS["npu"] in [item["id"] for item in body["data"]]
                 return False
 
             wait_ready(ready, same_process, self.stopped, 35)

@@ -200,3 +200,27 @@ dispatched the approved worker. The worker made two scripted OpenCode
 requests and published one exact durable report. Codex acknowledged that
 report under generation 3 while the unrelated report remained pending.
 The checkpoint sequence stayed at 2 and the private worker leases released.
+
+### Leased FastFlowLM worker after Codex resume
+
+```bash
+hos experiment --exclusive -- /usr/bin/python3 -B tests/fixtures/private_codex_resume_physical_npu.py --live \
+  --codex /absolute/path/to/codex --hc /absolute/path/to/hc \
+  --opencode /absolute/path/to/native/opencode --output /private/new-verification.json
+```
+
+The physical replay kept Codex on a private scripted provider and sent one
+OpenCode tool request to the reserved FastFlowLM light model. The real
+request returned HTTP 200 in 3.695 s. Across 86 samples wholly inside the
+request interval, the pinned FastFlowLM process recorded 517 XDNA
+completions. OpenCode executed the exact tool call from the native stream.
+The resumed Codex thread read and acknowledged the provenance-bound
+report under generation 3 and left the preexisting report pending.
+
+The lowest available memory was 102.492 GiB against a 16 GiB admission
+floor. The fixture released both worker leases and restored the NPU
+selector. Its private receipt is
+`physical-codex-resume-npu.yocrRU/verification.json` with SHA-256
+`5cb729ae775a0edc3e5c6120ea316a6be8ef1ad484666c6e41038a230fc39a05`.
+The authenticated cloud provider and ordinary installed route remain
+separate gates.

@@ -1687,6 +1687,15 @@ def managed_chat_launch(root, backend, model, role, cli, overlay):
             "--model", model, "--agent", "hos-" + role, "--hc", str(hc_path)], env
 
 
+def verify_managed_chat_gateway(backend):
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", GATEWAY_PORTS[backend], timeout=3)) as connection:
+        connection.request("GET", "/hos/status")
+        response = connection.getresponse()
+        body = response.read(8193)
+        if response.status != 200 or len(body) > 8192 or managed_object(body).get("backend") != backend:
+            raise RuntimeError("Managed Agent Chat could not verify the selected HOS gateway lane")
+
+
 def agent(args):
     """Interactive OpenCode terminal that holds NO accelerator while idle: its provider points at hos-gateway,
     which takes the lease and loads the model per request and unloads after the warm TTL. Meant to run inside an
@@ -1784,6 +1793,8 @@ def agent(args):
         if managed_chat:
             command, env = managed_chat_launch(root, backend, model, role, cli, overlay)
         ensure_gateway(backend)
+        if managed_chat:
+            verify_managed_chat_gateway(backend)
         print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)
         child = sp.Popen(command, env=env, cwd=root)
         stop_status = threading.Event()

@@ -9,8 +9,10 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import socketserver
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -187,9 +189,16 @@ class GatewayRequest(BaseHTTPRequestHandler):
         elif lengths not in ([], ["0"]):
             return self.send_error(400)
         headers = {key: value for key, value in self.headers.items() if key.lower() in FORWARDED_HEADERS}
+        if self.command == "POST":
+            headers["X-HOS-Managed-Chat"] = "1"
         started = False
         try:
             with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=3600)) as conn:
+                conn.connect()
+                upstream = conn.sock
+                # The relay can die while waiting for a stalled SSE frame.
+                # Make an unfinished request's close definitive to the gateway.
+                upstream.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                 conn.request(self.command, path, body=body, headers=headers)
                 with conn.getresponse() as response:
                     self.send_response(response.status)
@@ -203,6 +212,8 @@ class GatewayRequest(BaseHTTPRequestHandler):
                     while chunk := response.read1(8192):
                         self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
                     if not response.length:
+                        with contextlib.suppress(OSError):
+                            upstream.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0))
                         self.wfile.write(b"0\r\n\r\n")
         except (OSError, http.client.HTTPException):
             if not started:

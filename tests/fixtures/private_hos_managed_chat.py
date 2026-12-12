@@ -7,12 +7,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import socket
 import subprocess as sp
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 from native_opencode_readiness import fixture_env, is_prompt
 from private_hos_continuation import scripted_stream
@@ -24,17 +26,18 @@ PROJECT = "managed-chat-fixture"
 HOLDER = "codex:operator"
 PROMPT = "Private managed Chat production route probe."
 REPLY = "Private native gateway partial reply."
-MODEL = "hos-qwen4"
+MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
+PORTS = {"gpu": 18090, "npu": 18091}
 
 
-class Gateway(BaseHTTPRequestHandler):
+class ScriptedUpstream(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
     def do_GET(self):
         if self.path != "/v1/models":
             return self.send_error(404)
-        body = json.dumps({"object": "list", "data": [{"id": MODEL, "object": "model"}]}).encode()
+        body = json.dumps({"object": "list", "data": [{"id": self.server.model, "object": "model"}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -51,11 +54,11 @@ class Gateway(BaseHTTPRequestHandler):
         system = " ".join(str(row["content"]) for row in messages if row["role"] == "system").lower()
         session = self.headers.get("x-opencode-session-id")
         primary = len(users) == 1 and is_prompt(users[0], PROMPT) and "title generator" not in system
-        if payload.get("model") != MODEL or not users or PROMPT not in json.dumps(users):
+        if payload.get("model") != self.server.model or not users or PROMPT not in json.dumps(users):
             self.server.unexpected.append(self.path)
             return self.send_error(400)
         self.server.requests.append(("primary" if primary else "title", session))
-        data = scripted_stream(MODEL, {"content": REPLY if primary else "Private managed Chat"}, "stop")
+        data = scripted_stream(self.server.model, {"content": REPLY if primary else "Private managed Chat"}, "stop")
         if primary:
             data = data.split(b"\n\n", 1)[0] + b"\n\n"
         self.send_response(200)
@@ -85,20 +88,32 @@ def until(observe, description, timeout=24):
     raise RuntimeError(description)
 
 
-def probe(hc, opencode, drive=None):
+def probe(hc, opencode, drive=None, backend="gpu"):
     with ExitStack() as stack:
-        gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 18090), Gateway))
-        gateway.requests, gateway.unexpected = [], []
-        gateway.admitted, gateway.disconnected = threading.Event(), threading.Event()
-        server = threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": .03}, daemon=True)
-        server.start()
-        stack.callback(server.join, 2)
-        stack.callback(gateway.shutdown)
         root = ROOT / "operator"
         root.mkdir(mode=0o700)
+        gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), ScriptedUpstream))
+        gateway.model = MODELS[backend]
+        gateway_port = PORTS[backend]
+        gateway.requests, gateway.unexpected = [], []
+        gateway.admitted, gateway.disconnected = threading.Event(), threading.Event()
+        gateway_runtime = runpy.run_path(str(SCRIPTS / "hos-gateway"))
+        fixture_hos = SimpleNamespace(PORTS={backend: gateway.server_port}, MODELS={"gpu": MODELS["gpu"]},
+                                      NPU_PROFILES={"light": MODELS["npu"]},
+                                      METRICS=root / "gateway-metrics.jsonl", preempt_requested=lambda _: False)
+        lane = gateway_runtime["Lane"](fixture_hos, backend)
+        lane.owner_running = lambda: True  # Private upstream replaces an accelerator owner.
+        handler = type("PrivateManagedChatGateway", (gateway_runtime["Handler"],),
+                       {"lane": lane, "watchdog_config": {"first_output": 8.0, "total": 35.0}})
+        routed = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", gateway_port), handler))
+        for listener in (gateway, routed):
+            server = threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": .03}, daemon=True)
+            server.start()
+            stack.callback(server.join, 2)
+            stack.callback(listener.shutdown)
         checkout = root / "checkout"
         checkout.mkdir(mode=0o700)
-        env = fixture_env(root, 18090)
+        env = fixture_env(root, gateway_port)
         env.pop("OPENCODE_CONFIG_CONTENT", None)
         env.update(HOS_HC=str(hc), HOS_SUPERVISOR_STATE_DIR=str(root / "ledger"),
                    HOS_SUPERVISOR_PROJECT=PROJECT, HOS_SUPERVISOR_ID=HOLDER, HOS_SUPERVISOR_GEN="1",
@@ -131,7 +146,8 @@ def probe(hc, opencode, drive=None):
                                           "--no-parent", "--cwd", str(checkout), "--label", f"hos-project={PROJECT}",
                                           "--label", "hos-managed-acp=1", "--",
                                           sys.executable, "-B", str(SCRIPTS / "hos"), "agent", "--managed-chat",
-                                          "--backend", "gpu", "--role", "light-editor", "--name", "private-chat-route",
+                                          "--backend", backend, "--role", "light-editor", "--name", "private-chat-route",
+                                          *(("--npu-profile", "light") if backend == "npu" else ()),
                                           "--opencode", str(opencode), str(checkout)))
         address = launched["address"]
         worker = f"{core}:{address}"
@@ -185,6 +201,7 @@ def probe(hc, opencode, drive=None):
             approve(stop["handle"])
             request("execute", invocation=invocation, handle=stop["handle"])
         require(gateway.disconnected.wait(4), "exact native Stop did not close the selected gateway stream")
+        until(lambda: lane.passthrough_active == 0 and lane.active == 0, "managed gateway retained a request after Stop")
         final = request("status", invocation=invocation)
         terminal = native("get", address)
         primary = [session for kind, session in gateway.requests if kind == "primary"]
@@ -192,22 +209,27 @@ def probe(hc, opencode, drive=None):
                 and final["execution"] == execution and final["stop_reason"] == "cancelled"
                 and (terminal["pid"], terminal["state"]) == (original_terminal["pid"], "live"),
                 "provider, terminal or execution identity differed from authorized Send and Stop")
-        return {"actual_hos_agent_entrypoint": True, "approval_before_gateway_dispatch": True, "managed_panel_used": drive is not None,
+        native("kill", address)
+        until(lambda: not endpoint.parent.exists(), "closing the real Herdr terminal left the private socket or worker state")
+        return {"actual_hos_agent_entrypoint": True, "approval_before_gateway_dispatch": True,
+                "actual_hos_gateway_drained": True, "managed_panel_used": drive is not None,
                 "matched_native_terminal_and_execution": True, "native_stop_disconnected_gateway": True,
-                "primary_requests": len(primary), "native_session": primary[0], "runtime": "private scripted GPU route"}
+                "private_runtime_removed_after_terminal_exit": True, "primary_requests": len(primary),
+                "native_session": primary[0], "runtime": f"private scripted {backend} route"}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True, type=Path)
     parser.add_argument("--opencode", required=True, type=Path)
+    parser.add_argument("--backend", choices=PORTS, default="gpu")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
                 "fixture requires private loopback and no accelerator nodes")
-        print(json.dumps(probe(args.hc, args.opencode), indent=2))
+        print(json.dumps(probe(args.hc, args.opencode, backend=args.backend), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap or not args.hc.is_absolute() or not args.opencode.is_absolute():
@@ -220,7 +242,8 @@ def main():
             "--ro-bind", str(args.hc.resolve(strict=True)), "/hc", "--ro-bind", str(args.opencode.resolve(strict=True)), "/opencode",
             "--setenv", "LANG", "C.UTF-8", "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(ROOT),
             "--", "/usr/bin/python3", "-B", f"/hos/tests/fixtures/{Path(__file__).name}",
-            "--hc", "/hc", "--opencode", "/opencode", "--outside-netns", os.readlink("/proc/self/ns/net")]
+            "--hc", "/hc", "--opencode", "/opencode", "--backend", args.backend,
+            "--outside-netns", os.readlink("/proc/self/ns/net")]
     return sp.run(argv, timeout=110).returncode
 
 

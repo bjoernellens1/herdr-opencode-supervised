@@ -17,13 +17,17 @@ COMPLETE = "Codex acknowledged the exact native OpenCode explorer report."
 TURNS = ("hos_spawn", "hos_inbox", "hos_ack")
 
 
-def mounts(hc, executable):
+def native_runtime_mounts():
     # Keep both the default and explicit runtime paths private. Codex launches
     # its MCP child with the documented, restricted inherited environment.
     return ["--tmpfs", "/run", "--dir", "/run/user", "--symlink", str(RUNTIME), f"/run/user/{os.getuid()}",
             "--tmpfs", "/usr/local", "--dir", "/usr/local/bin", "--symlink", "/hc", "/usr/local/bin/hc",
-            "--ro-bind", str(hc.resolve(strict=True)), "/hc", "--ro-bind", str(executable.resolve(strict=True)), str(OPEN_CODE),
             "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"]
+
+
+def mounts(hc, executable):
+    return [*native_runtime_mounts(), "--ro-bind", str(hc.resolve(strict=True)), "/hc",
+            "--ro-bind", str(executable.resolve(strict=True)), str(OPEN_CODE)]
 
 
 class NpuResponses(ResumeResponses):
@@ -79,11 +83,11 @@ class NpuResponses(ResumeResponses):
         self.write_response(item, f"npu_{step}")
 
 
-def run():
+def run(dispatch_type=NpuDispatch):
     os.environ["HOME"] = str(Path.home())
     RUNTIME.mkdir(mode=0o700)
     trial = Trial(operator=True)
-    worker = ROOT / "npu-checkout"
+    worker = ROOT / "worker"
     trial.git("worktree", "add", "--detach", worker)
     with provider(NpuResponses) as server:
         original, _, approved = trial.prepare_handback(server)
@@ -91,8 +95,8 @@ def run():
             stream.write('\n[mcp_servers.hos.tools.hos_spawn]\napproval_mode = "approve"\n')
         server.phase, server.step, server.error = "resume", 0, None
         server.operator_scope, server.launch_temp = approved, trial.launch_temp
-        dispatch = NpuDispatch(trial.command, trial.controller, trial.git, PROJECT, worker, ACTION, CLOUD,
-                               approved["revision"], approved["checkpoint_sequence"])
+        dispatch = dispatch_type(trial.command, trial.controller, trial.git, PROJECT, worker, ACTION, CLOUD,
+                                  approved["revision"], approved["checkpoint_sequence"])
         with dispatch.serve():
             server.dispatch = dispatch
             args = (*trial.operator_args(approved, prompt=PROMPT), "--npu-action", ACTION,

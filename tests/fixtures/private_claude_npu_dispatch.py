@@ -11,7 +11,7 @@ import re
 import stat
 import threading
 
-from private_hos_native_worker_reports import (MESSAGE, MODEL, PROMPT, RETRY, ScriptedGateway, json_bytes,
+from private_hos_native_worker_reports import (MESSAGE, MODEL, RETRY, ScriptedGateway, json_bytes,
                                                require, scripted_stream, sha, wait_for)
 
 
@@ -38,9 +38,8 @@ def held(name):
 
 
 class NpuGateway(ScriptedGateway):
-    def report_turn(self, request):
-        state = self.server
-        trial = state.trial
+    def require_native_worker(self):
+        trial = self.server.trial
         action = trial.action()
         trial.check_spawn(action)
         terminal = trial.child(action)
@@ -50,6 +49,10 @@ class NpuGateway(ScriptedGateway):
                                            "hos-worktree": trial.worktree_id}
                 and held("agent-npu") and held(trial.worktree_lease) and not held("agent-gpu"),
                 "the request did not originate from the exact NPU worker under its normal leases")
+
+    def report_turn(self, request):
+        self.require_native_worker()
+        state = self.server
         outputs = [json.dumps(row["content"]) for row in request["messages"] if row["role"] == "tool"]
         turn = state.turn
         require(turn in (0, 1) and len(outputs) == turn, "unexpected OpenCode tool sequence")
@@ -64,10 +67,12 @@ class NpuGateway(ScriptedGateway):
 
 
 class NpuDispatch:
+    gateway_handler = NpuGateway
+
     def __init__(self, run, supervisor, git, project, worker, action, holder, head, sequence):
         self.run, self.supervisor, self.git = run, supervisor, git
         self.project, self.worker, self.holder, self.sequence = project, worker, holder, sequence
-        self.spawn = {"action_id": action, "name": "fixture-npu-explorer", "role": "explorer", "task": PROMPT,
+        self.spawn = {"action_id": action, "name": "fixture-npu-explorer", "role": "explorer", "task": self.gateway_handler.prompt,
                       "expected_head": head, "native_report": True}
         payload = {key: self.spawn[key] for key in ("role", "name", "task", "expected_head")}
         payload.update(cwd=str(worker), git_common_dir=git("rev-parse", "--path-format=absolute", "--git-common-dir"),
@@ -89,7 +94,7 @@ class NpuDispatch:
                                        "--generation", "3", "--kind", "spawn", "--target", self.target,
                                        "--payload-sha256", self.digest)
             require(approval["state"] == "approved", "native NPU spawn was not approved")
-            with ThreadingHTTPServer(("127.0.0.1", 18091), NpuGateway) as gateway:
+            with ThreadingHTTPServer(("127.0.0.1", 18091), self.gateway_handler) as gateway:
                 self.gateway = gateway
                 gateway.trial, gateway.turn, gateway.errors = self, 0, []
                 worker = threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": .02})

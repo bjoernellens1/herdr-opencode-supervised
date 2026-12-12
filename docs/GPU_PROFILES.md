@@ -76,10 +76,14 @@ Disk cache opt-in (default off) uses a private, persistent ~/.cache/hos/gufo/<mo
 
 ## Q8 candidate
 
-Start with the 256K one-slot Q8/MTP candidate in a private host profile.
-Q8/MTP matched Q8/DFlash2 at 10 of 12 accepted tasks and took 12.3% less wall
-time. Q4/MTP also accepted 10 of 12 and remains the production default. Q8/MTP
-took 51.0% more wall time per accepted task than Q4/MTP. [Matched HOS tasks](bench/Q8_TASKS.md)
+The production profile is Q4/MTP at 128K with one inference slot.
+All four finalists accepted the same 10 of 12 tasks at 256K with one slot.
+Q4/MTP had the lowest wall time per accept at 136.26 s, followed by Q4/DFlash2
+at 154.05 s, Q8/MTP at 205.73 s and Q8/DFlash2 at 234.51 s.
+
+Use the 256K one-slot Q8/MTP profile below as an explicit opt-in when a job
+calls for it. Vision has a separate opt-in setting.
+[Matched HOS tasks](bench/Q8_TASKS.md)
 
 ```bash
 HOS_GPU_QUANTIZATION=q8

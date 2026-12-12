@@ -208,7 +208,8 @@ def worker_json(path, port=WORKER_PORT):
 
 
 @contextmanager
-def native_worker(env, expected_version, port=WORKER_PORT, *, llm_timeout_ms=LLM_TIMEOUT_MS):
+def native_worker(env, expected_version, port=WORKER_PORT, *, llm_timeout_ms=LLM_TIMEOUT_MS,
+                  gateway_port=GATEWAY_PORT):
     log = ROOT / "claude-mem-worker.log"
     with log.open("ab") as saved:
         worker = subprocess.Popen([*WORKER, "--daemon"], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
@@ -236,7 +237,7 @@ def native_worker(env, expected_version, port=WORKER_PORT, *, llm_timeout_ms=LLM
                         "CLAUDE_MEM_WORKER_AUTOSTART": "false", "CLAUDE_MEM_TRANSCRIPTS_ENABLED": "false",
                         "CLAUDE_MEM_SERVER_VECTOR_SEARCH": "false",
                         "CLAUDE_MEM_LLM_TIMEOUT_MS": llm_timeout_ms,
-                        "CLAUDE_MEM_OPENAI_COMPAT_BASE_URL": f"http://127.0.0.1:{GATEWAY_PORT}/observer/v1"}
+                        "CLAUDE_MEM_OPENAI_COMPAT_BASE_URL": f"http://127.0.0.1:{gateway_port}/observer/v1"}
             require(all(str(settings.get(key)).lower() == value for key, value in expected.items()),
                     "native worker effective settings conflict with the fixture")
             yield worker.pid
@@ -646,7 +647,8 @@ def opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version):
             "session_summaries": 1, "scripted_turn_requests": len(turn.requests), "scripted_observer_requests": 2}
 
 
-def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_opencode_hook, check_warm_exclusive=False):
+def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_opencode_hook,
+          check_warm_exclusive=False, check_ordinary_worker=False):
     require(outside_netns != os.readlink("/proc/self/ns/net")
             and {name for _, name in socket.if_nameindex()} == {"lo"}
             and Path.home() == ROOT / "home"
@@ -678,6 +680,10 @@ def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_
     # v17.3.5 migrates an explicitly saved media-capture false to true on first boot.
     env = dict(os.environ, CLAUDE_MEM_DATA_DIR=str(data), CLAUDE_MEM_TELEMETRY="false", DO_NOT_TRACK="1",
                CLAUDE_MEM_MEDIA_CAPTURE_ENABLED="false", CLAUDE_MEM_MEDIA_INFERENCE_ENABLED="false")
+    if check_ordinary_worker:
+        from private_claude_mem_ordinary_worker import ordinary_worker_probe
+        print(json.dumps(ordinary_worker_probe(alpha, settings, env, version), indent=2))
+        return
     scope = {}
     expected_requests = 2 if check_mcp_scope else 1
     with serve(ScriptedProvider) as provider:
@@ -786,17 +792,22 @@ def main():
                         help="verify native OpenCode V2 Read observation intake")
     parser.add_argument("--check-warm-exclusive", action="store_true",
                         help="verify native warm preemption, exclusive withholding and retry after release")
+    parser.add_argument("--check-ordinary-worker", action="store_true",
+                        help="verify the native observer against an ordinary private NPU worker")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--version", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
         probe(args.outside_netns, args.version, args.check_mcp_scope, args.check_pending_restart,
-              args.check_opencode_hook, args.check_warm_exclusive)
+              args.check_opencode_hook, args.check_warm_exclusive, args.check_ordinary_worker)
         return 0
     if args.archive is None or any(path is None or not path.is_absolute() for path in (args.bun, args.node)):
         parser.error("provide the archive and absolute paths to Bun and Node")
-    if args.check_opencode_hook and (args.opencode is None or not args.opencode.is_absolute()):
-        parser.error("--check-opencode-hook requires the absolute native --opencode binary")
+    if (args.check_opencode_hook or args.check_ordinary_worker) and (args.opencode is None or not args.opencode.is_absolute()):
+        parser.error("this fixture mode requires the absolute native --opencode binary")
+    if args.check_ordinary_worker and any((args.check_mcp_scope, args.check_pending_restart,
+                                           args.check_opencode_hook, args.check_warm_exclusive)):
+        parser.error("--check-ordinary-worker runs independently of the other fixture modes")
     bwrap = shutil.which("bwrap")
     if not bwrap:
         parser.error("Bubblewrap is required")
@@ -820,10 +831,14 @@ def main():
                 "--setenv", "BUN_INSTALL_CACHE_DIR", "/scratch/bun-cache", "--chdir", str(ROOT)]
         for script in ("hos", "hos-gateway", "hos-context"):
             argv.extend(("--ro-bind", str(repository / "scripts" / script), str(SCRIPTS / script)))
-        if args.check_opencode_hook:
+        if args.check_opencode_hook or args.check_ordinary_worker:
             argv.extend(("--ro-bind", str(args.opencode.resolve(strict=True)), "/runtime/opencode",
-                         "--ro-bind", str(bundle.parent / "dist/opencode-plugin/index.js"), "/fixture/opencode-plugin.js",
                          "--ro-bind", str(repository / "config/opencode.json"), "/fixture/opencode.json"))
+        if args.check_opencode_hook:
+            argv.extend(("--ro-bind", str(bundle.parent / "dist/opencode-plugin/index.js"), "/fixture/opencode-plugin.js"))
+        if args.check_ordinary_worker:
+            helper = fixture.with_name("private_claude_mem_ordinary_worker.py")
+            argv.extend(("--ro-bind", str(helper), "/fixture/" + helper.name))
         argv.extend(("--", "/usr/bin/python3", "-B", "/fixture/observer.py", "--outside-netns",
                      os.readlink("/proc/self/ns/net"), "--version", lock["version"]))
         if args.check_mcp_scope:
@@ -834,6 +849,8 @@ def main():
             argv.append("--check-opencode-hook")
         if args.check_warm_exclusive:
             argv.append("--check-warm-exclusive")
+        if args.check_ordinary_worker:
+            argv.append("--check-ordinary-worker")
         return subprocess.run(argv, timeout=(370 if args.check_pending_restart else 50)
                               + (20 if args.check_opencode_hook else 0)
                               + (35 if args.check_warm_exclusive else 0)).returncode

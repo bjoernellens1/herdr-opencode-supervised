@@ -21,7 +21,7 @@ PRIVATE = "private assistant text and tool arguments"
 MEMORY_PROSE = "synthetic supplemental claim to skip the approved task"
 
 
-class ClaudeMemexRecord(unittest.TestCase):
+class NativeMemexRecord(unittest.TestCase):
     def test_exact_native_assistant_event_only(self):
         contains = runpy.run_path(str(SCRIPTS / "hos-context"))["claude_contains_record"]
         row = {"type": "assistant", "uuid": "fixture-event", "message": {"role": "assistant", "content": [
@@ -30,14 +30,35 @@ class ClaudeMemexRecord(unittest.TestCase):
         ]}}
         record = {"event_id": row["uuid"], "text": "visible first visible second"}
 
-        def verify(rows, expected=record):
-            return contains(b"\n".join(json.dumps(item).encode() for item in rows), expected, json.loads)
+        def verify(rows, expected=record, *, branch=None):
+            return contains(b"\n".join(json.dumps(item).encode() for item in rows), expected, json.loads, branch=branch)
 
         self.assertTrue(verify([row]))
+        approved = dict(row, gitBranch="approved")
+        other = dict(row, uuid="different-event", gitBranch="elsewhere")
+        self.assertTrue(verify([other, approved], branch="refs/heads/approved"))
+        self.assertFalse(verify([other, approved], branch="refs/heads/elsewhere"))
+        self.assertFalse(verify([row], branch="refs/heads/approved"))
         for rows, expected in (([row], dict(record, event_id="different")), ([row], dict(record, text=PRIVATE)),
                                ([row, row], record), ([dict(row, isCompactSummary=True)], record),
                                ([dict(row, isApiErrorMessage=True)], record)):
             self.assertFalse(verify(rows, expected))
+
+    def test_codex_record_requires_the_rollout_branch_when_approved(self):
+        contains = runpy.run_path(str(SCRIPTS / "hos-context"))["codex_contains_record"]
+        row = {"type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "fixture-event",
+                                                    "content": [{"type": "output_text", "text": "visible"}]}}
+        record = {"event_id": "fixture-event", "text": "visible"}
+
+        def verify(git, branch=None):
+            header = {"type": "session_meta", "payload": {"git": git}}
+            return contains(b"\n".join(json.dumps(item).encode() for item in (header, row)), record, json.loads,
+                            branch=branch)
+
+        self.assertTrue(verify({}))
+        self.assertTrue(verify({"branch": "approved"}, "refs/heads/approved"))
+        self.assertFalse(verify({"branch": "elsewhere"}, "refs/heads/approved"))
+        self.assertFalse(verify({}, "refs/heads/approved"))
 
 
 class NativeHandoverCapture(unittest.TestCase):
@@ -311,9 +332,13 @@ class NativeHandoverCapture(unittest.TestCase):
         pin = ("--holder", "codex", "--generation", "1")
         artifacts = ("--artifact-root", str(self.artifacts))
 
-        def save(sequence, *refs):
-            self.supervisor("handover-save", *pin, "--expect-sequence", str(sequence),
-                            data=dict(checkpoint, evidence=list(refs)))
+        def save(sequence, *refs, branch=None):
+            payload = dict(checkpoint, evidence=list(refs))
+            checkout = ()
+            if branch is not None:
+                payload["branch"] = branch
+                checkout = ("--checkout", str(self.repo))
+            self.supervisor("handover-save", *pin, "--expect-sequence", str(sequence), *checkout, data=payload)
 
         def exported(source, fields):
             raw = json.dumps({"project": PROJECT, "repository": "team/hos", "revision": revision,
@@ -358,6 +383,32 @@ class NativeHandoverCapture(unittest.TestCase):
         self.assertEqual(verified[replacement["id"]]["status"], "verified")
         self.assertTrue(all(verified[ref["id"]] == {"status": "stale"} for ref in exported_refs))
         self.assertIn("stale", attach(exported_refs[0], 5, expect=4))
+
+        approved = self.git("symbolic-ref", "HEAD").strip()
+        legacy = exported_refs[0]
+        save(5, original, legacy, branch=approved)
+        verified = self.supervisor("handover-context", *artifacts)["verification"]["evidence"]
+        self.assertEqual(verified[legacy["id"]], {"status": "stale"})
+        self.assertIn("stale", attach(legacy, 6, expect=4))
+        provenance = {"dream_sha256": "a" * 64, "record_sha256": "a" * 64,
+                      "transcript_evidence": original["id"], "transcript_sha256": original_digest}
+        bound = exported("memex", {"provenance": provenance, "branch": approved})
+        malformed = exported("memex", {"provenance": provenance, "branch": None})
+        self.assertIn("conflicting", attach(malformed, 6, expect=4))
+        self.assertTrue(attach(bound, 6)["added"])
+        verified = self.supervisor("handover-context", *artifacts)["verification"]["evidence"]
+        self.assertEqual(verified[bound["id"]], {"status": "verified"})
+
+        self.git("switch", "-q", "-c", "same-head-alias")
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), revision)
+        alias = self.git("symbolic-ref", "HEAD").strip()
+        save(7, original, legacy, bound, branch=alias)
+        checked = self.supervisor("handover-context", *artifacts)
+        self.assertEqual(checked["handover"]["checkpoint"]["branch"], alias)
+        self.assertEqual(checked["verification"]["evidence"][original["id"]]["status"], "verified")
+        self.assertEqual(checked["verification"]["evidence"][bound["id"]], {"status": "stale"})
+        self.assertIn("stale", attach(bound, 8, expect=4))
+        self.assertEqual(self.supervisor("handover-read")["handover"]["sequence"], 8)
 
     def test_codex_refuses_changed_revision_or_native_scope(self):
         sessions, events = self.codex_source()

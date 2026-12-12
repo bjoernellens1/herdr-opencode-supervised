@@ -155,7 +155,7 @@ def probe(args):
         # The installed hc generates the destination shell line. Run it verbatim
         # with the other scratch environment and leave its transport bytes alone.
         via = root / "peer-via.py"
-        if args.partition or args.peer_restart:
+        if args.partition or args.peer_restart or args.stop_reconnect:
             from private_hc_delegation import install_partition_peer
             install_partition_peer(via, destination_env)
         else:
@@ -192,11 +192,12 @@ def probe(args):
         fail_unless(denied.returncode != 0 and "may only reach the terminals here that started its own" in denied.stderr,
                     "the destination could reach the source without a native parent grant")
 
-        if args.delegation or args.partition or args.peer_restart:
+        if args.delegation or args.partition or args.peer_restart or args.stop_reconnect:
             from private_hc_delegation import delegation
             return delegation(root, source_env, destination_env, source_core, destination_core, left, right,
                               run, native, collision, screen, await_screen, partition=args.partition,
-                              peer_restart=args.peer_restart, installed_runtime=args.installed_hos)
+                              peer_restart=args.peer_restart, stop_reconnect=args.stop_reconnect,
+                              installed_runtime=args.installed_hos)
 
         native(source_env, "send", left, "HOS-START-CHILD")
         launched = await_screen(source_env, left, "CHILD ADDRESS ")
@@ -240,6 +241,7 @@ def main():
     fault = parser.add_mutually_exclusive_group()
     fault.add_argument("--partition", action="store_true", help="disconnect the private pipe during approved delegation")
     fault.add_argument("--peer-restart", action="store_true", help="replace the destination core behind the private pipe")
+    fault.add_argument("--stop-reconnect", action="store_true", help="reconcile a scoped native Stop across private pipe loss")
     parser.add_argument("--installed-hos", type=Path, help="directory containing the installed HOS scripts to verify")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -272,6 +274,8 @@ def main():
             argv.append("--partition")
         if args.peer_restart:
             argv.append("--peer-restart")
+        if args.stop_reconnect:
+            argv.append("--stop-reconnect")
         if args.installed_hos is not None:
             argv += ["--installed-hos", str(PRIVATE_RUNTIME)]
         return subprocess.run(argv, timeout=50).returncode

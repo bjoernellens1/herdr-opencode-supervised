@@ -439,9 +439,94 @@ def finish_across_peer_restart(root, authority_env, destination_env, native, scr
         native(replacement, "server", "stop")
 
 
+def stop_across_reconnect(root, source_env, destination_env, native, controller, pin, applied, remote):
+    """Reconcile known absent and observed applied Stop effects against the same native worker."""
+    core, terminal = applied["reference"].split(":")
+    qualified = f"{core}/{terminal}"
+    target = f"terminal:{applied['reference']}"
+    payload = {"spawn_action_id": ACTION, "reference": applied["reference"]}
+    authorization = (*pin, "--kind", "cancel", "--target", target, "--payload-sha256", sha(canonical(payload)))
+    stop, disconnected = (root / name for name in ("partition-peer", "partition-observed"))
+    source_hc = Path(source_env["HOME"]).parent / "bin/hc"
+
+    def routed(command):
+        return sp.run([source_hc, "--json", command, qualified], env=source_env,
+                      capture_output=True, text=True, timeout=8)
+
+    def cut():
+        disconnected.unlink(missing_ok=True)
+        stop.touch()
+        wait_for(disconnected.is_file, "the native Stop fixture did not sever the pipe")
+        result = routed("get")
+        fail_unless(result.returncode != 0 and json.loads(result.stderr)["error"]["kind"] == "unavailable",
+                    "the stopped private relay still routed the worker")
+
+    def reconnect():
+        stop.unlink()
+
+        def exact_terminal():
+            result = routed("get")
+            return json.loads(result.stdout) if result.returncode == 0 else None
+
+        observed = wait_for(exact_terminal, "the original Stop route did not reconnect", seconds=15)
+        destination = native(destination_env, "get", terminal)
+        fail_unless(native(destination_env, "server", "status")["core"]["id"] == core
+                    and observed["address"] == f"peer/{terminal}"
+                    and all(observed[key] == remote[key] == destination[key] for key in ("pid", "cwd", "labels", "argv"))
+                    and observed["state"] == destination["state"],
+                    "reconnected Stop target is not the same approved terminal")
+        return observed
+
+    def approve(action):
+        args = (action, *authorization)
+        controller("action-reserve", *args, expect=2)
+        controller("action-approve", *args)
+        reservation = controller("action-reserve", *args)
+        fail_unless(reservation["granted"] is True and reservation["action"]["state"] == "reserved",
+                    "the source did not grant the exact approved Stop")
+        return args, reservation["action"]
+
+    absent_action, applied_action = "remote-stop-offline", "remote-stop-reconnected"
+    try:
+        absent_args, absent_pending = approve(absent_action)
+        cut()
+        refused = routed("kill")
+        fail_unless(refused.returncode != 0 and json.loads(refused.stderr)["error"]["kind"] == "unavailable"
+                    and native(destination_env, "get", terminal)["state"] == "live"
+                    and controller("action-reserve", *absent_args) == {"granted": False, "action": absent_pending},
+                    "an offline Stop affected the worker or regranted delivery before reconciliation")
+        fail_unless(reconnect()["state"] == "live", "the offline Stop killed the worker")
+        absent = controller("action-resolve", absent_action, *pin, "--outcome", "absent")
+        fail_unless(controller("action-reserve", *absent_args) == {"granted": False, "action": absent},
+                    "an absent Stop approval was reopened")
+
+        applied_args, pending = approve(applied_action)
+        fail_unless(routed("kill").returncode == 0, "the exact approved remote Stop failed")
+        cut()  # No native Stop result has been recorded in the source ledger.
+        fail_unless(controller("action-status", applied_action) == pending
+                    and controller("action-reserve", *applied_args) == {"granted": False, "action": pending}
+                    and controller("transfer", "--to", "codex:stop-successor", expect=4) is None,
+                    "post-Stop transport loss did not preserve the pending receipt and transfer fence")
+        finished = reconnect()
+        fail_unless(finished["state"] == "finished" and finished["reason"] == "killed",
+                    "the destination did not preserve the exact native Stop tombstone")
+        resolve = ("action-resolve", applied_action, *pin, "--outcome", "applied", "--reference", applied["reference"])
+        settled = controller(*resolve)
+        fail_unless(settled["state"] == "applied" and controller(*resolve) == settled
+                    and controller("action-reserve", *applied_args) == {"granted": False, "action": settled},
+                    "the exact applied Stop receipt was not recovered idempotently")
+        effects = [row for row in controller("journal") if row["event"] == "action_applied"
+                   and json.loads(row["detail"])["id"] == applied_action]
+        fail_unless(len(effects) == 1, "the source committed more than one Stop effect")
+        return {"offline_stop_effects": 0, "old_stop_grant_rejected": True, "remote_stop_effects": 1,
+                "remote_stop_tombstone_recovered": True, "pending_stop_fenced_transfer": True}
+    finally:
+        stop.unlink(missing_ok=True)
+
+
 def delegation(root, source_env, destination_env, source_core, destination_core, parent, destination_peer,
                run, native, collision, screen, await_screen, *, partition=False, peer_restart=False,
-               installed_runtime=None):
+               stop_reconnect=False, installed_runtime=None):
     scripts = SCRIPTS
     installed_evidence = {}
     if installed_runtime is not None:
@@ -648,6 +733,8 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
         fault_evidence = finish_across_peer_restart(root, authority_env, destination_env, native, screen,
                                                     await_screen, collision, controller, spec, approval, applied,
                                                     pending_approval, sent["turn"])
+    elif stop_reconnect:
+        fault_evidence = stop_across_reconnect(root, authority_env, destination_env, native, controller, pin, applied, remote)
     else:
         # The worker must refuse the next scoped input on its own destination-side HEAD check.
         git(destination_env, checkout, "checkout", "--quiet", "--detach", drifted)

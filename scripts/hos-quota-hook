@@ -33,6 +33,7 @@ ACCOUNT_POLL_SECONDS = 60.0
 QUOTA_READ_PARAMS = {"excludeResetCreditDetails": True, "supportsLunaReserve": False}
 UNMANAGED_WATCH_PIN = object()
 SIGNAL_WRITE_FAILED = object()
+ROLLING_BLOCKS_REFRESH = object()
 EVENT_ID = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
 CLAUDE_ERRORS = {
     "rate_limit", "authentication_failed", "oauth_org_not_allowed", "account_on_hold",
@@ -223,11 +224,11 @@ def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scop
         signature = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
         signal("codex", "quota_exhausted", f"{min(resets) if resets else 'reached'}|{signature}",
                evidence, pin=pin, account_scope=account_scope)
-        return
+        return ROLLING_BLOCKS_REFRESH if rolling else None
 
-    if (reached is not None or
-            (snap.get("spendControlReached") is not None and snap["spendControlReached"] is not False) or
-            not windows or any(snap.get(key) is not None and key not in windows for key in WINDOW_KEYS) or
+    if reached is not None or (snap.get("spendControlReached") is not None and snap["spendControlReached"] is not False):
+        return ROLLING_BLOCKS_REFRESH if rolling else None
+    if (not windows or any(snap.get(key) is not None and key not in windows for key in WINDOW_KEYS) or
             any(window["resetsAt"] is None for window in windows.values())):
         return
     # A rolling notification can omit account and window fields. It can request a
@@ -237,7 +238,7 @@ def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scop
         previous = detail.get("windows", {})
         if expected is not None and codex_windows_match(windows, previous, partial=True):
             return expected, previous, windows
-        return
+        return ROLLING_BLOCKS_REFRESH
     if "rateLimitReachedType" not in snap or any(key not in snap for key in WINDOW_KEYS):
         return
     if isinstance(result, dict) and "ordinaryUsageAllowed" in result and ordinary_allowed is not True:
@@ -762,9 +763,11 @@ def watch_codex_connection(process, pin=None):
                             handle_codex(event, pin=pin)
                         pending = None
                 elif pending != 0 and event.get("method") == "account/rateLimits/updated":
-                    if codex_snapshot(event) is not None:
+                    observation = handle_codex(event, rolling=True, pin=pin)
+                    # Malformed notices cannot supersede a usable correlated read.
+                    if observation is not None:
                         saw_update = True
-                        hint = handle_codex(event, rolling=True, pin=pin)
+                        hint = None if observation is ROLLING_BLOCKS_REFRESH else observation
                         same_episode = hint is not None and last_hint is not None and hint[0] == last_hint[0]
                         stale = same_episode and not codex_windows_match(hint[2], last_hint[2], partial=True)
                         if not stale:

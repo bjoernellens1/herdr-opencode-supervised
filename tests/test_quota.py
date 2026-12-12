@@ -796,6 +796,33 @@ class SignalLogCLI(QuotaBase):
         self.assertEqual([row["kind"] for row in rows], ["quota_exhausted", "quota_recovered"])
         self.assertEqual(rows[1]["dedupe_key"], f"ok|{rows[0]['id']}")
 
+    def test_codex_watch_malformed_notifications_do_not_discard_correlated_reads(self):
+        self.private_codex_watch("""
+            update({"limitId": "codex"})  # no quota evidence during the initial read
+            result(1, snapshot(100, 60), allowed=False)
+            update(sparse(70))
+            assert select.select([sys.stdin], [], [], 2)[0], "initial quota read was discarded"
+            assert read() == {"id": 2, "method": "account/rateLimits/read"}
+            update(dict(sparse(90), primary={"usedPercent": True, "resetsAt": 90}))
+            result(2, snapshot(10, 70))
+            update(sparse(80))
+            quiet()  # The first refresh committed, so there is no second request.
+        """)
+        exhausted, recovered = self.signal_rows()
+        self.assertEqual((exhausted["kind"], recovered["kind"]), ("quota_exhausted", "quota_recovered"))
+        self.assertEqual(recovered["dedupe_key"], f"ok|{exhausted['id']}")
+
+    def test_codex_watch_exhaustion_notification_still_supersedes_a_pending_read(self):
+        self.private_codex_watch("""
+            result(1, snapshot(100, 60), allowed=False)
+            update(sparse(70))
+            assert read() == {"id": 2, "method": "account/rateLimits/read"}
+            update(snapshot(100, 60))  # Valid exhaustion, even when the ledger dedupes it.
+            result(2, snapshot(10, 70))
+            quiet()
+        """)
+        self.assertEqual([row["kind"] for row in self.signal_rows()], ["quota_exhausted"])
+
     def test_codex_watch_limits_refreshes_and_preserves_newer_notifications(self):
         self.private_codex_watch("""
             result(1, snapshot(100, 60), allowed=False)

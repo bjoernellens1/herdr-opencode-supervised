@@ -284,7 +284,6 @@ def main():
                     host.check_cold()
                     receipt.update(minimum_available_gib=host.minimum, memory_floor_gib=host.floor,
                                    both_owned_backends_released=True, npu_selector_preserved=True)
-                receipt["accepted"] = True
                 receipt["native"] = native
             except (OSError, RuntimeError, ValueError, KeyError, TypeError, sp.SubprocessError) as error:
                 receipt["failure"] = chain.failure or (str(error) if type(error) is RuntimeError else type(error).__name__)
@@ -298,6 +297,7 @@ def main():
         stopped.set()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+    receipt["accepted"] = "native" in receipt and "failure" not in receipt
     with os.fdopen(os.open(args.output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
         json.dump(receipt, stream, indent=2)
         stream.write("\n")

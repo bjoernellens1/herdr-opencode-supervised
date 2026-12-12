@@ -300,6 +300,44 @@ payload. The sample must carry its observation time and answer a fresh
 challenge after reconnect. The installed read-only overview displays
 `resources unavailable` until it can verify these conditions.
 
+### One-shot resource response over a pinned route
+
+The private CPU fixture exercises a fixed, read-only reporter through native
+`machine.exec`. The source checks the recorded transport, session, and core ID
+in `machine.list`, sends the request to that exact core ID, and checks the
+connection again before accepting the typed reply. The reporter measures one
+memory counter and reads its own native core identity. A fresh nonce and a
+bounded request window link the reply to its originating request. No native
+document or previous sample participates.
+
+```bash
+python3 -B tests/fixtures/private_hc_resource_exec.py --hc "$(command -v hc)"
+```
+
+The Herdr 0.1.23 fixture accepted two fresh memory samples. While disconnected,
+the lookup returned unavailable and did not dispatch an exec. It rejected
+the previous response against the fresh challenge after reconnect. A third
+core behind the same alias failed native identity verification. A route that
+disagreed with the approval also failed before dispatch.
+
+On 2026-12-12, a fixed reporter ran through two disposable Herdr 0.1.23
+cores on the authenticated Linux-to-Mac SSH route. It read
+`/usr/sbin/sysctl -n hw.memsize` and `/usr/bin/memory_pressure -Q` and
+reported 25,769,803,776 bytes of unified memory and a 51% system-wide memory free
+reading both times. The request took 0.214 s before the private
+transport cut and 0.225 s after reconnect. The source matched both replies
+to distinct nonces and the same Mac core and PID. While partitioned, the
+source withheld the report and issued zero reporter commands. It rejected
+the previous observation under the new challenge after reconnect. The run
+created no terminals and made no inference requests. Both owned cores and
+the private SSH control socket closed, and Mac scratch was removed.
+
+This verifies an operator-approved, single-use host memory report. Herdr
+0.1.23 exposes no connected line generation in `machine.list`, so a cached
+display could miss a fast reconnect. Worker-specific telemetry still needs
+the exact applied worker receipt. The installed overview continues to
+display resources as unavailable.
+
 ## Authenticated physical route
 
 On 2026-12-12, a private Linux Herdr core connected to a private MacBook

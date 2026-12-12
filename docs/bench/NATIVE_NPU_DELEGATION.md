@@ -116,3 +116,30 @@ After transfer, the retired worker's next report was refused and zero stale
 requests reached the scripted NPU backend. The NPU agent lease was released.
 This replay used no GPU requests. Physical inference with a model-backed local
 supervisor remains an acceptance gate.
+
+### Single-turn physical supervisor chain
+
+The private chain starts one Herdr supervisor turn and accepts one Q8-generated
+tool call matching an operator-approved native NPU spawn. The approved child
+then consumes one FastFlowLM `light` response and executes the shell report
+unchanged. Both final acknowledgements are scripted. The fixture checks the
+applied action, both agent leases, native ancestry, and one durable report under
+the current generation.
+
+```bash
+scratch=$(mktemp -d)
+python3 -B tests/fixtures/private_hos_physical_native_chain.py --replay \
+  --hc "$HOME/.local/bin/hc" --opencode /absolute/path/to/native/opencode \
+  --output "$scratch/replay.json"
+hos experiment --exclusive -- python3 -B tests/fixtures/private_hos_physical_native_chain.py --live \
+  --hc "$HOME/.local/bin/hc" --opencode /absolute/path/to/native/opencode \
+  --gpu-profile /absolute/path/to/approved/private/q8-mtp.env \
+  --output "$scratch/physical.json"
+```
+
+The profile pins the reviewed Gufo image, Q8/MTP, 256K context, and one slot.
+Both backends use private loopback relays. Gufo is released after its response
+is fully received. The NPU starts when its approved request reaches the second
+relay. The receipt binds native request intervals and unchanged stream digests
+to the owned processes. A live run requires positive XDNA progress inside
+the NPU interval and verified cleanup of both services.

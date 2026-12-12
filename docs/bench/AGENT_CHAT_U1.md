@@ -234,6 +234,25 @@ against the 16 GiB floor. The host service states and external NPU holders
 matched before and after each benchmark. This covers the private Q4 GPU route.
 Live user panel deployment remains open.
 
+### Managed Pi and Gufo hardware test
+
+Use the private Pi panel command above with `--live-q4` and run it under
+`hos experiment --exclusive`. The relay allows one exact primary prompt and
+one explicit continuation on the same Pi UUID after the original stream
+disconnects. The OpenCode and FastFlowLM fixture commands retain their existing
+routes.
+
+On 2026-12-12, Pi 1.10.0 in the private Herdr app 0.1.21 and core 0.1.23
+passed approved Send, exact Stop, and a separately approved continuation on
+physical Gufo 0.41.0 Q4/MTP at 128K with one slot. Both replies matched their
+expected markers. The primary stream disconnected 2.524 seconds after first
+visible output. The continuation reached the relay 5.599 seconds after
+disconnect, following a native idle slot sample. It used the original Pi UUID,
+terminal PID, and Gufo invocation with a separate execution. Minimum available
+memory was 76.077 GiB against the 16 GiB floor. The slot and queue drained,
+the private runtime was removed, and the fixture unloaded its owned Gufo
+invocation. The operator's Herdr layout was outside the private trial.
+
 
 ### Managed FastFlowLM hardware test
 

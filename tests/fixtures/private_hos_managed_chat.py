@@ -35,6 +35,11 @@ LIVE_NPU_PROMPT = ("Draft a Markdown setup checklist for a generic Python CLI. S
 REPLY = "Private native gateway partial reply."
 PI_FOLLOWUP = "Continue in the same private session."
 PI_CONTINUED = "Private Pi session continued."
+LIVE_PI_STARTED = "HOS_PI_CHAT_PRIMARY_7D36"
+LIVE_PI_CONTINUED = "HOS_PI_CHAT_CONTINUED_91C5"
+LIVE_PI_PROMPT = (f"Start your answer with the exact line {LIVE_PI_STARTED}. Then write the integers 1 through 400, "
+                  "one per line, without skipping any. This is a draft in chat. Do not use any tools.")
+LIVE_PI_FOLLOWUP = f"For this turn, reply with only {LIVE_PI_CONTINUED} on one line. Do not use any tools."
 MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
 PORTS = {"gpu": 18090, "npu": 18091}
 MAX_BODY = 8 * 1024 * 1024
@@ -153,23 +158,33 @@ class LiveUpstream(BaseHTTPRequestHandler):
             messages = payload["messages"]
             users = [row["content"] for row in messages if row["role"] == "user"]
             system = " ".join(str(row["content"]) for row in messages if row["role"] == "system").lower()
-            session = self.headers.get("x-opencode-session-id")
+            pi_chat = getattr(self.server, "pi_chat", False)
+            session = self.headers.get("x-session-id" if pi_chat else "x-opencode-session-id")
             prompt = self.server.prompt
             primary = len(users) == 1 and is_prompt(users[0], prompt) and "title generator" not in system
+            continuation = (pi_chat and len(users) == 2 and is_prompt(users[0], prompt)
+                            and is_prompt(users[1], LIVE_PI_FOLLOWUP))
             if len(body) != length or payload.get("model") != self.server.model or payload.get("stream") is not True:
                 return self.reject(reason="unexpected completion model, length, or stream mode")
-            if (primary and not session) or (not primary and prompt not in json.dumps(users)):
+            if pi_chat:
+                if not session or not (primary or continuation):
+                    return self.reject(reason="completion was not tied to an approved Pi fixture prompt")
+            elif (primary and not session) or (not primary and prompt not in json.dumps(users)):
                 return self.reject(reason="completion was not tied to the approved fixture prompt")
         except (ValueError, KeyError, TypeError, RecursionError):
             return self.reject(reason="invalid completion body")
 
-        kind = "primary" if primary else "title"
+        kind = "primary" if primary else "continuation" if continuation else "title"
         with self.server.request_lock:
+            if continuation:
+                if self.server.requests != [("primary", session)] or not self.server.disconnected.is_set():
+                    return self.reject(reason="Pi continuation did not follow Stop on the same session")
+                self.server.continuation_started_ns = time.monotonic_ns()
             self.server.requests.append((kind, session))
             if sum(seen == kind for seen, _ in self.server.requests) != 1:
                 return self.reject(reason="repeated completion kind")
-        if primary:
-            return self.forward(body, primary=True)
+        if primary or continuation:
+            return self.forward(body, primary=primary)
         # OpenCode wraps the same prompt for a background title. Keep this
         # ancillary reply local so only the exact benchmark turn uses the model.
         self.send_response(200)
@@ -186,7 +201,7 @@ class LiveUpstream(BaseHTTPRequestHandler):
 
     def forward(self, body=None, *, primary=False):
         with closing(UnixHTTPConnection(self.server.unix_upstream)) as connection:
-            headers = {key: self.headers[key] for key in ("Content-Type", "Accept", "x-opencode-session-id")
+            headers = {key: self.headers[key] for key in ("Content-Type", "Accept", "x-opencode-session-id", "x-session-id")
                        if key in self.headers}
             try:
                 connection.request(self.command, self.path, body, headers)
@@ -249,6 +264,7 @@ def until(observe, description, timeout=24):
 
 def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_package=None):
     live = unix_upstream is not None
+    live_pi = live and pi_package is not None
     with ExitStack() as stack:
         root = ROOT / "operator"
         root.mkdir(mode=0o700)
@@ -256,10 +272,11 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_pac
         gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), upstream))
         gateway.model = MODELS[backend]
         gateway.pi_chat = pi_package is not None
-        gateway.prompt = {"gpu": LIVE_PROMPT, "npu": LIVE_NPU_PROMPT}[backend] if live else PROMPT
+        gateway.prompt = LIVE_PI_PROMPT if live_pi else {"gpu": LIVE_PROMPT, "npu": LIVE_NPU_PROMPT}[backend] if live else PROMPT
         gateway.unix_upstream = unix_upstream
         gateway.request_lock = threading.Lock()
         gateway.primary_started_ns = gateway.primary_disconnected_ns = None
+        gateway.continuation_started_ns = None
         gateway_port = PORTS[backend]
         gateway.requests, gateway.unexpected = [], []
         gateway.admitted, gateway.disconnected = threading.Event(), threading.Event()
@@ -402,20 +419,25 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_pac
         require((terminal["pid"], terminal["state"]) == (original_terminal["pid"], "live"),
                 "the selected native terminal did not survive Stop")
         if pi_package:
+            if live_pi:
+                require(final["output"].strip().partition("\n")[0] == LIVE_PI_STARTED,
+                        "the interrupted Pi stream did not start with the expected marker")
+            followup = LIVE_PI_FOLLOWUP if live_pi else PI_FOLLOWUP
             if panel_continue is None:
-                continued = request("prepare", invocation=invocation, kind="send", text=PI_FOLLOWUP)
+                continued = request("prepare", invocation=invocation, kind="send", text=followup)
                 approve(continued["handle"])
                 request("execute", invocation=invocation, handle=continued["handle"])
             else:
-                continued = panel_continue(PI_FOLLOWUP)
+                continued = panel_continue(followup)
             result = until(lambda: (row if (row := request("status", invocation=invocation))["state"] == "finished" else None),
                            "the explicitly approved Pi continuation did not finish")
             require(result["execution"] == continued["execution"] and result["stop_reason"] == "end_turn"
-                    and result["output"].strip() == PI_CONTINUED
+                    and result["output"].strip() == (LIVE_PI_CONTINUED if live_pi else PI_CONTINUED)
                     and gateway.requests == [("primary", primary[0]), ("continuation", primary[0])],
                     f"The Pi continuation did not reuse the approved native session: {result!r}, {gateway.requests!r}")
             require(binding.read_text() == primary[0] + "\n" and native("get", address)["pid"] == original_terminal["pid"],
                     "Pi continuation replaced the native session binding or terminal")
+            require(not gateway.unexpected, f"the Pi continuation had relay errors: {gateway.unexpected!r}")
         native("kill", address)
         until(lambda: not endpoint.parent.exists(), "closing the real Herdr terminal left the private socket or worker state")
         evidence = {}
@@ -426,6 +448,8 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_pac
             evidence = {"primary_started_ns": gateway.primary_started_ns,
                         "primary_disconnected_ns": gateway.primary_disconnected_ns,
                         "title_requests": sum(kind == "title" for kind, _ in gateway.requests)}
+            if live_pi:
+                evidence.update(continuation_started_ns=gateway.continuation_started_ns, exact_live_pi_markers=True)
         upstream_name = {"gpu": "Gufo", "npu": "FastFlowLM"}[backend]
         return {"actual_hos_agent_entrypoint": True, "approval_before_gateway_dispatch": True,
                 "actual_hos_gateway_drained": True, "managed_panel_used": drive is not None,

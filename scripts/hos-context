@@ -765,10 +765,10 @@ def main():
     )
     shared_export_args = (
         ("project", "explicit HOS project"), ("holder", "current active owner"), ("task", "approved active task"),
-        ("checkout", "exact Git checkout recorded by the Codex rollout"),
+        ("checkout", "exact Git checkout recorded by the native transcript"),
         ("artifact-root", "private evidence directory holding the attached capture"),
         ("native-transcript", "exact canonical path of the captured native transcript"),
-        ("transcript-evidence", "attached HOS Codex transcript evidence ID"),
+        ("transcript-evidence", "attached HOS native transcript evidence ID"),
     )
     for subcommand in (export, observer_export):
         for flag, description in shared_export_args:

@@ -84,8 +84,12 @@ and digest and reports `missing`, `stale`, `conflicting`, `oversized`, `unavaila
 After reviewing a local export, the current holder can approve its exact digest and attach
 it to the current checkpoint.
 
+Run supervisor examples from the HOS checkout. The default installation places the
+controller at `~/.local/lib/herdr-opencode-supervised/hos-supervisor`. Use that full
+path to run the installed controller.
+
 ```sh
-hos-supervisor --project team-hos handover-memory-attach \
+scripts/hos-supervisor --project team-hos handover-memory-attach \
   --holder codex --generation 1 --expect-sequence 3 \
   --checkout /path/to/hos-plan-worktree --artifact-root /path/to/approved-evidence \
   --id reviewed-memory --task approved-task-id --source memex \
@@ -199,12 +203,12 @@ The enrolled mode takes its source paths from the controller. It rechecks
 the approved plan task, assignment, Git revision, and provider directory. It
 publishes a metadata-only receipt bound to the exact session and checkpoint
 sequence. Identical retries reuse the receipt. The approved checkpoint can
-incorporate the evidence through its existing reviewed save flow.
+incorporate the evidence after separate operator approval.
 
 Build the proposed checkpoint from the published receipt. The command
 verifies the artifact again and emits the prior checkpoint with the exact
-assignment session and evidence reference added. Review the result for the
-separate approved save.
+assignment session and evidence reference added. Review the result before
+approving the receipt.
 
 ```sh
 scripts/hos-supervisor --project team-hos cloud-capture-propose \
@@ -212,6 +216,22 @@ scripts/hos-supervisor --project team-hos cloud-capture-propose \
   --expect-sequence "$sequence" --artifact-root /absolute/path/to/approved-evidence \
   < receipt.json > checkpoint.proposed.json
 ```
+
+Attach the same reviewed publication at the same sequence.
+
+```sh
+scripts/hos-supervisor --project team-hos cloud-capture-attach --approve \
+  --holder "$holder" --generation "$generation" --source "$provider" \
+  --expect-sequence "$sequence" --artifact-root /absolute/path/to/approved-evidence \
+  < receipt.json
+```
+
+The attachment rechecks the verified artifact and commits the exact assignment
+session and evidence reference under the current owner. It advances the checkpoint
+by one sequence and returns the enrollment and evidence IDs. It leaves tasks,
+pending decisions, and report acknowledgments intact. If the reply is lost, check
+the current sequence and evidence ID using `handover-context` before issuing
+another approval. The previous sequence cannot be used to commit again.
 
 The private lifecycle fixture with `--publish-metadata` exercised both
 pinned native CLIs, including receipt publication and an identical retry.
@@ -230,7 +250,7 @@ At startup the adapter binds the exact session. On a verified close it
 publishes metadata only when the manifest explicitly sets `capture_on_close`
 to `true`, and writes the private `cloud-capture-<enrollment>.json` receipt
 in the approved evidence directory. Review a proposal from that receipt
-before saving a checkpoint. The example leaves capture off. Keep the hook
+before approving attachment. The example leaves capture off. Keep the hook
 configuration scoped to that launch and worktree.
 
 For one Claude Code launch, generate the hook settings from the approved

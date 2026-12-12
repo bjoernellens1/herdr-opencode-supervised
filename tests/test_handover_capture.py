@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import stat
 import subprocess
 import sys
@@ -18,6 +19,25 @@ CODEX_SESSION = "019bcac0-c0a0-7bee-8101-abcd12345678"
 CLAUDE_SESSION = "550e8400-e29b-41d4-a716-446655440000"
 PRIVATE = "private assistant text and tool arguments"
 MEMORY_PROSE = "synthetic supplemental claim to skip the approved task"
+
+
+class ClaudeMemexRecord(unittest.TestCase):
+    def test_exact_native_assistant_event_only(self):
+        contains = runpy.run_path(str(SCRIPTS / "hos-context"))["claude_contains_record"]
+        row = {"type": "assistant", "uuid": "fixture-event", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "visible first"}, {"type": "thinking", "thinking": PRIVATE},
+            {"type": "text", "text": "visible second"},
+        ]}}
+        record = {"event_id": row["uuid"], "text": "visible first visible second"}
+
+        def verify(rows, expected=record):
+            return contains(b"\n".join(json.dumps(item).encode() for item in rows), expected, json.loads)
+
+        self.assertTrue(verify([row]))
+        for rows, expected in (([row], dict(record, event_id="different")), ([row], dict(record, text=PRIVATE)),
+                               ([row, row], record), ([dict(row, isCompactSummary=True)], record),
+                               ([dict(row, isApiErrorMessage=True)], record)):
+            self.assertFalse(verify(rows, expected))
 
 
 class NativeHandoverCapture(unittest.TestCase):

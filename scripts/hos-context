@@ -31,6 +31,7 @@ BINARIES = ("hc", "herdr-app", "hos", "claude", "codex", "opencode", "node",
 MEMEX_FIELDS = ("machine", "role", "source", "source_path", "session_id", "record_id", "text")
 MEMEX_MAX_OUTPUT = 128 * 1024
 MEMEX_MAX_LIMIT = 12
+MEMEX_TRANSCRIPT_SOURCES = ("codex", "claude")
 CLAUDE_MEM_SNAPSHOT_BYTES = 64 * 1024 * 1024
 CLAUDE_MEM_RECORD_BYTES = 16 * 1024
 
@@ -373,7 +374,7 @@ def memex_find(args):
         return 1
 
 
-def transcript_export_anchor(store, args, checkout, artifacts, directory):
+def transcript_export_anchor(store, args, checkout, artifacts, directory, *, sources=("codex",)):
     scope = store["checkpoint_scope_args"](args)
     review = store["handover_read"](args.project, scope=scope)
     handover = review["handover"]
@@ -386,9 +387,10 @@ def transcript_export_anchor(store, args, checkout, artifacts, directory):
     if not any(row["id"] == args.task and row["state"] == "active" for row in checkpoint["tasks"]):
         raise ValueError("memory export requires an approved active task")
     ref = next((row for row in checkpoint["evidence"] if row["id"] == args.transcript_evidence), None)
-    if (ref is None or (ref["kind"], ref["source"], ref["task"]) != ("transcript", "codex", args.task)
-            or ref["path"] != f"codex-{ref['sha256']}.jsonl"):
-        raise ValueError("memory export requires the task's attached native Codex capture")
+    if (ref is None or (ref["kind"], ref["task"]) != ("transcript", args.task) or ref["source"] not in sources
+            or ref["id"] != f"{ref['source']}-{ref['sha256'][:24]}"
+            or ref["path"] != f"{ref['source']}-{ref['sha256']}.jsonl"):
+        raise ValueError("memory export requires the task's exact attached native capture")
     state, projection = store["artifact_bytes"](artifacts, ref["path"], directory)
     if state != "present" or hashlib.sha256(projection).hexdigest() != ref["sha256"]:
         raise ValueError("native capture artifact changed")
@@ -402,14 +404,14 @@ def transcript_export_anchor(store, args, checkout, artifacts, directory):
     return (review["owner"], git_identity), handover, ref, source_digest, verification["assistant_events"]
 
 
-def verify_memex_record(dream, response, args, checkout, transcript, session):
+def verify_memex_record(dream, response, args, checkout, transcript, source, session):
     if (dream["id"] != args.dream_id or dream["generation"] != args.dream_generation
             or dream["status"] != "active" or dream["evidence"] != "supported"):
         raise ValueError("selected dream does not match the approved generation and status")
     # One selected record proves the whole export only for a single-citation dream.
     citation, = dream["citations"]
     record = response["record"]
-    expected = {"source": "codex", "session_id": session, "source_path": str(transcript),
+    expected = {"source": source, "session_id": session, "source_path": str(transcript),
                 "project": checkout.name, "role": "assistant"}
     citation_fields = {key: value for key, value in expected.items() if key != "project"}
     if (dream.get("project") != checkout.name or citation["kind"] != "record" or citation["state"] != "resolved"
@@ -445,6 +447,28 @@ def codex_contains_record(raw, record, parse):
     return matches == 1
 
 
+def claude_contains_record(raw, record, parse):
+    event_id = record.get("event_id")
+    if not isinstance(event_id, str) or not event_id:
+        return False
+    events = [row for line in raw.splitlines() if line.strip()
+              if (row := parse(line)).get("uuid") == event_id]
+    if len(events) != 1:
+        return False
+    (event,) = events
+    message = event.get("message")
+    if (event["type"] != "assistant" or not isinstance(message, dict) or message.get("role") != "assistant"
+            or event.get("isApiErrorMessage", False) is not False
+            or event.get("isCompactSummary", False) is not False):
+        return False
+    content = message.get("content")
+    if isinstance(content, list):
+        # Memex emits the visible assistant text as one space-joined record.
+        content = " ".join(part["text"] for part in content if isinstance(part, dict)
+                           and part.get("type") == "text" and isinstance(part.get("text"), str))
+    return isinstance(content, str) and content.strip() == record["text"]
+
+
 def memex_export(args):
     capture = runpy.run_path(str(HERE / "hos-handover-capture"))
     store = capture["STORE"]
@@ -461,24 +485,31 @@ def memex_export(args):
             raise ValueError("memory export requires a private artifact directory")
         if artifacts.is_relative_to(index) or index.is_relative_to(artifacts):
             raise ValueError("the private evidence directory and Memex index must be separate")
-        anchor = transcript_export_anchor(store, args, checkout, artifacts, directory)
+        anchor = transcript_export_anchor(store, args, checkout, artifacts, directory, sources=MEMEX_TRANSCRIPT_SOURCES)
         _, handover, ref, source_digest, assistant_events = anchor
         checkpoint = handover["checkpoint"]
-        session = ref["session"]
+        source, session = ref["source"], ref["session"]
         with memex_reader(binary, index) as read:
             flags = ("--root", "/index", "--non-interactive", "--no-update-check", "--format", "json")
             raw_dream = read("dream", "show", args.dream_id, "--generation", args.dream_generation, *flags)
             raw_record = read("show", "--record-id", args.record_id, "--machine", "local", "--max-chars", "8192", *flags)
         dream, response = map(store["handover_json"], (raw_dream, raw_record))
-        record = verify_memex_record(dream, response, args, checkout, transcript, session)
-        native_root = transcript.parents[3]
-        native = capture["codex_log"](native_root, transcript, session, checkout, checkpoint["revision"],
-                                     store["cloud_directory"](native_root))
-        if (hashlib.sha256(native).hexdigest() != source_digest
-                or capture["codex_metadata"](native, checkout) != assistant_events
-                or not codex_contains_record(native, record, store["handover_json"])):
-            raise ValueError("cited record does not match the exact captured native rollout")
-        if transcript_export_anchor(store, args, checkout, artifacts, directory) != anchor:
+        record = verify_memex_record(dream, response, args, checkout, transcript, source, session)
+        native_root = transcript.parents[3] if source == "codex" else transcript.parent
+        directory_identity = store["cloud_directory"](native_root)
+        if source == "codex":
+            native = capture["codex_log"](native_root, transcript, session, checkout, checkpoint["revision"],
+                                         directory_identity)
+            count = capture["codex_metadata"](native, checkout)
+            contains_record = codex_contains_record
+        else:
+            native = capture["claude_log"](native_root, transcript, session, directory_identity)
+            count = capture["claude_metadata"](native, session, checkout)
+            contains_record = claude_contains_record
+        if (hashlib.sha256(native).hexdigest() != source_digest or count != assistant_events
+                or not contains_record(native, record, store["handover_json"])):
+            raise ValueError("cited record does not match the exact captured native transcript")
+        if transcript_export_anchor(store, args, checkout, artifacts, directory, sources=MEMEX_TRANSCRIPT_SOURCES) != anchor:
             raise ValueError("approved export scope changed during verification")
 
         payload = {"project": args.project, "repository": checkpoint["repository"],

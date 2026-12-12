@@ -103,7 +103,7 @@ current sequence returns `added: false`. A reused ID with different evidence fai
 
 ### Prepare a reviewed Memex export
 
-Start with an attached native Codex capture for the active task. Select one supported,
+Start with an attached native Codex or Claude capture for the active task. Select one supported,
 active Memex dream with one resolved local assistant citation. Provide its full dream,
 generation, and record IDs from the approved private index.
 
@@ -117,7 +117,7 @@ hos-context memex-export --approve --project team-hos \
 ```
 
 The command reads the named index through a read-only, network-isolated Memex process.
-It verifies the exact cited assistant record against the captured rollout bytes and
+It verifies the exact cited assistant record against the captured transcript bytes and
 writes a private evidence file containing provenance and digests. The returned receipt
 contains the ID, path and SHA-256 for a separate `handover-memory-attach --approve`.
 The export leaves the index and checkpoint unchanged. [Native fixture](bench/HOS_OPTIONAL_MEMORY_EXPORT.md)

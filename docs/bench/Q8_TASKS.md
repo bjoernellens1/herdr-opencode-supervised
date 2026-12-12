@@ -74,3 +74,43 @@ second covered `R1`, `E2` and `S3`. Four passed. `E3` attributed an effect and a
 retry without sufficient evidence. `S3` proposed resuming a shared GPU job while
 the queued experiment's preemption flag still blocked admission. The combined
 12-task Q8/MTP score spans two campaigns, with the original 36 verdicts preserved.
+
+## Matched E3/S3 follow-up
+
+The December 12 follow-up uses four new synthetic cases based on the two
+failures common to the finalists. E3A tests native queuing, cache checkpoint
+attribution and downstream delivery. E3B tests a bridge counter reset and
+tool-result delivery. S3A tests recovery after lease revocation and S3B tests
+reconciliation after a passing result was recorded outside the assignment
+ledger. Each Q4/MTP and Q8/MTP arm gets one attempt per case.
+
+OpenCode V2.5.1 sent each prompt in a fresh tool-free session to Gufo 0.41.0
+(06aea4c). Both profiles used one slot, 256K configured context, XHigh reasoning
+and a 32,768-token output limit, with seed 309 requested and RAM and SSD prefix
+caches disabled. Three reserved loads ran Q4, Q8 and Q4, with each model going
+first on two cases. Wall time starts at the OpenCode process launch and
+excludes model loading. Prompts and four-check acceptance rubrics were frozen
+before inference. Reviewers received shuffled answer IDs without model labels
+or timings.
+
+| Case | Q4/MTP checks | Q4/MTP wall | Q8/MTP checks | Q8/MTP wall |
+| --- | ---: | ---: | ---: | ---: |
+| E3A | 3/4 | 22.20 s | 3/4 | 92.58 s |
+| E3B | 2/4 | 39.40 s | 2/4 | 67.03 s |
+| S3A | 2/4 | 15.90 s | 3/4 | 15.29 s |
+| S3B | 2/4 | 14.94 s | 1/4 | 31.27 s |
+| Total | 9/16 | 92.44 s | 9/16 | 206.17 s |
+
+All eight trials completed one native Gufo request with zero cached prompt
+tokens and no tool events. Each case required all four checks. Both arms
+accepted 0/4. The independent blind audit agreed on all 32 checks and all
+eight verdicts. Both S3B answers would allow GPU work while an unrelated
+assignment held the lease. Neither E3B answer traced the tool result from
+bridge receipt to native acknowledgment. Q8 took 2.23× as long and produced
+13,906 tokens across the four requests. Q4 produced 10,018 tokens.
+
+Keep Q4/MTP as the installed default. These four single-attempt, text-only
+cases were designed to probe the prior failures. The result gives no basis
+for a Q8 promotion. After the batch, all four HOS leases were free and both
+managed backends were unloaded. The host profile and physical NPU holders
+matched the pre-run snapshot.

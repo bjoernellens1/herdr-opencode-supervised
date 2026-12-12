@@ -106,8 +106,7 @@ files that did not exist before, and verifies checksums. Backups live in
 ## Opt-in Pi headless qualification
 
 The headless candidate takes an absolute npm prefix containing the pinned
-Pi 1.10.0 package and its lockfile. It uses the managed Q4/MTP text profile
-at 128K with one GPU slot. Select it explicitly on a disposable,
+Pi 1.10.0 package and its lockfile. Select it explicitly on a disposable,
 revision-pinned linked worktree during qualification.
 
 ```bash
@@ -124,6 +123,13 @@ before stopping or resuming it. The candidate runs with a private home,
 restricted tools, and one local model route. Existing OpenCode assignments
 continue through their original harness. Production qualification is tracked
 in [PLAN.md](../PLAN.md#native-pi).
+
+Explicit standalone Pi also supports the pinned Q8/MTP profile at 256K and
+one slot. Select the [Q8 text profile](GPU_PROFILES.md#q8-candidate)
+with `HOS_GPU_VISION=0`, and pass `--harness pi` on the job. The worker verifies
+the running Gufo model, speculation mode, context, slots and vision setting
+before starting Pi. Sharing and managed Pi Chat use Q4/MTP at 128K. A Q8
+assignment needs the Q8 profile again when it resumes.
 
 ### Operator policy for new GPU workers
 

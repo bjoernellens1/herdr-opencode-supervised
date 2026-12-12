@@ -119,6 +119,26 @@ added an explicit requirement to match the shell launcher's accepted
 spellings. These 128K checks leave the 256K first-attempt scores above
 unchanged.
 
+### Standalone Q8/MTP text session
+
+The explicit headless Q8 profile uses 256K, one slot and text input. A
+private physical benchmark verified the running Gufo invocation, passed the
+real GPU, agent and checkout leases to the normal Pi worker driver, and
+recalled its exact marker in the original native session on turn two.
+The read-only checkout stayed clean and the owned GPU invocation released.
+Separate assignment tests verify profile selection, rejection of shared Q8,
+and refusal to resume after changing to Q4.
+
+```bash
+hos experiment --exclusive -- python3 -B docs/bench/pi-q8-standalone.py \
+  --pi-prefix /absolute/path/to/pinned/pi-installation
+```
+
+The two-turn receipt SHA-256 is
+`2ad9a287f3cf8475420097080910c6947994439e74785d14f804002143eae474`.
+
+### Private Agent Chat on physical Q4/MTP
+
 The private Agent Chat fixture exercised one approved Send and Stop
 through the actual HOS agent entry point, native Pi terminal, private
 gateway, and managed Gufo. The gateway observed one primary request and

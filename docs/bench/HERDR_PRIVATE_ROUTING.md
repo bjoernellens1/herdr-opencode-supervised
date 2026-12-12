@@ -89,3 +89,13 @@ in the local source store. [Herdr native inventory](https://github.com/herdrdev/
 The private `--partition` run checks the overview before, during, and after the
 transport interruption. It connects the same verified worker to its applied
 receipt before and after the disconnect.
+
+The private run also verifies a versioned destination resource document
+through the same native transport. A dedicated reporter on the pinned
+worker publishes two typed synthetic samples and advances the document
+version. The source checks the exact applied action, core, terminal,
+checkout, sample time and operator challenge. The old sample stays visible
+to the destination while disconnected. After reconnection, the source
+withholds that sample until the reporter answers a fresh challenge.
+Production reporting still requires a trusted configured peer and current
+measurements from its actual hardware.

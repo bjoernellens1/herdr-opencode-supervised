@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import socket
 import subprocess as sp
 import sys
 import time
@@ -18,12 +20,25 @@ ORIGIN = "https://fixture.invalid/private-remote-project.git"
 TASK_PATH = "acceptance.txt"
 APPROVED_BYTES = b"Private destination accepted the pinned checkout.\n"
 
+
+def resource_rpc(socket_path, method, params):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(4)
+        connection.connect(socket_path)
+        connection.sendall(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode() + b"\n")
+        with connection.makefile("rb") as stream:
+            response = json.loads(stream.readline(65537))
+    fail_unless(response.get("jsonrpc") == "2.0" and response.get("id") == 1, "invalid native document response")
+    return response
+
+
 WORKER = r'''
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess as sp
 import sys
 import termios
@@ -75,6 +90,26 @@ print('\033]7501;state=idle:app=revision-fixture\033\\', end='', flush=True)
 print('PINNED-READY ' + spec['revision'], flush=True)
 partition = spec.get('partition')
 pending = None
+sample_version = 0
+
+def sample_resources(nonce, version):
+    verify_checkout()
+    value = {'nonce': nonce, 'observed_unix': int(time.time()), 'core': spec['destination_core'],
+             'terminal': terminal['address'], 'project': spec['project'], 'action': spec['action'],
+             'payload_sha256': sha(json.dumps(spec, sort_keys=True, separators=(',', ':')).encode()),
+             'memory_available_bytes': (17 + version) * 1024**3, 'gpu': 'fixture_idle', 'npu': 'fixture_unavailable'}
+    request = {'jsonrpc': '2.0', 'id': 1, 'method': 'doc.set',
+               'params': {'name': 'hos-resources-' + terminal['address'], 'value': value, 'version': version}}
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(4)
+        connection.connect(os.environ['HC_SOCKET'])
+        connection.sendall(json.dumps(request).encode() + b'\n')
+        with connection.makefile('rb') as stream:
+            reply = json.loads(stream.readline(65537))
+    if reply.get('result', {}).get('version') != version + 1:
+        raise RuntimeError('destination resource sample CAS failed')
+    print('PINNED-RESOURCE-SAMPLED ' + nonce, flush=True)
+    return version + 1
 
 def callback(evidence):
     result = sp.run(['hc', '--json', 'send', parent, 'HOS-RESULT-' + sha(evidence)[:16], '--if', 'idle'],
@@ -91,6 +126,10 @@ def callback(evidence):
 
 for line in sys.stdin:
     command = line.rstrip('\r\n')
+    probe = re.fullmatch(r'HOS-SAMPLE-RESOURCES ([a-f0-9]{32})', command) if partition else None
+    if probe:
+        sample_version = sample_resources(probe[1], sample_version)
+        continue
     if command == 'HOS-RETRY-PINNED-REPORT' and partition and pending is not None:
         callback(pending)
         continue
@@ -175,7 +214,7 @@ def wait_for(check, reason, seconds=10):
 
 
 def finish_across_partition(root, source_env, destination_env, native, screen, await_screen, controller, approval,
-                            qualified, parent, remote, expected_receipt, spec, applied, observe):
+                            qualified, parent, remote, expected_receipt, spec, applied, observe, resources, first_sample):
     """Partition only the tunnel. Reconcile from the same authorized native worker and source ledger."""
     remote_id = remote["address"]
     path = {key: Path(value) for key, value in spec["partition"].items()}
@@ -198,6 +237,10 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
                     and native(destination_env, "get", remote_id)["pid"] == remote["pid"],
                     "remote route was still reachable or the worker finished before partition")
         observe(connected=False)
+        offline_wire = resources["routed"]()
+        fail_unless(offline_wire.get("error", {}).get("data", {}).get("kind") == "unavailable"
+                    and resources["local"]() == first_sample,
+                    "the resource document crossed the partition or the retained destination control was lost")
         replay = controller("action-reserve", *approval)
         fail_unless(replay["granted"] is False and replay["action"] == applied
                     and not (root / "approved-delegation.json").exists(),
@@ -228,6 +271,12 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
                 and native(destination_env, "server", "status")["core"]["id"] == spec["destination_core"],
                 "the reconnected worker or either native core changed identity")
     observe(connected=True)
+    fresh_nonce = secrets.token_hex(16)
+    fail_unless(resources["routed"]().get("result") == first_sample and resources["verify"](fresh_nonce) is None,
+                "reconnection did not preserve the old document and reject its old scope")
+    second_sample = resources["sample"](fresh_nonce, 18)
+    fail_unless(second_sample["version"] == first_sample["version"] + 1,
+                "the reconnected reporter failed to publish a new native document")
     controller("action-reserve", *approval, expect=3)
     native(source_env, "send", qualified, "HOS-RETRY-PINNED-REPORT")
     receipt_attempts = wait_for(lambda: (rows if len(rows := callbacks()) == 2 else None),
@@ -242,6 +291,8 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
         "duplicate_grant_refused": True, "stale_source_generation_fenced": True,
         "original_action_could_not_be_reapproved_after_transfer": True,
         "overview_distinguished_worker_and_peer_loss": True,
+        "destination_resource_document_native": True, "partition_resource_error": "unavailable",
+        "fresh_reconnect_resource_nonce_required": True, "fresh_resource_samples": 2,
     }
 
 
@@ -348,14 +399,54 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
             fail_unless(peer["connection"] != "connected" and peer["worker_inventory"] == "unavailable" and peer["workers"] == [],
                         "remote overview classified a partition as an observed or idle remote worker")
 
+    def routed_resources():
+        return resource_rpc(source_env["HC_SOCKET"], "doc.get",
+                            {"name": f"hos-resources-{remote_id}", "on": destination_core})
+
+    def local_resources():
+        return resource_rpc(destination_env["HC_SOCKET"], "doc.get", {"name": f"hos-resources-{remote_id}"})["result"]
+
+    def verified_resources(nonce, approved_digest=digest):
+        observe(connected=True)
+        receipt = controller("action-status", ACTION)
+        if (receipt["state"], receipt["target"], receipt["reference"], receipt["payload_sha256"]) != (
+                "applied", f"worktree:{destination_core}:{worktree_identity}", reference, approved_digest):
+            return None
+        document = routed_resources().get("result", {})
+        value = document.get("value")
+        identity = {"nonce": nonce, "core": destination_core, "terminal": remote_id, "project": PROJECT,
+                    "action": ACTION, "payload_sha256": approved_digest}
+        sample_keys = {"observed_unix", "memory_available_bytes", "gpu", "npu"}
+        if (type(document.get("version")) is not int or document["version"] < 1 or not isinstance(value, dict)
+                or value.keys() != identity.keys() | sample_keys or any(value[key] != wanted for key, wanted in identity.items())
+                or type(value["observed_unix"]) is not int or not 0 <= time.time() - value["observed_unix"] < 10
+                or type(value["memory_available_bytes"]) is not int or not 0 < value["memory_available_bytes"] <= 2**40
+                or value["gpu"] != "fixture_idle" or value["npu"] != "fixture_unavailable"):
+            return None
+        return document
+
+    def take_resources(nonce, expected_gib):
+        native(source_env, "send", qualified, "HOS-SAMPLE-RESOURCES " + nonce)
+        await_screen(source_env, qualified, "PINNED-RESOURCE-SAMPLED " + nonce)
+        document = verified_resources(nonce)
+        fail_unless(document is not None and document == local_resources()
+                    and document["value"]["memory_available_bytes"] == expected_gib * 1024**3,
+                    "the source did not observe the exact typed destination resource sample")
+        fail_unless(verified_resources(nonce, approved_digest="0" * 64) is None,
+                    "the source accepted a sample with a mismatched applied receipt")
+        return document
+
     if partition:
         observe(connected=True)
+        first_sample = take_resources(secrets.token_hex(16), 17)
     native(source_env, "send", qualified, "HOS-EXECUTE-PINNED")
     partition_evidence = {}
     if partition:
         pin, partition_evidence = finish_across_partition(root, source_env, destination_env, native, screen, await_screen,
                                                           controller, approval, qualified, parent, remote, expected_receipt,
-                                                          spec, applied, observe)
+                                                          spec, applied, observe, {"routed": routed_resources, "local": local_resources,
+                                                                                   "verify": verified_resources, "sample": take_resources},
+                                                          first_sample)
     else:
         await_screen(source_env, parent, expected_receipt)
     fail_unless(screen(source_env, parent).count(expected_receipt) == 1

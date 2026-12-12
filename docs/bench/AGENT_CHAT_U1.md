@@ -87,5 +87,95 @@ old Stop. The provider disconnected A. B stayed active after the replay and
 returned the expected reply. The original Herdr core, terminal, process and
 OpenCode session stayed live. The run recorded three broker dispatches and
 two scripted provider requests. The receipt and screenshots show the exact
-tested sequence. The production panel still needs the operator approval,
-status and provider wiring exercised here by the private adapter.
+tested sequence.
+
+## Opt in to a managed terminal
+
+The Linux managed mode uses Herdr core 0.1.23, OpenCode 2.5.1, Bubblewrap
+and socat. Start it from the named project owner's local Herdr core.
+Pass the absolute path to the native OpenCode binary.
+
+```bash
+hc run --bg --name managed-chat --no-parent --cwd "$checkout" \
+  --label "hos-project=$project" --label hos-managed-acp=1 -- \
+  env HOS_SUPERVISOR_PROJECT="$project" HOS_SUPERVISOR_ID="$holder" \
+  HOS_SUPERVISOR_GEN="$generation" \
+  hos agent --managed-chat --role light-editor --backend gpu \
+    --name managed-chat --opencode "$opencode_binary" "$checkout"
+```
+
+The worker holds the usual worktree and agent slot. The existing gateway
+admits inference requests and owns backend resources. The worker sandbox
+has a writable checkout and private OpenCode session data. Its network
+access is restricted to the selected HOS models and chat completion routes.
+Git metadata, host credentials, deployment caches and controller authority
+are outside the sandbox. The launcher refuses a workspace that contains
+trusted executables or the operator ledger. Use an installed runtime when
+working on the HOS source checkout. The writable mounts refuse files with
+multiple hard links to keep writes within the approved workspace.
+
+Build the managed view from the pinned upstream Agent Chat source into a
+private app home's new `mods/agent-chat` directory. The builder verifies the
+source tree and embeds the absolute installed client. Open its tab with the
+exact `core:terminal` address, using `hc server status --json` for the core
+ID and the address reported by `hc run`.
+
+```bash
+python3 -B context/mods/agent-chat/build.py --source "$upstream_mod" \
+  --client "$(command -v hos-managed-chat)" --output "$HERDR_APP_HOME/mods/agent-chat"
+herdr-app do tab.new --name "Managed Agent Chat" --mod agent-chat \
+  --props "$(jq -cn --arg worker "$worker" '{hosManagedWorker:$worker}')"
+```
+
+Send and Stop prepare an immutable action. Copy its handle from the panel.
+The operator can inspect the exact draft or selected execution with the
+client's `approval` request, then approves the matching payload using the
+existing supervisor ledger. The Deliver button submits the approved handle.
+
+```bash
+status=$(hos-managed-chat request --worker "$worker" --json '{"op":"status"}')
+invocation=$(jq -er '.result.invocation' <<< "$status")
+approval=$(hos-managed-chat request --worker "$worker" --json "$(
+  jq -cn --arg invocation "$invocation" --arg handle "$handle" \
+    '{op:"approval",invocation:$invocation,handle:$handle}'
+)" | jq -e '.result')
+printf '%s\n' "$approval"
+```
+
+After reviewing the payload, run the exact approval from the trusted
+operator shell. The initialized owner and generation must still match.
+
+```bash
+python3 "$HOME/.local/lib/herdr-opencode-supervised/hos-supervisor" \
+  --project "$(jq -r '.project' <<< "$approval")" \
+  action-approve "$(jq -r '.id' <<< "$approval")" \
+  --holder "$(jq -r '.holder' <<< "$approval")" \
+  --generation "$(jq -r '.generation' <<< "$approval")" \
+  --kind "$(jq -r '.kind' <<< "$approval")" \
+  --target "$(jq -r '.target' <<< "$approval")" \
+  --payload-sha256 "$(jq -r '.payload_sha256' <<< "$approval")"
+```
+
+The private production-route fixture runs both managed lanes against the
+actual HOS gateway and a scripted upstream. It verifies refusal before
+approval and drains the exact gateway stream after Stop.
+
+```bash
+for backend in gpu npu; do
+  python3 -B tests/fixtures/private_hos_managed_chat.py \
+    --backend "$backend" --hc /absolute/path/to/hc --opencode "$opencode_binary"
+done
+```
+
+The managed-view fixture uses the same standard launch, sandbox, ledger and
+gateway with actual Send and Stop clicks in a separate Herdr window. In the
+fixture, preparation and approval are separate from delivery. One approved
+Send reaches the scripted upstream, and the approved Stop drains it on the
+same native terminal and session.
+
+```bash
+python3 -B tests/fixtures/private_hos_managed_chat_panel.py \
+  --herdr-app /absolute/path/to/herdr-app --hc /absolute/path/to/hc \
+  --opencode "$opencode_binary" --mod "$upstream_mod" \
+  --display-tools /absolute/path/to/display/usr --output-dir /new/absolute/receipt
+```

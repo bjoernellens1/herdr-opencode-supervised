@@ -64,6 +64,58 @@ class Agent(unittest.TestCase):
         self.assertNotIn("agents", cfg)
         self.assertEqual(cfg["providers"]["hos-npu"]["settings"]["baseURL"], "http://127.0.0.1:18091/v1")
 
+    def test_managed_chat_config_limits_provider_models_and_role(self):
+        for backend, model, role, port in (
+            ("gpu", "hos-gpu/worker", "implementer", 18090),
+            ("npu", "hos-npu/quality", "explorer", 18091),
+        ):
+            with self.subTest(backend=backend):
+                provider, profile = model.split("/")
+                overlay = hos.local_opencode_config(backend, role, model, gateway=True, env={})
+                settings = hos.managed_chat_config(backend, model, role, overlay)
+                self.assertEqual(settings["model"], model)
+                self.assertEqual(list(settings["providers"]), [provider])
+                self.assertEqual(list(settings["providers"][provider]["models"]), [profile])
+                self.assertEqual(list(settings["agents"]), ["hos-" + role])
+                self.assertEqual(settings["providers"][provider]["settings"]["baseURL"],
+                                 f"http://127.0.0.1:{port}/v1")
+                self.assertNotIn("mcp", settings)
+                self.assertNotIn("plugins", settings)
+                overlay["providers"][provider]["settings"]["baseURL"] = "http://127.0.0.1:18080/v1"
+                with self.assertRaisesRegex(RuntimeError, "selected HOS gateway"):
+                    hos.managed_chat_config(backend, model, role, overlay)
+
+    def test_managed_chat_rejects_an_unmanaged_owner_before_native_lookup(self):
+        pinned = {"HOS_SUPERVISOR_PROJECT": "test", "HOS_SUPERVISOR_ID": "codex:test",
+                  "HOS_SUPERVISOR_GEN": "1", "HC_TERMINAL_ID": "t2"}
+        with patch.dict(os.environ, pinned, clear=True), \
+             patch.object(hos.sp, "check_output", side_effect=[self.tmp.name, "1" * 40, '{"managed":false}']), \
+             patch.object(hos, "herdr_status_socket") as socket_path:
+            with self.assertRaisesRegex(RuntimeError, "current managed project owner"):
+                hos.managed_chat_launch(Path(self.tmp.name), "gpu", "hos-gpu/worker", "implementer", "/opencode", {})
+        socket_path.assert_not_called()
+
+    def test_managed_chat_refuses_writable_runtime_and_supervisor_state(self):
+        project = Path(self.tmp.name)
+        pinned = {"HOS_SUPERVISOR_PROJECT": "test", "HOS_SUPERVISOR_ID": "codex:test",
+                  "HOS_SUPERVISOR_GEN": "1", "HC_TERMINAL_ID": "t2"}
+        with patch.dict(os.environ, pinned, clear=True), patch.object(hos.sp, "check_output") as child:
+            with self.assertRaisesRegex(RuntimeError, "separate installed or trusted runtime"):
+                hos.managed_chat_launch(Path(hos.__file__).resolve().parents[1], "gpu", "hos-gpu/worker",
+                                        "implementer", "/opencode", {})
+            with patch.dict(os.environ, {"HOS_SUPERVISOR_STATE_DIR": str(project / "ledger")}):
+                with self.assertRaisesRegex(ValueError, "operator state and worktree must be separate"):
+                    hos.managed_chat_launch(project, "gpu", "hos-gpu/worker", "implementer", "/opencode", {})
+            with tempfile.TemporaryDirectory() as external:
+                # The ledger directory alone is insufficient if SQLite files resolve inside the checkout.
+                inside = project / "harmless-fixture"
+                inside.touch()
+                (Path(external) / "supervisor.db").symlink_to(inside)
+                with patch.dict(os.environ, {"HOS_SUPERVISOR_STATE_DIR": external}):
+                    with self.assertRaisesRegex(ValueError, "operator state and worktree must be separate"):
+                        hos.managed_chat_launch(project, "gpu", "hos-gpu/worker", "implementer", "/opencode", {})
+            child.assert_not_called()
+
     def test_cloud_keys_removed(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "x"}):
             seen = self.run_agent()

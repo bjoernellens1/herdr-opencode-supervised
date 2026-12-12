@@ -59,11 +59,12 @@ class InstallRoundTrip(unittest.TestCase):
 
     def make_full_repo(self, name):
         repo = self.tmp / name
-        for d in ("scripts", "systemd", "tests", "context"):
+        for d in ("scripts", "systemd", "tests", "context", "config"):
             (repo / d).mkdir(parents=True)
         scripts = ("hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash "
                    "hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval "
-                   "hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution")
+                   "hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution "
+                   "hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py")
         for n in scripts.split():
             (repo / "scripts" / n).write_text("#!/bin/sh\necho NEW\n")
         (repo / "scripts" / "opencode-wrapper.sh").write_text("#!/bin/sh\necho NEW\n")
@@ -72,6 +73,7 @@ class InstallRoundTrip(unittest.TestCase):
         (plugin / "index.js").write_text("fixture plugin\n")
         (repo / "context" / "extensions.json").write_text('{"ext": "repo"}')
         (repo / "context" / "claude-mem.json").write_text('{"mem": "repo"}')
+        (repo / "config" / "opencode.json").write_text('{"models": "release"}')
         (repo / "herdr" / "templates").mkdir(parents=True)
         for n in ("implementer", "newrole"):
             (repo / "herdr" / "templates" / f"{n}.md").write_text(f"template {n}\n")

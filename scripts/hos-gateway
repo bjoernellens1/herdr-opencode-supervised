@@ -656,8 +656,9 @@ class Handler(BaseHTTPRequestHandler):
             tail = bytearray()
             timeout = 300 if source == "observer" else 3600
             route = (target or self.path).partition("?")[0]
-            config = self.watchdog_config or {}
-            if self.command == "POST" and lane.backend == "gpu" and route in GENERATION_ROUTES:
+            config = (self.watchdog_config or {}) if lane.backend == "gpu" else {}
+            managed_chat = self.headers.get("X-HOS-Managed-Chat") == "1"
+            if self.command == "POST" and route in GENERATION_ROUTES and (lane.backend == "gpu" or managed_chat):
                 watchdog = RequestWatchdog(lane.hos, lane.backend, config, source)
                 connect_timeout = min(timeout, config.get("first_output", timeout), config.get("total", timeout))
                 conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=connect_timeout)
@@ -668,7 +669,8 @@ class Handler(BaseHTTPRequestHandler):
                 conn.sock.settimeout(timeout)
             else:
                 conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=timeout)
-            headers = {k: v for k, v in self.headers.items() if k.lower() not in {"host", "connection", "content-length"}}
+            headers = {k: v for k, v in self.headers.items()
+                       if k.lower() not in {"host", "connection", "content-length", "x-hos-managed-chat"}}
             conn.request(self.command, target or self.path, body=data, headers=headers)
             res = conn.getresponse()
             headers_sent = True

@@ -18,6 +18,26 @@ WORKER = re.compile(r"([a-f0-9]{32}):(t[0-9a-z]+)")
 HEX_ID = re.compile(r"[a-f0-9]{32}")
 
 
+def require_separate_workspace(worktree, *protected):
+    """Keep operator executables and state outside the worker's writable mount."""
+    for value in protected:
+        path = Path(value)
+        if (not path.is_absolute() or path.is_relative_to(worktree)
+                or path.resolve().is_relative_to(worktree)):
+            raise ValueError("Managed Chat runtime, operator state and worktree must be separate")
+
+
+def operator_environment(environ):
+    keys = ("HOME", "LANG", "LC_ALL", "HC_SOCKET", "HC_SESSION", "HC_TERMINAL_ID",
+            "HOS_SUPERVISOR_STATE_DIR", "HOS_SUPERVISOR_POLICY", "HOS_SUPERVISOR_AUTO_FAILOVER")
+    return {**{key: environ[key] for key in keys if key in environ}, "PATH": "/usr/bin:/bin"}
+
+
+def supervisor_authority_paths(environ):
+    state = Path(environ.get("HOS_SUPERVISOR_STATE_DIR") or Path.home() / ".local/state/hos/supervisor")
+    return (state, *(state / f"supervisor.db{suffix}" for suffix in ("", "-journal", "-wal", "-shm")))
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 

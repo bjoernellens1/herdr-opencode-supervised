@@ -10,7 +10,10 @@ jobs:
         with:
           fetch-depth: 0 # Frozen context fixtures read a pinned HOS revision.
       - run: python3 -m unittest discover -s tests -v
-      - run: python3 -m py_compile scripts/hos scripts/hos-gateway scripts/hos-context scripts/hos-context-eval
+      - run: node --test tests/test_managed_agent_chat_state.mjs
+      - run: >-
+          python3 -m py_compile scripts/hos scripts/hos-gateway scripts/hos-context scripts/hos-context-eval
+          scripts/hos-managed-chat scripts/hos-managed-chat-sandbox scripts/hos-managed-acp scripts/hos-managed-acp-parent.py
       - run: for script in scripts/install.sh scripts/gpu-server scripts/npu-server; do bash -n "$script" || exit; done
       - run: bash -n scripts/hos-install
       - run: python3 -m json.tool config/opencode.json >/dev/null

@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Opt-in Herdr terminal's managed chat service and local client.
+
+The launcher owns the terminal, locks, sandbox settings and trusted role. This
+service owns the broker pipe. The panel prepares and executes immutable handles.
+Only a separate operator invokes hos-supervisor action-approve.
+"""
+
+import argparse
+import contextlib
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import runpy
+import shutil
+import signal
+import socket
+import socketserver
+import stat
+import struct
+import subprocess as sp
+import sys
+import threading
+import uuid
+
+
+SCRIPTS = Path(__file__).resolve().parent
+PARENT = runpy.run_path(str(SCRIPTS / "hos-managed-acp-parent.py"))
+ManagedActions = PARENT["ManagedActions"]
+require_separate_workspace = PARENT["require_separate_workspace"]
+operator_environment = PARENT["operator_environment"]
+supervisor_authority_paths = PARENT["supervisor_authority_paths"]
+HEX_ID, IDENTITY, WORKER = (PARENT[name] for name in ("HEX_ID", "IDENTITY", "WORKER"))
+MAX_REQUEST = 160 * 1024
+MAX_BROKER_LINE = 256 * 1024
+MAX_ACTIONS = 256
+MAX_OUTPUT = 16000
+ACTIVE = {"starting", "running", "stopping", "draining"}
+ACTION_STATES = {"approved", "reserved", "applied", "absent", "uncertain"}
+DEFAULT_RUNTIME = Path(f"/run/user/{os.geteuid()}/hos-chat")
+BROKER_ENV = {"LANG", "LC_ALL", "HOME", "OPENCODE_CONFIG_CONTENT", "HOS_MANAGED_CHAT_OPENCODE",
+              "HOS_MANAGED_CHAT_WORKTREE", "HOS_MANAGED_CHAT_BACKEND", "HOS_MANAGED_CHAT_STATE"}
+
+
+class Refused(RuntimeError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+def checked_object(value):
+    require(isinstance(value, dict), "expected a JSON object")
+    return value
+
+
+def private_directory(path, *, create=False):
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
+    metadata = path.lstat()
+    require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.geteuid()
+            and stat.S_IMODE(metadata.st_mode) == 0o700 and path.resolve() == path,
+            "managed chat runtime requires an owner-only canonical directory")
+
+
+def socket_path(runtime, worker):
+    require(isinstance(worker, str) and WORKER.fullmatch(worker) and runtime.is_absolute(),
+            "invalid managed chat worker or runtime")
+    path = runtime / worker / "chat.sock"
+    require(len(os.fsencode(path)) < 108, "managed chat runtime path is too long")
+    return path
+
+
+def process_identity(pid):
+    fields = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b") ")[2].split()
+    require(len(fields) > 19, "managed terminal process identity unavailable")
+    return int(fields[1]), fields[19].decode("ascii")
+
+
+def is_terminal_process(pid, start):
+    current = os.getpid()
+    for _ in range(64):
+        parent, identity = process_identity(current)
+        if current == pid:
+            return identity == start
+        if parent <= 1:
+            return False
+        current = parent
+    return False
+
+
+class BrokerPipe:
+    def __init__(self, process):
+        self.process = process
+        self.responses = queue.Queue(maxsize=2)
+        self.results = threading.Condition()
+        self.number = 0
+        self.scope = None
+        self.execution = None
+        self.output = ""
+        self.finished = None
+        self.closed = False
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        try:
+            with self.process.stdout as stream:
+                while raw := stream.readline(MAX_BROKER_LINE + 1):
+                    require(len(raw) <= MAX_BROKER_LINE, "oversize broker response")
+                    row = checked_object(json.loads(raw))
+                    if "event" not in row:
+                        self.responses.put(row, timeout=1)
+                    else:
+                        self.record_event(row)
+        except (ValueError, RecursionError, OSError, Refused, queue.Full):
+            pass
+        finally:
+            with self.results:
+                self.closed = True
+                self.results.notify_all()
+            with contextlib.suppress(queue.Full):
+                self.responses.put_nowait(None)
+
+    def record_event(self, row):
+        with self.results:
+            require(self.scope is not None and all(row.get(key) == value for key, value in self.scope.items()),
+                    "broker event scope changed")
+            require(row.get("execution") == self.execution, "broker event execution changed")
+            if row["event"] == "execution/text" and isinstance(row.get("text"), str):
+                self.output = (self.output + row["text"])[-MAX_OUTPUT:]
+            elif row["event"] == "execution/finished":
+                self.finished = row
+                self.results.notify_all()
+            else:
+                raise Refused("invalid broker event")
+
+    def call(self, method, params):
+        require(not self.closed, "private broker is unavailable")
+        if method == "prompt":
+            with self.results:
+                self.execution, self.output, self.finished = params["execution"], "", None
+        self.number += 1
+        self.process.stdin.write(json.dumps({"id": self.number, "method": method, "params": params}).encode() + b"\n")
+        self.process.stdin.flush()
+        try:
+            row = self.responses.get(timeout=35)
+        except queue.Empty as exc:
+            self.closed = True
+            raise Refused("no matching response from the private broker") from exc
+        require(row is not None and type(row.get("id")) is int and row["id"] == self.number,
+                "private broker returned a different request identity")
+        require(isinstance(row.get("result"), dict), "private broker refused the operation")
+        return row["result"]
+
+    def wait_finished(self, execution):
+        with self.results:
+            require(self.execution == execution and self.results.wait_for(lambda: self.closed or self.finished is not None, 18)
+                    and self.finished is not None, "no matching native completion from the private broker")
+            return self.finished
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.process.stdin.close()
+        try:
+            self.process.wait(timeout=18)
+        except sp.TimeoutExpired:
+            # The fixed sandbox child also watches broker death.
+            self.process.kill()
+            self.process.wait(timeout=4)
+        self.reader.join(timeout=1)
+
+
+@dataclass(frozen=True)
+class Prepared:
+    handle: str
+    kind: str
+    execution: str
+    text: str | None
+
+    @property
+    def ledger_kind(self):
+        return "interrupt" if self.kind == "stop" else "send"
+
+
+class Chat:
+    def __init__(self, managed, pipe, verify):
+        self.managed, self.pipe, self.verify = managed, pipe, verify
+        self.prepared = {}
+        self.stops = {}
+        self.execution = None
+        self.uncertain = False
+
+    def status(self):
+        state, reason = "idle", None
+        if self.uncertain or self.pipe.closed:
+            state = "uncertain"
+        elif self.execution is not None:
+            row = self.pipe.call("status", self.managed.scope(self.execution))
+            require(row.get("execution") == self.execution and row.get("state") in ACTIVE | {"finished", "uncertain"},
+                    "private broker returned invalid status")
+            state, reason = row["state"], row.get("stopReason")
+        with self.pipe.results:
+            output = self.pipe.output if self.pipe.execution == self.execution else ""
+            if state == "finished" and self.pipe.finished is None:
+                # The broker can report its final state before its event is read.
+                state, reason = "draining", None
+        return {"execution": self.execution, "state": state, "output": output, "stop_reason": reason}
+
+    def ledger_identity(self, action):
+        scope = self.managed.approval(action.ledger_kind, action.execution, action.text)
+        return dict(scope, id=action.handle, project=self.managed.project, holder=self.managed.holder,
+                    generation=self.managed.generation)
+
+    def action_status(self, action):
+        row = self.managed.controller("action-status", action.handle)
+        if row is None:
+            return "pending"
+        expected = self.ledger_identity(action)
+        require(all(row.get(key) == value for key, value in expected.items()) and row.get("state") in ACTION_STATES,
+                "action does not match this launch's exact approval")
+        return row["state"]
+
+    def view(self, action, state):
+        return {"handle": action.handle, "kind": action.kind, "execution": action.execution, "state": state}
+
+    def prepare(self, request):
+        kind = request.get("kind")
+        base = {"op", "invocation", "kind"}
+        if kind == "stop" and request.keys() == base | {"execution"}:
+            execution = request["execution"]
+            require(isinstance(execution, str) and HEX_ID.fullmatch(execution), "Stop needs the displayed execution")
+            if action := self.stops.get(execution):
+                return self.view(action, self.action_status(action))
+            require(execution == self.execution and self.status()["state"] == "running",
+                    "displayed execution is no longer running")
+            action = Prepared(uuid.uuid4().hex, kind, execution, None)
+        elif kind == "send" and request.keys() == base | {"text"}:
+            require(self.status()["state"] in {"idle", "finished"}, "another execution is active or recovery is required")
+            action = Prepared(uuid.uuid4().hex, kind, uuid.uuid4().hex, request["text"])
+        else:
+            raise Refused("prepare requires an exact Send draft or displayed Stop execution")
+        require(len(self.prepared) < MAX_ACTIONS, "managed chat launch reached its action limit")
+        self.ledger_identity(action)
+        self.prepared[action.handle] = action
+        if kind == "stop":
+            self.stops[action.execution] = action
+        return self.view(action, "pending")
+
+    def execute(self, action):
+        state = self.action_status(action)
+        if state in {"applied", "absent", "uncertain"}:
+            return self.view(action, state)
+        require(state == "approved", "this exact action requires separate operator approval")
+        if action.kind == "send":
+            require(self.status()["state"] in {"idle", "finished"}, "another execution is active or recovery is required")
+        else:
+            require(not self.uncertain and not self.pipe.closed, "the private execution requires recovery")
+        try:
+            row = self.managed.execute(action.handle, action.ledger_kind, action.execution, text=action.text)
+        except (RuntimeError, ValueError, OSError, sp.SubprocessError):
+            # The supervisor keeps any committed reservation pending until reconciled.
+            self.uncertain = True
+            raise
+        state = row["state"]
+        if state in {"reserved", "uncertain"}:
+            self.uncertain = True
+        if action.kind == "send" and state == "applied":
+            self.execution = action.execution
+        return self.view(action, state)
+
+    def dispatch(self, request):
+        self.verify()
+        op = request.get("op")
+        invocation = request.get("invocation")
+        expected = self.managed.invocation
+        initial_status = request.keys() == {"op"}
+        same_launch = request.keys() == {"op", "invocation"} and invocation == expected
+        if op == "status" and (initial_status or same_launch):
+            result = self.status()
+        else:
+            require(invocation == expected, "managed chat launch changed or invocation was omitted")
+            if op == "prepare":
+                result = self.prepare(request)
+            elif op in {"action", "approval", "execute"} and request.keys() == {"op", "invocation", "handle"}:
+                handle = request["handle"]
+                require(isinstance(handle, str) and handle in self.prepared, "unknown action for this managed chat launch")
+                action = self.prepared[handle]
+                if op == "approval":
+                    result = {**self.ledger_identity(action), "execution": action.execution, "text": action.text}
+                elif op == "action":
+                    result = self.view(action, self.action_status(action))
+                else:
+                    result = self.execute(action)
+            else:
+                raise Refused("unsupported managed chat request")
+        return dict(result, invocation=expected, worker=self.managed.worker)
+
+
+class Request(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.request.settimeout(4)
+        try:
+            raw = self.rfile.readline(MAX_REQUEST + 1)
+            require(raw.endswith(b"\n") and len(raw) <= MAX_REQUEST, "managed chat request exceeds its size bound")
+            result = self.server.chat.dispatch(checked_object(json.loads(raw)))
+            reply = {"ok": True, "result": result}
+        except Refused as exc:
+            reply = {"ok": False, "error": str(exc)}
+        except (OSError, ValueError, RecursionError, KeyError, TypeError, RuntimeError, sp.SubprocessError):
+            reply = {"ok": False, "error": "managed chat refused the operation"}
+        with contextlib.suppress(OSError):
+            self.wfile.write(json.dumps(reply).encode() + b"\n")
+
+
+def peer_uid(connection):
+    credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    return struct.unpack("3i", credentials)[1]
+
+
+class OwnerServer(socketserver.UnixStreamServer):
+    timeout = .25
+
+    def verify_request(self, request, _address):
+        return peer_uid(request) == os.geteuid()
+
+
+def serve(args):
+    endpoint = socket_path(args.runtime_dir, args.worker)
+    core_id, address = WORKER.fullmatch(args.worker).groups()
+    require(args.project != "default" and IDENTITY.fullmatch(args.project) and IDENTITY.fullmatch(args.holder)
+            and 1 <= args.generation <= 2**63 - 1 and args.terminal_pid > 1 and args.terminal_start.isdecimal()
+            and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", args.expect_head), "invalid managed chat launch pin")
+    require(args.worktree.is_absolute() and args.worktree.resolve(strict=True) == args.worktree and args.hc.is_absolute(),
+            "managed chat needs explicit absolute native and canonical checkout paths")
+    require(os.environ.get("HC_TERMINAL_ID") == address and is_terminal_process(args.terminal_pid, args.terminal_start),
+            "managed chat must run within the verified native terminal")
+    sandbox = SCRIPTS / "hos-managed-chat-sandbox"
+    require(sandbox.is_file() and os.access(sandbox, os.X_OK), "the trusted managed chat sandbox is unavailable")
+    native_socket = os.environ.get("HC_SOCKET", "")
+    require_separate_workspace(args.worktree, sys.executable, args.hc, native_socket, args.runtime_dir,
+                               *supervisor_authority_paths(os.environ),
+                               os.environ["HOS_MANAGED_CHAT_OPENCODE"], SCRIPTS,
+                               *(SCRIPTS / name for name in ("hos-managed-chat", "hos-managed-chat-sandbox",
+                                  "hos-managed-acp", "hos-managed-acp-parent.py", "hos-supervisor")))
+    trusted_env = operator_environment(os.environ)
+
+    def run(*argv, not_found=False):
+        completed = sp.run(argv, cwd=args.worktree, env=trusted_env, capture_output=True, timeout=8)
+        if not_found and completed.returncode == 2 and completed.stderr == b"not found: no such action in this project\n":
+            return None
+        require(completed.returncode == 0, "native terminal or supervisor refused the request")
+        return checked_object(json.loads(completed.stdout))
+
+    def native(*argv):
+        row = run(args.hc, *argv)
+        if argv == ("get", address, "--json"):
+            require(row.get("pid") == args.terminal_pid
+                    and process_identity(args.terminal_pid)[1] == args.terminal_start,
+                    "native managed terminal process changed")
+        return row
+
+    def controller(*argv):
+        return run(sys.executable, "-I", "-B", SCRIPTS / "hos-supervisor", "--project", args.project, *argv,
+                   not_found=argv[0] == "action-status")
+
+    def core():
+        return native("server", "status", "--json")["core"]["id"]
+
+    def verify():
+        row = controller("check", "--holder", args.holder, "--generation", str(args.generation))
+        require(row.get("managed") is True and row.get("ok") is True and row.get("state") == "active"
+                and row.get("holder") == args.holder and row.get("generation") == args.generation,
+                "managed chat requires current supervisor ownership")
+        require(core() == core_id, "native managed terminal changed core")
+        terminal = native("get", address, "--json")
+        labels = checked_object(terminal.get("labels"))
+        require(core() == core_id and terminal.get("address") == address and terminal.get("cwd") == str(args.worktree)
+                and terminal.get("state") == "live" and labels.get("hos-project") == args.project
+                and labels.get("hos-managed-acp") == "1", "native managed terminal changed")
+
+    verify()
+    private_directory(args.runtime_dir, create=True)
+    endpoint.parent.mkdir(mode=0o700)  # A second launch cannot replace an existing endpoint.
+    terminating = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, lambda *_: terminating.set())
+    with contextlib.ExitStack() as stack:
+        stack.callback(shutil.rmtree, endpoint.parent)
+        state = endpoint.parent / "worker"
+        state.mkdir(mode=0o700)
+        broker_env = {key: value for key, value in os.environ.items() if key in BROKER_ENV}
+        broker_env["PATH"] = "/usr/bin:/bin"
+        broker_env["HOS_MANAGED_CHAT_STATE"] = str(state)
+        process = sp.Popen((sys.executable, "-I", "-B", SCRIPTS / "hos-managed-acp", "--opencode", sandbox,
+                            "--worktree", args.worktree, "--expect-head", args.expect_head, "--worker", args.worker,
+                            "--model", args.model, "--agent", args.agent, "--timeout", str(args.timeout)),
+                           cwd=args.worktree, env=broker_env, stdin=sp.PIPE, stdout=sp.PIPE)
+        pipe = BrokerPipe(process)
+        stack.callback(pipe.close)
+        managed = ManagedActions(project=args.project, holder=args.holder, generation=args.generation, worker=args.worker,
+                                 worktree=args.worktree, revision=args.expect_head, model=args.model, agent=args.agent,
+                                 native=native, controller=controller, broker_call=pipe.call, broker_finished=pipe.wait_finished)
+        pipe.scope = {"worker": managed.worker, "session": managed.session, "invocation": managed.invocation}
+        server = stack.enter_context(OwnerServer(str(endpoint), Request))
+        stack.callback(endpoint.unlink, missing_ok=True)
+        endpoint.chmod(0o600)
+        server.chat = Chat(managed, pipe, verify)
+        while not terminating.is_set() and is_terminal_process(args.terminal_pid, args.terminal_start):
+            server.handle_request()
+    return 0
+
+
+def client(args):
+    endpoint = socket_path(args.runtime_dir, args.worker)
+    private_directory(args.runtime_dir)
+    private_directory(endpoint.parent)
+    metadata = endpoint.lstat()
+    require(stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.geteuid()
+            and stat.S_IMODE(metadata.st_mode) == 0o600, "managed chat socket is not owner-only")
+    raw = args.json.encode() if args.json is not None else sys.stdin.buffer.readline(MAX_REQUEST + 1)
+    require(len(raw) <= MAX_REQUEST, "managed chat request exceeds its size bound")
+    raw = json.dumps(checked_object(json.loads(raw))).encode() + b"\n"
+    require(len(raw) <= MAX_REQUEST, "managed chat request exceeds its size bound")
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(65)
+        connection.connect(str(endpoint))
+        require(peer_uid(connection) == os.geteuid(), "managed chat socket owner changed")
+        connection.sendall(raw)
+        with connection.makefile("rb") as stream:
+            response = stream.readline(MAX_BROKER_LINE + 1)
+    require(response.endswith(b"\n") and len(response) <= MAX_BROKER_LINE, "invalid managed chat receipt")
+    reply = checked_object(json.loads(response))
+    print(json.dumps(reply))
+    return 0 if reply.get("ok") is True else 1
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    server = commands.add_parser("serve", help="run inside an explicitly approved managed Herdr launch")
+    request = commands.add_parser("request", help="send one local request using --json or stdin")
+    for command in (server, request):
+        command.add_argument("--worker", required=True, help="exact Herdr core:terminal identity")
+        command.add_argument("--runtime-dir", type=Path, default=DEFAULT_RUNTIME)
+    for key in ("project", "holder", "expect-head", "model", "agent", "terminal-start"):
+        server.add_argument("--" + key, required=True)
+    for key in ("hc", "worktree"):
+        server.add_argument("--" + key, type=Path, required=True)
+    for key in ("generation", "terminal-pid"):
+        server.add_argument("--" + key, type=int, required=True)
+    server.add_argument("--timeout", type=int, default=1800)
+    request.add_argument("--json", help="a JSON object in argv when the host cannot pass stdin")
+    args = parser.parse_args()
+    try:
+        return serve(args) if args.command == "serve" else client(args)
+    except (Refused, OSError, ValueError, RecursionError, KeyError, sp.SubprocessError) as exc:
+        message = str(exc) if isinstance(exc, Refused) else "managed chat is unavailable"
+        if args.command == "request":
+            print(json.dumps({"ok": False, "error": message}))
+        else:
+            print(message, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

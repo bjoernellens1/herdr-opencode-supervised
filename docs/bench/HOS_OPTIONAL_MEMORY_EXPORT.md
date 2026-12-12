@@ -41,16 +41,19 @@ wiring and other optional memory sources remain outside this run.
 
 ```bash
 python3 -B tests/fixtures/private_memex_export.py --memex /absolute/path/to/pinned/memex
+python3 -B tests/fixtures/private_memex_export.py --source claude --memex /absolute/path/to/pinned/memex
 ```
 
 The pinned Memex v0.37.0 binary resolves one named dream and independently
 reads its one cited assistant record from a disposable local index. The test
-binds and captures a synthetic Codex rollout, approves its exact capture, exports
+binds and captures a synthetic native-format Codex or Claude transcript, approves its exact capture, exports
 the cited provenance, and then attaches the export using a separate approval.
 The export preserves the index and supervisor database byte for byte. It
-refuses a stale sequence, a different holder or record, a changed rollout and
-a nonprivate index. The attached artifact contains neither the memory text
-nor the transcript. No model request is made.
+refuses a stale sequence, a different holder or record, a changed transcript,
+an unapproved branch at the same revision, and a nonprivate index. For Claude,
+the exact native assistant event supplies visible text even when the message
+also contains other block types. The artifact contains only provenance metadata
+and digests. Both runs use zero model requests.
 
 ## Reviewed Claude-Mem observation export
 

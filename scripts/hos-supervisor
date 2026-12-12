@@ -2394,7 +2394,7 @@ def transcript_capture_binding(raw, ref, project, checkpoint, source_sha256=None
 
 
 def memory_export_binding(root, ref, payload, project, checkpoint, root_identity):
-    """Check that reviewed exports still cite their exact attached Codex capture."""
+    """Check that reviewed exports still cite their exact attached native capture."""
     source = ref["source"]
     source_fields = {
         "memex": {"dream_sha256", "record_sha256"},
@@ -2418,9 +2418,11 @@ def memory_export_binding(root, ref, payload, project, checkpoint, root_identity
                     if entry["id"] == provenance["transcript_evidence"]), None)
     if capture is None:
         return "stale"
-    if ((capture["kind"], capture["source"], capture["task"]) != ("transcript", "codex", ref["task"])
-            or capture["id"] != f"codex-{capture['sha256'][:24]}"
-            or capture["path"] != f"codex-{capture['sha256']}.jsonl"):
+    native_source = capture["source"]
+    allowed_sources = ("codex", "claude") if source == "memex" else ("codex",)
+    if ((capture["kind"], capture["task"]) != ("transcript", ref["task"]) or native_source not in allowed_sources
+            or capture["id"] != f"{native_source}-{capture['sha256'][:24]}"
+            or capture["path"] != f"{native_source}-{capture['sha256']}.jsonl"):
         return "conflicting"
     return artifact_check(root, capture, project, checkpoint, source_sha256=provenance["transcript_sha256"],
                           root_identity=root_identity)["status"]

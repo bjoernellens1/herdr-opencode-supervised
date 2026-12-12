@@ -56,7 +56,6 @@ def inner(version, outer_netns):
     (data / "settings.json").write_text(json.dumps(settings))
     env = dict(os.environ, CLAUDE_MEM_DATA_DIR=str(data), CLAUDE_MEM_TELEMETRY="false", DO_NOT_TRACK="1",
                CLAUDE_MEM_MEDIA_CAPTURE_ENABLED="false", CLAUDE_MEM_MEDIA_INFERENCE_ENABLED="false")
-    fixture["native_worker"].__globals__["LLM_TIMEOUT_MS"] = TIMEOUT
     relay = subprocess.Popen(["/usr/bin/socat", f"TCP4-LISTEN:{PORT},bind=127.0.0.1,reuseaddr,fork",
                               "UNIX-CONNECT:/bridge/gateway.sock"], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -69,7 +68,7 @@ def inner(version, outer_netns):
 
     try:
         fixture["wait_for"](listening, "private relay unavailable")
-        with fixture["native_worker"](env, version):
+        with fixture["native_worker"](env, version, llm_timeout_ms=TIMEOUT):
             fixture["observe"]("alpha-physical", path.parent, env)
             rows = fixture["wait_for"](lambda: fixture["observations"](data), "expected native observation was not stored",
                                        seconds=165)

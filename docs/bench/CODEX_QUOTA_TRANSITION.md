@@ -44,11 +44,19 @@ again. The expected user and workspace came from the existing local login
 state before the app-server started. The provider attributed the snapshot
 to the expected workspace and returned the ordinary usage permission and
 fresh canonical windows. The same active session matched on both sides
-of the read. The check used HOS's existing account and quota validators
-over the app-server's native standard-input transport.
+of the read. HOS validated both native standard input and the actual
+same-user WebSocket on Codex's protected Unix control socket. A
+mismatched expected user was refused before a quota read.
 
 The private process received the login file as a read-only mount. Its
 original bytes matched after shutdown. The check started no model turn,
-wrote no HOS signal, and retained only qualification booleans. It does
-not qualify the authenticated Unix-socket watcher, a live exhaustion
-or recovery event, or automatic handback.
+wrote no production HOS signal, and retained no account identifiers or
+provider payloads in the receipt.
+
+One cycle of the installed scoped watcher used the same authenticated
+Unix connection path with a private HOS ledger and an explicitly
+simulated exhaustion. The watcher recorded one recovery linked to that
+exact episode and left the private cloud owner unchanged. A subsequent
+simulated local takeover hit the watcher's account-change fence before
+recording a recovery. A natural exhaustion and recovery sequence and
+authenticated cloud continuation still require qualification.

@@ -423,6 +423,9 @@ if event == "initial progress":
 class PiHeadless(Base):
     native_session = "6b080d16-b791-4a2d-a0ca-1414ee9a95df"
     native_core = "9" * 32
+    q8_model = "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
+    q8 = {"HOS_GPU_QUANTIZATION": "q8", "GUFO_MODEL_REL": q8_model, "HOS_GPU_CONTEXT": "262144",
+          "GUFO_SPECULATIVE": "mtp", "HOS_GPU_SESSIONS": "1", "HOS_GPU_VISION": "0"}
 
     def setUp(self):
         super().setUp()
@@ -542,6 +545,39 @@ class PiHeadless(Base):
                 self.assertRaisesRegex(ValueError, "absolute --pi-package path"),
             ):
                 hos.pi_worker_options(self.args(pi_package=None), self.worktree)
+
+    def test_explicit_q8_pi_worker_attests_its_owned_model_before_launch(self):
+        args = self.args()
+        with patch.object(hos, "host_env", return_value=self.q8):
+            self.out(hos.assign, args)
+            self.assertEqual(hos.load_record("pi1")["pi_options"]["context"], 262144)
+            with contextlib.ExitStack() as patches:
+                for name in ("require_local_gpu_model", "stop", "ready"):
+                    patches.enter_context(patch.object(hos, name))
+                attest = patches.enter_context(patch.object(hos, "attest_pi_gpu_profile"))
+                run = patches.enter_context(patch.object(hos, "run_child", return_value=0))
+                rec = hos.load_record("pi1")
+                output = self.out(hos.lease_hold, argparse.Namespace(name="pi1", pi_turn=rec["pi_turn"]))
+                self.assertIn("exit_code=0", output)
+                attest.assert_called_once_with(Path(self.q8_model), 262144)
+                argv = run.call_args.args[0]
+                self.assertEqual(argv[argv.index("--context") + 1], "262144")
+        self.assertEqual(self.select_default(self.q8).harness, "opencode")
+
+    def test_pi_q8_profile_rejects_other_lanes_and_preserves_resume_binding(self):
+        with patch.object(hos, "host_env", return_value=self.q8):
+            with self.assertRaisesRegex(ValueError, "Shared Pi requires"):
+                hos.pi_worker_options(self.args(share=True), self.worktree)
+            pinned = hos.pi_worker_options(self.args(), self.worktree)
+        for key, value in (("HOS_GPU_VISION", "1"), ("HOS_GPU_SESSIONS", "2"),
+                           ("HOS_GPU_CONTEXT", "524288"), ("GUFO_SPECULATIVE", "dflash2"),
+                           ("GUFO_MODEL_REL", "../" + self.q8_model), ("GUFO_MODEL_REL", "unapproved.gguf")):
+            with self.subTest(key=key), patch.object(hos, "host_env", return_value=self.q8 | {key: value}):
+                with self.assertRaisesRegex(ValueError, "pinned Q8/MTP 256K"):
+                    hos.pi_worker_options(self.args(), self.worktree)
+        with patch.object(hos, "host_env", return_value={}):
+            with self.assertRaisesRegex(RuntimeError, "profile changed"):
+                hos.pi_worker_options(self.args(pi_options=pinned), self.worktree)
 
     def test_assignment_uses_normal_leases_and_preserves_exact_native_identity(self):
         self.out(hos.assign, self.args(pi_writable_file=["editable.txt"]))

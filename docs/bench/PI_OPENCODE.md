@@ -96,9 +96,11 @@ missed the E2 drain/admission order plus the R1 fresh-install distinction.
 The candidate's numbered-read remediation is evaluated separately from
 these first-attempt scores.
 
-The verified primary HOS configuration remains managed OpenCode with
-Q4/MTP at 128K and one slot. Pi's full production qualification has
-separate permission, native lifecycle, and model-backed vision gates.
+The verified model default is Q4/MTP at 128K and one slot. The workstation
+activated HOS revision `28f2fca` and selected Pi 1.10.0 for eligible new
+standalone text jobs. Edits require named existing writable files. OpenCode
+serves shared GPU, NPU and automatic routing by default, and assignments
+resume with their recorded harness. See the [operator policy and rollback](../SETUP.md#operator-policy-for-new-gpu-workers).
 
 ## Managed Pi hardware checks, 2026-12-12
 

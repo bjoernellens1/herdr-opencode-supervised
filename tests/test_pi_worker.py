@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 with patch.object(sys, "path", [str(Path(__file__).parents[1] / "scripts"), *sys.path]):
@@ -135,6 +135,26 @@ class PiWorkerTests(unittest.TestCase):
         fcntl.flock(agent, fcntl.LOCK_EX)
         pi.check_leases(self.worktree, (gpu, agent, worktree))
 
+    def test_shared_route_requires_the_exact_parent_registration_and_worktree_lease(self):
+        gpu, _, worktree = self.locks()
+        fcntl.flock(worktree, fcntl.LOCK_EX)
+        pi.check_leases(self.worktree, (worktree,), shared=True)
+        with self.assertRaisesRegex(ValueError, "only its exact"):
+            pi.check_leases(self.worktree, (gpu, worktree), shared=True)
+        spec = replace(self.spec, shared=True)
+        registration = ("test", "a" * 32)
+        owner = {"lease": "b" * 32}
+        verify = Mock(return_value={"owner": owner})
+        hos = {"pi_shared_registration": verify, "pi_shared_owner": lambda: owner, "GATEWAY_PORTS": {"gpu": 18090},
+               "PI_SHARED_CHAT": "/observer/pi-shared/v1/chat/completions", "PI_SHARED_HEADERS": ("worker", "token")}
+        with patch.object(pi.runpy, "run_path", return_value=hos):
+            self.assertEqual(pi.shared_route(spec, registration), (18090, hos["PI_SHARED_CHAT"],
+                                                                   {"worker": "test", "token": "a" * 32}))
+            verify.assert_called_once_with(*registration, parent=os.getppid(), worktree=self.worktree)
+            hos["pi_shared_owner"] = lambda: {"lease": "c" * 32}
+            with self.assertRaisesRegex(ValueError, "owner changed"):
+                pi.shared_route(spec, registration)
+
     def test_provider_rejects_nontext_and_reports_only_assistant_text(self):
         messages = [{"role": "user", "content": [{"type": "text", "text": "test"}]}]
         self.assertTrue(pi.valid_messages(messages))
@@ -171,6 +191,54 @@ class PiWorkerTests(unittest.TestCase):
         for args in (["init", "-q"], ["add", "."],
                      ["-c", "user.name=Pi fixture", "-c", "user.email=pi@example.invalid", "commit", "-qm", "seed"]):
             sp.run(["git", *args], cwd=self.worktree, check=True, timeout=10)
+
+    @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
+    def test_native_shared_resume_uses_only_the_pinned_gateway_route_and_never_retries_refusal(self):
+        spec = replace(self.spec, package_prefix=Path(PI_TEST_PACKAGE), context=131072, shared=True)
+        self.initialize_repo()
+        _, _, worktree = self.locks()
+        fcntl.flock(worktree, fcntl.LOCK_EX)
+        requests = []
+        route = "/observer/pi-shared/v1/chat/completions"
+
+        class FakeGateway(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, self.headers["X-Session-Id"], self.headers["X-HOS-Shared-Registration"], request))
+                if self.headers["X-HOS-Shared-Registration"] == "3" * 32:
+                    return self.send_error(503)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                packet = {"id": "fixture", "object": "chat.completion.chunk", "created": 1, "model": pi.MODEL,
+                          "choices": [{"index": 0, "finish_reason": "stop", "delta": {"content": "fixture reply"}}]}
+                self.wfile.write(f"data: {json.dumps(packet)}\n\ndata: [DONE]\n\n".encode())
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), FakeGateway) as gateway:
+            thread = threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": .02})
+            thread.start()
+            try:
+                def target(_spec, registration):
+                    return gateway.server_port, route, {"X-HOS-Shared-Registration": registration[1]}
+
+                def turn(prompt, token, session=None):
+                    return pi.run(spec, prompt, io.StringIO(), sys.stderr, session_id=session, timeout=20,
+                                  lease_fds=(worktree,), shared_registration=("shared", token * 32))
+
+                with patch.object(pi, "shared_route", side_effect=target):
+                    first = turn("Shared seed", "1")
+                    resumed = turn("Shared next turn", "2", first.session_id)
+                    refused = turn("Refused once", "3", first.session_id)
+                self.assertEqual((first.status, resumed, refused.status), (0, first, 1))
+                self.assertEqual(pi.read_session_id(spec), first.session_id)
+            finally:
+                gateway.shutdown()
+                thread.join(2)
+        self.assertEqual([row[:3] for row in requests], [(route, first.session_id, token * 32) for token in "123"])
+        self.assertIn("Shared seed", json.dumps(requests[1][3]["messages"]))
 
     @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
     def test_native_fresh_and_resume_through_private_cpu_relay(self):

@@ -221,7 +221,7 @@ class VisionProfile(unittest.TestCase):
             "GUFO_MMPROJ_REL": "qwen4-vision/mmproj-BF16.gguf",
         }
 
-    def test_projector_admission_is_opt_in_and_reserves_a_minimum(self):
+    def test_explicit_projector_admission_reserves_a_minimum(self):
         for slots, allowance in (("1", 8.0), ("2", 8.0), ("3", 12.0)):
             with self.subTest(slots=slots):
                 env = dict(self.env, HOS_GPU_CONTEXT="262144", HOS_GPU_SESSIONS=slots,
@@ -230,6 +230,29 @@ class VisionProfile(unittest.TestCase):
                 self.assertEqual(hos.footprint_gib("gpu", env), text + allowance)
         self.assertIsNone(hos.gpu_vision_projector(dict(self.env, HOS_GPU_VISION="0",
                                                       GUFO_MMPROJ_REL="missing")))
+
+    def test_only_qualified_profile_defaults_to_provisioned_vision(self):
+        vision = dict(self.env, HOS_GPU_CONTEXT="262144")
+        del vision["HOS_GPU_VISION"]
+        self.assertTrue(hos.gpu_vision(vision))
+        self.assertTrue(hos.gpu_vision(dict(vision, HOS_GPU_SESSIONS="01")))
+        for overrides in ({"HOS_GPU_QUANTIZATION": "q4"}, {"HOS_GPU_CONTEXT": "131072"},
+                          {"HOS_GPU_CONTEXT": "524288"}, {"HOS_GPU_SESSIONS": "2"},
+                          {"GUFO_SPECULATIVE": "dflash2"}, {"GUFO_SPECULATIVE": "off"},
+                          {"GUFO_MMPROJ_REL": ""}, {"HOS_GPU_VISION": "0"}, {"HOS_GPU_VISION": ""}):
+            with self.subTest(overrides=overrides):
+                self.assertIsNone(hos.gpu_vision_projector(dict(vision, **overrides)))
+        self.assertIsNone(hos.gpu_vision_projector({key: value for key, value in vision.items()
+                                                 if key != "GUFO_MMPROJ_REL"}))
+        self.assertEqual(hos.footprint_gib("gpu", vision), 74.0)
+        with patch.object(hos, "shared_registry", return_value=[]), patch.object(hos, "mem_available_gib") as memory:
+            memory.return_value = 89.99
+            with self.assertRaisesRegex(RuntimeError, "footprint 74.0 GiB"):
+                hos.check_memory("gpu", vision)
+            memory.return_value = 90.0
+            hos.check_memory("gpu", vision)
+        with self.assertRaisesRegex(ValueError, "missing or unreadable Vision projector"):
+            hos.footprint_gib("gpu", dict(vision, GUFO_MMPROJ_REL="missing/mmproj-BF16.gguf"))
 
     def test_one_slot_512k_projector_admission_boundary(self):
         env = dict(self.env, HOS_GPU_CONTEXT="524288", HOS_GPU_SESSIONS="1",
@@ -270,6 +293,8 @@ class VisionProfile(unittest.TestCase):
 
         model = "/models/" + self.env["GUFO_MODEL_REL"]
         loaded = {"model_alias": hos.MODELS["gpu"], "model_path": model, "modalities": {"vision": True}}
+        implicit = dict(self.env, HOS_GPU_CONTEXT="262144")
+        del implicit["HOS_GPU_VISION"]
         with patch.object(hos.http.client, "HTTPConnection") as connector:
             response = connector.return_value.getresponse.return_value
             response.status = 200
@@ -280,12 +305,15 @@ class VisionProfile(unittest.TestCase):
                 response.read.return_value = json.dumps(props).encode()
                 with self.subTest(props):
                     self.assertEqual(modalities(self.env), ["text"])
+                    self.assertEqual(modalities(implicit), ["text"])
             response.read.return_value = json.dumps(loaded).encode()
             self.assertEqual(modalities(self.env), ["text", "image"])
+            self.assertEqual(modalities(implicit), ["text", "image"])
             connector.assert_called_with("127.0.0.1", hos.PORTS["gpu"], timeout=1)
             connector.return_value.request.assert_called_with("GET", "/props")
             response.status = 503
             self.assertEqual(modalities(self.env), ["text"])
+            self.assertEqual(modalities(implicit), ["text"])
             connector.reset_mock()
             self.assertEqual(modalities(dict(self.env, HOS_GPU_VISION="0")), ["text"])
             connector.assert_not_called()
@@ -597,6 +625,39 @@ if os.environ.get("FIXTURE_EXISTING_OUTPUT"):
         self.assertEqual(vision_argv[vision_argv.index("--mmproj") + 1], "/models/Daily/vision/mmproj-BF16.gguf")
         self.assertNotEqual(next(arg for arg in text_argv if arg.endswith(":/cache:Z")),
                             next(arg for arg in vision_argv if arg.endswith(":/cache:Z")))
+
+    def test_qualified_launch_defaults_to_configured_projector_only(self):
+        projector = "Daily/vision/mmproj-BF16.gguf"
+        for quant, context, slots, spec, path, vision, expect_projector in (
+                ("q8", "262144", "1", "mtp", projector, None, True),
+                ("q8", "262144", "01", "mtp", projector, None, True),
+                ("q8", "262144", "1", "mtp", projector, "0", False),
+                ("q8", "262144", "1", "mtp", projector, "", False),
+                ("q8", "262144", "1", "mtp", "", None, False),
+                ("q8", "262144", "1", "off", projector, None, False),
+                ("q8", "262144", "1", "dflash2", projector, None, False),
+                ("q8", "262144", "2", "mtp", projector, None, False),
+                ("q8", "524288", "1", "mtp", projector, None, False),
+                ("q4", "262144", "1", "mtp", projector, None, False)):
+            with self.subTest(quant=quant, context=context, slots=slots, spec=spec, path=path, vision=vision):
+                env = {"HOS_GPU_QUANTIZATION": quant, "HOS_GPU_CONTEXT": context, "HOS_GPU_SESSIONS": slots,
+                       "GUFO_MMPROJ_REL": path}
+                if vision is not None:
+                    env["HOS_GPU_VISION"] = vision
+                first, second = (self.SHARD1, self.SHARD2) if quant == "q8" else (self.Q4_SHARD1, self.Q4_SHARD2)
+                result = self.run_script("Daily/" + first, (first, second, "vision/mmproj-BF16.gguf", "drafter.gguf"),
+                                         env, speculative=spec, draft_rel="Daily/drafter.gguf")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                argv = result.stdout.splitlines()
+                self.assertEqual("--mmproj" in argv, expect_projector)
+                if expect_projector:
+                    self.assertEqual(argv[argv.index("--mmproj") + 1], "/models/" + projector)
+        missing = self.run_script("Daily/" + self.SHARD1, (self.SHARD1, self.SHARD2),
+                                  {"HOS_GPU_QUANTIZATION": "q8", "HOS_GPU_CONTEXT": "262144",
+                                   "GUFO_MMPROJ_REL": projector})
+        self.assertEqual(missing.returncode, 2, missing.stderr)
+        self.assertEqual(missing.stdout, "")
+        self.assertIn("Vision projector missing", missing.stderr)
 
     def test_text_profile_refuses_implicit_projector(self):
         for sidecar in ("mmproj-BF16.gguf", "../mmproj-BF16.gguf"):

@@ -39,12 +39,6 @@ case "$quant" in
   q4|q8) ;;
   *) echo "HOS_GPU_QUANTIZATION must be q4 or q8" >&2; exit 2 ;;
 esac
-vision=${HOS_GPU_VISION:-0}
-case "$vision" in
-  0) ;;
-  1) [[ "$quant" == q8 ]] || { echo "HOS_GPU_VISION=1 requires HOS_GPU_QUANTIZATION=q8" >&2; exit 2; } ;;
-  *) echo "HOS_GPU_VISION must be 0 or 1" >&2; exit 2 ;;
-esac
 sessions=${HOS_GPU_SESSIONS:-1}
 [[ "$sessions" =~ ^[0-9]{1,2}$ ]] && (( 10#$sessions >= 1 && 10#$sessions <= 8 )) || { echo "HOS_GPU_SESSIONS must be 1..8" >&2; exit 2; }
 max_pending=""
@@ -121,6 +115,18 @@ case "$speculative" in
     ;;
   *) echo "Invalid speculative mode" >&2; exit 2 ;;
 esac
+context=${HOS_GPU_CONTEXT:-131072}
+vision=${HOS_GPU_VISION:-0}
+# Keep this profile condition in sync with hos.gpu_vision.
+if [[ ! -v HOS_GPU_VISION && -n "${GUFO_MMPROJ_REL:-}" && "$quant" == q8 &&
+      "$speculative" == mtp && "$context" == 262144 ]] && (( 10#$sessions == 1 )); then
+  vision=1
+fi
+case "$vision" in
+  0) ;;
+  1) [[ "$quant" == q8 ]] || { echo "HOS_GPU_VISION=1 requires HOS_GPU_QUANTIZATION=q8" >&2; exit 2; } ;;
+  *) echo "HOS_GPU_VISION must be 0 or 1" >&2; exit 2 ;;
+esac
 if [[ "$vision" == 1 ]]; then
   projector_rel=${GUFO_MMPROJ_REL:-}
   if [[ "${projector_rel##*/}" != mmproj-BF16.gguf ]]; then
@@ -143,7 +149,6 @@ else
   done
 fi
 # Context and cache settings match hos.GPU_CONTEXT_PROFILES. Change only with all sessions/services idle.
-context=${HOS_GPU_CONTEXT:-131072}
 case "$context" in
   131072) ram_default="" ;;
   262144) ram_default=8 ;;

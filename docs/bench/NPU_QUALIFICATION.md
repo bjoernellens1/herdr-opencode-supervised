@@ -119,3 +119,14 @@ also checks the requested output and diff, which is why the light and fast
 cases failed. Wall times reflect different role tasks. They do not measure
 a matched quantization or speed comparison. The raw transcripts and exact
 scorer results are retained privately.
+
+### Targeted worker-instruction rerun
+
+The rerun used the original light and fast task prompts, exact scoring
+rubric and two-turn managed NPU procedure with the revised generated roles.
+Light made the exact edit and returned one fenced JSON answer, which the
+original rubric accepts. Its first and warm turns took 14.991 and 2.120 s.
+Fast reached its step limit again without the required edit or JSON. Its
+first and warm turns took 224.131 and 41.700 s. Both continuations recovered
+the exact key in the same session and service with zero tool calls.
+Fast remains open under the original acceptance criteria.

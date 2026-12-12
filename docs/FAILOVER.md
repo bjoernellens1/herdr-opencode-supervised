@@ -502,6 +502,13 @@ scripted provider. It verifies early refusals for a stale attempt, preclaim,
 duplicate hook and unrelated MCP server, then checks the exact turn, unchanged
 approval and hook configuration, and cleanup.
 
+Run with `--operator-interactive` to exercise the same launch in a private
+terminal. Both qualified Codex versions reopened the original rollout,
+displayed the approved report's acknowledgment, exited successfully using
+native Ctrl-C and removed the private receipt directory. Codex recorded its
+first-run `tui.screen_reader_detection_done` preference. The rest of the
+profile's parsed settings and managed hook bytes matched the original.
+
 Run the matching test with a worker still active in a separate linked worktree.
 
 ```bash

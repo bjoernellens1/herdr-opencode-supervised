@@ -2,21 +2,32 @@
 """Verify native Codex resume attestation with two existing private threads."""
 
 import argparse
+import contextlib
+import errno
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import pty
+import re
+import select
 import shlex
 import shutil
+import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import tomllib
 import uuid
 
 from private_cloud_session_lifecycle import CODEX_ANSWER, CODEX_MODEL, CODEX_PROMPT, FixtureResponses, provider, require
+from private_claude_handover import await_terminal
 
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
@@ -37,6 +48,16 @@ def system_hooks():
     return {"hooks": {"SessionStart": start}}
 
 
+def native_accessibility_preference_only(before, after):
+    previous, current = (tomllib.loads(data.decode()) for data in (before, after))
+    tui = current.get("tui")
+    if not isinstance(tui, dict) or tui.pop("screen_reader_detection_done", None) is not True:
+        return False
+    if not tui and "tui" not in previous:
+        del current["tui"]
+    return previous == current
+
+
 class ResumeResponses(FixtureResponses):
     def do_POST(self):
         self.server.posts += 1
@@ -54,6 +75,15 @@ class ResumeResponses(FixtureResponses):
                 "expected one credential-free private Responses request")
         payload = json.loads(self.rfile.read(size))
         wire = json.dumps(payload["input"])
+        if (self.server.allow_title and not payload["tools"] and PROMPT in wire
+                and "Generate a concise, single-line task title" in wire):
+            require(payload["stream"] is True and self.server.title_requests == 0,
+                    "native TUI attempted an unexpected title request")
+            self.server.title_requests += 1
+            item = {"type": "message", "id": "msg_fixture_title", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": "Review handback report", "annotations": []}]}
+            self.write_response(item, "title")
+            return
         require(payload["stream"] is True and PROMPT in wire and CODEX_ANSWER in wire,
                 "Codex request omitted its resumed native history")
         namespace, = [tool for tool in payload["tools"] if tool.get("name") == "mcp__hos"]
@@ -75,7 +105,12 @@ class ResumeResponses(FixtureResponses):
         else:
             item = {"type": "message", "id": "msg_resume", "role": "assistant", "status": "completed",
                     "content": [{"type": "output_text", "text": REFUSED if server.fenced else REPLY, "annotations": []}]}
-        response = {"id": f"resp_resume_{step}", "object": "response", "created_at": 0, "status": "completed",
+        server.step += 1
+        server.requests += 1
+        self.write_response(item, f"resume_{step}")
+
+    def write_response(self, item, label):
+        response = {"id": f"resp_{label}", "object": "response", "created_at": 0, "status": "completed",
                     "model": CODEX_MODEL, "output": [item],
                     "usage": {"input_tokens": 9, "output_tokens": 3, "total_tokens": 12,
                               "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}}
@@ -83,8 +118,6 @@ class ResumeResponses(FixtureResponses):
                   {"type": "response.output_item.done", "output_index": 0, "item": item},
                   {"type": "response.completed", "response": response}]
         data = "".join(f"event: {row['type']}\ndata: {json.dumps(row)}\n\n" for row in events).encode()
-        server.step += 1
-        server.requests += 1
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(data)))
@@ -128,8 +161,9 @@ class ResumeResponses(FixtureResponses):
 
 
 class Trial:
-    def __init__(self, *, operator=False):
-        self.operator = operator
+    def __init__(self, *, operator=False, interactive=False):
+        self.operator = operator or interactive
+        self.interactive = interactive
         self.repo = ROOT / "checkout"
         self.repo.mkdir()
         self.home = Path.home() / ".codex"
@@ -264,11 +298,12 @@ class Trial:
                     and json.loads(server.receipt.read_bytes()) == dict(approved, nonce=nonce), "native receipt did not match approved scope")
         return nonce
 
-    def operator_args(self, approved, *, attempt=None):
-        return (sys.executable, "-B", str(SCRIPTS / "hos-cloud-resume"), "--codex", "/codex", "--project", PROJECT,
+    def operator_args(self, approved, *, attempt=None, prompt=PROMPT):
+        command = (sys.executable, "-B", str(SCRIPTS / "hos-cloud-resume"), "--codex", "/codex", "--project", PROJECT,
                 "--holder", CLOUD, "--generation", "3", "--expect-sequence", str(approved["checkpoint_sequence"]),
                 "--attempt", attempt or approved["attempt"], "--approve", "--artifact-root", str(self.repo),
-                "--model", CODEX_MODEL, "--prompt", PROMPT)
+                "--model", CODEX_MODEL)
+        return command if prompt is None else (*command, "--prompt", prompt)
 
     def refuse_operator(self, server, approved, *, error, **changes):
         posts = server.posts
@@ -278,6 +313,56 @@ class Trial:
                 and not list(self.launch_temp.glob("hos-codex-resume-*"))
                 and [item["id"] for item in self.controller("inbox", "--unacked")] == [REPORT],
                 f"operator negative preflight did not preserve the provider and report: {result.stderr[:300]}")
+
+    def interactive_operator(self, server, approved):
+        env = dict(self.env, TMPDIR=str(self.launch_temp), TERM="xterm-256color")
+        pid, fd = pty.fork()
+        if pid == 0:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 132, 0, 0))
+            os.chdir(self.repo)
+            os.execve(sys.executable, self.operator_args(approved, prompt=None), env)
+        reaped = False
+        try:
+            await_terminal(fd, "OpenAI Codex")
+            os.write(fd, b"\x1b[200~" + PROMPT.encode() + b"\x1b[201~")
+            time.sleep(.25)
+            os.write(fd, b"\r")
+            await_terminal(fd, REPLY)
+            require(server.step == 4 and server.title_requests == 1 and server.error is None,
+                    "native TUI did not finish its one managed turn and title")
+            time.sleep(.4)
+            screen = bytearray()
+            deadline = time.monotonic() + 30
+            os.write(fd, b"\x03")  # The pinned native UI quits on Ctrl-C when idle.
+            while time.monotonic() < deadline:
+                waited, status = os.waitpid(pid, os.WNOHANG)
+                if waited:
+                    reaped = True
+                    code = os.waitstatus_to_exitcode(status)
+                    require(code == 0, f"private Codex TUI launcher exited {code}")
+                    return
+                if select.select([fd], [], [], .1)[0]:
+                    try:
+                        chunk = os.read(fd, 16384)
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:
+                            raise
+                        continue
+                    if b"\x1b[6n" in chunk:
+                        os.write(fd, b"\x1b[1;1R")
+                    if b"\x1b[?u" in chunk:
+                        os.write(fd, b"\x1b[?0u")
+                    screen += chunk
+                    require(len(screen) <= 256 * 1024, "private Codex quit screen exceeded its fixture limit")
+            clean = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", screen).decode(errors="replace")
+            tail = " ".join(clean.split())[-1400:]
+            raise RuntimeError(f"private Codex TUI launcher exceeded 30 s at quit. Synthetic terminal tail: {tail!r}")
+        finally:
+            os.close(fd)
+            if not reaped:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
 
     def run_operator(self, server, selected, approved):
         session, rollout, inode = selected
@@ -296,25 +381,44 @@ class Trial:
         server.phase, server.step, server.error, server.fenced = "resume", 0, None, False
         hook_before = Path("/etc/codex/hooks.json").read_bytes()
         try:
-            raw = self.command(*self.operator_args(approved), extra_env={"TMPDIR": str(self.launch_temp)})
+            if self.interactive:
+                self.interactive_operator(server, approved)
+                exact_reply = True  # interactive_operator verified the final visible reply in the terminal.
+            else:
+                raw = self.command(*self.operator_args(approved), extra_env={"TMPDIR": str(self.launch_temp)})
+                records = [json.loads(line) for line in raw.splitlines()]
+                exact_reply = (any(row.get("thread_id") == session for row in records)
+                               and any(row.get("item", {}).get("text") == REPLY for row in records))
         except RuntimeError as error:
             if server.error:
                 raise RuntimeError(f"private provider rejected the operator turn: {server.error}") from error
             raise
-        records = [json.loads(line) for line in raw.splitlines()]
         require(server.error is None and server.step == 4 and rollout.stat().st_ino == inode and REPLY.encode() in rollout.read_bytes()
-                and any(row.get("thread_id") == session for row in records)
-                and any(row.get("item", {}).get("text") == REPLY for row in records), "operator did not finish the exact native turn")
+                and exact_reply, "operator did not finish the exact native turn")
         require(server.operator_observed is not None, "no private operator attestation was observed")
         directory, _, nonce = server.operator_observed
-        require(not directory.exists() and not list(self.launch_temp.glob("hos-codex-resume-*"))
-                and config.read_bytes() == original_config and Path("/etc/codex/hooks.json").read_bytes() == hook_before,
-                "Codex operator modified its profile, hook or launch cleanup")
+        resumed_config = config.read_bytes()
+        native_accessibility = self.interactive and native_accessibility_preference_only(original_config, resumed_config)
+        server.operator_exit = {"observed_launch_directory_removed": not directory.exists() and not directory.is_symlink(),
+                                "no_matching_launch_directories_remain": not list(self.launch_temp.glob("hos-codex-resume-*")),
+                                "profile_bytes_unchanged": resumed_config == original_config,
+                                "only_native_accessibility_preference_changed": native_accessibility,
+                                "managed_hook_bytes_unchanged": Path("/etc/codex/hooks.json").read_bytes() == hook_before,
+                                "user_hook_still_absent": not user_hooks.exists() and not user_hooks.is_symlink(),
+                                "launcher_returncode": 0}
+        exit_receipt = server.operator_exit
+        if not (exit_receipt["observed_launch_directory_removed"] and exit_receipt["no_matching_launch_directories_remain"]
+                and (exit_receipt["profile_bytes_unchanged"] or native_accessibility)
+                and exit_receipt["managed_hook_bytes_unchanged"]
+                and exit_receipt["user_hook_still_absent"]):
+            print(json.dumps({"operator_post_exit": exit_receipt}, indent=2), file=sys.stderr, flush=True)
+            raise RuntimeError("Codex operator post-exit observations require review")
         return nonce
 
     def probe(self, server):
         server.phase, server.checkpoint = "seed", self.checkpoint
         server.posts, server.operator_scope, server.operator_observed = 0, None, None
+        server.allow_title, server.title_requests = self.interactive, 0
         (self.home / "config.toml").write_text(f'''
 model = "{CODEX_MODEL}"
 model_provider = "private_fixture"
@@ -354,11 +458,15 @@ stream_max_retries = 0
         report, = self.controller("inbox")
         require((report["id"], report["acked_by"], report["acked_generation"]) == (REPORT, CLOUD, 3)
                 and self.controller("inbox", "--unacked") == [] and right_nonce != wrong_nonce and server.requests == 10
+                and server.title_requests == int(self.interactive) and server.posts == server.requests + server.title_requests
                 and self.controller("handover-read")["handover"]["checkpoint"] == self.checkpoint,
                 "Codex protected handback did not preserve the exact checkpoint and report acknowledgment")
-        operator_proof = ({"operator_cli": True, "stale_and_preclaim_launch_refused": True,
-                           "unrelated_server_and_duplicate_hook_refused": True, "profile_and_hook_unchanged": True,
-                           "private_launch_directory_cleaned": True} if self.operator else {})
+        operator_proof = ({"operator_cli": True, "interactive_native_terminal": self.interactive,
+                           "native_title_requests": server.title_requests,
+                           "stale_and_preclaim_launch_refused": True,
+                           "unrelated_server_and_duplicate_hook_refused": True, "approval_and_hook_configuration_unchanged": True,
+                           "private_launch_directory_cleaned": True, "operator_post_exit": server.operator_exit}
+                          if self.operator else {})
         return {"codex": self.version, "original_native_startup_enrolled": True, "same_thread_and_rollout_resumed": True,
                 "existing_wrong_thread_fenced_from_all_three_tools": True, "independent_launch_nonces": True,
                 "resume_hook_wrote_private_receipt": True, "read_only_tools_and_explicit_ack_completed": True,
@@ -368,7 +476,9 @@ stream_max_retries = 0
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex", required=True, type=Path)
-    parser.add_argument("--operator", action="store_true", help="exercise the normal operator resume launcher")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--operator", action="store_true", help="exercise the headless operator resume launcher")
+    modes.add_argument("--operator-interactive", action="store_true", help="exercise the operator launcher through a native PTY")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
@@ -376,7 +486,7 @@ def main():
                 and Path.home() == ROOT / "fixture-home" and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
                 "fixture requires private loopback, disposable profile, and no accelerator nodes")
         with provider(ResumeResponses) as server:
-            print(json.dumps(Trial(operator=args.operator).probe(server), indent=2))
+            print(json.dumps(Trial(operator=args.operator, interactive=args.operator_interactive).probe(server), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap or not args.codex.is_absolute():
@@ -395,6 +505,8 @@ def main():
                 f"/hos/tests/fixtures/{Path(__file__).name}", "--codex", "/codex", "--outside-netns", os.readlink("/proc/self/ns/net")]
         if args.operator:
             argv.append("--operator")
+        if args.operator_interactive:
+            argv.append("--operator-interactive")
         return subprocess.run(argv, timeout=100).returncode
 
 

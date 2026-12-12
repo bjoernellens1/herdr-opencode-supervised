@@ -54,6 +54,11 @@ class ContextArray(unittest.TestCase):
     def test_empty_snapshot(self):
         self.assertEqual(self.read_rows(), {})
 
+    def test_rejects_an_interrupted_copy_after_the_last_reported_row(self):
+        valid = self.row(5001, 3, 10, 9)
+        with self.assertRaisesRegex(OSError, "data beyond reported XDNA context array"):
+            self.read_rows([valid, valid[:12]], count=1)
+
     def test_rejects_invalid_stride_and_count(self):
         for kwargs in ({"stride": 0}, {"stride": 32}, {"stride": 41}, {"stride": 152}, {"count": 1025}):
             with self.subTest(kwargs=kwargs), self.assertRaises(OSError) as exc:

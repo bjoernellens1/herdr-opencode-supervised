@@ -38,9 +38,14 @@ def _read_contexts(fd: int) -> dict[tuple[int, int], tuple[int, int | None]]:
     # aie2 returns rows copied, with no overflow flag. A full buffer can be truncated.
     if (count + 1) * stride > len(rows):
         raise OSError(errno.EOVERFLOW, "possibly truncated XDNA context array")
+    # The driver reports only fully copied rows and suppresses walk errors.
+    # Bytes beyond the reported rows can reveal an interrupted copy.
+    written = count * stride
+    if rows.count(0xff, written) != len(rows) - written:
+        raise OSError(errno.EPROTO, "data beyond reported XDNA context array")
 
     activity = {}
-    for offset in range(0, count * stride, stride):
+    for offset in range(0, written, stride):
         context_id, pid, submitted, completed = _CONTEXT_PREFIX.unpack_from(rows, offset)
         if (context_id in (0, _UNWRITTEN_U32) or not 0 < pid < 1 << 31
                 or not completed <= submitted < _UNWRITTEN_U64):

@@ -51,4 +51,17 @@ One native `Read` is pending after the foreground agent slot rejects the observe
 
 Once the capture is five minutes old, the native recovery preview selects its original row as an unobserved gap. The fixture runs `observer recover --session <id> --max-paid-sends 1 --json --yes` and checks one gateway 200, one scripted provider request without Authorization and one committed observation containing the original marker and file path. Recovery uses the existing capture without submitting another hook event. The agent slot returns to free. These counts apply to the pinned release and this private stop/start sequence.
 
-Codex and OpenCode hook acceptance, real NPU routing and preemption under foreground and exclusive workloads, prolonged contention, production worker lifecycle and observer accuracy on real logs remain open.
+## Native OpenCode V2 hook check
+
+Use the direct native OpenCode V2.5.1 executable. The HOS shell wrapper expects the normal host home directory, while the fixture supplies empty private homes.
+
+```bash
+python3 -B tests/fixtures/private_claude_mem_observer.py --check-opencode-hook \
+  --archive "$cmem_fixture_dir/claude-mem-17.3.5.tgz" \
+  --bun "$(command -v bun)" --node "$(command -v node)" \
+  --opencode "$HOME/.npm-global/bin/opencode"
+```
+
+The fixture copies the V2 plugin from the verified release archive into the private OpenCode plugin directory. Two scripted loopback turn requests drive one native `read` with the original synthetic file path and marker. The plugin delegates one Read observation and one separate session summary through the actual HOS observer gateway. Both upstream observer calls carry no Authorization header. The fixture verifies the observation in the native API and checks that both records link to the exact native OpenCode session ID, `opencode` source and `fixture/alpha` project in SQLite. The main Claude Code fixture continues to cover pause, foreground deferral and same-name project isolation. [Pinned OpenCode plugin integration](https://github.com/thedotmack/claude-mem/blob/v17.3.5/docs/public/platform-integration.mdx#supported-harnesses)
+
+Codex hook acceptance, real NPU routing and preemption under foreground and exclusive workloads, prolonged contention, production worker lifecycle and observer accuracy on real logs remain open.

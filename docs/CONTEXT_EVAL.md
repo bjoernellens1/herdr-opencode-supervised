@@ -1,4 +1,4 @@
-# Context pack evaluation — no claimed hardware or paid-token results yet
+# Context pack evaluation
 
 ## Goal
 
@@ -210,6 +210,29 @@ request a title from the allowed HOS loopback provider, which the fixture counts
 separately. Adding one exact allow rule in the disposable config makes the same
 canary produce one scripted completion, verifying that the provider was
 registered and reachable.
+
+### Managed Agent Chat Send and Stop (U1)
+
+The private native OpenCode broker bound Stop to the exact execution and
+resumed the same session after cancellation. The native parent fixture
+reserved the action for the verified Herdr terminal through the HOS ledger.
+In a private app window with scripted inference, the provider disconnected
+the selected turn. Replaying its Stop left the next turn running in the same
+terminal and session.
+[Broker and parent evidence](bench/AGENT_CHAT_U1.md#exact-stop-in-an-owned-acp-session)
+· [App-window evidence](bench/AGENT_CHAT_U1.md#private-agent-chat-window-acceptance)
+
+The managed route used the standard launcher, sandbox and HOS gateway.
+Scripted GPU and NPU providers received one request only after the approved
+Send. Stop drained the exact stream.
+[Managed route evidence](bench/AGENT_CHAT_U1.md#opt-in-to-a-managed-terminal)
+
+The private panel exercised the same sequence twice on real Q4/MTP Gufo
+0.41.0 at 128K with one slot.
+Both runs retained the same terminal, OpenCode session and Gufo instance
+through cancellation and left the slot and queue empty. Live user panel
+deployment and physical NPU Stop remain open.
+[Hardware evidence](bench/AGENT_CHAT_U1.md#managed-gufo-hardware-test)
 
 ## Paired performance evaluation
 

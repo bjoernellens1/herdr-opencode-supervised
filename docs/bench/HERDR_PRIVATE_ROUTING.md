@@ -175,13 +175,42 @@ acknowledged, and the destination checkout stayed clean at the approved
 revision. Both private cores stopped. The Mac scratch directory and
 SSH control socket were removed.
 
-The connected run used an operator-led ledger. The two transport cuts
-were exercised in the private byte-pipe fixture above. Live recovery
-across a transport cut, model-backed delegation, and automated
-production remote dispatch remain open.
+The connected run used an operator-led ledger. The private byte-pipe
+fixture above exercised both cuts. The authenticated run below exercised
+the cut before Stop.
 
 The successful receipt has SHA-256
 `e2ec69b0ebaaf85106073ad226ec6d7f0f0e0ba1032ddcb66254c238b392f36c`.
+
+## Authenticated Stop after a transport cut
+
+On December 12, 2026, two disposable Herdr 0.1.23 cores used the verified
+Linux-to-Mac SSH route. A private relay closed its own SSH transport
+subprocess and inhibited reconnects. The separate private SSH control
+socket remained available to confirm that the original Mac worker was
+still live. Both routed lookup and the reserved Stop returned
+`unavailable`. The source refused replay and blocked ownership transfer
+while the Stop was unresolved.
+
+Removing the relay inhibit reconnected the original Mac core, terminal,
+and PID. The source reconciled the first reservation as absent and kept
+its approval spent. A new approved Stop produced one matching
+`finished/killed` receipt and one applied source event. The same-address
+Linux terminal stayed live, the original acknowledged report persisted,
+and the Mac checkout stayed clean. The run took 6.42 seconds. Both
+private cores stopped and the Mac scratch and SSH control socket were
+removed.
+
+The private runner used the authenticated Stop fixture and the same
+relay inhibit pattern as the shipped `--stop-reconnect` CPU fixture. Its
+SHA-256 is
+`55854f4b4dae97aebf6afee5aedc098176c935b093e93bc6e76b298f08e69b07`.
+The receipt SHA-256 is
+`0bd75582cccc329c083628d0d47ae47df2fbc50ccdb65f8a3c33fe11fcaa5543`.
+A cut after successful Stop and before source receipt commit remains
+verified on the private byte pipe. Physical post-Stop reconciliation,
+host restart, destination resource isolation, and model-backed production
+dispatch remain open.
 
 ## HOS peer overview
 

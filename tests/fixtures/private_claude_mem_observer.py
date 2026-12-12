@@ -44,6 +44,10 @@ OPENCODE_PROMPT = "Read build.log and report the synthetic regression."
 OPENCODE_MODEL = "fixture-opencode"
 OPENCODE_READ = "fixture-opencode-read"
 OPENCODE_SUMMARY = "Completed the native OpenCode fixture read."
+OPENCODE_PLUGIN_SHA = "e112a6aaba9b7ee3bf47d6b3fbef4ec48f129f24e358a035188e41ee1d8ec526"
+MODIFIED_OPENCODE_PLUGIN_SHA = "2ab966fe8cdee01b0defe9bb69b3760ff2135a65b1e08687ac895190c04e9e4e"
+OPENCODE_BINDING_TASK = "native-read"
+
 
 
 def require(condition, message):
@@ -571,14 +575,68 @@ def session_summaries(data):
         """).fetchall()
 
 
-def opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version):
+def opencode_observation_binding(home, data, checkout, revision, raw, events, observation_id, session, *, modified):
+    native, = (row["part"] for row in events if row.get("type") == "tool_use")
+    call = native["state"]
+    require(native["sessionID"] == session and native["id"] == OPENCODE_READ
+            and native["tool"] == "read" and call["status"] == "completed"
+            and call["input"] == {"path": str(BUILD_LOG)} and isinstance(call["output"], str),
+            "native OpenCode tool identity or Read input differs")
+    with closing(sqlite3.connect(f"{(data / 'claude-mem.db').as_uri()}?mode=ro", uri=True)) as db:
+        links = db.execute("""
+            SELECT u.project, u.content_session_id, u.platform_source, u.cwd, u.tool_name,
+                   u.tool_use_id, u.tool_input, u.tool_response
+            FROM observations o
+            JOIN tool_uses u ON u.observation_id = o.id AND u.memory_session_id = o.memory_session_id
+            WHERE o.id = ?
+            LIMIT 2
+        """, (observation_id,)).fetchall()
+    if not modified:
+        require(not links, "pinned OpenCode V2 plugin now retains a tool-use link")
+        return {"build": "pinned", "plugin_sha256": OPENCODE_PLUGIN_SHA, "selected_observation_has_tool_link": False}
+    link, = links
+    require(link[:6] == ("fixture/alpha", session, "opencode", str(checkout), "Read", native["id"])
+            and json.loads(link[6]) == call["input"] and json.loads(link[7]) == call["output"],
+            "modified plugin did not bind the exact observation to native tool input and output")
+
+    # Capture the actual event log with a private named assignment at the observed Git revision.
+    state, artifacts = home / "hos-state", home / "artifacts"
+    (state / "assignments").mkdir(parents=True, mode=0o700)
+    artifacts.mkdir(mode=0o700)
+    log = state / "assignments" / "native-opencode.log"
+    log.write_bytes(raw)
+    project = "fixture-opencode-binding"
+    record = {"name": "native-opencode", "project": project, "source": "opencode",
+              "worktree": str(checkout), "log": str(log), "session": session, "transcript_revision": revision}
+    (log.parent / "native-opencode.json").write_text(json.dumps(record))
+    projection = json.loads(invoke([str(SCRIPTS / "hos-handover-capture"), "--project", project,
+                                    "--repo", str(checkout), "--task", OPENCODE_BINDING_TASK,
+                                    "--hos-state", str(state), "--artifact-root", str(artifacts)]))
+    ref = projection["evidence"]
+    store = runpy.run_path(str(SCRIPTS / "hos-supervisor"))
+    checkpoint = {"revision": revision, "assignments": [projection["assignment"]]}
+    digest = hashlib.sha256(raw).hexdigest()
+    captured = (artifacts / ref["path"]).read_bytes()
+    require(store["artifact_check"](artifacts, ref, project, checkpoint, source_sha256=digest)
+            == {"status": "verified", "session": session, "assistant_events": 1}
+            and store["artifact_check"](artifacts, ref, project, dict(checkpoint, revision="a" * 40),
+                                        source_sha256=digest)["status"] == "stale"
+            and all(value.encode() not in captured for value in (OPENCODE_READ, MARKER, str(BUILD_LOG))),
+            "HOS projection did not bind the exact native log and revision privately")
+    return {"build": "modified-test-only", "plugin_sha256": MODIFIED_OPENCODE_PLUGIN_SHA,
+            "selected_observation_has_tool_link": True, "exact_native_tool_input_and_output": True,
+            "revision_bound_metadata_only_capture": True}
+
+
+def opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version, *, binding=None):
     require(invoke(["/runtime/opencode", "--version"]).strip() == "opencode v2.5.1",
             "OpenCode hook fixture requires OpenCode V2.5.1")
-    data = ROOT / "claude-mem-opencode"
+    suffix = "-" + binding if binding else ""
+    data = ROOT / ("claude-mem-opencode" + suffix)
     data.mkdir()
     (data / "settings.json").write_text(json.dumps(settings))
     env = dict(env, CLAUDE_MEM_DATA_DIR=str(data))
-    home = ROOT / "opencode-home"
+    home = ROOT / ("opencode-home" + suffix)
     home.mkdir(mode=0o700)
     env["HOME"] = str(home)
     # The reviewed V2 plugin is discovered only in this private config.
@@ -588,7 +646,16 @@ def opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version):
         env[f"XDG_{suffix}_HOME"] = str(path)
     plugins = home / "config/opencode/plugins"
     plugins.mkdir(parents=True)
-    shutil.copyfile("/fixture/opencode-plugin.js", plugins / "claude-mem.js")
+    asset = Path("/fixture/opencode-plugin.js").read_bytes()
+    if binding:
+        require(hashlib.sha256(asset).hexdigest() == OPENCODE_PLUGIN_SHA, "upstream OpenCode plugin hash changed")
+        if binding == "modified":
+            site = b"await t.captureTool({tool:k,sessionID:D,args:J"
+            require(asset.count(site) == 1, "reviewed V2 modification must match exactly one call site")
+            asset = asset.replace(site, b"await t.captureTool({tool:k,sessionID:D,toolUseId:v.id,args:J")
+            require(hashlib.sha256(asset).hexdigest() == MODIFIED_OPENCODE_PLUGIN_SHA, "modified plugin hash changed")
+        revision = invoke(["git", "rev-parse", "--verify", "HEAD"], cwd=alpha).strip()
+    (plugins / "claude-mem.js").write_bytes(asset)
     for feature in ("AUTOUPDATE", "MODELS_FETCH", "FREE_MODELS", "PROJECT_CONFIG", "CLAUDE_CODE"):
         env["OPENCODE_DISABLE_" + feature] = "1"
     invoke([sys.executable, "-B", str(SCRIPTS / "hos-context"), "observer", "resume"])
@@ -643,12 +710,16 @@ def opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version):
                 and admitted[admission_start:] == [MODEL, MODEL]
                 and [row["status"] for row in observer_metrics(hos)[metric_start:]] == [200, 200],
                 "unexpected or credential-bearing observer upstream request")
+        provenance = opencode_observation_binding(
+            home, data, alpha, revision, result.stdout.encode(), events, record_id, session,
+            modified=binding == "modified") if binding else {}
     return {"version": "2.5.1", "project": "fixture/alpha", "native_session": session, "read_observations": 1,
-            "session_summaries": 1, "scripted_turn_requests": len(turn.requests), "scripted_observer_requests": 2}
+            "session_summaries": 1, "scripted_turn_requests": len(turn.requests), "scripted_observer_requests": 2,
+            **provenance}
 
 
 def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_opencode_hook,
-          check_warm_exclusive=False, check_ordinary_worker=False):
+          check_warm_exclusive=False, check_ordinary_worker=False, check_opencode_binding=False):
     require(outside_netns != os.readlink("/proc/self/ns/net")
             and {name for _, name in socket.if_nameindex()} == {"lo"}
             and Path.home() == ROOT / "home"
@@ -666,6 +737,11 @@ def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_
         invoke(["git", "init", "-q"], cwd=checkout)
         invoke(["git", "remote", "add", "origin", f"https://example.invalid/fixture/{name}.git"], cwd=checkout)
     BUILD_LOG.write_text(f"synthetic trace\n{MARKER}\n")
+    if check_opencode_binding:
+        (alpha / "PLAN.md").write_text(f"- [~] Verify native Read {{#{OPENCODE_BINDING_TASK}}}\n  by: native-opencode\n")
+        invoke(["git", "add", "PLAN.md", "build.log"], cwd=alpha)
+        invoke(["git", "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "approved native Read"], cwd=alpha)
     settings = json.loads(Path("/fixture/claude-mem-settings.json").read_text())
     settings.update(
         CLAUDE_MEM_WORKER_HOST="127.0.0.1", CLAUDE_MEM_WORKER_PORT=str(WORKER_PORT),
@@ -748,7 +824,12 @@ def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_
             require(hos.lease_status("agent-npu") == "free", "observer leaked the private agent-slot lease")
             if check_pending_restart:
                 scope["pending_restart"] = pending_restart_probe(hos, admitted, provider, alpha, settings, env, version)
-            if check_opencode_hook:
+            if check_opencode_binding:
+                scope["opencode_binding"] = {
+                    build: opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version, binding=build)
+                    for build in ("pinned", "modified")
+                }
+            elif check_opencode_hook:
                 scope["opencode_hook"] = opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version)
     if check_warm_exclusive:
         scope["warm_exclusive"] = warm_exclusive_probe(alpha, settings, env, version)
@@ -758,7 +839,7 @@ def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_
                       "provider_authorization_header": False, **scope}, indent=2))
 
 
-def extract_verified(archive, destination, lock):
+def verified_archive_bytes(archive, lock):
     fd = os.open(archive, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
@@ -767,6 +848,11 @@ def extract_verified(archive, destination, lock):
     sri = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
     require(hashlib.sha256(data).hexdigest() == lock["sha256"] and sri == lock["npm_integrity"],
             "Claude-Mem archive does not match the reviewed release")
+    return data
+
+
+def extract_verified(archive, destination, lock):
+    data = verified_archive_bytes(archive, lock)
     verified = destination / lock["archive"]
     verified.write_bytes(data)
     with tarfile.open(verified, "r:gz") as bundle:
@@ -790,6 +876,8 @@ def main():
                         help="verify the native stop/start outcome and explicit recovery after the five-minute gap threshold")
     parser.add_argument("--check-opencode-hook", action="store_true",
                         help="verify native OpenCode V2 Read observation intake")
+    parser.add_argument("--check-opencode-binding", action="store_true",
+                        help="compare stock OpenCode V2 observation linkage to a private modified plugin copy")
     parser.add_argument("--check-warm-exclusive", action="store_true",
                         help="verify native warm preemption, exclusive withholding and retry after release")
     parser.add_argument("--check-ordinary-worker", action="store_true",
@@ -799,14 +887,16 @@ def main():
     args = parser.parse_args()
     if args.outside_netns:
         probe(args.outside_netns, args.version, args.check_mcp_scope, args.check_pending_restart,
-              args.check_opencode_hook, args.check_warm_exclusive, args.check_ordinary_worker)
+              args.check_opencode_hook, args.check_warm_exclusive, args.check_ordinary_worker,
+              args.check_opencode_binding)
         return 0
     if args.archive is None or any(path is None or not path.is_absolute() for path in (args.bun, args.node)):
         parser.error("provide the archive and absolute paths to Bun and Node")
-    if (args.check_opencode_hook or args.check_ordinary_worker) and (args.opencode is None or not args.opencode.is_absolute()):
+    opencode_hook = args.check_opencode_hook or args.check_opencode_binding
+    if (opencode_hook or args.check_ordinary_worker) and (args.opencode is None or not args.opencode.is_absolute()):
         parser.error("this fixture mode requires the absolute native --opencode binary")
     if args.check_ordinary_worker and any((args.check_mcp_scope, args.check_pending_restart,
-                                           args.check_opencode_hook, args.check_warm_exclusive)):
+                                           opencode_hook, args.check_warm_exclusive)):
         parser.error("--check-ordinary-worker runs independently of the other fixture modes")
     bwrap = shutil.which("bwrap")
     if not bwrap:
@@ -831,11 +921,14 @@ def main():
                 "--setenv", "BUN_INSTALL_CACHE_DIR", "/scratch/bun-cache", "--chdir", str(ROOT)]
         for script in ("hos", "hos-gateway", "hos-context"):
             argv.extend(("--ro-bind", str(repository / "scripts" / script), str(SCRIPTS / script)))
-        if args.check_opencode_hook or args.check_ordinary_worker:
+        if opencode_hook or args.check_ordinary_worker:
             argv.extend(("--ro-bind", str(args.opencode.resolve(strict=True)), "/runtime/opencode",
                          "--ro-bind", str(repository / "config/opencode.json"), "/fixture/opencode.json"))
-        if args.check_opencode_hook:
+        if opencode_hook:
             argv.extend(("--ro-bind", str(bundle.parent / "dist/opencode-plugin/index.js"), "/fixture/opencode-plugin.js"))
+        if args.check_opencode_binding:
+            for script in ("hos-handover-capture", "hos-supervisor", "hos-plan-attribution"):
+                argv.extend(("--ro-bind", str(repository / "scripts" / script), str(SCRIPTS / script)))
         if args.check_ordinary_worker:
             helper = fixture.with_name("private_claude_mem_ordinary_worker.py")
             argv.extend(("--ro-bind", str(helper), "/fixture/" + helper.name))
@@ -845,15 +938,21 @@ def main():
             argv.append("--check-mcp-scope")
         if args.check_pending_restart:
             argv.append("--check-pending-restart")
-        if args.check_opencode_hook:
+        if args.check_opencode_binding:
+            argv.append("--check-opencode-binding")
+        elif args.check_opencode_hook:
             argv.append("--check-opencode-hook")
         if args.check_warm_exclusive:
             argv.append("--check-warm-exclusive")
         if args.check_ordinary_worker:
             argv.append("--check-ordinary-worker")
-        return subprocess.run(argv, timeout=(370 if args.check_pending_restart else 50)
-                              + (20 if args.check_opencode_hook else 0)
-                              + (35 if args.check_warm_exclusive else 0)).returncode
+        result = subprocess.run(argv, timeout=(370 if args.check_pending_restart else 50)
+                                + (20 if opencode_hook else 0)
+                                + (20 if args.check_opencode_binding else 0)
+                                + (35 if args.check_warm_exclusive else 0))
+        if args.check_opencode_binding:
+            verified_archive_bytes(args.archive, lock)
+        return result.returncode
 
 
 if __name__ == "__main__":

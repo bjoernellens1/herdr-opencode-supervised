@@ -402,3 +402,39 @@ under the HOS benchmark state directory, with SHA-256
 This validates a process-local HIP failure through the installed gateway
 code in a private lane. Production gateway recovery after a physical
 device reset remains open.
+
+### Registered Pi continuation after a scheduler failure
+
+```bash
+python3 -B docs/bench/gufo-gateway-pi-recovery.py --replay \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
+The private scripted run used Pi 1.10.0, native Herdr, a linked checkout,
+and the real HOS gateway. The interrupted shared turn failed and preserved
+the original Pi UUID and committed transcript. A reservation blocked backend
+replacement. Once released, the gateway retained its lease and prepared a
+fresh backend. One explicit steer recalled the original key on the same
+session. The original invocation received two requests and the replacement
+received one. The private assignments and leases released.
+
+```bash
+hos experiment --exclusive -- python3 -B docs/bench/gufo-gateway-pi-recovery.py \
+  --live --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package \
+  --output /absolute/private/new-receipt
+```
+
+The physical Q4/MTP run used 128K and one slot. The process-local scheduler
+hold expired after 68.271 s with the native 60,000 ms watchdog reason and
+ordinary exit 75. The failed Pi turn preserved the committed transcript.
+One explicit steer recalled the exact key on the same UUID after the
+reservation cleared and the private gateway started its replacement.
+The native journals contained two requests on the original invocation
+and one on the replacement. Both invocations released their resources,
+the workstation accelerator leases were free, and the host configuration
+and unit drop-ins matched their preflight values.
+
+The receipt is `native-pi-scheduler.uWqmhm/run/verification.json` in the
+private HOS release-verification directory. Its SHA-256 is
+`1a253e1c72bf104a365e0c9cd15b1c81c87a61942520f5c15464f5d125d7d2b9`.
+The installed production gateway and physical GPU reset are tracked separately.

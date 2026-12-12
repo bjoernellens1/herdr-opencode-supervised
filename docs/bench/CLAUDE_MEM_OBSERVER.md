@@ -174,3 +174,11 @@ foreground child checks that it inherited both reservations and model leases
 and that the NPU service is stopped. The runner verifies exactly one successful
 observer gateway receipt and restores the original selector. The fixture uses
 only a synthetic observer request with no access to a Claude-Mem data store.
+
+The reverse physical trial passed on 2026-12-12 with
+`minicpm5:15b-a2.5b`. The original observer stream completed on the same
+FastFlowLM invocation after the reservation began. A second observation
+received HTTP 503. The gateway recorded one successful observer request.
+It released the agent slot, reaped the owned model before its warm TTL,
+and restored the original selector. Only then did the official foreground
+child inherit both accelerator reservations.

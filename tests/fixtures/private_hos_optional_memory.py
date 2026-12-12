@@ -122,6 +122,13 @@ class Trial:
             return controller("handover-save", "--holder", holder, "--generation", gen,
                               "--expect-sequence", str(sequence), expect=expect, data=json.dumps(checkpoint))
 
+        def attach(sequence, *, holder=LOCAL, gen=generation, expect=0):
+            return controller("handover-memory-attach", "--holder", holder, "--generation", gen,
+                              "--expect-sequence", str(sequence), "--checkout", str(checkout),
+                              "--artifact-root", str(checkout), "--id", self.memory["id"],
+                              "--task", TASK, "--source", "memex", "--path", self.memory["path"],
+                              "--sha256", self.memory["sha256"], "--approve", expect=expect)
+
         def verify(receipt, checkpoint, sequence, memory_status=None):
             evidence = {"approval": {"status": "verified"}}
             if memory_status:
@@ -139,10 +146,15 @@ class Trial:
         before = read()
         verify(before, self.base, self.seq)
         attached = {**self.base, "evidence": [*self.base["evidence"], self.memory]}
-        save(attached, self.seq, holder=CLOUD, gen="1", expect=3)
-        save(attached, self.seq - 1, expect=4)
+        attach(self.seq, holder=CLOUD, gen="1", expect=3)
+        attach(self.seq + 1, expect=4)
         fail_unless(read() == before, "a rejected attachment changed the approved checkpoint")
-        sequence = save(attached, self.seq)["sequence"]
+        added = attach(self.seq)
+        sequence = added["sequence"]
+        attach(self.seq, expect=4)
+        repeated = attach(sequence)
+        fail_unless(added["added"] is True and repeated["added"] is False
+                    and repeated["sequence"] == sequence, "an exact attachment retry created a new checkpoint")
         verify(read(), attached, sequence, "verified")
 
         memory_path = checkout / self.memory["path"]

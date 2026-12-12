@@ -25,13 +25,41 @@ HERE = Path(__file__).resolve().parent
 CLAUDE_VERSION = "2.1.345 (Claude Code)"
 CODEX_VERSIONS = ("codex-cli 0.177.1", "codex-cli 0.177.3")
 RESUME_NAMES = ("hos_handover", "hos_inbox", "hos_ack")
-RESUME_TOOLS = ",".join("mcp__hos__" + name for name in RESUME_NAMES)
+PI_RESUME_ENV = "HOS_MCP_CLOUD_RESUME_PI"
 
 
 def canonical_directory(path):
     if not path.is_absolute() or path != path.resolve(strict=True) or not path.is_dir() or path == Path("/"):
         raise ValueError("An existing canonical absolute directory is required")
     return path
+
+
+def pin_pi_delegation(approved, action_id, worktree_path, package_path):
+    checkout = canonical_directory(Path(approved["worktree"]))
+    worktree = canonical_directory(worktree_path)
+    package = canonical_directory(package_path)
+    mcp = runpy.run_path(str(HERE / "hos-mcp"))
+    if not mcp["IDENTITY"].fullmatch(action_id):
+        raise ValueError("An exact Pi spawn action ID is required")
+    if any(package.is_relative_to(path) or path.is_relative_to(package) for path in (checkout, worktree)):
+        raise ValueError("The Pi package must be outside both Git checkouts")
+    git = mcp["git_value"]
+    git_file = worktree / ".git"
+    if (worktree == checkout or git_file.is_symlink() or not git_file.is_file()
+            or any(git(path, "--show-toplevel") != str(path) for path in (checkout, worktree))):
+        raise ValueError("A distinct linked Pi worker checkout is required")
+    common = ("--path-format=absolute", "--git-common-dir")
+    if Path(git(checkout, *common)).resolve(strict=True) != Path(git(worktree, *common)).resolve(strict=True):
+        raise ValueError("The Pi worker checkout belongs to another Git repository")
+    listed = mcp["git_result"](checkout, "worktree", "list", "--porcelain", "-z")
+    if listed.returncode or f"worktree {worktree}" not in listed.stdout.split("\0"):
+        raise ValueError("The Pi worker checkout is not registered in the approved repository")
+    identity = worktree.stat()
+    head = git(worktree, "--verify", "HEAD")
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", head):
+        raise ValueError("The Pi worker checkout has no full Git HEAD")
+    return {"action_id": action_id, "worktree": str(worktree), "package": str(package), "expected_head": head,
+            "worktree_identity": [identity.st_dev, identity.st_ino]}
 
 
 def helper_json(program, arguments, env, *, cwd=None):
@@ -208,7 +236,9 @@ def codex_hook_scope(executable, checkout, env, expected):
 
 
 def codex_scope(executable, checkout, env, mcp):
-    config = [word for key, value in mcp.items() for word in ("-c", f"mcp_servers.hos.{key}={json.dumps(value)}")]
+    overrides = {key: value for key, value in mcp.items() if key != "env"}
+    overrides.update({f"env.{key}": value for key, value in mcp.get("env", {}).items()})
+    config = [word for key, value in overrides.items() for word in ("-c", f"mcp_servers.hos.{key}={json.dumps(value)}")]
     base = (executable, "mcp")
 
     def inspect(*args):
@@ -223,17 +253,24 @@ def codex_scope(executable, checkout, env, mcp):
         raise ValueError("The Codex profile must have only the scoped HOS MCP server enabled")
     scoped = inspect("get", "hos")
     transport = scoped["transport"]
-    if (scoped["enabled"] is not True or scoped["enabled_tools"] != list(RESUME_NAMES)
-            or transport["type"] != "stdio" or transport.get("env")
+    if (scoped["enabled"] is not True or scoped["enabled_tools"] != mcp["enabled_tools"]
+            or transport["type"] != "stdio" or (transport.get("env") or {}) != mcp.get("env", {})
             or any(transport[key] != mcp[key] for key in ("command", "args", "cwd", "env_vars"))):
         raise ValueError("Codex did not resolve the exact scoped MCP command and environment")
     return config
 
 
+def resume_names(mcp_env):
+    return (*RESUME_NAMES, "hos_spawn") if mcp_env.get(PI_RESUME_ENV) == "1" else RESUME_NAMES
+
+
 def codex_command(args, executable, approved, checkout, env, mcp_env, manifest_path):
-    env = dict(env, **mcp_env, HOS_CODEX_RESUME_MANIFEST=str(manifest_path))
+    forwarded = {key: value for key, value in mcp_env.items() if key != PI_RESUME_ENV}
+    env = dict(env, **forwarded, HOS_CODEX_RESUME_MANIFEST=str(manifest_path))
     mcp = {"command": sys.executable, "args": ["-I", "-B", str(HERE / "hos-mcp")], "cwd": str(checkout),
-           "env_vars": list(mcp_env), "enabled_tools": list(RESUME_NAMES), "enabled": True}
+           "env_vars": list(forwarded), "enabled_tools": list(resume_names(mcp_env)), "enabled": True}
+    if mcp_env.get(PI_RESUME_ENV) == "1":
+        mcp["env"] = {PI_RESUME_ENV: "1"}
     expected_hook = codex_expected_hook(checkout, env, manifest_path)
     hook_scope = codex_hook_scope(executable, checkout, env, expected_hook)
     config = codex_scope(executable, checkout, env, mcp)
@@ -258,7 +295,7 @@ def claude_command(args, executable, approved, checkout, env, mcp_env, manifest_
                  "args": ["-I", "-B", str(HERE / "hos-mcp")], "env": mcp_env}}})
     command = [executable, "--resume", approved["session"], "--settings", json.dumps(settings),
                "--setting-sources", "", "--strict-mcp-config", "--mcp-config", mcp_path,
-               "--tools", "", "--allowedTools", RESUME_TOOLS]
+               "--tools", "", "--allowedTools", ",".join("mcp__hos__" + name for name in resume_names(mcp_env))]
     if args.model is not None:
         command.append(f"--model={args.model}")
     if args.prompt is not None:
@@ -266,9 +303,10 @@ def claude_command(args, executable, approved, checkout, env, mcp_env, manifest_
     return command
 
 
-def launch(args, approved, executable, env, guard_fd):
+def launch(args, approved, executable, env, guard_fd, *, pi=None):
     checkout = canonical_directory(Path(approved["worktree"]))
     provider, state = approved["provider"], env["HOS_SUPERVISOR_STATE_DIR"]
+    env = {key: value for key, value in env.items() if key != PI_RESUME_ENV}
     hook = runpy.run_path(str(HERE / "hos-cloud-session-hook"))
     with tempfile.TemporaryDirectory(prefix=f"hos-{provider}-resume-") as temp:
         directory = Path(temp).resolve(strict=True)
@@ -280,6 +318,9 @@ def launch(args, approved, executable, env, guard_fd):
                    "HOS_SUPERVISOR_GEN": str(approved["generation"]), "HOS_SUPERVISOR_STATE_DIR": state,
                    "HOS_HANDOVER_ARTIFACT_ROOT": env["HOS_HANDOVER_ARTIFACT_ROOT"], "HOS_MCP_LOCAL_SUPERVISOR": "0",
                    "HOS_MCP_CLOUD_RESUME_MANIFEST": str(manifest_path), "HOS_MCP_CLOUD_RESUME_NONCE": nonce}
+        if pi is not None:
+            private_json(manifest_path.with_name("pi-delegation.json"), dict(pi, nonce=nonce))
+            mcp_env[PI_RESUME_ENV] = "1"
         if provider == "codex":
             command, env, expected_hook, hook_scope = codex_command(args, executable, approved, checkout, env,
                                                                    mcp_env, manifest_path)
@@ -314,17 +355,24 @@ def main(argv=None):
     engines.add_argument("--codex", type=Path, help="absolute qualified Codex CLI path")
     parser.add_argument("--model", help="choose a model in the operator's configured profile")
     parser.add_argument("--prompt", help="submit one prompt and return the native client's JSON output")
+    parser.add_argument("--pi-action", help="exact operator-approved Pi spawn action ID")
+    parser.add_argument("--pi-worktree", type=Path, help="canonical linked worker checkout")
+    parser.add_argument("--pi-package", type=Path, help="canonical private Pi package directory")
     args = parser.parse_args(argv)
+    pi_scope = (args.pi_action, args.pi_worktree, args.pi_package)
+    if any(value is not None for value in pi_scope) and not all(value is not None for value in pi_scope):
+        parser.error("--pi-action, --pi-worktree and --pi-package must be supplied together")
     provider = "codex" if args.codex is not None else "claude"
     try:
-        env = dict(os.environ)
+        env = {key: value for key, value in os.environ.items() if key != PI_RESUME_ENV}
         configured = env.get("HOS_SUPERVISOR_STATE_DIR", str(Path.home() / ".local/state/hos/supervisor"))
         state = canonical_directory(Path(configured))
         env["HOS_SUPERVISOR_STATE_DIR"] = str(state)
         env["HOS_HANDOVER_ARTIFACT_ROOT"] = str(canonical_directory(args.artifact_root))
         approved = resume_preflight(args, env, provider)
         with session_guard(state, approved["session"], provider) as guard_fd:
-            return launch(args, approved, verified_client(getattr(args, provider), provider), env, guard_fd)
+            pi = pin_pi_delegation(approved, *pi_scope) if args.pi_action is not None else None
+            return launch(args, approved, verified_client(getattr(args, provider), provider), env, guard_fd, pi=pi)
     except KeyboardInterrupt:
         return 130
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:

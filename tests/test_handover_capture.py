@@ -437,6 +437,43 @@ class NativeHandoverCapture(unittest.TestCase):
         self.assertEqual(header["source_sha256"], hashlib.sha256(self.log.read_bytes()).hexdigest())
         self.assertEqual(marker, {"type": "assistant", "sessionId": CLAUDE_SESSION})
 
+    def test_generated_claude_memory_requires_a_valid_approved_branch(self):
+        project, events = self.claude_source()
+        self.register_claude(events)
+        capture = self.capture(claude_project=project)
+        ref = capture["evidence"]
+        revision = self.git("rev-parse", "HEAD").strip()
+        self.git("switch", "--quiet", "-c", "approved-memory")
+        proof = {"project": PROJECT, "repository": "team/hos", "revision": revision,
+                 "source": "claude-mem", "task": TASK, "provenance": {
+                     "snapshot_sha256": "a" * 64, "observation_binding_sha256": "b" * 64,
+                     "transcript_evidence": ref["id"], "transcript_sha256": hashlib.sha256(self.log.read_bytes()).hexdigest(),
+                 }}
+
+        def artifact(fields):
+            raw = json.dumps(proof | fields, sort_keys=True) + "\n"
+            digest = hashlib.sha256(raw.encode()).hexdigest()
+            name = f"claude-mem-{digest}.json"
+            (self.artifacts / name).write_text(raw)
+            return {"id": f"claude-mem-{digest[:24]}", "task": TASK, "kind": "memory", "source": "claude-mem",
+                    "path": name, "sha256": digest, "session": None}
+
+        missing, invalid, valid = (artifact(fields) for fields in (
+            {}, {"branch": "refs/heads/not..valid"}, {"branch": "refs/heads/approved-memory"}))
+        checkpoint = {
+            "repository": "team/hos", "revision": revision, "branch": "refs/heads/approved-memory",
+            "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(self.plan.encode()).hexdigest()},
+            "tasks": [{"id": TASK, "title": "Verify proof", "state": "active", "acceptance": ["Verify capture."]}],
+            "pending_decisions": [], "assignments": [capture["assignment"]], "evidence": [ref, missing, invalid, valid],
+        }
+        self.supervisor("init", "--holder", "codex")
+        self.supervisor("handover-save", "--holder", "codex", "--generation", "1", "--expect-sequence", "0",
+                        "--checkout", str(self.repo), data=checkpoint)
+        verification = self.supervisor("handover-context", "--artifact-root", str(self.artifacts))["verification"]["evidence"]
+        self.assertEqual(verification[ref["id"]]["status"], "verified")
+        self.assertEqual([verification[item["id"]]["status"] for item in (missing, invalid, valid)],
+                         ["conflicting", "conflicting", "verified"])
+
     def test_claude_rejects_unpinned_changed_mixed_and_sidechain_transcripts(self):
         project, events = self.claude_source()
         for changes, reason in (({"log_sha256": None}, "must record the SHA-256"),

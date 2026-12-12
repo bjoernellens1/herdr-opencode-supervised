@@ -112,15 +112,17 @@ def attach_verified_export(checkout, original, plan, revision, session, rollout,
     env = {"HOME": str(Path.home()), "PATH": os.defpath, "HOS_SUPERVISOR_STATE_DIR": str(state)}
     hidden = (COMMAND, MARKER, CALL_ID, str(rollout))
 
-    def cli(script, *args, data=None, expected=0):
+    def cli(script, *args, data=None, expected=0, error=None):
         result = subprocess.run([SCRIPTS / script, *args], cwd=checkout, env=env, input=data, text=True,
                                 capture_output=True, timeout=8)
         require(result.returncode == expected and not any(value in result.stdout + result.stderr for value in hidden),
                 f"private {script} returned unexpected or unredacted evidence: {result.returncode} {result.stderr[:250]}")
+        require(error is None or error in result.stderr, f"private {script} did not report the expected refusal")
         return json.loads(result.stdout) if result.stdout else None
 
-    def ctl(*args, data=None):
-        return cli("hos-supervisor", "--project", PROJECT, *args, data=json.dumps(data) if data is not None else None)
+    def ctl(*args, data=None, expected=0, error=None):
+        return cli("hos-supervisor", "--project", PROJECT, *args, data=json.dumps(data) if data is not None else None,
+                   expected=expected, error=error)
 
     pin = ("--holder", HOLDER, "--generation", "1")
     cloud = (*pin, "--source", "claude")
@@ -174,16 +176,55 @@ def attach_verified_export(checkout, original, plan, revision, session, rollout,
     evidence = export(*reviewed)
     raw = (artifacts / evidence["path"]).read_bytes()
     require(evidence == export(*reviewed) and hash_bytes(raw) == evidence["sha256"]
+            and json.loads(raw)["branch"] == checkpoint["branch"]
             and all(value.encode() not in raw for value in (*hidden, TITLE))
             and (state / "supervisor.db").read_bytes() == ledger and original.read_bytes() == original_bytes
             and hash_bytes(reviewed[0].read_bytes()) == reviewed[1], "export altered approved state or leaked native content")
-    ctl("handover-memory-attach", *pin, "--approve", "--expect-sequence", "2", "--checkout", str(checkout),
-        "--artifact-root", str(artifacts), "--id", evidence["id"], "--task", TASK, "--source", "claude-mem",
-        "--path", evidence["path"], "--sha256", evidence["sha256"])
+
+    def attach(ref, sequence, *, expected=0, error=None):
+        return ctl("handover-memory-attach", *pin, "--approve", "--expect-sequence", str(sequence),
+                   "--checkout", str(checkout), "--artifact-root", str(artifacts), "--id", ref["id"], "--task", TASK,
+                   "--source", "claude-mem", "--path", ref["path"], "--sha256", ref["sha256"],
+                   expected=expected, error=error)
+
+    no_branch = json.loads(raw)
+    del no_branch["branch"]
+    no_branch_raw = (json.dumps(no_branch, sort_keys=True) + "\n").encode()
+    no_branch_hash = hash_bytes(no_branch_raw)
+    no_branch_path = f"claude-mem-{no_branch_hash}.json"
+    (artifacts / no_branch_path).write_bytes(no_branch_raw)
+    attach({"id": f"claude-mem-{no_branch_hash[:24]}", "path": no_branch_path, "sha256": no_branch_hash},
+           2, expected=4, error="optional memory export is conflicting")
+
+    approved = checkpoint["branch"].removeprefix("refs/heads/")
+    alias = "same-head-alias"
+    invoke(["git", "branch", alias, revision], cwd=checkout)
+
+    def save_on_branch(branch, saved):
+        invoke(["git", "switch", "--quiet", branch], cwd=checkout)
+        require(invoke(["git", "rev-parse", "HEAD"], cwd=checkout).strip() == revision, "branch control moved HEAD")
+        ctl("handover-save", *pin, "--expect-sequence", str(saved["sequence"]), "--checkout", str(checkout),
+            data=dict(saved["checkpoint"], branch=f"refs/heads/{branch}"))
+        return ctl("handover-context", "--artifact-root", str(artifacts))
+
+    moved = save_on_branch(alias, before["handover"])
+    require(moved["verification"] == before["verification"], "moving to the alias unexpectedly changed capture scope")
+    attach(evidence, moved["handover"]["sequence"], expected=4, error="optional memory export is stale")
+    require(ctl("handover-context", "--artifact-root", str(artifacts)) == moved, "refused alias attachment changed the ledger")
+    restored = save_on_branch(approved, moved["handover"])
+    attach(evidence, restored["handover"]["sequence"])
     after = ctl("handover-context", "--artifact-root", str(artifacts))
     expected = before["verification"]["evidence"] | {evidence["id"]: {"status": "verified"}}
-    require(after["owner"] == before["owner"] and after["handover"]["sequence"] == before["handover"]["sequence"] + 1
+    require(after["owner"] == before["owner"] and after["handover"]["sequence"] == restored["handover"]["sequence"] + 1
             and after["verification"]["evidence"] == expected, "explicit attachment did not verify under the same owner")
+    stale = save_on_branch(alias, after["handover"])
+    require(stale["verification"]["evidence"] == expected | {evidence["id"]: {"status": "stale"}},
+            "same-HEAD alias retained verified Claude-Mem evidence")
+    recovered = save_on_branch(approved, stale["handover"])
+    require(recovered["verification"]["evidence"] == expected,
+            "returning to the approved branch did not restore the exact export")
     return {"scripted_claude_requests": 2, "pinned_observer_requests": 1, "native_source": "claude",
             "exact_bash_observation_exported": True, "changed_stdout_and_tool_id_refused": True,
-            "digest_only_artifact": True, "explicit_attachment_verified": True}
+            "digest_only_artifact": True, "explicit_attachment_verified": True,
+            "branchless_export_refused": True, "same_head_alias_attach_refused": True,
+            "same_head_alias_stale_then_approved_branch_verified": True}

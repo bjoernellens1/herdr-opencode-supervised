@@ -90,7 +90,10 @@ the returned digest and use `handover-memory-attach --approve` to attach it.
 
 Attachment and handover reads verify that generated Memex and Claude-Mem
 exports still cite the exact approved native capture. Replacing that capture
-at the same Git revision makes an older export stale. Manual memory artifacts
+at the same Git revision makes an older export stale. New Claude-Mem artifacts
+also record the approved branch. A same-HEAD alias makes those exports stale
+until the approved branch is restored. Earlier Codex exports without a branch
+continue to use their existing capture checks. Manual memory artifacts
 without generated transcript provenance use the checkpoint's metadata and
 digest checks.
 

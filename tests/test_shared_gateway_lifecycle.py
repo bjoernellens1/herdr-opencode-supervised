@@ -283,7 +283,7 @@ class SharedLifecycle(unittest.TestCase):
             headers = self.register_pi(fixture, stack)
             baseline = fixture.service_actions.copy()
             slow = fixture.scripts["slow"]
-            terminal = b'data: {"choices":[{"finish_reason":"stop"}]}\n\n'
+            terminal = b'data: {"choices":[\ndata: {"finish_reason":"stop"}]}\n\n'
             slow.feed("close-delimited-headers", event({"content": "partial turn"}))
             with fixture.request(stack, "slow", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as interrupted:
                 self.assertEqual(interrupted.status, 200)
@@ -308,6 +308,22 @@ class SharedLifecycle(unittest.TestCase):
             self.wait_for(lambda: fixture.lane.status()["active"] == 0, "completed Pi stream did not drain")
             self.assertEqual(fixture.service_actions, baseline)
             self.assertEqual(fixture.receipts, [PROMPTS["slow"], PROMPTS["survivor"]])
+
+    def test_scoped_pi_completion_filter_bounds_unclassified_and_terminal_events(self):
+        stream = gw.PiSSEStream()
+        stream.MAX_EVENT = 128
+        with self.assertRaisesRegex(http.client.HTTPException, "oversized Pi SSE event"):
+            stream.feed(b"data: " + b"x" * 128)
+
+        stream = gw.PiSSEStream()
+        with self.assertRaisesRegex(http.client.HTTPException, "invalid Pi SSE event"):
+            stream.feed(b"data: []\n\n")
+
+        stream = gw.PiSSEStream()
+        stream.MAX_EVENT = 128
+        self.assertEqual(stream.feed(b'data: {"choices":[{"finish_reason":"stop"}]}\n\n'), b"")
+        with self.assertRaisesRegex(http.client.HTTPException, "oversized Pi SSE finish"):
+            stream.feed(b": " + b"a" * 90 + b"\n\n")
 
     def test_scoped_pi_admitted_stream_drains_before_queued_experiment_without_next_request(self):
         with self.fixture() as (fixture, stack), contextlib.ExitStack() as experiment:

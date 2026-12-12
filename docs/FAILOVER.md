@@ -205,10 +205,29 @@ confirm recovery. It stops on account change and permits recovery for a
 retired pin only during its exact still-active local takeover. The ledger
 stores a digest of the scope and verifies authority again before committing
 recovery. The process waits 60 seconds between reads, with a five-second
-cycle deadline. Run one feed for the intended project and account. This
-mode uses no daemon startup, thread attachment, or agent turns. Use
-reviewed approval for handback. An authenticated provider transition is
-still an open qualification. [Pinned Codex account protocol](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L330-L364)
+cycle deadline. Codex 0.177.3 can send `workspaceRoutingReady` when initial
+routing discovery completes. If it arrives during the account/quota/account
+bracket, the watcher discards that observation and repeats the whole
+bracket on the same socket within the original deadline. A third
+readiness notice on one connection stops the watcher. Login or workspace
+changes still reject the observation. [Pinned Codex account protocol](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L3343-L3366)
+
+Run one feed for the intended project and account. This mode uses no
+daemon startup, thread attachment, or agent turns. Use reviewed approval
+for handback.
+
+A private authenticated Codex 0.177.3 socket produced the readiness
+notice during a synthetic generation-2 local takeover. The reviewed
+watcher recorded one authenticated recovery linked to that exact
+private exhaustion. The local holder remained active until an explicit
+handback stage and claim advanced the original Codex holder to
+generation 3. The login file stayed unchanged. The run made zero model
+turns and wrote no production ledger rows. The watcher SHA-256 was
+`1e39767d8362c8589918509662587e732e935dfd4d768727264d2afd1d65fa61`.
+The receipt SHA-256 was
+`38c8cbc4baf554462f10f1483f7963b421055bca3b511f52aa77dae68e56e375`.
+Natural provider transitions and authenticated model continuation using
+this recovery route remain open.
 
 ### Watch for verified exhaustion
 

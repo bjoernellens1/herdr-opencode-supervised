@@ -19,6 +19,7 @@ import statistics
 import stat
 import subprocess as sp
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -2193,13 +2194,78 @@ def host_env():
                  check=True, capture_output=True, timeout=15).stdout
     return dict(item.split("=",1) for item in out.decode().split("\0") if "=" in item)
 
-def select_npu_model(tag):
+def npu_selection_bytes(tag):
     if tag not in NPU_PROFILES.values():
         raise ValueError(f"Unknown NPU model {tag!r}")
+    return f"FLM_MODEL={tag}\n".encode()
+
+def select_npu_model(tag):
+    data = npu_selection_bytes(tag)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = STATE / "npu.env.tmp"
-    tmp.write_text(f"FLM_MODEL={tag}\n")
+    tmp.write_bytes(data)
     os.replace(tmp, STATE / "npu.env")
+
+def npu_selection_snapshot(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(descriptor, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise RuntimeError("Unexpected managed NPU selection file")
+        return stream.read(), stat.S_IMODE(st.st_mode), st.st_dev, st.st_ino, st.st_mtime_ns
+
+@contextlib.contextmanager
+def stage_npu_selection(path, data, mode):
+    descriptor, temporary = tempfile.mkstemp(prefix=".npu-overlap-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+        yield Path(temporary)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+class OverlapNpuSelection:
+    """Temporary NPU selection owned by a validation session with both reservations."""
+
+    def __init__(self, tag):
+        self.path = STATE / "npu.env"
+        self.data = npu_selection_bytes(tag)
+        self.saved = self.selected = None
+
+    def require_current(self, expected):
+        if npu_selection_snapshot(self.path) != expected:
+            raise RuntimeError("Managed NPU selection changed outside the overlap validation")
+
+    def capture(self):
+        self.saved = npu_selection_snapshot(self.path)
+
+    def select(self):
+        if self.selected is not None:
+            self.require_current(self.selected)
+            return
+        with stage_npu_selection(self.path, self.data, 0o600) as temporary:
+            selected = npu_selection_snapshot(temporary)
+            self.require_current(self.saved)
+            # Record ownership before rename so an interrupt during publication can still roll it back.
+            self.selected = selected
+            os.replace(temporary, self.path)
+
+    def restore(self):
+        if self.selected is None or npu_selection_snapshot(self.path) == self.saved:
+            return
+        if self.saved is None:
+            self.require_current(self.selected)
+            self.path.unlink()
+            return
+        data, mode, *_ = self.saved
+        with stage_npu_selection(self.path, data, mode) as temporary:
+            self.require_current(self.selected)
+            os.replace(temporary, self.path)
 
 def model_roots(env=None):
     env = host_env() if env is None else env
@@ -3170,10 +3236,10 @@ def validation_meta(args, th):
             "args": {k: v for k, v in vars(args).items() if k != "func"}}
 
 @contextlib.contextmanager
-def validation_session(*, cleanup=None):
+def validation_session(*, cleanup=None, npu_selection=None):
     """Admission + gpu + npu leases (like hos experiment) with both managed servers stopped; every server
-    started through start() is stopped again on exit, then the leases are dropped. Record final stop results
-    in cleanup when the caller provides it."""
+    started through start() is stopped again on exit. Restore the NPU selection after verified shutdown,
+    then release the leases. Record cleanup results when the caller provides a report."""
     started = []
     with contextlib.ExitStack() as stack:
         reservation_fds = acquire(stack, [experiment_lock("gpu"), experiment_lock("npu")], wait=True)
@@ -3183,6 +3249,8 @@ def validation_session(*, cleanup=None):
             for backend in PORTS:
                 wait_passthrough_drain(backend, experiment_drain_secs())
                 stop(backend)
+        if npu_selection is not None:
+            npu_selection.capture()
         def start(backend, model=None):
             if backend not in started:
                 started.append(backend)
@@ -3191,13 +3259,23 @@ def validation_session(*, cleanup=None):
         try:
             yield fds + reservation_fds, start
         finally:
+            npu_stopped = True  # Admission already verified shutdown if start("npu") was never called.
             for backend in reversed(started):
                 try:
                     stop(backend)
                 except BaseException as exc:
+                    if backend == "npu":
+                        npu_stopped = False
                     if cleanup is not None:
                         cleanup["errors"].append({"backend": backend, "error": repr(exc)})
                     print(f"CLEANUP FAILED for {backend}: {exc}", file=sys.stderr)
+            if npu_selection is not None and npu_stopped:
+                try:
+                    npu_selection.restore()
+                except BaseException as exc:
+                    if cleanup is not None:
+                        cleanup["errors"].append({"backend": "npu", "error": f"Selection rollback: {exc!r}"})
+                    print(f"CLEANUP FAILED for NPU selection: {exc}", file=sys.stderr)
             if cleanup is not None:
                 cleanup["verified"] = not cleanup["errors"]
 
@@ -3443,7 +3521,8 @@ def validate_worker_overlap(args):
         if physical:
             require_idle_overlap_npu(OVERLAP_NPU)  # Check before requesting a drain of any managed service.
             progress = OverlapDeviceProgress()
-        with validation_session(cleanup=cleanup) as (_, start):
+        npu_selection = OverlapNpuSelection(npu_model)
+        with validation_session(cleanup=cleanup, npu_selection=npu_selection) as (_, start):
             if physical:
                 progress.require_idle()
             need = footprint_gib("gpu", env) + footprint_gib(args.npu_profile, env)
@@ -3451,8 +3530,6 @@ def validate_worker_overlap(args):
                 raise RuntimeError(f"Memory admission refused: MemAvailable {mem_available_gib():.1f} GiB - both "
                                    f"footprints {need:.1f} GiB < floor {th['floor']:.1f} GiB")
             require_local_gpu_model()
-            if not physical:
-                select_npu_model(npu_model)
             sampler.start()
             for i in range(args.pairs):
                 start("gpu", gpu_model)
@@ -3463,7 +3540,7 @@ def validate_worker_overlap(args):
                 if physical:
                     gpu_control_busy = progress.confirm_gpu_control(gpu_control)
                     progress.require_idle()
-                    select_npu_model(npu_model)
+                npu_selection.select()
                 start("npu", npu_model)
                 if physical:
                     progress.sample(progress.ownership())  # Refuse foreign observable contexts before warmup.

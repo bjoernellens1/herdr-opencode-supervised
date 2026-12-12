@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import threading
@@ -311,18 +312,32 @@ class Validation(Base):
     def test_worker_overlap_pass_and_cleanup(self):
         args = argparse.Namespace(pairs=2, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,
                                   load_seconds=0.05, max_tps_drop=15.0, what="worker-overlap")
+        selection = hos.STATE / "npu.env"
+        selection.parent.mkdir()
+        original = b"# existing selection\r\nFLM_MODEL=qwen4:35b-a3b\r\n"
+        selection.write_bytes(original)
+        selection.chmod(0o640)
         pair = threading.Barrier(2)
         reservations = []
+        names = ("gpu", "npu", hos.experiment_lock("gpu"), hos.experiment_lock("npu"))
 
         def request(backend, model, prompt):
             if prompt.startswith("[0]") and self.events[-1] == "ctl-start-hos-npu.service":
-                names = ("gpu", "npu", hos.experiment_lock("gpu"), hos.experiment_lock("npu"))
                 reservations.append(tuple(hos.lease_status(name) for name in names))
                 pair.wait(timeout=1)
             return 100, 5.0
 
-        with patch.object(hos, "require_local_gpu_model"), patch.object(hos, "chat_request", side_effect=request), \
-             patch("sys.stdout", new_callable=io.StringIO) as out:
+        restore = hos.OverlapNpuSelection.restore
+
+        def verify_restore(owner):
+            self.assertEqual(self.events[-2:], ["stop-npu", "stop-gpu"])
+            self.assertEqual(tuple(hos.lease_status(name) for name in names), ("held",) * 4)
+            self.assertEqual(selection.read_bytes(), hos.npu_selection_bytes(hos.NPU_PROFILES["light"]))
+            restore(owner)
+
+        with (patch.object(hos, "require_local_gpu_model"), patch.object(hos, "chat_request", side_effect=request),
+              patch.object(hos.OverlapNpuSelection, "restore", verify_restore),
+              patch("sys.stdout", new_callable=io.StringIO) as out):
             self.assertEqual(hos.validate(args), 0)
         self.assertNotIn("touch ", out.getvalue())
         report = json.loads(next((self.root / "w").glob("*.json")).read_text())
@@ -331,8 +346,10 @@ class Validation(Base):
         self.assertEqual(len(report["rounds"]), 2)
         self.assertTrue(all(r["request_overlap_s"] > 0 for r in report["rounds"]))
         self.assertEqual(reservations, [("held",) * 4] * 4)
-        for name in ("gpu", "npu", hos.experiment_lock("gpu"), hos.experiment_lock("npu")):
+        for name in names:
             self.assertEqual(hos.lease_status(name), "free")
+        self.assertEqual(selection.read_bytes(), original)
+        self.assertEqual(stat.S_IMODE(selection.stat().st_mode), 0o640)
         self.assertEqual(self.events[-2:], ["stop-npu", "stop-gpu"])
         self.assertIn("ctl-start-hos-gpu.service", self.events)
 
@@ -352,7 +369,8 @@ class Validation(Base):
         args = argparse.Namespace(pairs=1, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,
                                   load_seconds=0.05, max_tps_drop=15.0, what="worker-overlap", device_progress=True)
         with (patch.object(hos, "require_idle_overlap_npu"), patch.object(hos, "require_local_gpu_model"),
-              patch.object(hos, "select_npu_model") as select, patch.object(hos, "OverlapDeviceProgress") as collector,
+              patch.object(hos.OverlapNpuSelection, "select") as select,
+              patch.object(hos, "OverlapDeviceProgress") as collector,
               patch("sys.stdout", new_callable=io.StringIO)):
             collector.return_value.confirm_gpu_control.side_effect = RuntimeError("no advancing busy-time counters")
             with self.assertRaisesRegex(RuntimeError, "no advancing busy-time counters"):
@@ -388,6 +406,7 @@ class Validation(Base):
         self.assertEqual(report["rounds"][0]["device_progress"],
                          {"qualified": False, "reason": "no_device_delta", "gpu_only_busy_ns": 800})
         self.assertEqual(report["cleanup"], {"verified": True, "errors": []})
+        self.assertFalse((hos.STATE / "npu.env").exists())
         self.assertFalse(report["within_reference"])
         for name in ("gpu", "npu", hos.experiment_lock("gpu"), hos.experiment_lock("npu")):
             self.assertEqual(hos.lease_status(name), "free")
@@ -417,6 +436,8 @@ class Validation(Base):
         ]})
         self.assertIn("could not read NPU state", next((self.root / "w").glob("*.md")).read_text())
         self.assertEqual(self.events[-2:], ["stop-npu", "stop-gpu"])
+        self.assertEqual((hos.STATE / "npu.env").read_bytes(),
+                         hos.npu_selection_bytes(hos.NPU_PROFILES["light"]))
         self.assertEqual(hos.lease_status("gpu"), "free")
         self.assertEqual(hos.lease_status("npu"), "free")
 
@@ -446,6 +467,76 @@ class Validation(Base):
         self.assertEqual(report["cleanup"]["errors"][0]["backend"], "npu")
         self.assertEqual(self.events[-2:], ["stop-npu", "stop-gpu"])
         self.assertEqual(hos.lease_status("gpu"), "free")
+
+    def test_worker_overlap_rolls_back_after_start_failure(self):
+        args = argparse.Namespace(pairs=1, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,
+                                  load_seconds=0.05, max_tps_drop=15.0, what="worker-overlap")
+        failure = RuntimeError("NPU startup failed")
+
+        def ready(backend, model):
+            if backend == "npu":
+                raise failure
+
+        with (patch.object(hos, "require_local_gpu_model"), patch.object(hos, "ready", side_effect=ready),
+              patch("sys.stdout", new_callable=io.StringIO)):
+            with self.assertRaises(RuntimeError) as raised:
+                hos.validate(args)
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(self.events[-2:], ["stop-npu", "stop-gpu"])
+        self.assertFalse((hos.STATE / "npu.env").exists())
+        report = json.loads(next((self.root / "w").glob("*.json")).read_text())
+        self.assertEqual(report["cleanup"], {"verified": True, "errors": []})
+
+    def test_worker_overlap_rolls_back_when_selector_publication_is_interrupted(self):
+        args = argparse.Namespace(pairs=1, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,
+                                  load_seconds=0.05, max_tps_drop=15.0, what="worker-overlap")
+        selection = hos.STATE / "npu.env"
+        selection.parent.mkdir()
+        original = b"FLM_MODEL=qwen4:35b-a3b\n"
+        selection.write_bytes(original)
+        failure = KeyboardInterrupt()
+        replace = os.replace
+
+        def publish(source, target):
+            replace(source, target)
+            if target == selection and target.read_bytes() != original:
+                raise failure
+
+        with (patch.object(hos, "require_local_gpu_model"), patch.object(hos.os, "replace", side_effect=publish),
+              patch("sys.stdout", new_callable=io.StringIO)):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                hos.validate(args)
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(selection.read_bytes(), original)
+        self.assertNotIn("ctl-start-hos-npu.service", self.events)
+        self.assertEqual(list(hos.STATE.glob(".npu-overlap-*")), [])
+
+    def test_worker_overlap_preserves_external_selector_and_primary_error(self):
+        args = argparse.Namespace(pairs=1, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,
+                                  load_seconds=0.05, max_tps_drop=15.0, what="worker-overlap")
+        selection = hos.STATE / "npu.env"
+        failure = KeyboardInterrupt()
+        external = []
+
+        def ready(backend, model):
+            if backend == "npu":
+                # Even an identical replacement belongs to its writer, not to this validation.
+                replacement = hos.STATE / "external"
+                replacement.write_bytes(selection.read_bytes())
+                replacement.chmod(0o600)
+                replacement.replace(selection)
+                external.append(selection.stat().st_ino)
+                raise failure
+
+        with (patch.object(hos, "require_local_gpu_model"), patch.object(hos, "ready", side_effect=ready),
+              patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO)):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                hos.validate(args)
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(selection.stat().st_ino, external[0])
+        report = json.loads(next((self.root / "w").glob("*.json")).read_text())
+        self.assertFalse(report["cleanup"]["verified"])
+        self.assertIn("changed outside", report["cleanup"]["errors"][0]["error"])
 
 
 class PhysicalOwnership(Base):

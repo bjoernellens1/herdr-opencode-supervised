@@ -32,6 +32,7 @@ PARENT = runpy.run_path(str(SCRIPTS / "hos-managed-acp-parent.py"))
 ManagedActions = PARENT["ManagedActions"]
 require_separate_workspace = PARENT["require_separate_workspace"]
 operator_environment = PARENT["operator_environment"]
+supervisor_authority_paths = PARENT["supervisor_authority_paths"]
 HEX_ID, IDENTITY, WORKER = (PARENT[name] for name in ("HEX_ID", "IDENTITY", "WORKER"))
 MAX_REQUEST = 160 * 1024
 MAX_BROKER_LINE = 256 * 1024
@@ -341,9 +342,9 @@ def serve(args):
             "managed chat must run within the verified native terminal")
     sandbox = SCRIPTS / "hos-managed-chat-sandbox"
     require(sandbox.is_file() and os.access(sandbox, os.X_OK), "the trusted managed chat sandbox is unavailable")
-    supervisor_state = os.environ.get("HOS_SUPERVISOR_STATE_DIR") or Path.home() / ".local/state/hos/supervisor"
     native_socket = os.environ.get("HC_SOCKET", "")
-    require_separate_workspace(args.worktree, sys.executable, args.hc, native_socket, args.runtime_dir, supervisor_state,
+    require_separate_workspace(args.worktree, sys.executable, args.hc, native_socket, args.runtime_dir,
+                               *supervisor_authority_paths(os.environ),
                                os.environ["HOS_MANAGED_CHAT_OPENCODE"], SCRIPTS,
                                *(SCRIPTS / name for name in ("hos-managed-chat", "hos-managed-chat-sandbox",
                                   "hos-managed-acp", "hos-managed-acp-parent.py", "hos-supervisor")))

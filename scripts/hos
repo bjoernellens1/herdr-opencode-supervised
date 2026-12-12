@@ -1643,9 +1643,9 @@ def managed_chat_launch(root, backend, model, role, cli, overlay):
     if library.resolve().is_relative_to(root):
         raise RuntimeError("Managed Agent Chat runtime cannot be inside the worktree")
     rules = runpy.run_path(str(library))
-    supervisor_state = os.environ.get("HOS_SUPERVISOR_STATE_DIR") or HOME / ".local/state/hos/supervisor"
-    rules["require_separate_workspace"](root, sys.executable, supervisor_state, service, here / "hos-supervisor",
-                                        here / "hos-managed-chat-sandbox", here / "hos-managed-acp")
+    rules["require_separate_workspace"](root, sys.executable, service, here / "hos-supervisor",
+                                        here / "hos-managed-chat-sandbox", here / "hos-managed-acp",
+                                        *rules["supervisor_authority_paths"](os.environ))
     trusted_env = rules["operator_environment"](os.environ)
 
     def trusted_git(*args):

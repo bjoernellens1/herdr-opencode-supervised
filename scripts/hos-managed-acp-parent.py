@@ -33,6 +33,11 @@ def operator_environment(environ):
     return {**{key: environ[key] for key in keys if key in environ}, "PATH": "/usr/bin:/bin"}
 
 
+def supervisor_authority_paths(environ):
+    state = Path(environ.get("HOS_SUPERVISOR_STATE_DIR") or Path.home() / ".local/state/hos/supervisor")
+    return (state, *(state / f"supervisor.db{suffix}" for suffix in ("", "-journal", "-wal", "-shm")))
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 

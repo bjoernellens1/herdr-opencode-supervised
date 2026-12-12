@@ -106,6 +106,14 @@ class Agent(unittest.TestCase):
             with patch.dict(os.environ, {"HOS_SUPERVISOR_STATE_DIR": str(project / "ledger")}):
                 with self.assertRaisesRegex(ValueError, "operator state and worktree must be separate"):
                     hos.managed_chat_launch(project, "gpu", "hos-gpu/worker", "implementer", "/opencode", {})
+            with tempfile.TemporaryDirectory() as external:
+                # The ledger directory alone is insufficient if SQLite files resolve inside the checkout.
+                inside = project / "harmless-fixture"
+                inside.touch()
+                (Path(external) / "supervisor.db").symlink_to(inside)
+                with patch.dict(os.environ, {"HOS_SUPERVISOR_STATE_DIR": external}):
+                    with self.assertRaisesRegex(ValueError, "operator state and worktree must be separate"):
+                        hos.managed_chat_launch(project, "gpu", "hos-gpu/worker", "implementer", "/opencode", {})
             child.assert_not_called()
 
     def test_cloud_keys_removed(self):

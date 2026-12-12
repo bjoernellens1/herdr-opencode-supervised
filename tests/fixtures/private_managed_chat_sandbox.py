@@ -181,7 +181,11 @@ helper.wait()
             broker.wait(timeout=3)
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
-            if not helper.exists() or helper.read_text().split(") ", 1)[1][0] == "Z":
+            try:
+                status = helper.read_text()
+            except (FileNotFoundError, ProcessLookupError):
+                break
+            if status.rsplit(") ", 1)[1][0] == "Z":
                 break
             time.sleep(.025)
         else:

@@ -73,6 +73,7 @@ def probe():
         root.mkdir()
         env = fixture_env(root, provider.server_port)
         env.update(OPENCODE_CONFIG_CONTENT=json.dumps(config(provider.server_port)),
+                   HOS_MANAGED_CHAT_OPENCODE="/opencode",
                    HOS_SUPERVISOR_STATE_DIR=str(root / "supervisor"), HOS_SUPERVISOR_AUTO_FAILOVER="1")
         checkout = root / "checkout"
         checkout.mkdir()
@@ -135,7 +136,10 @@ exec /opencode "$@"
                     "transport moved to a different launch")
             return result
 
-        wait_for(endpoint.exists, "service socket unavailable")
+        try:
+            wait_for(endpoint.exists, "service socket unavailable")
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}: {ROOT.joinpath('terminal-service.log').read_text()[-500:]}") from error
         require(endpoint.stat().st_mode & 0o777 == 0o600 and endpoint.parent.stat().st_mode & 0o777 == 0o700,
                 "service endpoint or directory is not owner-only")
         launch = request("status", stdin=True)

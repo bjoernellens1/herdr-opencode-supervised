@@ -2,7 +2,7 @@ import json
 import math
 import unittest
 
-from scripts.hos_overlap_measure import measure_device_progress
+from scripts.hos_overlap_measure import measure_device_progress, measure_dispatch_progress
 
 
 GPU = ("0000:c4:00.0", 7, "compute")
@@ -107,6 +107,94 @@ class DeviceProgress(unittest.TestCase):
         samples.append(sample(1, 1.125, 140, 10))
         windows = self.measure(samples)["windows"]
         self.assertEqual([(w["started"], w["npu_completions"]) for w in windows], [(0.75, 1)])
+
+
+class DispatchProgress(unittest.TestCase):
+    def npu_read(self, started, ended, completions, errors=0):
+        return {"started": started, "ended": ended, "npu": {NPU: (completions, errors)}}
+
+    def measure(self, samples, dispatches, **kwargs):
+        return measure_dispatch_progress(samples, dispatches, [(0, 3)], [(0, 3)], **kwargs)
+
+    def test_selects_an_attributed_dispatch_within_the_xdna_bracket(self):
+        samples = [self.npu_read(1, 1.125, 8, 2), self.npu_read(1.5, 1.75, 10, 2)]
+        result = self.measure(samples, iter([
+            (1_500_000_000, 1_750_000_001),
+            (1_250_000_000, 1_750_000_000),
+            (900_000_000, 1_150_000_000),
+            (1_000_000_000, 1_125_000_000),
+        ]))
+        self.assertEqual(result, {"qualified": True, "reason": None, "windows": [{
+            "started": 1, "ended": 1.75, "duration_s": 0.75,
+            "gpu_dispatch": {"started_ns": 1_250_000_000, "ended_ns": 1_750_000_000},
+            "npu_completions": 2, "npu_error_counters_checked": 1,
+            "npu_progress": [{"pid": NPU[0], "context_id": NPU[1], "completions": 2}],
+        }]})
+        self.assertEqual(json.loads(json.dumps(result, allow_nan=False)), result)
+
+    def test_both_dispatch_bounds_are_inward_rounded(self):
+        samples = [self.npu_read(0.1, 0.125, 8), self.npu_read(0.25, 0.3, 10)]
+        self.assertTrue(self.measure(samples, [(100_000_001, 299_999_999)])["qualified"])
+        for dispatch in ((100_000_000, 299_999_999), (100_000_001, 300_000_000)):
+            with self.subTest(dispatch=dispatch):
+                self.assertFalse(self.measure(samples, [dispatch])["qualified"])
+
+    def test_dispatch_witnesses_advance_with_the_capture_sequence(self):
+        samples = [self.npu_read(i / 2, i / 2 + 0.125, 8 + i) for i in range(4)]
+        result = self.measure(samples, [(1_200_000_000, 1_300_000_000), (200_000_000, 300_000_000)])
+        self.assertEqual([row["started"] for row in result["windows"]], [0, 1])
+
+    def test_a_dispatch_and_request_must_both_fit_the_entire_evidence_window(self):
+        samples = [self.npu_read(0, 0.125, 8), self.npu_read(0.75, 0.875, 10)]
+        self.assertFalse(self.measure(samples, [(50_000_000, 90_000_000)], max_interval_s=0.75)["qualified"])
+        dispatches = [(400_000_000, 450_000_000)]
+        for short_spans in ([(0.125, 0.9)], [(0, 0.75)], [(0, 0.5), (0.25, 1)], []):
+            with self.subTest(short_spans=short_spans):
+                self.assertFalse(measure_dispatch_progress(samples, dispatches, short_spans,
+                                                           [(0, 1)])["qualified"])
+                self.assertFalse(measure_dispatch_progress(samples, dispatches, [(0, 1)],
+                                                           short_spans)["qualified"])
+
+    def test_invalid_dispatch_intervals_fail_closed_even_with_a_valid_witness(self):
+        samples = [self.npu_read(0, 0.125, 8), self.npu_read(0.5, 0.625, 10)]
+        for invalid in (None, (0,), (0, 0), (42, 41), (-1, 1), (False, 1), (0, 1.25)):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(self.measure(samples, [(10, 20), invalid])["qualified"])
+        self.assertFalse(self.measure(samples, None)["qualified"])
+        self.assertFalse(self.measure(samples, {(10, 20): True})["qualified"])
+
+    def test_invalid_request_bounds_fail_closed_even_with_a_valid_span(self):
+        samples = [self.npu_read(0, 0.125, 8), self.npu_read(0.5, 0.625, 10)]
+        for invalid in (None, (0,), (0, 0), (1, 0), (0, math.inf), (-1, 1)):
+            with self.subTest(invalid=invalid):
+                result = measure_dispatch_progress(samples, [(10, 20)], [(0, 1), invalid], [(0, 1)])
+                self.assertFalse(result["qualified"])
+
+    def test_context_and_error_changes_disqualify(self):
+        dispatches = [(100_000_000, 200_000_000)]
+        for first, last in ((0, 1), (2, 1), (None, 0), (0, None)):
+            with self.subTest(first=first, last=last):
+                samples = [self.npu_read(0, 0.125, 8, first), self.npu_read(0.25, 0.375, 10, last)]
+                self.assertFalse(self.measure(samples, dispatches)["qualified"])
+        samples = [self.npu_read(0, 0.125, 8, None), self.npu_read(0.25, 0.375, 10, None)]
+        self.assertEqual(self.measure(samples, dispatches)["windows"][0]["npu_error_counters_checked"], 0)
+        samples[1]["npu"][OTHER_NPU] = 4, None
+        self.assertFalse(self.measure(samples, dispatches)["qualified"])
+
+    def test_invalid_or_reordered_reads_break_adjacency(self):
+        earlier, later = self.npu_read(0, 0.125, 8), self.npu_read(0.5, 0.625, 10)
+        dispatches = [(100_000_000, 200_000_000)]
+        for middle in (None, self.npu_read(math.nan, 0.375, 9), self.npu_read(0.375, 0.25, 9),
+                       self.npu_read(0.25, 0.375, -1), self.npu_read(0, 0.25, 9),
+                       self.npu_read(0.125, 0.75, 8)):
+            with self.subTest(middle=middle):
+                self.assertFalse(self.measure([earlier, middle, later], dispatches)["qualified"])
+
+    def test_npu_reset_cannot_supply_a_later_baseline_below_the_high_water(self):
+        samples = [self.npu_read(i / 4, i / 4 + 0.125, count)
+                   for i, count in enumerate([8, 2, 7, 9, 10])]
+        result = self.measure(samples, [(600_000_000, 700_000_000), (900_000_000, 975_000_000)])
+        self.assertEqual([(row["started"], row["npu_completions"]) for row in result["windows"]], [(0.75, 1)])
 
 
 if __name__ == "__main__":

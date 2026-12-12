@@ -10,10 +10,12 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
+import struct
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from test_supervisor import SupBase
 
@@ -142,9 +144,10 @@ class NativeActivation(SupBase):
             self.assertEqual(launcher.main(["--project", self.project, *argv, "--wait", str(wait)]), status, err.getvalue())
         return err.getvalue() if status else json.loads(out.getvalue())
 
-    def start(self, *, status=0):
+    def start(self, *, status=0, linux_scope=False):
         return self.command("launch", "--source", "codex", "--cloud-holder", "codex:main", "--generation", "1",
-                            "--local-holder", "local-supervisor", "--worktree", str(self.root), status=status)
+                            "--local-holder", "local-supervisor", "--worktree", str(self.root),
+                            *(("--linux-scope",) if linux_scope else ()), status=status)
 
     def watch(self, *, status=0, timeout=6, wait=0, after_sleep=None, intercept=None):
         controller = launcher.controller
@@ -408,6 +411,168 @@ class NativeActivation(SupBase):
         self.assertEqual(exc.exception.code, 2)
         self.assertEqual(self.calls, [])
         self.assertEqual(self.call("owner")["generation"], 1)
+
+    def private_scope(self):
+        boot = "12345678-9999-4444-aaaa-123456789012"
+        fake_root = self.root / "cgroup2"
+        fake_root.mkdir()
+        groups = {}
+
+        def systemd(unit):
+            if self.candidate is None:
+                return {"LoadState": "not-found"}
+            return {"Id": unit, "LoadState": "loaded", "ActiveState": "active", "Transient": "yes",
+                    "Delegate": "no", "KillMode": "control-group", "ControlGroup": f"/private.slice/{unit}",
+                    "InvocationID": "b" * 32}
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.multiple(launcher, CGROUP_ROOT=fake_root, scope_host=lambda: None,
+                                          scope_properties=systemd, current_boot=lambda: boot,
+                                          scope_process=lambda pid: groups[pid]))
+        stack.enter_context(patch.object(launcher.shutil, "which", return_value="/usr/bin/true"))
+        self.addCleanup(stack.close)
+        return fake_root, groups
+
+    def fill_private_scope(self, attempt, fake_root, groups):
+        path = self.intent_path(attempt)
+        intent = launcher.scoped_json(path)
+        unit = intent["scope"]["unit"]
+        self.assertEqual(unit, f"hos-activation-{attempt['id']}.scope")
+        self.assertIn("--property=Delegate=no", intent["argv"])
+        self.assertEqual(intent["argv"], self.candidate["argv"])
+        group = f"/private.slice/{unit}"
+        directory = fake_root / group.lstrip("/")
+        directory.mkdir(parents=True)
+        listing = directory / "cgroup.procs"
+        groups[self.candidate["pid"]] = ("10", group)
+        listing.write_text(f"{self.candidate['pid']}\n")
+        return path.resolve(), intent, listing
+
+    def test_scope_readiness_requires_unchanged_witness_and_open_code_membership(self):
+        fake_root, groups = self.private_scope()
+        attempt = self.start(linux_scope=True)
+        self.assertEqual(attempt["state"], "needs_reconciliation")
+        path, intent, listing = self.fill_private_scope(attempt, fake_root, groups)
+        witness = launcher.scope_identity(intent, self.candidate)
+        proof = launcher.scope_witness_path(path)
+        launcher.save_scope_witness(proof, witness)
+        group = witness["cgroup"]
+        child = json.loads(self.record.read_text())["pid"]
+        listing.write_text(f"{self.candidate['pid']}\n{child}\n")
+        reconcile = ("reconcile", "--attempt", attempt["id"])
+        groups[child] = ("7", "/unrelated.scope")
+        self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+        groups[child] = ("7", group)
+        for change in ({"invocation": "c" * 32}, {"core": "replacement-core"}, {"start": "11"},
+                       {"cgroup_inode": witness["cgroup_inode"] + 1}, {"version": True}):
+            with self.subTest(change=change):
+                proof.write_text(json.dumps({**witness, **change}))
+                self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+        proof.write_text(json.dumps(witness))
+        launcher.save_intent(path, {key: value for key, value in intent.items() if key != "scope"})
+        self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+        launcher.save_intent(path, intent)
+        self.assertEqual(self.command(*reconcile)["state"], "active")
+        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+
+    def test_scope_enrollment_publishes_one_exact_proof_before_agent_exec(self):
+        fake_root, groups = self.private_scope()
+        with patch.object(launcher, "reconcile", side_effect=lambda _hos, attempt, _intent, _wait: attempt):
+            attempt = self.start(linux_scope=True)
+        path, intent, _ = self.fill_private_scope(attempt, fake_root, groups)
+        argv = launcher.scoped_argv(intent, path)
+        proof = launcher.scope_witness_path(path)
+        native_hc = self.root / "herdr.sock"
+        with socket.socket(socket.AF_UNIX) as listening:
+            listening.bind(str(native_hc))
+            env = dict(self.env, HC_TERMINAL_ID=self.candidate["address"], HC_TERMINAL_SOCKET=str(native_hc))
+            with patch.dict(os.environ, env, clear=True), patch.object(Path, "cwd", return_value=self.root), \
+                    patch.object(launcher, "hc", self.native), patch.object(os, "execv") as execute:
+                def inspect_witness(executable, command):
+                    self.assertEqual((executable, command), (argv[0], argv))
+                    self.assertEqual(launcher.scoped_json(proof), launcher.scope_identity(intent, self.candidate))
+                    self.assertEqual(os.environ[launcher.SCOPE_PIN], attempt["id"])
+                    policy = self.call("policy")
+                    self.assertEqual(launcher.launch_argv(attempt, str(self.root), policy, None), intent["argv"])
+
+                execute.side_effect = inspect_witness
+                native_pid = self.candidate["pid"]
+                self.candidate["pid"] = native_pid + 1
+                with self.assertRaisesRegex(RuntimeError, "exact terminal process"):
+                    launcher.enroll_scope(path, argv)
+                self.assertFalse(proof.exists())
+                execute.assert_not_called()
+                self.candidate["pid"] = native_pid
+                launcher.enroll_scope(path, argv)
+                witness = proof.read_bytes()
+                with self.assertRaises(FileExistsError):
+                    launcher.enroll_scope(path, argv)
+                self.assertEqual(proof.read_bytes(), witness)
+                execute.assert_called_once()
+
+    def test_scoped_normal_terminal_exit_does_not_prove_candidate_absence(self):
+        self.private_scope()
+        attempt = self.start(linux_scope=True)
+        self.finish("exited")
+        again = self.command("reconcile", "--attempt", attempt["id"])
+        self.assertEqual((again["state"], again["terminal"]), ("needs_reconciliation", "t9"))
+        owner = self.call("owner")
+        self.assertEqual((owner["generation"], owner["state"]), (2, "activation_pending"))
+
+    def test_scope_bus_requires_local_peer_uid_and_exact_pid_namespace_view(self):
+        pid, uid = os.getpid(), os.getuid()
+        peer = 50
+        for candidate, owner, caller_ids, peer_ids, allowed in (
+                (peer, uid, (pid,), (peer,), True),
+                (0, uid, (pid,), (peer,), False),
+                (peer, uid + 1, (pid,), (peer,), False),
+                (peer, uid, (pid + 1, pid), (peer,), False),
+                (peer, uid, (pid,), (peer, 1), False),
+                (peer, uid, (pid,), (peer + 1,), False)):
+            with self.subTest(candidate=candidate, owner=owner, caller_ids=caller_ids, peer_ids=peer_ids):
+                connection = MagicMock()
+                connection.__enter__.return_value = connection
+                connection.getsockopt.return_value = struct.pack("3i", candidate, owner, 0)
+                with patch.object(launcher.socket, "socket", return_value=connection), \
+                        patch.object(launcher, "scope_namespace_pids", side_effect={"self": caller_ids, peer: peer_ids}.__getitem__):
+                    if allowed:
+                        launcher.same_scope_bus_namespace()
+                        connection.connect.assert_called_once_with(str(launcher.scope_bus_path()))
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "different PID namespace"):
+                            launcher.same_scope_bus_namespace()
+
+    def test_scope_start_checks_native_process_namespace_before_systemd_exec(self):
+        fake_root, groups = self.private_scope()
+        with patch.object(launcher, "reconcile", side_effect=lambda _hos, attempt, _intent, _wait: attempt):
+            attempt = self.start(linux_scope=True)
+        path, intent, _ = self.fill_private_scope(attempt, fake_root, groups)
+        command = intent["argv"][len(launcher.scope_start_prefix(path)):]
+        native_hc = self.root / "herdr.sock"
+        with socket.socket(socket.AF_UNIX) as listening:
+            listening.bind(str(native_hc))
+            env = dict(self.env, HC_TERMINAL_ID=self.candidate["address"], HC_TERMINAL_SOCKET=str(native_hc))
+            with patch.dict(os.environ, env, clear=True), patch.object(Path, "cwd", return_value=self.root), \
+                    patch.object(launcher, "hc", self.native), patch.object(os, "execve") as execute:
+                with patch.object(launcher, "same_scope_bus_namespace", side_effect=RuntimeError("different PID namespace")):
+                    with self.assertRaisesRegex(RuntimeError, "different PID namespace"):
+                        launcher.start_scope(path, command)
+                execute.assert_not_called()
+                with patch.object(launcher, "same_scope_bus_namespace"), \
+                        patch.object(launcher, "scope_properties", return_value={"LoadState": "not-found"}):
+                    launcher.start_scope(path, command)
+                executed, raw, context = execute.call_args.args
+                self.assertEqual((executed, raw), (launcher.SCOPE_RUN, command))
+                self.assertIn("--property=Delegate=no", raw)
+                self.assertEqual(context["DBUS_SESSION_BUS_ADDRESS"], f"unix:path={launcher.scope_bus_path()}")
+                self.assertFalse(launcher.scope_witness_path(path).exists())
+
+    def test_scope_preflight_refusal_leaves_cloud_authority_unchanged(self):
+        with patch.object(launcher, "scope_host", side_effect=RuntimeError("no unified scope")):
+            self.assertIn("no unified scope", self.start(status=1, linux_scope=True))
+        self.assertIsNone(self.call("activation-status"))
+        self.assertEqual(self.call("owner")["generation"], 1)
+        self.assertEqual(self.calls, [])
 
     def test_explicit_local_first_reaches_native_launch_with_pin(self):
         self.env.update(HOS_SUPERVISOR_POLICY="local-first", HOS_SUPERVISOR_AUTO_FAILOVER="0")

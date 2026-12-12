@@ -50,3 +50,12 @@ read-only check.
 ```bash
 python3 -B docs/bench/pi-vision-forwarding.py --check-unloaded
 ```
+
+On 2026-12-12, Pi 1.10.0 completed this fixture on the physical Q8/MTP
+Gufo profile at 256K and one slot with the pinned BF16 projector. Both
+native requests finished cleanly in the same Pi session. The mixed-image
+turn scored 3/3 in 6.123 seconds, and text-only recall scored 2/2 in 1.966
+seconds. Minimum available host memory was 56.68 GiB against a 16 GiB
+floor. The owned invocation shut down and both HOS experiment leases
+released. The host service and configuration identities matched the
+starting state. This qualifies the bounded native Pi vision fixture.

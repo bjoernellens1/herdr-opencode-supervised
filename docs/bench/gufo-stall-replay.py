@@ -151,8 +151,8 @@ def startup_invocation(previous, envfile):
             invocation = epoch
             pid = int(current.get("MainPID", "0"))
             if pid > 0 and current.get("ActiveState") in {"active", "activating"}:
-                # MainPID exists before exec inherits the staged service environment.
-                with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                # MainPID can be present before exec makes its environment readable.
+                with contextlib.suppress(FileNotFoundError, ProcessLookupError, PermissionError):
                     observed = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
                     if [value for value in observed if value.startswith(b"HOS_HOST_ENV=")] == [expected]:
                         remaining = deadline - time.monotonic()

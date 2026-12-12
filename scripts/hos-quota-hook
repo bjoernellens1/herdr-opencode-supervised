@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Translate trusted Claude hook or Codex app-server quota events into HOS signals."""
 
+import base64
 import hashlib
 import json
 import math
@@ -245,24 +246,153 @@ def handle_json(raw, handler):
         handler(payload)
 
 
+class CodexSocket:
+    """Plain WebSocket transport over the Codex proxy's bidirectional pipe."""
+
+    def __init__(self, process):
+        self.process = process
+        self.buffer = bytearray()
+        self.frame = None
+        self.message = bytearray()
+        self.message_type = None
+        self.oversized = False
+        self.closed = False
+
+    def connect(self, selector):
+        key = base64.b64encode(os.urandom(16))
+        accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+                                              usedforsecurity=False).digest())
+        self.write(b"GET /rpc HTTP/1.1\r\nHost: localhost\r\n"
+                   b"Connection: Upgrade\r\nUpgrade: websocket\r\n"
+                   b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + b"\r\n\r\n")
+        deadline = time.monotonic() + CONNECT_TIMEOUT
+        while b"\r\n\r\n" not in self.buffer:
+            delay = deadline - time.monotonic()
+            if delay <= 0 or not selector.select(delay):
+                raise TimeoutError
+            chunk = self.process.stdout.read1(8192)
+            if not chunk:
+                raise EOFError
+            self.buffer.extend(chunk)
+            if len(self.buffer) > 16384:
+                raise ValueError
+        raw, remaining = self.buffer.split(b"\r\n\r\n", 1)
+        self.buffer = remaining
+        status, *lines = bytes(raw).split(b"\r\n")
+        headers = {}
+        for line in lines:
+            name, colon, value = line.partition(b":")
+            name = name.lower()
+            if not colon or name in headers:
+                raise ValueError
+            headers[name] = value.strip()
+        if (status.split()[:2] != [b"HTTP/1.1", b"101"]
+                or headers.get(b"upgrade", b"").lower() != b"websocket"
+                or b"upgrade" not in [value.strip() for value in headers.get(b"connection", b"").lower().split(b",")]
+                or headers.get(b"sec-websocket-accept") != accept
+                or b"sec-websocket-extensions" in headers or b"sec-websocket-protocol" in headers):
+            raise ValueError
+
+    def write(self, payload):
+        self.process.stdin.write(payload)
+        self.process.stdin.flush()
+
+    def send_frame(self, opcode, payload):
+        size = len(payload)
+        mask = os.urandom(4)
+        if size < 126:
+            head = bytes((0x80 | opcode, 0x80 | size))
+        elif size <= 65535:
+            head = bytes((0x80 | opcode, 0x80 | 126)) + size.to_bytes(2, "big")
+        else:
+            head = bytes((0x80 | opcode, 0x80 | 127)) + size.to_bytes(8, "big")
+        self.write(head + mask + bytes(value ^ mask[index % 4] for index, value in enumerate(payload)))
+
+    def send(self, message):
+        self.send_frame(1, json.dumps(message).encode())
+
+    def feed(self, chunk):
+        self.buffer.extend(chunk)
+        while not self.closed:
+            if self.frame is None:
+                if len(self.buffer) < 2:
+                    return
+                first, second = self.buffer[:2]
+                fin, opcode, size = bool(first & 0x80), first & 0x0F, second & 0x7F
+                lengths = {126: 2, 127: 8}
+                extra = lengths.get(size, 0)
+                if (first & 0x70 or second & 0x80 or opcode not in (0, 1, 2, 8, 9, 10)
+                        or (opcode >= 8 and (not fin or extra))):
+                    raise ValueError
+                if len(self.buffer) < 2 + extra:
+                    return
+                if extra:
+                    size = int.from_bytes(self.buffer[2:2 + extra], "big")
+                    if size < (126 if extra == 2 else 65536) or size >= 2**63:
+                        raise ValueError
+                if opcode < 8:
+                    if (opcode == 0) != (self.message_type is not None):
+                        raise ValueError
+                    if opcode:
+                        self.message_type = opcode
+                    if size > MAX_INPUT - len(self.message):
+                        self.oversized = True
+                        self.message.clear()
+                del self.buffer[:2 + extra]
+                self.frame = (fin, opcode, size)
+            fin, opcode, size = self.frame
+            if opcode >= 8:
+                if len(self.buffer) < size:
+                    return
+                payload = bytes(self.buffer[:size])
+                del self.buffer[:size]
+                self.frame = None
+                if opcode == 8:
+                    if payload:
+                        code = int.from_bytes(payload[:2], "big")
+                        if len(payload) == 1 or not (code in (1000, 1001, 1002, 1003, 1007, 1008, 1009,
+                                                              1010, 1011, 1012, 1013, 1014)
+                                                     or 3000 <= code <= 4999):
+                            raise ValueError
+                        payload[2:].decode("utf-8")
+                    self.send_frame(8, payload)
+                    self.closed = True
+                elif opcode == 9:
+                    self.send_frame(10, payload)
+                continue
+            consumed = min(size, len(self.buffer))
+            if self.message_type == 1 and not self.oversized:
+                self.message.extend(self.buffer[:consumed])
+            del self.buffer[:consumed]
+            if consumed < size:
+                self.frame = (fin, opcode, size - consumed)
+                return
+            self.frame = None
+            if fin:
+                event = (json_object(self.message.decode("utf-8"))
+                         if self.message_type == 1 and not self.oversized else None)
+                self.message.clear()
+                self.message_type = None
+                self.oversized = False
+                if event is not None:
+                    yield event
+
+
 def watch_codex_connection(process, pin=None):
     """Read the account snapshot and updates from one already-running local app server."""
-    def send(message):
-        process.stdin.write(json.dumps(message).encode() + b"\n")
-        process.stdin.flush()
-
-    send({"id": 0, "method": "initialize",
-          "params": {"clientInfo": {"name": "hos_quota_hook", "version": "1"}}})
+    transport = CodexSocket(process)
+    send = transport.send
     pending = 0
     saw_update = False
-    deadline = time.monotonic() + CONNECT_TIMEOUT
     next_id = 2
     refresh = queued = last_hint = None
     attempted_episode, attempted_windows = None, []
-    buffer = bytearray()
-    discard = False
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
+        transport.connect(selector)
+        send({"id": 0, "method": "initialize",
+              "params": {"clientInfo": {"name": "hos_quota_hook", "version": "1"}}})
+        deadline = time.monotonic() + CONNECT_TIMEOUT
         while True:
             if pending is None and queued is not None:
                 episode, _, windows = queued
@@ -288,59 +418,51 @@ def watch_codex_connection(process, pin=None):
             if not chunk:
                 diagnostic("codex", "watch", "app-server connection closed")
                 return 1
-            for index, part in enumerate(chunk.split(b"\n")):
-                if index:
-                    event = None if discard else json_object(buffer)
-                    buffer.clear()
-                    discard = False
-                    if event is not None:
-                        if pending is not None and type(event.get("id")) is int and event["id"] == pending:
-                            failed = "method" in event or "error" in event or not isinstance(event.get("result"), dict)
-                            if pending >= 2:
-                                if failed:
-                                    diagnostic("codex", "watch", "quota refresh failed")
-                                elif refresh is not None:
-                                    handle_codex(event, refresh=refresh, pin=pin)
-                                pending = refresh = None
-                            elif failed:
-                                diagnostic("codex", "watch", "app-server request failed")
-                                return 1
-                            elif pending == 0:
-                                send({"method": "initialized"})
-                                send({"id": 1, "method": "account/rateLimits/read"})
-                                pending = 1
-                                deadline = time.monotonic() + CONNECT_TIMEOUT
-                            else:
-                                # An update delivered during the initial read may
-                                # be newer than that response's snapshot.
-                                if not saw_update:
-                                    handle_codex(event, pin=pin)
-                                pending = None
-                        elif pending != 0 and event.get("method") == "account/rateLimits/updated":
-                            if codex_snapshot(event) is not None:
-                                saw_update = True
-                                hint = handle_codex(event, rolling=True, pin=pin)
-                                same_episode = hint is not None and last_hint is not None and hint[0] == last_hint[0]
-                                stale = same_episode and not codex_windows_match(hint[2], last_hint[2], partial=True)
-                                if not stale:
-                                    if same_episode:
-                                        # Keep the reset and any known duration of a window omitted by a later hint.
-                                        windows = last_hint[2] | hint[2]
-                                        for key in last_hint[2].keys() & hint[2].keys():
-                                            if windows[key]["windowDurationMins"] is None:
-                                                windows[key] = dict(windows[key], windowDurationMins=last_hint[2][key]["windowDurationMins"])
-                                        hint = (*hint[:2], windows)
-                                    queued = hint
-                                    if hint is not None:
-                                        last_hint = hint
-                                    if hint != refresh:
-                                        refresh = None
-                if not discard:
-                    if len(buffer) + len(part) > MAX_INPUT:
-                        buffer.clear()
-                        discard = True
+            for event in transport.feed(chunk):
+                if pending is not None and type(event.get("id")) is int and event["id"] == pending:
+                    failed = "method" in event or "error" in event or not isinstance(event.get("result"), dict)
+                    if pending >= 2:
+                        if failed:
+                            diagnostic("codex", "watch", "quota refresh failed")
+                        elif refresh is not None:
+                            handle_codex(event, refresh=refresh, pin=pin)
+                        pending = refresh = None
+                    elif failed:
+                        diagnostic("codex", "watch", "app-server request failed")
+                        return 1
+                    elif pending == 0:
+                        send({"method": "initialized"})
+                        send({"id": 1, "method": "account/rateLimits/read"})
+                        pending = 1
+                        deadline = time.monotonic() + CONNECT_TIMEOUT
                     else:
-                        buffer.extend(part)
+                        # An update delivered during the initial read may
+                        # be newer than that response's snapshot.
+                        if not saw_update:
+                            handle_codex(event, pin=pin)
+                        pending = None
+                elif pending != 0 and event.get("method") == "account/rateLimits/updated":
+                    if codex_snapshot(event) is not None:
+                        saw_update = True
+                        hint = handle_codex(event, rolling=True, pin=pin)
+                        same_episode = hint is not None and last_hint is not None and hint[0] == last_hint[0]
+                        stale = same_episode and not codex_windows_match(hint[2], last_hint[2], partial=True)
+                        if not stale:
+                            if same_episode:
+                                # Keep the reset and any known duration of a window omitted by a later hint.
+                                windows = last_hint[2] | hint[2]
+                                for key in last_hint[2].keys() & hint[2].keys():
+                                    if windows[key]["windowDurationMins"] is None:
+                                        windows[key] = dict(windows[key], windowDurationMins=last_hint[2][key]["windowDurationMins"])
+                                hint = (*hint[:2], windows)
+                            queued = hint
+                            if hint is not None:
+                                last_hint = hint
+                            if hint != refresh:
+                                refresh = None
+            if transport.closed:
+                diagnostic("codex", "watch", "app-server connection closed")
+                return 1
 
 
 def owner_pin(source, holder, generation):
@@ -383,6 +505,15 @@ def watch_codex():
         return 1
     try:
         return watch_codex_connection(process, pin)
+    except TimeoutError:
+        diagnostic("codex", "watch", "timed out waiting for app-server")
+        return 1
+    except EOFError:
+        diagnostic("codex", "watch", "app-server connection closed")
+        return 1
+    except (OSError, ValueError):
+        diagnostic("codex", "watch", "invalid app-server transport")
+        return 1
     except (OSError, ValueError):
         diagnostic("codex", "watch", "app-server transport failed")
         return 1

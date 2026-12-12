@@ -113,9 +113,10 @@ The hooks use a short synchronous timeout to preserve event ordering.
 
 ### Codex app-server feed
 
-Run the listener under the same logical project key as the Codex supervisor. It attaches to the
-existing trusted local [Codex app-server](https://learn.chatgpt.com/docs/app-server), reads an
-initial snapshot, and consumes `account/rateLimits/updated` notifications. It
+Run the listener under the same logical project key as the Codex supervisor. It uses
+`codex app-server proxy` to upgrade the existing trusted local [Codex app-server](https://learn.chatgpt.com/docs/app-server)
+control socket to WebSocket. It reads an initial account snapshot and consumes any
+`account/rateLimits/updated` notifications delivered to that connection. It
 creates no daemon, account login, thread or agent turn. It exits with a diagnostic when the
 socket disconnects, so the owner can reconcile the feed.
 
@@ -131,6 +132,11 @@ only and loses write access when an owner appears. Automation can also pass
 the exact `HOS_SUPERVISOR_ID` and `HOS_SUPERVISOR_GEN` to pin the watcher
 explicitly. HOS checks ownership when committing signals. The caller must
 select the control socket for the intended account and workspace.
+
+In Codex 0.177.3, the updates emitted during a turn reach connections attached to that thread.
+The standalone watcher does not attach to threads. An account read also needs an authenticated
+Codex account to return account quota windows. Custom provider usage endpoints return monthly
+spend in a separate bucket. See the [private Codex replay](bench/CODEX_QUOTA_TRANSITION.md).
 
 A client that already owns the app-server transport can route its native quota notifications
 and correlated `account/rateLimits/read` responses into `hos-quota-hook codex --stream` as JSONL.
@@ -152,7 +158,7 @@ a five-second deadline and up to two distinct window observations per exhaustion
 connection. A newer notification can supersede an outstanding read. Recovery requires a complete
 response that covers the episode's windows, honors the reset times reported by the notifications,
 and explicitly sets `ordinaryUsageAllowed: true`. The store compares the exhaustion ID again
-when writing recovery. [Codex 0.177.1 account protocol](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
+when writing recovery. [Codex 0.177.3 account protocol](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
 
 ### Codex account attribution check
 

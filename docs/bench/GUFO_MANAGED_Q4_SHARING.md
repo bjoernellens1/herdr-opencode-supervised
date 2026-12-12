@@ -179,7 +179,9 @@ retains ownership of its own GPU lane. An isolated Herdr core, private
 linked worktree and explicit shared Pi assignment seed a native session
 with a synthetic key. The probe waits for the next turn to hold the
 attested registration and occupy the original Gufo slot before sending
-SIGKILL through a pidfd for that exact container process.
+SIGKILL through a pidfd for that exact container process. With the
+descriptor open it rereads the original request IDs and HIP holders,
+then verifies the worker and invocation again before signaling.
 
 The failed turn must settle and leave the original transcript intact.
 After the request, registration and original unit drain, one ordinary
@@ -198,5 +200,6 @@ does not edit the installed gateway, GPU unit or profile.
 
 ```bash
 python3 -B -m unittest discover -s tests -p test_managed_q4_sharing_probe.py -v
+python3 -B -m unittest discover -s tests -p test_gufo_managed_worker_restart.py -v
 python3 -B -m unittest discover -s tests -p test_shared_gateway_lifecycle.py -v
 ```

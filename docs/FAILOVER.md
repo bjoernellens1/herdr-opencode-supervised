@@ -164,8 +164,13 @@ when writing recovery. [Codex 0.177.3 account protocol](https://github.com/opena
 
 For a qualification run, provide the existing trusted local socket and an
 independently verified owner-only JSON file containing `userId` and
-`workspaceAccountId`. Use the Codex 0.177.1 protocol. This probe requests
-cached session metadata and prints only its match status. [Pinned account session schema](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
+`workspaceAccountId`. The probe uses the native Codex 0.177.3 WebSocket
+upgrade over a same-user Unix socket. It requests cached session metadata
+and prints only its match status. [Pinned account session schema](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
+
+Pass the resolved direct socket path from the trusted app-server. The
+default socket entry can be a symlink. The probe checks the direct socket
+owner and the connected peer's UID before upgrading.
 
 ```sh
 python3 -B tests/fixtures/codex_account_binding.py \
@@ -176,7 +181,9 @@ Add `--check-quota` to request one authenticated quota snapshot. The probe
 requires a matching quota workspace and the same active login immediately
 before and after the read. It leaves HOS state untouched. This verifies
 account attribution at the time of the check. Natural quota transitions and
-ownership changes still require their own evidence.
+ownership changes still require their own evidence. A private native Codex
+0.177.3 check reached the account lookup without credentials and returned
+only `account_unavailable`.
 
 ### Signal writes and recovery guard
 

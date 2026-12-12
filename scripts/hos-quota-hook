@@ -247,10 +247,11 @@ def handle_json(raw, handler):
 
 
 class CodexSocket:
-    """Plain WebSocket transport over the Codex proxy's bidirectional pipe."""
+    """Plain WebSocket transport for the native Codex app-server."""
 
-    def __init__(self, process):
+    def __init__(self, process, *, strict_messages=False):
         self.process = process
+        self.strict_messages = strict_messages
         self.buffer = bytearray()
         self.frame = None
         self.message = bytearray()
@@ -333,6 +334,8 @@ class CodexSocket:
                 if opcode < 8:
                     if (opcode == 0) != (self.message_type is not None):
                         raise ValueError
+                    if self.strict_messages and (opcode == 2 or size > MAX_INPUT - len(self.message)):
+                        raise ValueError
                     if opcode:
                         self.message_type = opcode
                     if size > MAX_INPUT - len(self.message):
@@ -374,6 +377,8 @@ class CodexSocket:
                 self.message.clear()
                 self.message_type = None
                 self.oversized = False
+                if self.strict_messages and event is None:
+                    raise ValueError
                 if event is not None:
                     yield event
 

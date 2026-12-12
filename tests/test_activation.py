@@ -115,6 +115,18 @@ class ActivationController(SupBase):
                          "unverified_quota_feed")
         self.verify_owner("codex:default", 1)
 
+    def test_verified_feed_refuses_passed_reset_and_malformed_classification(self):
+        expired = self.scoped_codex_signal(-1)
+        self.assertEqual(self.request("activation-plan", "--verified-feed")["reason"], "no_current_exhaustion")
+        self.assertEqual(self.request("activation-reserve", "--verified-feed", "--signal-id", str(expired))["reason"],
+                         "no_current_exhaustion")
+        detail = dict(self.codex_quota_detail(), reached=[])
+        self.call("signal", "--source", "codex", "--kind", "quota_exhausted", "--expect-holder", "codex:default",
+                  "--expect-generation", "1", "--account-scope", SCOPE_DIGEST,
+                  "--dedupe", self.codex_quota_key(detail), "--detail", json.dumps(detail))
+        self.assertEqual(self.request("activation-plan", "--verified-feed")["reason"], "unverified_quota_feed")
+        self.verify_owner("codex:default", 1)
+
     def test_verified_feed_rejects_expired_and_retired_observations(self):
         old = self.scoped_codex_signal()
         with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:

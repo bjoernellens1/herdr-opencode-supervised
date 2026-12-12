@@ -6,13 +6,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import time
 from unittest.mock import patch
 
-from private_hos_activation import CLOUD, LOCAL, PROJECT, probe
+from private_hos_activation import CLOUD, DELEGATION_SCOPE, LOCAL, PROJECT, SCRIPTS, probe
 from private_hos_recovery import fail_unless
 
 
@@ -34,13 +35,19 @@ def run_watch(checkout, env, native, controller, launcher):
                         and controller("owner") == initial and native("ls", "--all", "--json")["terminals"] == [],
                         "unverified quota evidence fenced the owner or reached the native core")
             scope = hashlib.sha256(b"private-simulated-codex-account").hexdigest()
-            detail = {"windows": {"primary": {"windowDurationMins": 60, "resetsAt": int(time.time()) + 3600}},
-                      "exhausted": ["primary"], "reached": "rate_limit_reached"}
-            scoped = controller("signal", "--source", "codex", "--kind", "quota_exhausted", "--dedupe", "scoped-fixture",
-                                "--expect-holder", CLOUD, "--expect-generation", "1", "--account-scope", scope,
-                                "--detail", json.dumps(detail))
-            fail_unless(scoped["id"] != raw["id"], "scoped replacement did not record separate evidence")
-            evaluated["scoped"] = scoped["id"]
+            hook = runpy.run_path(str(SCRIPTS / "hos-quota-hook"))
+            observation = {"id": 2, "result": {"ordinaryUsageAllowed": False, "rateLimits": {
+                "limitId": "codex", "rateLimitReachedType": "rate_limit_reached",
+                "primary": {"usedPercent": 100, "windowDurationMins": 60, "resetsAt": int(time.time()) + 3600},
+                "secondary": None,
+            }}}
+            with patch.dict(os.environ, {"HOS_SUPERVISOR_PROJECT": PROJECT}):
+                hook["handle_codex"](observation, pin={"holder": CLOUD, "generation": 1}, account_scope=scope)
+            scoped = controller("quota-status", "--source", "codex", "--include-signal")
+            fail_unless(scoped["owner_pin"] == {"holder": CLOUD, "generation": 1},
+                        "the native hook did not pin the simulated account observation")
+            fail_unless(scoped["signal_id"] != raw["id"], "scoped replacement did not record separate evidence")
+            evaluated["scoped"] = scoped["signal_id"]
         if command == "activation-reserve" and response.get("status") == "reserved":
             fail_unless("--verified-feed" in args and response["attempt"]["signal_id"] == evaluated.get("scoped"),
                         "reservation did not use the exact scoped exhaustion episode")
@@ -50,15 +57,19 @@ def run_watch(checkout, env, native, controller, launcher):
     command = ["--project", PROJECT, "watch", "--source", "codex", "--cloud-holder", CLOUD, "--generation", "1",
                "--local-holder", LOCAL, "--worktree", str(checkout), "--revision", head, "--watch-timeout", "18",
                "--poll-interval", "1", "--wait", "12"]
-    with patch.object(launcher, "controller", observe):
+    with patch.object(launcher, "controller", observe), patch.dict(os.environ, {DELEGATION_SCOPE: "/unapproved"}):
         result = launcher.main(command)
     owner = controller("owner")
     rows = native("ls", "--all", "--json")["terminals"]
     fail_unless(result == 0 and evaluated.get("reservation") is not None
                 and (owner["state"], owner["holder"], owner["generation"]) == ("active", LOCAL, 2)
-                and native("server", "status", "--json")["core"]["id"] == core and len(rows) == 1
-                and rows[0]["labels"]["hos-activation"] == evaluated["reservation"],
+                and native("server", "status", "--json")["core"]["id"] == core and len(rows) == 1,
                 "watch did not activate exactly one private native local supervisor")
+    row = native("get", rows[0]["address"], "--json")
+    fail_unless(row["labels"]["hos-activation"] == evaluated["reservation"]
+                and row["argv"][:3] == ["/usr/bin/env", "-u", DELEGATION_SCOPE]
+                and not any(arg.startswith(f"{DELEGATION_SCOPE}=") for arg in row["argv"]),
+                "watched activation did not preserve its receipt and read-only scope")
     return result
 
 

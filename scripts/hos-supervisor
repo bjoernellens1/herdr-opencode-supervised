@@ -892,7 +892,7 @@ def is_verified_feed_row(row, source, pin):
             or not all(isinstance(window, dict) and window.keys() == {"resetsAt", "windowDurationMins"}
                        and all(type(value) is int and 0 < value < 2**53 for value in window.values())
                        for window in windows.values())
-            or (reached is not None and reached not in CODEX_QUOTA_REACHED_TYPES)
+            or (reached is not None and (not isinstance(reached, str) or reached not in CODEX_QUOTA_REACHED_TYPES))
             or (not exhausted and reached is None)):
         return False
     key = dict(detail, account_scope=scope)
@@ -907,6 +907,9 @@ def verified_activation_feed(db, project, source, now, pin, signal_id):
         return None, "no_current_exhaustion"
     if signal_id is None or not is_verified_feed_row(newest, source, pin):
         return None, "unverified_quota_feed"
+    if source == "codex" and any(window["resetsAt"] <= now
+                                 for window in json.loads(newest["detail"])["windows"].values()):
+        return None, "no_current_exhaustion"
     anchor = newest if newest["id"] == signal_id else activation_feed_row(db, project, source, now, signal_id)
     if not is_verified_feed_row(anchor, source, pin) or anchor["scope"] != newest["scope"]:
         return None, "unverified_quota_feed"

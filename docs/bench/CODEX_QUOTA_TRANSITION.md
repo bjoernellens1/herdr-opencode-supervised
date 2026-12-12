@@ -58,5 +58,8 @@ Unix connection path with a private HOS ledger and an explicitly
 simulated exhaustion. The watcher recorded one recovery linked to that
 exact episode and left the private cloud owner unchanged. A subsequent
 simulated local takeover hit the watcher's account-change fence before
-recording a recovery. A natural exhaustion and recovery sequence and
-authenticated cloud continuation still require qualification.
+recording a recovery. After qualifying the workspace-readiness retry, the
+[linked handback](../FAILOVER.md#linked-authenticated-codex-handback)
+recovered synthetic exhaustion with authenticated quota evidence and
+resumed the original authenticated Codex thread. Natural provider
+exhaustion and recovery still require qualification.

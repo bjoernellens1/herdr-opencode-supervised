@@ -35,6 +35,7 @@ LOCAL_GPU_NPU_OPENCODE = "HOS_MCP_LOCAL_GPU_NATIVE_NPU_OPENCODE"
 RESUME_MANIFEST_ENV = "HOS_MCP_CLOUD_RESUME_MANIFEST"
 RESUME_NONCE_ENV = "HOS_MCP_CLOUD_RESUME_NONCE"
 RESUME_PI_ENV = "HOS_MCP_CLOUD_RESUME_PI"
+RESUME_PI_DIGEST_ENV = "HOS_MCP_CLOUD_RESUME_PI_SHA256"
 RESUME_TOOLS = ("hos_handover", "hos_inbox", "hos_ack")
 RESUME_READS = {"hos_handover", "hos_inbox"}
 READ_ONLY_ANNOTATIONS = {"readOnlyHint": True, "idempotentHint": True, "destructiveHint": False, "openWorldHint": False}
@@ -700,6 +701,11 @@ def resume_mode():
     return RESUME_MANIFEST_ENV in os.environ or RESUME_NONCE_ENV in os.environ
 
 
+def resume_pi_enabled():
+    return (os.environ.get(RESUME_PI_ENV) == "1"
+            and re.fullmatch(r"[a-f0-9]{64}", os.environ.get(RESUME_PI_DIGEST_ENV, "")) is not None)
+
+
 def resume_environment():
     project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
     holder = os.environ.get("HOS_SUPERVISOR_ID", "")
@@ -717,7 +723,7 @@ def resume_environment():
                   "nonce": nonce}
 
 
-def private_resume_json(directory, name):
+def private_resume_json(directory, name, *, sha256=None):
     def unique(pairs):
         result = dict(pairs)
         if len(result) != len(pairs):
@@ -735,6 +741,8 @@ def private_resume_json(directory, name):
         named = os.stat(name, dir_fd=directory, follow_symlinks=False)
         if len(raw) != info.st_size or after != named or after.st_mtime_ns != info.st_mtime_ns or after.st_ctime_ns != info.st_ctime_ns:
             raise ValueError("Private resume file changed")
+        if sha256 is not None and hashlib.sha256(raw).hexdigest() != sha256:
+            raise ValueError("Private resume file differs from its launch digest")
     result = json.loads(raw, object_pairs_hook=unique)
     if not isinstance(result, dict):
         raise ValueError("Invalid private resume object")
@@ -789,11 +797,11 @@ def require_resume_attestation():
 
 def resume_pi_scope(receipt):
     try:
-        if os.environ.get(RESUME_PI_ENV) != "1":
+        if not resume_pi_enabled():
             raise ValueError("Pi delegation is disabled")
         path, scope = resume_environment()
         with private_resume_directory(path) as directory:
-            delegation = private_resume_json(directory, "pi-delegation.json")
+            delegation = private_resume_json(directory, "pi-delegation.json", sha256=os.environ[RESUME_PI_DIGEST_ENV])
         if (delegation.keys() != {"nonce", "action_id", "worktree", "package", "expected_head", "worktree_identity"}
                 or delegation["nonce"] != scope["nonce"] or delegation["nonce"] != receipt["nonce"]
                 or not IDENTITY.fullmatch(delegation["action_id"])
@@ -940,7 +948,7 @@ def active_tools():
         tools = {name: SCOPED_TOOLS[name] for name in RESUME_TOOLS}
         tools["hos_handover"] = (f"Read the verified checkpoint approved for this resumed {scope['provider'].title()} launch.",
                                  {"verify": {"type": "boolean", "enum": [True]}}, ["verify"], t_handover)
-        if os.environ.get(RESUME_PI_ENV) == "1":
+        if resume_pi_enabled():
             properties = {**SCOPED_SPAWN_FIELDS, **SCOPED_PI_FIELDS, "harness": {"type": "string", "enum": ["pi"]}}
             tools["hos_spawn"] = ("Start the one approved Pi worker for this resumed launch.",
                                   properties, [*SCOPED_SPAWN_FIELDS, "harness"], t_scoped_spawn)

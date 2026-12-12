@@ -1,5 +1,6 @@
 """Per-call attestation of the explicitly resumed Claude MCP connection."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -141,7 +142,10 @@ class CloudResumeTools(unittest.TestCase):
         delegation = {"nonce": self.nonce, "action_id": "pi-assignment", "worktree": str(worktree),
                       "package": str(package), "expected_head": self.revision,
                       "worktree_identity": [info.st_dev, info.st_ino]}
-        self.write(self.root / "pi-delegation.json", delegation)
+        sidecar = self.root / "pi-delegation.json"
+        self.write(sidecar, delegation)
+        self.pi_env = {"HOS_MCP_CLOUD_RESUME_PI": "1",
+                       "HOS_MCP_CLOUD_RESUME_PI_SHA256": hashlib.sha256(sidecar.read_bytes()).hexdigest()}
         args = {"action_id": delegation["action_id"], "role": "explorer", "name": "resumed-pi",
                 "task": "Review the private fixture.", "expected_head": self.revision, "harness": "pi"}
         return delegation, args
@@ -149,7 +153,7 @@ class CloudResumeTools(unittest.TestCase):
     def test_resume_pi_tool_uses_exact_launch_scope_and_native_attestation(self):
         delegation, args = self.pi_scope()
         result = SimpleNamespace(returncode=0, stdout=json.dumps(self.handover))
-        with patch.dict(os.environ, {"HOS_MCP_CLOUD_RESUME_PI": "1"}), \
+        with patch.dict(os.environ, self.pi_env), \
                 patch.object(self.mcp, "supervisor", return_value=result) as supervisor, \
                 patch.object(self.mcp, "hc") as hc:
             tools = {item["name"]: item for item in self.mcp.handle({"id": 1, "method": "tools/list"})["tools"]}
@@ -189,7 +193,7 @@ class CloudResumeTools(unittest.TestCase):
             }}
 
         result = SimpleNamespace(returncode=0, stdout=json.dumps(self.handover))
-        with patch.dict(os.environ, {"HOS_MCP_CLOUD_RESUME_PI": "1"}), \
+        with patch.dict(os.environ, self.pi_env), \
                 patch.object(self.mcp, "supervisor", return_value=result), \
                 patch.object(self.mcp, "scoped_worktree", return_value=(delegation["worktree"], "/git/common")) as tree, \
                 patch.object(self.mcp, "native_core", return_value=core), \

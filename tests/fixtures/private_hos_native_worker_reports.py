@@ -171,15 +171,15 @@ def capsule(outside_netns, handler=ScriptedGateway):
             "approved_spawn_reference": applied["reference"], "report_id": gateway.report_id}
 
 
-def capsule_command(hc, opencode, temporary, fixture):
+def capsule_command(hc, opencode, temporary, fixture, *, passwd="/etc/passwd", home="/tmp"):
     return ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-net",
             "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-            "--symlink", "usr/lib64", "/lib64", "--ro-bind", "/etc/passwd", "/etc/passwd",
+            "--symlink", "usr/lib64", "/lib64", "--ro-bind", str(passwd), "/etc/passwd",
             "--bind", temporary, str(ROOT), "--ro-bind", str(SCRIPTS), "/hos/scripts",
             "--ro-bind", str(SCRIPTS.parent / "config"), "/hos/config", "--ro-bind", str(HERE), "/hos/tests/fixtures",
             "--ro-bind", str(hc.resolve(strict=True)), "/hc", "--ro-bind", str(opencode.resolve(strict=True)),
-            "/opencode", "--setenv", "HOME", "/tmp", "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(ROOT), "--",
+            "/opencode", "--setenv", "HOME", str(home), "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(ROOT), "--",
             "/usr/bin/python3", "-B", f"/hos/tests/fixtures/{fixture}",
             "--outside-netns", os.readlink("/proc/self/ns/net")]
 

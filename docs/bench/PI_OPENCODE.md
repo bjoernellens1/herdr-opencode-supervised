@@ -196,6 +196,15 @@ resumed the original assignment after switching the private policy to
 OpenCode. The replay verified exact lease release and teardown. Real
 standalone Q4 inference is covered by the hardware checks above.
 
+The standalone launcher verifies the running Gufo unit, container, command
+line and `/props` against the approved text profile before starting Pi.
+New assignments record the configured model shard path for continuation.
+Older assignments still resume when their saved profile matches and the
+running model passes verification. The private `--operator-default` replay
+also presents the expected process arguments with a different model path
+in `/props`. The launcher refuses the assignment before sending a model
+request and releases the temporary service and leases.
+
 ### Headless cancellation and session recovery
 
 ```bash

@@ -2,15 +2,21 @@
 """Verify the shipped Agent Chat view against a real private HOS managed launch."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
+import signal
 import socket
 import subprocess as sp
 import sys
+import tempfile
+import threading
 import time
 
 from private_agent_chat_managed_acp import absolute_path
@@ -19,6 +25,7 @@ from private_managed_acp import require
 
 
 EVIDENCE = Path("/evidence")
+LIVE_SOCKET = ROOT / "live-gufo.sock"
 POINTER, ATOM, INTEGER = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
 
 
@@ -174,7 +181,8 @@ def panel_driver(args):
         time.sleep(1.3)
         shot("before.png")
         click(540, 630)
-        xdo("type", "--", PROMPT)
+        prompt = gateway.prompt if args.live_q4 else PROMPT
+        xdo("type", "--", prompt)
         wait_button(display, 433, 677)
         click(433, 665)
         time.sleep(.28)
@@ -183,7 +191,7 @@ def panel_driver(args):
         click(825, 666)
         send_handle = clipboard_handle(display)
         send = request("approval", invocation=invocation, handle=send_handle)
-        require(send["text"] == PROMPT and send["kind"] == "send" and send["worker"] == worker,
+        require(send["text"] == prompt and send["kind"] == "send" and send["worker"] == worker,
                 "Send approval did not match the text and target selected in the native panel")
         require(request("action", invocation=invocation, handle=send_handle)["state"] == "pending"
                 and not gateway.requests, "unapproved UI Prepare caused an inference request")
@@ -199,9 +207,8 @@ def panel_driver(args):
         status = until(lambda: (row if (row := request("status", invocation=invocation))["state"] == "running" else None),
                        "native OpenCode did not show a running execution")
         require(status["execution"] == send["execution"], "Send status switched the approved execution")
-        time.sleep(1.2)
-        shot("running.png")
         wait_button(display, 502, 650)
+        shot("running.png")
         click(502, 638)
         time.sleep(.28)
         shot("stop-pending.png")
@@ -214,10 +221,9 @@ def panel_driver(args):
         require(request("action", invocation=invocation, handle=stop_handle)["state"] == "pending"
                 and not gateway.disconnected.is_set(), "the pending Stop interrupted native inference")
         approve(stop_handle)
-        time.sleep(1.2)
+        wait_button(display, 920, 678)
         require(request("action", invocation=invocation, handle=stop_handle)["state"] == "approved"
                 and not gateway.disconnected.is_set(), "Stop was delivered before the separate native click")
-        wait_button(display, 840, 678)
         shot("stop-approved.png")
         wait_button(display, 840, 678)
         click(840, 666)
@@ -245,12 +251,144 @@ def panel_driver(args):
     return drive
 
 
+@contextmanager
+def reserved_gufo():
+    hos = runpy.run_path(str(SCRIPTS / "hos"))
+    hos["require_exclusive_experiment_fds"]("hardware-backed Agent Chat fixture")
+    require(not os.environ.get("HOS_HOST_ENV"), "use the installed host profile for the Q4 benchmark")
+    config = hos["CONFIG"] / "host.env"
+    original_digest = hashlib.sha256(config.read_bytes()).digest()
+    settings = hos["host_env"]()
+    profile = (hos["gpu_quantization"](settings), hos["gpu_speculative"](settings),
+               hos["gpu_context"](settings), hos["gpu_sessions"](settings), hos["gpu_vision"](settings))
+    require(profile == ("q4", "mtp", 131072, 1, False), "requires the installed Q4/MTP one-slot profile")
+    floor = hos["mem_floor_gib"](settings)
+    hos["assert_off"]("gpu")
+    before = hos["gufo_service_epoch"]()
+    require(before[0] in {"inactive", "failed"}, "managed GPU became active before the reservation check")
+    holders = sp.run(["fuser", "/dev/kfd"], capture_output=True, timeout=5, env={**os.environ, "LC_ALL": "C"})
+    require(holders.returncode == 1 and not holders.stdout.strip() and not holders.stderr.strip(),
+            "cannot verify an idle physical GPU")
+    epoch = None
+    try:
+        with ExitStack() as start:
+            hos["start_admission"](start)
+            hos["check_memory"]("gpu", settings)
+            try:
+                hos["ctl"]("start", hos["unit"]("gpu"))
+            finally:
+                current = hos["gufo_service_epoch"]()
+                if current != before and current[1] and current[0] in {"active", "activating", "failed"}:
+                    epoch = current[1]
+            require(epoch is not None, "managed Gufo startup could not be attributed")
+
+            def ready():
+                state, current = hos["gufo_service_epoch"]()
+                require(state in {"active", "activating"} and current == epoch, "GPU service changed during startup")
+                require(hos["mem_available_gib"]() >= floor, "GPU memory crossed the safety floor during startup")
+                return hos["gufo_probe"]("/ready")[0] == 200
+
+            until(ready, "managed Q4 benchmark did not become ready", timeout=35)
+        status, props = hos["gufo_probe"]("/props")
+        model = hos["gufo_model_info"](props)
+        require(status == 200 and (model["model"], model["context_per_slot_tokens"], model["configured_slots"]) ==
+                ("hos-qwen4", 131072, 1) and model["vision"] in (False, None),
+                "native GPU does not match the benchmark profile")
+        yield hos, epoch, floor
+    finally:
+        state, current = hos["gufo_service_epoch"]()
+        if state not in {"inactive", "failed"}:
+            require(epoch is not None and current == epoch, "GPU service ownership changed before cleanup")
+            hos["stop"]("gpu")
+        hos["assert_off"]("gpu")
+        require(hashlib.sha256(config.read_bytes()).digest() == original_digest,
+                "the installed host profile changed during the benchmark")
+
+
+def gpu_progress(hos):
+    status, body = hos["gufo_probe"]("/slots")
+    totals = hos["gufo_slot_totals"](body)
+    require(status == 200 and totals["slots"] == 1 and totals["processing_slots"] in (0, 1),
+            "unverifiable native GPU slot telemetry")
+    return totals["processing_slots"]
+
+
+def gpu_drained(hos):
+    status, body = hos["gufo_probe"]("/metrics")
+    counters = hos["gufo_metric_totals"](body)
+    return status == 200 and counters["queued_requests"] == 0 and gpu_progress(hos) == 0
+
+
+def hardware_panel(argv, output):
+    with reserved_gufo() as (hos, epoch, floor), tempfile.TemporaryDirectory(prefix="hos-panel-relay-") as directory:
+        scratch = Path(directory)
+        relay_path = scratch / "gufo.sock"
+        role_config = scratch / "opencode.json"
+        config = json.loads((SCRIPTS.parent / "config/opencode.json").read_text())
+        config["agents"]["hos-light-editor"]["system"] = (
+            "You write a complete draft in chat from the user's requirements. "
+            "This is a documentation example for a streaming benchmark. Start the draft immediately. "
+            "The example does not need repository inspection, tool calls, or any file edits."
+        )
+        role_config.write_text(json.dumps(config))
+        relay_factory = runpy.run_path(str(SCRIPTS / "hos-managed-chat-sandbox"))["GatewayRelay"]
+        require(gpu_drained(hos), "the managed GPU did not start idle")
+        with ExitStack() as cleanup:
+            relay = cleanup.enter_context(relay_factory(str(relay_path), hos["PORTS"]["gpu"], hos["MODELS"]["gpu"]))
+            thread = threading.Thread(target=relay.serve_forever, kwargs={"poll_interval": .03}, daemon=True)
+            thread.start()
+            cleanup.callback(thread.join, 2)
+            cleanup.callback(relay.shutdown)
+            command = argv.index("--")
+            argv = [*argv[:command], "--ro-bind", str(relay_path), str(LIVE_SOCKET),
+                    "--ro-bind", str(role_config), "/hos/config/opencode.json", *argv[command:], "--live-q4"]
+            panel = sp.Popen(argv)
+            cleanup.callback(terminate, panel)
+            readings, active_samples = [], []
+            deadline = time.monotonic() + 110
+            while panel.poll() is None:
+                require(time.monotonic() < deadline, "native hardware Agent Chat fixture timed out")
+                require(hos["gufo_service_epoch"]() == ("active", epoch), "managed Gufo changed during the panel test")
+                available = hos["mem_available_gib"]()
+                readings.append(available)
+                require(available >= floor, "hardware Agent Chat crossed the GPU memory floor")
+                if gpu_progress(hos):
+                    active_samples.append(time.monotonic_ns())
+                time.sleep(.15)
+            require(panel.returncode == 0, "native hardware Agent Chat fixture failed")
+            result = json.loads((output / "verification.json").read_text())
+            required = ("actual_hos_agent_entrypoint", "approval_before_gateway_dispatch", "actual_hos_gateway_drained",
+                        "managed_panel_used", "matched_native_terminal_and_execution", "native_stop_disconnected_gateway",
+                        "private_runtime_removed_after_terminal_exit")
+            require(all(result.get(key) is True for key in required) and result.get("primary_requests") == 1,
+                    "the native panel receipt does not match the approved Stop benchmark")
+            started, stopped = (result.get(key) for key in ("primary_started_ns", "primary_disconnected_ns"))
+            require(type(started) is int and type(stopped) is int and
+                    any(started <= stamp <= stopped for stamp in active_samples),
+                    "no real Gufo slot was observed processing the interrupted primary stream")
+            until(lambda: gpu_drained(hos), "the real Gufo slot or queue did not drain", timeout=10)
+            require(hos["gufo_service_epoch"]() == ("active", epoch), "Gufo restarted instead of draining the selected request")
+        receipt = {"model": "Q4/MTP 128K single slot", "gpu_invocation": epoch,
+                   "minimum_available_gib": min(readings), "memory_floor_gib": floor,
+                   "native_gpu_processing_before_stop": True, "native_gpu_idle_after_stop": True,
+                   "primary_requests": 1, "same_native_session_and_execution": True}
+    receipt["managed_gpu_released"] = True
+    (output / "hardware-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps(receipt, indent=2))
+    return 0
+
+
+def interrupted(signum, _frame):
+    raise KeyboardInterrupt(f"hardware-backed Agent Chat interrupted by signal {signum}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("hc", "opencode", "herdr-app", "mod", "display-tools", "output-dir"):
         parser.add_argument("--" + name, required=True, type=absolute_path)
     parser.add_argument("--vulkan-icd", type=absolute_path,
                         default=Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"))
+    parser.add_argument("--live-q4", action="store_true", help="use the installed Q4/MTP service under hos experiment --exclusive")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.umask(0o077)
@@ -258,7 +396,11 @@ def main():
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
                 "fixture requires private loopback and no accelerator nodes")
-        result = probe(args.hc, args.opencode, drive=panel_driver(args))
+        if args.live_q4:
+            require(LIVE_SOCKET.is_socket(), "live fixture requires the private host Gufo relay")
+            result = probe(args.hc, args.opencode, drive=panel_driver(args), unix_upstream=LIVE_SOCKET)
+        else:
+            result = probe(args.hc, args.opencode, drive=panel_driver(args))
         (EVIDENCE / "verification.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result, indent=2))
         return 0
@@ -287,6 +429,14 @@ def main():
             "--hc", "/hc", "--opencode", "/opencode", "--herdr-app", "/herdr-app", "--mod", "/upstream-agent-chat",
             "--display-tools", "/display-tools", "--vulkan-icd", "/software-icd.json", "--output-dir", str(EVIDENCE),
             "--outside-netns", os.readlink("/proc/self/ns/net")]
+    if args.live_q4:
+        signals = (signal.SIGTERM, signal.SIGHUP)
+        previous = {sig: signal.signal(sig, interrupted) for sig in signals}
+        try:
+            return hardware_panel(argv, args.output_dir)
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
     return sp.run(argv, timeout=110).returncode
 
 

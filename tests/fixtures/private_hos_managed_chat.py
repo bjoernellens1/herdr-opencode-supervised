@@ -27,7 +27,8 @@ ROOT = Path("/scratch")
 PROJECT = "managed-chat-fixture"
 HOLDER = "codex:operator"
 PROMPT = "Private managed Chat production route probe."
-LIVE_PROMPT = "List every integer from 1 to 20000, one per line. Continue until stopped."
+LIVE_PROMPT = ("Draft a generic Python CLI setup checklist in Markdown. Start with the checklist itself. "
+               "Include ten entries, with a command and two sentences for each. This is a chat draft for review.")
 REPLY = "Private native gateway partial reply."
 MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
 PORTS = {"gpu": 18090, "npu": 18091}
@@ -123,9 +124,9 @@ class LiveUpstream(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path != "/v1/models" or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
-            return self.reject()
+            return self.reject(reason="unexpected models route or length")
         if self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Expect"):
-            return self.reject()
+            return self.reject(reason="unsupported models headers")
         self.forward()
 
     def do_POST(self):
@@ -133,10 +134,10 @@ class LiveUpstream(BaseHTTPRequestHandler):
         if (self.path != "/v1/chat/completions" or self.headers.get_all("Transfer-Encoding")
                 or self.headers.get_all("Expect") or len(lengths) != 1
                 or not re.fullmatch(r"[1-9][0-9]{0,7}", lengths[0])):
-            return self.reject()
+            return self.reject(reason="unexpected completion route or headers")
         length = int(lengths[0])
         if length > MAX_BODY:
-            return self.reject(413)
+            return self.reject(413, "oversized completion body")
         body = self.rfile.read(length)
         try:
             payload = json.loads(body)
@@ -144,25 +145,34 @@ class LiveUpstream(BaseHTTPRequestHandler):
             users = [row["content"] for row in messages if row["role"] == "user"]
             system = " ".join(str(row["content"]) for row in messages if row["role"] == "system").lower()
             session = self.headers.get("x-opencode-session-id")
-            title = "title generator" in system
             prompt = self.server.prompt
-            matched = (prompt in json.dumps(users) if title
-                       else len(users) == 1 and is_prompt(users[0], prompt))
-            if (len(body) != length or payload.get("model") != self.server.model
-                    or payload.get("stream") is not True or not matched or (not title and not session)):
-                return self.reject()
+            primary = len(users) == 1 and is_prompt(users[0], prompt) and "title generator" not in system
+            if len(body) != length or payload.get("model") != self.server.model or payload.get("stream") is not True:
+                return self.reject(reason="unexpected completion model, length, or stream mode")
+            if (primary and not session) or (not primary and prompt not in json.dumps(users)):
+                return self.reject(reason="completion was not tied to the approved fixture prompt")
         except (ValueError, KeyError, TypeError, RecursionError):
-            return self.reject()
+            return self.reject(reason="invalid completion body")
 
-        kind = "title" if title else "primary"
+        kind = "primary" if primary else "title"
         with self.server.request_lock:
             self.server.requests.append((kind, session))
             if sum(seen == kind for seen, _ in self.server.requests) != 1:
-                return self.reject()
-        self.forward(body, primary=not title)
+                return self.reject(reason="repeated completion kind")
+        if primary:
+            return self.forward(body, primary=True)
+        # OpenCode wraps the same prompt for a background title. Keep this
+        # ancillary reply local so only the exact benchmark turn uses Gufo.
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        try:
+            self.wfile.write(scripted_stream(self.server.model, {"content": "Private managed Chat"}, "stop"))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
-    def reject(self, code=400):
-        self.server.unexpected.append(self.path)
+    def reject(self, code=400, reason="unexpected request"):
+        self.server.unexpected.append(reason)
         self.send_error(code)
 
     def forward(self, body=None, *, primary=False):
@@ -173,11 +183,11 @@ class LiveUpstream(BaseHTTPRequestHandler):
                 connection.request(self.command, self.path, body, headers)
                 response = connection.getresponse()
             except (OSError, http.client.HTTPException):
-                return self.reject(502)
+                return self.reject(502, "could not read the upstream response")
             with response:
                 content_type = response.getheader("Content-Type") or ""
                 if response.status != 200 or (body is not None and "text/event-stream" not in content_type.lower()):
-                    return self.reject(502)
+                    return self.reject(502, "unexpected upstream response")
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
                 self.end_headers()
@@ -352,10 +362,12 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None):
         final = request("status", invocation=invocation)
         terminal = native("get", address)
         primary = [session for kind, session in gateway.requests if kind == "primary"]
-        require(len(primary) == 1 and primary[0] and not gateway.unexpected
-                and final["execution"] == execution and final["stop_reason"] == "cancelled"
-                and (terminal["pid"], terminal["state"]) == (original_terminal["pid"], "live"),
-                "provider, terminal or execution identity differed from authorized Send and Stop")
+        require(len(primary) == 1 and primary[0], "the gateway did not receive exactly one attributed primary request")
+        require(not gateway.unexpected, f"the gateway rejected a fixture request or stream: {gateway.unexpected!r}")
+        require(final["execution"] == execution and final["stop_reason"] == "cancelled",
+                f"the selected execution did not report cancellation (state={final['state']}, reason={final['stop_reason']})")
+        require((terminal["pid"], terminal["state"]) == (original_terminal["pid"], "live"),
+                "the selected native terminal did not survive Stop")
         native("kill", address)
         until(lambda: not endpoint.parent.exists(), "closing the real Herdr terminal left the private socket or worker state")
         evidence = {}

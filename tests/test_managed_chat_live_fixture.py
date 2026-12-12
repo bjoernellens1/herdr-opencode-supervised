@@ -101,12 +101,19 @@ class FixtureStreamEvidence(unittest.TestCase):
         self.addCleanup(connection.close)
         headers = {"Authorization": "Bearer fixture-only", "X-Opencode-Session-Id": "ses_test",
                    "Content-Type": "application/json"}
+        title = dict(payload, messages=[{"role": "user", "content": f"Make a title for this prompt: {LIVE_PROMPT}"}])
+        connection.request("POST", "/v1/chat/completions", json.dumps(title), headers)
+        with connection.getresponse() as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn(b"Private managed Chat", response.read())
+        self.assertEqual(observed, [])
+        self.assertFalse(server.admitted.is_set())
         connection.request("POST", "/v1/chat/completions", json.dumps(payload), headers)
         with connection.getresponse() as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(response.read(), DELTA + FINISH + DONE)
         self.assertEqual(observed, [("/v1/chat/completions", None, "ses_test", payload)])
-        self.assertEqual(server.requests, [("primary", "ses_test")])
+        self.assertEqual(server.requests, [("title", "ses_test"), ("primary", "ses_test")])
         self.assertTrue(server.admitted.is_set())
         self.assertFalse(server.disconnected.is_set())
         payload["model"] = "other"

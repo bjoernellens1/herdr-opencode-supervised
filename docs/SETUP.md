@@ -83,7 +83,9 @@ scripts/hos-install rollback [--backup DIR]      # latest snapshot if omitted
 
 It refuses to run while any HOS agent or accelerator lease is active, runs the
 offline test suite before activating, never touches `host.env`, and replaces
-`opencode.json` only when `--config` is given. Herdr templates and supervisor
+`opencode.json` only when `--config` is given. Backup and activation use the
+same package inventory from the selected commit. Activation checks the revision
+and tracked files again after the test suite. Herdr templates and supervisor
 skills are added only: files a revision introduces arrive in
 `~/.config/herdr-core/templates/` and the skill directories, while
 user-modified existing files are preserved (rerun `scripts/install.sh` to seed

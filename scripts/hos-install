@@ -26,6 +26,9 @@ SCRIPTS=(hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server ho
 PROFILER_WITNESS=gufo-profiler-clock.py
 PRESERVED_COMMANDS=(hos-quota-hook hos-cloud-resume hos-managed-chat)
 STRICT_PLUGIN=hos-strict-scoped-gpu
+REQUIRED_RELEASE_FILES=("${SCRIPTS[@]/#/scripts/}" "docs/bench/$PROFILER_WITNESS"
+  "opencode-plugins/$STRICT_PLUGIN/index.js" scripts/opencode-wrapper.sh
+  config/opencode.json context/extensions.json context/claude-mem.json)
 
 die() {
   local failed_stage=${stage:-}
@@ -34,6 +37,7 @@ die() {
 }
 cmd="${1:-}"; [[ -n "$cmd" ]] && shift || true
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; backup=""; config=""; expect=""
+release=""; revision=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo) repo="$2"; shift 2;; --backup) backup="$2"; shift 2;;
@@ -104,6 +108,40 @@ if any(line.startswith("auto-routed assignments:") for line in lines):
 ' <<<"$out" || die "hos status does not establish an idle runtime (server, assignment or lease active or unknown); refusing"
 }
 
+# Stage package files directly from one reviewed tree. Tests may use the working
+# checkout and explicit configuration comes from the operator.
+stage_release() {
+  local -a paths=("${REQUIRED_RELEASE_FILES[@]}" herdr/templates systemd
+    claude/skills/local-worker/SKILL.md codex/skills/local-worker/SKILL.md
+    context/skills/shared-context/SKILL.md)
+  release=$(mktemp -d) || die "cannot create the private release directory"
+  python3 - "$repo" "$revision" "$release" "${paths[@]}" <<'PY' || die "cannot stage the reviewed release inventory"
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+repo, revision, release, *paths = sys.argv[1:]
+command = ["git", "--no-replace-objects", "-C", repo]
+listing = subprocess.check_output(command + ["ls-tree", "--full-tree", "-r", "-z", revision, "--", *paths])
+for entry in filter(None, listing.split(b"\0")):
+    metadata, name = entry.split(b"\t", 1)
+    path = os.fsdecode(name)
+    template = re.fullmatch(r"herdr/templates/(?!\.)[^/]+\.md", path)
+    unit = re.fullmatch(r"systemd/(?!\.)[^/]+\.(?:service|timer)", path)
+    if path not in paths and not (template or unit):
+        continue
+    mode, kind, oid = metadata.split()
+    if kind != b"blob" or mode not in (b"100644", b"100755") or any(ord(char) < 32 for char in path):
+        sys.exit(f"unsupported release entry: {path!r}")
+    target = Path(release) / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("xb") as stream:
+        subprocess.run(command + ["cat-file", "blob", oid.decode("ascii")], stdout=stream, check=True)
+PY
+}
+
 # Every path activate may replace, "<backup-relative><TAB><live path>"
 targets() {
   local s u t
@@ -125,7 +163,7 @@ targets() {
   printf 'config/host.env\t%s\n' "$HOST_ENV"   # reference copy only; never replaced
   # Herdr agent templates and supervisor skills activate adds only; snapshot them
   # so rollback removes files activate added and restores any the repo shipped.
-  for t in "$repo"/herdr/templates/*.md; do
+  for t in "$release"/herdr/templates/*.md; do
     [[ -e "$t" ]] && printf 'templates/%s\t%s\n' "$(basename "$t")" "$TEMPLATES_DIR/$(basename "$t")"
   done
   printf 'skills/claude-local-worker\t%s\n' "$CLAUDE_CFG/skills/local-worker/SKILL.md"
@@ -133,7 +171,7 @@ targets() {
   printf 'skills/claude-shared-context\t%s\n' "$CLAUDE_CFG/skills/shared-context/SKILL.md"
   printf 'skills/agents-shared-context\t%s\n' "$AGENTS_DIR/skills/shared-context/SKILL.md"
   # every unit activate installs, plus any hos-* unit already present
-  { for u in "$repo"/systemd/*.service "$repo"/systemd/*.timer "$SYSTEMD_DIR"/hos-*.service "$SYSTEMD_DIR"/hos-*.timer; do
+  { for u in "$release"/systemd/*.service "$release"/systemd/*.timer "$SYSTEMD_DIR"/hos-*.service "$SYSTEMD_DIR"/hos-*.timer; do
       [[ -e "$u" || -L "$u" ]] && basename "$u"; done; } | sort -u | while IFS= read -r u; do
     printf 'systemd/%s\t%s\n' "$u" "$SYSTEMD_DIR/$u"
   done
@@ -144,11 +182,15 @@ do_backup() {
   local stage=${stage:-"backup snapshot"}
   [[ -d "$repo/.git" || -f "$repo/.git" ]] || die "$repo is not a git checkout"
   [[ ! -L "$LIB_DIR/$STRICT_PLUGIN" ]] || die "HOS strict plugin directory cannot be a symbolic link"
+  if [[ -z "$release" ]]; then
+    revision=$(git -C "$repo" rev-parse --verify HEAD) || die "cannot resolve the repository HEAD"
+    stage_release
+  fi
   backup="${backup:-$STATE_DIR/$(date +%Y%m%d-%H%M%S)-$$}"
   [[ ! -L "$backup" && ! -e "$backup/manifest.txt" && ! -L "$backup/manifest.txt" ]] || die "backup $backup already exists"
   mkdir -p "$backup" && chmod 700 "$backup" || die "cannot create the private snapshot directory"
   local m="$backup/manifest.txt" rel live
-  { echo "# HOS backup $(date -Iseconds)"; echo "# repo_commit: $(git -C "$repo" rev-parse HEAD)"; echo "# inventory: 1"; } > "$m"
+  { echo "# HOS backup $(date -Iseconds)"; echo "# repo_commit: $revision"; echo "# inventory: 1"; } > "$m"
   while IFS=$'\t' read -r rel live; do
     if [[ ! -e "$live" && ! -L "$live" ]]; then printf 'ABSENT\t%s\t%s\n' "$rel" "$live" >> "$m"; continue; fi
     [[ -L "$live" || -f "$live" ]] || die "unsupported backup path type: $live"
@@ -264,10 +306,10 @@ restore_from() {
 
 # Additive install: never overwrite an existing file (install.sh's preserve pattern).
 put_skill() { # repo-relative SKILL.md path, absolute destination SKILL.md path
-  [[ -f "$repo/$1" ]] || return 0
+  [[ -f "$release/$1" ]] || return 0
   if [[ -e "$2" ]]; then return 0; fi
   install -d -m 700 "$(dirname "$2")"
-  install -m 600 "$repo/$1" "$2"
+  install -m 600 "$release/$1" "$2"
 }
 
 # Keep identifiers and in-repo locations only. Raw test output and exception
@@ -345,19 +387,33 @@ on_exit() {
     echo "activation failed after changes began; restoring $backup" >&2
     restore_from "$backup" && echo "automatic rollback complete" >&2 || echo "AUTOMATIC ROLLBACK INCOMPLETE; run: $0 rollback --backup $backup" >&2
   fi
+  if [[ -n "$release" ]]; then rm -rf -- "$release"; fi
+}
+trap on_exit EXIT
+
+require_reviewed_checkout() {
+  local head worktree_status
+  head=$(git -C "$repo" rev-parse --verify HEAD 2>/dev/null) || die "cannot resolve the repository HEAD"
+  [[ "$head" == "$revision" ]] || die "repository HEAD changed from $revision to $head"
+  worktree_status=$(git -C "$repo" status --porcelain --untracked-files=no 2>/dev/null) || die "cannot check repository status"
+  [[ -z "$worktree_status" ]] || die "repo has uncommitted tracked changes"
 }
 
 do_activate() {
-  local head worktree_status stage="activation repository preflight"
-  head=$(git -C "$repo" rev-parse HEAD 2>/dev/null) || die "cannot resolve the repository HEAD"
-  [[ -z "$expect" || "$head" == "$expect"* ]] || die "repo at $head, expected $expect"
-  worktree_status=$(git -C "$repo" status --porcelain --untracked-files=no 2>/dev/null) || die "cannot check repository status"
-  [[ -z "$worktree_status" ]] || die "repo has uncommitted tracked changes"
+  local stage="activation repository preflight"
+  revision=$(git -C "$repo" rev-parse --verify HEAD 2>/dev/null) || die "cannot resolve the repository HEAD"
+  [[ -z "$expect" || "$revision" == "$expect"* ]] || die "repo at $revision, expected $expect"
+  require_reviewed_checkout
   stage="activation configuration preflight"
   [[ -z "$config" || -f "$config" ]] || die "config $config not found"
   [[ -z "$config" ]] || python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$config" >/dev/null 2>&1 || die "config is not valid JSON"
   [[ ! -L "$LIB_DIR/$STRICT_PLUGIN" ]] || die "HOS strict plugin directory cannot be a symbolic link"
-  [[ -f "$repo/opencode-plugins/$STRICT_PLUGIN/index.js" ]] || die "HOS strict plugin source is missing"
+  stage="activation release inventory"
+  stage_release
+  local s
+  for s in "${REQUIRED_RELEASE_FILES[@]}"; do
+    [[ -f "$release/$s" ]] || die "reviewed release is missing $s"
+  done
   stage="activation initial idle check"
   require_idle
   stage="activation snapshot"
@@ -368,12 +424,14 @@ do_activate() {
   run_activation_tests
   stage="activation final idle check"
   require_idle
-  trap on_exit EXIT; mutating=1
+  stage="activation final repository check"
+  require_reviewed_checkout
+  mutating=1
   mkdir -p "$LIB_DIR" "$BIN_DIR" "$SYSTEMD_DIR" "$CONFIG_DIR"
-  local s; for s in "${SCRIPTS[@]}"; do install -m 755 "$repo/scripts/$s" "$LIB_DIR/$s"; done
-  install -m 755 "$repo/docs/bench/$PROFILER_WITNESS" "$LIB_DIR/$PROFILER_WITNESS"
+  for s in "${SCRIPTS[@]}"; do install -m 755 "$release/scripts/$s" "$LIB_DIR/$s"; done
+  install -m 755 "$release/docs/bench/$PROFILER_WITNESS" "$LIB_DIR/$PROFILER_WITNESS"
   [[ -d "$LIB_DIR/$STRICT_PLUGIN" ]] || install -d -m 700 "$LIB_DIR/$STRICT_PLUGIN"
-  install -m 600 "$repo/opencode-plugins/$STRICT_PLUGIN/index.js" "$LIB_DIR/$STRICT_PLUGIN/index.js"
+  install -m 600 "$release/opencode-plugins/$STRICT_PLUGIN/index.js" "$LIB_DIR/$STRICT_PLUGIN/index.js"
   ln -sfn "$LIB_DIR/hos" "$BIN_DIR/hos"
   ln -sfn "$LIB_DIR/hos-activate" "$BIN_DIR/hos-activate"
   for s in "${PRESERVED_COMMANDS[@]}"; do
@@ -383,19 +441,19 @@ do_activate() {
   done
   ln -sfn "$LIB_DIR/hos-context" "$BIN_DIR/hos-context"
   ln -sfn "$LIB_DIR/hos-context-eval" "$BIN_DIR/hos-context-eval"
-  install -m 755 "$repo/scripts/opencode-wrapper.sh" "$BIN_DIR/opencode"
+  install -m 755 "$release/scripts/opencode-wrapper.sh" "$BIN_DIR/opencode"
   # Context data the installed scripts/hos-context reads via HERE/"context" (= $LIB_DIR/context).
   # Never clobber files already present at runtime (the preserve pattern install.sh uses for skills/host.env).
   install -d -m 700 "$LIB_DIR/context"
   local f; for f in extensions.json claude-mem.json; do
-    [[ -e "$LIB_DIR/context/$f" ]] || install -m 600 "$repo/context/$f" "$LIB_DIR/context/$f"
+    [[ -e "$LIB_DIR/context/$f" ]] || install -m 600 "$release/context/$f" "$LIB_DIR/context/$f"
   done
-  install -m 600 "$repo/context/extensions.json" "$LIB_DIR/context/release-extensions.json"
-  install -m 600 "$repo/config/opencode.json" "$LIB_DIR/context/managed-chat-opencode.json"
+  install -m 600 "$release/context/extensions.json" "$LIB_DIR/context/release-extensions.json"
+  install -m 600 "$release/config/opencode.json" "$LIB_DIR/context/managed-chat-opencode.json"
   # Herdr agent templates (hc run <role> reads these): additive only, so new
   # roles in a revision arrive while user-modified templates are preserved.
   local t; mkdir -p "$TEMPLATES_DIR"
-  for t in "$repo"/herdr/templates/*.md; do
+  for t in "$release"/herdr/templates/*.md; do
     [[ -f "$t" ]] || continue
     local base; base="$(basename "$t")"
     [[ -e "$TEMPLATES_DIR/$base" ]] || install -m 644 "$t" "$TEMPLATES_DIR/$base"
@@ -405,12 +463,12 @@ do_activate() {
   put_skill "codex/skills/local-worker/SKILL.md" "$AGENTS_DIR/skills/local-worker/SKILL.md"
   put_skill "context/skills/shared-context/SKILL.md" "$CLAUDE_CFG/skills/shared-context/SKILL.md"
   put_skill "context/skills/shared-context/SKILL.md" "$AGENTS_DIR/skills/shared-context/SKILL.md"
-  local u; for u in "$repo"/systemd/*.service "$repo"/systemd/*.timer; do [[ -f "$u" ]] && install -m 644 "$u" "$SYSTEMD_DIR/"; done
+  local u; for u in "$release"/systemd/*.service "$release"/systemd/*.timer; do [[ -f "$u" ]] && install -m 644 "$u" "$SYSTEMD_DIR/"; done
   if [[ -n "$config" ]]; then install -m 600 "$config" "$CONFIG_DIR/opencode.json"
   else echo "opencode.json untouched (pass --config FILE to replace)"; fi
   systemctl --user daemon-reload
   finished=1
-  echo "activated $head; rollback: $0 rollback --backup $backup"
+  echo "activated $revision; rollback: $0 rollback --backup $backup"
   hos doctor >/dev/null 2>&1 && echo "hos doctor ok" || echo "hos doctor non-zero (review)"
 }
 

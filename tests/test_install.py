@@ -509,6 +509,67 @@ cat <<'STATUS'"""))
         self.assertEqual((self.tmp / "agents-cfg" / "skills" / "shared-context" / "SKILL.md").read_text(),
                          "shared context repo\n")
 
+    def test_backup_and_activate_use_the_same_reviewed_package_inventory(self):
+        repo = self.make_full_repo("pinned-package")
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(git + ["mv", "herdr/templates/newrole.md", "herdr/templates/pinned-role.md"], check=True)
+        (repo / "systemd/hos-reviewed.timer").write_text("[Timer]\nOnBootSec=5min\n")
+        (repo / ".gitignore").write_text("systemd/local.timer\n")
+        subprocess.run(git + ["add", ".gitignore", "systemd/hos-reviewed.timer"], check=True)
+        subprocess.run(git + ["commit", "-qm", "Rename role and add reviewed timer"], check=True)
+        revision = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+        (repo / "herdr/templates/local.md").write_text("local notes\n")
+        (repo / "systemd/local.timer").write_text("# local fixture\n")
+        (repo / "harmless.txt").write_text("untracked notes\n")
+        backup = self.tmp / "pinned-backup"
+        result = self.run_cmd("backup", "--repo", str(repo), "--backup", str(backup))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = (backup / "manifest.txt").read_text()
+        self.assertIn(f"# repo_commit: {revision}\n", manifest)
+        self.assertIn("templates/pinned-role.md\t", manifest)
+        self.assertIn("systemd/hos-reviewed.timer\t", manifest)
+        self.assertNotIn("templates/local.md\t", manifest)
+        self.assertNotIn("systemd/local.timer\t", manifest)
+
+        result = self.run_cmd("activate", "--repo", str(repo), "--expect", revision, "--backup", str(backup))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tpl = self.tmp / "home/.config/herdr-core/templates"
+        self.assertEqual((tpl / "pinned-role.md").read_text(), "template newrole\n")
+        self.assertFalse((tpl / "newrole.md").exists())
+        self.assertFalse((tpl / "local.md").exists())
+        self.assertEqual((self.tmp / "sd/hos-reviewed.timer").read_text(), "[Timer]\nOnBootSec=5min\n")
+        self.assertFalse((self.tmp / "sd/local.timer").exists())
+        self.assertEqual(self.run_cmd("rollback", "--backup", str(backup)).returncode, 0)
+        self.assertFalse((tpl / "pinned-role.md").exists())
+        self.assertFalse((self.tmp / "sd/hos-reviewed.timer").exists())
+
+    def test_activate_refuses_missing_reviewed_required_package_file(self):
+        repo = self.make_full_repo("missing-release-file")
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(git + ["rm", "-q", "scripts/hos-supervisor"], check=True)
+        subprocess.run(git + ["commit", "-qm", "Remove supervisor from fixture revision"], check=True)
+        (repo / "scripts/hos-supervisor").write_text("# untracked fixture\n")
+        result = self.run_cmd("activate", "--repo", str(repo))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reviewed release is missing scripts/hos-supervisor", result.stderr)
+        self.assertEqual((self.tmp / "lib/hos").read_text(), "old-hos\n")
+        self.assertFalse((self.tmp / "state/repair-backups").exists())
+
+    def test_activate_rechecks_the_checkout_after_running_tests(self):
+        repo = self.make_full_repo("checkout-changed")
+        (repo / "tests/test_updates_fixture.py").write_text(
+            "from pathlib import Path\n"
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_update_fixture(self):\n"
+            "        Path('herdr/templates/newrole.md').write_text('updated fixture\\n')\n"
+        )
+        result = self.run_cmd("activate", "--repo", str(repo))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("activation final repository check", result.stderr)
+        self.assertIn("uncommitted tracked changes", result.stderr)
+        self.assertEqual((self.tmp / "lib/hos").read_text(), "old-hos\n")
+
     def test_templates_and_skills_backup_and_rollback(self):
         repo = self.make_full_repo("tplrepo2")
         tpl = self.tmp / "home" / ".config" / "herdr-core" / "templates"

@@ -429,9 +429,12 @@ def verify_memex_record(dream, response, args, checkout, transcript, source, ses
     return record
 
 
-def codex_contains_record(raw, record, parse):
+def codex_contains_record(raw, record, parse, *, branch=None):
+    lines = raw.splitlines()
+    if branch is not None and parse(lines[0])["payload"]["git"].get("branch") != branch.removeprefix("refs/heads/"):
+        return False
     matches = 0
-    for line in raw.splitlines()[1:]:
+    for line in lines[1:]:
         if not line.strip():
             continue
         row = parse(line)
@@ -448,7 +451,7 @@ def codex_contains_record(raw, record, parse):
     return matches == 1
 
 
-def claude_contains_record(raw, record, parse):
+def claude_contains_record(raw, record, parse, *, branch=None):
     event_id = record.get("event_id")
     if not isinstance(event_id, str) or not event_id:
         return False
@@ -459,6 +462,7 @@ def claude_contains_record(raw, record, parse):
     (event,) = events
     message = event.get("message")
     if (event["type"] != "assistant" or not isinstance(message, dict) or message.get("role") != "assistant"
+            or (branch is not None and event.get("gitBranch") != branch.removeprefix("refs/heads/"))
             or event.get("isApiErrorMessage", False) is not False
             or event.get("isCompactSummary", False) is not False):
         return False
@@ -508,7 +512,7 @@ def memex_export(args):
             count = capture["claude_metadata"](native, session, checkout)
             contains_record = claude_contains_record
         if (hashlib.sha256(native).hexdigest() != source_digest or count != assistant_events
-                or not contains_record(native, record, store["handover_json"])):
+                or not contains_record(native, record, store["handover_json"], branch=checkpoint.get("branch"))):
             raise ValueError("cited record does not match the exact captured native transcript")
         if transcript_export_anchor(store, args, checkout, artifacts, directory) != anchor:
             raise ValueError("approved export scope changed during verification")

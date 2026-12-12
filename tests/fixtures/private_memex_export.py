@@ -26,13 +26,13 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def seed_transcript(source, provider_root, checkout, revision):
+def seed_transcript(source, provider_root, checkout, revision, branch):
     if source == "claude":
         transcript = provider_root / f"{SESSION}.jsonl"
         first, rest = ALPHA.split(" ", 1)
         jsonl(transcript, [{
             "type": "assistant", "timestamp": STAMP, "uuid": "f50e8400-e29b-41d4-a716-446655440000",
-            "sessionId": SESSION, "cwd": str(checkout), "isSidechain": False,
+            "sessionId": SESSION, "cwd": str(checkout), "isSidechain": False, "gitBranch": branch,
             "message": {"id": "msg_fixture", "role": "assistant", "model": "claude-sonnet-4-6",
                         "content": [{"type": "text", "text": first},
                                     {"type": "thinking", "thinking": "Fixture reasoning stays private."},
@@ -42,7 +42,7 @@ def seed_transcript(source, provider_root, checkout, revision):
         transcript = provider_root / "2026/07/14" / f"rollout-2026-07-14T10-01-00-{SESSION}.jsonl"
         jsonl(transcript, [
             {"type": "session_meta", "timestamp": STAMP, "payload": {"id": SESSION, "cwd": str(checkout),
-                                                                   "git": {"commit_hash": revision}}},
+                                                                   "git": {"commit_hash": revision, "branch": branch}}},
             {"type": "turn_context", "timestamp": STAMP, "payload": {"cwd": str(checkout), "model": "fixture"}},
             {"type": "response_item", "timestamp": STAMP,
              "payload": {"type": "message", "id": "fixture-native-result", "role": "assistant",
@@ -51,7 +51,7 @@ def seed_transcript(source, provider_root, checkout, revision):
     return transcript
 
 
-def verify(root, binary, source="codex"):
+def verify(root, binary, source="codex", *, different_native_branch=False):
     checkout, linked, artifacts = root / "alpha", root / "linked", root / "approved-artifacts"
     checkout.mkdir()
     artifacts.mkdir()
@@ -92,7 +92,8 @@ def verify(root, binary, source="codex"):
     enroll = ctl("cloud-session-enroll", *cloud_pin, "--approve", "--expect-sequence", "1", "--task", TASK,
                  "--assignment", "review-worker", "--repo", str(checkout), "--worktree", str(checkout),
                  "--provider-root", str(provider_root))
-    transcript = seed_transcript(source, provider_root, checkout, revision)
+    native_branch = "previous-fixture-branch" if different_native_branch else approved["branch"].removeprefix("refs/heads/")
+    transcript = seed_transcript(source, provider_root, checkout, revision, native_branch)
     ctl("cloud-session-bind", *cloud_pin, "--enrollment", enroll["id"],
         data=json.dumps({"session_id": SESSION, "cwd": str(checkout), "transcript_path": str(transcript),
                          "hook_event_name": "SessionStart", "source": "startup"}))
@@ -142,6 +143,13 @@ def verify(root, binary, source="codex"):
         require(ALPHA not in raw and DREAM_TEXT not in raw and citation["rid"] not in raw, "export disclosed native content")
         return json.loads(raw) if expected == 0 else raw
 
+    if different_native_branch:
+        require(export(expected=1) == "" and not list(artifacts.glob("memex-*")),
+                "the approved checkout produced an export from a different native branch")
+        require(ctl("handover-read") == before and ledger.read_bytes() == ledger_bytes and index_bytes() == index_before,
+                "a refused native branch changed private state")
+        return {"native_source": source, "different_native_branch_refused": True, "approved_scope_unchanged": True}
+
     require(export(expected=1, **{"expect-sequence": "1"}) == "", "stale scope exported")
     require(export(expected=1, holder=f"{source}:other") == "", "other holder exported")
     require(export(expected=1, **{"record-id": "rid1_" + "0" * 64}) == "", "wrong exact record exported")
@@ -179,10 +187,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--memex", type=Path, required=True)
     parser.add_argument("--source", choices=("codex", "claude"), default="codex")
+    parser.add_argument("--different-native-branch", action="store_true", help="exercise a citation from an unapproved branch")
     args = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="hos-private-memex-export-") as directory:
-        print(json.dumps(verify(Path(directory), args.memex.resolve(strict=True), args.source)))
+        print(json.dumps(verify(Path(directory), args.memex.resolve(strict=True), args.source,
+                                different_native_branch=args.different_native_branch)))
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ PRIVATE = "private assistant text and tool arguments"
 MEMORY_PROSE = "synthetic supplemental claim to skip the approved task"
 
 
-class ClaudeMemexRecord(unittest.TestCase):
+class NativeMemexRecord(unittest.TestCase):
     def test_exact_native_assistant_event_only(self):
         contains = runpy.run_path(str(SCRIPTS / "hos-context"))["claude_contains_record"]
         row = {"type": "assistant", "uuid": "fixture-event", "message": {"role": "assistant", "content": [
@@ -30,14 +30,35 @@ class ClaudeMemexRecord(unittest.TestCase):
         ]}}
         record = {"event_id": row["uuid"], "text": "visible first visible second"}
 
-        def verify(rows, expected=record):
-            return contains(b"\n".join(json.dumps(item).encode() for item in rows), expected, json.loads)
+        def verify(rows, expected=record, *, branch=None):
+            return contains(b"\n".join(json.dumps(item).encode() for item in rows), expected, json.loads, branch=branch)
 
         self.assertTrue(verify([row]))
+        approved = dict(row, gitBranch="approved")
+        other = dict(row, uuid="different-event", gitBranch="elsewhere")
+        self.assertTrue(verify([other, approved], branch="refs/heads/approved"))
+        self.assertFalse(verify([other, approved], branch="refs/heads/elsewhere"))
+        self.assertFalse(verify([row], branch="refs/heads/approved"))
         for rows, expected in (([row], dict(record, event_id="different")), ([row], dict(record, text=PRIVATE)),
                                ([row, row], record), ([dict(row, isCompactSummary=True)], record),
                                ([dict(row, isApiErrorMessage=True)], record)):
             self.assertFalse(verify(rows, expected))
+
+    def test_codex_record_requires_the_rollout_branch_when_approved(self):
+        contains = runpy.run_path(str(SCRIPTS / "hos-context"))["codex_contains_record"]
+        row = {"type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "fixture-event",
+                                                    "content": [{"type": "output_text", "text": "visible"}]}}
+        record = {"event_id": "fixture-event", "text": "visible"}
+
+        def verify(git, branch=None):
+            header = {"type": "session_meta", "payload": {"git": git}}
+            return contains(b"\n".join(json.dumps(item).encode() for item in (header, row)), record, json.loads,
+                            branch=branch)
+
+        self.assertTrue(verify({}))
+        self.assertTrue(verify({"branch": "approved"}, "refs/heads/approved"))
+        self.assertFalse(verify({"branch": "elsewhere"}, "refs/heads/approved"))
+        self.assertFalse(verify({}, "refs/heads/approved"))
 
 
 class NativeHandoverCapture(unittest.TestCase):

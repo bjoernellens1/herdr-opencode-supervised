@@ -1,6 +1,7 @@
 """Opt-in native Pi adapter for an already-owned HOS GPU worker."""
 
 import argparse
+import base64
 from contextlib import ExitStack, contextmanager, closing
 from dataclasses import dataclass
 from enum import Enum
@@ -35,6 +36,10 @@ SCRIPTS = Path(__file__).resolve().parent
 MODEL = "hos-qwen4"
 BRIDGE_PORT = 18377
 MAX_JSON = 8 * 1024 * 1024
+MAX_IMAGE_FILES = 3
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_IMAGE_SIDE = 4096
+PNG_DATA_URL = "data:image/png;base64,"
 BASE_TOOLS = ("read", "grep", "find", "ls", "bash")
 ROLES = {"implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor"}
 WRITE_ROLES = {"implementer", "tester", "documenter", "light-editor"}
@@ -119,6 +124,7 @@ class PiWorkerSpec:
     writable_files: tuple[Path, ...] = ()
     backend: PiBackend = PiBackend.GPU
     shared: bool = False
+    image_files: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -208,6 +214,7 @@ def validate(spec):
     require(not spec.writable_files or spec.role in WRITE_ROLES, "read-only Pi role cannot modify workspace files")
     policy = role_policy(spec.role)
     writes = tuple(Path(item) for item in spec.writable_files)
+    images = tuple(Path(item) for item in spec.image_files)
     require(len(writes) == len(set(writes)) and len(writes) <= 64, "invalid Pi writable file scope")
     for relative in writes:
         require(not relative.is_absolute() and relative.parts and ".." not in relative.parts
@@ -217,6 +224,13 @@ def validate(spec):
         path = canonical(worktree / relative)
         info = path.stat()
         require(path.is_file() and info.st_nlink == 1 and info.st_uid == os.getuid(), "Pi can edit only owned existing files")
+    if images:
+        require(not spec.shared and spec.context == 262144, "Pi image input requires the standalone 256K vision profile")
+        require(len(images) == len(set(images)) <= MAX_IMAGE_FILES, "invalid Pi image file scope")
+        for relative in images:
+            require(not relative.is_absolute() and ".." not in relative.parts and relative.suffix.lower() == ".png",
+                    "Pi image inputs must be workspace-relative PNGs")
+            require(readable(policy, relative), "HOS role policy denies the requested Pi image file")
     work_info = worktree.stat()
     identity = {"backend": spec.backend.value, "workspace": str(worktree), "workspace_identity": [work_info.st_dev, work_info.st_ino],
                 "role": spec.role, "context": spec.context, "effort": spec.effort, "output_limit": spec.output_limit,
@@ -226,6 +240,8 @@ def validate(spec):
                 "numbered_read_sha256": hashlib.sha256(numbered_read_extension()).hexdigest()}
     if spec.shared:
         identity["shared"] = True
+    if images:
+        identity["image_files"] = list(map(str, images))
     return identity
 
 
@@ -287,8 +303,16 @@ def owner_record(spec, identity):
     private(path, False, mode=0o600)
     require(path.stat().st_size <= 16 * 1024, "oversized Pi owner record")
     record = json.loads(path.read_text())
-    require(record.keys() == {"identity", "session_id"} and record["identity"] == identity
+    fields = {"identity", "session_id"}
+    if spec.image_files:
+        fields.add("image_urls_sha256")
+    require(isinstance(record, dict) and record.keys() == fields and record["identity"] == identity
             and native_uuid(record["session_id"]), "Pi session is owned by a different assignment specification")
+    if spec.image_files:
+        digests = record["image_urls_sha256"]
+        require(isinstance(digests, list) and len(digests) == len(spec.image_files)
+                and all(isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest) for digest in digests),
+                "Pi session has invalid approved image digests")
     return record
 
 
@@ -732,6 +756,8 @@ def configure(control, spec):
     write_json(config / "settings.json", settings)
     model = {"id": MODEL, "name": MODEL, "reasoning": spec.effort != "off", "input": ["text"],
              "contextWindow": spec.context, "maxTokens": spec.output_limit}
+    if spec.image_files:
+        model["input"].append("image")
     write_json(config / "models.json", {"providers": {"hos": {"baseUrl": f"http://127.0.0.1:{BRIDGE_PORT}/v1",
                "apiKey": "local-placeholder", "api": "openai-completions", "models": [model]}}})
 
@@ -868,21 +894,67 @@ def git_view(worktree, target, policy, omitted):
     return {Path(os.fsdecode(path)) for oid, path, blocked in blobs if not blocked and oid in denied}
 
 
-def valid_messages(messages):
+def stage_image_files(control, image_files):
+    """Stage only bounded bytes from the policy-filtered, read-only view."""
+    view = control / "work"
+    attachments = control / "images"
+    attachments.mkdir(mode=0o700)
+    paths, digests = [], []
+    remaining = MAX_IMAGE_BYTES
+    for index, relative in enumerate(image_files, 1):
+        source = canonical(view / relative)
+        require(source.is_file(), "Pi image input was excluded by the workspace policy")
+        with source.open("rb") as stream:
+            data = stream.read(remaining + 1)
+        require(len(data) <= remaining, "Pi image inputs exceed the combined byte limit")
+        require(len(data) >= 33 and data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"),
+                "invalid Pi PNG input")
+        width, height = struct.unpack_from(">II", data, 16)
+        require(0 < width <= MAX_IMAGE_SIDE and 0 < height <= MAX_IMAGE_SIDE,
+                "Pi PNG input exceeds the dimension limit")
+        destination = attachments / f"{index}.png"
+        destination.write_bytes(data)
+        remaining -= len(data)
+        paths.append(f"@/control/images/{destination.name}")
+        digests.append(hashlib.sha256(PNG_DATA_URL.encode("ascii") + base64.b64encode(data)).hexdigest())
+    return paths, digests
+
+
+def valid_messages(messages, image_digests=(), *, require_images=False):
     if not isinstance(messages, list) or not messages:
         return False
+    seen_user = False
+    observed_images = []
     for item in messages:
         if not isinstance(item, dict) or item.get("role") not in {"system", "developer", "user", "assistant", "tool"}:
             return False
+        first_user = item["role"] == "user" and not seen_user
+        seen_user = seen_user or first_user
         content = item.get("content")
         if content is None and item["role"] == "assistant":
             continue
         if isinstance(content, str):
             continue
-        if not isinstance(content, list) or not all(isinstance(part, dict) and part.get("type") == "text"
-                                                    and isinstance(part.get("text"), str) for part in content):
+        if not isinstance(content, list):
             return False
-    return True
+        for part in content:
+            if not isinstance(part, dict):
+                return False
+            if part.get("type") == "text" and isinstance(part.get("text"), str):
+                continue
+            if not (first_user and image_digests and part.get("type") == "image_url"
+                    and part.keys() == {"type", "image_url"}):
+                return False
+            image = part["image_url"]
+            if not isinstance(image, dict) or image.keys() != {"url"}:
+                return False
+            url = image["url"]
+            if not isinstance(url, str) or not url.startswith(PNG_DATA_URL):
+                return False
+            observed_images.append(hashlib.sha256(url.encode()).hexdigest())
+    if not observed_images:
+        return not require_images
+    return tuple(observed_images) == tuple(image_digests)
 
 
 class ModelRelay(BaseHTTPRequestHandler):
@@ -915,7 +987,9 @@ class ModelRelay(BaseHTTPRequestHandler):
             tools = request.get("tools") or []
             names = [entry["function"]["name"] for entry in tools]
             valid = (len(raw) == size and request.get("model") == MODEL and request.get("stream") is True
-                     and valid_messages(request.get("messages")) and len(set(names)) == len(names)
+                     and valid_messages(request.get("messages"), self.server.image_digests,
+                                        require_images=self.server.require_images)
+                     and len(set(names)) == len(names)
                      and set(names) <= self.server.tools)
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             return self.send_error(400)
@@ -972,12 +1046,13 @@ class ModelRelay(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def model_relay(path, spec, tools, session_id, timeout, *, target=None):
+def model_relay(path, spec, tools, session_id, timeout, *, target=None, image_digests=(), require_images=False):
     class PrivateRelay(socketserver.ThreadingUnixStreamServer):
         daemon_threads = True
 
     with PrivateRelay(str(path), ModelRelay) as server:
         server.spec, server.tools, server.session_id = spec, set(tools), session_id
+        server.image_digests, server.require_images = image_digests, require_images
         server.target = target or (18080, "/v1/chat/completions", {})
         server.requests, server.admit, server.upstream_timeout = 0, threading.Lock(), timeout
         server.connections, server.connections_lock, server.closing = set(), threading.Lock(), False
@@ -1064,11 +1139,20 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
             if entry.is_file() or entry.is_symlink():
                 entry.unlink()
             require(alias not in writable, "Pi writable file aliases an object excluded by the workspace policy")
+        file_arguments, image_digests = [], []
+        if spec.image_files:
+            if owner is None:
+                file_arguments, image_digests = stage_image_files(control, spec.image_files)
+            else:
+                image_digests = owner["image_urls_sha256"]
         if owner is None:
             create = sandbox(spec, control, [NODE, "--input-type=module", "-e", SESSION_BOOT])
             session_id = sp.check_output(create, text=True, timeout=15).strip()
             require(native_uuid(session_id), "Pi SDK did not return a canonical native UUID")
-            write_json(spec.state_dir / "owner.json", {"identity": identity, "session_id": session_id})
+            record = {"identity": identity, "session_id": session_id}
+            if spec.image_files:
+                record["image_urls_sha256"] = image_digests
+            write_json(spec.state_dir / "owner.json", record)
         print(json.dumps({"type": "pi_session", "sessionID": session_id}), file=stdout, flush=True)
         tools = BASE_TOOLS + (("edit", "write") if spec.writable_files else ())
         selector = ["--session", "/session/" + previous.name] if previous is not None else ["--session-id", session_id]
@@ -1076,9 +1160,10 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
                "--append-system-prompt", "/control/role.txt", "--session-dir", "/session", *selector,
                "--tools", ",".join(tools), "--offline", "--no-approve", "--no-extensions",
                "--extension", "/control/hos-numbered-read.mjs", "--no-skills",
-               "--no-mcp", "--no-context-files", "--no-prompt-templates", "--no-themes", "--", prompt]
+               "--no-mcp", "--no-context-files", "--no-prompt-templates", "--no-themes", *file_arguments, "--", prompt]
         relay = Path(directory) / "model.sock"
-        with model_relay(relay, spec, tools, session_id, timeout, target=target), tempfile.TemporaryFile() as raw:
+        with model_relay(relay, spec, tools, session_id, timeout, target=target, image_digests=image_digests,
+                         require_images=bool(file_arguments)), tempfile.TemporaryFile() as raw:
             child = sp.Popen(sandbox(spec, control, cli, relay, writable=writable), stdin=sp.DEVNULL,
                              stdout=raw, stderr=stderr, env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
                              pass_fds=tuple(writable.values()))
@@ -1116,6 +1201,7 @@ def main():
     parser.add_argument("--step-limit", type=int, required=True)
     parser.add_argument("--lease-fd", type=int, action="append", default=[])
     parser.add_argument("--writable-file", type=Path, action="append", default=[])
+    parser.add_argument("--image-file", type=Path, action="append", default=[])
     parser.add_argument("--session-id")
     parser.add_argument("--shared-worker")
     parser.add_argument("--shared-registration")
@@ -1127,7 +1213,8 @@ def main():
         parser.error("Shared Pi requires both launcher registration fields")
     registration = (args.shared_worker, args.shared_registration) if shared else None
     spec = PiWorkerSpec(args.worktree, args.state_dir, args.package_prefix, args.role, args.context,
-                        args.effort, args.output_limit, args.step_limit, tuple(args.writable_file), shared=shared)
+                        args.effort, args.output_limit, args.step_limit, tuple(args.writable_file),
+                        shared=shared, image_files=tuple(args.image_file))
     try:
         prompt = sys.stdin.buffer.read(32001).decode("utf-8")
         result = run(spec, prompt, sys.stdout, sys.stderr, session_id=args.session_id,

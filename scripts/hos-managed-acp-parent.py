@@ -57,7 +57,7 @@ def action_identity(kind, scope, text=None):
 
 class ManagedActions:
     def __init__(self, *, project, holder, generation, worker, worktree, revision, model, agent,
-                 native, controller, broker_call, broker_finished):
+                 native, controller, broker_call, broker_finished, harness="opencode"):
         target = WORKER.fullmatch(worker)
         if (target is None or project == "default" or not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder)
                 or type(generation) is not int or not 1 <= generation <= 2**63 - 1):
@@ -74,9 +74,12 @@ class ManagedActions:
         expected = {"worker": worker, "worktree": self.worktree, "revision": self.revision, "model": model, "agent": agent}
         if not isinstance(broker, dict) or any(broker.get(key) != value for key, value in expected.items()):
             raise RuntimeError("private broker does not match the pinned worker, checkout and local model role")
+        session_patterns = {"opencode": r"ses_[0-9A-Za-z]+", "pi": r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"}
+        if harness not in session_patterns or broker.get("harness", "opencode") != harness:
+            raise RuntimeError("private broker does not match the pinned harness")
         self.session = broker.get("session")
         self.invocation = broker.get("invocation")
-        if (not isinstance(self.session, str) or not re.fullmatch(r"ses_[0-9A-Za-z]+", self.session)
+        if (not isinstance(self.session, str) or not re.fullmatch(session_patterns[harness], self.session)
                 or not isinstance(self.invocation, str) or not HEX_ID.fullmatch(self.invocation)):
             raise RuntimeError("private broker did not return valid native session and invocation IDs")
 

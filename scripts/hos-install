@@ -20,7 +20,7 @@ AGENTS_DIR="${HOS_AGENTS_DIR:-$HOME/.agents}"
 SCRIPTS=(hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp
          hos-acp hos-transcript-follow hos-context hos-context-eval
          hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution
-         hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py
+         hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py hos-pi-acp
          hos_pi_worker.py hos_gpu_activity.py hos_xdna_activity.py hos_overlap_measure.py
          hos_rocp_session.py hos_rocp_unit.py hos_rocp_activity.py hos_rocp_lifecycle.py hos_rocp_clock.py)
 PROFILER_WITNESS=gufo-profiler-clock.py

@@ -66,7 +66,7 @@ class Effects:
             self.current = {"Id": cid, "Image": "sha256:" + IMAGE, "State": {"Running": True},
                             "Config": {"Labels": {f"{label}.phase": name, f"{label}.run": self.fixture.run_id,
                                                   f"{label}.invocation": epoch}}}
-        if command == "stop":
+        if command in ("stop", "reset-failed"):
             self.state = stopped()
             self.current = None
         return SimpleNamespace(stdout="")
@@ -144,6 +144,20 @@ class GufoGatewayFixture(unittest.TestCase):
                     fixture.allow_fresh()
                 self.assertFalse((fixture.root / "fresh.allowed.json").exists())
                 effects.current = None
+
+    def test_cleanup_resets_only_the_exact_attested_failure(self):
+        for known in (True, False):
+            with self.subTest(known=known), controls() as (fixture, effects):
+                with stage(fixture):
+                    fixture.ctl("start", UNIT)
+                    old = fixture.attest("fault")
+                    effects.state = stopped(old["invocation"] if known else "", "75")
+                    effects.current = None
+                proof = LAUNCH["read_receipt"](fixture.root / "failed-state.json")
+                self.assertEqual(proof["attested"], old)
+                self.assertEqual(proof["same_invocation"], known)
+                self.assertEqual(("reset-failed", (UNIT,)) in effects.calls, known)
+                self.assertEqual(effects.state["ActiveState"], "inactive" if known else "failed")
 
     def test_cleanup_refuses_unowned_invocation_and_foreign_container(self):
         for mismatch in ("unit", "container"):

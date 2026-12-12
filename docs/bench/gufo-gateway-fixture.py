@@ -121,6 +121,8 @@ class GatewayUnit:
         leases = LAUNCH["lease_rows"](self.runtime / "hos")
         for backend in ("gpu", "npu"):
             self.effects.assert_off(backend)
+        self.initial_state = self.effects.service(timeout=5)["ActiveState"]
+        require(self.initial_state in OFF, "the GPU unit changed before fixture staging")
         self.root.mkdir(mode=0o700)
         with (self.root / "runner.guard").open("x") as guard:
             snapshot = {key: value for key, value in settings.items() if key in PROFILE_KEYS}
@@ -236,6 +238,7 @@ class GatewayUnit:
                 self.verify_running(phase, must_exist=False)
             else:
                 self.effects.assert_off("gpu")
+                return subprocess.CompletedProcess([command, *args], 0, stdout="", stderr="")
         return self.effects.ctl(command, *args, **options)
 
     def private_lane(self, gateway):
@@ -256,6 +259,23 @@ class GatewayUnit:
         if state["ActiveState"] not in OFF:
             self.ctl("stop", UNIT)
         self.effects.assert_off("gpu")
+        failed = self.effects.service(timeout=5)
+        if failed["ActiveState"] == "failed":
+            phase = "fresh" if self.launch("fresh") is not None else "fault"
+            witness = self.verified.get(phase)
+            exact = witness is not None and failed["InvocationID"] == witness["invocation"]
+            reset = exact and self.initial_state == "inactive"
+            LAUNCH["write_receipt"](self.root / "failed-state.json", {
+                "initial_state": self.initial_state, "observed": failed, "attested": witness,
+                "same_invocation": exact, "reset_authorized": reset,
+            })
+            if reset:
+                # The experiment leases still fence all ordinary GPU starters.
+                self.staged()
+                require(self.effects.service(timeout=5) == failed, "failed invocation changed before reset")
+                self.effects.ctl("reset-failed", UNIT)
+                require(self.effects.service(timeout=5)["ActiveState"] == "inactive",
+                        "the attested failed invocation did not reset to the original inactive state")
         self.check_dropin()
         self.dropin.unlink()
         self.effects.ctl("daemon-reload")

@@ -568,6 +568,27 @@ The fixture uses real Herdr, OpenCode, and the private gateway handler with
 scripted inference and a synthetic cloud holder. Installed Gufo device-loss
 and authenticated provider recovery require their own qualification.
 
+For live worker-session continuity, use the installed Q4/MTP 128K single-slot
+Gufo profile from an exclusive HOS experiment.
+
+```bash
+hos experiment --exclusive -- python3 -B tests/fixtures/private_hos_live_worker_handback.py \
+  --live --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode
+```
+
+On 2026-12-12, two runs kept the same Herdr worker terminal and OpenCode
+2.5.1 session across staged handback, generation-3 claim and the old
+supervisor's exit. In each run the new owner delivered exactly one approved
+follow-up. Gufo returned the original code from session history and HOS
+acknowledged both verified reply receipts. Gufo received two primary
+requests per run. A private relay answered the background title locally.
+The worker used a benchmark-specific tool-free role and greedy decoding.
+The minimum available memory was at least 69.06 GiB in both runs, and the
+server drained before releasing both leases. The normal host service states
+and external NPU holders matched the pre-run checks. The cloud identity and
+quota signal were synthetic. The same fixture runs a scripted provider
+when invoked without `--live`.
+
 ### Escalation after a proactive local-first bootstrap
 
 For a verified proactive bootstrap, stage with `--cloud-holder` instead of `--recovery-signal`.

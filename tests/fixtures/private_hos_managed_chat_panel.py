@@ -280,6 +280,8 @@ def panel_driver(args):
                     "native continuation reused the stopped execution or its action receipt")
             until(lambda: request("action", invocation=invocation, handle=handle)["state"] == "applied",
                   "panel continuation did not leave an applied receipt")
+            until(lambda: (status := request("status", invocation=invocation))["state"] == "finished"
+                  and status["execution"] == continued["execution"], "the panel's continuation did not finish")
             time.sleep(1.2)
             shot("continued.png")
             require(app_alive().get("errors") == [], "private Agent Chat window reported errors during continuation")

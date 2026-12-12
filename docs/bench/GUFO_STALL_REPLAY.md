@@ -298,3 +298,13 @@ A separate managed invocation with the ordinary launcher completed a new
 and external NPU holders matched the pre-run checks. The injected request
 was sent once. Physical reset, scheduler-stall expiry, and automatic gateway
 replacement after a real GPU failure remain separate acceptance checks.
+
+Add `--case blocked-writer-watchdog` to exercise Gufo's built-in forced-exit
+watchdog. The same guarded launcher keeps one streaming client connected
+while the upstream helper blocks its HTTP writer. The test arms one HIP
+fault only after the writer blocks, correlates the single fault request to
+the managed invocation, and requires native loss, shutdown and ordinary
+exit status 75 between nine and thirteen seconds after arming. It then
+starts a fresh managed invocation and verifies a new completion and
+cleanup. The forced-exit watchdog starts after confirmed device loss.
+Expiry of the configurable scheduler stall timer is a separate check.

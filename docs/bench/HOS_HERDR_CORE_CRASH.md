@@ -64,3 +64,23 @@ matching managed terminal.
 candidate's exit. The current launcher therefore keeps the generation pending.
 Independent exit proof for this native outcome and authenticated provider
 recovery remain open.
+
+## Linux scope proof of concept
+
+```sh
+python3 -B tests/fixtures/private_hos_holder_cgroup.py
+```
+
+In the workstation's systemd user manager, a detached child with an empty
+environment stayed in its original cgroup v2 scope after its exact parent
+exited. The fixture pinned the scope's invocation, boot ID and cgroup
+identity. It refused release while the scope was populated. A controlled
+stop delivered SIGTERM to the exact child, its pidfd confirmed exit, and
+the manager unloaded the anchored scope. The successful receipt records
+the exact manager stop and scope removal.
+
+The host run used fixture `b744bf4`. Its private
+`native-holder-cgroup-witness.qT5oMK/verification.json` receipt has SHA-256
+`7fd5ee71c9d32c9585dd7aae844aa225e3fd8c367c7e7697d73a78e651bf9ade`.
+The production HOS launcher still needs to record this boundary before
+launch and verify attributable exit during reconciliation.

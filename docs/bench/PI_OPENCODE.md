@@ -25,3 +25,38 @@ Gufo reported usage on all 21 requests and zero cached tokens. Cumulative input 
 All five arms made the exact edit and recalled the right key without tools. Each replied `continuation_key=AX7-HAWK` on one line, so the exact raw-value check failed in all five arms. The prompt asked for one line and left the key prefix implicit. The edit acceptance checked file contents. The assistant also added prose around `DONE` in the stock OpenCode and Q8/Pi arms.
 
 Pi used 24% fewer cumulative prompt tokens on Q4 and 23% fewer on Q8 compared with lean OpenCode. Peak prompts were 23% and 22% smaller, respectively. Q8 took 48% longer with Pi and 37% longer with lean OpenCode at the same observed acceptance. One small edit and one short continuation give a measurement of harness overhead. Reasoning-heavy tasks, long sessions, and managed Pi permissions remain unqualified by this pilot.
+
+## Full 12-task finalist suite
+
+The full comparison reuses the 12 frozen HOS tasks at `6c963df` from the
+[matched OpenCode benchmark](Q8_TASKS.md). Pi 1.10.0 runs each task once
+with Q4/MTP and Q8/MTP on Gufo 0.41.0 build `06aea4c`, at 256K and one
+slot. The archived task source, user prompts, role prompts, requested
+seed 309, role-specific reasoning and output limits, and 420-second trial
+cutoff are pinned. The Pi shell and native file tools use a fresh isolated
+worktree, with only the exact repair file writable for the three
+implementation tasks. The private network permits only the reserved Gufo
+endpoint through the controlled relay. Retained RAM and SSD checkpoints
+are disabled. Gufo's live in-slot prefix reuse remains enabled.
+
+The `--frozen` directory contains the archived `agent_trials.py` and
+`score_repairs.py` from the OpenCode campaign. The runner verifies both
+file digests before loading the original task data and fixture generator.
+Set `$pi_package` to the official pinned Pi npm prefix and `$receipt` to a
+new private output directory.
+
+```bash
+python3 -B docs/bench/pi-finalists.py --check-only \
+  --pi-package "$pi_package" --frozen "$frozen"
+hos experiment --exclusive -- python3 -B docs/bench/pi-finalists.py \
+  --quant both --pi-package "$pi_package" --frozen "$frozen" --out "$receipt"
+python3 -B docs/bench/pi-finalists.py --score-repairs \
+  --pi-package "$pi_package" --frozen "$frozen" --out "$receipt"
+```
+
+The independent repair checks use the frozen target file and original
+pytest selection. Reviews, exploration, and supervision use anonymized
+answer pairs with the original acceptance rubric and separate completion
+and write-scope checks. Some answers included their worktree path. Compare
+elapsed time and provider-side usage across matched quantizations. The
+elapsed metric excludes model loading and includes rejected attempts.

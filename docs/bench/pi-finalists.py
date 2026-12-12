@@ -24,7 +24,6 @@ from functools import cache
 REPO = Path(__file__).resolve().parents[2]
 STATE = Path.home() / ".local/state/hos"
 FROZEN = STATE / "benchmarks/q4-q8-agent-6c963df"
-PACKAGE = STATE / "release-verification/pi-opencode.XfcaiT/package"
 SOURCE = "6c963dfdf7b16cec1f5dce28b493d7ccbdd7d353"
 FIXTURE_DIGEST = "00e0f68be36ac40b42606e9b3c110d25cf902d1b6e00fed69d64649841a3c0f6"
 SCORER_DIGEST = "b117776e58ceecd8372a909d2baeec1dff555d74dec0183bc0202b28a4bf29b9"
@@ -485,7 +484,7 @@ def main():
     mode.add_argument("--quant", choices=("q4", "q8", "both"))
     mode.add_argument("--score-repairs", action="store_true")
     parser.add_argument("--frozen", type=Path, default=FROZEN)
-    parser.add_argument("--pi-package", type=Path, default=PACKAGE)
+    parser.add_argument("--pi-package", type=Path, required=True)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--tasks", type=lambda value: value.split(","))
     args = parser.parse_args()

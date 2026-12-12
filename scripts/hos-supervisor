@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS quota_recoveries(
 CREATE TABLE IF NOT EXISTS quota_owner_pins(
     signal_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, generation INTEGER NOT NULL,
     natural_key TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS quota_account_evidence(
+    signal_id INTEGER PRIMARY KEY, scope TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS exhaustion_keys(
     project TEXT NOT NULL, source TEXT NOT NULL, recovery_id INTEGER NOT NULL,
     natural_key TEXT NOT NULL, signal_id INTEGER NOT NULL UNIQUE, display_key TEXT NOT NULL,
@@ -525,33 +527,40 @@ def quota_state(rows, now, max_age, source=None):
             "signal_id": newest["id"], "since": newest["ts"]}
 
 
-def recovery_exhaustion(db, project, source, now):
+def recovery_exhaustion(db, project, source, now, *, require_authority=False):
     current = db.execute(
-        "SELECT s.id, s.kind, s.ts, p.holder, p.generation FROM signals s "
+        "SELECT s.id, s.kind, s.ts, p.holder, p.generation, q.scope FROM signals s "
         "LEFT JOIN quota_owner_pins p ON p.signal_id=s.id "
+        "LEFT JOIN quota_account_evidence q ON q.signal_id=s.id "
         "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) "
         "ORDER BY s.ts DESC, s.id DESC LIMIT 1",
         (project, source, *QUOTA_KINDS),
     ).fetchone()
     if current is None or current["kind"] != "quota_exhausted" or current["ts"] is None:
         return None
+    pin = (current["holder"], current["generation"])
     if now - current["ts"] < DEFAULT_QUOTA_MAX_AGE:
-        return current
+        if not require_authority:
+            return current
+        owner = owner_row(db, project)
+        if owner and (owner["holder"], owner["generation"], owner["state"]) == (*pin, "active"):
+            return current
 
     # Freshness still gates activation. An already-active local takeover can
     # keep its original cloud episode across a long provider reset.
-    pin = (current["holder"], current["generation"])
     if not pin[0]:
         return None
+    scope = current["scope"] if require_authority else None
     activation = db.execute(
         "SELECT a.signal_id, a.created FROM activations a "
         "JOIN owner o ON o.project=a.project AND o.holder=a.local_holder "
         "AND o.generation=a.generation AND o.state='active' "
         "JOIN quota_owner_pins p ON p.signal_id=a.signal_id "
         "AND p.holder=a.cloud_holder AND p.generation=a.cloud_generation "
+        "LEFT JOIN quota_account_evidence q ON q.signal_id=a.signal_id "
         "WHERE a.project=? AND a.source=? AND a.cloud_holder=? AND a.cloud_generation=? "
-        "AND a.state='active' AND a.created>=?",
-        (project, source, *pin, current["ts"]),
+        "AND a.state='active' AND a.created>=? AND (? IS NULL OR q.scope=?)",
+        (project, source, *pin, current["ts"], scope, scope),
     ).fetchone()
     if activation and quota_episode(db, project, source, activation["created"], pin) == activation["signal_id"]:
         return current
@@ -578,6 +587,12 @@ def cmd_signal(args):
         raise Usage("quota ownership pins require a matching cloud holder, positive generation and exhaustion or matched recovery")
     pin = UNMANAGED_QUOTA_PIN if args.expect_unmanaged else expected_pin
     pinned = pin != (None, None)
+    account_scope = args.account_scope
+    if account_scope is not None and (
+        args.source != "codex" or args.expect_unmanaged or not pinned
+        or not HANDOVER_DIGEST.fullmatch(account_scope)
+    ):
+        raise Usage("account scope requires a pinned Codex quota observation and a SHA-256 digest")
     detail = args.detail if args.detail is not None else "{}"
     try:
         parsed = json.loads(detail)
@@ -599,8 +614,10 @@ def cmd_signal(args):
             print(json.dumps({"stale": True}))
             return EXIT_OK
         if expected is not None:
-            current = recovery_exhaustion(db, args.project, args.source, time.time())
-            if current is None or current["id"] != expected or (current["holder"], current["generation"]) != pin:
+            current = recovery_exhaustion(db, args.project, args.source, time.time(),
+                                          require_authority=account_scope is not None)
+            if (current is None or current["id"] != expected or (current["holder"], current["generation"]) != pin
+                    or current["scope"] != account_scope):
                 db.rollback()
                 print(json.dumps({"stale": True}))
                 return EXIT_OK
@@ -610,6 +627,17 @@ def cmd_signal(args):
             db.rollback()
             print(json.dumps({"stale": True}))
             return EXIT_OK
+        if account_scope is not None:
+            other_scope = db.execute(
+                "SELECT 1 FROM quota_account_evidence q JOIN signals s ON s.id=q.signal_id "
+                "JOIN quota_owner_pins p ON p.signal_id=q.signal_id "
+                "WHERE s.project=? AND s.source=? AND p.holder=? AND p.generation=? AND q.scope!=? LIMIT 1",
+                (args.project, args.source, *pin, account_scope),
+            ).fetchone()
+            if other_scope:
+                db.rollback()
+                print(json.dumps({"stale": True}))
+                return EXIT_OK
         exhaustion = args.kind == "quota_exhausted"
         recovery_id = 0
         display_key = dedupe
@@ -659,6 +687,9 @@ def cmd_signal(args):
             record.update(natural_key=dedupe, recovery_id=recovery_id)
         if (exhaustion and pinned) or args.expect_unmanaged:
             db.execute("INSERT INTO quota_owner_pins VALUES (?,?,?,?)", (cur.lastrowid, *pin, dedupe))
+        if account_scope is not None:
+            db.execute("INSERT INTO quota_account_evidence(signal_id, scope) VALUES (?,?)",
+                       (cur.lastrowid, account_scope))
         if args.expect_unmanaged:
             record["observed_unmanaged"] = True
         elif pinned:
@@ -706,10 +737,14 @@ def cmd_quota_status(args):
         (args.project, args.source, QUOTA_KINDS[0], QUOTA_KINDS[1]))]
     now = time.time()
     status = quota_state(rows, now, args.max_age, source=args.source)
-    if args.for_recovery and status["status"] == "unknown":
-        current = recovery_exhaustion(db, args.project, args.source, now)
+    if args.for_recovery and (status["status"] == "unknown"
+                              or (args.require_recovery_authority and status["status"] == "exhausted")):
+        current = recovery_exhaustion(db, args.project, args.source, now,
+                                      require_authority=args.require_recovery_authority)
         if current is not None:
             status.update(status="exhausted", signal_id=current["id"], since=current["ts"])
+        else:
+            status.update(status="unknown", signal_id=None, since=None)
     if args.include_signal:
         row = next((row for row in rows if row["id"] == status["signal_id"]), None)
         status["detail"] = json.loads(row["detail"]) if row else None
@@ -719,6 +754,11 @@ def cmd_quota_status(args):
                 status["observed_unmanaged"] = True
             elif pin:
                 status["owner_pin"] = dict(pin)
+            if args.require_recovery_authority:
+                account = db.execute("SELECT scope FROM quota_account_evidence WHERE signal_id=?",
+                                     (row["id"],)).fetchone()
+                if account:
+                    status["account_scope"] = account["scope"]
     if args.include_owner:
         owner = owner_row(db, args.project)
         status["owner"] = {key: owner[key] for key in ("holder", "generation", "state")} if owner else None
@@ -766,10 +806,12 @@ def quota_episode(db, project, source, now, owner_pin):
     """Return one stable ID for consecutive reports of the same exhaustion."""
     episode = None
     episode_pin = None
+    episode_scope = None
     latest = now
     for row in db.execute(
-        "SELECT s.id, s.kind, s.ts, p.holder, p.generation, a.id AS attempted FROM signals s "
+        "SELECT s.id, s.kind, s.ts, p.holder, p.generation, a.id AS attempted, q.scope FROM signals s "
         "LEFT JOIN quota_owner_pins p ON p.signal_id=s.id "
+        "LEFT JOIN quota_account_evidence q ON q.signal_id=s.id "
         "LEFT JOIN activations a ON a.project=s.project AND a.signal_id=s.id "
         "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) AND s.ts<=? "
         "ORDER BY s.ts DESC, s.id DESC", (project, source, *QUOTA_KINDS, now),
@@ -780,6 +822,8 @@ def quota_episode(db, project, source, now, owner_pin):
         if row["kind"] == "quota_recovered" or latest - row["ts"] >= DEFAULT_QUOTA_MAX_AGE:
             break
         if episode is None and pin not in ((None, None), owner_pin):
+            break
+        if episode is not None and row["scope"] != episode_scope:
             break
         if episode is not None and pin != episode_pin:
             if episode_pin != owner_pin or pin[0] != owner_pin[0] or pin[1] >= owner_pin[1]:
@@ -792,6 +836,7 @@ def quota_episode(db, project, source, now, owner_pin):
             continue
         episode = row["id"]
         episode_pin = pin
+        episode_scope = row["scope"]
         latest = row["ts"]
     return episode
 
@@ -1578,14 +1623,19 @@ def require_handback_recovery(db, activation, signal_id, now):
     row = db.execute(
         "SELECT s.id, s.kind, s.ts, e.id AS exhausted_id, e.ts AS exhausted_at, "
         "original.holder AS original_holder, original.generation AS original_generation, "
-        "observed.holder AS observed_holder, observed.generation AS observed_generation "
+        "observed.holder AS observed_holder, observed.generation AS observed_generation, "
+        "original_account.scope AS original_scope, observed_account.scope AS observed_scope, "
+        "recovery_account.scope AS recovery_scope "
         "FROM signals s LEFT JOIN quota_recoveries r ON r.signal_id=s.id "
         "LEFT JOIN signals e ON e.id=r.exhausted_id AND e.project=s.project AND e.source=s.source "
         "AND e.kind='quota_exhausted' "
         "LEFT JOIN quota_owner_pins original ON original.signal_id=? "
         "LEFT JOIN quota_owner_pins observed ON observed.signal_id=e.id "
+        "LEFT JOIN quota_account_evidence original_account ON original_account.signal_id=? "
+        "LEFT JOIN quota_account_evidence observed_account ON observed_account.signal_id=e.id "
+        "LEFT JOIN quota_account_evidence recovery_account ON recovery_account.signal_id=s.id "
         "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) ORDER BY s.ts DESC, s.id DESC LIMIT 1",
-        (activation["signal_id"], activation["project"], activation["source"], *QUOTA_KINDS),
+        (activation["signal_id"], activation["signal_id"], activation["project"], activation["source"], *QUOTA_KINDS),
     ).fetchone()
     if (row is None or row["id"] != signal_id or row["kind"] != "quota_recovered"
             or type(row["ts"]) not in (int, float) or type(row["exhausted_at"]) not in (int, float)
@@ -1593,7 +1643,9 @@ def require_handback_recovery(db, activation, signal_id, now):
             or row["exhausted_id"] is None or not activation["signal_id"] <= row["exhausted_id"] < row["id"]
             or not row["exhausted_at"] <= row["ts"]
             or (row["original_holder"] is not None and (row["observed_holder"], row["observed_generation"]) !=
-                (row["original_holder"], row["original_generation"]))):
+                (row["original_holder"], row["original_generation"]))
+            or (row["original_scope"] is not None and
+                (row["observed_scope"], row["recovery_scope"]) != (row["original_scope"], row["original_scope"]))):
         raise Conflict("original cloud source has no matching fresh recovery linked to its exhaustion")
 
 
@@ -2202,6 +2254,7 @@ def main(argv=None):
                    help="only record recovery when this source's current exhaustion has the specified ID")
     s.add_argument("--expect-holder", help="Codex owner holder pinned to the quota observation")
     s.add_argument("--expect-generation", type=int, help="Codex owner generation pinned to the quota observation")
+    s.add_argument("--account-scope", help="bind a scoped Codex quota observation to an account scope digest")
     s.add_argument("--expect-unmanaged", action="store_true",
                    help="only accept the Codex observation while the project still has no owner")
     s = sub.add_parser("signals", help="list the project's signals, newest last")
@@ -2212,6 +2265,8 @@ def main(argv=None):
     s.add_argument("--max-age", dest="max_age", type=float, default=DEFAULT_QUOTA_MAX_AGE)
     s.add_argument("--for-recovery", action="store_true",
                    help="include an older pinned exhaustion covered by the active local takeover")
+    s.add_argument("--require-recovery-authority", action="store_true",
+                   help="require the active cloud owner or its exact active local takeover for recovery lookup")
     s.add_argument("--include-signal", action="store_true", help="include detail for the current quota signal")
     s.add_argument("--include-owner", action="store_true", help="include the active quota feed's project owner")
     for command, purpose in (

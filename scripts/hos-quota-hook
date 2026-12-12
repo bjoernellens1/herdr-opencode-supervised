@@ -1,21 +1,35 @@
 #!/usr/bin/env python3
 """Translate trusted Claude hook or Codex app-server quota events into HOS signals."""
 
+import argparse
 import base64
+from collections import deque
+from contextlib import contextmanager
 import hashlib
+from itertools import count
 import json
 import math
 import os
+from pathlib import Path
 import re
+import select
 import selectors
+import socket
+import stat
+import struct
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 TIMEOUT = 1.0
 CONNECT_TIMEOUT = 5.0
 MAX_REFRESH_READS = 2
 MAX_INPUT = 256 * 1024
+MAX_ACCOUNT_SCOPE = 4096
+MAX_ACCOUNT_FRAMES = 128
+ACCOUNT_POLL_SECONDS = 60.0
+QUOTA_READ_PARAMS = {"excludeResetCreditDetails": True, "supportsLunaReserve": False}
 UNMANAGED_WATCH_PIN = object()
 EVENT_ID = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
 CLAUDE_ERRORS = {
@@ -63,7 +77,7 @@ def run_supervisor(source, operation, *args):
     return result
 
 
-def signal(source, kind, dedupe, detail, expected=None, pin=None):
+def signal(source, kind, dedupe, detail, expected=None, pin=None, account_scope=None):
     args = ["--kind", kind, "--dedupe", dedupe, "--detail", json.dumps(detail)]
     if expected is not None:
         args += ["--expect-exhausted", str(expected)]
@@ -71,6 +85,8 @@ def signal(source, kind, dedupe, detail, expected=None, pin=None):
         args += ["--expect-unmanaged"]
     elif pin is not None:
         args += ["--expect-holder", pin["holder"], "--expect-generation", str(pin["generation"])]
+    if account_scope is not None:
+        args += ["--account-scope", account_scope]
     run_supervisor(source, "signal", *args)
 
 
@@ -173,7 +189,7 @@ def codex_windows_match(windows, previous, *, partial=False):
     return True
 
 
-def handle_codex(payload, *, rolling=False, refresh=None, pin=None):
+def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scope=None):
     snap = codex_snapshot(payload)
     if snap is None:
         return
@@ -201,8 +217,10 @@ def handle_codex(payload, *, rolling=False, refresh=None, pin=None):
         evidence = {"windows": windows, "exhausted": sorted(exhausted), "reached": reached if reached_known else None}
         # Preserve retries of an identical observation while retaining new window
         # evidence, even when two exhaustion snapshots share an earliest reset.
-        signature = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()[:16]
-        signal("codex", "quota_exhausted", f"{min(resets) if resets else 'reached'}|{signature}", evidence, pin=pin)
+        key = evidence if account_scope is None else dict(evidence, account_scope=account_scope)
+        signature = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
+        signal("codex", "quota_exhausted", f"{min(resets) if resets else 'reached'}|{signature}",
+               evidence, pin=pin, account_scope=account_scope)
         return
 
     if (reached is not None or
@@ -230,7 +248,7 @@ def handle_codex(payload, *, rolling=False, refresh=None, pin=None):
         if not codex_windows_match(windows, hinted):
             return
     if expected is not None and codex_windows_match(windows, previous):
-        signal("codex", "quota_recovered", f"ok|{expected}", {}, expected, pin=pin)
+        signal("codex", "quota_recovered", f"ok|{expected}", {}, expected, pin=pin, account_scope=account_scope)
 
 
 def json_object(raw):
@@ -382,6 +400,275 @@ class CodexSocket:
                     raise ValueError
                 if event is not None:
                     yield event
+
+
+class CodexAccountError(Exception):
+    """A fixed diagnostic code safe to print."""
+
+
+def valid_account_id(value):
+    return isinstance(value, str) and 0 < len(value) <= 256 and value.isprintable() and value == value.strip()
+
+
+def read_codex_account_scope(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise CodexAccountError("invalid_scope_file")
+        raw = stream.read(MAX_ACCOUNT_SCOPE + 1)
+    if len(raw) > MAX_ACCOUNT_SCOPE:
+        raise CodexAccountError("invalid_scope_file")
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise CodexAccountError("invalid_scope_file")
+        return fields
+
+    try:
+        scope = json.loads(raw, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raise CodexAccountError("invalid_scope_file") from None
+    if (not isinstance(scope, dict) or set(scope) != {"userId", "workspaceAccountId"}
+            or not all(map(valid_account_id, scope.values()))):
+        raise CodexAccountError("invalid_scope_file")
+    return scope["userId"], scope["workspaceAccountId"]
+
+
+class CodexAccountConnection:
+    def __init__(self, sock, *, strict_account_notices):
+        self.socket = sock
+        self.deadline = time.monotonic() + CONNECT_TIMEOUT
+        self.strict_account_notices = strict_account_notices
+        self.messages = deque()
+        self.transport = CodexSocket(SimpleNamespace(stdin=self, stdout=self), strict_messages=True)
+
+    def remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise CodexAccountError("timed_out")
+        return remaining
+
+    def select(self, timeout):
+        return select.select([self.socket], [], [], min(timeout, self.remaining()))[0]
+
+    def write(self, payload):
+        self.socket.settimeout(self.remaining())
+        self.socket.sendall(payload)
+
+    def flush(self):
+        pass  # The socket is unbuffered.
+
+    def read1(self, size):
+        self.socket.settimeout(self.remaining())
+        return self.socket.recv(size)
+
+    def upgrade(self):
+        try:
+            self.transport.connect(self)
+            self.messages.extend(self.transport.feed(b""))
+        except EOFError:
+            raise CodexAccountError("connection_closed") from None
+        except ValueError:
+            raise CodexAccountError("invalid_frame") from None
+
+    def send(self, message):
+        self.transport.send(message)
+
+    def receive(self):
+        chunk = self.read1(8192)
+        if not chunk:
+            raise CodexAccountError("connection_closed")
+        try:
+            self.messages.extend(self.transport.feed(chunk))
+        except ValueError:
+            raise CodexAccountError("invalid_frame") from None
+        if self.transport.closed:
+            raise CodexAccountError("connection_closed")
+
+    def read_frame(self):
+        while not self.messages:
+            self.receive()
+        return self.messages.popleft()
+
+    def check_account_notice(self, message):
+        if "id" in message:
+            return
+        event = message.get("method")
+        if event == "account/updated":
+            details = message.get("params")
+            if (self.strict_account_notices or not isinstance(details, dict)
+                    or details.get("reason") != "workspaceRoutingReady"):
+                raise CodexAccountError("account_changed")
+        if event in ("account/login/completed", "account/gatewayOAuth/changed"):
+            raise CodexAccountError("account_changed")
+
+    def drain_account_notices(self):
+        # Consume notices already queued with the response, including a partial
+        # frame, before trusting either side of the bracketed account read.
+        for _ in range(MAX_ACCOUNT_FRAMES):
+            if self.messages:
+                self.check_account_notice(self.messages.popleft())
+            elif (self.transport.frame is not None or self.transport.message_type is not None
+                  or self.transport.buffer or self.select(0)):
+                self.receive()
+            else:
+                return
+        raise CodexAccountError("too_many_frames")
+
+    def request(self, request_id, method, params):
+        self.send({"id": request_id, "method": method, "params": params})
+        for _ in range(MAX_ACCOUNT_FRAMES):
+            message = self.read_frame()
+            self.check_account_notice(message)
+            if type(message.get("id")) is not int or message["id"] != request_id:
+                continue
+            if "method" in message or "error" in message or not isinstance(message.get("result"), dict):
+                raise CodexAccountError("rpc_unavailable")
+            return message["result"]
+        raise CodexAccountError("too_many_frames")
+
+
+def codex_active_session(connection, request_id, expected_scope):
+    result = connection.request(request_id, "accountSession/list", {"refreshWorkspaceMetadata": False})
+    session_id, sessions = result.get("activeSessionId"), result.get("sessions")
+    if not valid_account_id(session_id) or not isinstance(sessions, list) or not all(isinstance(row, dict) for row in sessions):
+        raise CodexAccountError("account_unavailable")
+    active = [row for row in sessions if row.get("isActive") is True]
+    if len(active) != 1 or active[0].get("sessionId") != session_id:
+        raise CodexAccountError("account_unavailable")
+    scope = active[0].get("userId"), active[0].get("selectedWorkspaceAccountId")
+    if not all(map(valid_account_id, scope)):
+        raise CodexAccountError("account_unavailable")
+    if scope != expected_scope:
+        raise CodexAccountError("account_mismatch")
+    return session_id
+
+
+@contextmanager
+def codex_account_connection(path, client_name, *, strict_account_notices=False):
+    if not path.is_absolute() or not hasattr(socket, "SO_PEERCRED"):
+        raise CodexAccountError("socket_untrusted")
+    info = path.lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+        raise CodexAccountError("socket_untrusted")
+    with socket.socket(socket.AF_UNIX) as sock:
+        connection = CodexAccountConnection(sock, strict_account_notices=strict_account_notices)
+        sock.settimeout(connection.remaining())
+        sock.connect(str(path))
+        peer = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        current = path.lstat()
+        if (struct.unpack("3i", peer)[1] != os.geteuid()
+                or (current.st_dev, current.st_ino, current.st_mode, current.st_uid)
+                != (info.st_dev, info.st_ino, info.st_mode, info.st_uid)):
+            raise CodexAccountError("socket_untrusted")
+        connection.upgrade()
+        connection.request(0, "initialize", {
+            "clientInfo": {"name": client_name, "version": "1"},
+            "capabilities": {"experimentalApi": True},
+        })
+        connection.send({"method": "initialized"})
+        yield connection
+
+
+def codex_account_quota(connection, request_id, expected_scope):
+    request = connection.request(request_id, "account/rateLimits/read", QUOTA_READ_PARAMS)
+    if not valid_account_id(request.get("accountId")):
+        raise CodexAccountError("quota_scope_unavailable")
+    if request["accountId"] != expected_scope[1]:
+        raise CodexAccountError("quota_scope_mismatch")
+    payload = {"id": request_id, "result": request}
+    if (type(request.get("ordinaryUsageAllowed")) is not bool
+            or not isinstance(request.get("rateLimits"), dict) or codex_snapshot(payload) is None):
+        raise CodexAccountError("quota_scope_unavailable")
+    return payload
+
+
+def fresh_scoped_windows(payload, now):
+    snapshot = codex_snapshot(payload)
+    if snapshot is None or (snapshot.get("limitId") != "codex"
+                            and not isinstance(payload["result"].get("rateLimitsByLimitId"), dict)):
+        return False
+    reached = snapshot.get("rateLimitReachedType")
+    if ("rateLimitReachedType" not in snapshot
+            or (reached is not None and (not isinstance(reached, str) or reached not in CODEX_REACHED_TYPES))
+            or not all(key in snapshot for key in WINDOW_KEYS)):
+        return False
+    observed = [snapshot[key] for key in WINDOW_KEYS if snapshot[key] is not None]
+    return bool(observed) and all(
+        isinstance(window, dict) and type(window.get("usedPercent")) in (int, float)
+        and number(window["usedPercent"]) is not None and positive_integer(window.get("windowDurationMins"))
+        and (positive_integer(window.get("resetsAt")) or 0) > now
+        for window in observed
+    )
+
+
+def scoped_codex_authority(pin, digest):
+    status = run_supervisor("codex", "quota-status", "--include-owner", "--include-signal",
+                            "--for-recovery", "--require-recovery-authority")
+    if status is None:
+        raise CodexAccountError("ownership_unavailable")
+    owns_cloud = status.get("owner") == dict(pin, state="active")
+    scoped_episode = status.get("owner_pin") == pin and status.get("account_scope") == digest
+    if status.get("owner_pin") == pin and status.get("account_scope") not in (None, digest):
+        raise CodexAccountError("quota_scope_mismatch")
+    if owns_cloud or (scoped_episode and status.get("status") == "exhausted"):
+        return owns_cloud, status if scoped_episode else {}
+    return None
+
+
+def poll_scoped_codex(connection, request_ids, expected_scope, session):
+    connection.deadline = time.monotonic() + CONNECT_TIMEOUT
+    connection.drain_account_notices()
+    before = codex_active_session(connection, next(request_ids), expected_scope)
+    if session is not None and before != session:
+        raise CodexAccountError("account_changed")
+    payload = codex_account_quota(connection, next(request_ids), expected_scope)
+    after = codex_active_session(connection, next(request_ids), expected_scope)
+    connection.drain_account_notices()
+    if before != after:
+        raise CodexAccountError("account_changed")
+    return before, payload
+
+
+def watch_scoped_codex(path, scope_file):
+    try:
+        project = os.environ.get("HOS_SUPERVISOR_PROJECT")
+        if event_id(project) in (None, "default"):
+            raise CodexAccountError("explicit_project_required")
+        pin = watch_owner_pin()
+        if pin is UNMANAGED_WATCH_PIN:
+            raise CodexAccountError("owner_required")
+        scope = read_codex_account_scope(scope_file)
+        digest = hashlib.sha256(json.dumps([project, *scope]).encode()).hexdigest()
+        authority = scoped_codex_authority(pin, digest)
+        if authority is None:
+            raise CodexAccountError("owner_changed")
+        with codex_account_connection(path, "hos_scoped_quota_watch", strict_account_notices=True) as connection:
+            session, request_ids = None, count(1)
+            while authority is not None:
+                owns_cloud, status = authority
+                session, payload = poll_scoped_codex(connection, request_ids, scope, session)
+                if fresh_scoped_windows(payload, time.time()):
+                    if payload["result"]["ordinaryUsageAllowed"]:
+                        if status.get("status") == "exhausted":
+                            refresh = status["signal_id"], status["detail"].get("windows", {}), {}
+                            handle_codex(payload, refresh=refresh, pin=pin, account_scope=digest)
+                    elif owns_cloud:
+                        handle_codex(payload, pin=pin, account_scope=digest)
+                time.sleep(ACCOUNT_POLL_SECONDS)
+                authority = scoped_codex_authority(pin, digest)
+    except CodexAccountError as error:
+        diagnostic("codex", "watch-account", str(error))
+        return 1
+    except TimeoutError:
+        diagnostic("codex", "watch-account", "timed_out")
+        return 1
+    except (OSError, ValueError):
+        diagnostic("codex", "watch-account", "input_or_connection_unavailable")
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    return 0
 
 
 def watch_codex_connection(process, pin=None):
@@ -538,6 +825,13 @@ def watch_codex():
 
 def main(argv):
     args = argv[1:]
+    if args[:2] == ["codex", "--watch-account"]:
+        parser = argparse.ArgumentParser(prog="hos-quota-hook codex --watch-account")
+        parser.add_argument("--socket", type=Path, required=True, help="absolute owner-controlled app-server socket")
+        parser.add_argument("--expected-scope-file", type=Path, required=True,
+                            help="owner-only JSON with expected userId and workspaceAccountId")
+        options = parser.parse_args(args[2:])
+        return watch_scoped_codex(options.socket, options.expected_scope_file)
     if args == ["codex", "--watch"]:
         return watch_codex()
     try:

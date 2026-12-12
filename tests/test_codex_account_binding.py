@@ -7,14 +7,19 @@ import json
 import os
 from pathlib import Path
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 
-PROBE = Path(__file__).resolve().parent / "fixtures" / "codex_account_binding.py"
+ROOT = Path(__file__).resolve().parents[1]
+PROBE = ROOT / "tests" / "fixtures" / "codex_account_binding.py"
+HOOK = ROOT / "scripts" / "hos-quota-hook"
+SUPERVISOR = ROOT / "scripts" / "hos-supervisor"
 USER = "private-user-canary"
 WORKSPACE = "private-workspace-canary"
 SESSION = "private-session-canary"
@@ -38,6 +43,20 @@ def quota(account=WORKSPACE, allowed=True):
             "rateLimits": {"limitId": "codex", "primary": {"usedPercent": 13, "resetsAt": 60}}}
 
 
+def scoped_quota(used, allowed, reset=None, account=WORKSPACE):
+    snapshot = {"limitId": "codex", "primary": {"usedPercent": used, "windowDurationMins": 10080,
+                                               "resetsAt": reset or int(time.time()) + 3600},
+                "secondary": None, "rateLimitReachedType": None}
+    return dict(quota(account=account, allowed=allowed), rateLimits=snapshot,
+                rateLimitsByLimitId={"codex": snapshot})
+
+
+def poll(start, result, after=None):
+    return {start: [reply(start, active_session())],
+            start + 1: [reply(start + 1, result)],
+            start + 2: [reply(start + 2, after or active_session())]}
+
+
 class ScriptedAppServer(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.settimeout(6)
@@ -47,8 +66,11 @@ class ScriptedAppServer(socketserver.StreamRequestHandler):
                 self.server.received.append(request)
                 if request == {"method": "initialized"}:
                     continue
-                for frame in self.server.responses.get(request.get("id"), []):
-                    self.send_message(frame if isinstance(frame, bytes) else json.dumps(frame).encode())
+                frames = self.server.responses.get(request.get("id"), [])
+                if callable(frames):
+                    frames = frames()
+                self.wfile.write(b"".join(self.frame(frame if isinstance(frame, bytes) else json.dumps(frame).encode())
+                                          for frame in frames))
 
     def upgrade(self):
         assert self.rfile.readline(512) == b"GET /rpc HTTP/1.1\r\n"
@@ -80,7 +102,7 @@ class ScriptedAppServer(socketserver.StreamRequestHandler):
         mask = self.rfile.read(4)
         return json.loads(bytes(byte ^ mask[index % 4] for index, byte in enumerate(self.rfile.read(length))))
 
-    def send_message(self, body):
+    def frame(self, body):
         size = len(body)
         if size < 126:
             header = bytes((0x81, size))
@@ -88,7 +110,7 @@ class ScriptedAppServer(socketserver.StreamRequestHandler):
             header = b"\x81\x7e" + size.to_bytes(2, "big")
         else:
             header = b"\x81\x7f" + size.to_bytes(8, "big")
-        self.wfile.write(header + body)
+        return header + body
 
 
 class AccountProbe(unittest.TestCase):
@@ -100,6 +122,9 @@ class AccountProbe(unittest.TestCase):
         self.scope = root / "scope.json"
         self.scope.write_text(json.dumps({"userId": USER, "workspaceAccountId": WORKSPACE}))
         self.scope.chmod(0o600)
+
+        self.env = {"PATH": os.defpath, "HOS_SUPERVISOR_PROJECT": "scoped-codex-fixture",
+                    "HOS_SUPERVISOR_STATE_DIR": str(root / "state"), "HOS_SUPERVISOR_POLICY": "auto-failover"}
 
     @contextlib.contextmanager
     def server(self, responses, *, invalid_upgrade=False):
@@ -207,4 +232,187 @@ class AccountProbe(unittest.TestCase):
             self.run_probe(status="unverified", reason="socket_untrusted", path=link)
             self.scope.chmod(0o644)
             self.run_probe(status="unverified", reason="invalid_scope_file")
+            self.assertEqual(received, [])
+
+
+    def supervisor(self, *args, input_data=None):
+        process = subprocess.run([sys.executable, "-B", str(SUPERVISOR), *args], input=input_data,
+                                 env=self.env, check=True, capture_output=True, text=True, timeout=5)
+        return json.loads(process.stdout)
+
+    def run_watch(self, *, status=0, reason=None, test_interval=True):
+        if test_interval:
+            command = [sys.executable, "-B", "-c",
+                       "import runpy, sys; hook = runpy.run_path(sys.argv[1])['main']; "
+                       "hook.__globals__['ACCOUNT_POLL_SECONDS'] = 0.01; sys.exit(hook(sys.argv[1:]))"]
+        else:
+            command = [sys.executable, "-B"]
+        process = subprocess.run([*command, str(HOOK), "codex", "--watch-account",
+                                  "--socket", str(self.socket), "--expected-scope-file", str(self.scope)],
+                                 env=self.env, capture_output=True, text=True, timeout=7)
+        self.assertEqual(process.returncode, status, process.stderr)
+        self.assertEqual(process.stdout, "")
+        expected = "" if reason is None else f"hos-quota-hook: codex watch-account {reason}\n"
+        self.assertEqual(process.stderr, expected)
+        for canary in (USER, WORKSPACE, SESSION, EMAIL, RPC_ERROR):
+            self.assertNotIn(canary, process.stderr)
+
+    def check_reads(self, received, cycles):
+        self.assertEqual([request["method"] for request in received],
+                         ["initialize", "initialized"] +
+                         ["accountSession/list", "account/rateLimits/read", "accountSession/list"] * cycles)
+        self.assertEqual(received[0]["params"]["capabilities"], {"experimentalApi": True})
+        for request in received[2:]:
+            expected = ({"refreshWorkspaceMetadata": False} if request["method"] == "accountSession/list"
+                        else {"excludeResetCreditDetails": True, "supportsLunaReserve": False})
+            self.assertEqual(request["params"], expected)
+
+    def signals(self):
+        return self.supervisor("signals", "--source", "codex")
+
+    def start_episode(self):
+        self.supervisor("init", "--holder", "codex:cloud")
+        with self.server({**poll(1, scoped_quota(100, False)),
+                          4: [{"method": "account/login/completed"}]}) as received:
+            self.run_watch(status=1, reason="account_changed")
+        self.check_reads(received[:-1], 1)
+        self.assertEqual(received[-1]["method"], "accountSession/list")
+        record, = self.signals()
+        self.assertEqual(record["kind"], "quota_exhausted")
+        return record["id"]
+
+    def test_scoped_watch_brackets_each_read_and_records_only_matching_evidence(self):
+        self.supervisor("init", "--holder", "codex:cloud")
+        reset = int(time.time()) + 3600
+        with self.server({**poll(1, scoped_quota(100, False, reset)),
+                          **poll(4, scoped_quota(10, True, reset)),
+                          7: [{"method": "account/login/completed"}]}) as received:
+            self.run_watch(status=1, reason="account_changed")
+        self.check_reads(received[:-1], 2)
+        exhausted, recovered = self.signals()
+        self.assertEqual((exhausted["kind"], recovered["kind"]), ("quota_exhausted", "quota_recovered"))
+        self.assertEqual(recovered["dedupe_key"], f"ok|{exhausted['id']}")
+        with contextlib.closing(sqlite3.connect(Path(self.env["HOS_SUPERVISOR_STATE_DIR"]) / "supervisor.db")) as db:
+            bindings = db.execute("SELECT signal_id, scope FROM quota_account_evidence ORDER BY signal_id").fetchall()
+            self.assertEqual([row[0] for row in bindings], [exhausted["id"], recovered["id"]])
+            self.assertRegex(bindings[0][1], "^[a-f0-9]{64}$")
+            self.assertEqual(bindings[0][1], bindings[1][1])
+            ledger = "\n".join(db.iterdump())
+        for canary in (USER, WORKSPACE, SESSION, EMAIL, RPC_ERROR):
+            self.assertNotIn(canary, ledger)
+
+    def test_scoped_watch_refuses_account_changes_before_during_and_after_read(self):
+        self.supervisor("init", "--holder", "codex:cloud")
+        result = scoped_quota(100, False)
+        cases = (
+            ({1: [reply(1, active_session(workspace="foreign-workspace"))]}, "account_mismatch", 1),
+            (poll(1, result, after=active_session(session_id="replacement-login")), "account_changed", 3),
+            ({**poll(1, result), 2: [reply(2, scoped_quota(100, False, account="foreign-workspace"))]},
+             "quota_scope_mismatch", 2),
+            ({**poll(1, result), 2: [{"method": "account/updated", "params": {"reason": "workspaceRoutingReady"}},
+                                     reply(2, result)]}, "account_changed", 2),
+            ({**poll(1, result), 3: [reply(3, active_session()), {"method": "account/login/completed"}]},
+             "account_changed", 3),
+        )
+        for responses, reason, requests in cases:
+            with self.subTest(reason=reason, requests=requests), self.server(responses) as received:
+                self.run_watch(status=1, reason=reason)
+                self.assertEqual(len(received), requests + 2)
+                self.assertEqual(self.signals(), [])
+
+    def test_scoped_watch_does_not_follow_replaced_login_between_cycles(self):
+        self.supervisor("init", "--holder", "codex:cloud")
+        with self.server({**poll(1, scoped_quota(100, False)),
+                          4: [reply(4, active_session(session_id="replacement-login"))]}) as received:
+            self.run_watch(status=1, reason="account_changed")
+        self.check_reads(received[:-1], 1)
+        self.assertEqual([row["kind"] for row in self.signals()], ["quota_exhausted"])
+
+    def test_scoped_watch_ignores_expired_windows_and_unproved_exhaustion(self):
+        self.supervisor("init", "--holder", "codex:cloud")
+        cases = (scoped_quota(100, False, reset=int(time.time()) - 1), scoped_quota(100, True),
+                 scoped_quota(20, False))
+        for response in cases:
+            with self.subTest(response=response), self.server({**poll(1, response),
+                    4: [{"method": "account/login/completed"}]}) as received:
+                self.run_watch(status=1, reason="account_changed")
+                self.check_reads(received[:-1], 1)
+                self.assertEqual(self.signals(), [])
+
+    def test_scoped_watch_recovers_aged_active_takeover_without_exhausting_retired_owner(self):
+        episode = self.start_episode()
+        attempt = self.supervisor("activation-reserve", "--source", "codex", "--cloud-holder", "codex:cloud",
+                                  "--local-holder", "local-supervisor", "--generation", "1",
+                                  "--signal-id", str(episode),
+                                  "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')["attempt"]
+        receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        result = self.supervisor("activation-finalize", "--receipt",
+                                 json.dumps(dict(receipt, outcome="ready", terminal="fixture-local")))
+        self.assertEqual(result["state"], "active")
+        elapsed = 3 * 86400
+        with contextlib.closing(sqlite3.connect(Path(self.env["HOS_SUPERVISOR_STATE_DIR"]) / "supervisor.db")) as db, db:
+            db.execute("UPDATE signals SET ts=ts-?", (elapsed,))
+            db.execute("UPDATE activations SET created=created-?, updated=updated-?", (elapsed, elapsed))
+        self.env.update(HOS_SUPERVISOR_ID="codex:cloud", HOS_SUPERVISOR_GEN="1")
+        later = int(time.time()) + 7200
+        with self.server({**poll(1, scoped_quota(100, False, later)), **poll(4, scoped_quota(20, True, later))}) as received:
+            self.run_watch()
+        self.check_reads(received, 2)
+        exhausted, recovered = self.signals()
+        self.assertEqual(exhausted["id"], episode)
+        self.assertEqual((recovered["kind"], recovered["dedupe_key"]), ("quota_recovered", f"ok|{episode}"))
+        self.assertEqual(self.supervisor("owner")["holder"], "local-supervisor")
+
+        checkpoint = {"repository": "team/hos", "revision": "a" * 40, "plan": {"path": "PLAN.md", "sha256": "a" * 64},
+                      "tasks": [], "assignments": [], "pending_decisions": [], "evidence": []}
+        self.supervisor("handover-save", "--holder", "local-supervisor", "--generation", "2",
+                        "--expect-sequence", "0", input_data=json.dumps(checkpoint))
+        handback = ("--attempt", attempt["id"], "--generation", "2", "--checkpoint-sequence", "1", "--approve")
+        staged = self.supervisor("handback-stage", *handback, "--holder", "local-supervisor",
+                                 "--pending", "preserve", "--recovery-signal", str(recovered["id"]))
+        self.assertEqual(staged["owner"]["state"], "managed_handback_pending")
+        owner = self.supervisor("handback-claim", *handback, "--holder", "codex:cloud")["owner"]
+        self.assertEqual((owner["holder"], owner["generation"], owner["state"]), ("codex:cloud", 3, "active"))
+
+    def test_scoped_recovery_cannot_follow_owner_transfer_during_verified_read(self):
+        self.start_episode()
+        def transferred():
+            self.supervisor("transfer", "--to", "codex:replacement")
+            return [reply(3, active_session())]
+        self.env.update(HOS_SUPERVISOR_ID="codex:cloud", HOS_SUPERVISOR_GEN="1")
+        with self.server({**poll(1, scoped_quota(20, True, int(time.time()) + 7200)), 3: transferred}) as received:
+            self.run_watch()
+        self.check_reads(received, 1)
+        self.assertEqual([row["kind"] for row in self.signals()], ["quota_exhausted"])
+
+    def test_scoped_watch_rejects_another_scope_before_reading_any_account(self):
+        self.start_episode()
+        self.scope.write_text(json.dumps({"userId": USER, "workspaceAccountId": "foreign-workspace"}))
+        with self.server({}) as received:
+            self.run_watch(status=1, reason="quota_scope_mismatch", test_interval=False)
+            self.assertEqual(received, [])
+        self.assertEqual([row["kind"] for row in self.signals()], ["quota_exhausted"])
+
+    def test_scoped_activation_uses_scoped_evidence_and_refuses_unscoped_recovery(self):
+        self.supervisor("init", "--holder", "codex:cloud")
+        legacy = self.supervisor("signal", "--source", "codex", "--kind", "quota_exhausted")["id"]
+        with self.server({**poll(1, scoped_quota(100, False)),
+                          4: [{"method": "account/login/completed"}]}):
+            self.run_watch(status=1, reason="account_changed")
+        _, scoped = self.signals()
+        plan = self.supervisor("activation-plan", "--source", "codex", "--cloud-holder", "codex:cloud",
+                               "--local-holder", "local-supervisor", "--generation", "1",
+                               "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')
+        self.assertNotEqual(scoped["id"], legacy)
+        self.assertEqual(plan["signal_id"], scoped["id"])
+        pin = ("--source", "codex", "--expect-holder", "codex:cloud", "--expect-generation", "1")
+        self.assertEqual(self.supervisor("signal", *pin, "--kind", "quota_recovered",
+                                         "--expect-exhausted", str(scoped["id"])), {"stale": True})
+        self.assertEqual(self.supervisor("signal", *pin, "--kind", "quota_exhausted",
+                                         "--account-scope", "d" * 64), {"stale": True})
+        self.assertEqual(len(self.signals()), 2)
+
+    def test_scoped_watch_requires_managed_owner(self):
+        with self.server({}) as received:
+            self.run_watch(status=1, reason="owner_required", test_interval=False)
             self.assertEqual(received, [])

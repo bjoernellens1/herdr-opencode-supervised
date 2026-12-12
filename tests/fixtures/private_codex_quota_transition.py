@@ -153,6 +153,17 @@ def replay():
         require((control.returncode, control.stderr) ==
                 (1, b"hos-quota-hook: codex watch app-server request failed\n"),
                 "unauthenticated native watcher did not exit with a redacted diagnostic")
+        home = SCRATCH / "plain"
+        control_path = next(path.resolve(strict=True) for path in home.rglob("*") if path.is_socket())
+        expected_file = SCRATCH / "scope.json"
+        with os.fdopen(os.open(expected_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as scope:
+            json.dump({"userId": "fixture-user", "workspaceAccountId": "fixture-workspace"}, scope)
+        scoped = subprocess.run([sys.executable, "-B", SCRIPTS / "hos-quota-hook", "codex", "--watch-account",
+                                 "--socket", str(control_path), "--expected-scope-file", str(expected_file)],
+                                capture_output=True, timeout=10)
+        require((scoped.returncode, scoped.stderr) ==
+                (1, b"hos-quota-hook: codex watch-account account_unavailable\n"),
+                f"scoped native watcher did not reject missing account: {scoped.stderr.decode()}")
         require(quota()["status"] == "unknown", "unauthenticated watcher changed Codex quota")
 
     reset = int(time.time()) + 3600
@@ -272,6 +283,7 @@ def observe(home, project, traffic, reset, version, unauthenticated):
                     "watcher recorded quota evidence from another thread or from provider spend")
             print(json.dumps({"codex": version, "no_account_error": unauthenticated["code"],
                               "no_account_diagnostic": "app-server request failed",
+                              "scoped_no_account_diagnostic": "account_unavailable",
                               "provider_account": {"limit_id": snapshot["limitId"],
                                                    "ordinary_usage_allowed": initial["ordinaryUsageAllowed"],
                                                    "primary": snapshot["primary"], "secondary": snapshot["secondary"]},

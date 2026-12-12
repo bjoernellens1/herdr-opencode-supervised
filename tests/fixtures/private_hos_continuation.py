@@ -131,10 +131,12 @@ class ContinuationGateway(StaticGateway):
 
 class Trial:
     def __init__(self, *, marker=None, turn_seconds=10, provider_name="private_scripted_sse", context=None,
-                 optional_memory=False, verify_checkout_revision=False):
+                 optional_memory=False, verify_checkout_revision=False, cloud_holder=CLOUD):
         self.marker, self.turn_seconds, self.provider_name, self.context = marker, turn_seconds, provider_name, context
         self.optional_memory = optional_memory
         self.verify_checkout_revision = verify_checkout_revision
+        self.cloud_holder = cloud_holder
+        self.transcript_verification = {}
 
     def setup(self, root, checkout, env, gateway, controller):
         self.gateway, self.checkout = gateway, checkout
@@ -181,7 +183,7 @@ class Trial:
                                                "session": None})
                 self.memory_verification[ref_id] = {"status": status}
         self.checkpoint = checkpoint
-        self.saved = controller("handover-save", "--holder", CLOUD, "--generation", "1", "--expect-sequence", "0",
+        self.saved = controller("handover-save", "--holder", self.cloud_holder, "--generation", "1", "--expect-sequence", "0",
                                 data=json.dumps(checkpoint))
         config = json.loads((ROOT / "config/opencode.json").read_bytes())
         config["small_model"] = "hos-gpu/takeover-small"
@@ -233,6 +235,7 @@ class Trial:
                     and expected["handover"]["sequence"] == self.saved["sequence"]
                     and expected["verification"] == {"plan": {"status": "verified"},
                                                      "evidence": {"approval": {"status": "verified"},
+                                                                  **self.transcript_verification,
                                                                   **self.memory_verification}}
                     and MEMORY_PROSE not in json.dumps(expected),
                     "the persisted approved checkpoint failed its independent verification")

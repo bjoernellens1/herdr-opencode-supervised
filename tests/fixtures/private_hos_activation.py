@@ -57,7 +57,7 @@ def load_launcher():
 
 
 def probe(args, after_activation=None, *, evidence_key="recovery", before_activation=None,
-          gateway_handler=StaticGateway, expect_model_turn=False, launch_activation=None):
+          gateway_handler=StaticGateway, expect_model_turn=False, launch_activation=None, cloud_source="codex"):
     if (args.outside_netns == os.readlink("/proc/self/ns/net")
             or {name for _, name in socket.if_nameindex()} != {"lo"}
             or any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel"))):
@@ -105,7 +105,8 @@ def probe(args, after_activation=None, *, evidence_key="recovery", before_activa
         if args.scoped:
             run("git", "worktree", "add", "--detach", str(worker))
             env[DELEGATION_SCOPE] = str(root / "invalid-inherited-scope")
-        controller("init", "--holder", CLOUD)
+        cloud_holder = f"{cloud_source}:fixture"
+        controller("init", "--holder", cloud_holder)
         if before_activation is not None:
             before_activation(root, checkout, env, gateway, controller)
         native("server", "start", "--json")
@@ -122,8 +123,8 @@ def probe(args, after_activation=None, *, evidence_key="recovery", before_activa
             hos.mem_available_gib = lambda: 100.0
             launcher.load_hos = lambda: hos
             if launch_activation is None:
-                controller("signal", "--source", "codex", "--kind", "quota_exhausted", "--dedupe", "fixture")
-                rc = launcher.main(["--project", PROJECT, "launch", "--source", "codex", "--cloud-holder", CLOUD,
+                controller("signal", "--source", cloud_source, "--kind", "quota_exhausted", "--dedupe", "fixture")
+                rc = launcher.main(["--project", PROJECT, "launch", "--source", cloud_source, "--cloud-holder", cloud_holder,
                                     "--generation", "1", "--local-holder", LOCAL, "--worktree", str(checkout), "--wait", "12"])
             else:
                 rc = launch_activation(checkout, env, native, controller, launcher)
@@ -142,7 +143,7 @@ def probe(args, after_activation=None, *, evidence_key="recovery", before_activa
                                   "owns_agent_slot": launcher.owns_agent_slot(hos, "gpu", row.get("pid"))}
         if attempt.get("state") == "active":
             result["local_check"] = controller("check", "--holder", LOCAL, "--generation", "2")
-            controller("check", "--holder", CLOUD, "--generation", "1", expect=3)
+            controller("check", "--holder", cloud_holder, "--generation", "1", expect=3)
             result["old_cloud_fenced"] = True
             result["verified"] = (owner["holder"] == LOCAL and owner["generation"] == 2 and marker_ready(row)
                                   and result["terminal"]["label_matches"] and result["terminal"]["owns_agent_slot"]

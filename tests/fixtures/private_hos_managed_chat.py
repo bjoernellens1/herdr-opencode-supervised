@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Verify the actual managed Herdr launch and approval path with private scripted inference."""
+"""Verify the managed Herdr launch and approval path with a private upstream."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import socket
@@ -25,9 +27,11 @@ ROOT = Path("/scratch")
 PROJECT = "managed-chat-fixture"
 HOLDER = "codex:operator"
 PROMPT = "Private managed Chat production route probe."
+LIVE_PROMPT = "List every integer from 1 to 20000, one per line. Continue until stopped."
 REPLY = "Private native gateway partial reply."
 MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
 PORTS = {"gpu": 18090, "npu": 18091}
+MAX_BODY = 8 * 1024 * 1024
 
 
 class ScriptedUpstream(BaseHTTPRequestHandler):
@@ -79,6 +83,142 @@ class ScriptedUpstream(BaseHTTPRequestHandler):
             pass
 
 
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=30)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(os.fspath(self.path))
+
+
+def stream_evidence(line):
+    """Return whether a Gufo SSE line carries assistant content or a terminal marker."""
+    if not line.startswith(b"data:"):
+        return False, False
+    data = line[5:].strip()
+    if data == b"[DONE]":
+        return False, True
+    event = json.loads(data)
+    if not isinstance(event, dict) or not isinstance(event.get("choices"), list):
+        return False, False
+    content = terminal = False
+    for choice in event["choices"]:
+        delta = choice.get("delta") or {}
+        text = delta.get("content")
+        content |= isinstance(text, str) and bool(text)
+        terminal |= bool(choice.get("finish_reason"))
+    return content, terminal
+
+
+class LiveUpstream(BaseHTTPRequestHandler):
+    """Relay only this fixture's requests to the reserved host model socket."""
+
+    timeout = 15
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path != "/v1/models" or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
+            return self.reject()
+        if self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Expect"):
+            return self.reject()
+        self.forward()
+
+    def do_POST(self):
+        lengths = self.headers.get_all("Content-Length", [])
+        if (self.path != "/v1/chat/completions" or self.headers.get_all("Transfer-Encoding")
+                or self.headers.get_all("Expect") or len(lengths) != 1
+                or not re.fullmatch(r"[1-9][0-9]{0,7}", lengths[0])):
+            return self.reject()
+        length = int(lengths[0])
+        if length > MAX_BODY:
+            return self.reject(413)
+        body = self.rfile.read(length)
+        try:
+            payload = json.loads(body)
+            messages = payload["messages"]
+            users = [row["content"] for row in messages if row["role"] == "user"]
+            system = " ".join(str(row["content"]) for row in messages if row["role"] == "system").lower()
+            session = self.headers.get("x-opencode-session-id")
+            title = "title generator" in system
+            prompt = self.server.prompt
+            matched = (prompt in json.dumps(users) if title
+                       else len(users) == 1 and is_prompt(users[0], prompt))
+            if (len(body) != length or payload.get("model") != self.server.model
+                    or payload.get("stream") is not True or not matched or (not title and not session)):
+                return self.reject()
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return self.reject()
+
+        kind = "title" if title else "primary"
+        with self.server.request_lock:
+            self.server.requests.append((kind, session))
+            if sum(seen == kind for seen, _ in self.server.requests) != 1:
+                return self.reject()
+        self.forward(body, primary=not title)
+
+    def reject(self, code=400):
+        self.server.unexpected.append(self.path)
+        self.send_error(code)
+
+    def forward(self, body=None, *, primary=False):
+        with closing(UnixHTTPConnection(self.server.unix_upstream)) as connection:
+            headers = {key: self.headers[key] for key in ("Content-Type", "Accept", "x-opencode-session-id")
+                       if key in self.headers}
+            try:
+                connection.request(self.command, self.path, body, headers)
+                response = connection.getresponse()
+            except (OSError, http.client.HTTPException):
+                return self.reject(502)
+            with response:
+                content_type = response.getheader("Content-Type") or ""
+                if response.status != 200 or (body is not None and "text/event-stream" not in content_type.lower()):
+                    return self.reject(502)
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.end_headers()
+                if body is None:
+                    data = response.read(MAX_BODY + 1)
+                    if len(data) <= MAX_BODY:
+                        self.wfile.write(data)
+                    else:
+                        self.server.unexpected.append("oversized live models response")
+                    return
+                self.forward_stream(response, primary)
+
+    def forward_stream(self, response, primary):
+        terminal = False
+        while True:
+            try:
+                line = response.readline(MAX_BODY + 1)
+                if not line:
+                    break
+                if len(line) > MAX_BODY:
+                    raise ValueError("oversized live SSE line")
+                content, finished = stream_evidence(line)
+            except (OSError, ValueError, AttributeError, http.client.HTTPException):
+                self.server.unexpected.append("invalid live SSE stream")
+                return
+            terminal |= finished
+            try:
+                self.wfile.write(line)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                if primary and self.server.admitted.is_set() and not terminal:
+                    self.server.primary_disconnected_ns = time.monotonic_ns()
+                    self.server.disconnected.set()
+                return
+            if primary and content and not terminal and not self.server.admitted.is_set():
+                self.server.primary_started_ns = time.monotonic_ns()
+                self.server.admitted.set()
+        if not terminal:
+            self.server.unexpected.append("incomplete live SSE stream")
+
+
 def until(observe, description, timeout=24):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -88,12 +228,19 @@ def until(observe, description, timeout=24):
     raise RuntimeError(description)
 
 
-def probe(hc, opencode, drive=None, backend="gpu"):
+def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None):
+    live = unix_upstream is not None
+    require(not live or backend == "gpu", "the live upstream fixture requires the GPU route")
     with ExitStack() as stack:
         root = ROOT / "operator"
         root.mkdir(mode=0o700)
-        gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), ScriptedUpstream))
+        upstream = LiveUpstream if live else ScriptedUpstream
+        gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), upstream))
         gateway.model = MODELS[backend]
+        gateway.prompt = LIVE_PROMPT if live else PROMPT
+        gateway.unix_upstream = unix_upstream
+        gateway.request_lock = threading.Lock()
+        gateway.primary_started_ns = gateway.primary_disconnected_ns = None
         gateway_port = PORTS[backend]
         gateway.requests, gateway.unexpected = [], []
         gateway.admitted, gateway.disconnected = threading.Event(), threading.Event()
@@ -102,7 +249,7 @@ def probe(hc, opencode, drive=None, backend="gpu"):
                                       NPU_PROFILES={"light": MODELS["npu"]},
                                       METRICS=root / "gateway-metrics.jsonl", preempt_requested=lambda _: False)
         lane = gateway_runtime["Lane"](fixture_hos, backend)
-        lane.owner_running = lambda: True  # Private upstream replaces an accelerator owner.
+        lane.owner_running = lambda: True  # The fixture borrows an upstream without acquiring another lease.
         handler = type("PrivateManagedChatGateway", (gateway_runtime["Handler"],),
                        {"lane": lane, "watchdog_config": {"first_output": 8.0, "total": 35.0}})
         routed = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", gateway_port), handler))
@@ -187,7 +334,7 @@ def probe(hc, opencode, drive=None, backend="gpu"):
             execution = drive(stack=stack, env=env, checkout=checkout, worker=worker, invocation=invocation,
                               request=request, approve=approve, gateway=gateway)
         else:
-            send = request("prepare", invocation=invocation, kind="send", text=PROMPT)
+            send = request("prepare", invocation=invocation, kind="send", text=gateway.prompt)
             execution = send["execution"]
             request("execute", invocation=invocation, handle=send["handle"], rejected=True)
             require(gateway.requests == [], "unapproved Send reached the gateway")
@@ -211,11 +358,21 @@ def probe(hc, opencode, drive=None, backend="gpu"):
                 "provider, terminal or execution identity differed from authorized Send and Stop")
         native("kill", address)
         until(lambda: not endpoint.parent.exists(), "closing the real Herdr terminal left the private socket or worker state")
+        evidence = {}
+        if live:
+            require(gateway.primary_started_ns is not None and gateway.primary_disconnected_ns is not None
+                    and gateway.primary_started_ns < gateway.primary_disconnected_ns,
+                    "the approved Stop did not interrupt a real partial Gufo response")
+            evidence = {"primary_started_ns": gateway.primary_started_ns,
+                        "primary_disconnected_ns": gateway.primary_disconnected_ns,
+                        "title_requests": sum(kind == "title" for kind, _ in gateway.requests)}
         return {"actual_hos_agent_entrypoint": True, "approval_before_gateway_dispatch": True,
                 "actual_hos_gateway_drained": True, "managed_panel_used": drive is not None,
                 "matched_native_terminal_and_execution": True, "native_stop_disconnected_gateway": True,
                 "private_runtime_removed_after_terminal_exit": True, "primary_requests": len(primary),
-                "native_session": primary[0], "runtime": f"private scripted {backend} route"}
+                "native_session": primary[0],
+                "runtime": "private gateway with managed Gufo upstream" if live else f"private scripted {backend} route",
+                **evidence}
 
 
 def main():

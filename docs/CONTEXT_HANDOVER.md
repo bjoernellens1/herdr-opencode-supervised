@@ -53,7 +53,7 @@ is pending. Saves take place through the generation-fenced CLI.
 | `branch` (optional) | Exact `refs/heads/<name>` verified at save against `--checkout /absolute/worktree`. Omit for a revision-only or detached checkout. |
 | `plan` | Relative `path` and lowercase `sha256` for the approved plan. |
 | `tasks` | Up to 64 entries with `id`, `title`, `state` (`open`, `active`, `blocked` or `accepted`) and an `acceptance` list of one to eight criteria. |
-| `assignments` | Up to 32 entries with a native assignment `name`, approved `task` ID, `source` (`claude`, `codex` or `opencode`) and `session` ID or null. |
+| `assignments` | Up to 32 entries with a native assignment `name`, approved `task` ID, `source` (`claude`, `codex`, `opencode`, or `pi`) and `session` ID or null. Pi transcript evidence requires the assignment's exact UUIDv7. |
 | `pending_decisions` | Up to 24 entries with `id`, `task` ID and `question`. |
 | `evidence` | Up to 16 entries with `id`, `task` ID, `kind`, `source`, relative `path`, lowercase `sha256` and `session` (null for non-transcripts). |
 

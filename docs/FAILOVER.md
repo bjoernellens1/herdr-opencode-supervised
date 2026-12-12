@@ -418,6 +418,13 @@ source with `quota-status --include-signal`. Its latest quota signal must be a f
 recorded through `--expect-exhausted` after the local activation. This binds recovery to the
 original project's cloud quota feed and a specific exhausted observation.
 
+When continuation requires a named Git branch, include its full ref in the checkpoint
+as `"branch": "refs/heads/topic"` and pass `--checkout /absolute/worktree` to
+`handover-save`. The checkout must match the saved branch and full commit. The
+managed local and resumed cloud handover tools check that binding again when
+reading the checkpoint. Omit the branch and checkout option for a revision-only
+checkpoint, including a detached checkout. Existing checkpoint JSON remains valid.
+
 ```bash
 HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-supervisor --project my-project handback-stage \
   --attempt "$activation_id" --holder local-supervisor --generation 2 \

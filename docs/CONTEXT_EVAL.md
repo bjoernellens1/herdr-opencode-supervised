@@ -184,6 +184,13 @@ generic continuation prompt. The receiving session gets the details through
 the verified HOS tool and displays the saved goal, branch, revision, remaining
 check and evidence hash in its native terminal. The checkpoint remains intact.
 
+The same private fixture also checks the H2 branch boundary. The structured
+checkpoint pins the full branch ref and commit. Switching to a different
+branch at the same commit causes the managed MCP reader to withhold the
+checkpoint. Restoring the approved branch exposes the same verified checkpoint
+and lets the same OpenCode terminal complete its first scripted turn. This test
+uses the real harnesses with a private loopback provider.
+
 ### Restricted explorer tool policy (P1)
 
 ```bash

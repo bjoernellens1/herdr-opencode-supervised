@@ -477,21 +477,24 @@ def pi_shared_gpu_profile():
     """Attest the running GPU unit independently of the gateway admission state."""
     return attest_pi_gpu_profile(pi_gpu_settings(), 131072)
 
-def attest_pi_gpu_profile(relative, context):
+def attest_pi_gpu_profile(relative, context, *, projector=None):
     identity = pi_shared_gpu_identity()
     argv = os.fsdecode(Path(f"/proc/{identity['unit'][1]}/cmdline").read_bytes()).rstrip("\0").split("\0")
     path = Path("/models") / relative
     arguments = list(zip(argv, argv[1:]))
     models = [Path(arg) for option, arg in arguments if option == "--model"]
     sessions = [arg for option, arg in arguments if option == "--sessions"]
+    projectors = [Path(arg) for option, arg in arguments if option == "--mmproj"]
+    expected_projectors = [] if projector is None else [Path("/models") / projector]
     expected = {"--speculative": "mtp", "--context": str(context), "--served-model-name": MODELS["gpu"]}
     code, raw = gufo_probe("/props")
     props = telemetry_json(raw)
     model_path = props.get("model_path") if isinstance(props, dict) else None
     if ("--dflash-model" in argv or models != [path] or sessions not in (["1"], ["01"])
+            or projectors != expected_projectors or argv.count("--mmproj") != len(expected_projectors)
             or not all([arg for option, arg in arguments if option == flag] == [value] for flag, value in expected.items())
             or code != 200 or not isinstance(model_path, str) or Path(model_path) != path or gufo_model_info(raw) != {
-                "model": MODELS["gpu"], "context_per_slot_tokens": context, "configured_slots": 1, "vision": False}
+                "model": MODELS["gpu"], "context_per_slot_tokens": context, "configured_slots": 1, "vision": projector is not None}
             or pi_shared_gpu_identity() != identity):
         raise RuntimeError("The active Gufo invocation does not match the approved Pi profile")
     return identity
@@ -1099,6 +1102,8 @@ def worker_harness(args):
     harness = getattr(args, "harness", "opencode")
     if harness not in WORKER_HARNESSES:
         raise ValueError(f"Unknown worker harness {harness!r}")
+    if harness != "pi" and getattr(args, "pi_image", None):
+        raise ValueError("--pi-image requires explicit --harness pi")
     if harness == "opencode" and (getattr(args, "pi_package", None) is not None
                                   or getattr(args, "pi_writable_file", None)):
         raise ValueError("Pi package and writable files require --harness pi")
@@ -1113,18 +1118,26 @@ def pi_q4_text_model(settings):
         return relative
 
 
-def pi_q8_text_model(settings):
+def pi_q8_model(settings, *, vision=False):
     relative = Path(settings.get("GUFO_MODEL_REL") or "")
     if ((gpu_quantization(settings), gpu_speculative(settings), gpu_context(settings),
-         gpu_sessions(settings), gpu_vision(settings)) != ("q8", "mtp", 262144, 1, False)
+         gpu_sessions(settings), gpu_vision(settings)) != ("q8", "mtp", 262144, 1, vision)
             or relative.is_absolute() or ".." in relative.parts
             or relative.name.lower() != "qwen4-35b-a3b-ud-q8_k_xl-00001-of-00002.gguf"):
+        if vision:
+            raise ValueError("Pi images require the pinned Q8/MTP 256K single-slot vision profile")
         raise ValueError("Standalone Pi requires the Q4/MTP 128K or pinned Q8/MTP 256K single-slot text profile")
     return relative
 
 
+def pi_q8_text_model(settings):
+    return pi_q8_model(settings)
+
+
 def select_new_worker_harness(args):
     """Resolve operator policy only for new public worker and assign invocations."""
+    if getattr(args, "pi_image", None) and args.harness != "pi":
+        raise ValueError("--pi-image requires explicit --harness pi")
     if args.harness is not None:
         return
     args.harness = "opencode"
@@ -1148,6 +1161,20 @@ def pi_worker_options(args, root):
         raise ValueError("Pi workers do not accept OpenCode or NPU options")
     settings = host_env()
     saved = getattr(args, "pi_options", None)
+    images = saved.get("image_files", []) if saved is not None else getattr(args, "pi_image", None) or []
+    if images and shared:
+        raise ValueError("Pi images require a standalone GPU worker")
+    if len(images) > 3 or len(set(images)) != len(images):
+        raise ValueError("Pi accepts up to three distinct --pi-image paths")
+    for name in images:
+        relative = Path(name)
+        if (str(relative) != name or relative.is_absolute() or ".git" in relative.parts or ".pi" in relative.parts
+                or ".." in relative.parts or relative.suffix.lower() != ".png"):
+            raise ValueError("--pi-image requires a canonical PNG path relative to the worktree")
+        if not getattr(args, "resume_session", None):
+            target = root / relative
+            if not target.is_file() or target.resolve() != target:
+                raise ValueError("--pi-image requires an existing regular PNG file without symlinks")
     package = saved["package_prefix"] if saved is not None else getattr(args, "pi_package", None)
     if saved is None and package is None:
         package = settings.get("HOS_PI_PACKAGE", os.environ.get("HOS_PI_PACKAGE"))
@@ -1165,11 +1192,16 @@ def pi_worker_options(args, root):
             raise ValueError("Pi writable files must be named existing regular files in the worktree without symlinks")
     if len(set(writable)) != len(writable):
         raise ValueError("Pi writable files must be distinct")
-    model = pi_q4_text_model(settings)
-    if model is None:
-        if shared:
-            raise ValueError("Shared Pi requires the pinned single-slot Q4/MTP 128K text profile")
-        model = pi_q8_text_model(settings)
+    if images:
+        model = pi_q8_model(settings, vision=True)
+        if gpu_vision_projector(settings) is None:
+            raise ValueError("Pi images require the configured BF16 vision projector")
+    else:
+        model = pi_q4_text_model(settings)
+        if model is None:
+            if shared:
+                raise ValueError("Shared Pi requires the pinned single-slot Q4/MTP 128K text profile")
+            model = pi_q8_text_model(settings)
     context = gpu_context(settings)
     effort, output = gpu_reasoning(args.role, getattr(args, "effort", None))
     options = dict(package_prefix=str(package), context=context, effort=effort,
@@ -1179,6 +1211,8 @@ def pi_worker_options(args, root):
         options["shared"] = True
     else:
         options["model_relative"] = str(model)
+        if images:
+            options.update(image_files=list(images), projector_relative=str(Path(settings["GUFO_MMPROJ_REL"])))
         # Older standalone records bind the profile shape but lack a model path.
         if saved is not None and "model_relative" not in saved:
             saved = saved | {"model_relative": str(model)}
@@ -1194,6 +1228,7 @@ def pi_job_spec(driver, root, role, job_id, options):
                                context=options["context"], effort=options["effort"],
                                output_limit=options["output_limit"], step_limit=options["step_limit"],
                                writable_files=tuple(Path(name) for name in options["writable_files"]),
+                               image_files=tuple(Path(name) for name in options.get("image_files", ())),
                                shared=options.get("shared", False))
 
 def prepare_pi_job(root, role, job_id, options):
@@ -1216,6 +1251,8 @@ def pi_worker_command(spec, resume, timeout, fds, registration=None):
         argv.extend(("--lease-fd", str(fd)))
     for path in spec.writable_files:
         argv.append(f"--writable-file={path}")
+    for path in spec.image_files:
+        argv.append(f"--image-file={path}")
     if resume:
         argv.extend(("--session-id", resume))
     if registration is not None:
@@ -1303,7 +1340,8 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
                 ctl("start", unit(backend))
                 ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
                 if harness == "pi":
-                    attest_pi_gpu_profile(Path(options["model_relative"]), pi_spec.context)
+                    attestation = {"projector": Path(options["projector_relative"])} if pi_spec.image_files else {}
+                    attest_pi_gpu_profile(Path(options["model_relative"]), pi_spec.context, **attestation)
                 gate.close()
             if harness == "pi" and capture_pi is not None:
                 capture_pi(pi_spec, completed=False)
@@ -5167,6 +5205,8 @@ def main():
         headless.add_argument("--pi-package", help="absolute npm prefix for pinned Pi 1.10.0")
         headless.add_argument("--pi-writable-file", action="append",
                               help="existing file relative to the worktree that Pi may edit (repeatable)")
+        headless.add_argument("--pi-image", action="append",
+                              help="existing PNG relative to the worktree for an explicit standalone Pi vision job (up to 3)")
     g = subs.add_parser("agents", help="List assignments with their lease state"); g.add_argument("--json", action="store_true")
     lg = subs.add_parser("logs", help="Show an assignment's worker events"); lg.add_argument("name")
     lg.add_argument("--follow", "-f", action="store_true"); lg.add_argument("--raw", action="store_true")

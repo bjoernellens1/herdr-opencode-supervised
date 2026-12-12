@@ -428,6 +428,7 @@ class PiHeadless(Base):
     q8_model = "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
     q8 = {"HOS_GPU_QUANTIZATION": "q8", "GUFO_MODEL_REL": q8_model, "HOS_GPU_CONTEXT": "262144",
           "GUFO_SPECULATIVE": "mtp", "HOS_GPU_SESSIONS": "1", "HOS_GPU_VISION": "0"}
+    projector = "UD-Q8_K_XL/mmproj-BF16.gguf"
 
     def setUp(self):
         super().setUp()
@@ -582,6 +583,105 @@ class PiHeadless(Base):
         with patch.object(hos, "host_env", return_value=self.q4):
             with self.assertRaisesRegex(RuntimeError, "profile changed"):
                 hos.pi_worker_options(self.args(pi_options=pinned), self.worktree)
+
+    def test_explicit_pi_image_uses_public_worker_and_assign_only(self):
+        for command in ("worker", "assign"):
+            role = ["explorer"] if command == "assign" else ["--role", "explorer"]
+            image = ["--pi-image", "first.png", "--pi-image", "second.png"]
+            argv = ["hos", command, *role, "--worktree", str(self.worktree), "--task", str(self.task), *image]
+            with self.subTest(command=command), patch.object(signal, "signal"), patch.object(hos, command) as launch:
+                with patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()) as failure:
+                    self.assertEqual(hos.main(), 1)
+                self.assertIn("requires explicit --harness pi", failure.getvalue())
+                launch.assert_not_called()
+                with patch.object(sys, "argv", argv + ["--harness", "pi"]):
+                    hos.main()
+                args, = launch.call_args.args
+                self.assertEqual(args.harness, "pi")
+                self.assertEqual(args.pi_image, ["first.png", "second.png"])
+
+    def test_pi_image_refuses_other_profiles_and_paths_before_launch(self):
+        (self.worktree / "fixture.png").touch()
+        (self.worktree / "linked.png").symlink_to(self.worktree / "fixture.png")
+        args = self.args(pi_image=["fixture.png"])
+        for settings in (self.q4, self.q8, self.q8 | {"HOS_GPU_VISION": "1", "HOS_GPU_SESSIONS": "2"}):
+            with self.subTest(settings=settings), patch.object(hos, "host_env", return_value=settings):
+                with self.assertRaisesRegex(ValueError, "single-slot vision profile"):
+                    hos.assign(args)
+        for names in (["fixture.png", "fixture.png"], ["a.png", "b.png", "c.png", "d.png"], ["../fixture.png"],
+                      ["./fixture.png"], ["linked.png"], ["missing.png"], ["other.jpg"]):
+            with self.subTest(names=names), self.assertRaisesRegex(ValueError, "--pi-image"):
+                hos.assign(self.args(pi_image=names))
+        with self.assertRaisesRegex(ValueError, "standalone GPU worker"):
+            hos.assign(self.args(pi_image=["fixture.png"], share=True))
+        self.assertEqual(self.hc_calls, [])
+
+    def test_pi_image_assignment_pins_profile_and_retains_initial_scope_on_steer(self):
+        image = self.worktree / "fixture.png"
+        image.touch()
+        model_dir = self.root / "models"
+        projector = model_dir / self.projector
+        projector.parent.mkdir(parents=True)
+        projector.touch()
+        alternate = model_dir / "alternate" / projector.name
+        alternate.parent.mkdir()
+        alternate.touch()
+        settings = self.q8 | {"HOS_GPU_VISION": "1", "GUFO_MODEL_DIR": str(model_dir),
+                              "GUFO_MMPROJ_REL": self.projector}
+
+        def finish():
+            rec = hos.load_record("pi1")
+            self.assertEqual(hos.lease_hold(argparse.Namespace(name="pi1", pi_turn=rec["pi_turn"])), 0)
+            self.terminals[rec["pi_terminal"]]["state"] = "finished"
+            hos.update_record("pi1", pid=None, start=None)
+
+        with (patch.object(hos, "host_env", return_value=settings),
+              patch.object(hos, "require_local_gpu_model"), patch.object(hos, "stop"), patch.object(hos, "ready"),
+              patch.object(hos, "attest_pi_gpu_profile") as attest,
+              patch.object(hos, "run_child", return_value=0) as run):
+            self.out(hos.assign, self.args(pi_image=["fixture.png"]))
+            initial = hos.load_record("pi1")["pi_options"]
+            self.assertEqual(initial["image_files"], ["fixture.png"])
+            self.assertEqual(initial["projector_relative"], self.projector)
+            with patch.object(hos, "host_env", return_value=settings | {
+                "GUFO_MMPROJ_REL": str(alternate.relative_to(model_dir)),
+            }), self.assertRaisesRegex(RuntimeError, "profile changed"):
+                hos.pi_worker_options(self.args(pi_options=initial), self.worktree)
+            self.out(finish)
+            image.unlink()  # The driver reuses the native image history for text-only resumes.
+            self.out(hos.steer, argparse.Namespace(name="pi1", text="continue exactly once"))
+            self.out(finish)
+        self.assertEqual(hos.load_record("pi1")["pi_options"], initial)
+        self.assertEqual(attest.call_args_list, [call(Path(self.q8_model), 262144, projector=Path(self.projector))] * 2)
+        first, followup = [invocation.args[0] for invocation in run.call_args_list]
+        self.assertIn("--image-file=fixture.png", first)
+        self.assertIn("--image-file=fixture.png", followup)
+        self.assertNotIn("--session-id", first)
+        self.assertEqual(followup[followup.index("--session-id") + 1], self.native_session)
+        self.assertEqual(hos.lease_status("gpu"), "free")
+
+    def test_pi_vision_attestation_requires_matching_projector_and_modality(self):
+        identity = {"unit": ["epoch", 42, "start", "scope"]}
+        path = "/models/" + self.q8_model
+        projector = "/models/" + self.projector
+        argv = ["podman", "--speculative", "mtp", "--model", path, "--context", "262144", "--sessions", "01",
+                "--served-model-name", hos.MODELS["gpu"]]
+        for flags, vision, allowed in ((["--mmproj", projector], True, True), ([], True, False),
+                                       (["--mmproj", "/models/other.gguf"], True, False),
+                                       (["--mmproj", projector] * 2, True, False),
+                                       (["--mmproj", projector], False, False)):
+            props = json.dumps({"model_path": path, "model_alias": hos.MODELS["gpu"], "total_slots": 1,
+                                "default_generation_settings": {"n_ctx": 262144}, "modalities": {"vision": vision}})
+            raw_argv = ("\0".join(argv + flags) + "\0").encode()
+            with (self.subTest(flags=flags, vision=vision), patch.object(Path, "read_bytes", return_value=raw_argv),
+                  patch.object(hos, "pi_shared_gpu_identity", return_value=identity),
+                  patch.object(hos, "gufo_probe", return_value=(200, props))):
+                if allowed:
+                    self.assertEqual(hos.attest_pi_gpu_profile(Path(self.q8_model), 262144,
+                                                              projector=Path(self.projector)), identity)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "does not match the approved Pi profile"):
+                        hos.attest_pi_gpu_profile(Path(self.q8_model), 262144, projector=Path(self.projector))
 
     def test_implicit_pi_refuses_unattested_runtime_and_releases_leases(self):
         args = self.select_default(pi_package=str(self.package))

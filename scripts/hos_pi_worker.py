@@ -160,6 +160,14 @@ def role_policy(role):
     return json.loads(canonical(source).read_text())["agents"]["hos-" + role]
 
 
+def numbered_read_extension():
+    source = SCRIPTS.parent / "pi-extensions/hos-numbered-read.mjs"
+    if not source.is_file():
+        source = SCRIPTS / "hos-numbered-read.mjs"
+    require(source.is_file(), "trusted HOS numbered-read extension is missing")
+    return canonical(source).read_bytes()
+
+
 def permits(policy, action, relative, *, directory=False):
     # Match the role's workspace-relative file rules. Also supply an explicit
     # relative prefix so */.ssh/* covers a checkout-root credential directory.
@@ -210,7 +218,8 @@ def validate(spec):
             "role": spec.role, "context": spec.context, "effort": spec.effort, "output_limit": spec.output_limit,
             "step_limit": spec.step_limit, "writable_files": sorted(map(str, writes)), "package": str(package),
             "pi_version": VERSION,
-            "role_policy_sha256": hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()}
+            "role_policy_sha256": hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest(),
+            "numbered_read_sha256": hashlib.sha256(numbered_read_extension()).hexdigest()}
 
 
 def check_mounts(root):
@@ -344,6 +353,7 @@ def configure(control, spec):
     config = control / "pi"
     config.mkdir(mode=0o700)
     (control / "role.txt").write_text(policy["system"])
+    (control / "hos-numbered-read.mjs").write_bytes(numbered_read_extension())
     (control / "shell").write_text(SHELL_GUARD)
     (control / "shell").chmod(0o500)
     write_json(control / "shell-rules.json", [rule for rule in policy["permissions"] if rule["action"] in ("shell", "*")])
@@ -679,7 +689,8 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
         selector = ["--session", "/session/" + previous.name] if previous is not None else ["--session-id", session_id]
         cli = [*pi, "--mode", "json", "--provider", "hos", "--model", MODEL, "--thinking", spec.effort,
                "--append-system-prompt", "/control/role.txt", "--session-dir", "/session", *selector,
-               "--tools", ",".join(tools), "--offline", "--no-approve", "--no-extensions", "--no-skills",
+               "--tools", ",".join(tools), "--offline", "--no-approve", "--no-extensions",
+               "--extension", "/control/hos-numbered-read.mjs", "--no-skills",
                "--no-mcp", "--no-context-files", "--no-prompt-templates", "--no-themes", "--", prompt]
         relay = Path(directory) / "model.sock"
         with model_relay(relay, spec, tools, session_id, timeout), tempfile.TemporaryFile() as raw:

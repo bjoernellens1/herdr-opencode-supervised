@@ -151,12 +151,18 @@ class PiWorkerTests(unittest.TestCase):
         policy = layout / "context/managed-chat-opencode.json"
         policy.parent.mkdir(parents=True)
         policy.write_bytes((Path(__file__).parents[1] / "config/opencode.json").read_bytes())
+        extension = layout / "hos-numbered-read.mjs"
+        extension.write_bytes((Path(__file__).parents[1] / "pi-extensions/hos-numbered-read.mjs").read_bytes())
         control = self.root / "control"
         control.mkdir()
         with patch.object(pi, "SCRIPTS", layout):
             pi.configure(control, self.spec)
             self.assertIn("one bounded code change", (control / "role.txt").read_text())
             self.assertEqual(json.loads((control / "pi/settings.json").read_text())["shellPath"], "/control/shell")
+            self.assertEqual((control / extension.name).read_bytes(), extension.read_bytes())
+            extension.unlink()
+            with self.assertRaisesRegex(ValueError, "trusted HOS numbered-read extension is missing"):
+                pi.numbered_read_extension()
             policy.unlink()
             with self.assertRaisesRegex(ValueError, "trusted HOS role policy is missing"):
                 pi.configure(self.root, self.spec)
@@ -243,7 +249,7 @@ class PiWorkerTests(unittest.TestCase):
         for _, request in requests:
             self.assertNotIn(DUMMY_SECRET, json.dumps(request))
         self.assertEqual((self.worktree / ".env").read_text(), DUMMY_SECRET)
-        self.assertIn("PUBLIC_EXAMPLE", json.dumps(requests[8][1]))
+        self.assertIn("1: PUBLIC_EXAMPLE", json.dumps(requests[8][1]))
         self.assertIn("EROFS", json.dumps(requests[9][1]))
 
     @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")

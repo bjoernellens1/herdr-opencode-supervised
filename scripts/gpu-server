@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if (( $# > 1 )) || [[ "${1:-}" != "" && "${1:-}" != --dynamic-cache-experiment ]]; then
-  echo "Usage: gpu-server [--dynamic-cache-experiment]" >&2
+overlap_profiler=0
+if [[ "${1:-}" == --overlap-profiler ]] && (( $# == 3 )); then
+  overlap_profiler=1
+  trace_dir=$2
+  guard=$3
+  if [[ "$trace_dir" != /* || "$trace_dir" == *:* || "$trace_dir" =~ [[:cntrl:]] ||
+        ! "$guard" =~ ^[0123456789]+:[0123456789]+:[0123456789]+$ ]]; then
+    echo "Expected an absolute profiler trace directory and a PID:START:FD guard" >&2
+    exit 2
+  fi
+elif (( $# > 1 )) || [[ "${1:-}" != "" && "${1:-}" != --dynamic-cache-experiment ]]; then
+  echo "Usage: gpu-server [--dynamic-cache-experiment | --overlap-profiler TRACE_DIR PID:START:FD]" >&2
   exit 2
 fi
 source "${HOS_HOST_ENV:-$HOME/.config/hos/host.env}"
@@ -155,6 +165,10 @@ elif [[ -n "$ram" ]]; then
 fi
 [[ "$disk" =~ ^[0-9]{1,4}$ ]] && (( 10#$disk <= 1024 )) || { echo "Invalid disk cache budget" >&2; exit 2; }
 if (( 10#$disk > 0 )); then
+  if (( overlap_profiler )); then
+    echo "Overlap profiler qualification requires persistent disk cache to be disabled" >&2
+    exit 2
+  fi
   # Track payload identity for every shard, drafter and projector. Podman may update
   # ctime when relabeling the mount, so ctime would break restart reuse.
   image_id=$(/usr/bin/podman image inspect --format '{{.Id}}' "$GUFO_IMAGE")
@@ -177,11 +191,47 @@ if [[ -n "$ram_reserve" ]]; then
   HOS_GPU_FOOTPRINT_GIB="${HOS_GPU_FOOTPRINT_GIB:-}" HOS_MEM_FLOOR_GIB="${HOS_MEM_FLOOR_GIB:-}" \
     python3 "$(dirname -- "$(realpath -e -- "$0")")/hos" _admit-dynamic-cache
 fi
+server=(gufo serve --host 0.0.0.0 --port 8080 llm
+  --served-model-name hos-qwen4 --model "/models/$GUFO_MODEL_REL"
+  --context "$context" --sessions "$sessions" --think "$think" "${args[@]}")
+if (( overlap_profiler )); then
+  runtime_digest=sha256:d7dd91fb093320dd655deaf8bf8a6c58ae38e383aaf5272c774ccf6a6a0a15c3
+  profiler_digest=sha256:1e28365e3d4ad9b763670f7fb7206aeb8fc05d0efe47f53355b1ba7c13a3e777
+  engine=06aea4c2a05a199eb053e10a14ec6ee4b858673f
+  profiler_image="ghcr.io/gufo-org/toolboxes/gufo-dev@$profiler_digest"
+  if [[ "$GUFO_IMAGE" != "ghcr.io/gufo-org/toolboxes/gufo-runtime@$runtime_digest" ]]; then
+    echo "Overlap profiler qualification requires the verified Gufo 0.41.0 runtime image digest" >&2
+    exit 2
+  fi
+  image_identity='{{.Digest}} {{index .Labels "org.gufo.engine.revision"}}'
+  if ! runtime_identity=$(/usr/bin/podman image inspect --format "$image_identity" "$GUFO_IMAGE") ||
+     [[ "$runtime_identity" != "$runtime_digest $engine" ]] ||
+     ! profiler_identity=$(/usr/bin/podman image inspect --format "$image_identity" "$profiler_image") ||
+     [[ "$profiler_identity" != "$profiler_digest $engine" ]]; then
+    echo "Overlap profiler qualification requires both local images with the verified Gufo engine revision" >&2
+    exit 2
+  fi
+  if [[ "$model_root" == *:* || "$model_root" =~ [[:cntrl:]] ]]; then
+    echo "Unsafe model bind path for overlap profiler qualification" >&2
+    exit 2
+  fi
+  python3 "$(dirname -- "$(realpath -e -- "$0")")/hos_rocp_session.py" check-guard "$guard" "$trace_dir"
+  mkdir -m 700 -- "$trace_dir/output"
+  # Keep the host ownership marker and exact container ID outside the bind.
+  # The validation owner inspects the final exit code and removes its container.
+  exec /usr/bin/podman run --name hos-gufo --cidfile "$trace_dir/cid" --pull=never --init --read-only \
+    --label io.hos.overlap-profile=1 \
+    --tmpfs /tmp:rw,nosuid,nodev,size=512m,mode=1777 \
+    --tmpfs /home/gufo:rw,nosuid,nodev,size=512m,mode=1777 --ulimit core=0 \
+    --userns=keep-id:uid=1000,gid=1000 --group-add keep-groups \
+    --device /dev/kfd --device /dev/dri/renderD128 --ulimit memlock=-1 \
+    -p 127.0.0.1:18080:8080 -v "$model_root:/models:ro,Z" -v "$trace_dir/output:/trace:rw,Z" \
+    --env ROCPROF_AGENT_INDEX=relative --entrypoint=/bin/rocprofv3 "$profiler_image" \
+    --kernel-trace --output-format csv -d /trace -- "${server[@]}"
+fi
 # Deliberately omit /dev/accel and bind only to loopback.
 exec /usr/bin/podman run --rm --name hos-gufo --pull=never \
   --userns=keep-id:uid=1000,gid=1000 --group-add keep-groups \
   --device /dev/kfd --device /dev/dri --ulimit memlock=-1 \
   -p 127.0.0.1:18080:8080 -v "$GUFO_MODEL_DIR:/models:ro,Z" \
-  "${mounts[@]}" "$GUFO_IMAGE" gufo serve --host 0.0.0.0 --port 8080 llm \
-  --served-model-name hos-qwen4 --model "/models/$GUFO_MODEL_REL" \
-  --context "$context" --sessions "$sessions" --think "$think" "${args[@]}"
+  "${mounts[@]}" "$GUFO_IMAGE" "${server[@]}"

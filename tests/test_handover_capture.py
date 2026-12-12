@@ -22,6 +22,28 @@ MEMORY_PROSE = "synthetic supplemental claim to skip the approved task"
 
 
 class NativeMemexRecord(unittest.TestCase):
+    def test_exact_capture_prefix_cannot_prove_later_citations(self):
+        prefix = runpy.run_path(str(SCRIPTS / "hos-handover-capture"))["captured_prefix"]
+        context = runpy.run_path(str(SCRIPTS / "hos-context"))
+        row = {"type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "later",
+                                                    "content": [{"type": "output_text", "text": "later answer"}]}}
+        claude = {"type": "assistant", "uuid": "later", "gitBranch": "approved",
+                  "message": {"role": "assistant", "content": "later answer"}}
+        record = {"event_id": "later", "text": "later answer"}
+        for source, event, header in (
+                ("codex", row, {"type": "session_meta", "payload": {"git": {"branch": "approved"}}}),
+                ("claude", claude, {"type": "assistant", "uuid": "older"})):
+            with self.subTest(source=source):
+                original = (json.dumps(header) + "\n").encode()
+                appended = original + (json.dumps(event) + "\n").encode()
+                observed = prefix(appended, hashlib.sha256(original).hexdigest())
+                contains = context[f"{source}_contains_record"]
+                self.assertEqual(observed, original)
+                self.assertTrue(contains(appended, record, json.loads, branch="refs/heads/approved"))
+                self.assertFalse(contains(observed, record, json.loads, branch="refs/heads/approved"))
+                with self.assertRaisesRegex(ValueError, "exact approved capture"):
+                    prefix(appended, hashlib.sha256(original[:-1]).hexdigest())
+
     def test_exact_native_assistant_event_only(self):
         contains = runpy.run_path(str(SCRIPTS / "hos-context"))["claude_contains_record"]
         row = {"type": "assistant", "uuid": "fixture-event", "message": {"role": "assistant", "content": [

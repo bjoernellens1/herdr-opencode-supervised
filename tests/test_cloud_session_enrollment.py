@@ -337,9 +337,12 @@ class CloudSessionEnrollment(SupBase):
             with self.subTest(artifact_metadata=field):
                 self.assertEqual(getattr(retried_artifact, field), getattr(original_artifact, field))
         self.assertEqual(artifact.read_bytes(), raw)
-        with native.open("ab") as stream:
-            stream.write(native.read_bytes().splitlines()[-1] + b"\n")
-        self.capture(receipt, source, expect=4)
+        original_native = native.read_bytes()
+        appended = original_native.splitlines()[-1] + b'\n{"type":'
+        native.write_bytes(original_native + appended)
+        self.assertEqual(self.capture(receipt, source), result)
+        native.write_bytes(original_native.replace(b"private synthetic text", b"changed historical text") + appended)
+        self.assertIn("exact approved capture", self.capture(receipt, source, expect=2))
         self.assertEqual(list(self.state.parent.glob(f"{source}-*.jsonl")), [artifact])
         self.assertEqual(self.run_cli("handover-read"), checkpoint)
         events = [entry["event"] for entry in self.run_cli("journal")]

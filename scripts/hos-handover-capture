@@ -261,15 +261,41 @@ def project_metadata(source, session, binding, header, marker, count, source_sha
     }
 
 
-def cloud_metadata(source, session, worktree, revision, root, path, *, identity=None, expected_digest=None):
+def captured_prefix(raw, expected_digest):
+    """Recover the approved complete JSONL prefix from an already bounded native read."""
+    digest = bytes.fromhex(expected_digest)
+    if raw.endswith(b"\n") and hashlib.sha256(raw).digest() == digest:
+        return raw
+    observed = hashlib.sha256()
+    start = 0
+    while (newline := raw.find(b"\n", start)) != -1:
+        end = newline + 1
+        observed.update(raw[start:end])
+        if observed.digest() == digest:
+            return raw[:end]
+        start = end
+    raise ValueError("native transcript no longer contains the exact approved capture")
+
+
+def cloud_native(source, session, worktree, revision, root, path, *, identity=None, captured_digest=None):
     if source == "codex":
         raw = codex_log(root, path, session, worktree, revision, identity)
-        count = codex_metadata(raw, worktree)
+    else:
+        raw = claude_log(root, path, session, identity)
+    if captured_digest is not None:
+        raw = captured_prefix(raw, captured_digest)
+    count = codex_metadata(raw, worktree) if source == "codex" else claude_metadata(raw, session, worktree)
+    return raw, count
+
+
+def cloud_metadata(source, session, worktree, revision, root, path, *, identity=None, expected_digest=None,
+                   captured_digest=None):
+    raw, count = cloud_native(source, session, worktree, revision, root, path, identity=identity,
+                              captured_digest=captured_digest)
+    if source == "codex":
         header = {"type": "session_meta", "payload": {"id": session}, "revision": revision}
         marker = {"type": "response_item", "payload": {"type": "message", "role": "assistant"}}
     else:
-        raw = claude_log(root, path, session, identity)
-        count = claude_metadata(raw, session, worktree)
         header = {"type": "session", "sessionId": session, "revision": revision}
         marker = {"type": "assistant", "sessionId": session}
     digest = hashlib.sha256(raw).hexdigest()
@@ -291,8 +317,10 @@ def capture_enrolled(args):
     if (hashlib.sha256(plan.encode()).hexdigest() != pins["plan_sha256"]
             or PLAN["explicit_assignment"](plan, pins["task"]) != pins["assignment"]):
         raise ValueError("PLAN.md no longer approves the enrolled assignment")
+    captured_digest = previous[1]["receipt"]["source_sha256"] if previous is not None else None
     header, marker, count, source_sha256 = cloud_metadata(
-        args.source, row["session"], worktree, pins["revision"], native_root, path, identity=pins["directories"][2])
+        args.source, row["session"], worktree, pins["revision"], native_root, path,
+        identity=pins["directories"][2], captured_digest=captured_digest)
     if STORE["cloud_files"](pins, hook) != (verified, transcript):
         raise ValueError("enrolled native path or Git identity changed during capture")
     binding = {"project": args.project, "task": pins["task"], "assignment": pins["assignment"]}

@@ -46,12 +46,13 @@ for line in sys.stdin:
                      '--name', 'reverse-child', '--label', 'fixture=child', '--cwd', home,
                      '--', sys.executable, '-u', __file__, 'child', own_core, own_id)
         print(f'CHILD ADDRESS {started["address"]}', flush=True)
-    if role == 'source' and message == 'HOS-START-PINNED-WORKER':
+    if role == 'source' and message in ('HOS-START-PINNED-WORKER', 'HOS-START-REPLACEMENT-WORKER'):
         grant = Path(__file__).with_name('approved-delegation.json')
         command = json.loads(grant.read_bytes())
         grant.unlink()
         started = hc(*command)
-        print(f'DELEGATED ADDRESS {started["address"]}', flush=True)
+        launch = 'DELEGATED' if message == 'HOS-START-PINNED-WORKER' else 'REBOUND'
+        print(f'{launch} ADDRESS {started["address"]}', flush=True)
     if role == 'child' and message == 'HOS-REVERSE-PROBE':
         expected_core, expected_id = sys.argv[2:]
         parent = hc('get', os.environ['HC_TERMINAL_ID'])['parent']
@@ -151,7 +152,7 @@ def probe(args):
         # The installed hc generates the destination shell line. Run it verbatim
         # with the other scratch environment and leave its transport bytes alone.
         via = root / "peer-via.py"
-        if args.partition:
+        if args.partition or args.peer_restart:
             from private_hc_delegation import install_partition_peer
             install_partition_peer(via, destination_env)
         else:
@@ -188,10 +189,11 @@ def probe(args):
         fail_unless(denied.returncode != 0 and "may only reach the terminals here that started its own" in denied.stderr,
                     "the destination could reach the source without a native parent grant")
 
-        if args.delegation:
+        if args.delegation or args.partition or args.peer_restart:
             from private_hc_delegation import delegation
             return delegation(root, source_env, destination_env, source_core, destination_core, left, right,
-                              run, native, collision, screen, await_screen, partition=args.partition)
+                              run, native, collision, screen, await_screen, partition=args.partition,
+                              peer_restart=args.peer_restart)
 
         native(source_env, "send", left, "HOS-START-CHILD")
         launched = await_screen(source_env, left, "CHILD ADDRESS ")
@@ -232,13 +234,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True, help="absolute path to the installed Herdr-core executable")
     parser.add_argument("--delegation", action="store_true", help="exercise one revision-pinned disposable remote worker")
-    parser.add_argument("--partition", action="store_true", help="disconnect the private pipe during approved delegation")
+    fault = parser.add_mutually_exclusive_group()
+    fault.add_argument("--partition", action="store_true", help="disconnect the private pipe during approved delegation")
+    fault.add_argument("--peer-restart", action="store_true", help="replace the destination core behind the private pipe")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not Path(args.hc).is_absolute():
         parser.error("use an absolute installed hc path")
-    if args.partition:
-        args.delegation = True
     if args.outside_netns is None:
         bwrap = shutil.which("bwrap")
         if not bwrap:
@@ -251,6 +253,8 @@ def main():
             argv.append("--delegation")
         if args.partition:
             argv.append("--partition")
+        if args.peer_restart:
+            argv.append("--peer-restart")
         return subprocess.run(argv, timeout=50).returncode
     print(json.dumps(probe(args), indent=2))
     return 0

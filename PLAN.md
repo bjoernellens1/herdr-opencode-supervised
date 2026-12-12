@@ -2,6 +2,8 @@
 
 HOS only. Do not modify, review or benchmark SceneWeave. Native Herdr-core remains the orchestration foundation; reuse the current HOS gateway, leases, supervisor store, native sessions and context tools. This is the single active planning register; docs/VALIDATION.md and benchmark artifacts hold evidence, not a second roadmap.
 
+Mac hardware qualification and Mac-specific runtime work are paused at the operator’s request. Their acceptance gates remain in the plan.
+
 Snapshot, 2026-12-12. The installed default is Q4/MTP at 128K and one slot. See [runtime and rollback evidence](docs/VALIDATION.md) for verified revisions. All 48 matched finalist trials are scored. Installed Q4 sharing, active-request drain and pending cancellation passed. Q8/MTP passed sustained OpenCode text at 256K with two slots, the 512K two-slot cold text test and the 512K one-slot OpenCode vision fixture. Q8/DFlash2 passed the bounded 256K two-slot OpenCode vision check. The installed Q8 gateway passed checkpoint continuation through explicit handback with simulated cloud recovery. Model promotion, one-slot 512K production acceptance, and authenticated supervisor transitions remain open. Concurrency qualification uses 256K. Check the current revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced. [~] means active work, [!] a known blocker, and [ ] outstanding. Keep stable Agenttrail IDs and record the actual assignee, evidence and decisions as work proceeds.
 
 ## Integrated foundation {#foundation}

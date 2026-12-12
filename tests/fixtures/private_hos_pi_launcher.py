@@ -627,7 +627,7 @@ def check_stale_owner(hos, host, checkout):
         hos.shared_unregister(name, token=token)
 
 
-def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False):
+def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight_worker_death=False):
     project, cloud, local = "native-pi-fixture", "codex:pi-fixture", "local-supervisor"
     host.effort = "medium"
     host.capture_authority = lambda: hos.shared_registry()[0]["pi"]["authority"]
@@ -679,7 +679,7 @@ def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False):
             return native if native["state"] == "finished" else None
 
         row = wait_for(terminal, "Scoped Pi native terminal did not finish")
-        if (row["exit_code"] == 0) != succeeds:
+        if succeeds is not None and (row["exit_code"] == 0) != succeeds:
             screen = run(HC, "read", address, check=False)
             raise RuntimeError(f"Unexpected managed Pi exit: {row['exit_code']} {screen.stdout[-1500:]}")
         return row
@@ -763,7 +763,7 @@ def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False):
         return trial(hos=hos, host=host, repo=repo, checkout=checkout, controller=controller, authorize=authorize,
                      arguments=arguments, finished=finished, cloud_env=cloud_env, local_env=local_env,
                      attempt=attempt, parent=parent, seed=seed, follow=follow, report=first_report,
-                     custody=receipt, transcript=transcript, original=original)
+                     custody=receipt, transcript=transcript, original=original, worker_death=inflight_worker_death)
     authorize(follow, local_env)
     require("FENCED" in spawn(follow, cloud_env, expect_error=True), "Old cloud generation retained Pi dispatch authority")
     require(controller("report", "--worker", seed["name"], "--text", "unexpected", "--id", "stale-report",
@@ -964,7 +964,7 @@ def check_pi_handover(repo, record, transcript, scratch):
 
 
 def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False, cancel_recovery=False,
-          handover_capture=False, native_scoped=False, inflight_handback=False):
+          handover_capture=False, native_scoped=False, inflight_handback=False, inflight_worker_death=False):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
@@ -1039,7 +1039,8 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                 return {**result, "supervisor_leases_released": True}
             if scoped:
                 try:
-                    return scoped_trial(hos, host, repo, checkout, inflight_handback=inflight_handback)
+                    return scoped_trial(hos, host, repo, checkout, inflight_handback=inflight_handback,
+                                        inflight_worker_death=inflight_worker_death)
                 finally:
                     run(HC, "server", "stop", "--json")
             try:
@@ -1186,6 +1187,7 @@ def main():
     parser.add_argument("--cancel-recovery", action="store_true", help="cancel a live standalone default Pi turn and resume its session")
     parser.add_argument("--handover-capture", action="store_true", help="verify the completed Pi session as handover evidence")
     parser.add_argument("--inflight-handback", action="store_true", help="diagnose scoped Pi custody across active handback")
+    parser.add_argument("--inflight-worker-death", action="store_true", help="kill the retired private worker after its native append")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_recovery and not (args.shared or args.live_shared):
@@ -1196,12 +1198,15 @@ def main():
         parser.error("--handover-capture requires the normal --operator-default two-turn replay")
     if args.inflight_handback and not args.scoped:
         parser.error("--inflight-handback requires --scoped")
+    if args.inflight_worker_death and not args.inflight_handback:
+        parser.error("--inflight-worker-death requires --inflight-handback")
     if args.outside_netns:
         print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared or args.native_scoped,
                                args.operator_default, args.scoped, physical=args.live_shared,
                                parent_recovery=args.parent_recovery, cancel_recovery=args.cancel_recovery,
                                handover_capture=args.handover_capture, native_scoped=args.native_scoped,
-                               inflight_handback=args.inflight_handback), indent=2))
+                               inflight_handback=args.inflight_handback,
+                               inflight_worker_death=args.inflight_worker_death), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -1248,6 +1253,8 @@ def main():
         command.append("--scoped")
     if args.inflight_handback:
         command.append("--inflight-handback")
+    if args.inflight_worker_death:
+        command.append("--inflight-worker-death")
     if args.native_scoped:
         command.append("--native-scoped")
     if args.operator_default:

@@ -292,5 +292,27 @@ transcript and restored the committed 8,370-byte prefix. The successor
 continued the same UUID on the third scripted request and published one
 durable report. Its model input contained the committed conversation and
 the new prompt. The retired report stayed absent, and the fixture released
-its private registrations and leases. Worker death before restoration,
-uncertain publication, and checkout edits have separate recovery requirements.
+its private registrations and leases.
+
+### A worker killed before restoration
+
+HOS saves a durable intent before a managed Pi continuation can append.
+If the worker dies, a freshly approved successor from a later generation
+can recover the same session. The controller checks the current and
+interrupted actions, the exact committed Pi custody, and whether a later
+report or custody record exists for that job or session. With matching
+proof, HOS archives the abandoned transcript and its full SHA-256 before
+restoring the committed prefix. A restart can verify the archive against
+that checksum even after the original inode has been truncated.
+
+```bash
+python3 -B tests/fixtures/private_hos_pi_launcher.py --scoped --inflight-handback --inflight-worker-death \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
+In the private native replay, the old Pi child appended a turn while its
+HOS parent was stopped. The fixture killed that exact parent before it
+could publish a report or restore the transcript. The freshly approved
+successor kept the same Pi UUID and made the third scripted request with
+the committed history and new prompt. Its durable report committed once.
+The original report and exact abandoned transcript bytes were retained.

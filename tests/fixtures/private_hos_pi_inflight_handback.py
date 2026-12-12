@@ -1,15 +1,18 @@
 """Diagnose scoped native Pi custody when handback crosses an admitted turn."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+import fcntl
 import hashlib
 import json
+import os
+from pathlib import Path
 import select
 import signal
 import stat
 import subprocess
 
 from private_hos_pi_launcher import (ANSWER, HC, INITIAL_LEAD, MCP, RESUME_LEAD, SEED, UPDATE, WORKER_SCOPE, gateway_call,
-                                    message_text, registration_headers, require, run)
+                                    message_text, registration_headers, require, run, wait_for)
 
 
 RETIRED_TASK = "Reply with the retired synthetic marker; do not use tools."
@@ -77,8 +80,59 @@ def adapter(env):
                     process.wait(timeout=4)
 
 
+def kill_after_append(hos, host, worker, started, registration, transcript, original, custody_check):
+    """Stop only the Herdr worker parent so its isolated Pi child can finish the append first."""
+    pid = started["pid"]
+    require(type(pid) is int and pid > 1, "invalid private worker PID")
+    descriptor = os.pidfd_open(pid)
+    stopped, killed = False, False
+    keys = ("pid", "address", "labels", "cwd")
+
+    def same_parent():
+        current = worker()
+        return (current["state"] == "live" and all(current[key] == started[key] for key in keys)
+                and hos.proc_start(pid, live=True) == registration["start"])
+
+    def parent_stopped():
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "T"
+
+    try:
+        require(same_parent(), "the private native worker or process start changed before the injected death")
+        signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
+        stopped = True
+        wait_for(parent_stopped, "the native worker parent did not stop", timeout=4)
+        host.continue_reply.set()
+        lock = transcript.parent.parent / "run.lock"
+
+        def settled_append():
+            with lock.open("rb") as assignment:
+                try:
+                    fcntl.flock(assignment, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return None
+                full = transcript.read_bytes()
+                suffix = full[len(original):]
+                require(full.startswith(original) and full.endswith(b"\n")
+                        and RETIRED_TASK.encode() in suffix and RETIRED_REPLY.encode() in suffix,
+                        "the native child did not finish its exact uncommitted append")
+                return full
+
+        appended = wait_for(settled_append, "the native child did not release its assignment lock", timeout=6)
+        require(same_parent() and parent_stopped() and host.held(host.lease_names[-1]),
+                "the stopped native parent or worktree lease changed before death")
+        custody_check()
+        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+        killed = True
+        return appended
+    finally:
+        if stopped and not killed:
+            with suppress(ProcessLookupError):
+                signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+        os.close(descriptor)
+
+
 def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finished,
-          cloud_env, local_env, attempt, parent, seed, follow, report, custody, transcript, original):
+          cloud_env, local_env, attempt, parent, seed, follow, report, custody, transcript, original, worker_death=False):
     cloud, local = cloud_env["HOS_SUPERVISOR_ID"], local_env["HOS_SUPERVISOR_ID"]
     sid = custody["session"]
     follow = dict(follow, task=RETIRED_TASK)
@@ -150,31 +204,63 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
             stays_live()
             held = transcript.read_bytes()
             require(held.startswith(original), "the admitted Pi turn rewrote the committed seed")
-            host.continue_reply.set()
-            retired = finished(running, succeeds=False)
-            screen = run(HC, "read", address, check=False).stdout
-            restored = transcript.read_bytes()
             audit_id = hos.managed_pi_action_id(local_env["HOS_SUPERVISOR_PROJECT"], follow["action_id"])
             audit_path = transcript.parent.parent / f"retired-{audit_id}.jsonl"
-            archived = audit_path.read_bytes()
-            require((retired["pid"], retired["address"]) == (started["pid"], started["address"])
-                    and "fenced" in screen.lower() and restored == original and archived.startswith(held)
-                    and RETIRED_TASK.encode() in archived[len(original):] and RETIRED_REPLY.encode() in archived[len(original):]
-                    and stat.S_IMODE(audit_path.stat().st_mode) == 0o600
-                    and (transcript.stat().st_dev, transcript.stat().st_ino) == (info.st_dev, info.st_ino)
-                    and not hos.shared_registry() and controller("inbox") == [report]
-                    and controller("pi-custody", seed["action_id"]) == custody
-                    and controller("pi-custody", follow["action_id"], check=False).returncode == 2,
-                    "retired Pi report, committed prefix or owner-only audit did not match")
+
+            def original_custody():
+                require(controller("inbox") == [report]
+                        and controller("pi-custody", seed["action_id"]) == custody
+                        and controller("pi-custody", follow["action_id"], check=False).returncode == 2
+                        and (transcript.stat().st_dev, transcript.stat().st_ino) == (info.st_dev, info.st_ino)
+                        and host.requests == [("seed", sid), ("retired", sid)] and not host.errors,
+                        "the retired native append changed accepted custody or submitted another request")
+
+            if worker_death:
+                appended = kill_after_append(hos, host, worker, started, registration, transcript, original, original_custody)
+            else:
+                host.continue_reply.set()
+            retired = finished(running, succeeds=False)
+            require((retired["pid"], retired["address"]) == (started["pid"], started["address"]),
+                    "a different private terminal retired")
+            wait_for(lambda: not hos.shared_registry() and not host.held(host.lease_names[-1]),
+                     "retired native worker registration or worktree lease survived")
+            original_custody()
+            if worker_death:
+                require(transcript.read_bytes() == appended and not audit_path.exists(),
+                        "the killed worker published or restored before a new approval")
+            else:
+                screen = run(HC, "read", address, check=False).stdout
+                restored = transcript.read_bytes()
+                archived = audit_path.read_bytes()
+                require("fenced" in screen.lower() and restored == original and archived.startswith(held)
+                        and RETIRED_TASK.encode() in archived[len(original):] and RETIRED_REPLY.encode() in archived[len(original):]
+                        and stat.S_IMODE(audit_path.stat().st_mode) == 0o600,
+                        "retired Pi report, committed prefix or owner-only audit did not match")
 
             retry = arguments("pi-after-handback", "scope-pi-after-handback", UPDATE,
                               resume_action_id=seed["action_id"], session_id=sid)
             authorize(retry, latest)
             retry_action = new_call("hos_spawn", retry)
-            finished(retry_action)
+            retry_terminal = finished(retry_action, succeeds=None if worker_death else True)
+            if worker_death and retry_terminal["exit_code"] != 0:
+                screen = run(HC, "read", retry_terminal["address"], check=False).stdout
+                if "Scoped Pi source session changed since the approved completion" in screen:
+                    original_custody()
+                    require(transcript.read_bytes() == appended and not audit_path.exists()
+                            and controller("pi-custody", retry["action_id"], check=False).returncode == 2,
+                            "release refusal did not preserve the exact uncommitted native append")
+                    raise RuntimeError("Released HOS reproduced the stale native Pi tail: exact seed resume refused with "
+                                       f"no third request (seed {len(original)} bytes {sha(original)}, "
+                                       f"append {len(appended)} bytes {sha(appended)})")
+                raise RuntimeError(f"Fresh approved Pi continuation did not recover: {screen[-1800:]}")
             recovered = controller("pi-custody", retry["action_id"])
             reports = controller("inbox")
             final = transcript.read_bytes()
+            if worker_death:
+                archived = audit_path.read_bytes()
+                restored = final[:len(original)]
+                require(archived == appended and stat.S_IMODE(audit_path.stat().st_mode) == 0o600,
+                        "recovery did not archive the exact append left by the dead worker")
             require(recovered["session"] == sid and recovered["job"] == custody["job"]
                     and recovered["reference"] == retry_action["reference"] and recovered["generation"] == 3
                     and recovered["evidence"] == [len(final), info.st_dev, info.st_ino, sha(final)]
@@ -191,11 +277,15 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
     return {"verified": True, "provider": "scripted CPU", "native_session": sid, "committed_report": report["id"],
             "retired_turn_reference": running["reference"], "applied_retry_reference": retry_action["reference"],
             "handback_generation": 3, "admitted_worker_survived_owner_and_adapter_change": True,
-            "retired_report_fenced": True, "old_registration_refused_new_request": True,
+            "old_registration_refused_new_request": True,
             "new_owner_could_resume_committed_session": True, "underlying_requests": len(host.requests),
             "no_retired_content_on_recovery": True, "recovered_report": recovered["report_id"],
             "committed_seed": {"bytes": len(original), "sha256": sha(original)},
             "held_turn": {"bytes": len(held), "sha256": sha(held)},
             "archived_retired_turn": {"bytes": len(archived), "sha256": sha(archived)},
             "restored_prefix": {"bytes": len(restored), "sha256": sha(restored)},
-            "recovered_turn": {"bytes": len(final), "sha256": sha(final)}}
+            "recovered_turn": {"bytes": len(final), "sha256": sha(final)},
+            **({"exact_retired_worker_killed_after_native_append": True,
+                "worktree_lock_held_until_worker_death": True, "killed_worker_report_absent": True,
+                "uncommitted_native_append": {"bytes": len(appended), "sha256": sha(appended)}}
+               if worker_death else {"retired_report_fenced": True})}

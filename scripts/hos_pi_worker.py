@@ -367,23 +367,199 @@ def assignment(spec):
         os.close(descriptor)
 
 
-def archive_fenced_continuation(spec, session_id, committed, action):
-    """Keep the retired transcript before restoring the last committed prefix."""
-    require(spec.shared and native_uuid(session_id) and re.fullmatch(r"[a-f0-9]{32}", action),
-            "invalid fenced Pi continuation scope")
+CONTINUATION_INTENT = "continuation-intent.json"
+CONTINUATION_SCOPE = ("project", "target", "session", "job")
+CONTINUATION_FIELDS = {*CONTINUATION_SCOPE, "version", "action_id", "generation", "reference",
+                       "payload_sha256", "source_action_id", "evidence"}
+
+
+def committed_fingerprint(committed):
+    require(isinstance(committed, (list, tuple)) and len(committed) == 4,
+            "invalid committed Pi transcript fingerprint")
     length, device, inode, digest = committed
     require(all(type(value) is int and value >= 0 for value in (length, device, inode))
-            and length > 0 and inode > 0 and re.fullmatch(r"[a-f0-9]{64}", digest),
+            and length > 0 and inode > 0 and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest),
             "invalid committed Pi transcript fingerprint")
-    identity = validate(spec)
-    with assignment(spec), ExitStack() as cleanup:
-        owner = owner_record(spec, identity)
-        require(owner is not None and owner["session_id"] == session_id, "the fenced Pi session is no longer owned")
-        path = native_session(spec.state_dir / "sessions", session_id)
-        require(path is not None, "the fenced Pi session transcript is missing")
+    return length, device, inode, digest
+
+
+def state_directory(spec):
+    return os.open(spec.state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def file_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def verify_named_file(state, name, stream, before):
+    named = os.stat(name, dir_fd=state, follow_symlinks=False)
+    require(file_stamp(named) == file_stamp(os.fstat(stream.fileno())) == file_stamp(before),
+            "private Pi continuation state changed during recovery")
+
+
+def owned_stage(state, name, stream):
+    before = os.fstat(stream.fileno())
+    require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+            and stat.S_IMODE(before.st_mode) == 0o600 and before.st_nlink in (1, 2),
+            "unsafe private Pi continuation state")
+    alias = None
+    if before.st_nlink == 2:
+        # A crash can leave the exclusive publication's temporary link behind.
+        candidates = [entry for entry in os.listdir(state) if re.fullmatch(rf"\.{re.escape(name)}\.[a-f0-9]{{32}}\.tmp", entry)
+                      and file_stamp(os.stat(entry, dir_fd=state, follow_symlinks=False)) == file_stamp(before)]
+        require(len(candidates) == 1, "unexpected link to private Pi continuation state")
+        alias = candidates[0]
+    verify_named_file(state, name, stream, before)
+    return before, alias
+
+
+def stage_name(name):
+    return f".{name}.{uuid.uuid4().hex}.tmp"
+
+
+def open_stage(state, name):
+    return os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state), "rb")
+
+
+def create_stage(state, name):
+    return os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=state), "wb")
+
+
+def validate_continuation(spec, intent):
+    def matches(key, pattern):
+        return isinstance(intent[key], str) and re.fullmatch(pattern, intent[key])
+
+    identifier = r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}"
+    require(spec.shared and isinstance(intent, dict) and intent.keys() == CONTINUATION_FIELDS
+            and type(intent["version"]) is int and intent["version"] == 1
+            and all(matches(key, identifier) for key in ("project", "action_id", "source_action_id"))
+            and intent["action_id"] != intent["source_action_id"]
+            and type(intent["generation"]) is int and intent["generation"] > 0
+            and native_uuid(intent["session"]) and intent["job"] == spec.state_dir.name
+            and matches("job", r"[a-f0-9]{32}") and matches("reference", r"[a-f0-9]{32}:t[0-9a-z]+")
+            and intent["target"] == (f"worktree:{intent['reference'].split(':')[0]}:"
+                                     + hashlib.sha256(os.fsencode(spec.worktree)).hexdigest())
+            and matches("payload_sha256", r"[a-f0-9]{64}"), "invalid Pi continuation intent")
+    committed_fingerprint(intent["evidence"])
+
+
+def continuation_bytes(intent):
+    return (json.dumps(intent, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def continuation_digest(intent):
+    return hashlib.sha256(continuation_bytes(intent)).hexdigest()
+
+
+def read_continuation(state, spec):
+    try:
+        stream = open_stage(state, CONTINUATION_INTENT)
+    except FileNotFoundError:
+        return None
+    with stream:
+        before, _ = owned_stage(state, CONTINUATION_INTENT, stream)
+        raw = stream.read(4097)
+        require(len(raw) <= 4096, "oversized Pi continuation intent")
+        intent = json.loads(raw)
+        validate_continuation(spec, intent)
+        require(raw == continuation_bytes(intent), "noncanonical Pi continuation intent")
+        verify_named_file(state, CONTINUATION_INTENT, stream, before)
+        return intent
+
+
+def publish_private_bytes(state, name, data):
+    temporary = stage_name(name)
+    with create_stage(state, temporary) as stream:
+        try:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.link(temporary, name, src_dir_fd=state, dst_dir_fd=state, follow_symlinks=False)
+        finally:
+            os.unlink(temporary, dir_fd=state)
+    os.fsync(state)
+
+
+def clear_continuation(state, spec, intent):
+    require(read_continuation(state, spec) == intent, "Pi continuation intent changed before completion")
+    with open_stage(state, CONTINUATION_INTENT) as stream:
+        _, alias = owned_stage(state, CONTINUATION_INTENT, stream)
+        require(stream.read(4097) == continuation_bytes(intent), "Pi continuation intent changed before removal")
+        if alias is not None:
+            os.unlink(alias, dir_fd=state)
+        os.unlink(CONTINUATION_INTENT, dir_fd=state)
+    os.fsync(state)
+
+
+def continuation_transcript(spec, session_id):
+    owner = owner_record(spec, validate(spec))
+    require(owner is not None and owner["session_id"] == session_id, "the fenced Pi session is no longer owned")
+    path = native_session(spec.state_dir / "sessions", session_id)
+    require(path is not None, "the fenced Pi session transcript is missing")
+    return path
+
+
+def begin_managed_continuation(spec, intent, custody, archived_action, prove_abandoned):
+    """Resolve an older durable intent under the checkout and assignment locks."""
+    validate_continuation(spec, intent)
+    with assignment(spec), closing_fd(state_directory(spec)) as state:
+        session = intent["session"]
+        path = continuation_transcript(spec, session)
+        committed = tuple(intent["evidence"])
+        pending = read_continuation(state, spec)
+        if pending is not None:
+            require(all(pending[key] == intent[key] for key in CONTINUATION_SCOPE),
+                    "pending Pi continuation has different custody")
+            if pending["action_id"] == intent["source_action_id"]:
+                # The last report committed, but the retired worker never removed
+                # its intent. Fresh exact custody must already describe all bytes.
+                require(pending["generation"] == custody["generation"] and pending["reference"] == custody["reference"]
+                        and transcript_prefix(path) == committed,
+                        "pending Pi continuation does not match the committed source")
+            else:
+                require(pending["action_id"] != intent["action_id"] and pending["generation"] < intent["generation"]
+                        and pending["source_action_id"] == intent["source_action_id"]
+                        and pending["evidence"] == intent["evidence"], "pending Pi continuation requires older fenced custody")
+                prove_abandoned(pending)
+                restore_continuation_locked(spec, session, committed, archived_action(pending["action_id"]), replay=True)
+            clear_continuation(state, spec, pending)
+        require(transcript_prefix(path) == committed, "Scoped Pi source session changed since the approved completion")
+        publish_private_bytes(state, CONTINUATION_INTENT, continuation_bytes(intent))
+
+
+@contextmanager
+def closing_fd(descriptor):
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def end_managed_continuation(spec, intent, *, fenced_action=None):
+    validate_continuation(spec, intent)
+    with assignment(spec), closing_fd(state_directory(spec)) as state:
+        require(read_continuation(state, spec) == intent, "Pi continuation intent changed before completion")
+        if fenced_action is not None:
+            restore_continuation_locked(spec, intent["session"], intent["evidence"], fenced_action, replay=True)
+        clear_continuation(state, spec, intent)
+
+
+def archive_fenced_continuation(spec, session_id, committed, action):
+    """Keep the retired transcript before restoring the last committed prefix."""
+    with assignment(spec):
+        restore_continuation_locked(spec, session_id, committed, action)
+
+
+def restore_continuation_locked(spec, session_id, committed, action, *, replay=False):
+    require(spec.shared and native_uuid(session_id) and re.fullmatch(r"[a-f0-9]{32}", action),
+            "invalid fenced Pi continuation scope")
+    length, device, inode, digest = committed_fingerprint(committed)
+    path = continuation_transcript(spec, session_id)
+    with ExitStack() as cleanup:
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        state = os.open(spec.state_dir, flags)
-        cleanup.callback(os.close, state)
+        state = cleanup.enter_context(closing_fd(state_directory(spec)))
         sessions = os.open("sessions", flags, dir_fd=state)
         cleanup.callback(os.close, sessions)
         descriptor = os.open(path.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=sessions)
@@ -391,7 +567,8 @@ def archive_fenced_continuation(spec, session_id, committed, action):
         before = os.fstat(source.fileno())
         require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_uid == os.getuid()
                 and stat.S_IMODE(before.st_mode) & 0o077 == 0 and (before.st_dev, before.st_ino) == (device, inode)
-                and before.st_size > length, "the fenced Pi transcript has no valid appended turn on the committed inode")
+                and (before.st_size >= length if replay else before.st_size > length),
+                "the fenced Pi transcript has no valid appended turn on the committed inode")
 
         def verify_source():
             for directory, named in ((state, spec.state_dir.lstat()), (sessions, path.parent.lstat())):
@@ -400,20 +577,34 @@ def archive_fenced_continuation(spec, session_id, committed, action):
                         and (named.st_dev, named.st_ino) == (opened.st_dev, opened.st_ino),
                         "the private Pi session directory changed during recovery")
 
-            def stamp(info):
-                return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
-                        info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-            named = os.stat(path.name, dir_fd=sessions, follow_symlinks=False)
-            require(os.listdir(sessions) == [path.name] and stamp(named) == stamp(os.fstat(source.fileno())) == stamp(before),
-                    "the fenced Pi transcript changed during recovery")
+            require(os.listdir(sessions) == [path.name], "the fenced Pi transcript changed during recovery")
+            verify_named_file(sessions, path.name, source, before)
 
         verify_source()
         name = f"retired-{action}.jsonl"
-        temporary = f".{name}.{uuid.uuid4().hex}.tmp"
-        audit_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=state)
+        if replay:
+            try:
+                archive = open_stage(state, name)
+            except FileNotFoundError:
+                require(name + ".sha256" not in os.listdir(state), "the retired Pi audit is missing")
+                if before.st_size == length:
+                    require(transcript_prefix(path) == (length, device, inode, digest),
+                            "the committed Pi transcript prefix digest changed")
+                    verify_source()
+                    return
+            else:
+                with archive:
+                    verify_retired_archive(state, name, archive, source, before.st_size, length, digest)
+                verify_source()
+                if before.st_size > length:
+                    os.ftruncate(source.fileno(), length)
+                os.fsync(source.fileno())
+                return
+        temporary = stage_name(name)
+        archive = create_stage(state, temporary)
+        full = hashlib.sha256()
         try:
-            with os.fdopen(audit_fd, "wb") as archive:
+            with archive:
                 os.fchmod(archive.fileno(), 0o600)
                 remaining, prefix_left = before.st_size, length
                 prefix = hashlib.sha256()
@@ -425,6 +616,8 @@ def archive_fenced_continuation(spec, session_id, committed, action):
                         prefix.update(block[:boundary])
                         prefix_left -= boundary
                     archive.write(block)
+                    if replay:
+                        full.update(block)
                     remaining -= len(block)
                 require(prefix.hexdigest() == digest, "the committed Pi transcript prefix digest changed")
                 archive.flush()
@@ -441,9 +634,67 @@ def archive_fenced_continuation(spec, session_id, committed, action):
                 and stat.S_IMODE(archive.st_mode) == 0o600 and archive.st_size == before.st_size
                 and (archive.st_dev, archive.st_ino, archive.st_mtime_ns) == (copied.st_dev, copied.st_ino, copied.st_mtime_ns),
                 "the retired Pi audit file changed before restoration")
+        if replay:
+            verify_retired_seal(state, name, archive.st_size, full.hexdigest(), may_create=True)
         verify_source()
         os.ftruncate(source.fileno(), length)
         os.fsync(source.fileno())
+
+
+def verify_retired_archive(state, name, archive, source, source_size, length, digest):
+    before, alias = owned_stage(state, name, archive)
+    require(before.st_size > length and (source_size == length or before.st_size == source_size),
+            "the existing retired Pi audit has the wrong length")
+    prefix = hashlib.sha256()
+    full = hashlib.sha256()
+    prefix_left = length
+    remaining = source_size
+    while remaining:
+        block = source.read(min(remaining, 1024 * 1024))
+        require(bool(block) and block == archive.read(len(block)), "the existing retired Pi audit differs from the transcript")
+        boundary = min(len(block), prefix_left)
+        prefix.update(block[:boundary])
+        prefix_left -= boundary
+        full.update(block)
+        remaining -= len(block)
+    require(prefix.hexdigest() == digest, "the committed Pi transcript prefix digest changed")
+    remaining = before.st_size - source_size
+    while remaining:
+        block = archive.read(min(remaining, 1024 * 1024))
+        require(bool(block), "the existing retired Pi audit was truncated")
+        full.update(block)
+        remaining -= len(block)
+    verify_named_file(state, name, archive, before)
+    if alias is not None:
+        os.unlink(alias, dir_fd=state)
+    os.fsync(archive.fileno())
+    os.fsync(state)
+    verify_retired_seal(state, name, before.st_size, full.hexdigest(), may_create=source_size > length)
+    stable = os.fstat(archive.fileno())
+    require((stable.st_size, stable.st_mtime_ns) == (before.st_size, before.st_mtime_ns),
+            "the retired Pi audit changed before restoration")
+    verify_named_file(state, name, archive, stable)
+
+
+def verify_retired_seal(state, name, size, digest, *, may_create):
+    # After truncation the audited bytes are the sole copy of the retired tail.
+    # Seal the verified length and digest while the original still exists.
+    seal = name + ".sha256"
+    expected = f"{digest} {size}\n".encode()
+    try:
+        stream = open_stage(state, seal)
+    except FileNotFoundError:
+        require(may_create, "the retired Pi audit has no completion seal")
+        publish_private_bytes(state, seal, expected)
+        return
+    with stream:
+        before, alias = owned_stage(state, seal, stream)
+        require(stream.read(len(expected) + 1) == expected, "the retired Pi audit seal does not match")
+        verify_named_file(state, seal, stream, before)
+        if alias is not None:
+            os.unlink(alias, dir_fd=state)
+        os.fsync(stream.fileno())
+        os.fsync(state)
 
 
 def configure(control, spec):
@@ -746,7 +997,8 @@ def normalized_output(lines, stream, session_id):
     return error
 
 
-def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fds=(), shared_registration=None):
+def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fds=(), shared_registration=None,
+        managed_continuation=None):
     """Run one private Pi turn with either exclusive leases or a live shared registration."""
     identity = validate(spec)
     require(isinstance(prompt, str) and bool(prompt.strip()) and len(prompt.encode()) <= 32000 and "\0" not in prompt,
@@ -755,6 +1007,8 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
     require(type(timeout) in (float, int) and math.isfinite(timeout) and 0 < timeout <= 3600, "invalid Pi timeout")
     require(session_id is None or native_uuid(session_id), "Pi resume requires an exact canonical native UUID")
     require(spec.shared == (shared_registration is not None), "Pi sharing mode does not match the launcher registration")
+    require(managed_continuation is None or (spec.shared and session_id is not None and
+            re.fullmatch(r"[a-f0-9]{64}", managed_continuation)), "invalid scoped Pi continuation pin")
     check_leases(spec.worktree, lease_fds, shared=spec.shared)
     target = shared_route(spec, shared_registration) if spec.shared else None
     check_mounts(spec.worktree)
@@ -773,6 +1027,12 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
             previous = native_session(sessions, session_id)
             require(previous is not None, "the native transcript for this Pi assignment is missing")
             prefix = transcript_prefix(previous)
+        with closing_fd(state_directory(spec)) as state:
+            intent = read_continuation(state, spec)
+        require((intent is None and managed_continuation is None) or (
+            intent is not None and continuation_digest(intent) == managed_continuation
+            and intent["session"] == session_id and previous is not None and tuple(intent["evidence"]) == prefix),
+            "Pi cannot append without the exact pending continuation and committed transcript")
         control = Path(directory) / "control"
         control.mkdir(mode=0o700)
         configure(control, spec)
@@ -839,6 +1099,7 @@ def main():
     parser.add_argument("--session-id")
     parser.add_argument("--shared-worker")
     parser.add_argument("--shared-registration")
+    parser.add_argument("--managed-continuation")
     parser.add_argument("--timeout", type=float)
     args = parser.parse_args()
     shared = args.shared_worker is not None or args.shared_registration is not None
@@ -850,7 +1111,8 @@ def main():
     try:
         prompt = sys.stdin.buffer.read(32001).decode("utf-8")
         result = run(spec, prompt, sys.stdout, sys.stderr, session_id=args.session_id,
-                     timeout=args.timeout, lease_fds=args.lease_fd, shared_registration=registration)
+                     timeout=args.timeout, lease_fds=args.lease_fd, shared_registration=registration,
+                     managed_continuation=args.managed_continuation)
         return result.status
     except (OSError, KeyError, ValueError, RuntimeError, sp.SubprocessError) as error:
         print(f"Pi worker refused: {error}", file=sys.stderr)

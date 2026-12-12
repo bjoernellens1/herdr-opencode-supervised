@@ -123,10 +123,27 @@ The private Agent Chat fixture exercised one approved Send and Stop
 through the actual HOS agent entry point, native Pi terminal, private
 gateway, and managed Gufo. The gateway observed one primary request and
 no title requests. Stop disconnected the request, the gateway drained,
-and the private runtime and owned GPU invocation were released. The
-physical check covered one turn. Physical continuation in the same
-session, the installed user-facing panel, and ordinary shared assignment
-admission remain outside this evidence.
+and the private runtime and owned GPU invocation were released. A later
+private graphical replay also passed continuation on the same physical Q4
+session. See [Agent Chat hardware checks](AGENT_CHAT_U1.md#managed-pi-and-gufo-hardware-test).
+
+### Private shared assignment on physical Gufo
+
+```bash
+hos experiment --exclusive -- python3 -B tests/fixtures/private_hos_pi_launcher.py \
+  --live-shared --pi-prefix /absolute/path/to/pi-installation --hc /absolute/path/to/hc
+```
+
+The host held the exclusive experiment leases and independently verified
+the physical Gufo Q4/MTP 128K single-slot profile and the exact unit and
+container identities. The private HOS shared gateway rejected missing and
+unknown registrations, then admitted one registered Pi 1.10.0 assignment
+over its dedicated Unix relay. Pi returned the exact answer, kept the checkout
+clean and released the registration without acquiring an agent lease. The
+physical invocation stayed stable, its slot and queue drained, and the fixture
+unloaded it. Minimum available host memory was 77.333 GiB against a 16 GiB
+floor. The installed shared gateway and any promotion to a shared default
+remain open.
 
 ## Installed standalone default
 

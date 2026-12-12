@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -B
-"""Exercise the installed-layout Pi assignment launcher using private Herdr and CPU fixtures."""
+"""Exercise the installed-layout Pi assignment launcher in a private Herdr environment."""
 
 import argparse
 import contextlib
@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import signal
@@ -38,6 +39,11 @@ SEED = "Remember the key HOS-LAUNCHER-7."
 UPDATE = "Return the remembered key."
 ANSWER = "HOS-LAUNCHER-7"
 SCOPED_SEED_NAME = "scope-pi-seed"
+PHYSICAL_SOCKET = "/physical-gufo.sock"
+PHYSICAL_TASK = f"Reply with only {ANSWER}. Do not use any tools or inspect any files."
+PHYSICAL_PROMPT = ("Execute the bounded task below; return a short evidence report. "
+                   "Do not launch GPU/NPU jobs or background processes (accelerators are hidden from your shell).\n\n"
+                   + PHYSICAL_TASK)
 
 
 def require(condition, detail):
@@ -60,6 +66,39 @@ def wait_for(predicate, detail, timeout=12):
             return result
         time.sleep(.025)
     raise RuntimeError(detail)
+
+
+def physical_identity(path):
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", 18080, timeout=8)) as connection:
+        connection.request("GET", path)
+        with connection.getresponse() as response:
+            require(response.status == 200, "physical Gufo attestation failed")
+            identity = json.load(response)
+    require(set(identity) == {"unit", "gufo"} and all(len(identity[key]) == 4 for key in identity),
+            "unexpected physical Gufo identity")
+    return identity
+
+
+@contextlib.contextmanager
+def physical_backend(host):
+    require(Path(PHYSICAL_SOCKET).is_socket(), "private physical Gufo socket is missing")
+    process = subprocess.Popen(["/usr/bin/socat", "TCP4-LISTEN:18080,bind=127.0.0.1,reuseaddr,fork",
+                                f"UNIX-CONNECT:{PHYSICAL_SOCKET}"], stdin=subprocess.DEVNULL)
+    try:
+        def listening():
+            require(process.poll() is None, "private Gufo transport exited")
+            with socket.socket() as test:
+                test.settimeout(.1)
+                return test.connect_ex(("127.0.0.1", 18080)) == 0
+
+        wait_for(listening, "private Gufo transport did not listen", timeout=3)
+        yield
+        require(not any(host.held(lease) for lease in (*host.lease_names, "agent-gpu")),
+                "private shared lane retained a worker or gateway lease")
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
 
 
 class GufoFixture(BaseHTTPRequestHandler):
@@ -120,6 +159,141 @@ class GufoFixture(BaseHTTPRequestHandler):
             fixture.errors.append(str(exc))
 
 
+class PhysicalGufoBridge(BaseHTTPRequestHandler):
+    timeout = 8
+
+    def log_message(self, *_):
+        pass
+
+    def reply(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        try:
+            if self.path == "/fixture/profile":
+                return self.reply(self.server.attest(profile=True))
+            if self.path == "/fixture/identity":
+                return self.reply(self.server.attest())
+            if self.path == "/ready":
+                self.server.attest()
+                require(self.server.ready(), "physical Gufo is not ready")
+                return self.reply({"status": "ok"})
+            if self.path == "/v1/models":
+                self.server.attest(profile=True)
+                return self.reply({"data": [{"id": MODEL}]})
+            return self.send_error(404)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            self.server.errors.append(str(error))
+            return self.send_error(503)
+
+    def do_POST(self):
+        lengths = self.headers.get_all("Content-Length", [])
+        if (self.path != "/v1/chat/completions" or self.headers.get_all("Expect") or self.headers.get_all("Transfer-Encoding")
+                or len(lengths) != 1 or not re.fullmatch(r"[1-9][0-9]{0,5}", lengths[0])):
+            return self.send_error(400)
+        data = self.rfile.read(int(lengths[0]))
+        try:
+            body = json.loads(data)
+            messages = body["messages"]
+            users = [row["content"] for row in messages if row["role"] == "user"]
+            sessions = self.headers.get_all("X-Session-Id", [])
+            session = sessions[0] if len(sessions) == 1 else ""
+            require(len(data) == int(lengths[0]) and body["model"] == MODEL and body["stream"] is True
+                    and body["reasoning_effort"] == "none"
+                    and all(row["role"] in {"system", "user"} and not row.get("tool_calls") for row in messages)
+                    and users in ([PHYSICAL_PROMPT], [[{"type": "text", "text": PHYSICAL_PROMPT}]])
+                    and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", session)
+                    and not any(key in self.headers for key in ("Authorization", "Cookie", "X-Api-Key",
+                                                               "X-HOS-Shared-Registration", "X-HOS-Shared-Worker")),
+                    "physical relay refused a request outside the exact approved assignment")
+        except (RuntimeError, ValueError, TypeError, KeyError) as error:
+            self.server.errors.append(str(error))
+            return self.send_error(400)
+        with self.server.guard:
+            if self.server.sessions:
+                self.server.errors.append("physical relay received a second generation request")
+                return self.send_error(409)
+            self.server.sessions.append(session)
+        try:
+            self.server.attest()
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=22)) as upstream:
+                upstream.connect()
+                self.server.attest()
+                upstream.request("POST", self.path, data, {"Content-Type": "application/json", "X-Session-Id": session})
+                with upstream.getresponse() as response:
+                    kind = response.getheader("Content-Type", "")
+                    require(response.status == 200 and "text/event-stream" in kind, "physical Gufo did not return SSE")
+                    self.send_response(200)
+                    self.send_header("Content-Type", kind)
+                    self.end_headers()
+                    while chunk := response.read1(8192):
+                        self.wfile.write(chunk)
+        except (OSError, RuntimeError, http.client.HTTPException, subprocess.SubprocessError) as error:
+            self.server.errors.append(str(error))
+
+
+def hardware_shared(command):
+    from private_hos_managed_chat_panel import gpu_drained, reserved_gufo
+
+    with reserved_gufo() as (hos, epoch, floor), tempfile.TemporaryDirectory(prefix="hos-physical-pi-shared-") as temporary:
+        expected = hos["pi_shared_gpu_profile"]()
+        require(expected["unit"][0] == epoch and gpu_drained(hos), "physical Gufo owner did not start idle")
+
+        def attest(*, profile=False):
+            require(hos["mem_available_gib"]() >= floor, "physical GPU memory crossed the safety floor")
+            observed = hos["pi_shared_gpu_profile" if profile else "pi_shared_gpu_identity"]()
+            require(observed == expected, "physical Gufo unit or container changed")
+            return observed
+
+        class Bridge(socketserver.ThreadingUnixStreamServer):
+            daemon_threads = True
+
+        path = Path(temporary) / "gufo.sock"
+        with Bridge(str(path), PhysicalGufoBridge) as bridge, contextlib.ExitStack() as cleanup:
+            bridge.attest, bridge.ready = attest, lambda: hos["gufo_probe"]("/ready")[0] == 200
+            bridge.port, bridge.errors, bridge.sessions, bridge.guard = hos["PORTS"]["gpu"], [], [], threading.Lock()
+            server = threading.Thread(target=bridge.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+            server.start()
+            cleanup.callback(server.join, 2)
+            cleanup.callback(bridge.shutdown)
+            index = command.index("--")
+            argv = [*command[:index], "--ro-bind", str(path), PHYSICAL_SOCKET, *command[index:]]
+            with subprocess.Popen(argv, stdout=subprocess.PIPE, text=True) as child:
+                readings, deadline = [], time.monotonic() + 55
+                try:
+                    while child.poll() is None:
+                        require(time.monotonic() < deadline, "private shared Pi physical assignment timed out")
+                        available = hos["mem_available_gib"]()
+                        readings.append(available)
+                        require(available >= floor and hos["gufo_service_epoch"]() == ("active", epoch),
+                                "physical Gufo owner changed or available memory crossed the floor")
+                        time.sleep(.15)
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                        try:
+                            child.wait(timeout=4)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait(timeout=4)
+                stdout = child.communicate(timeout=3)[0]
+            require(child.returncode == 0, f"private shared Pi assignment failed: {bridge.errors!r}")
+            result = json.loads(stdout)
+            require(result.get("verified") is True and bridge.sessions == [result["session"]] and not bridge.errors,
+                    f"expected one exact approved physical generation: {bridge.errors!r}")
+            wait_for(lambda: gpu_drained(hos), "physical Gufo slot or queue did not drain")
+            attest(profile=True)
+        result.update(physical_gufo=True, one_exact_physical_request=True, same_physical_invocation=True,
+                      physical_slot_and_queue_drained=True, min_available_gib=min(readings), memory_floor_gib=floor)
+    result["managed_gpu_released"] = True
+    return result
+
+
 class GpuUnitFixture(socketserver.StreamRequestHandler):
     def handle(self):
         fixture = self.server.fixture
@@ -127,7 +301,9 @@ class GpuUnitFixture(socketserver.StreamRequestHandler):
         expected = ["--user", "show", "-p", "ActiveState", "--value", "hos-gpu.service"]
         try:
             if argv == expected:
-                answer = "active\n" if fixture.gpu else "inactive\n"
+                if fixture.physical:
+                    physical_identity("/fixture/identity")
+                answer = "active\n" if fixture.gpu or fixture.physical else "inactive\n"
             elif argv in (expected[:4] + ["-p", "InvocationID", "hos-gpu.service"],
                           expected[:4] + ["-p", "InvocationID", "-p", "MainPID", "-p", "ControlGroup", "hos-gpu.service"]):
                 active = fixture.unit_process is not None and fixture.unit_process.poll() is None
@@ -135,6 +311,7 @@ class GpuUnitFixture(socketserver.StreamRequestHandler):
                 if "MainPID" in argv:
                     answer += f"MainPID={fixture.unit_process.pid if active else 0}\nControlGroup=/fixture/hos-gpu.service\n"
             else:
+                require(not fixture.physical, "private worker cannot manage the physical Gufo unit")
                 require(argv in (["--user", "start", "hos-gpu.service"], ["--user", "stop", "hos-gpu.service"]),
                         f"Unexpected fixture systemd request: {argv}")
                 fixture.transitions.append(argv[1])
@@ -157,8 +334,9 @@ class GpuUnitFixture(socketserver.StreamRequestHandler):
 
 
 class HostFixture:
-    def __init__(self, path, shared=False):
+    def __init__(self, path, shared=False, physical=False):
         self.shared = shared
+        self.physical = physical
         self.effort = "none"
         self.capture_authority = None
         self.gpu = None
@@ -235,7 +413,7 @@ def unit_shim(argv):
 
 
 @contextlib.contextmanager
-def private_gateway(host):
+def private_gateway(host, physical=False):
     gateway = runpy.run_path(GATEWAY)
     hos = gateway["load_hos"]()
     lane = gateway["Lane"](hos, "gpu")
@@ -255,8 +433,16 @@ def private_gateway(host):
         return original_verify(registration, owner)
 
     host.replace_before_post = False
-    hos.overlap_gpu_container = container_witness
-    lane.verify_pi_connection = verify_after_connect
+    if physical:
+        # The host owns the physical device under the exclusive experiment.
+        # The private lane owns the registration and may never manage that unit.
+        hos.pi_shared_gpu_profile = lambda: physical_identity("/fixture/profile")
+        hos.pi_shared_gpu_identity = lambda: physical_identity("/fixture/identity")
+        hos.stop = lambda backend: physical_identity("/fixture/identity")
+        lane._start_model = lambda profile: physical_identity("/fixture/profile")
+    else:
+        hos.overlap_gpu_container = container_witness
+        lane.verify_pi_connection = verify_after_connect
     handler = type("PrivateSharedPi", (gateway["Handler"],), {"lane": lane})
     with ThreadingHTTPServer(("127.0.0.1", 18090), handler) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
@@ -491,13 +677,13 @@ def scoped_trial(hos, host, repo, checkout):
             "adapter_died_after_dispatch": True, "requests_before_dispatch_reconciled": 0}
 
 
-def probe(outside_netns, shared, operator_default, scoped):
+def probe(outside_netns, shared, operator_default, scoped, physical=False):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
     with tempfile.TemporaryDirectory(prefix="pi-launcher-") as temporary:
         scratch = Path(temporary)
-        host = HostFixture(scratch, shared=shared)
+        host = HostFixture(scratch, shared=shared, physical=physical)
         home, bin_dir, repo, checkout = (scratch / part for part in ("home", "bin", "repo", "checkout"))
         for path in (home, bin_dir, repo):
             path.mkdir(mode=0o700)
@@ -519,7 +705,7 @@ def probe(outside_netns, shared, operator_default, scoped):
         worktree_lease = "wt-" + digest
         host.lease_names = ("gpu", worktree_lease) if shared else ("gpu", "agent-gpu", worktree_lease)
         task = scratch / "task.txt"
-        task.write_text(SEED)
+        task.write_text(PHYSICAL_TASK if physical else SEED)
         record = home / ".local/state/hos/assignments" / f"{NAME}.json"
 
         def assignment():
@@ -533,8 +719,9 @@ def probe(outside_netns, shared, operator_default, scoped):
             if current["state"] == "done" and json.loads(run(HC, "get", current["pi_terminal"], "--json").stdout)["state"] == "finished":
                 return current
 
-        gateway_context = private_gateway(host) if shared else contextlib.nullcontext()
-        with host.service(), gateway_context as gateway:
+        gateway_context = private_gateway(host, physical=physical) if shared else contextlib.nullcontext()
+        backend_context = physical_backend(host) if physical else contextlib.nullcontext()
+        with host.service(), backend_context, gateway_context as gateway:
             if shared:
                 hos, lane = gateway
                 status, _ = gateway_call(hos.PI_SHARED_CHAT, method="POST",
@@ -545,6 +732,11 @@ def probe(outside_netns, shared, operator_default, scoped):
                         "Ordinary gateway readiness did not establish the owned lane")
                 status, _ = gateway_call(hos.PI_SHARED_CHAT, method="POST")
                 require(status == 400 and not host.requests, "Missing authority was sent to the warm GPU provider")
+                if physical:
+                    status, reply = gateway_call(hos.PI_SHARED_CHAT, method="POST",
+                                                 headers=registration_headers(hos, NAME, "8" * 32))
+                    require(status == 503 and b"registration is absent or stale" in reply,
+                            "An unknown registration was admitted by the warm physical route")
             run(HC, "server", "start", "--json")
             if scoped:
                 try:
@@ -555,8 +747,9 @@ def probe(outside_netns, shared, operator_default, scoped):
                 runtime = (("explorer", "--effort", "off") if operator_default
                            else ("light-editor", "--harness", "pi", "--pi-package", "/package"))
                 run(HOS, "assign", *runtime, "--name", NAME,
-                    "--worktree", str(checkout), "--task", str(task), "--timeout", "25", *(("--share",) if shared else ()))
-                first = wait_for(finished, "First native HOS Pi assignment did not finish")
+                    "--worktree", str(checkout), "--task", str(task), "--timeout", "30" if physical else "25",
+                    *(("--share",) if shared else ()))
+                first = wait_for(finished, "First native HOS Pi assignment did not finish", timeout=35 if physical else 12)
                 require(first["harness"] == "pi" and first["session"] and host.held("gpu") == shared
                         and not host.held(worktree_lease) and not host.held("agent-gpu"),
                         "First assignment failed to persist session identity or release its leases")
@@ -565,6 +758,16 @@ def probe(outside_netns, shared, operator_default, scoped):
                 seed_bytes = transcript.read_bytes()
                 require(json.loads(seed_bytes.splitlines()[0])["id"] == first["session"],
                         "First HOS receipt did not match the Pi native transcript header")
+                if physical:
+                    require(run(HOS, "logs", NAME).stdout.splitlines().count(ANSWER) == 1
+                            and hos.shared_registry() == [] and not run("git", "status", "--porcelain", cwd=checkout).stdout
+                            and lane.status()["active"] == 0 and hos.pi_shared_owner().get("unit")
+                            and not host.errors and not host.transitions,
+                            "physical shared turn failed its answer, registration, checkout or owner check")
+                    session = first["session"]
+                    return {"verified": True, "pi": "1.10.0", "session": session, "shared_gateway": True,
+                            "native_assignment_and_answer": True, "unknown_and_missing_registrations_refused": True,
+                            "shared_worker_did_not_take_agent_lease": True, "registration_released": True}
                 if operator_default:
                     require(first["pi_options"]["package_prefix"] == "/package",
                             "Omitted harness did not persist the operator-pinned Pi package")
@@ -659,10 +862,12 @@ def main():
     modes.add_argument("--shared", action="store_true", help="exercise the real candidate shared gateway handler")
     modes.add_argument("--operator-default", action="store_true", help="exercise implicit Pi selection and policy rollback")
     modes.add_argument("--scoped", action="store_true", help="exercise supervisor-approved shared Pi delegation")
+    modes.add_argument("--live-shared", action="store_true", help="exercise one shared Pi turn on exclusively leased physical Gufo")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
-        print(json.dumps(probe(args.outside_netns, args.shared or args.scoped, args.operator_default, args.scoped), indent=2))
+        print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared,
+                               args.operator_default, args.scoped, physical=args.live_shared), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -692,6 +897,19 @@ def main():
         command.append("--scoped")
     if args.operator_default:
         command.append("--operator-default")
+    if args.live_shared:
+        require(shutil.which("socat"), "socat is required for the private physical Gufo relay")
+        command.append("--live-shared")
+
+        def interrupted(_signum, _frame):
+            raise KeyboardInterrupt
+
+        previous = signal.signal(signal.SIGTERM, interrupted)
+        try:
+            print(json.dumps(hardware_shared(command), indent=2))
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        return 0
     return subprocess.run(command, check=False, timeout=90).returncode
 
 

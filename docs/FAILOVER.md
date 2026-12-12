@@ -191,7 +191,13 @@ only `account_unavailable`.
 latest current quota signal for the same project and source. It performs the check in the signal
 transaction. A stale attempt returns `{"stale":true}` and leaves the journal untouched. Operator
 signals and the default `quota-status` output remain available. Use `quota-status --include-signal`
-when the current record's evidence is needed.
+when the current record's evidence is needed. A pinned feed can use
+`quota-status --include-signal --for-recovery` to look up an older exhaustion
+covered by its still-active local takeover. The original source and cloud
+owner, the active local owner and generation, and the latest observation
+must match. The signal transaction repeats that check before accepting
+fresh recovery. The six-hour exhaustion limit still applies to new
+activations, and stale recovery still cannot authorize handback.
 
 For an activation started from pinned evidence, managed handback also checks
 that the exhausted signal linked to the recovery carries the original

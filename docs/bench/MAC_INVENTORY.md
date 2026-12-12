@@ -112,5 +112,23 @@ Managed remote attach, send, and worker delegation retain their own gates.
 The stock inventory environment had no OpenCode, oMLX or llama.cpp server
 on the checked paths. Herdr core was verified with its installed executable
 path. No HOS checkout was found in the initial Mac workspace search, so the
-inventory records no Mac HOS checkout revision. The isolated runtime setup
-and GPU measurement are tracked under the Mac GPU qualification task.
+inventory records no Mac HOS checkout revision.
+
+## Private oMLX runtime and model verification, 2026-12-12
+
+| Item | Verified on the Mac |
+| --- | --- |
+| Runtime artifact | Official `oMLX-0.8.6rc1-macos26-27.dmg` at commit `9f86abb63f5c23066933cc9a96e0f35e4b3c40c7`. SHA-256 `409b8dfac8374c03332325c8ce4ed34340e07a0a4d6e50b865bddc8774497f1c`. [oMLX release](https://github.com/jundot/omlx/releases/tag/v0.8.6rc1) |
+| Runtime import | Bundled CPython 3.11.18 loaded oMLX 0.8.6rc1 and MLX with Metal available. The runtime identified Apple M5 Pro as the default MLX GPU, `Device(gpu, 0)`. |
+| Native modules | Attention, low-bit, OQH, quantized matrix multiplication, and sparse index all loaded. This checked module availability before model inference. |
+| Model files | Nine files from revision `19a2cbf35254f146df4eb5e1d8917cb9bcdabd7f`, totaling 10,869,633,464 bytes (10.123 GiB). The three weight shards and tokenizer matched their published SHA-256 values. The template and remaining metadata matched their published Git blob IDs. [Pinned model tree](https://huggingface.co/nvythong/Qwen3.8-35B-A3B-Distill-mlx-2Bit/tree/19a2cbf35254f146df4eb5e1d8917cb9bcdabd7f) |
+| Network isolation | The macOS sandbox allowed the loopback socket check and denied the nonloopback connection. |
+
+The runtime import ran from a privately mounted, read-only disk image, which
+detached afterward. The first model-backed smoke was staged for a synthetic
+reviewer request through a separate private mount. Its configuration requested
+one slot at 64K with speculation off. The Mac went offline after the smoke
+controller reported the mount. Streaming tool output, effective context,
+inference memory measurements, and cleanup of the smoke run remain unverified.
+Inspect the existing receipt and service state on reconnect before starting
+another run.

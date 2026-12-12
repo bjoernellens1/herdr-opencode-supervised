@@ -12,6 +12,10 @@ npu inactive listening: False
 """
 FREE_LANES = {"gpu": "free", "npu": "free"}
 IDLE_AGENTS = {"assignments": [], "leases": FREE_LANES, "agent_slots": FREE_LANES, "terminals": []}
+PROFILER_SOURCES = tuple(
+    Path("scripts") / f"hos_rocp_{name}.py"
+    for name in ("session", "unit", "activity", "lifecycle", "clock")
+) + (Path("docs/bench/gufo-profiler-clock.py"),)
 
 
 class InstallRoundTrip(unittest.TestCase):
@@ -68,6 +72,10 @@ class InstallRoundTrip(unittest.TestCase):
                    "hos_gpu_activity.py hos_xdna_activity.py hos_overlap_measure.py")
         for n in scripts.split():
             (repo / "scripts" / n).write_text("#!/bin/sh\necho NEW\n")
+        for source in PROFILER_SOURCES:
+            path = repo / source
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"# Fixture for {source}\n")
         (repo / "scripts" / "opencode-wrapper.sh").write_text("#!/bin/sh\necho NEW\n")
         plugin = repo / "opencode-plugins/hos-strict-scoped-gpu"
         plugin.mkdir(parents=True)
@@ -128,6 +136,28 @@ class InstallRoundTrip(unittest.TestCase):
                     self.assertEqual(stat.S_IMODE(plugin.stat().st_mode), 0o640)
                 else:
                     self.assertFalse(plugin.exists())
+
+    def test_profiler_activation_and_rollback(self):
+        repo = self.make_full_repo("profiler-repo")
+        runtime = self.tmp / "lib"
+        previous = runtime / "gufo-profiler-clock.py"
+        previous.write_text("# Previous clock witness\n")
+        previous.chmod(0o640)
+        backup = self.tmp / "profiler-backup"
+        result = self.run_cmd("backup", "--repo", str(repo), "--backup", str(backup))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_cmd("activate", "--repo", str(repo), "--backup", str(backup))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for source in PROFILER_SOURCES:
+            installed = runtime / source.name
+            self.assertEqual(installed.read_bytes(), (repo / source).read_bytes())
+            self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+        result = self.run_cmd("rollback", "--backup", str(backup))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(previous.read_text(), "# Previous clock witness\n")
+        self.assertEqual(stat.S_IMODE(previous.stat().st_mode), 0o640)
+        for source in PROFILER_SOURCES[:-1]:
+            self.assertFalse((runtime / source.name).exists(), source.name)
 
     def test_refuses_when_agent_active(self):
         self.run_cmd("backup", "--repo", str(self.repo))

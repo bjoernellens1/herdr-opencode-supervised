@@ -44,6 +44,13 @@ class InstallShTest(unittest.TestCase):
                      "hos-cloud-session-hook", "hos-handover-capture", "hos-plan-attribution"):
             self.assertTrue((home / LIB / name).is_file(), name)
         self.assertTrue(os.access(home / LIB / "hos", os.X_OK))
+        profiler_sources = [ROOT / "scripts" / f"hos_rocp_{name}.py"
+                            for name in ("session", "unit", "activity", "lifecycle", "clock")]
+        profiler_sources.append(ROOT / "docs/bench/gufo-profiler-clock.py")
+        for source in profiler_sources:
+            installed = home / LIB / source.name
+            self.assertEqual(installed.read_bytes(), source.read_bytes(), source.name)
+            self.assertTrue(os.access(installed, os.X_OK), source.name)
         self.assertEqual((home / ".local/bin/hos-activate").resolve(), home / LIB / "hos-activate")
         self.assertEqual((home / ".local/bin/hos-quota-hook").readlink(), home / LIB / "hos-quota-hook")
         self.assertEqual((home / ".local/bin/hos-cloud-resume").readlink(), home / LIB / "hos-cloud-resume")

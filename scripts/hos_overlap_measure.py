@@ -1,6 +1,6 @@
 """Evaluate attributed GPU and NPU activity for dual-lane validation."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping
 import math
 
@@ -208,6 +208,17 @@ def _inward_sample_ns(started, ended):
     start_num, start_den = started.as_integer_ratio()
     end_num, end_den = ended.as_integer_ratio()
     return -(-start_num * 1_000_000_000 // start_den), end_num * 1_000_000_000 // end_den
+
+
+def dispatches_in_requests(dispatches, spans):
+    """Count complete dispatch bounds in each request, using start-sorted dispatches."""
+    counts = []
+    for started, ended in spans:
+        first, last = _inward_sample_ns(started, ended)
+        left = bisect_left(dispatches, (first,))
+        right = bisect_left(dispatches, (last,))
+        counts.append(sum(dispatches[index][1] <= last for index in range(left, right)))
+    return counts
 
 
 def measure_dispatch_progress(samples, dispatches, gpu_spans, npu_spans, *, max_interval_s=1.0):

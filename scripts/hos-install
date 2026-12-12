@@ -21,7 +21,9 @@ SCRIPTS=(hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server ho
          hos-acp hos-transcript-follow hos-context hos-context-eval
          hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution
          hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py
-         hos_gpu_activity.py hos_xdna_activity.py hos_overlap_measure.py)
+         hos_gpu_activity.py hos_xdna_activity.py hos_overlap_measure.py
+         hos_rocp_session.py hos_rocp_unit.py hos_rocp_activity.py hos_rocp_lifecycle.py hos_rocp_clock.py)
+PROFILER_WITNESS=gufo-profiler-clock.py
 PRESERVED_COMMANDS=(hos-quota-hook hos-cloud-resume hos-managed-chat)
 STRICT_PLUGIN=hos-strict-scoped-gpu
 
@@ -106,6 +108,7 @@ if any(line.startswith("auto-routed assignments:") for line in lines):
 targets() {
   local s u t
   for s in "${SCRIPTS[@]}"; do printf 'lib/%s\t%s\n' "$s" "$LIB_DIR/$s"; done
+  printf 'lib/%s\t%s\n' "$PROFILER_WITNESS" "$LIB_DIR/$PROFILER_WITNESS"
   printf 'lib/%s.js\t%s\n' "$STRICT_PLUGIN" "$LIB_DIR/$STRICT_PLUGIN/index.js"
   printf 'bin/hos\t%s\n' "$BIN_DIR/hos"
   printf 'bin/hos-activate\t%s\n' "$BIN_DIR/hos-activate"
@@ -368,6 +371,7 @@ do_activate() {
   trap on_exit EXIT; mutating=1
   mkdir -p "$LIB_DIR" "$BIN_DIR" "$SYSTEMD_DIR" "$CONFIG_DIR"
   local s; for s in "${SCRIPTS[@]}"; do install -m 755 "$repo/scripts/$s" "$LIB_DIR/$s"; done
+  install -m 755 "$repo/docs/bench/$PROFILER_WITNESS" "$LIB_DIR/$PROFILER_WITNESS"
   [[ -d "$LIB_DIR/$STRICT_PLUGIN" ]] || install -d -m 700 "$LIB_DIR/$STRICT_PLUGIN"
   install -m 600 "$repo/opencode-plugins/$STRICT_PLUGIN/index.js" "$LIB_DIR/$STRICT_PLUGIN/index.js"
   ln -sfn "$LIB_DIR/hos" "$BIN_DIR/hos"

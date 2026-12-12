@@ -286,7 +286,7 @@ class GpuServerValidation(unittest.TestCase):
     Q4_SHARD2 = "qwen4-35b-a3b-UD-Q4_K_XL-00002-of-00002.gguf"
 
     def run_script(self, model_rel, shards=(), extra_env=None, speculative="mtp", draft_rel="", second_env=None,
-                   options=(), admit_script=None):
+                   options=(), admit_script=None, image="img:test", podman_script=None, guard_script=None):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             home, model_dir = root / "home", root / "models"
@@ -297,7 +297,7 @@ class GpuServerValidation(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"x")
             (home / ".config" / "hos" / "host.env").write_text(
-                f'GUFO_IMAGE="img:test"\nGUFO_MODEL_DIR="{model_dir}"\nGUFO_MODEL_REL="{model_rel}"\n'
+                f'GUFO_IMAGE="{image}"\nGUFO_MODEL_DIR="{model_dir}"\nGUFO_MODEL_REL="{model_rel}"\n'
                 f'GUFO_SPECULATIVE="{speculative}"\nGUFO_DRAFT_REL="{draft_rel}"\n')
             (root / "outside.gguf").write_bytes(b"x")  # exists outside GUFO_MODEL_DIR for the containment test
             env = {k: v for k, v in os.environ.items()
@@ -305,12 +305,19 @@ class GpuServerValidation(unittest.TestCase):
             env.update({"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")})
             env.update(extra_env or {})
             stub = root / "podman"
-            stub.write_text("#!/bin/sh\nif [ \"$1\" = image ]; then echo fixture-image; else printf '%s\\n' \"$@\"; fi\n")
+            stub.write_text(podman_script or
+                            "#!/bin/sh\nif [ \"$1\" = image ]; then echo fixture-image; else printf '%s\\n' \"$@\"; fi\n")
             stub.chmod(0o700)
             launcher = root / "gpu-server"
             launcher.write_text((ROOT / "scripts/gpu-server").read_text().replace("/usr/bin/podman", str(stub)))
             if admit_script is not None:
                 (root / "hos").write_text(admit_script)
+            if guard_script is not None:
+                trace_dir = root / "trace dir"
+                trace_dir.mkdir(mode=0o700)
+                (trace_dir / ".owner").touch(mode=0o600)
+                (root / "hos_rocp_session.py").write_text(guard_script)
+                options = tuple(str(trace_dir) if part == "TRACE_DIR" else part for part in options)
             command = ["bash", str(launcher), *options]
             first = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
             if second_env is None:
@@ -318,6 +325,116 @@ class GpuServerValidation(unittest.TestCase):
             second = subprocess.run(command, env=dict(env, **second_env),
                                     capture_output=True, text=True, timeout=30)
             return first, second
+
+    RUNTIME_DIGEST = "sha256:d7dd91fb093320dd655deaf8bf8a6c58ae38e383aaf5272c774ccf6a6a0a15c3"
+    PROFILER_DIGEST = "sha256:1e28365e3d4ad9b763670f7fb7206aeb8fc05d0efe47f53355b1ba7c13a3e777"
+    ENGINE_REVISION = "06aea4c2a05a199eb053e10a14ec6ee4b858673f"
+
+    def run_profiler(self, extra_env=None, *, image=None, options=("--overlap-profiler", "TRACE_DIR", "10:20:30")):
+        podman_script = f"""#!/bin/sh
+set -eu
+if [ "$1" = image ]; then
+    test "$2" = inspect
+    test "$3" = --format
+    test "$4" = '{{{{.Digest}}}} {{{{index .Labels "org.gufo.engine.revision"}}}}'
+    case "$5" in
+      ghcr.io/gufo-org/toolboxes/gufo-runtime@{self.RUNTIME_DIGEST})
+        echo "{self.RUNTIME_DIGEST} {self.ENGINE_REVISION}"
+        test "${{FIXTURE_FAIL_RUNTIME_INSPECT:-0}}" = 0
+        ;;
+      ghcr.io/gufo-org/toolboxes/gufo-dev@{self.PROFILER_DIGEST})
+        echo "${{FIXTURE_PROFILER_DIGEST:-{self.PROFILER_DIGEST}}} ${{FIXTURE_PROFILER_REVISION:-{self.ENGINE_REVISION}}}"
+        ;;
+      *) exit 99 ;;
+    esac
+else
+    test "$1" = run
+    shift
+    test "$3" = --cidfile
+    test "$(stat -c '%a' "${{4%/cid}}/output")" = 700
+    test -f "${{4%/cid}}/.owner"
+    test ! -e "$4"
+    printf '%s\n' "$@"
+fi
+"""
+        guard_script = """
+import os
+from pathlib import Path
+import sys
+
+assert sys.argv[1:3] == ["check-guard", "10:20:30"]
+trace_dir = Path(sys.argv[3])
+assert sorted(path.name for path in trace_dir.iterdir()) == [".owner"]
+if os.environ.get("FIXTURE_DENY_GUARD"):
+    raise SystemExit(75)
+if os.environ.get("FIXTURE_EXISTING_OUTPUT"):
+    (trace_dir / "output").mkdir(mode=0o700)
+"""
+        return self.run_script(
+            "Daily/" + self.SHARD1,
+            (self.SHARD1, self.SHARD2, "vision/mmproj-BF16.gguf", "drafter.gguf"),
+            {"HOS_GPU_QUANTIZATION": "q8", "HOS_GPU_VISION": "1",
+             "GUFO_MMPROJ_REL": "Daily/vision/mmproj-BF16.gguf", "HOS_GPU_SESSIONS": "2",
+             "HOS_GPU_CONTEXT": "262144", "HOS_GPU_THINK": "on", "HOS_GPU_CACHE_RAM_GIB": "8",
+             "HOS_GPU_MAX_PENDING": "9", "HOS_GPU_STALL_TIMEOUT_MS": "60000", **(extra_env or {})},
+            speculative="dflash2", draft_rel="Daily/drafter.gguf", options=options,
+            image=image or f"ghcr.io/gufo-org/toolboxes/gufo-runtime@{self.RUNTIME_DIGEST}",
+            podman_script=podman_script, guard_script=guard_script,
+        )
+
+    def test_overlap_profiler_mounts_only_trace_output_and_preserves_model_settings(self):
+        result = self.run_profiler()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = result.stdout.splitlines()
+        trace_dir = Path(argv[argv.index("--cidfile") + 1]).parent
+        for flag in ("--init", "--read-only", "--entrypoint=/bin/rocprofv3", "--kernel-trace"):
+            self.assertIn(flag, argv)
+        self.assertNotIn("--rm", argv)
+        self.assertEqual([argv[index + 1] for index, value in enumerate(argv) if value == "--device"],
+                         ["/dev/kfd", "/dev/dri/renderD128"])
+        self.assertEqual(argv[argv.index("--label") + 1], "io.hos.overlap-profile=1")
+        self.assertEqual(argv[argv.index("--env") + 1], "ROCPROF_AGENT_INDEX=relative")
+        self.assertEqual(argv[argv.index("-p") + 1], "127.0.0.1:18080:8080")
+        binds = [argv[index + 1] for index, value in enumerate(argv) if value == "-v"]
+        self.assertEqual(binds, [f"{trace_dir.parent}/models:/models:ro,Z", f"{trace_dir}/output:/trace:rw,Z"])
+        self.assertIn("/home/gufo:rw,nosuid,nodev,size=512m,mode=1777", argv)
+        self.assertIn(f"ghcr.io/gufo-org/toolboxes/gufo-dev@{self.PROFILER_DIGEST}", argv)
+        self.assertEqual(argv[argv.index("--") + 1:argv.index("llm") + 1],
+                         ["gufo", "serve", "--host", "0.0.0.0", "--port", "8080", "llm"])
+        for option, value in {
+            "--model": f"/models/Daily/{self.SHARD1}",
+            "--context": "262144", "--sessions": "2", "--think": "on",
+            "--speculative": "dflash2", "--dflash-model": "/models/Daily/drafter.gguf",
+            "--mmproj": "/models/Daily/vision/mmproj-BF16.gguf",
+            "--max-pending": "9", "--stall-timeout-ms": "60000", "--cache-ram-bytes": str(8 * 1024**3),
+        }.items():
+            self.assertEqual(argv[argv.index(option) + 1], value)
+        self.assertNotIn("--cache-disk", argv)
+
+    def test_overlap_profiler_rejects_untrusted_inputs_without_container_launch(self):
+        for env, message in (
+            ({"FIXTURE_FAIL_RUNTIME_INSPECT": "1"}, "verified Gufo engine revision"),
+            ({"FIXTURE_PROFILER_DIGEST": "sha256:wrong"}, "verified Gufo engine revision"),
+            ({"FIXTURE_PROFILER_REVISION": "wrong"}, "verified Gufo engine revision"),
+            ({"FIXTURE_DENY_GUARD": "1"}, ""),
+            ({"FIXTURE_EXISTING_OUTPUT": "1"}, "File exists"),
+            ({"HOS_GPU_CACHE_DISK_GIB": "1"}, "persistent disk cache"),
+            ({"HOS_GPU_CACHE_RAM_RESERVE_GIB": "16", "HOS_GPU_CACHE_RAM_GIB": ""}, "Dynamic RAM cache"),
+        ):
+            with self.subTest(env=env):
+                result = self.run_profiler(env)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(message, result.stderr)
+        tag_only = self.run_profiler(image="ghcr.io/gufo-org/toolboxes/gufo-runtime:0.41.0")
+        self.assertEqual(tag_only.returncode, 2)
+        self.assertIn("runtime image digest", tag_only.stderr)
+        for trace, guard in (("relative/path", "10:20:30"), ("/unsafe:bind", "10:20:30"),
+                             ("/trace\npath", "10:20:30"), ("TRACE_DIR", "10:20")):
+            with self.subTest(trace=trace, guard=guard):
+                result = self.run_profiler(options=("--overlap-profiler", trace, guard))
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("PID:START:FD", result.stderr)
 
     def test_invalid_knobs_fail_closed(self):
         for extra, message in (({"HOS_GPU_QUANTIZATION": "q9"}, "q4 or q8"),

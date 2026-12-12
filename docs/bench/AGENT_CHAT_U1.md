@@ -179,3 +179,34 @@ python3 -B tests/fixtures/private_hos_managed_chat_panel.py \
   --opencode "$opencode_binary" --mod "$upstream_mod" \
   --display-tools /absolute/path/to/display/usr --output-dir /new/absolute/receipt
 ```
+
+### Managed Gufo hardware test
+
+The private panel can use the installed Q4/MTP 128K single-slot Gufo
+service under an exclusive HOS experiment lease. Only the exact approved
+benchmark prompt reaches Gufo. The private fixture answers OpenCode's
+ancillary title request locally. It supplies a documentation prompt to the
+private launch role to keep the workload focused on streaming, with the
+shipped tool permissions and network sandbox intact.
+
+```bash
+hos experiment --exclusive -- python3 -B tests/fixtures/private_hos_managed_chat_panel.py \
+  --live-q4 --herdr-app /absolute/path/to/herdr-app --hc /absolute/path/to/hc \
+  --opencode "$opencode_binary" --mod "$upstream_mod" \
+  --display-tools /absolute/path/to/display/usr --output-dir /new/absolute/receipt
+```
+
+The test correlates partial output and the native panel's approved Stop
+with the live Gufo slot. It requires the same terminal, OpenCode session,
+execution, and Gufo service instance, followed by an empty slot and queue.
+The host monitor enforces the memory floor and releases the service after
+the test. A successful run saves `hardware-receipt.json` in the output
+directory.
+
+On 2026-12-12, the private Herdr app 0.1.21, Herdr core 0.1.23 and
+OpenCode 2.5.1 completed the approved Send and Stop sequence twice through
+Gufo 0.41.0. Gufo recorded 162 and 211 generated tokens before disconnect
+and cancellation. Minimum host available memory was 74.24 and 75.36 GiB
+against the 16 GiB floor. The host service states and external NPU holders
+matched before and after each benchmark. This covers the private Q4 GPU route.
+Live user deployment and physical NPU Stop remain separate checks.

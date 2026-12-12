@@ -129,4 +129,31 @@ original rubric accepts. Its first and warm turns took 14.991 and 2.120 s.
 Fast reached its step limit again without the required edit or JSON. Its
 first and warm turns took 224.131 and 41.700 s. Both continuations recovered
 the exact key in the same session and service with zero tool calls.
-Fast remains open under the original acceptance criteria.
+### Fast with a shell-free documenter
+
+One further trial used the frozen task and scorer with a private role
+overlay that denied shell and directed the documenter to native read and
+edit. The managed `inkling-2-dflash2:mini` made the exact README edit,
+returned the required JSON, and recalled the key without tools in the same
+native session and FastFlowLM invocation. The first turn took 144.670 s
+and the warm turn took 5.376 s. The warm request reused 5,407 of 5,535
+prompt tokens. The provider journal matched all 19 scored native steps by
+prompt, cached, and completion counts. One additional provider request
+had no corresponding scored step and is excluded from that accounting.
+The managed NPU service shut down and both accelerator reservations
+released.
+
+Prepare a fresh trial directory using the CPU preflight above, then run
+the isolated overlay with the existing exclusive reservation.
+
+```bash
+hos experiment --exclusive -- python3 docs/bench/npu-qualification.py run-one \
+  --root "$run_dir/trials" --profile fast --lean-documenter \
+  --flm-list "$run_dir/flm-list.txt" --opencode "$HOME/.local/bin/opencode"
+```
+
+Across the original trials and the two targeted role variants, all four
+profiles passed their assigned smoke task and warm continuation. Fast
+passed only with the shell-free overlay. The measured result supports
+that scoped use, and the managed routing defaults still use the existing
+role configuration.

@@ -71,6 +71,30 @@ to establish placement on the Mac. [Gemma `n1024` config](https://huggingface.co
 [Gemma `main` config](https://huggingface.co/mlboydaisuke/gemma-4-E2B-coreml/blob/42673d74618367f8d90243a157b17db50ea29fdc/model_config.json),
 [Apple compute units](https://developer.apple.com/documentation/coreml/mlcomputeunits/cpuandneuralengine.md)
 
+## LFM Core ML load check
+
+On 2026-12-12, a private trial on the 24 GiB Apple M5 Pro ran macOS
+27.2.1 build `26B131` and Apple Swift 6.4.2. The trial verified all
+12 files in the pinned LFM2.5-350M snapshot. The 844,243,968-byte weight
+matched SHA-256 `7c8fdbdae27808c26bb067e2c267aa8aee85cf153bb903ece94175623ee3650e`.
+Both Swift products built from the pinned runtime and resolved dependency
+versions. [Model metadata](https://huggingface.co/api/models/mlboydaisuke/lfm2.5-350m-coreml/tree/383cd7f00f06bbd962d03068f3413f675999f9cc/model.mlmodelc/weights?expand=true) · [Swift dependency lock](https://github.com/anubis770/coreml-llm/blob/930f45aa63490a0bf49e59fd1558254ec1d07cb7/Package.resolved)
+
+| Private trial | Outcome |
+| --- | --- |
+| `ane-residency-gate --chunks model` | Zero operations returned. The helper treats this as a failed audit. |
+| `coreml-llm-smoke`, CPU and ANE allowed | Core ML failed while building the execution plan for `model.mil`. Framework code 0, underlying code `-14`. |
+| Same prompt and 64-token cap, `LLM_LFM2_USE_CPU=1` | The CPU-only control reached the same execution-plan error before generating text. |
+
+Process sampling observed Apple's ANE compiler validating the graph during
+the failed CPU-and-ANE load. Neither mode reached prediction. The placement
+audit yielded no device assignments. The host had Command Line Tools without
+`xctrace`, and `powermetrics` required elevated access. Native pressure was
+normal and swap usage was 1,055.44 MiB before and after the trial.
+The model processes exited. Runtime streaming, tool calls, physical ANE
+inference and concurrent GPU use remain open.
+[Core ML compute-unit configurations](https://developer.apple.com/documentation/coreml/mlcomputeunits) · [Apple runtime profiling](https://developer.apple.com/videos/play/wwdc2022/10027/)
+
 ## Next acceptance gates
 
 Prepare matched synthetic tasks and independent checks using the existing

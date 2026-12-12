@@ -185,3 +185,79 @@ class ActionLedger(SupBase):
         with closing(sqlite3.connect(database)) as db, db:
             db.execute("UPDATE reports SET body=? WHERE id=?", ("tampered body", report))
         self.call("pi-custody", action, expect=4)
+
+    def native_report(self, action, report, reference, body="Fixture native NPU report", worker="npu-explorer"):
+        return ("report", "--worker", worker, "--text", body, "--id", report,
+                "--spawn", action, "--reference", reference, *self.authority(), "--native-provenance")
+
+    def test_native_report_readback_replay_and_generation_fence(self):
+        action, report, reference = "request-1", "native-report", "a" * 32 + ":t1"
+        body = "Fixture native NPU report"
+        target = "worktree:" + "a" * 32 + ":" + "b" * 64
+        self.approve(kind="spawn", target=target)
+        self.reserve(kind="spawn", target=target)
+        command = self.native_report(action, report, reference, body)
+        self.call(*command, expect=3)  # A reservation is not an applied spawn.
+        self.resolve("applied", action, "--reference", reference)
+        self.call(*self.native_report(action, report, "a" * 32 + ":t2"), expect=3)
+        self.call(*command, "--pi-custody", "{}", expect=2)
+        self.assertEqual(self.call(*command), {"id": report, "duplicate": False})
+        self.assertEqual(self.call(*command), {"id": report, "duplicate": True})
+        self.call(*self.native_report(action, report, reference, "different report"), expect=4)
+        self.call(*self.native_report(action, report, reference, worker="another-worker"), expect=4)
+
+        self.approve("second-spawn", kind="spawn", target=target)
+        self.reserve("second-spawn", kind="spawn", target=target)
+        self.resolve("applied", "second-spawn", "--reference", "a" * 32 + ":t3")
+        self.call(*self.native_report("second-spawn", report, "a" * 32 + ":t3"), expect=4)
+        expected = {"project": self.project, "report_id": report, "action_id": action, "reference": reference,
+                    "holder": self.holder, "generation": 1, "target": target, "payload_sha256": self.digest,
+                    "worker": "npu-explorer", "report_sha256": hashlib.sha256(body.encode()).hexdigest()}
+        self.assertEqual(self.call("native-report-source", report), expected)
+        self.sup("--project", "other", "native-report-source", report, expect=2)
+        self.assertEqual(len(self.call("inbox")), 1)
+
+        self.call("transfer", "--to", "claude")
+        self.call("claim", "--holder", "claude")
+        self.call(*command, expect=3)
+        self.assertEqual(self.call("native-report-source", report), expected)
+
+    def test_native_report_and_source_roll_back_together(self):
+        action, report, reference = "request-1", "native-report", "a" * 32 + ":t1"
+        self.approve(kind="spawn")
+        self.reserve(kind="spawn")
+        self.resolve("applied", action, "--reference", reference)
+        command = self.native_report(action, report, reference)
+        database = self.state / "supervisor.db"
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("CREATE TRIGGER fail_native_source BEFORE INSERT ON native_report_sources "
+                       "BEGIN SELECT RAISE(ABORT, 'fixture native source write failed'); END")
+        self.call(*command, expect=1)
+        self.assertEqual(self.call("inbox"), [])
+        self.call("native-report-source", report, expect=2)
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("DROP TRIGGER fail_native_source")
+        self.assertEqual(self.call(*command), {"id": report, "duplicate": False})
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE reports SET body=? WHERE project=? AND id=?", ("changed report", self.project, report))
+        self.call("native-report-source", report, expect=4)
+
+    def test_native_report_does_not_relabel_historical_unscoped_report(self):
+        action, report, reference = "request-1", "old-report", "a" * 32 + ":t1"
+        command = self.native_report(action, report, reference)
+        legacy = ("report", "--worker", "npu-explorer", "--text", "Fixture native NPU report", "--id", report)
+        self.call(*legacy)
+        original, = self.call("inbox")
+        database = self.state / "supervisor.db"
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("DROP TABLE native_report_sources")
+        self.call("native-report-source", report, expect=2)
+        with closing(sqlite3.connect(database)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='native_report_sources'").fetchone())
+        self.assertEqual(self.call(*legacy), {"id": report, "duplicate": True})
+        self.approve(kind="spawn")
+        self.reserve(kind="spawn")
+        self.resolve("applied", action, "--reference", reference)
+        self.call(*command, expect=4)
+        self.call("native-report-source", report, expect=2)
+        self.assertEqual(self.call("inbox"), [original])

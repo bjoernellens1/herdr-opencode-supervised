@@ -1999,12 +1999,11 @@ def verify_managed_chat_gateway(backend, harness="opencode"):
 
 def local_gpu_npu_opencode(settings, profile, strict, root, delegation):
     configured = settings.get(LOCAL_GPU_NPU_OPENCODE)
-    if not configured:
+    if (not configured or profile != "q8" or settings.get("HOS_FAILOVER_GPU_QUALIFIED") != "1"
+            or delegation is None or os.environ.get("HOS_MCP_HANDOVER_ONLY") == "1"):
         return None
     if strict:
         raise ValueError(f"{LOCAL_GPU_NPU_OPENCODE} cannot be combined with {STRICT_SCOPED_SETTING}")
-    if profile != "q8" or settings.get("HOS_FAILOVER_GPU_QUALIFIED") != "1" or delegation is None:
-        raise ValueError(f"{LOCAL_GPU_NPU_OPENCODE} requires qualified Q8 and an approved worker checkout")
     candidate = Path(configured)
     if (not candidate.is_absolute() or candidate.resolve() != candidate or not candidate.is_file()
             or not os.access(candidate, os.X_OK) or any(candidate.is_relative_to(path) for path in (root, delegation))):

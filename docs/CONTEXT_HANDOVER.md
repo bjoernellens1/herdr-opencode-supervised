@@ -101,6 +101,27 @@ before it appends the reference. It checks the current holder, generation and se
 at commit. The first attachment advances the sequence by one. An identical retry with the
 current sequence returns `added: false`. A reused ID with different evidence fails.
 
+### Prepare a reviewed Memex export
+
+Start with an attached native Codex capture for the active task. Select one supported,
+active Memex dream with one resolved local assistant citation. Provide its full dream,
+generation, and record IDs from the approved private index.
+
+```sh
+hos-context memex-export --approve --project team-hos \
+  --holder "$holder" --generation "$generation" --expect-sequence "$sequence" \
+  --task "$task" --checkout "$checkout" --artifact-root "$evidence_dir" \
+  --index-root "$private_index" --memex "$pinned_memex" \
+  --native-transcript "$rollout" --transcript-evidence "$capture_id" \
+  --dream-id "$dream_id" --dream-generation "$dream_generation" --record-id "$record_id"
+```
+
+The command reads the named index through a read-only, network-isolated Memex process.
+It verifies the exact cited assistant record against the captured rollout bytes and
+writes a private evidence file containing provenance and digests. The returned receipt
+contains the ID, path and SHA-256 for a separate `handover-memory-attach --approve`.
+The export leaves the index and checkpoint unchanged. [Native fixture](bench/HOS_OPTIONAL_MEMORY_EXPORT.md)
+
 ### Capture metadata from a named OpenCode assignment
 
 Run the helper from the HOS checkout with an existing evidence directory. The canonical

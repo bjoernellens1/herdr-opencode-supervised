@@ -489,7 +489,7 @@ def memex_export(args):
         print(json.dumps({"id": f"memex-{digest[:24]}", "task": args.task, "source": "memex",
                           "path": name, "sha256": digest, "checkpoint_sequence": args.expect_sequence}))
         return 0
-    except (ValueError, KeyError, TypeError, IndexError, OSError, RuntimeError, subprocess.SubprocessError,
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError, RuntimeError, subprocess.SubprocessError,
             store["Fenced"], store["Conflict"], store["Usage"], store["NotFound"]):
         print("FAILED: scoped Memex export refused or unavailable", file=sys.stderr)
         return 1

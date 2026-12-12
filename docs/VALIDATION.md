@@ -581,3 +581,19 @@ produced the exact report that the resumed authenticated Codex thread
 acknowledged under generation 3. Exhaustion and local activation were
 synthetic. The installed shared run with a still-active worker and
 the measured cloud memory campaign remain open. [Handback evidence](FAILOVER.md#linked-authenticated-codex-handback)
+
+### Installed native cloud capture attachment, 2026-12-12
+
+The workstation activated `14e6b24c85bb722e200b91bfdd97bc8a0c6bf4f7`. The
+offline release checks passed and nine installed runtime files matched the
+reviewed source. Both configuration files were preserved, the gateway kept
+its invocation, and both accelerators were idle. Eligible standalone Q4/MTP
+work still selects Pi. The installer verified a sealed rollback snapshot at
+`~/.local/state/hos/repair-backups/20261212-181719-2648287` with inventory
+SHA-256 `d0dabc4f6211c349ddd940e8724a537786c07939db6e79ca5a5330ac4c48b4e8`.
+
+Private native Codex and Claude runs used the exact installed controller
+bytes. Each close hook published one receipt. A separate approval attached
+the exact transcript reference and advanced the checkpoint once. The stale
+approval failed. The providers were scripted and no credentials were mounted.
+[Native capture procedure](CONTEXT_HANDOVER.md#enroll-one-cloud-session-for-an-approved-assignment)

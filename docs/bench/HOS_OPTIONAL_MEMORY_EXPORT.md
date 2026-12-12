@@ -36,3 +36,18 @@ namespace. Herdr launches the real OpenCode terminal and the fixture calls the
 real scoped stdio MCP. The gateway receives zero model requests. This covers
 one operator-attached Memex export. Automatic export attachment, live provider
 wiring and other optional memory sources remain outside this run.
+
+## Native reviewed export
+
+```bash
+python3 -B tests/fixtures/private_memex_export.py --memex /absolute/path/to/pinned/memex
+```
+
+The pinned Memex v0.37.0 binary resolves one named dream and independently
+reads its one cited assistant record from a disposable local index. The test
+binds and captures a synthetic Codex rollout, approves its exact capture, exports
+the cited provenance, and then attaches the export using a separate approval.
+The export preserves the index and supervisor database byte for byte. It
+refuses a stale sequence, a different holder or record, a changed rollout and
+a nonprivate index. The attached artifact contains neither the memory text
+nor the transcript. No model request is made.

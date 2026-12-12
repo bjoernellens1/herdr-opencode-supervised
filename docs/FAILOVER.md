@@ -626,6 +626,20 @@ worker running.
 python3 -B tests/fixtures/private_hos_spawn_recovery.py --hc "$(command -v hc)"
 ```
 
+Run the pre-delivery arm to kill the adapter just after it reserves the action
+and before it sends the spawn to Herdr.
+
+```bash
+python3 -B tests/fixtures/private_hos_spawn_recovery.py --hc "$(command -v hc)" --crash-before-delivery
+```
+
+In the private Herdr 0.1.23 fixture, the restarted adapter returned the
+reservation, and transfer stayed blocked. The same core had zero workers for
+the action and no worker start marker. Reconciliation recorded the action as
+absent. Replaying the original approval returned that record, and a separately
+approved action started exactly one scripted worker in the same core.
+Authenticated-provider and production recovery qualification remain open.
+
 The send recovery fixture uses the same private Herdr setup with an
 interactive scripted worker. It kills the MCP adapter after `hc send`
 confirms submission but before the receipt commits. A restarted adapter reads

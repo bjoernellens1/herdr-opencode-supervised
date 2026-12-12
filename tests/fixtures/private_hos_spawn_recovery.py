@@ -26,7 +26,99 @@ ROLE = "explorer"
 TASK = "Record the exact disposable command after the native spawn."
 
 
-def recover_spawn(root, worker, env, run, native, controller):
+def install_pre_delivery_checkpoint(root, hc, expected):
+    checkpoint = root / "native-run-before.json"
+    wrapper = root / "hc-crash-before-run"
+    wrapper.write_text(f"""#!{sys.executable}
+import json, os, signal, sys
+
+argv = sys.argv[1:]
+if argv == {list(expected)!r}:
+    try:
+        stream = open({str(checkpoint)!r}, "x")
+    except FileExistsError:
+        pass
+    else:
+        with stream:
+            json.dump(argv, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit(0)
+os.execv({hc!r}, [{hc!r}, *argv])
+""")
+    wrapper.chmod(0o700)
+    return wrapper, checkpoint
+
+
+def verify_worker(root, worker, native, core, address, labels, argv):
+    observed = native("get", address, "--json")
+    fail_unless(observed["state"] == "live" and observed["address"] == address and observed["name"] == NAME
+                and observed["labels"] == labels and observed["cwd"] == str(worker)
+                and observed["argv"] == argv and native("server", "status", "--json")["core"]["id"] == core,
+                "native terminal does not match the approved spawn")
+    marker = root / "worker-started.json"
+    deadline = time.monotonic() + 3
+    while not marker.is_file() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    fail_unless(marker.is_file() and json.loads(marker.read_text()) == {
+        "cwd": str(worker), "args": argv[1:], "pid": observed["pid"],
+    }, "approved command did not execute exactly as captured")
+
+
+def recover_absent_spawn(root, worker, native, controller, core, labels, argv, pin,
+                         target, digest, checkpoint, expected, invoke):
+    replacement = "private-spawn-approved-retry"
+
+    def assert_no_worker():
+        terminals = native("ls", "--all", "--json")["terminals"]
+        fail_unless(native("server", "status", "--json")["core"]["id"] == core
+                    and not any(row.get("name") == NAME
+                                or (row.get("labels") or {}).get("hos-action") in {ACTION, replacement}
+                                for row in terminals)
+                    and not (root / "worker-started.json").exists()
+                    and not (root / "worker-started.tmp").exists(),
+                    "the native core changed or a worker appeared before new approval")
+
+    fail_unless(json.loads(checkpoint.read_text()) == list(expected), "pre-delivery checkpoint changed")
+    assert_no_worker()
+    pending = controller("action-status", ACTION)
+    fail_unless(pending["state"] == "reserved" and pending["reference"] is None
+                and pending["target"] == target and pending["payload_sha256"] == digest,
+                "the interrupted adapter lost the pending reservation")
+    retry = invoke()
+    fail_unless(not retry["isError"] and json.loads(retry["content"][0]["text"]) == pending,
+                "a fresh adapter did not preserve the reserved action")
+    controller("transfer", "--to", "codex:fixture-successor", expect=4,
+               diagnostic=f"action {ACTION!r} is reserved; reconcile its external effect first")
+    assert_no_worker()
+    stored = controller("action-resolve", ACTION, *pin, "--outcome", "absent")
+    retry = invoke()
+    fail_unless(stored["state"] == "absent" and stored["reference"] is None
+                and not retry["isError"] and json.loads(retry["content"][0]["text"]) == stored,
+                "the old approval did not replay the exact absent record")
+    fail_unless(invoke(action=replacement)["isError"], "the replacement action succeeded before approval")
+    assert_no_worker()
+
+    controller("action-approve", replacement, *pin, "--kind", "spawn", "--target", target, "--payload-sha256", digest)
+    applied = invoke(action=replacement)
+    fail_unless(not applied["isError"], "new approval did not allow native delivery")
+    receipt = json.loads(applied["content"][0]["text"])
+    fail_unless(receipt == controller("action-status", replacement) and receipt["state"] == "applied"
+                and isinstance(receipt["reference"], str) and receipt["reference"].startswith(f"{core}:"),
+                "replacement spawn did not commit a receipt for the same core")
+    address = receipt["reference"].removeprefix(f"{core}:")
+    verify_worker(root, worker, native, core, address, {**labels, "hos-action": replacement}, argv)
+    matches = [row for row in native("ls", "--all", "--json")["terminals"] if row.get("name") == NAME]
+    fail_unless(len(matches) == 1 and matches[0]["address"] == address,
+                "the new approval did not produce exactly one native worker")
+    return {"crashed_before_delivery": True, "native_workers_before_new_approval": 0, "dispatches": len(matches),
+            "restart_state": pending["state"], "transfer_blocked_while_pending": True,
+            "reconciled_state": stored["state"], "replacement_state": receipt["state"],
+            "receipt": receipt["reference"], "same_core": True, "command_executed": True}
+
+
+def recover_spawn(root, worker, env, run, native, controller, *, before_delivery):
     core = native("server", "status", "--json")["core"]["id"]
     expected_head = run("git", "-C", str(worker), "rev-parse", "--verify", "HEAD").stdout.strip()
     common_dir = run("git", "-C", str(worker), "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
@@ -36,38 +128,37 @@ def recover_spawn(root, worker, env, run, native, controller):
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     pin = ("--holder", HOLDER, "--generation", "1")
     target = f"worktree:{core}:{worktree_identity}"
-    controller("action-approve", ACTION, *pin, "--kind", "spawn", "--target", target, "--payload-sha256", digest)
-
-    wrapper, checkpoint = install_dispatch_checkpoint(root, env["HOS_HC"], ("run", "--json", "--bg", "--name", NAME))
+    approval = ("--kind", "spawn", "--target", target, "--payload-sha256", digest)
+    controller("action-approve", ACTION, *pin, *approval)
+    labels = {"hos-project": PROJECT, "hos-action": ACTION, "hos-worktree": worktree_identity}
+    approved_argv = [ROLE, f"{TASK}\n\nRequired checkout HEAD: {expected_head}. Verify before doing work."]
+    prefix = ("run", "--json", "--bg", "--name", NAME)
+    expected = (*prefix, "--cwd", str(worker), "--no-notify", "--no-parent",
+                *(arg for item in labels.items() for arg in ("--label", "=".join(item))), "--", *approved_argv)
+    if before_delivery:
+        wrapper, checkpoint = install_pre_delivery_checkpoint(root, env["HOS_HC"], expected)
+    else:
+        wrapper, checkpoint = install_dispatch_checkpoint(root, env["HOS_HC"], prefix)
     mcp_env = {**env, "HOS_HC": str(wrapper)}
-    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                          "params": {"name": "hos_spawn", "arguments": {
-                              "action_id": ACTION, **{key: payload[key] for key in ("role", "name", "task", "expected_head")},
-                          }}})
 
-    def invoke(expect=0):
+    def invoke(expect=0, *, action=ACTION):
+        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": "hos_spawn", "arguments": {
+                                  "action_id": action, "role": ROLE, "name": NAME, "task": TASK,
+                                  "expected_head": expected_head,
+                              }}})
         result = run(sys.executable, "-B", str(SCRIPTS / "hos-mcp"), data=request + "\n", env=mcp_env, expect=expect)
         return json.loads(result.stdout)["result"] if result.stdout else None
 
     fail_unless(invoke(expect=-signal.SIGKILL) is None, "terminated adapter returned an MCP reply")
+    if before_delivery:
+        return recover_absent_spawn(root, worker, native, controller, core, labels, approved_argv, pin,
+                                    target, digest, checkpoint, expected, invoke)
     dispatch, = [json.loads(line) for line in checkpoint.read_text().splitlines()]
     fail_unless(dispatch["returncode"] == 0, "native spawn did not succeed")
     address = json.loads(dispatch["receipt"])["address"]
     reference = f"{core}:{address}"
-    labels = {"hos-project": PROJECT, "hos-action": ACTION, "hos-worktree": worktree_identity}
-    approved_argv = [ROLE, f"{TASK}\n\nRequired checkout HEAD: {expected_head}. Verify before doing work."]
-    observed = native("get", address, "--json")
-    fail_unless(observed["state"] == "live" and observed["address"] == address and observed["name"] == NAME
-                and observed["labels"] == labels and observed["cwd"] == str(worker)
-                and observed["argv"] == approved_argv and native("server", "status", "--json")["core"]["id"] == core,
-                "native terminal does not match the approved spawn")
-    marker = root / "worker-started.json"
-    deadline = time.monotonic() + 3
-    while not marker.is_file() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    fail_unless(marker.is_file() and json.loads(marker.read_text()) == {
-        "cwd": str(worker), "args": approved_argv[1:], "pid": observed["pid"],
-    }, "approved command did not execute exactly as captured")
+    verify_worker(root, worker, native, core, address, labels, approved_argv)
 
     pending = controller("action-status", ACTION)
     fail_unless(pending["state"] == "reserved" and pending["reference"] is None
@@ -98,7 +189,7 @@ def recover_spawn(root, worker, env, run, native, controller):
             "stale_generation_fenced": True, "worker_survived": True}
 
 
-def probe(hc, outside_netns):
+def probe(hc, outside_netns, *, before_delivery):
     if (outside_netns == os.readlink("/proc/self/ns/net") or {name for _, name in socket.if_nameindex()} != {"lo"}
             or any(Path("/dev", name).exists() for name in ("kfd", "dri", "accel"))):
         raise ValueError("the spawn fixture needs private loopback and no accelerator nodes")
@@ -140,9 +231,11 @@ time.sleep(30)
         def native(*argv):
             return json.loads(run(hc, *argv).stdout)
 
-        def controller(command, *argv, expect=0):
+        def controller(command, *argv, expect=0, diagnostic=None):
             result = run(sys.executable, "-B", str(SCRIPTS / "hos-supervisor"), "--project", PROJECT,
                          command, *argv, expect=expect)
+            if diagnostic is not None:
+                fail_unless(diagnostic in result.stderr, f"unexpected private controller refusal: {result.stderr[:300]}")
             return json.loads(result.stdout) if result.stdout else None
 
         run("git", "init", "-q")
@@ -153,18 +246,22 @@ time.sleep(30)
         native("server", "start", "--json")
         fail_unless(Path(env["HC_SOCKET"]).is_socket(), "Herdr did not bind the private socket")
         stack.callback(native, "server", "stop", "--json")
-        return {"hc": run(hc, "-V").stdout.strip(), **recover_spawn(root, worker, env, run, native, controller)}
+        return {"hc": run(hc, "-V").stdout.strip(),
+                **recover_spawn(root, worker, env, run, native, controller, before_delivery=before_delivery)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True, type=Path)
+    parser.add_argument("--crash-before-delivery", action="store_true",
+                        help="stop the adapter after reservation and before forwarding its native spawn")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.hc.is_absolute():
         parser.error("use an absolute path to the installed Herdr-core executable")
     if args.outside_netns is not None:
-        print(json.dumps(probe(str(args.hc), args.outside_netns), indent=2))
+        print(json.dumps(probe(str(args.hc), args.outside_netns,
+                               before_delivery=args.crash_before_delivery), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap:
@@ -180,6 +277,8 @@ def main():
                 "--setenv", "LANG", "C.UTF-8", "--chdir", "/hos",
                 "--", "/usr/bin/python3", "-B", str(Path("/hos/tests/fixtures") / Path(__file__).name),
                 "--hc", "/hc", "--outside-netns", os.readlink("/proc/self/ns/net")]
+        if args.crash_before_delivery:
+            argv.append("--crash-before-delivery")
         return subprocess.run(argv, timeout=40).returncode
 
 

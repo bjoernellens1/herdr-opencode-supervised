@@ -338,6 +338,34 @@ display could miss a fast reconnect. Worker-specific telemetry still needs
 the exact applied worker receipt. The installed overview continues to
 display resources as unavailable.
 
+### Explicit operator Mac memory read
+
+To sample an already connected Mac peer, name the approved alias and its full
+native core ID. The operator verifies the registered transport and pins the SSH
+host key before approving the peer.
+
+```bash
+hos status --remote-resources macbook "$approved_core_id"
+```
+
+The command uses the existing local Herdr socket and checks the connected
+registration before and after one bounded native request. It runs a fixed
+macOS memory reporter, matches a fresh nonce and returns the sample timestamp,
+unified memory in bytes and the system-wide memory free percentage. An absent,
+disconnected or changed peer returns `resources: null` and exit status 1.
+Ordinary `hos status`, `hos status --remote-json` and `hos-dash` keep using the
+native inventory. The one-shot result is never cached.
+
+The exact command passed on the private authenticated Mac route. It returned
+24 GiB and 51% system-wide memory free before a transport cut, then 24 GiB
+and 52% afterward with a new sample timestamp and the same Mac core and PID.
+The request during the cut returned unavailable. Operator wall times were
+0.286 s, 0.071 s and 0.281 s, respectively. Both private cores and the SSH
+control socket closed, and Mac scratch was removed. Herdr 0.1.23 exposes
+connection state without a line generation. A fresh result covers the
+bounded request and the surrounding checks. Continuous dashboard freshness
+and worker-specific measurements remain separate gates.
+
 ## Authenticated physical route
 
 On 2026-12-12, a private Linux Herdr core connected to a private MacBook

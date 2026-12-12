@@ -1,13 +1,17 @@
 """Remote overview bounds and identity checks without a Herdr service or SSH."""
 
-from contextlib import closing
+import base64
+from contextlib import closing, contextmanager, redirect_stdout
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 from pathlib import Path
+import socket
 import sqlite3
 import tempfile
+from threading import Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -98,6 +102,159 @@ class RemoteOverview(unittest.TestCase):
         payload = {"terminals": [terminal("t1"), terminal("peer/t1"), {"name": "malformed", "address": 10, "state": "live"}]}
         with patch.object(hos, "hc", return_value=SimpleNamespace(stdout=json.dumps(payload))):
             self.assertEqual(hos.hc_inventory(), {"worker": payload["terminals"][0]})
+
+
+def registered_peer(**overrides):
+    return {**machine(), "via": True, "session": "private-mac", **overrides}
+
+
+def native_sample(nonce, **overrides):
+    fields = {"version": 1, "nonce": nonce, "observed_unix_ms": 1234,
+              "total_memory_bytes": 24 << 30, "system_memory_free_percent": 51, **overrides}
+    return {"code": 0, "signal": None, "timed_out": False, "truncated": False, "stderr": "",
+            "stdout": base64.b64encode(json.dumps(fields).encode()).decode()}
+
+
+class RemoteResourceSnapshot(unittest.TestCase):
+    @contextmanager
+    def private_rpc(self, respond):
+        with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as server:
+            path = Path(root) / "private.sock"
+            server.bind(str(path))
+            server.listen(1)
+            server.settimeout(3)
+            requests, errors = [], []
+
+            def serve():
+                try:
+                    with closing(server.accept()[0]) as client, client.makefile("rb") as stream:
+                        client.settimeout(3)
+                        for raw in stream:
+                            row = json.loads(raw)
+                            requests.append(row)
+                            result = respond(row, len(requests))
+                            payload = {"jsonrpc": "2.0", "id": row["id"], **result}
+                            client.sendall(json.dumps(payload).encode() + b"\n")
+                except Exception as error:
+                    errors.append(error)
+
+            thread = Thread(target=serve, daemon=True)
+            thread.start()
+            with patch.object(hos, "herdr_status_socket", return_value=path), \
+                    patch.object(hos, "hc", side_effect=AssertionError("CLI must not start a core")):
+                yield requests
+            thread.join(4)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+
+    def test_explicit_read_uses_one_fixed_command_and_returns_only_typed_fields(self):
+        def respond(row, position):
+            if position != 2:
+                return {"result": {"machines": [registered_peer()]}}
+            payload = row["params"]
+            argv = payload["argv"]
+            self.assertEqual(payload, {"on": CORE, "argv": argv, "timeout": 4})
+            self.assertEqual(argv[:-1], ["/usr/bin/python3", "-I", "-S", "-c", hos.DARWIN_MEMORY_REPORTER])
+            self.assertRegex(argv[-1], r"^[a-f0-9]{32}$")
+            return {"result": native_sample(argv[-1])}
+
+        with self.private_rpc(respond) as requests:
+            actual = hos.remote_resource_snapshot("peer", CORE)
+        self.assertEqual([row["method"] for row in requests], ["machine.list", "machine.exec", "machine.list"])
+        self.assertEqual(actual, {"source": "herdr", "peer": "peer", "core": CORE, "resource_state": "observed",
+                                 "resources": {"observed_unix_ms": 1234, "total_memory_bytes": 24 << 30,
+                                               "system_memory_free_percent": 51}})
+
+    def test_read_only_overview_still_uses_only_terminal_list(self):
+        with self.private_rpc(lambda *_: {"result": {"machines": [registered_peer()], "terminals": []}}) as requests:
+            peer, = hos.remote_overview()["peers"]
+        self.assertIsNone(peer["resources"])
+        self.assertEqual([row["method"] for row in requests], ["terminal.list"])
+
+    def test_disconnected_replaced_or_ambiguous_registrations_do_not_dispatch(self):
+        cases = ([registered_peer(state="unreachable")], [registered_peer(id="b" * 32)],
+                 [registered_peer(), registered_peer(name="other")], [registered_peer(via="true")])
+        for rows in cases:
+            with self.subTest(rows=rows), self.private_rpc(lambda *_: {"result": {"machines": rows}}) as requests:
+                self.assertIsNone(hos.remote_resource_snapshot("peer", CORE)["resources"])
+            self.assertEqual([row["method"] for row in requests], ["machine.list"])
+
+    def test_postflight_rejects_changed_route_and_discards_observation(self):
+        for changed in (registered_peer(state="connecting"), registered_peer(target="changed"),
+                        registered_peer(session="different")):
+            def respond(row, position):
+                if position == 2:
+                    return {"result": native_sample(row["params"]["argv"][-1])}
+                return {"result": {"machines": [registered_peer() if position == 1 else changed]}}
+
+            with self.subTest(changed=changed), self.private_rpc(respond) as requests:
+                self.assertIsNone(hos.remote_resource_snapshot("peer", CORE)["resources"])
+            self.assertEqual(len(requests), 3)
+
+    def test_stale_nonce_and_malformed_native_output_are_unavailable(self):
+        stale = native_sample("stale")
+        boolean = native_sample("fixed", total_memory_bytes=True)
+        spoofed_array = {**native_sample("fixed"), "stdout": base64.b64encode(
+            b'[["version",1],["nonce","fixed"],["observed_unix_ms",1234],'
+            b'["total_memory_bytes",1],["system_memory_free_percent",51]]').decode()}
+        for output in (stale, boolean, spoofed_array, {**native_sample("fixed"), "timed_out": True}):
+            def respond(_row, position):
+                return {"result": output if position == 2 else {"machines": [registered_peer()]}}
+
+            with self.subTest(output=output), patch.object(hos.uuid, "uuid4", return_value=SimpleNamespace(hex="fixed")), \
+                    self.private_rpc(respond) as requests:
+                self.assertIsNone(hos.remote_resource_snapshot("peer", CORE)["resources"])
+            self.assertEqual([row["method"] for row in requests], ["machine.list", "machine.exec"])
+
+    def test_invalid_cli_pin_does_not_open_socket(self):
+        with patch.object(hos, "herdr_status_socket", side_effect=AssertionError("invalid pin accessed socket")):
+            for alias, core in (("peer/another", CORE), ("peer", CORE[:7]), ("", CORE)):
+                with self.subTest(alias=alias, core=core), self.assertRaises(ValueError):
+                    hos.remote_resource_snapshot(alias, core)
+
+    def test_replaced_socket_identity_is_rejected_before_first_rpc(self):
+        original = Path.lstat
+        for field in ("st_dev", "st_ino", "st_mode", "st_uid"):
+            observations = 0
+
+            def lstat(path, *args, **kwargs):
+                nonlocal observations
+                info = original(path, *args, **kwargs)
+                if path.name != "private.sock":
+                    return info
+                observations += 1
+                if observations == 1:
+                    return info
+                fields = {name: getattr(info, name) for name in ("st_dev", "st_ino", "st_mode", "st_uid")}
+                fields[field] += 1
+                return SimpleNamespace(**fields)
+
+            with self.subTest(field=field), self.private_rpc(lambda *_: self.fail("unexpected RPC")) as requests:
+                with patch.object(Path, "lstat", lstat):
+                    self.assertIsNone(hos.remote_resource_snapshot("peer", CORE)["resources"])
+            self.assertEqual(requests, [])
+            self.assertEqual(observations, 2)
+
+    def test_explicit_cli_prints_unavailable_and_returns_nonzero(self):
+        expected = {"source": "herdr", "peer": "peer", "core": CORE, "resource_state": "unavailable", "resources": None}
+        output = io.StringIO()
+        with patch.object(hos.sys, "argv", ["hos", "status", "--remote-resources", "peer", CORE]), \
+                patch.object(hos.os, "umask"), patch.object(hos.signal, "signal"), \
+                patch.object(hos, "remote_resource_snapshot", return_value=expected) as sample, redirect_stdout(output):
+            self.assertEqual(hos.main(), 1)
+        sample.assert_called_once_with("peer", CORE)
+        self.assertEqual(json.loads(output.getvalue()), expected)
+
+    def test_darwin_reporter_reads_only_fixed_stock_commands(self):
+        output = io.StringIO()
+        with patch.object(hos.sys, "platform", "darwin"), patch.object(hos.sys, "argv", ["-c", "nonce"]), \
+                patch.object(hos.sp, "check_output", side_effect=["25769803776\n", "System-wide memory free percentage: 51%\n"]) as read, \
+                redirect_stdout(output):
+            exec(hos.DARWIN_MEMORY_REPORTER, {})
+        self.assertEqual([call.args[0] for call in read.call_args_list], [
+            ("/usr/sbin/sysctl", "-n", "hw.memsize"), ("/usr/bin/memory_pressure", "-Q"),
+        ])
+        self.assertEqual(json.loads(output.getvalue())["system_memory_free_percent"], 51)
 
 
 if __name__ == "__main__":

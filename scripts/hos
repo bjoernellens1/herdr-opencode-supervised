@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Cooperative resource admission and supervised OpenCode launcher (Linux only)."""
 import argparse
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -19,6 +20,7 @@ import socket
 import sqlite3
 import statistics
 import stat
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -3389,33 +3391,146 @@ def herdr_status_socket():
     return state / "herdr-core" / session / f"{session}.sock"
 
 
+def herdr_status_call(connection, method, params, deadline, *, request_id=1, maximum=1024 * 1024):
+    """Bound a plain JSON-RPC call on an already-open local Herdr socket."""
+    request = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+    if time.monotonic() >= deadline:
+        return None
+    connection.settimeout(max(.001, deadline - time.monotonic()))
+    connection.sendall(json.dumps(request).encode() + b"\n")
+    raw = bytearray()
+    while not raw.endswith(b"\n") and len(raw) <= maximum:
+        connection.settimeout(max(.001, deadline - time.monotonic()))
+        if time.monotonic() >= deadline or not (part := connection.recv(min(65536, maximum + 1 - len(raw)))):
+            return None
+        raw.extend(part)
+    if len(raw) > maximum or time.monotonic() >= deadline:
+        return None
+    reply = json.loads(raw)
+    if (reply.get("jsonrpc") == "2.0" and type(reply.get("id")) is int and reply["id"] == request_id
+            and "error" not in reply and isinstance(reply.get("result"), dict)):
+        return reply["result"]
+    return None
+
+
 def herdr_status_snapshot():
     """Read an existing core without using the CLI's autostart path."""
-    maximum = 1024 * 1024
-    timeout = 3.5
-    request = b'{"jsonrpc":"2.0","id":1,"method":"terminal.list","params":{}}\n'
     try:
-        end = time.monotonic() + timeout
+        deadline = time.monotonic() + 3.5
         with socket.socket(socket.AF_UNIX) as connection:
-            connection.settimeout(timeout)
+            connection.settimeout(3.5)
             connection.connect(str(herdr_status_socket()))
-            connection.sendall(request)
-            raw = bytearray()
-            while not raw.endswith(b"\n") and len(raw) <= maximum:
-                connection.settimeout(max(.001, end - time.monotonic()))
-                if time.monotonic() >= end or not (part := connection.recv(min(65536, maximum + 1 - len(raw)))):
-                    return None
-                raw.extend(part)
-        if len(raw) > maximum or not raw.endswith(b"\n"):
-            return None
-        reply = json.loads(raw)
-        result = reply.get("result")
-        if (reply.get("jsonrpc") == "2.0" and type(reply.get("id")) is int and reply["id"] == 1
-                and isinstance(result, dict) and isinstance(result.get("machines"), list)):
+            result = herdr_status_call(connection, "terminal.list", {}, deadline)
+        if result is not None and isinstance(result.get("machines"), list):
             return result
     except (OSError, ValueError, TypeError, AttributeError, ImportError, RecursionError):
         pass
     return None
+
+
+DARWIN_MEMORY_REPORTER = """
+import json
+import re
+import subprocess
+import sys
+import time
+
+if sys.platform != 'darwin':
+    sys.exit(2)
+
+def read(*argv):
+    return subprocess.check_output(argv, timeout=1.5, stdin=subprocess.DEVNULL,
+                                   env={'LC_ALL': 'C'}, text=True)
+
+total = int(read('/usr/sbin/sysctl', '-n', 'hw.memsize').strip())
+pressure = read('/usr/bin/memory_pressure', '-Q')
+percentage, = re.findall(r'^System-wide memory free percentage: ([0-9]+)%$', pressure, re.M)
+print(json.dumps({'version': 1, 'nonce': sys.argv[1], 'observed_unix_ms': time.time_ns() // 1_000_000,
+                  'total_memory_bytes': total, 'system_memory_free_percent': int(percentage)}))
+"""
+
+
+def connected_resource_route(snapshot, alias, core):
+    machines = snapshot.get("machines") if snapshot is not None else None
+    if not isinstance(machines, list) or not all(isinstance(row, dict) for row in machines):
+        return None
+    matches = [row for row in machines if row.get("name") == alias or row.get("id") == core]
+    if len(matches) != 1:
+        return None
+    row, = matches
+    if (row.get("name"), row.get("id"), row.get("state")) != (alias, core, "connected"):
+        return None
+    target, via, session = row.get("target"), row.get("via"), row.get("session")
+    if not isinstance(target, str) or not target or type(via) is not bool:
+        return None
+    if session is not None and not isinstance(session, str):
+        return None
+    return target, via, session
+
+
+def remote_memory_values(result, nonce):
+    if (result is None or type(result.get("code")) is not int or result["code"] != 0
+            or result.get("signal") is not None or result.get("timed_out") is not False
+            or result.get("truncated") is not False or result.get("stderr") != ""):
+        return None
+    output = result.get("stdout")
+    if not isinstance(output, str) or not 0 < len(output) <= 1368:
+        return None
+    raw = base64.b64decode(output, validate=True)
+    if not 0 < len(raw) <= 1024:
+        return None
+    pairs = json.loads(raw, object_pairs_hook=tuple)
+    if not isinstance(pairs, tuple) or len(pairs) != 5:
+        return None
+    sample = dict(pairs)
+    fields = ("observed_unix_ms", "total_memory_bytes", "system_memory_free_percent")
+    if (sample.keys() != {"version", "nonce", *fields} or type(sample["version"]) is not int
+            or sample["version"] != 1 or sample["nonce"] != nonce
+            or not all(type(sample[key]) is int for key in fields)
+            or sample["observed_unix_ms"] <= 0 or not 0 < sample["total_memory_bytes"] <= 1 << 50
+            or not 0 <= sample["system_memory_free_percent"] <= 100):
+        return None
+    return {key: sample[key] for key in fields}
+
+
+def remote_resource_snapshot(alias, core):
+    """Ask an operator-pinned, already-connected Herdr peer for fresh host memory."""
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}", alias) or not re.fullmatch(r"[a-f0-9]{32}", core):
+        raise ValueError("Remote resource sampling requires a peer alias and full native core ID")
+    report = {"source": "herdr", "peer": alias, "core": core, "resource_state": "unavailable", "resources": None}
+    try:
+        path = herdr_status_socket()
+        if not path.is_absolute():
+            return report
+        identity = path.lstat()
+        if not stat.S_ISSOCK(identity.st_mode) or identity.st_uid != os.geteuid():
+            return report
+        deadline = time.monotonic() + 6
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(6)
+            connection.connect(str(path))
+            creds = struct.Struct("3i")
+            _, uid, _ = creds.unpack(connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, creds.size))
+            current = path.lstat()
+            if (uid != os.geteuid() or (current.st_dev, current.st_ino, current.st_mode, current.st_uid)
+                    != (identity.st_dev, identity.st_ino, identity.st_mode, identity.st_uid)):
+                return report
+            before = herdr_status_call(connection, "machine.list", {}, deadline)
+            route = connected_resource_route(before, alias, core)
+            if route is None:
+                return report
+            nonce = uuid.uuid4().hex
+            request = {"on": core, "argv": ["/usr/bin/python3", "-I", "-S", "-c", DARWIN_MEMORY_REPORTER, nonce], "timeout": 4}
+            native = herdr_status_call(connection, "machine.exec", request, deadline, request_id=2, maximum=16384)
+            values = remote_memory_values(native, nonce)
+            if values is None:
+                return report
+            after = herdr_status_call(connection, "machine.list", {}, deadline, request_id=3)
+            if connected_resource_route(after, alias, core) == route:
+                report.update(resource_state="observed", resources=values)
+    except (OSError, ValueError, TypeError, AttributeError, ImportError, RecursionError):
+        pass
+    return report
 
 
 def remote_managed_actions(candidates):
@@ -4487,7 +4602,10 @@ def main():
     subs = p.add_subparsers(dest="cmd",required=True)
     subs.add_parser("doctor")
     status = subs.add_parser("status")
-    status.add_argument("--remote-json", action="store_true", help="show the read-only Herdr peer and worker overview")
+    remote_status = status.add_mutually_exclusive_group()
+    remote_status.add_argument("--remote-json", action="store_true", help="show the read-only Herdr peer and worker overview")
+    remote_status.add_argument("--remote-resources", nargs=2, metavar=("PEER", "CORE_ID"),
+                               help="sample macOS host memory once on this trusted, already-connected Herdr peer")
     w = subs.add_parser("worktree")
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
     gp = subs.add_parser("gpu-profile", help="Show GPU context, queue limit, steps, cache and memory admission")
@@ -4604,6 +4722,10 @@ def main():
             if not 1 <= args.timeout <= 1800:
                 raise ValueError("Worker timeout must be between 1 and 1800 seconds.")
             select_new_worker_harness(args)
+        if args.cmd == "status" and args.remote_resources:
+            report = remote_resource_snapshot(*args.remote_resources)
+            print(json.dumps(report, indent=2))
+            return 0 if report["resource_state"] == "observed" else 1
         if args.cmd == "status" and args.remote_json:
             print(json.dumps(remote_overview(), indent=2))
         elif args.cmd in {"doctor","status"}: doctor()

@@ -503,7 +503,7 @@ def hardware_npu_panel(argv, output):
     return 0
 
 
-def hardware_panel(argv, output):
+def hardware_panel(argv, output, *, pi_chat=False):
     with reserved_gufo() as (hos, epoch, floor), tempfile.TemporaryDirectory(prefix="hos-panel-relay-") as directory:
         scratch = Path(directory)
         relay_path = scratch / "gufo.sock"
@@ -528,7 +528,7 @@ def hardware_panel(argv, output):
                     "--ro-bind", str(role_config), "/hos/config/opencode.json", *argv[command:], "--live-q4"]
             panel = sp.Popen(argv)
             cleanup.callback(terminate, panel)
-            readings, active_samples = [], []
+            readings, active_samples, idle_samples = [], [], []
             deadline = time.monotonic() + 110
             while panel.poll() is None:
                 require(time.monotonic() < deadline, "native hardware Agent Chat fixture timed out")
@@ -538,6 +538,8 @@ def hardware_panel(argv, output):
                 require(available >= floor, "hardware Agent Chat crossed the GPU memory floor")
                 if gpu_progress(hos):
                     active_samples.append(time.monotonic_ns())
+                elif pi_chat:
+                    idle_samples.append(time.monotonic_ns())
                 time.sleep(.15)
             require(panel.returncode == 0, "native hardware Agent Chat fixture failed")
             result = json.loads((output / "verification.json").read_text())
@@ -550,12 +552,20 @@ def hardware_panel(argv, output):
             require(type(started) is int and type(stopped) is int and
                     any(started <= stamp <= stopped for stamp in active_samples),
                     "no real Gufo slot was observed processing the interrupted primary stream")
+            if pi_chat:
+                continued = result.get("continuation_started_ns")
+                require(result.get("same_pi_session_continued") is True and result.get("exact_live_pi_markers") is True
+                        and result.get("title_requests") == 0 and type(continued) is int
+                        and any(stopped <= stamp < continued for stamp in idle_samples),
+                        "the physical Pi continuation did not retain the session after the original Gufo slot drained")
             until(lambda: gpu_drained(hos), "the real Gufo slot or queue did not drain", timeout=10)
             require(hos["gufo_service_epoch"]() == ("active", epoch), "Gufo restarted instead of draining the selected request")
         receipt = {"model": "Q4/MTP 128K single slot", "gpu_invocation": epoch,
                    "minimum_available_gib": min(readings), "memory_floor_gib": floor,
                    "native_gpu_processing_before_stop": True, "native_gpu_idle_after_stop": True,
                    "primary_requests": 1, "same_native_session_and_execution": True}
+        if pi_chat:
+            receipt.update(same_pi_session_continued=True, exact_live_pi_markers=True, native_gpu_idle_between_turns=True)
     receipt["managed_gpu_released"] = True
     (output / "hardware-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt, indent=2))
@@ -572,7 +582,7 @@ def main():
         parser.add_argument("--" + name, required=True, type=absolute_path)
     runtimes = parser.add_mutually_exclusive_group(required=True)
     runtimes.add_argument("--opencode", type=absolute_path)
-    runtimes.add_argument("--pi-package", type=absolute_path, help="run the pinned Pi package with scripted inference")
+    runtimes.add_argument("--pi-package", type=absolute_path, help="run the pinned Pi package on the Q4 route")
     parser.add_argument("--vulkan-icd", type=absolute_path,
                         default=Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"))
     live = parser.add_mutually_exclusive_group()
@@ -580,8 +590,8 @@ def main():
     live.add_argument("--live-npu", action="store_true", help="use FastFlowLM light under hos experiment --exclusive")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.pi_package and (args.live_q4 or args.live_npu):
-        parser.error("--pi-package requires the scripted inference route")
+    if args.pi_package and args.live_npu:
+        parser.error("--pi-package does not support the live NPU route")
     runtime = args.pi_package or args.opencode
     runtime_arg = "--pi-package" if args.pi_package else "--opencode"
     runtime_mount = "/pi-package" if args.pi_package else "/opencode"
@@ -593,7 +603,8 @@ def main():
         if args.live_q4 or args.live_npu:
             backend, relay = ("npu", LIVE_NPU_SOCKET) if args.live_npu else ("gpu", LIVE_SOCKET)
             require(relay.is_socket(), "live fixture requires the private host model relay")
-            result = probe(args.hc, args.opencode, drive=panel_driver(args), backend=backend, unix_upstream=relay)
+            result = probe(args.hc, args.opencode, drive=panel_driver(args), backend=backend, unix_upstream=relay,
+                           pi_package=args.pi_package)
         else:
             result = probe(args.hc, args.opencode, drive=panel_driver(args), pi_package=args.pi_package)
         (EVIDENCE / "verification.json").write_text(json.dumps(result, indent=2))
@@ -628,7 +639,9 @@ def main():
         signals = (signal.SIGTERM, signal.SIGHUP)
         previous = {sig: signal.signal(sig, interrupted) for sig in signals}
         try:
-            return (hardware_npu_panel if args.live_npu else hardware_panel)(argv, args.output_dir)
+            if args.live_npu:
+                return hardware_npu_panel(argv, args.output_dir)
+            return hardware_panel(argv, args.output_dir, pi_chat=args.pi_package is not None)
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)

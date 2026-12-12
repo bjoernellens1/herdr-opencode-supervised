@@ -72,7 +72,7 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def prepare_template(root, env, gateway, marker, live):
+def prepare_template(root, env, gateway, marker, live, *, model=None):
     from private_hos_live_worker_handback import WorkerTrial
 
     worker = WorkerTrial(SimpleNamespace(opencode="/opencode", live=live))
@@ -81,7 +81,10 @@ def prepare_template(root, env, gateway, marker, live):
     worker.configure_gateway(gateway, first_reply=marker)
     # The worker process does not mount the outer credential profile, controller
     # database, Herdr socket, fixture sources, or relay socket.
-    config = shlex.quote(json.dumps(worker.configuration()))
+    settings = worker.configuration()
+    if model is not None:
+        settings["providers"]["fixture"]["models"]["worker"]["modelID"] = model
+    config = shlex.quote(json.dumps(settings))
     command = ["/usr/bin/bwrap", "--die-with-parent", "--unshare-pid", "--clearenv",
                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
                "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
@@ -112,7 +115,7 @@ def prepare_template(root, env, gateway, marker, live):
     return worker.start
 
 
-def inner(args):
+def inner(args, *, handler=None, model=None, publisher=None, provider_evidence=None, completion_timeout=35):
     from native_opencode_readiness import fixture_env
     from private_hos_handback import body, fenced, rpc
     from private_hos_live_worker_handback import WorkerGateway
@@ -126,7 +129,7 @@ def inner(args):
             "native worker capsule must have private loopback and no cloud credentials or accelerators")
     with tempfile.TemporaryDirectory(prefix="hos-worker-") as directory, ExitStack() as cleanup:
         root = Path(directory)
-        gateway = cleanup.enter_context(ThreadingHTTPServer(("127.0.0.1", 18090), WorkerGateway))
+        gateway = cleanup.enter_context(ThreadingHTTPServer(("127.0.0.1", 18090), handler or WorkerGateway))
         gateway.posts = []
         server = threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": .03}, daemon=True)
         server.start()
@@ -134,7 +137,7 @@ def inner(args):
         cleanup.callback(gateway.shutdown)
         env = fixture_env(root, gateway.server_port)
         env.update(HOS_HC="/hc", HOS_SUPERVISOR_STATE_DIR=str(STATE), HOS_SUPERVISOR_POLICY="auto-failover")
-        start = prepare_template(root, env, gateway, args.marker, args.live)
+        start = prepare_template(root, env, gateway, args.marker, args.live, model=model)
 
         def run(exe, *argv):
             result = sp.run([exe, *argv], cwd=REPOSITORY, env=env, text=True, capture_output=True, timeout=12)
@@ -189,13 +192,15 @@ def inner(args):
         def completed():
             require(not gateway.errors, "private local worker gateway rejected a request")
             row = native("get", address, "--json")
-            require(row["parent"] == parent and row["cwd"] == str(WORKTREE)
+            require(row["address"] == address and row["name"] == NAME and row["template"] == "explorer"
+                    and row["parent"] == parent and row["cwd"] == str(WORKTREE)
                     and row["labels"] == {"hos-project": PROJECT, "hos-action": ACTION, "hos-worktree": checkout_id},
                     "native worker terminal changed identity")
             return row if row["state"] == "finished" else None
 
-        terminal = wait_for(completed, "private native worker timed out", seconds=35)
-        require(terminal["reason"] == "exited" and terminal["exit_code"] == 0 and gateway.replies == [True],
+        terminal = wait_for(completed, "private native worker timed out", seconds=completion_timeout)
+        require(terminal["reason"] == "exited" and terminal["exit_code"] == 0 and gateway.replies == [True]
+                and native("server", "status", "--json")["core"]["id"] == core,
                 "native worker did not complete exactly one provider turn")
         sid, journal = native_export("/opencode", WORKTREE, env)
         rows = journal["messages"]
@@ -205,10 +210,12 @@ def inner(args):
                 "native worker transcript differed from the provider receipt")
         visible = "".join(part["text"] for part in rows[1]["content"]).strip()
         require(visible == args.marker, "the native worker did not return the exact report marker")
-        report = commit_report(controller, NAME, 2, ACTION, reference, args.marker, visible, project=PROJECT)
+        report = (publisher or commit_report)(controller, NAME, 2, ACTION, reference, args.marker, visible,
+                                               project=PROJECT)
+        evidence = provider_evidence(gateway) if provider_evidence else {}
         return {"report": report, "native_action": ACTION, "worker_model_posts": len(gateway.replies),
                 "worker_provider": "Gufo Q4/MTP" if args.live else "scripted",
-                "marker_sha256": digest(visible.encode()), "native_session_sha256": digest(sid.encode())}
+                "marker_sha256": digest(visible.encode()), "native_session_sha256": digest(sid.encode()), **evidence}
 
 
 def run_with_gufo(command, timeout):

@@ -28,6 +28,10 @@ RESUME_NAMES = ("hos_handover", "hos_inbox", "hos_ack")
 PI_RESUME_ENV = "HOS_MCP_CLOUD_RESUME_PI"
 PI_RESUME_SHA256 = "HOS_MCP_CLOUD_RESUME_PI_SHA256"
 PI_MCP_ONLY = (PI_RESUME_ENV, PI_RESUME_SHA256)
+NPU_RESUME_ENV = "HOS_MCP_CLOUD_RESUME_NPU"
+NPU_RESUME_SHA256 = "HOS_MCP_CLOUD_RESUME_NPU_SHA256"
+NPU_MCP_ONLY = (NPU_RESUME_ENV, NPU_RESUME_SHA256)
+DELEGATION_MCP_ONLY = PI_MCP_ONLY + NPU_MCP_ONLY
 
 
 def canonical_directory(path):
@@ -36,32 +40,44 @@ def canonical_directory(path):
     return path
 
 
-def pin_pi_delegation(approved, action_id, worktree_path, package_path):
+def pin_worker_checkout(approved, action_id, worktree_path):
     checkout = canonical_directory(Path(approved["worktree"]))
     worktree = canonical_directory(worktree_path)
-    package = canonical_directory(package_path)
     mcp = runpy.run_path(str(HERE / "hos-mcp"))
     if not mcp["IDENTITY"].fullmatch(action_id):
-        raise ValueError("An exact Pi spawn action ID is required")
-    if any(package.is_relative_to(path) or path.is_relative_to(package) for path in (checkout, worktree)):
-        raise ValueError("The Pi package must be outside both Git checkouts")
+        raise ValueError("An exact worker spawn action ID is required")
     git = mcp["git_value"]
     git_file = worktree / ".git"
     if (worktree == checkout or git_file.is_symlink() or not git_file.is_file()
             or any(git(path, "--show-toplevel") != str(path) for path in (checkout, worktree))):
-        raise ValueError("A distinct linked Pi worker checkout is required")
+        raise ValueError("A distinct linked worker checkout is required")
     common = ("--path-format=absolute", "--git-common-dir")
     if Path(git(checkout, *common)).resolve(strict=True) != Path(git(worktree, *common)).resolve(strict=True):
-        raise ValueError("The Pi worker checkout belongs to another Git repository")
+        raise ValueError("The worker checkout belongs to another Git repository")
     listed = mcp["git_result"](checkout, "worktree", "list", "--porcelain", "-z")
     if listed.returncode or f"worktree {worktree}" not in listed.stdout.split("\0"):
-        raise ValueError("The Pi worker checkout is not registered in the approved repository")
+        raise ValueError("The worker checkout is not registered in the approved repository")
     identity = worktree.stat()
     head = git(worktree, "--verify", "HEAD")
     if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", head):
-        raise ValueError("The Pi worker checkout has no full Git HEAD")
-    return {"action_id": action_id, "worktree": str(worktree), "package": str(package), "expected_head": head,
-            "worktree_identity": [identity.st_dev, identity.st_ino]}
+        raise ValueError("The worker checkout has no full Git HEAD")
+    return {"action_id": action_id, "worktree": str(worktree), "expected_head": head,
+            "worktree_identity": [identity.st_dev, identity.st_ino]}, checkout, worktree
+
+
+def pin_pi_delegation(approved, action_id, worktree_path, package_path):
+    fields, checkout, worktree = pin_worker_checkout(approved, action_id, worktree_path)
+    package = canonical_directory(package_path)
+    if any(package.is_relative_to(path) or path.is_relative_to(package) for path in (checkout, worktree)):
+        raise ValueError("The Pi package must be outside both Git checkouts")
+    return dict(fields, package=str(package))
+
+
+def pin_npu_delegation(approved, action_id, worktree_path, executable):
+    fields, checkout, worktree = pin_worker_checkout(approved, action_id, worktree_path)
+    mcp = runpy.run_path(str(HERE / "hos-mcp"))
+    return dict(fields, opencode=str(executable),
+                opencode_identity=mcp["resume_npu_executable_identity"](executable, checkout, worktree))
 
 
 def helper_json(program, arguments, env, *, cwd=None):
@@ -265,16 +281,17 @@ def codex_scope(executable, checkout, env, mcp):
 
 
 def resume_names(mcp_env):
-    return (*RESUME_NAMES, "hos_spawn") if mcp_env.get(PI_RESUME_ENV) == "1" else RESUME_NAMES
+    return (*RESUME_NAMES, "hos_spawn") if any(mcp_env.get(key) == "1" for key in (PI_RESUME_ENV, NPU_RESUME_ENV)) else RESUME_NAMES
 
 
 def codex_command(args, executable, approved, checkout, env, mcp_env, manifest_path):
-    forwarded = {key: value for key, value in mcp_env.items() if key not in PI_MCP_ONLY}
+    forwarded = {key: value for key, value in mcp_env.items() if key not in DELEGATION_MCP_ONLY}
     env = dict(env, **forwarded, HOS_CODEX_RESUME_MANIFEST=str(manifest_path))
     mcp = {"command": sys.executable, "args": ["-I", "-B", str(HERE / "hos-mcp")], "cwd": str(checkout),
            "env_vars": list(forwarded), "enabled_tools": list(resume_names(mcp_env)), "enabled": True}
-    if mcp_env.get(PI_RESUME_ENV) == "1":
-        mcp["env"] = {key: mcp_env[key] for key in PI_MCP_ONLY}
+    delegation = {key: value for key, value in mcp_env.items() if key in DELEGATION_MCP_ONLY}
+    if delegation:
+        mcp["env"] = delegation
     expected_hook = codex_expected_hook(checkout, env, manifest_path)
     hook_scope = codex_hook_scope(executable, checkout, env, expected_hook)
     config = codex_scope(executable, checkout, env, mcp)
@@ -307,10 +324,10 @@ def claude_command(args, executable, approved, checkout, env, mcp_env, manifest_
     return command
 
 
-def launch(args, approved, executable, env, guard_fd, *, pi=None):
+def launch(args, approved, executable, env, guard_fd, *, pi=None, npu=None):
     checkout = canonical_directory(Path(approved["worktree"]))
     provider, state = approved["provider"], env["HOS_SUPERVISOR_STATE_DIR"]
-    env = {key: value for key, value in env.items() if key not in PI_MCP_ONLY}
+    env = {key: value for key, value in env.items() if key not in DELEGATION_MCP_ONLY}
     hook = runpy.run_path(str(HERE / "hos-cloud-session-hook"))
     with tempfile.TemporaryDirectory(prefix=f"hos-{provider}-resume-") as temp:
         directory = Path(temp).resolve(strict=True)
@@ -325,6 +342,9 @@ def launch(args, approved, executable, env, guard_fd, *, pi=None):
         if pi is not None:
             raw = private_json(manifest_path.with_name("pi-delegation.json"), dict(pi, nonce=nonce))
             mcp_env.update({PI_RESUME_ENV: "1", PI_RESUME_SHA256: hashlib.sha256(raw).hexdigest()})
+        if npu is not None:
+            raw = private_json(manifest_path.with_name("npu-delegation.json"), dict(npu, nonce=nonce))
+            mcp_env.update({NPU_RESUME_ENV: "1", NPU_RESUME_SHA256: hashlib.sha256(raw).hexdigest()})
         if provider == "codex":
             command, env, expected_hook, hook_scope = codex_command(args, executable, approved, checkout, env,
                                                                    mcp_env, manifest_path)
@@ -362,13 +382,21 @@ def main(argv=None):
     parser.add_argument("--pi-action", help="exact operator-approved Pi spawn action ID")
     parser.add_argument("--pi-worktree", type=Path, help="canonical linked worker checkout")
     parser.add_argument("--pi-package", type=Path, help="canonical private Pi package directory")
+    parser.add_argument("--npu-action", help="exact operator-approved native NPU spawn action ID")
+    parser.add_argument("--npu-worktree", type=Path, help="canonical linked NPU worker checkout")
+    parser.add_argument("--npu-opencode", type=Path, help="canonical native OpenCode 2.5.1 binary")
     args = parser.parse_args(argv)
     pi_scope = (args.pi_action, args.pi_worktree, args.pi_package)
     if any(value is not None for value in pi_scope) and not all(value is not None for value in pi_scope):
         parser.error("--pi-action, --pi-worktree and --pi-package must be supplied together")
+    npu_scope = (args.npu_action, args.npu_worktree, args.npu_opencode)
+    if any(value is not None for value in npu_scope) and not all(value is not None for value in npu_scope):
+        parser.error("--npu-action, --npu-worktree and --npu-opencode must be supplied together")
+    if args.pi_action is not None and args.npu_action is not None:
+        parser.error("each resume can enable one worker route")
     provider = "codex" if args.codex is not None else "claude"
     try:
-        env = {key: value for key, value in os.environ.items() if key not in PI_MCP_ONLY}
+        env = {key: value for key, value in os.environ.items() if key not in DELEGATION_MCP_ONLY}
         configured = env.get("HOS_SUPERVISOR_STATE_DIR", str(Path.home() / ".local/state/hos/supervisor"))
         state = canonical_directory(Path(configured))
         env["HOS_SUPERVISOR_STATE_DIR"] = str(state)
@@ -376,7 +404,8 @@ def main(argv=None):
         approved = resume_preflight(args, env, provider)
         with session_guard(state, approved["session"], provider) as guard_fd:
             pi = pin_pi_delegation(approved, *pi_scope) if args.pi_action is not None else None
-            return launch(args, approved, verified_client(getattr(args, provider), provider), env, guard_fd, pi=pi)
+            npu = pin_npu_delegation(approved, *npu_scope) if args.npu_action is not None else None
+            return launch(args, approved, verified_client(getattr(args, provider), provider), env, guard_fd, pi=pi, npu=npu)
     except KeyboardInterrupt:
         return 130
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:

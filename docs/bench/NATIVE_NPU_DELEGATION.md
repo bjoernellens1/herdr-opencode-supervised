@@ -172,3 +172,31 @@ The private accepted receipt SHA-256 is
 `c2c43e6f2a2ac660f61e43b99c693872e8ed4c627077aac721ef1e47795b2433`.
 This verifies serial GPU-to-NPU delegation under private experiment
 reservations. Ordinary installed gateway routing remains a separate gate.
+
+## Attested cloud resume
+
+```bash
+python3 -B tests/fixtures/private_claude_handover.py --operator-npu-dispatch \
+  --claude /absolute/path/to/claude --hc /absolute/path/to/hc \
+  --opencode /absolute/path/to/native/opencode
+```
+
+In the private scripted replay, Claude Code 2.1.345 reopened its original
+session and dispatched one approved OpenCode 2.5.1 explorer through Herdr
+0.1.23. The worker held the independent NPU agent and checkout leases,
+executed the exact shell report call, and produced one provenance-bound
+report. Claude read and acknowledged that report via MCP under generation
+3 with checkpoint sequence 2. The replay used 13 Claude loopback requests
+and two OpenCode tool-loop requests. Both worker leases released.
+
+```bash
+python3 -B tests/fixtures/private_codex_attested_resume.py --operator-npu \
+  --codex /absolute/path/to/codex --hc /absolute/path/to/hc \
+  --opencode /absolute/path/to/native/opencode
+```
+
+Codex 0.177.3 independently resumed its original attested thread and
+dispatched the approved worker. The worker made two scripted OpenCode
+requests and published one exact durable report. Codex acknowledged that
+report under generation 3 while the unrelated report remained pending.
+The checkpoint sequence stayed at 2 and the private worker leases released.

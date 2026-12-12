@@ -496,8 +496,10 @@ def main():
     modes.add_argument("--operator", action="store_true", help="exercise the headless operator resume launcher")
     modes.add_argument("--operator-interactive", action="store_true", help="exercise the operator launcher through a native PTY")
     modes.add_argument("--operator-pi", action="store_true", help="verify one approved Pi dispatch through native Codex")
-    parser.add_argument("--hc", type=Path, help="absolute native Herdr CLI path for --operator-pi")
+    modes.add_argument("--operator-npu", action="store_true", help="verify one approved native NPU dispatch through Codex")
+    parser.add_argument("--hc", type=Path, help="absolute native Herdr CLI path for a worker dispatch")
     parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi package prefix for --operator-pi")
+    parser.add_argument("--opencode", type=Path, help="absolute OpenCode 2.5.1 binary for --operator-npu")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
@@ -506,6 +508,11 @@ def main():
                 "fixture requires private loopback, disposable profile, and no accelerator nodes")
         if args.operator_pi:
             from private_codex_resume_pi import run
+
+            print(json.dumps(run(), indent=2))
+            return 0
+        if args.operator_npu:
+            from private_codex_resume_npu import run
 
             print(json.dumps(run(), indent=2))
             return 0
@@ -539,6 +546,14 @@ def main():
             split = argv.index("--")
             argv[split:split] = mounts(SCRIPTS, args.hc, args.pi_prefix)
             argv.append("--operator-pi")
+        if args.operator_npu:
+            if not all(path is not None and path.is_absolute() for path in (args.hc, args.opencode)):
+                parser.error("--operator-npu requires absolute --hc and --opencode paths")
+            from private_codex_resume_npu import mounts
+
+            split = argv.index("--")
+            argv[split:split] = mounts(args.hc, args.opencode)
+            argv.append("--operator-npu")
         return subprocess.run(argv, timeout=100).returncode
 
 

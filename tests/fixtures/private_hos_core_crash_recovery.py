@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Crash a private Herdr core while a verified HOS activation is pending."""
+"""Crash a private Herdr core or terminal holder while a HOS activation is pending."""
 
 import argparse
 import contextlib
@@ -42,7 +42,7 @@ def live_start(pid):
     return fields[19] if fields[0] != "Z" else None
 
 
-def install_candidate(root, checkout, env):
+def install_candidate(root, checkout, env, *, survive_holder=False):
     runtime = Path(env["XDG_RUNTIME_DIR"]) / "hos"
     runtime.mkdir(mode=0o700)
     worktree_key = hashlib.sha1(os.fsencode(checkout), usedforsecurity=False).hexdigest()[:16]
@@ -53,8 +53,11 @@ def install_candidate(root, checkout, env):
 import json
 import os
 from pathlib import Path
+import signal
 import time
 
+if {survive_holder!r}:
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
 locks = [open(path, "a") for path in {list(map(str, locks))!r}]
 for lock in locks:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -72,15 +75,13 @@ while not stop.exists():
     return child, marker, finished, locks
 
 
-def locks_held(paths):
-    for path in paths:
-        with path.open("r+") as stream:
-            try:
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                continue
-            return False
-    return True
+def lock_held(path):
+    with path.open("r+") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
 
 
 def launcher_command(child):
@@ -129,7 +130,7 @@ def seal_checkpoint(checkout, revision, ctl):
     ctl("ack", "fixture-acknowledged", *pin)
 
 
-def probe(hc, outside_netns, outside_pidns):
+def probe(hc, outside_netns, outside_pidns, *, holder_loss=False):
     fail_unless(outside_netns != os.readlink("/proc/self/ns/net")
                 and outside_pidns != os.readlink("/proc/self/ns/pid")
                 and {name for _, name in socket.if_nameindex()} == {"lo"}
@@ -191,10 +192,13 @@ def probe(hc, outside_netns, outside_pidns):
         exhausted, = ctl("signals", "--source", "claude")
         fail_unless(exhausted["kind"] == "quota_exhausted", "pinned quota event was not recorded")
 
+        version = run(hc, "-V").strip()
+        if holder_loss:
+            fail_unless(version == "hc 0.1.23", "holder-loss evidence requires the pinned Herdr-core 0.1.23 CLI")
         native("server", "start")
         stack.callback(native, "server", "stop")
         fail_unless(Path(env["HC_SOCKET"]).is_socket(), "Herdr did not bind the private socket")
-        candidate, marker, finish, locks = install_candidate(root, checkout, env)
+        candidate, marker, finish, locks = install_candidate(root, checkout, env, survive_holder=holder_loss)
         watch = (*launcher_command(candidate), "--project", PROJECT, "watch", "--source", "claude",
                  "--cloud-holder", CLOUD, "--generation", "1", "--local-holder", LOCAL,
                  "--worktree", str(checkout), "--revision", revision, "--wait", "20",
@@ -219,7 +223,7 @@ def probe(hc, outside_netns, outside_pidns):
                 fail_unless(attempt["state"] == "reserved" and attempt["signal_id"] == exhausted["id"]
                             and intent["verified_feed"] is True and intent["core"] == before["core"]["id"]
                             and terminal["argv"] == intent["argv"] and terminal["labels"]["hos-activation"] == attempt["id"]
-                            and terminal["state"] == "live" and locks_held(locks)
+                            and terminal["state"] == "live" and all(map(lock_held, locks))
                             and json.loads(marker_before) == {"pid": terminal["pid"], "cwd": str(checkout)},
                             "the pending activation was not bound to the exact live native candidate")
                 launcher.kill()
@@ -235,18 +239,44 @@ def probe(hc, outside_netns, outside_pidns):
         worker_start = live_start(worker_pid)
         fail_unless(original_pid > 1 and original_pid != worker_pid and worker_start
                     and live_start(original_pid), "private core or candidate disappeared before the fault")
-        os.kill(original_pid, signal.SIGKILL)
-        wait_for(lambda: not live_start(original_pid), "original private core survived SIGKILL")
-        restarted = native("server", "start")
-        restored = native("get", address)
-        fields = ("address", "argv", "created_ms", "cwd", "keep", "labels", "name", "pid", "state")
-        fail_unless(restarted["pid"] != original_pid and restarted["core"]["id"] == before["core"]["id"]
-                    and restarted["holder"]["instance"] == before["holder"]["instance"]
-                    and tuple(restored[k] for k in fields) == tuple(terminal[k] for k in fields)
-                    and live_start(worker_pid) == worker_start and locks_held(locks),
-                    "the restarted core did not reattach the same candidate and terminal holder")
+        fields = ("address", "argv", "created_ms", "cwd", "keep", "labels", "name", "pid")
+
+        def same_terminal(row):
+            return all(row[key] == terminal[key] for key in fields)
+
+        if holder_loss:
+            original_holder = before["holder"]
+            fail_unless(before["holders"] == [original_holder] and original_holder["terminals"] == 1,
+                        "candidate was not the sole terminal of the original private holder")
+            holder_pid = original_holder["pid"]
+            holder_start, core_start = live_start(holder_pid), live_start(original_pid)
+            fail_unless(holder_pid > 1 and len({holder_pid, original_pid, worker_pid}) == 3 and holder_start and core_start,
+                        "cannot identify the exact live terminal holder independently of the core and candidate")
+            fail_unless(native("server", "status")["holder"] == original_holder and live_start(holder_pid) == holder_start,
+                        "native holder changed before the injected loss")
+            os.kill(holder_pid, signal.SIGKILL)
+            wait_for(lambda: not live_start(holder_pid), "original terminal holder survived SIGKILL")
+            historical = wait_for(lambda: row if (row := native("get", address))["state"] == "finished" else None,
+                                  "native core did not record the lost holder")
+            no_holder = native("server", "status")
+            fail_unless(no_holder["pid"] == original_pid and no_holder["core"]["id"] == before["core"]["id"]
+                        and live_start(original_pid) == core_start and no_holder["holder"] is None
+                        and same_terminal(historical) and historical["reason"] == "holder_lost"
+                        and historical["exit_code"] is None and historical["signal"] is None
+                        and live_start(worker_pid) == worker_start and all(map(lock_held, locks)),
+                        "holder loss did not preserve the exact historical terminal and live candidate proof")
+        else:
+            os.kill(original_pid, signal.SIGKILL)
+            wait_for(lambda: not live_start(original_pid), "original private core survived SIGKILL")
+            restarted = native("server", "start")
+            restored = native("get", address)
+            fail_unless(restarted["pid"] != original_pid and restarted["core"]["id"] == before["core"]["id"]
+                        and restarted["holder"]["instance"] == before["holder"]["instance"]
+                        and same_terminal(restored) and restored["state"] == terminal["state"]
+                        and live_start(worker_pid) == worker_start and all(map(lock_held, locks)),
+                        "the restarted core did not reattach the same candidate and terminal holder")
         fail_unless(path.read_bytes() == intent_before and custody() == (context_before, reports_before),
-                    "core restart altered the launch intent, checkpoint, or report custody")
+                    "native crash altered the launch intent, checkpoint, or report custody")
 
         reconcile = (sys.executable, "-B", str(ACTIVATION), "--project", PROJECT,
                      "reconcile", "--attempt", attempt["id"], "--wait", "0")
@@ -258,6 +288,50 @@ def probe(hc, outside_netns, outside_pidns):
         ctl("check", "--holder", CLOUD, "--generation", "1", expect=3)
         ctl("check", "--holder", LOCAL, "--generation", "2", expect=3)
         ctl("transfer", "--to", "codex:successor", expect=4)
+
+        if holder_loss:
+            control = native("run", "--bg", "--no-parent", "--no-notify", "--name", "private-holder-control",
+                             "--cwd", str(root), "--", "/usr/bin/sleep", "15")
+            replacement = native("server", "status")
+            native_control = native("get", control["address"])
+            fail_unless(replacement["pid"] == original_pid and replacement["core"]["id"] == before["core"]["id"]
+                        and replacement["holder"]["instance"] != original_holder["instance"]
+                        and replacement["holder"]["pid"] != holder_pid and replacement["holder"]["terminals"] == 1
+                        and native_control["address"] != address and native_control["state"] == "live"
+                        and "hos-activation" not in native_control["labels"], "control terminal did not bind a fresh unapproved holder")
+            finish.touch()
+            wait_for(lambda: not live_start(worker_pid), "orphaned candidate did not exit after its private release")
+            fail_unless(not any(map(lock_held, locks)),
+                        "candidate did not release its exact worker and worktree locks")
+            last = native("get", address)
+            replays = [json.loads(run(*reconcile)) for _ in range(2)]
+            watched_again = json.loads(run(*watch))
+            final = ctl("owner")
+            events = [row["event"] for row in ctl("journal", "--tail", "100")]
+            candidates = native("ls", "--all", "--label", f"hos-activation={attempt['id']}")["terminals"]
+            fail_unless(same_terminal(last) and last["reason"] == "holder_lost"
+                        and last["exit_code"] is None and last["signal"] is None
+                        and replays == [uncertain, uncertain]
+                        and watched_again == {"status": "idle", "reason": "owner_changed"}
+                        and (final["holder"], final["generation"], final["state"], final["pending_holder"])
+                        == (CLOUD, 2, "activation_pending", LOCAL)
+                        and [row["address"] for row in candidates] == [address]
+                        and events.count("activation_reserved") == events.count("activation_needs_reconciliation") == 1
+                        and not {"activation_active", "activation_rolled_back"}.intersection(events)
+                        and marker.read_bytes() == marker_before and path.read_bytes() == intent_before
+                        and custody() == (context_before, reports_before),
+                        "holder loss fabricated native exit evidence, changed custody, or duplicated launch")
+            ctl("check", "--holder", CLOUD, "--generation", "1", expect=3)
+            ctl("check", "--holder", LOCAL, "--generation", "2", expect=3)
+            ctl("transfer", "--to", "codex:successor", expect=4)
+            return {"hc": version, "launcher_killed_before_reply": True, "same_native_core": True,
+                    "terminal_holder_killed": True, "replacement_holder_is_distinct": True,
+                    "original_candidate_survived_holder_loss": True, "candidate_locks_released_after_exit": True,
+                    "native_terminal_finish_reason": last["reason"], "native_exit_status_verified": False,
+                    "original_terminal": address, "unrelated_terminal": native_control["address"],
+                    "launch_intent_preserved": True, "verified_checkpoint_preserved": True,
+                    "reports_preserved": len(reports_before), "both_holders_fenced": True, "native_launches": len(candidates),
+                    "activation_state_after_reconcile": uncertain["state"], "automatic_rollback": False}
 
         finish.touch()
         done = wait_for(lambda: row if (row := native("get", address))["state"] == "finished" else None,
@@ -284,7 +358,7 @@ def probe(hc, outside_netns, outside_pidns):
                     and marker.read_bytes() == marker_before and path.read_bytes() == intent_before
                     and custody() == (context_before, reports_before),
                     "a durable receipt, checkpoint, report or native execution changed on replay")
-        return {"hc": run(hc, "-V").strip(), "launcher_killed_before_reply": True, "core_process_replaced": True,
+        return {"hc": version, "launcher_killed_before_reply": True, "core_process_replaced": True,
                 "same_native_core": True, "same_terminal_holder": True, "same_candidate_pid": True,
                 "launch_intent_preserved": True, "verified_checkpoint_preserved": True, "reports_preserved": len(reports_before),
                 "both_holders_fenced_while_candidate_live": True, "native_launches": len(terminals),
@@ -294,6 +368,7 @@ def probe(hc, outside_netns, outside_pidns):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True, type=Path)
+    parser.add_argument("--holder-loss", action="store_true", help="kill the original native terminal holder instead of the core")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--outside-pidns", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -302,7 +377,7 @@ def main():
     if args.outside_netns or args.outside_pidns:
         if not (args.outside_netns and args.outside_pidns):
             parser.error("the fixture must verify both private namespaces")
-        print(json.dumps(probe(str(args.hc), args.outside_netns, args.outside_pidns), indent=2))
+        print(json.dumps(probe(str(args.hc), args.outside_netns, args.outside_pidns, holder_loss=args.holder_loss), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap:
@@ -319,6 +394,8 @@ def main():
                    "--setenv", "LANG", "C.UTF-8", "--chdir", "/hos", "--", "/usr/bin/python3", "-B", str(fixture),
                    "--hc", "/hc", "--outside-netns", os.readlink("/proc/self/ns/net"),
                    "--outside-pidns", os.readlink("/proc/self/ns/pid")]
+        if args.holder_loss:
+            command.append("--holder-loss")
         return subprocess.run(command, timeout=45).returncode
 
 

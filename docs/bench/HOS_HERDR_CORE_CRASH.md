@@ -35,6 +35,32 @@ With Herdr-core 0.1.23, the fixture observed the following sequence.
   read the same verified checkpoint and pending report. The acknowledged
   report and original intent were also unchanged.
 
-The replay covers loss of the core process while its terminal holder
-survives. It leaves terminal-holder loss and authenticated provider recovery
-unverified.
+## Loss of the exact native terminal holder
+
+```sh
+python3 -B tests/fixtures/private_hos_core_crash_recovery.py --hc "$HOME/.local/bin/hc" --holder-loss
+```
+
+This arm keeps the original private Herdr 0.1.23 core alive. After the same
+pending launch, it identifies the sole native terminal holder by its PID,
+process start time and holder instance. It sends SIGKILL to that holder. The
+core marks the recorded terminal `finished` with reason `holder_lost`. The
+terminal retains its original address, PID, command, name and activation
+label, with no exit code or signal. The fixture candidate ignores SIGHUP and
+keeps running at the original PID with both worker and worktree locks held.
+
+A fresh holder in the same core starts an unrelated control terminal with a
+new address. The recoverer leaves the original attempt at
+`needs_reconciliation`. After the fixture releases the orphaned candidate,
+its process exits and both locks become free. The historical terminal still
+has reason `holder_lost` and supplies no native exit status. Two explicit
+reconciliations return the same pending result and restarting the watcher
+submits no replacement. Both supervisor identities and transfer stay fenced.
+The launch intent, verified checkpoint, acknowledgement and pending report
+remain unchanged. The ledger contains one activation reservation and one
+matching managed terminal.
+
+`holder_lost` records loss of the terminal holder and cannot establish the
+candidate's exit. The current launcher therefore keeps the generation pending.
+Independent exit proof for this native outcome and authenticated provider
+recovery remain open.

@@ -51,3 +51,43 @@ The export preserves the index and supervisor database byte for byte. It
 refuses a stale sequence, a different holder or record, a changed rollout and
 a nonprivate index. The attached artifact contains neither the memory text
 nor the transcript. No model request is made.
+
+## Reviewed Claude-Mem observation export
+
+`hos-context claude-mem-export` prepares one digest-only artifact from a
+reviewed native Claude-Mem 17.3.5 observation of a Codex 0.177.3 shell call.
+Use a standalone SQLite snapshot in an owner-only directory and approve its
+SHA-256. Select the exact Claude-Mem project label and native observation ID.
+The branch-bound HOS checkpoint must already reference the metadata capture
+for the exact Codex rollout and active task.
+
+```bash
+hos-context claude-mem-export --approve \
+  --project "$project" --holder "$holder" --generation "$generation" \
+  --expect-sequence "$sequence" --task "$task" --checkout "$checkout" \
+  --artifact-root "$artifacts" --transcript-evidence "$evidence_id" \
+  --native-transcript "$rollout" --observer-project "$observer_project" \
+  --observation-id "$observation_id" --snapshot "$snapshot" \
+  --snapshot-sha256 "$snapshot_sha256"
+```
+
+The export verifies one linked native Bash call, including the tool-use ID,
+command, and successful shell output, against the sealed rollout. It reads
+the selected snapshot in memory with SQLite writes disabled. Supported
+output uses the untruncated Codex shell result format. Generated observation
+prose, tool input and output, and raw transcript text stay private. Review
+the returned digest and use the separate `handover-memory-attach --approve`
+operation to attach it to the current checkpoint.
+
+The private native replay uses the reviewed v17.3.5 archive, Bun, Node and the
+pinned Codex executable.
+
+```bash
+python3 -B tests/fixtures/private_codex_claude_mem_observer.py \
+  --verify-export-attachment --archive "$archive" --bun "$bun" --node "$node" --codex "$codex"
+```
+
+In the replay the exporter refused changes to the approval scope, snapshot
+digest, observation selection, session, and tool-use evidence. The successful
+export preserved the snapshot, observer database, and HOS ledger byte for
+byte. Explicit attachment advanced the checkpoint once under the same owner.

@@ -367,6 +367,85 @@ def assignment(spec):
         os.close(descriptor)
 
 
+def archive_fenced_continuation(spec, session_id, committed, action):
+    """Keep the retired transcript before restoring the last committed prefix."""
+    require(spec.shared and native_uuid(session_id) and re.fullmatch(r"[a-f0-9]{32}", action),
+            "invalid fenced Pi continuation scope")
+    length, device, inode, digest = committed
+    require(all(type(value) is int and value >= 0 for value in (length, device, inode))
+            and length > 0 and inode > 0 and re.fullmatch(r"[a-f0-9]{64}", digest),
+            "invalid committed Pi transcript fingerprint")
+    identity = validate(spec)
+    with assignment(spec), ExitStack() as cleanup:
+        owner = owner_record(spec, identity)
+        require(owner is not None and owner["session_id"] == session_id, "the fenced Pi session is no longer owned")
+        path = native_session(spec.state_dir / "sessions", session_id)
+        require(path is not None, "the fenced Pi session transcript is missing")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        state = os.open(spec.state_dir, flags)
+        cleanup.callback(os.close, state)
+        sessions = os.open("sessions", flags, dir_fd=state)
+        cleanup.callback(os.close, sessions)
+        descriptor = os.open(path.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=sessions)
+        source = cleanup.enter_context(os.fdopen(descriptor, "r+b"))
+        before = os.fstat(source.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_uid == os.getuid()
+                and stat.S_IMODE(before.st_mode) & 0o077 == 0 and (before.st_dev, before.st_ino) == (device, inode)
+                and before.st_size > length, "the fenced Pi transcript has no valid appended turn on the committed inode")
+
+        def verify_source():
+            for directory, named in ((state, spec.state_dir.lstat()), (sessions, path.parent.lstat())):
+                opened = os.fstat(directory)
+                require(stat.S_ISDIR(named.st_mode) and stat.S_IMODE(named.st_mode) == 0o700 and named.st_uid == os.getuid()
+                        and (named.st_dev, named.st_ino) == (opened.st_dev, opened.st_ino),
+                        "the private Pi session directory changed during recovery")
+
+            def stamp(info):
+                return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+                        info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+            named = os.stat(path.name, dir_fd=sessions, follow_symlinks=False)
+            require(os.listdir(sessions) == [path.name] and stamp(named) == stamp(os.fstat(source.fileno())) == stamp(before),
+                    "the fenced Pi transcript changed during recovery")
+
+        verify_source()
+        name = f"retired-{action}.jsonl"
+        temporary = f".{name}.{uuid.uuid4().hex}.tmp"
+        audit_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=state)
+        try:
+            with os.fdopen(audit_fd, "wb") as archive:
+                os.fchmod(archive.fileno(), 0o600)
+                remaining, prefix_left = before.st_size, length
+                prefix = hashlib.sha256()
+                while remaining:
+                    block = source.read(min(remaining, 1024 * 1024))
+                    require(bool(block), "the fenced Pi transcript was truncated during recovery")
+                    if prefix_left:
+                        boundary = min(len(block), prefix_left)
+                        prefix.update(block[:boundary])
+                        prefix_left -= boundary
+                    archive.write(block)
+                    remaining -= len(block)
+                require(prefix.hexdigest() == digest, "the committed Pi transcript prefix digest changed")
+                archive.flush()
+                os.fsync(archive.fileno())
+                copied = os.fstat(archive.fileno())
+                verify_source()
+                # Atomic, exclusive publication. An earlier audit is never replaced.
+                os.link(temporary, name, src_dir_fd=state, dst_dir_fd=state, follow_symlinks=False)
+        finally:
+            os.unlink(temporary, dir_fd=state)
+        os.fsync(state)
+        archive = os.stat(name, dir_fd=state, follow_symlinks=False)
+        require(stat.S_ISREG(archive.st_mode) and archive.st_nlink == 1 and archive.st_uid == os.getuid()
+                and stat.S_IMODE(archive.st_mode) == 0o600 and archive.st_size == before.st_size
+                and (archive.st_dev, archive.st_ino, archive.st_mtime_ns) == (copied.st_dev, copied.st_ino, copied.st_mtime_ns),
+                "the retired Pi audit file changed before restoration")
+        verify_source()
+        os.ftruncate(source.fileno(), length)
+        os.fsync(source.fileno())
+
+
 def configure(control, spec):
     policy = role_policy(spec.role)
     config = control / "pi"

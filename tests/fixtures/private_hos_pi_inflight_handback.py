@@ -5,13 +5,48 @@ import hashlib
 import json
 import select
 import signal
+import stat
 import subprocess
 
-from private_hos_pi_launcher import ANSWER, HC, MCP, UPDATE, gateway_call, registration_headers, require, run
+from private_hos_pi_launcher import (ANSWER, HC, INITIAL_LEAD, MCP, RESUME_LEAD, SEED, UPDATE, WORKER_SCOPE, gateway_call,
+                                    message_text, registration_headers, require, run)
+
+
+RETIRED_TASK = "Reply with the retired synthetic marker; do not use tools."
+RETIRED_REPLY = "RETIRED-HANDOFF-OUTPUT"
 
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+class Continuations:
+    def __init__(self, host, session):
+        self.host, self.session = host, session
+
+    def pi_reply(self, handler, body, session):
+        steps = [(RETIRED_TASK, "retired"), (UPDATE, "recovered")]
+        step = len(self.host.requests) - 1
+        require(0 <= step < len(steps) and session == self.session, "unexpected continuation or native Pi UUID")
+        task, label = steps[step]
+        messages = body["messages"]
+        users = [message_text(row["content"]) for row in messages if row["role"] == "user"]
+        assistants = [message_text(row["content"]) for row in messages if row["role"] == "assistant"]
+        require(users == [INITIAL_LEAD + WORKER_SCOPE + SEED, RESUME_LEAD + WORKER_SCOPE + task]
+                and assistants == ["Saved."] and not any(row.get("tool_calls") for row in messages),
+                "the provider saw transcript content outside the committed seed and this approved prompt")
+        self.host.requests.append((label, session))
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        if step == 0:
+            handler.emit(RETIRED_REPLY[:8])
+            self.host.continuation_active.set()
+            require(self.host.continue_reply.wait(8), "the private retired turn was not released")
+            handler.emit(RETIRED_REPLY[8:], "stop")
+        else:
+            handler.emit(ANSWER, "stop")
+        handler.wfile.write(b"data: [DONE]\n\n")
 
 
 @contextmanager
@@ -46,6 +81,8 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
           cloud_env, local_env, attempt, parent, seed, follow, report, custody, transcript, original):
     cloud, local = cloud_env["HOS_SUPERVISOR_ID"], local_env["HOS_SUPERVISOR_ID"]
     sid = custody["session"]
+    follow = dict(follow, task=RETIRED_TASK)
+    host.native_scope = Continuations(host, sid)
     require(len(original) == custody["evidence"][0] and sha(original) == custody["evidence"][3],
             "committed Pi seed does not match the starting transcript")
     info = transcript.stat()
@@ -78,7 +115,7 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
             require(started["state"] == "live" and started["parent"] == parent["address"]
                     and started["pid"] == registration["pid"] and registration["pi"]["authority"]["generation"] == 2
                     and registration["pi"]["authority"]["action_id"] == follow["action_id"]
-                    and host.requests == [("seed", sid), ("continuation", sid)], "wrong running Pi session or authority")
+                    and host.requests == [("seed", sid), ("retired", sid)], "wrong running Pi session or authority")
 
             def stays_live():
                 current = worker()
@@ -116,27 +153,38 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
             host.continue_reply.set()
             retired = finished(running, succeeds=False)
             screen = run(HC, "read", address, check=False).stdout
-            settled = transcript.read_bytes()
+            restored = transcript.read_bytes()
+            audit_id = hos.managed_pi_action_id(local_env["HOS_SUPERVISOR_PROJECT"], follow["action_id"])
+            audit_path = transcript.parent.parent / f"retired-{audit_id}.jsonl"
+            archived = audit_path.read_bytes()
             require((retired["pid"], retired["address"]) == (started["pid"], started["address"])
-                    and "fenced" in screen.lower() and settled.startswith(held) and ANSWER.encode() in settled[len(original):]
+                    and "fenced" in screen.lower() and restored == original and archived.startswith(held)
+                    and RETIRED_TASK.encode() in archived[len(original):] and RETIRED_REPLY.encode() in archived[len(original):]
+                    and stat.S_IMODE(audit_path.stat().st_mode) == 0o600
                     and (transcript.stat().st_dev, transcript.stat().st_ino) == (info.st_dev, info.st_ino)
                     and not hos.shared_registry() and controller("inbox") == [report]
                     and controller("pi-custody", seed["action_id"]) == custody
                     and controller("pi-custody", follow["action_id"], check=False).returncode == 2,
-                    "retired Pi changed durable authority or failed to preserve the measured transcript suffix")
+                    "retired Pi report, committed prefix or owner-only audit did not match")
 
             retry = arguments("pi-after-handback", "scope-pi-after-handback", UPDATE,
                               resume_action_id=seed["action_id"], session_id=sid)
             authorize(retry, latest)
             retry_action = new_call("hos_spawn", retry)
-            stopped = finished(retry_action, succeeds=False)
-            refusal = run(HC, "read", stopped["address"], check=False).stdout
-            require("Scoped Pi source session changed since the approved completion" in refusal
-                    and transcript.read_bytes() == settled and controller("inbox") == [report]
-                    and controller("pi-custody", retry["action_id"], check=False).returncode == 2
-                    and len(host.requests) == 2 and not hos.shared_registry()
+            finished(retry_action)
+            recovered = controller("pi-custody", retry["action_id"])
+            reports = controller("inbox")
+            final = transcript.read_bytes()
+            require(recovered["session"] == sid and recovered["job"] == custody["job"]
+                    and recovered["reference"] == retry_action["reference"] and recovered["generation"] == 3
+                    and recovered["evidence"] == [len(final), info.st_dev, info.st_ino, sha(final)]
+                    and final.startswith(original) and RETIRED_TASK.encode() not in final and RETIRED_REPLY.encode() not in final
+                    and audit_path.read_bytes() == archived and len(reports) == 2 and reports[0] == report
+                    and reports[1]["id"] == recovered["report_id"] and ANSWER in reports[1]["body"]
+                    and host.requests == [("seed", sid), ("retired", sid), ("recovered", sid)] and not host.errors
+                    and not hos.shared_registry() and not host.held(host.lease_names[-1])
                     and not run("git", "status", "--porcelain", cwd=checkout).stdout,
-                    "new owner did not fail closed on the uncommitted native transcript suffix")
+                    "new owner did not resume the original native UUID with only committed memory")
     finally:
         host.continue_reply.set()
 
@@ -144,7 +192,10 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
             "retired_turn_reference": running["reference"], "applied_retry_reference": retry_action["reference"],
             "handback_generation": 3, "admitted_worker_survived_owner_and_adapter_change": True,
             "retired_report_fenced": True, "old_registration_refused_new_request": True,
-            "new_owner_could_resume_committed_session": False, "underlying_requests": len(host.requests),
+            "new_owner_could_resume_committed_session": True, "underlying_requests": len(host.requests),
+            "no_retired_content_on_recovery": True, "recovered_report": recovered["report_id"],
             "committed_seed": {"bytes": len(original), "sha256": sha(original)},
             "held_turn": {"bytes": len(held), "sha256": sha(held)},
-            "settled_retired_turn": {"bytes": len(settled), "sha256": sha(settled)}}
+            "archived_retired_turn": {"bytes": len(archived), "sha256": sha(archived)},
+            "restored_prefix": {"bytes": len(restored), "sha256": sha(restored)},
+            "recovered_turn": {"bytes": len(final), "sha256": sha(final)}}

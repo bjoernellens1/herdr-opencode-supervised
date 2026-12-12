@@ -1209,6 +1209,7 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
     resume = getattr(args, "resume_session", None)
     harness = worker_harness(args)
     scoped_pi = managed is not None and managed.get("mode") == "shared-gpu-q4-pi"
+    committed_pi_prefix = None
     if harness == "pi" and managed is None:
         pi_spec = prepare_pi_job(root, args.role, getattr(args, "pi_job_id", None) or uuid.uuid4().hex,
                                  pi_worker_options(args, root))
@@ -1219,7 +1220,7 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
             if scoped_pi:
                 await_managed_worker_dispatch(managed, "Scoped Pi")
                 verify_managed_worker(managed, root, applied=True)
-                pi_spec, resume = prepare_managed_pi(args, root, managed)
+                pi_spec, resume, committed_pi_prefix = prepare_managed_pi(args, root, managed)
                 pi_shared_owner()
             else:
                 warm_managed_gpu()
@@ -1338,8 +1339,7 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
         text = "".join(snippets)[-4000:] or "No recognized text events; inspect the local log."
         print(text)
         if scoped_pi and rc == 0:
-            verify_managed_worker(managed, root, applied=True)
-            publish_managed_pi(managed, pi_spec, text)
+            finish_managed_pi(managed, root, pi_spec, text, committed_pi_prefix)
         if harness == "pi" and capture_pi is not None and rc == 0:
             capture_pi(pi_spec, completed=True)
         return rc
@@ -2777,10 +2777,16 @@ def managed_object(raw):
     return value
 
 
+class ManagedWorkerOwnerFenced(RuntimeError):
+    """The supervisor explicitly fenced a check or an uncommitted Pi report."""
+
+
 def managed_controller(request, command, *args):
     controller = Path(__file__).resolve().with_name("hos-supervisor")
     result = sp.run([sys.executable, str(controller), "--project", request["project"], command, *args],
                     capture_output=True, text=True, timeout=10)
+    if result.returncode == 3 and (command == "check" or (command == "report" and "--pi-custody" in args)):
+        raise ManagedWorkerOwnerFenced("managed worker is fenced")
     if result.returncode:
         raise RuntimeError(f"managed worker is fenced or {command} is unavailable")
     return managed_object(result.stdout)
@@ -2940,7 +2946,7 @@ def prepare_managed_pi(args, root, request):
     source, resume = pi["resume_action_id"], pi["session_id"]
     options = pi_worker_options(args, root)
     if source is None:
-        return prepare_pi_job(root, args.role, job, options), None
+        return prepare_pi_job(root, args.role, job, options), None, None
     driver = pi_driver()
     prior = managed_controller(request, "pi-custody", source)
     target = f"worktree:{request['core']}:{hashlib.sha256(os.fsencode(root)).hexdigest()}"
@@ -2949,9 +2955,24 @@ def prepare_managed_pi(args, root, request):
             or type(prior.get("generation")) is not int or not 1 <= prior["generation"] <= request["generation"]):
         raise RuntimeError("Scoped Pi continuation does not match the approved source action and native session")
     spec = prepare_pi_job(root, args.role, prior["job"], options)
-    if managed_pi_evidence(driver, spec) != (resume, prior["evidence"]):
+    committed = managed_pi_evidence(driver, spec)
+    if committed != (resume, prior["evidence"]):
         raise RuntimeError("Scoped Pi source session changed since the approved completion")
-    return spec, resume
+    return spec, resume, tuple(committed[1])
+
+
+def finish_managed_pi(request, root, spec, text, committed):
+    try:
+        verify_managed_worker(request, root, applied=True)
+        publish_managed_pi(request, spec, text)
+    except ManagedWorkerOwnerFenced:
+        if committed is not None:
+            action = managed_pi_action_id(request["project"], request["action_id"])
+            try:
+                pi_driver().archive_fenced_continuation(spec, request["pi"]["session_id"], committed, action)
+            except (OSError, RuntimeError, ValueError) as error:
+                print(f"Scoped Pi could not restore its committed transcript: {error}", file=sys.stderr)
+        raise
 
 
 def publish_managed_pi(request, spec, text):
@@ -2969,8 +2990,11 @@ def publish_managed_pi(request, spec, text):
                "--generation", str(request["generation"]), "--pi-custody", encoded)
     try:
         managed_controller(request, *command)
+    except ManagedWorkerOwnerFenced:
+        # The controller rejected this first attempt before it could write.
+        raise
     except (OSError, RuntimeError, ValueError, sp.SubprocessError):
-        # A committed report can outlive a lost controller reply or a subsequent generation change.
+        # This attempt may have committed. A later fence does not justify restoration.
         with contextlib.suppress(OSError, RuntimeError, ValueError, sp.SubprocessError):
             managed_controller(request, *command)
     stored = managed_controller(request, "pi-custody", action_id)

@@ -79,9 +79,9 @@ def provider(handler):
             thread.join(2)
 
 
-def command(*args, env=None, cwd=ROOT, data=None):
+def command(*args, env=None, cwd=ROOT, data=None, expected=0):
     result = subprocess.run(args, cwd=cwd, env=env, input=data, text=True, capture_output=True, timeout=30)
-    require(result.returncode == 0, f"private {Path(args[0]).name} exit {result.returncode}: {result.stderr[:400]}")
+    require(result.returncode == expected, f"private {Path(args[0]).name} exit {result.returncode}: {result.stderr[:400]}")
     return result.stdout.strip()
 
 
@@ -205,20 +205,49 @@ def verify(source, worker, transcript_root, receipt, session):
             "end_reason": end["reason"], "durable_path_matches": True, "events": list(EVENTS)}
 
 
-def publish_metadata(source, enrollment, session, adapter):
+def attach_metadata(source, original, published, evidence_root):
+    receipt = json.loads(published)
+    ref = receipt["evidence"]
+    sequence = receipt["checkpoint_sequence"]
+    flags = (*hook_args(source), "--expect-sequence", str(sequence), "--artifact-root", str(evidence_root))
+    expected = {**original["handover"]["checkpoint"], "assignments": [receipt["assignment"]], "evidence": [ref]}
+    proposal = json.loads(command(*supervisor_args(source, "cloud-capture-propose", *flags), data=published))
+    require(proposal == expected and json.loads(command(*supervisor_args(source, "handover-read"))) == original,
+            f"{source} proposal changed native evidence or the prior checkpoint")
+    attach_args = supervisor_args(source, "cloud-capture-attach", *flags, "--approve")
+    outcome = json.loads(command(*attach_args, data=published))
+    require(outcome == {"holder": source, "generation": 1, "sequence": sequence + 1,
+                        "enrollment": receipt["enrollment"], "evidence_id": ref["id"]},
+            f"{source} attachment did not return the exact one-step metadata receipt")
+    verified = json.loads(command(*supervisor_args(source, "handover-context", "--artifact-root", evidence_root)))
+    verification = verified.pop("verification")
+    updated = {**original["handover"], "checkpoint": expected, "sequence": sequence + 1,
+               "updated": verified["handover"]["updated"]}
+    require(verified == {**original, "handover": updated}
+            and verification["evidence"] == {ref["id"]: {"status": "verified", "session": ref["session"],
+                                                         "assistant_events": receipt["assistant_events"]}},
+            f"{source} attachment did not preserve the approved metadata and scope")
+    require(not command(*attach_args, data=published, expected=4)
+            and json.loads(command(*supervisor_args(source, "handover-read"))) == verified,
+            f"{source} stale attachment approval changed the committed checkpoint")
+    return {"published_receipt_attached": True, "verified_checkpoint_sequence": sequence + 1,
+            "stale_attachment_refused": True}
+
+
+def publish_metadata(source, enrollment, session, adapter, *, attach=False):
     evidence = ROOT / f"{source}-evidence"
     evidence.mkdir(exist_ok=True)
     if adapter:
         record = evidence / f"cloud-capture-{enrollment['id']}.json"
         require(record.is_file() and record.stat().st_mode & 0o777 == 0o600,
                 f"{source} adapter did not leave an owner-only publication receipt")
-        published = json.loads(record.read_text())
+        published = record.read_text()
     checkpoint = command(*supervisor_args(source, "handover-read"))
     capture = (sys.executable, "-B", "/hos/scripts/hos-handover-capture", "--project", "native-" + source,
                *hook_args(source), "--enrollment", enrollment["id"], "--artifact-root", evidence)
     receipt = json.loads(command(*capture))
     require(receipt["enrollment"] == enrollment["id"] and receipt["assignment"]["session"] == session
-            and receipt["assistant_events"] == 1 and (not adapter or published == receipt)
+            and receipt["assistant_events"] == 1 and (not adapter or json.loads(published) == receipt)
             and json.loads(command(*capture)) == receipt,
             f"{source} native capture receipt did not match the enrollment and idempotent retry")
     ref = receipt["evidence"]
@@ -230,10 +259,13 @@ def publish_metadata(source, enrollment, session, adapter):
     result = {"receipt_published": True, "assistant_events": 1, "identical_retry": True, "checkpoint_unchanged": True}
     if adapter:
         result["hook_output_empty"] = True
+    if attach:
+        result["checkpoint_unchanged_by_publication"] = result.pop("checkpoint_unchanged")
+        result.update(attach_metadata(source, json.loads(checkpoint), published, evidence))
     return result
 
 
-def probe(outside_netns, publish, adapter, claude_per_launch=False):
+def probe(outside_netns, publish, adapter, claude_per_launch=False, *, attach=False):
     require_private_runtime(outside_netns)
     home = Path.home()
     home.mkdir()
@@ -279,7 +311,7 @@ stream_max_retries = 0
                 "Codex did not complete the exact scripted turn")
     codex_result = verify("codex", worker, transcript_root, receipt, session)
     if publish or adapter:
-        codex_result.update(publish_metadata("codex", receipt, session, adapter))
+        codex_result.update(publish_metadata("codex", receipt, session, adapter, attach=attach))
     claude = home / ".claude"
     transcript_root = claude / "projects" / "-scratch-worker"
     receipt = enroll(repo, worker, revision, "claude", transcript_root, adapter)
@@ -321,7 +353,7 @@ stream_max_retries = 0
     else:
         claude_result = verify("claude", worker, transcript_root, receipt, session)
     if publish or adapter:
-        claude_result.update(publish_metadata("claude", receipt, session, adapter))
+        claude_result.update(publish_metadata("claude", receipt, session, adapter, attach=attach))
         if claude_per_launch:
             claude_result.pop("hook_output_empty", None)
     print(json.dumps({codex_version: codex_result, claude_version: claude_result}, indent=2))
@@ -333,16 +365,19 @@ def main():
     parser.add_argument("--claude", type=Path)
     parser.add_argument("--publish-metadata", action="store_true", help="also capture the synthetic native logs")
     parser.add_argument("--adapter", action="store_true", help="run the owner-scoped adapter at native start and close")
+    parser.add_argument("--attach-capture", action="store_true", help="explicitly attach the native close-hook receipt in the private ledger")
     parser.add_argument("--claude-per-launch", action="store_true", help="pass the adapter settings only to this Claude launch")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--hook", choices=("codex", "claude"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.claude_per_launch and not args.adapter:
         parser.error("--claude-per-launch requires --adapter")
+    if args.attach_capture and not args.adapter:
+        parser.error("--attach-capture requires --adapter")
     if args.hook:
         return native_hook(args.hook, args.adapter)
     if args.outside_netns:
-        probe(args.outside_netns, args.publish_metadata, args.adapter, args.claude_per_launch)
+        probe(args.outside_netns, args.publish_metadata, args.adapter, args.claude_per_launch, attach=args.attach_capture)
         return 0
     if any(path is None or not path.is_absolute() for path in (args.codex, args.claude)):
         parser.error("provide absolute paths to both pinned binaries")
@@ -383,6 +418,8 @@ def main():
             command_line.append("--adapter")
         if args.claude_per_launch:
             command_line.append("--claude-per-launch")
+        if args.attach_capture:
+            command_line.append("--attach-capture")
         return subprocess.run(command_line, timeout=75).returncode
 
 

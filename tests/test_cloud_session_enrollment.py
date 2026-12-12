@@ -421,6 +421,13 @@ class CloudSessionEnrollment(SupBase):
     def propose(self, receipt, source="codex", expect=0, **kwargs):
         return self.run_cli(*self.proposal_command(source, **kwargs), data=json.dumps(receipt), expect=expect)
 
+    def attach_command(self, source, *, approve=True, **kwargs):
+        approval = ("--approve",) if approve else ()
+        return ("cloud-capture-attach", *self.proposal_command(source, **kwargs)[1:], *approval)
+
+    def attach(self, receipt, source="codex", expect=0, **kwargs):
+        return self.run_cli(*self.attach_command(source, **kwargs), data=json.dumps(receipt), expect=expect)
+
     def test_proposal_preserves_prior_checkpoint_and_reports_and_is_read_only(self):
         self.checkpoint["tasks"].append({"id": "separate", "title": "Already reviewed", "state": "accepted",
                                          "acceptance": ["Keep this existing scope."]})
@@ -493,6 +500,80 @@ class CloudSessionEnrollment(SupBase):
                    "assignment": {}, "evidence": {}, "assistant_events": 1}
         self.assertIn("no supervisor ledger", self.propose(receipt, expect=2))
         self.assertFalse(self.state.exists())
+
+    def test_attachment_applies_only_the_explicitly_reviewed_native_receipt(self):
+        self.checkpoint["pending_decisions"].append({"id": "keep", "task": "proof",
+                                                     "question": "Can another reviewer check this evidence?"})
+        enrollment, _ = self.native_capture_fixture("codex")
+        self.run_cli("report", "--worker", "other", "--text", "Keep this pending report.", "--id", "report-1")
+        self.run_cli("report", "--worker", "other", "--text", "Keep this acknowledgement.", "--id", "report-2")
+        self.run_cli("ack", "report-2", "--holder", "codex", "--generation", "1")
+        receipt = self.capture(enrollment, "codex")
+        before = self.run_cli("handover-read")
+        expected = deepcopy(before["handover"]["checkpoint"])
+        expected["assignments"][0]["session"] = self.session
+        expected["evidence"].append(receipt["evidence"])
+        self.assertEqual(self.propose(receipt), expected)
+        self.assertIn("--approve", self.attach(receipt, expect=2, approve=False))
+        self.assertEqual(self.run_cli("handover-read"), before)
+
+        evidence = receipt["evidence"]["id"]
+        self.assertEqual(self.attach(receipt), {"holder": "codex", "generation": 1, "sequence": 2,
+                                                "enrollment": enrollment["id"], "evidence_id": evidence})
+        current = self.run_cli("handover-context", "--artifact-root", str(self.state.parent))
+        updated = current.pop("verification")
+        self.assertEqual(updated["evidence"][evidence], {"status": "verified", "session": self.session,
+                                                         "assistant_events": receipt["assistant_events"]})
+        before["handover"].update(checkpoint=expected, sequence=2, updated=current["handover"]["updated"])
+        self.assertEqual(current, before)
+        self.attach(receipt, expect=4)
+        self.assertEqual(self.run_cli("handover-read"), before)
+        events = [entry["event"] for entry in self.run_cli("journal")]
+        self.assertEqual(events.count("handover_saved"), 2)
+
+    def test_attachment_refuses_changed_receipt_root_branch_or_holder(self):
+        self.git("checkout", "-qb", "approved", cwd=self.worktree)
+        self.checkpoint["branch"] = "refs/heads/approved"
+        enrollment, _ = self.native_capture_fixture("claude")
+        receipt = self.capture(enrollment, "claude")
+        before = self.run_cli("handover-read")
+        modified = dict(receipt, source_sha256="e" * 64)
+        self.assertIn("receipt does not match", self.attach(modified, "claude", 4))
+        self.attach(receipt, "claude", 4, root=self.provider_root)
+        self.git("checkout", "-qb", "same-head-alias", cwd=self.worktree)
+        self.assertIn("approved Git branch", self.attach(receipt, "claude", 4))
+        self.git("checkout", "-q", "approved", cwd=self.worktree)
+        self.assertEqual(self.run_cli("handover-read"), before)
+        self.run_cli("transfer", "--to", "codex")
+        transferred = self.run_cli("handover-read")
+        self.assertEqual(transferred["handover"], before["handover"])
+        self.attach(receipt, "claude", 3)
+        self.assertEqual(self.run_cli("handover-read"), transferred)
+
+    def test_attachment_rechecks_the_artifact_inside_the_write_transaction(self):
+        enrollment, _ = self.native_capture_fixture("codex")
+        receipt = self.capture(enrollment, "codex")
+        before = self.run_cli("handover-read")
+        artifact = self.state.parent / receipt["evidence"]["path"]
+        raw = artifact.read_bytes()
+        out = self.run_with_change(self.attach_command("codex"), lambda: artifact.write_bytes(raw + b"{}\n"),
+                                   target="verify_cloud_capture_artifact", data=json.dumps(receipt))
+        self.assertEqual(out[:2], (4, ""))
+        self.assertIn("does not verify", out[2])
+        self.assertEqual(self.run_cli("handover-read"), before)
+
+    def test_attachment_does_not_overwrite_a_concurrently_saved_checkpoint(self):
+        enrollment, _ = self.native_capture_fixture("codex")
+        receipt = self.capture(enrollment, "codex")
+        self.checkpoint["pending_decisions"].append({"id": "racing", "task": "proof",
+                                                     "question": "A later decision must survive."})
+        out = self.run_with_change(self.attach_command("codex"), lambda: self.save(sequence=1),
+                                   target="verify_cloud_capture_artifact", data=json.dumps(receipt))
+        self.assertEqual(out[:2], (4, ""))
+        self.assertIn("checkpoint changed", out[2])
+        current = self.run_cli("handover-read")["handover"]
+        self.assertEqual(current["sequence"], 2)
+        self.assertEqual(current["checkpoint"], self.checkpoint)
 
     def hook_manifest(self, receipt, source="codex", **changes):
         manifest = self.state.parent / "native-hook.json"

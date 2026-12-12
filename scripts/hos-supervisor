@@ -1772,7 +1772,7 @@ def publish_cloud_capture(args, row, pins, checkpoint, publication):
     return receipt
 
 
-def cmd_cloud_capture_propose(args):
+def verified_cloud_capture_proposal(args):
     if not 1 <= args.expect_sequence <= 2**63 - 1:
         raise Usage("cloud capture proposal requires the reviewed positive checkpoint sequence")
     raw = sys.stdin.buffer.read(HANDOVER_CHECKPOINT_BYTES + 1)
@@ -1826,9 +1826,27 @@ def cmd_cloud_capture_propose(args):
     encoded = json.dumps(validate_checkpoint(approved), separators=(",", ":"), sort_keys=True)
     if len(encoded.encode()) + 1 > HANDOVER_CHECKPOINT_BYTES:
         raise Conflict("cloud capture proposal exceeds the checkpoint size limit")
+    return snapshot, approved, encoded
+
+
+def cmd_cloud_capture_propose(args):
+    snapshot, _, encoded = verified_cloud_capture_proposal(args)
     if prepare_cloud_capture(args, readonly=True) != snapshot:
         raise Conflict("cloud enrollment or publication changed during proposal verification")
     print(encoded)
+    return EXIT_OK
+
+
+def cmd_cloud_capture_attach(args):
+    snapshot, updated, encoded = verified_cloud_capture_proposal(args)
+    row, pins, checkpoint, published = snapshot
+    with closing(connect(args.project)) as db, db:
+        if begin_cloud_write(db, args, checkpoint) != row or cloud_capture_publication(db, args) != published:
+            raise Conflict("cloud enrollment or publication changed during attachment verification")
+        verify_cloud_capture_artifact(args, row, pins, published[1])
+        result = store_handover(db, args, args.expect_sequence, updated, encoded)
+    print(json.dumps({**result, "enrollment": args.enrollment,
+                      "evidence_id": published[1]["receipt"]["evidence"]["id"]}))
     return EXIT_OK
 
 
@@ -2632,12 +2650,18 @@ def main(argv=None):
         s.add_argument("--approve", action="store_true", required=True, help="review this exact resume")
         if command == "cloud-session-resume-attest":
             s.add_argument("--nonce", required=True, help="32 lowercase hexadecimal characters identifying the launch")
-    s = sub.add_parser("cloud-capture-propose", help="print a checkpoint proposal from a published capture receipt on stdin")
-    s.add_argument("--holder", required=True)
-    s.add_argument("--generation", type=int, required=True)
-    s.add_argument("--source", choices=("codex", "claude"), required=True)
-    s.add_argument("--expect-sequence", type=int, required=True, help="reviewed approved checkpoint sequence")
-    s.add_argument("--artifact-root", required=True, help="approved evidence directory from capture publication")
+    for command, purpose in (
+        ("cloud-capture-propose", "print a checkpoint proposal from a published capture receipt on stdin"),
+        ("cloud-capture-attach", "apply one explicitly approved published capture receipt from stdin"),
+    ):
+        s = sub.add_parser(command, help=purpose)
+        s.add_argument("--holder", required=True)
+        s.add_argument("--generation", type=int, required=True)
+        s.add_argument("--source", choices=("codex", "claude"), required=True)
+        s.add_argument("--expect-sequence", type=int, required=True, help="reviewed approved checkpoint sequence")
+        s.add_argument("--artifact-root", required=True, help="approved evidence directory from capture publication")
+        if command == "cloud-capture-attach":
+            s.add_argument("--approve", action="store_true", required=True, help="approve this exact published receipt")
     for command, purpose in (
         ("handback-stage", "fence local delegation and stage the approved checkpoint for cloud handback"),
         ("handback-claim", "activate the approved cloud holder after verifying the staged authority"),
@@ -2687,7 +2711,7 @@ def main(argv=None):
                 "handover-read": cmd_handover_read, "handover-context": cmd_handover_read,
                 "cloud-session-enroll": cmd_cloud_enroll, "cloud-session-bind": cmd_cloud_bind,
                 "cloud-session-resume-check": cmd_cloud_resume_check, "cloud-session-resume-attest": cmd_cloud_resume_attest,
-                "cloud-capture-propose": cmd_cloud_capture_propose,
+                "cloud-capture-propose": cmd_cloud_capture_propose, "cloud-capture-attach": cmd_cloud_capture_attach,
                 "handback-stage": cmd_managed_handback, "handback-claim": cmd_managed_handback,
                 "handback-abort": cmd_managed_handback,
                 "action-approve": lambda args: action_authorization(args, reserve=False),

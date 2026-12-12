@@ -674,6 +674,23 @@ The worker acquires its own NPU and worktree leases and records its report
 through the native scoped client. The resumed supervisor can then read and
 acknowledge that report.
 
+The private Codex 0.177.3 and Claude Code 2.1.345 resumes each used a scripted
+loopback supervisor provider under `hos experiment --exclusive`. Each original
+session dispatched one approved native OpenCode 2.5.1 explorer from checkpoint 2
+and acknowledged its provenance-bound report under generation 3. Each trial
+forwarded one physical FastFlowLM light request and executed the returned shell
+tool call unchanged. The worker's final response was scripted.
+
+| Resumed client | FastFlowLM request | Attributed XDNA completions | In-request samples | Minimum available RAM |
+| --- | ---: | ---: | ---: | ---: |
+| Codex 0.177.3 | 3.695 s | 517 | 86 | 102.492 GiB |
+| Claude Code 2.1.345 | 3.736 s | 515 | 88 | 102.232 GiB |
+
+Both trials restored the NPU selector and released the managed service and
+leases. The Claude verification receipt has SHA-256
+`6d40da7ff51ef88dd8b5e0913bf2938847d1b54b56b54f36ba69042281ba9636`.
+Ordinary installed routing and authenticated cloud-model delegation remain open.
+
 The private native fixture runs Codex 0.177.1 or 0.177.3 with a trusted fixture hook and a
 scripted provider. A different existing thread reaches the provider and all
 three HOS tools refuse it. The approved thread keeps its original rollout,

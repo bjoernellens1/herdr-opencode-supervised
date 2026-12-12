@@ -436,6 +436,8 @@ def pi_shared_registration(name, token, *, parent=None, worktree=None):
     info = root.stat()
     if pin.get("checkout") != [info.st_dev, info.st_ino]:
         raise RuntimeError("The registered Pi worktree changed")
+    if "authority" in pin:
+        verify_managed_pi_registration(pin["authority"], root)
     return pin
 
 def pi_shared_owner():
@@ -1196,16 +1198,21 @@ def worker(args, track=None, *, task_text=None, managed=None):
     task = read_task(args.task) if task_text is None else task_text
     resume = getattr(args, "resume_session", None)
     harness = worker_harness(args)
-    if harness == "pi":
-        if managed is not None:
-            raise ValueError("Scoped MCP workers require OpenCode")
+    scoped_pi = managed is not None and managed.get("mode") == "shared-gpu-q4-pi"
+    if harness == "pi" and managed is None:
         pi_spec = prepare_pi_job(root, args.role, getattr(args, "pi_job_id", None) or uuid.uuid4().hex,
                                  pi_worker_options(args, root))
     with contextlib.ExitStack() as locks:
         checkout_fds = worktree_lock(locks, root)
         if managed is not None:
             verify_managed_worker(managed, root)
-            warm_managed_gpu()
+            if scoped_pi:
+                await_managed_pi_dispatch(managed)
+                verify_managed_worker(managed, root, applied=True)
+                pi_spec, resume = prepare_managed_pi(args, root, managed)
+                pi_shared_owner()
+            else:
+                warm_managed_gpu()
         backend, fds = worker_locks(locks, args.backend, args.role)
         shared = not fds
         if harness == "pi" and (backend != "gpu" or shared != pi_spec.shared):
@@ -1228,6 +1235,8 @@ def worker(args, track=None, *, task_text=None, managed=None):
                 token = uuid.uuid4().hex
                 checkout = root.stat()
                 pin = dict(token=token, owner=owner, worktree=str(root), checkout=[checkout.st_dev, checkout.st_ino])
+                if scoped_pi:
+                    pin["authority"] = managed_pi_authority(managed)
                 shared_identity = shared_attach(backend, args, MODELS["gpu"], pi_pin=pin)
                 locks.callback(shared_unregister, shared_identity, token=token)
                 pi_registration = (shared_identity, token)
@@ -1235,8 +1244,9 @@ def worker(args, track=None, *, task_text=None, managed=None):
                 shared_identity = shared_attach(backend, args, "worker" if backend == "gpu" else profile)
                 locks.callback(shared_unregister, shared_identity)
             if managed is not None:
-                verify_managed_gpu()
-                verify_managed_worker(managed, root)
+                if not scoped_pi:
+                    verify_managed_gpu()
+                verify_managed_worker(managed, root, applied=scoped_pi)
         else:
             guard_exclusive_start(backend)  # never unload the server shared workers are reusing
             stop(backend)  # each worker owns only its own accelerator; the other one keeps serving
@@ -1313,7 +1323,11 @@ def worker(args, track=None, *, task_text=None, managed=None):
                 except (ValueError, AttributeError):
                     continue
         print("worker_report (untrusted, verify against diff/tests):")
-        print("".join(snippets)[-4000:] or "No recognized text events; inspect the local log.")
+        text = "".join(snippets)[-4000:] or "No recognized text events; inspect the local log."
+        print(text)
+        if scoped_pi and rc == 0:
+            verify_managed_worker(managed, root, applied=True)
+            publish_managed_pi(managed, pi_spec, text)
         return rc
 
 def chat(args):
@@ -2070,6 +2084,10 @@ def agent(args):
         env = local_env()
         if local_supervisor:
             env["HOS_MCP_LOCAL_SUPERVISOR"] = "1"
+            if backend == "gpu":
+                env.pop("HOS_MCP_PI_PACKAGE", None)
+            elif package := launch_env.get("HOS_MCP_PI_PACKAGE"):
+                env["HOS_MCP_PI_PACKAGE"] = package
         elif managed_chat:
             settings = host_env()
             settings.pop("HOS_GH_READ_REPOS", None)
@@ -2733,7 +2751,7 @@ def managed_controller(request, command, *args):
     return managed_object(result.stdout)
 
 
-def verify_managed_worker(request, root):
+def verify_managed_worker(request, root, *, applied=False):
     worktree_identity = hashlib.sha256(os.fsencode(root)).hexdigest()
     common_dir = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve(strict=True)
     if (str(root) != request["cwd"] or str(common_dir) != request["git_common_dir"]
@@ -2745,51 +2763,174 @@ def verify_managed_worker(request, root):
         raise RuntimeError("native worker requires current managed ownership")
     event = managed_controller(request, "action-status", request["action_id"])
     payload = {key: request[key] for key in ("cwd", "git_common_dir", "expected_head", "name", "role", "task", "mode")}
+    scoped_pi = request["mode"] == "shared-gpu-q4-pi"
+    if scoped_pi:
+        payload["pi"] = request["pi"]
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     target = f"worktree:{request['core']}:{worktree_identity}"
     authority = {key: request[key] for key in ("project", "holder", "generation")}
     authority.update(id=request["action_id"], kind="spawn", target=target, payload_sha256=digest)
     address = os.environ.get("HC_TERMINAL_ID", "")
     if (not re.fullmatch(r"t[0-9a-z]+", address) or any(event.get(key) != value for key, value in authority.items())
-            or event.get("state") not in ("reserved", "applied")
+            or event.get("state") not in (("applied",) if applied else ("reserved", "applied"))
             or (event["state"] == "applied" and event.get("reference") != f"{request['core']}:{address}")):
         raise RuntimeError("native worker has no matching reserved action")
-    activation = managed_controller(request, "activation-status", "--attempt", request["activation_id"])
-    expected = {"id": request["activation_id"], "project": request["project"], "local_holder": request["holder"],
-                "state": "active", "terminal": request["parent"],
-                "backend": "gpu", "profile": "q8"}
-    launch_generation = activation.get("generation")
-    if (type(launch_generation) is not int or not 1 <= launch_generation <= request["generation"]
-            or any(activation.get(key) != value for key, value in expected.items())):
-        raise RuntimeError("native worker's local supervisor activation changed")
     core = managed_object(hc("server", "status", "--json").stdout).get("core")
     if not isinstance(core, dict) or core.get("id") != request["core"]:
         raise RuntimeError("native worker's Herdr core changed")
-    if launch_generation != request["generation"]:
-        parent = managed_object(hc("get", request["parent"], "--json").stdout)
-        argv, labels, cwd = parent.get("argv"), parent.get("labels"), parent.get("cwd")
-        if (parent.get("address") != request["parent"] or parent.get("state") != "live"
-                or parent.get("name") != activation.get("launch_name") or parent.get("keep") is not False
-                or not isinstance(cwd, str) or not isinstance(labels, dict)
-                or labels.get("hos-activation") != request["activation_id"] or not isinstance(argv, list)
-                or not argv or not all(isinstance(item, str) for item in argv)):
-            raise RuntimeError("native worker's rebound supervisor identity changed")
-        proof = {"id": request["activation_id"], "holder": request["holder"], "launch_generation": launch_generation,
-                 "generation": request["generation"], "terminal": request["parent"], "core": request["core"],
-                 "cwd": cwd, "argv_sha256": hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode()).hexdigest()}
-        observed = managed_controller(request, "activation-rebind", "--proof", json.dumps(proof), "--check-only")
-        if (observed.get("project") != request["project"]
-                or any(observed.get(key) != proof[key] for key in ("id", "holder", "generation", "terminal", "core"))):
-            raise RuntimeError("native worker requires an audited local supervisor rebind")
+    if request["activation_id"]:
+        activation = managed_controller(request, "activation-status", "--attempt", request["activation_id"])
+        expected = {"id": request["activation_id"], "project": request["project"], "local_holder": request["holder"],
+                    "state": "active", "terminal": request["parent"], "backend": "npu" if scoped_pi else "gpu"}
+        if not scoped_pi:
+            expected["profile"] = "q8"
+        launch_generation = activation.get("generation")
+        if (type(launch_generation) is not int or not 1 <= launch_generation <= request["generation"]
+                or any(activation.get(key) != value for key, value in expected.items())):
+            raise RuntimeError("native worker's local supervisor activation changed")
+        if launch_generation != request["generation"] or scoped_pi:
+            verify_managed_parent(request, activation, launch_generation)
     terminal = managed_object(hc("get", address, "--json").stdout)
     labels = terminal.get("labels")
     expected_labels = {"hos-project": request["project"], "hos-action": request["action_id"],
                        "hos-worktree": worktree_identity}
     if (terminal.get("address") != address or terminal.get("state") != "live" or terminal.get("pid") != os.getpid()
             or terminal.get("cwd") != str(root) or terminal.get("name") != request["name"]
-            or terminal.get("parent") != request["parent"] or not isinstance(labels, dict)
+            or terminal.get("parent") != (request["parent"] or None) or not isinstance(labels, dict)
             or any(labels.get(key) != value for key, value in expected_labels.items())):
         raise RuntimeError("native worker terminal does not match the reserved dispatch")
+
+
+def verify_managed_parent(request, activation, launch_generation):
+    parent = managed_object(hc("get", request["parent"], "--json").stdout)
+    argv, labels, cwd = parent.get("argv"), parent.get("labels"), parent.get("cwd")
+    if (parent.get("address") != request["parent"] or parent.get("state") != "live"
+            or parent.get("name") != activation.get("launch_name") or parent.get("keep") is not False
+            or not isinstance(cwd, str) or not isinstance(labels, dict)
+            or labels.get("hos-activation") != request["activation_id"] or not isinstance(argv, list)
+            or not argv or not all(isinstance(item, str) for item in argv)):
+        raise RuntimeError("native worker's supervisor identity changed")
+    if launch_generation == request["generation"]:
+        return
+    proof = {"id": request["activation_id"], "holder": request["holder"], "launch_generation": launch_generation,
+             "generation": request["generation"], "terminal": request["parent"], "core": request["core"],
+             "cwd": cwd, "argv_sha256": hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode()).hexdigest()}
+    observed = managed_controller(request, "activation-rebind", "--proof", json.dumps(proof), "--check-only")
+    if (observed.get("project") != request["project"]
+            or any(observed.get(key) != proof[key] for key in ("id", "holder", "generation", "terminal", "core"))):
+        raise RuntimeError("native worker requires an audited local supervisor rebind")
+
+
+def await_managed_pi_dispatch(request):
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        action = managed_controller(request, "action-status", request["action_id"])
+        if action.get("state") == "applied":
+            return
+        if action.get("state") != "reserved":
+            break
+        time.sleep(0.1)
+    raise RuntimeError("Scoped Pi requires an applied native dispatch receipt before inference")
+
+
+def managed_pi_action_id(project, action_id):
+    return hashlib.sha256(json.dumps(["hos-scoped-pi", project, action_id], separators=(",", ":")).encode()).hexdigest()[:32]
+
+
+def managed_pi_authority(request):
+    state = Path(os.environ.get("HOS_SUPERVISOR_STATE_DIR") or HOME / ".local/state/hos/supervisor")
+    database = (state / "supervisor.db").resolve(strict=True)
+    info = pi_driver().private(database, False, mode=0o600)
+    return {**{key: request[key] for key in ("project", "holder", "generation", "action_id", "core")},
+            "terminal": os.environ["HC_TERMINAL_ID"], "database": str(database), "inode": [info.st_dev, info.st_ino]}
+
+
+def verify_managed_pi_registration(authority, root):
+    if (not isinstance(authority, dict) or set(authority) != {"project", "holder", "generation", "action_id",
+            "core", "terminal", "database", "inode"} or not isinstance(authority["database"], str)):
+        raise RuntimeError("The scoped Pi supervisor authority is malformed")
+    path = Path(authority["database"])
+    info = path.lstat()
+    if (not path.is_absolute() or path != path.resolve(strict=True) or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or [info.st_dev, info.st_ino] != authority["inode"]):
+        raise RuntimeError("The scoped Pi supervisor ledger changed")
+    core = authority["core"]
+    target = f"worktree:{core}:{hashlib.sha256(os.fsencode(root)).hexdigest()}"
+    reference = f"{core}:{authority['terminal']}"
+    current = (authority["holder"], authority["generation"], authority["project"], authority["action_id"],
+               target, reference)
+    try:
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+            row = db.execute(
+                "SELECT 1 FROM owner o JOIN supervisor_actions a "
+                "ON a.project=o.project AND a.holder=o.holder AND a.generation=o.generation "
+                "WHERE o.holder=? AND o.generation=? AND o.project=? AND o.state='active' "
+                "AND a.id=? AND a.target=? AND a.reference=? AND a.kind='spawn' AND a.state='applied'", current,
+            ).fetchone()
+    except sqlite3.Error as exc:
+        raise RuntimeError("Cannot verify current scoped Pi authority") from exc
+    current_info = path.lstat()
+    if row is None or [current_info.st_dev, current_info.st_ino] != authority["inode"]:
+        raise RuntimeError("The scoped Pi owner or native dispatch is no longer current")
+
+
+def managed_pi_evidence(driver, spec):
+    session = driver.read_session_id(spec)
+    if session is None:
+        raise RuntimeError("Scoped Pi has no attested native session")
+    transcript = driver.native_session(spec.state_dir / "sessions", session)
+    return session, list(driver.transcript_prefix(transcript))
+
+
+def prepare_managed_pi(args, root, request):
+    project = request["project"]
+    action_id = request["action_id"]
+    job = managed_pi_action_id(project, action_id)
+    pi = request["pi"]
+    source, resume = pi["resume_action_id"], pi["session_id"]
+    options = pi_worker_options(args, root)
+    if source is None:
+        return prepare_pi_job(root, args.role, job, options), None
+    driver = pi_driver()
+    prior = managed_controller(request, "pi-custody", source)
+    target = f"worktree:{request['core']}:{hashlib.sha256(os.fsencode(root)).hexdigest()}"
+    if (prior.get("project") != project or prior.get("action_id") != source or prior.get("session") != resume
+            or prior.get("target") != target or prior.get("report_id") != managed_pi_action_id(project, source)
+            or type(prior.get("generation")) is not int or not 1 <= prior["generation"] <= request["generation"]):
+        raise RuntimeError("Scoped Pi continuation does not match the approved source action and native session")
+    spec = prepare_pi_job(root, args.role, prior["job"], options)
+    if managed_pi_evidence(driver, spec) != (resume, prior["evidence"]):
+        raise RuntimeError("Scoped Pi source session changed since the approved completion")
+    return spec, resume
+
+
+def publish_managed_pi(request, spec, text):
+    driver = pi_driver()
+    project, action_id = request["project"], request["action_id"]
+    session, evidence = managed_pi_evidence(driver, spec)
+    reference = f"{request['core']}:{os.environ['HC_TERMINAL_ID']}"
+    report_id = managed_pi_action_id(project, action_id)
+    header = f"Pi action {action_id}, native session {session}.\n"
+    body = header + text.encode()[:4000 - len(header.encode())].decode(errors="ignore")
+    native = {"session": session, "evidence": evidence, "job": spec.state_dir.name}
+    encoded = json.dumps(native, sort_keys=True, separators=(",", ":"))
+    command = ("report", "--worker", request["name"], "--text=" + body, "--id", report_id,
+               "--spawn", action_id, "--reference", reference, "--holder", request["holder"],
+               "--generation", str(request["generation"]), "--pi-custody", encoded)
+    try:
+        managed_controller(request, *command)
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError):
+        # A committed report can outlive a lost controller reply or a subsequent generation change.
+        with contextlib.suppress(OSError, RuntimeError, ValueError, sp.SubprocessError):
+            managed_controller(request, *command)
+    stored = managed_controller(request, "pi-custody", action_id)
+    expected = dict(native, project=project, action_id=action_id, report_id=report_id, reference=reference,
+                    target=f"worktree:{request['core']}:{hashlib.sha256(os.fsencode(spec.worktree)).hexdigest()}",
+                    worker=request["name"], generation=request["generation"],
+                    report_sha256=hashlib.sha256(body.encode()).hexdigest())
+    if any(stored.get(key) != value for key, value in expected.items()):
+        raise RuntimeError("Scoped Pi action report and native custody do not match")
 
 
 def managed_gpu_status():
@@ -2853,23 +2994,43 @@ def managed_worker(raw):
     request = managed_object(raw)
     keys = {"cwd", "git_common_dir", "expected_head", "name", "role", "task", "mode", "project",
             "holder", "generation", "core", "action_id", "parent", "activation_id"}
-    if (request.keys() != keys or type(request["generation"]) is not int or request["generation"] < 1
+    scoped_pi = request.get("mode") == "shared-gpu-q4-pi"
+    if (request.keys() != (keys | {"pi"} if scoped_pi else keys)
+            or type(request["generation"]) is not int or request["generation"] < 1
             or not all(isinstance(request[key], str) for key in keys - {"generation"})
-            or request["mode"] != "shared-gpu-q8" or request["role"] not in {"implementer", "tester", "reviewer"}
+            or (not scoped_pi and (request["mode"] != "shared-gpu-q8"
+                                  or request["role"] not in {"implementer", "tester", "reviewer"}))
+            or request["role"] not in ROLES
             or not NAME_RE.fullmatch(request["name"]) or not request["task"].strip() or "\0" in request["task"]
             or len(request["task"].encode()) > 24000 or request["project"] == "default"
             or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", request["expected_head"])
             or not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", request[key])
                        for key in ("project", "holder", "action_id"))
-            or not all(re.fullmatch(r"[a-f0-9]{32}", request[key]) for key in ("core", "activation_id"))
-            or not re.fullmatch(r"t[0-9a-z]+", request["parent"])):
+            or not re.fullmatch(r"[a-f0-9]{32}", request["core"])
+            or (not (scoped_pi and request["activation_id"] == request["parent"] == "")
+                and (not re.fullmatch(r"[a-f0-9]{32}", request["activation_id"])
+                     or not re.fullmatch(r"t[0-9a-z]+", request["parent"])))):
         raise ValueError("invalid managed GPU worker request")
     for key in list(os.environ):
         if key.startswith("GIT_"):
             os.environ.pop(key)
     os.environ["HOS_SHARE"] = "gpu"
     args = argparse.Namespace(worktree=request["cwd"], role=request["role"], backend="gpu",
-                              timeout=1800, opencode=None, name=request["name"])
+                              timeout=1800, opencode=None, harness="opencode", name=request["name"])
+    if scoped_pi:
+        pi = request["pi"]
+        if (not isinstance(pi, dict) or set(pi) != {"package", "writable_files", "resume_action_id", "session_id"}
+                or not isinstance(pi["package"], str) or not Path(pi["package"]).is_absolute()
+                or not isinstance(pi["writable_files"], list) or len(pi["writable_files"]) > 16
+                or not all(isinstance(file, str) and 0 < len(file.encode()) <= 1024 and "\0" not in file
+                           for file in pi["writable_files"])
+                or ((pi["resume_action_id"] is not None or pi["session_id"] is not None)
+                    and (not isinstance(pi["resume_action_id"], str)
+                         or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", pi["resume_action_id"])
+                         or pi["resume_action_id"] == request["action_id"] or not pi_driver().native_uuid(pi["session_id"])))):
+            raise ValueError("invalid scoped Pi settings")
+        args.harness, args.share = "pi", True
+        args.pi_package, args.pi_writable_file = pi["package"], pi["writable_files"]
     return worker(args, task_text=request["task"], managed=request)
 
 

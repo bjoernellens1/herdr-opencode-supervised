@@ -25,6 +25,9 @@ import uuid
 
 HOS = "/candidate/lib/hos"
 GATEWAY = "/candidate/lib/hos-gateway"
+SUPERVISOR = "/candidate/lib/hos-supervisor"
+REAL_SUPERVISOR = "/fixture/hos-supervisor"
+MCP = "/candidate/lib/hos-mcp"
 HC = "/fixture/hc"
 SELF = "/fixture/private_hos_pi_launcher.py"
 MODEL = "hos-qwen4"
@@ -40,8 +43,8 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
-def run(*argv, cwd=None, check=True):
-    result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=12)
+def run(*argv, cwd=None, check=True, env=None, data=None):
+    result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=12, env=env, input=data)
     if check and result.returncode:
         raise RuntimeError(f"{Path(argv[0]).name} {argv[1:3]} failed: {result.stderr.strip()[-1000:]}")
     return result
@@ -86,7 +89,7 @@ class GufoFixture(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             sid = self.headers["X-Session-Id"]
             require(self.path == "/v1/chat/completions" and body.get("model") == MODEL and body.get("stream") is True
-                    and body.get("reasoning_effort") == "none" and self.headers.get("Authorization") is None,
+                    and body.get("reasoning_effort") == fixture.effort and self.headers.get("Authorization") is None,
                     "Unexpected provider route, role, or credential")
             require(all(fixture.held(name) for name in fixture.lease_names), "Native request lacked its HOS leases")
             if fixture.shared:
@@ -99,6 +102,8 @@ class GufoFixture(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
             if len(users) == 1:
+                if fixture.capture_authority:
+                    fixture.scoped_authority = fixture.capture_authority()
                 fixture.requests.append(("seed", sid))
                 self.emit("Saved.", "stop")
             else:
@@ -152,6 +157,8 @@ class GpuUnitFixture(socketserver.StreamRequestHandler):
 class HostFixture:
     def __init__(self, path, shared=False):
         self.shared = shared
+        self.effort = "none"
+        self.capture_authority = None
         self.gpu = None
         self.unit_process = self.container_process = None
         self.invocation = self.container_id = ""
@@ -296,7 +303,139 @@ def check_stale_owner(hos, host, checkout):
         hos.shared_unregister(name, token=token)
 
 
-def probe(outside_netns, shared, operator_default):
+def scoped_trial(hos, host, repo, checkout):
+    project, cloud, local = "native-pi-fixture", "codex:pi-fixture", "local-supervisor"
+    host.effort = "medium"
+    host.capture_authority = lambda: hos.shared_registry()[0]["pi"]["authority"]
+    core = json.loads(run(HC, "server", "status", "--json").stdout)["core"]["id"]
+    head = run("git", "-C", checkout, "rev-parse", "HEAD").stdout.strip()
+    common = run("git", "-C", checkout, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+    target = f"worktree:{core}:{hashlib.sha256(os.fsencode(checkout)).hexdigest()}"
+    env = dict(os.environ, HOS_SUPERVISOR_POLICY="auto-failover", HOS_MCP_PROJECT_ROOT=str(repo),
+               HOS_MCP_DELEGATION_WORKTREE=str(checkout), HOS_MCP_PI_PACKAGE="/package", HOS_SUPERVISOR_PROJECT=project)
+    cloud_env = dict(env, HOS_SUPERVISOR_ID=cloud, HOS_SUPERVISOR_GEN="1")
+
+    def controller(*args, check=True):
+        result = run(sys.executable, "-B", SUPERVISOR, "--project", project, *args, check=check, env=env)
+        return json.loads(result.stdout) if check else result
+
+    def arguments(action, name, task, **options):
+        return dict(action_id=action, name=name, role="documenter", task=task, expected_head=head,
+                    harness="pi", **options)
+
+    def authorize(args, authority, *, legacy=False):
+        payload = {key: args[key] for key in ("expected_head", "name", "role", "task")}
+        payload.update(cwd=str(checkout), git_common_dir=common)
+        if not legacy:
+            payload.update(mode="shared-gpu-q4-pi", pi={"package": "/package",
+                           "writable_files": args.get("writable_files", []),
+                           "resume_action_id": args.get("resume_action_id"), "session_id": args.get("session_id")})
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return controller("action-approve", args["action_id"], "--holder", authority["HOS_SUPERVISOR_ID"],
+                          "--generation", authority["HOS_SUPERVISOR_GEN"], "--kind", "spawn", "--target", target,
+                          "--payload-sha256", digest)
+
+    def spawn(args, authority, *, expect_error=False):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "hos_spawn", "arguments": args}}
+        reply = json.loads(run(MCP, env=authority, data=json.dumps(request) + "\n").stdout)["result"]
+        require(bool(reply.get("isError")) == expect_error, f"Unexpected managed spawn response: {reply}")
+        return reply["content"][0]["text"] if expect_error else json.loads(reply["content"][0]["text"])
+
+    def finished(action, *, succeeds=True):
+        address = action["reference"].split(":")[1]
+
+        def terminal():
+            native = json.loads(run(HC, "get", address, "--json").stdout)
+            return native if native["state"] == "finished" else None
+
+        row = wait_for(terminal, "Scoped Pi native terminal did not finish")
+        if (row["exit_code"] == 0) != succeeds:
+            screen = run(HC, "read", address, check=False)
+            raise RuntimeError(f"Unexpected managed Pi exit: {row['exit_code']} {screen.stdout[-1500:]}")
+        return row
+
+    controller("init", "--holder", cloud)
+    legacy = arguments("legacy-open-code-approval", "old-worker", SEED)
+    authorize(legacy, cloud_env, legacy=True)
+    require("another owner generation, target or payload" in spawn(legacy, cloud_env, expect_error=True)
+            and not host.requests, "A legacy approval authorized Pi without a candidate review")
+    seed = arguments("pi-seed", "scope-pi-seed", SEED)
+    authorize(seed, cloud_env)
+    first = spawn(seed, cloud_env)
+    require(first["state"] == "applied", "Initial Pi dispatch was not committed")
+    finished(first)
+    require(spawn(seed, cloud_env) == first, "A replay changed the initial dispatch")
+    first_report, = controller("inbox")
+    receipt = controller("pi-custody", seed["action_id"])
+    fault = Path.home() / ".lost-pi-report-reply.json"
+    replies = [json.loads(line) for line in fault.read_text().splitlines()]
+    require(replies == [{"id": first_report["id"], "duplicate": False}, {"id": first_report["id"], "duplicate": True}],
+            "The committed report reply was not lost and retried idempotently")
+    sid = receipt["session"]
+    session_dir = hos.ASSIGNMENTS / ".pi" / receipt["job"] / "sessions"
+    transcript, = session_dir.iterdir()
+    original = transcript.read_bytes()
+    require(first_report["generation"] == 1 and sid in first_report["body"]
+            and receipt["reference"] == first["reference"], "First durable report did not bind the exact native session")
+
+    signal = controller("signal", "--source", "codex", "--kind", "quota_exhausted")
+    lane = json.dumps({"npu": {"state": "ready", "profile": "light", "qualified": True}})
+    attempt = controller("activation-reserve", "--source", "codex", "--cloud-holder", cloud, "--generation", "1",
+                         "--local-holder", local, "--lanes", lane, "--signal-id", str(signal["id"]))["attempt"]
+    parent = json.loads(run(HC, "run", "--json", "--bg", "--name", attempt["launch_name"], "--cwd", repo,
+                           "--no-parent", "--label", "hos-activation=" + attempt["id"], "--", "/usr/bin/sleep", "90").stdout)
+    proof = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+    proof.update(outcome="ready", terminal=parent["address"])
+    active = controller("activation-finalize", "--receipt", json.dumps(proof))
+    require(active["state"] == "active" and active["backend"] == "npu" and active["generation"] == 2,
+            "The isolated NPU supervisor activation did not advance ownership")
+    local_env = dict(env, HOS_SUPERVISOR_ID=local, HOS_SUPERVISOR_GEN="2", HOS_MCP_LOCAL_SUPERVISOR="1",
+                     HOS_SUPERVISOR_ACTIVATION_ID=attempt["id"], HC_TERMINAL_ID=parent["address"])
+
+    follow = arguments("pi-continuation", "scope-pi-cont", UPDATE, resume_action_id=seed["action_id"], session_id=sid)
+    authorize(follow, local_env)
+    require("FENCED" in spawn(follow, cloud_env, expect_error=True), "Old cloud generation retained Pi dispatch authority")
+    require(controller("report", "--worker", seed["name"], "--text", "unexpected", "--id", "stale-report",
+                       "--spawn", seed["action_id"], "--reference", first["reference"], "--holder", cloud,
+                       "--generation", "1", check=False).returncode != 0, "A stale generation published a report")
+    host.continue_reply.set()
+    resumed = spawn(follow, local_env)
+    row = finished(resumed)
+    require(row["parent"] == parent["address"] and spawn(follow, local_env) == resumed,
+            "The NPU supervisor's approved dispatch did not retain the exact native parent and replay receipt")
+    reports = controller("inbox")
+    second = controller("pi-custody", follow["action_id"])
+    require(len(reports) == 2 and reports[-1]["generation"] == 2 and ANSWER in reports[-1]["body"]
+            and second["session"] == sid and second["job"] == receipt["job"] and list(session_dir.iterdir()) == [transcript]
+            and transcript.read_bytes().startswith(original) and transcript.stat().st_size > len(original),
+            "Scoped continuation changed the private native session or lost the durable report")
+
+    stale = arguments("pi-superseded", "scope-pi-stale", UPDATE, resume_action_id=seed["action_id"], session_id=sid)
+    authorize(stale, local_env)
+    finished(spawn(stale, local_env), succeeds=False)
+    token = "7" * 32
+    info = checkout.stat()
+    registration = hos.shared_attach("gpu", SimpleNamespace(name="fixture-stale-generation"), MODEL, pi_pin={
+        "owner": hos.pi_shared_owner(), "token": token, "worktree": str(checkout),
+        "checkout": [info.st_dev, info.st_ino], "authority": host.scoped_authority,
+    })
+    try:
+        status, response = gateway_call(hos.PI_SHARED_CHAT, method="POST",
+                                        headers=registration_headers(hos, registration, token))
+        require(status == 503 and b"registration is absent or stale" in response,
+                "The old generation's formerly live authority reached Gufo after activation")
+    finally:
+        hos.shared_unregister(registration, token=token)
+    require(controller("inbox") == reports and host.requests == [("seed", sid), ("continuation", sid)]
+            and not hos.shared_registry() and not run("git", "status", "--porcelain", cwd=checkout).stdout,
+            "A superseded action reached Gufo, left a lease or published a report")
+    return {"scoped_pi": True, "cloud_to_npu_supervisor": True, "legacy_and_stale_approval_refused": True,
+            "durable_reports": 2, "same_native_session": True, "provider_requests": 2,
+            "stale_gateway_generation_fenced": True, "lost_committed_reply_recovered": True}
+
+
+def probe(outside_netns, shared, operator_default, scoped):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
@@ -351,6 +490,11 @@ def probe(outside_netns, shared, operator_default):
                 status, _ = gateway_call(hos.PI_SHARED_CHAT, method="POST")
                 require(status == 400 and not host.requests, "Missing authority was sent to the warm GPU provider")
             run(HC, "server", "start", "--json")
+            if scoped:
+                try:
+                    return scoped_trial(hos, host, repo, checkout)
+                finally:
+                    run(HC, "server", "stop", "--json")
             try:
                 runtime = (("explorer", "--effort", "off") if operator_default
                            else ("light-editor", "--harness", "pi", "--pi-package", "/package"))
@@ -426,6 +570,25 @@ def probe(outside_netns, shared, operator_default):
 
 
 def main():
+    if sys.argv[0] == SUPERVISOR:
+        args = sys.argv[1:]
+        command = [REAL_SUPERVISOR, *args]
+        if args[2:3] == ["report"] and "--pi-custody" in args and args[args.index("--spawn") + 1] == "pi-seed":
+            result = subprocess.run(command, capture_output=True, timeout=10)
+            if result.returncode == 0:
+                marker = Path.home() / ".lost-pi-report-reply.json"
+                try:
+                    with marker.open("xb") as stream:
+                        stream.write(result.stdout)
+                except FileExistsError:
+                    with marker.open("ab") as stream:
+                        stream.write(result.stdout)
+                else:
+                    return 79  # SQLite committed, but the worker never receives the reply.
+            sys.stdout.buffer.write(result.stdout)
+            sys.stderr.buffer.write(result.stderr)
+            return result.returncode
+        os.execv(REAL_SUPERVISOR, command)
     if sys.argv[1:2] == ["--unit-shim"]:
         return unit_shim(sys.argv[2:])
     if sys.argv[1:2] == ["--podman-shim"]:
@@ -437,10 +600,11 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--shared", action="store_true", help="exercise the real candidate shared gateway handler")
     modes.add_argument("--operator-default", action="store_true", help="exercise implicit Pi selection and policy rollback")
+    modes.add_argument("--scoped", action="store_true", help="exercise supervisor-approved shared Pi delegation")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
-        print(json.dumps(probe(args.outside_netns, args.shared, args.operator_default), indent=2))
+        print(json.dumps(probe(args.outside_netns, args.shared or args.scoped, args.operator_default, args.scoped), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -449,10 +613,14 @@ def main():
     self = Path(__file__).resolve()
     repo = self.parents[2]
     files = {SELF: self, HC: args.hc.resolve(strict=True), HOS: repo / "scripts/hos", GATEWAY: repo / "scripts/hos-gateway",
+             SUPERVISOR: repo / "scripts/hos-supervisor", MCP: repo / "scripts/hos-mcp",
              "/candidate/lib/hos_pi_worker.py": repo / "scripts/hos_pi_worker.py",
              "/candidate/lib/hos-numbered-read.mjs": repo / "pi-extensions/hos-numbered-read.mjs",
              "/candidate/lib/context/managed-chat-opencode.json": repo / "config/opencode.json",
              "/package": args.pi_prefix.resolve(strict=True)}
+    if args.scoped:
+        files[REAL_SUPERVISOR] = files[SUPERVISOR]
+        files[SUPERVISOR] = self
     command = [bwrap, "--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session",
                "--clearenv", "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local", "--symlink", "usr/bin", "/bin",
                "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
@@ -462,6 +630,8 @@ def main():
     command += ["--", "/usr/bin/python3", "-B", SELF, "--outside-netns", os.readlink("/proc/self/ns/net")]
     if args.shared:
         command.append("--shared")
+    if args.scoped:
+        command.append("--scoped")
     if args.operator_default:
         command.append("--operator-default")
     return subprocess.run(command, check=False, timeout=90).returncode

@@ -144,3 +144,50 @@ the GPU, agent and worktree leases, preserve the native Pi session and
 original transcript, reject the old turn token and release the leases.
 It also verifies the worktree remains clean. Physical inference is
 covered separately by the scoped text and vision qualifications.
+
+## Supervisor-approved Pi delegation
+
+```bash
+python3 -B tests/fixtures/private_hos_pi_launcher.py --scoped \
+  --pi-prefix /absolute/path/to/pi-installation --hc /absolute/path/to/hc
+```
+
+The scoped fixture uses the real SQLite supervisor, Herdr core, Pi 1.10.0,
+and HOS gateway against a scripted CPU provider. The controller approves a
+cloud worker, then advances ownership to a private terminal standing in
+for an NPU supervisor. One separately approved continuation keeps the
+same native Pi session and appends to the original transcript. The fixture
+checks durable reports for both generations, replay without a duplicate
+dispatch, and rejection of an old approval, a stale owner, and a
+superseded continuation source. It also drops the first reply immediately
+after a real SQLite commit, then verifies an idempotent report retry and
+resumes the committed native session. It exercises no accelerator.
+
+To expose the opt-in scoped candidate, the operator supplies a canonical
+absolute `HOS_MCP_PI_PACKAGE` for the managed cloud MCP process or the
+local NPU supervisor environment. The Pi candidate reuses an already-owned
+Q4/MTP 128K single-slot text gateway lane. A local GPU supervisor continues
+to use its existing OpenCode Q8 worker path.
+
+Use the existing scoped `hos_spawn` with `harness: "pi"`. The operator
+approves the existing linked worktree, Git common directory, full HEAD,
+worker name, role and task, plus `mode: "shared-gpu-q4-pi"` and the
+following `pi` object in the canonical sorted JSON payload digest.
+
+```json
+{
+  "package": "/absolute/path/to/pi-installation",
+  "writable_files": [],
+  "resume_action_id": null,
+  "session_id": null
+}
+```
+
+Writable files are optional and must be existing paths relative to the
+approved checkout. For a continuation, approve a fresh spawn action and
+terminal name and replace both nulls with the previous completed action
+and exact native session UUID from its report. Use the same checkout,
+role, package, and file scope. The current action remains subject to
+normal approval, generation fencing and gateway admission. The controller
+commits the report and its native transcript evidence in one transaction
+and verifies that pair before a continuation can use it.

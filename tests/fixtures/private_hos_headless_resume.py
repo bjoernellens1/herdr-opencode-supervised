@@ -200,6 +200,7 @@ def probe(args):
         run("git", "init", "-q")
         run("git", "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid",
             "commit", "-q", "--allow-empty", "-m", "Disposable headless assignment")
+        revision = run("git", "rev-parse", "HEAD").strip()
         run("git", "worktree", "add", "--detach", str(checkout))
         native("server", "start", "--json")
         stack.callback(native, "server", "stop", "--json", check=False)
@@ -276,6 +277,7 @@ def probe(args):
         events = [json.loads(line) for line in Path(done["log"]).read_text().splitlines() if line.startswith("{")]
         answers = [event for event in events if event["type"] == "text" and event["part"].get("text") == ANSWER]
         fail_unless(done["session"] == sid == session and done["steers"] == 1 and len(users) == 2
+                    and done.get("transcript_revision") == stopped.get("transcript_revision") == revision
                     and all(done[key] == stopped[key] for key in ("name", "worktree", "created", "log"))
                     and all(text.endswith(marker) for text, marker in zip(users, (FIRST, FOLLOWUP)))
                     and provider.primary == [("initial", sid), ("continuation", sid)]
@@ -299,7 +301,7 @@ def probe(args):
                         "replacement gateway did not record one successful receipt for the original session")
             recovery["replacement_gateway_receipts"] = len(receipts)
         return {"verified": True, "parent_loss": True, **recovery, "persisted_session_reused": True,
-                "same_assignment_and_worktree": True,
+                "same_assignment_and_worktree": True, "transcript_revision_preserved": True,
                 "native_user_turns": len(users), "primary_requests": len(provider.primary), "exact_followup_receipts": len(answers),
                 "private_worktree_and_shared_registration_released": True,
                 "provider": "scripted CPU", "scope": "explicit operator CLI, independent of managed handback"}

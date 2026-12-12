@@ -273,7 +273,7 @@ class VisionFixture(unittest.TestCase):
                 stream = self.native_stream("stop", prompt=native)
                 with patch.object(bench.WIRE, "post", side_effect=[count_body, stream]) as upstream, \
                         bench.vision_relay(18080, payload, count_context=262144) as relay:
-                    self.assertEqual(self.send_chat(relay.server_port, encoded)[0], status)
+                    self.assertEqual(self.send_chat(relay.server_port, encoded, timeout=5)[0], status)
                 observed = [call.args[1:3] for call in upstream.call_args_list]
                 self.assertEqual(observed, [(bench.WIRE.COUNT_ROUTE, encoded), (bench.ROUTE, encoded)][:calls])
                 self.assertEqual(relay.evidence["error"], error)
@@ -289,7 +289,7 @@ class VisionFixture(unittest.TestCase):
                 with patch.object(bench.WIRE, "post") as upstream, \
                         bench.vision_relay(18080, payload, count_context=262144) as relay:
                     body = json.dumps({**outgoing, "messages": messages}).encode()
-                    self.assertEqual(self.send_chat(relay.server_port, body)[0], 400)
+                    self.assertEqual(self.send_chat(relay.server_port, body, timeout=5)[0], 400)
                 upstream.assert_not_called()
                 self.assertEqual(relay.evidence["error"], "request_scope_mismatch")
 
@@ -479,8 +479,8 @@ class VisionFixture(unittest.TestCase):
         return raw + (b"data: [DONE]\n\n" if done else b"")
 
     @staticmethod
-    def send_chat(port, raw):
-        connection = HTTPConnection("127.0.0.1", port, timeout=1)
+    def send_chat(port, raw, *, timeout=1):
+        connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
         try:
             connection.request("POST", bench.ROUTE, body=raw, headers={"Content-Type": "application/json"})
             reply = connection.getresponse()

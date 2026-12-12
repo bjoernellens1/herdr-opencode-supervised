@@ -463,7 +463,7 @@ def probe(outside_netns):
 
 
 def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_refusal=False, pi_dispatch=False,
-                          npu_dispatch=False):
+                          npu_dispatch=False, npu_dispatch_type=None):
     require_private_runtime(outside_netns)
     native_dispatch = pi_dispatch or npu_dispatch
     operator = operator or pi_refusal or native_dispatch
@@ -479,6 +479,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
     if npu_dispatch:
         from private_claude_npu_dispatch import OPEN_CODE, NpuDispatch, private_npu_env
         env.update(private_npu_env())
+        npu_dispatch_type = npu_dispatch_type or NpuDispatch
 
     def run(*argv, data=None, expected=0, command_env=env):
         result = subprocess.run(argv, text=True, capture_output=True, input=data, timeout=45 if native_dispatch else 18,
@@ -516,7 +517,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         git("worktree", "add", "--detach", str(pi_worker), revision)
         worker_flags = ("--pi-action", pi_action, "--pi-worktree", str(pi_worker), "--pi-package", str(pi_package))
     if npu_dispatch:
-        npu_action, npu_worker = "fixture-approved-npu", Path("/scratch/npu-worker")
+        npu_action, npu_worker = "fixture-approved-npu", Path("/scratch/worker")
         git("worktree", "add", "--detach", str(npu_worker), revision)
         worker_flags = ("--npu-action", npu_action, "--npu-worktree", str(npu_worker), "--npu-opencode", str(OPEN_CODE))
     session = str(uuid.uuid4())
@@ -666,8 +667,9 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
             if pi_dispatch:
                 provider.worker_trial.approval = approved_pi
         if npu_dispatch:
-            provider.worker_trial = stack.enter_context(NpuDispatch(run, supervisor, git, project, npu_worker, npu_action,
-                                                                    cloud, revision, saved["sequence"]).serve())
+            trial = npu_dispatch_type(run, supervisor, git, project, npu_worker, npu_action, cloud, revision,
+                                      saved["sequence"])
+            provider.worker_trial = stack.enter_context(trial.serve())
             provider.worker_spawn = provider.worker_trial.spawn
 
         provider.phase = "resume"

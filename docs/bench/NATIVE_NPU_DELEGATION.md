@@ -49,7 +49,7 @@ The OpenCode shell invokes `hos report` in the worker sandbox. A dedicated socke
   --hc "$HOME/.local/bin/hc" --opencode "$HOME/.npm-global/bin/opencode"
 ```
 
-The CPU test uses a credential-free scripted loopback gateway. It exercises the real OpenCode shell twice, checks the same durable receipt both times, and refuses a same-user process from outside the worker. A generation change during an admitted request leaves the response in flight, but the retired worker's next report is refused and its next generation request never reaches the provider. The default inbox and checkout stay clean, and the private runtime is removed. Physical qualification of this worker-authored route remains outstanding.
+The CPU test uses a credential-free scripted loopback gateway. It exercises the real OpenCode shell twice, checks the same durable receipt both times, and refuses a same-user process from outside the worker. A generation change during an admitted request leaves the response in flight, but the retired worker's next report is refused and its next generation request never reaches the provider. The default inbox and checkout stay clean, and the private runtime is removed.
 
 ### One-request physical trial
 
@@ -74,3 +74,16 @@ hos experiment --exclusive -- /usr/bin/python3 -B tests/fixtures/private_hos_phy
 ```
 
 A failed tool trial writes a private diagnostic receipt after managed teardown. It distinguishes a provider HTTP refusal that names tool fields, transport or SSE failure, a streamed tool response that fails command matching, and an OpenCode receipt failure after a matched response. XDNA completions are recorded only where sampled counters can be matched within the request interval. An interval too short for matching yields an unavailable count.
+
+On 2026-12-12, the physical run used release `e220060` and one FastFlowLM
+`light` request. The model streamed the exact approved shell tool call, and
+native OpenCode executed that response unchanged. The sandboxed `hos report`
+returned one durable receipt tied to the applied spawn. The request took
+3.716 s, with 517 XDNA completions attributed across 88 samples contained
+in the request interval. Available memory stayed above 102.20 GiB. Teardown
+restored the NPU selector and released the managed service and leases.
+The final acknowledgement was scripted. The native supervisor was a private
+stand-in and the test used a private gateway and ledger.
+
+The verification receipt SHA-256 is
+`9332b12be7d3ecc7220d975bbf743f302933fc37cc2f380ffb50c44d3c29dfec`.

@@ -413,6 +413,102 @@ if event == "initial progress":
         with self.assertRaises(ValueError):
             hos.steer(argparse.Namespace(name="w1", text="  "))
 
+
+class PiHeadless(Base):
+    native_session = "6b080d16-b791-4a2d-a0ca-1414ee9a95df"
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, {"HOS_SHARE": "off"}))
+        self.package = self.root / "package"
+        metadata = self.package / "node_modules/@earendil-works/pi-coding-agent/package.json"
+        metadata.parent.mkdir(parents=True)
+        metadata.write_text('{"name":"@earendil-works/pi-coding-agent","version":"1.10.0"}')
+        (self.worktree / "editable.txt").write_text("old\n")
+        (self.worktree / "linked.txt").symlink_to(self.worktree / "editable.txt")
+        self.driver = self.enterContext(patch.object(hos, "pi_driver")).return_value
+        self.driver.PiWorkerSpec.side_effect = argparse.Namespace
+        self.driver.read_session_id.return_value = self.native_session
+
+    def args(self, **changes):
+        args = dict(name="pi1", role="light-editor", backend="gpu", worktree=str(self.worktree),
+                    task=str(self.task), timeout=60, harness="pi", pi_package=str(self.package),
+                    pi_writable_file=[], opencode=None, npu_profile=None, share=False)
+        return argparse.Namespace(**(args | changes))
+
+    def test_assignment_uses_normal_leases_and_preserves_exact_native_identity(self):
+        self.out(hos.assign, self.args(pi_writable_file=["editable.txt"]))
+        initial = hos.load_record("pi1")
+        calls = []
+
+        def pi_run(argv, **kwargs):
+            self.assertEqual(hos.lease_status("gpu"), "held")
+            self.assertEqual(hos.lease_status("agent-gpu"), "held")
+            self.assertEqual(hos.lease_status("npu"), "free")
+            self.assertEqual(hos.lease_status("wt-" + hos.hashlib.sha1(os.fsencode(self.worktree)).hexdigest()[:16]), "held")
+            self.assertEqual(len(kwargs["fds"]), 3)
+            self.assertEqual(tuple(int(argv[i + 1]) for i, flag in enumerate(argv) if flag == "--lease-fd"),
+                             tuple(kwargs["fds"]))
+            self.assertTrue(argv[2].endswith("/hos_pi_worker.py"))
+            calls.append((argv, kwargs["stdin"].read()))
+            kwargs["stdout"].write('{"type":"text","sessionID":"forged","part":{"text":"Pi answer"}}\n')
+            return 0
+
+        def hold():
+            self.assertEqual(hos.lease_hold(argparse.Namespace(name="pi1")), 0)
+
+        with patch.object(hos, "require_local_gpu_model"), patch.object(hos, "stop"), patch.object(hos, "ready"), \
+             patch.object(hos, "run_child", side_effect=pi_run), patch.object(hos, "require_opencode_v2") as opencode:
+            first_report = self.out(hold)
+            finished = hos.load_record("pi1")
+            self.assertEqual((finished["harness"], finished["session"], finished["state"]),
+                             ("pi", self.native_session, "done"))
+            self.out(hos.steer, argparse.Namespace(name="pi1", text="continue exactly once"))
+            self.out(hold)
+            opencode.assert_not_called()
+        first, second = [call[0] for call in calls]
+        self.assertIn("Pi answer", first_report)
+        self.assertNotIn("--session-id", first)
+        self.assertEqual(second[second.index("--session-id") + 1], self.native_session)
+        self.assertIn("continue exactly once", calls[1][1])
+        self.assertNotIn("continue exactly once", second)
+        self.assertEqual(first[first.index("--state-dir") + 1], second[second.index("--state-dir") + 1])
+        self.assertEqual(hos.load_record("pi1")["pi_job_id"], initial["pi_job_id"])
+        self.assertEqual(hos.lease_status("gpu"), "free")
+        self.assertEqual(hos.lease_status("agent-gpu"), "free")
+
+    def test_refuses_missing_or_changed_native_session_before_stopping_worker(self):
+        self.out(hos.assign, self.args())
+        rec = hos.load_record("pi1")
+        Path(rec["log"]).write_text('{"sessionID":"forged"}\n')
+        cases = ((None, None), (self.native_session, "different"))
+        for observed, pinned in cases:
+            with self.subTest(observed=observed, pinned=pinned):
+                previous = hos.update_record("pi1", state="running", session=pinned)
+                self.driver.read_session_id.return_value = observed
+                with patch.object(hos, "stop_holder") as stop, self.assertRaises(RuntimeError):
+                    hos.steer(argparse.Namespace(name="pi1", text="continue"))
+                stop.assert_not_called()
+                self.assertEqual(hos.load_record("pi1"), previous)
+        previous = hos.update_record("pi1", harness="opencode")
+        with patch.object(hos, "stop_holder") as stop, self.assertRaises(ValueError):
+            hos.steer(argparse.Namespace(name="pi1", text="continue"))
+        stop.assert_not_called()
+        self.assertEqual(hos.load_record("pi1"), previous)
+
+    def test_rejects_unsupported_options_before_creating_an_assignment(self):
+        incompatible = ({"backend": "auto"}, {"backend": "npu"}, {"share": True}, {"opencode": "opencode"},
+                        {"pi_package": "relative"}, {"harness": "opencode"}, {"pi_writable_file": ["linked.txt"]},
+                        {"role": "explorer", "pi_writable_file": ["editable.txt"]})
+        for changes in incompatible:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                hos.assign(self.args(**changes))
+        with patch.object(hos, "host_env", return_value={"HOS_GPU_QUANTIZATION": "q8"}), self.assertRaises(ValueError):
+            hos.assign(self.args())
+        self.assertFalse(hos.record_path("pi1").exists())
+        self.assertEqual(self.hc_calls, [])
+
+
 class Cli(unittest.TestCase):
     def test_sighup_runs_the_same_cleanup_as_sigterm(self):
         import signal

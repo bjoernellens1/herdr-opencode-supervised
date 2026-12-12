@@ -127,10 +127,14 @@ def probe(args):
                 time.sleep(0.05)
             raise RuntimeError(f"private terminal {address} did not print {marker!r}; screen was {result!r}")
 
+        def stop(env):
+            if Path(env["HC_SOCKET"]).is_socket():
+                native(env, "server", "stop")
+
         for env in (source_env, destination_env):
             native(env, "server", "start")
             fail_unless(Path(env["HC_SOCKET"]).is_socket(), "private Herdr core socket is missing")
-            stack.callback(native, env, "server", "stop")
+            stack.callback(stop, env)
 
         source_core = native(source_env, "server", "status")["core"]["id"]
         destination_core = native(destination_env, "server", "status")["core"]["id"]
@@ -193,12 +197,13 @@ def probe(args):
         fail_unless(denied.returncode != 0 and "may only reach the terminals here that started its own" in denied.stderr,
                     "the destination could reach the source without a native parent grant")
 
-        if args.delegation or partition or args.peer_restart or args.stop_reconnect:
+        if args.delegation or partition or args.peer_restart or args.stop_reconnect or args.source_restart:
             from private_hc_delegation import delegation
             return delegation(root, source_env, destination_env, source_core, destination_core, left, right,
                               run, native, collision, screen, await_screen, partition=partition,
                               peer_restart=args.peer_restart, stop_reconnect=args.stop_reconnect,
-                              installed_runtime=args.installed_hos, partial_edits=args.partial_edits)
+                              installed_runtime=args.installed_hos, partial_edits=args.partial_edits,
+                              source_restart=args.source_restart)
 
         native(source_env, "send", left, "HOS-START-CHILD")
         launched = await_screen(source_env, left, "CHILD ADDRESS ")
@@ -243,6 +248,7 @@ def main():
     fault.add_argument("--partition", action="store_true", help="disconnect the private pipe during approved delegation")
     fault.add_argument("--partial-edits", action="store_true", help="preserve one approved partial edit across a private cut")
     fault.add_argument("--peer-restart", action="store_true", help="replace the destination core behind the private pipe")
+    fault.add_argument("--source-restart", action="store_true", help="reconcile a pending Stop after replacing the source core")
     fault.add_argument("--stop-reconnect", action="store_true", help="reconcile a scoped native Stop across private pipe loss")
     parser.add_argument("--installed-hos", type=Path, help="directory containing the installed HOS scripts to verify")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
@@ -278,6 +284,8 @@ def main():
             argv.append("--partial-edits")
         if args.peer_restart:
             argv.append("--peer-restart")
+        if args.source_restart:
+            argv.append("--source-restart")
         if args.stop_reconnect:
             argv.append("--stop-reconnect")
         if args.installed_hos is not None:

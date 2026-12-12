@@ -585,9 +585,111 @@ def stop_across_reconnect(root, source_env, destination_env, native, controller,
         stop.unlink(missing_ok=True)
 
 
+def stop_across_source_restart(root, source_env, destination_env, native, collision, screen,
+                               controller, pin, applied, remote, spec):
+    """Replace the source process while the original ledger still holds one unresolved Stop."""
+    core, terminal = applied["reference"].split(":")
+    via = shlex.join([sys.executable, str(root / "peer-via.py")])
+    source_socket = Path(source_env["HC_SOCKET"])
+    destination_session = destination_env["HC_SESSION"]
+    route = {"name": "peer", "id": core, "target": via, "via": True, "session": destination_session, "state": "connected"}
+
+    def has_pinned_route(env):
+        peers = native(env, "machine", "ls")["machines"]
+        return len(peers) == 1 and all(peers[0].get(key) == value for key, value in route.items())
+
+    source_before = native(source_env, "server", "status")
+    destination_before = native(destination_env, "server", "status")
+    fail_unless(source_before["core"]["id"] == spec["source_core"] and destination_before["core"]["id"] == core
+                and source_socket.is_socket() and has_pinned_route(source_env),
+                "the private source did not hold the approved native route")
+    ledger = Path(source_env["XDG_STATE_HOME"]) / "supervisor" / "supervisor.db"
+    ledger_info = ledger.stat()
+    reports = controller("inbox")
+    owned = controller("check", *pin)
+    action = "remote-stop-source-restart"
+    payload = {"spawn_action_id": ACTION, "reference": applied["reference"]}
+    approval = (action, *pin, "--kind", "cancel", "--target", f"terminal:{applied['reference']}",
+                "--payload-sha256", sha(canonical(payload)))
+    controller("action-approve", *approval)
+    reserved = controller("action-reserve", *approval)
+    pending = reserved["action"]
+    fail_unless(reserved["granted"] is True and pending["state"] == "reserved" and pending["reference"] is None,
+                "the source did not reserve the exact approved Stop")
+
+    def require_pending():
+        fail_unless(controller("action-status", action) == pending
+                    and controller("action-reserve", *approval) == {"granted": False, "action": pending}
+                    and controller("transfer", "--to", "codex:source-restart-successor", expect=4) is None
+                    and controller("inbox") == reports and controller("action-status", ACTION) == applied,
+                    "source replacement reopened the Stop or changed existing report or launch custody")
+
+    def tombstone():
+        worker = native(destination_env, "get", terminal)
+        return worker if worker["state"] == "finished" else None
+
+    native(source_env, "kill", f"{core}/{terminal}")
+    stopped = wait_for(tombstone, "destination did not keep the exact private Stop outcome")
+    fail_unless(stopped["address"] == terminal and stopped["reason"] == "killed"
+                and all(stopped[key] == remote[key] for key in ("pid", "cwd", "labels", "argv")),
+                "the original Stop did not preserve the approved destination identity")
+    require_pending()
+    fail_unless(native(source_env, "server", "stop")["stopped"] is True,
+                "the private source did not stop with the Stop unresolved")
+    wait_for(lambda: not source_socket.exists(), "the original source socket survived process shutdown")
+    require_pending()
+
+    hc = Path(source_env["HOME"]).parent / "bin/hc"
+    replacement = core_env(root / "replacement-source", str(hc.resolve(strict=True)))
+    replacement["HC_SESSION"] = source_env["HC_SESSION"]
+    restarted = native(replacement, "server", "start")
+    try:
+        replacement_id = restarted["core"]["id"]
+        fail_unless(re.fullmatch(r"[a-f0-9]{32}", replacement_id)
+                    and replacement_id not in (core, spec["source_core"]) and restarted["pid"] != source_before["pid"]
+                    and native(replacement, "machine", "ls")["machines"] == [] and not source_socket.exists(),
+                    "a new private source inherited the old route or core process")
+        lookalike = collision(replacement, "replacement-source")
+        fail_unless(lookalike == spec["parent"], "replacement source did not reuse the original parent address")
+        require_pending()
+        registered = native(replacement, "machine", "add", "--name", "peer", "--via", via,
+                            "--session", destination_session)
+        fail_unless(registered["id"] == core, "the replacement registered a different destination")
+        wait_for(lambda: has_pinned_route(replacement), "the replacement did not connect to the approved route", seconds=7)
+        observed = native(replacement, "get", f"{core}/{terminal}")
+        destination_after = native(destination_env, "server", "status")
+        fail_unless((destination_after["core"]["id"], destination_after["pid"]) == (core, destination_before["pid"])
+                    and tombstone() == stopped and observed["address"] == f"peer/{terminal}"
+                    and all(observed[key] == stopped[key] for key in ("pid", "cwd", "labels", "argv", "state", "reason"))
+                    and "HOS-RESULT-" not in screen(replacement, lookalike),
+                    "the replacement route did not recover the original independent Stop proof")
+        require_pending()
+        resolve = ("action-resolve", action, *pin, "--outcome", "applied", "--reference", applied["reference"])
+        settled = controller(*resolve)
+        replayed = controller(*resolve)
+        retry = controller("action-reserve", *approval)
+        events = sorted(row["event"] for row in controller("journal") if json.loads(row["detail"]).get("id") == action)
+        current_ledger = ledger.stat()
+        fail_unless(settled["state"] == "applied" and settled["reference"] == applied["reference"]
+                    and replayed == settled and retry == {"granted": False, "action": settled}
+                    and events == ["action_applied", "action_approved", "action_reserved"]
+                    and (current_ledger.st_dev, current_ledger.st_ino) == (ledger_info.st_dev, ledger_info.st_ino)
+                    and controller("check", *pin) == owned and controller("inbox") == reports
+                    and controller("action-status", ACTION) == applied,
+                    "reconciliation did not preserve one source ledger and exactly one committed Stop")
+        return {"source_core_replaced_while_stop_unresolved": True, "replacement_source_core": replacement_id,
+                "same_destination_stop_reconciled_without_redelivery": True,
+                "unresolved_stop_fenced_grant_and_transfer": True, "stop_native_deliveries": 1,
+                "original_source_ledger_and_report_preserved": True, "replacement_source_parent_address_isolated": True}
+    finally:
+        if Path(replacement["HC_SOCKET"]).is_socket():
+            native(replacement, "server", "stop")
+        wait_for(lambda: not Path(replacement["HC_SOCKET"]).exists(), "replacement source did not stop")
+
+
 def delegation(root, source_env, destination_env, source_core, destination_core, parent, destination_peer,
                run, native, collision, screen, await_screen, *, partition=False, peer_restart=False,
-               stop_reconnect=False, installed_runtime=None, partial_edits=False):
+               stop_reconnect=False, installed_runtime=None, partial_edits=False, source_restart=False):
     fail_unless(not partial_edits or partition and installed_runtime is None,
                 "partial edits require the isolated source partition fixture")
     scripts = SCRIPTS
@@ -795,6 +897,7 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                 {**expected, "destination": qualified}, "the source store did not preserve the worker report exactly once")
     controller("ack", report["id"], *pin)
 
+    fault_evidence = {}
     if peer_restart:
         fail_unless(type(sent.get("turn")) is int, "the native send lacks a turn receipt for reconciliation")
         fault_evidence = finish_across_peer_restart(root, authority_env, destination_env, native, screen,
@@ -806,7 +909,7 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
         verify_partial_checkout(spec, destination_env)
         fault_evidence = {"approved_partial_file": TASK_PATH, "approved_partial_sha256": expected["partial_sha256"],
                           "head_and_only_approved_file_preserved_at_ack": True}
-    else:
+    elif not source_restart:
         # The worker must refuse the next scoped input on its own destination-side HEAD check.
         git(destination_env, checkout, "checkout", "--quiet", "--detach", drifted)
         native(source_env, "send", qualified, "HOS-EXECUTE-PINNED")
@@ -833,7 +936,15 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                 "the acknowledgement and launch receipt did not survive source-store reopen")
     if not partial_edits:
         fail_unless(not git(destination_env, checkout, "status", "--porcelain"), "the worker modified the disposable checkout")
-    return {"hc": run(source_env, "-V"), "source_core": source_core, "destination_core": destination_core,
+    version = run(source_env, "-V")
+    if source_restart:
+        fault_evidence = stop_across_source_restart(
+            root, source_env, destination_env, native, collision, screen, controller, pin, applied, remote, spec)
+        fail_unless(not git(destination_env, checkout, "status", "--porcelain")
+                    and git(destination_env, checkout, "rev-parse", "--verify", "HEAD") == approved
+                    and evidence.read_bytes().splitlines() == [canonical(expected)],
+                    "source replacement changed the original revision, checkout or worker proof")
+    return {"hc": version, "source_core": source_core, "destination_core": destination_core,
             "project": PROJECT, "native_worker": qualified, "source_terminal_with_same_id": sentinel,
             "approved_revision": approved, "destination_effects": 1,
             "source_parent_replies": 1, "durable_source_report_id": report["id"], "report_ack_generation": int(pin[3]),

@@ -1,7 +1,7 @@
 """Quota-exhaustion detection (F3): the hos-supervisor signal log, the pure `quota_state`
 function, and the hos-quota-hook adapters. All state goes to a temp dir via
 HOS_SUPERVISOR_STATE_DIR; no real hc, no network, CPU-only."""
-import importlib.machinery, importlib.util, json, os, sqlite3, subprocess, sys, tempfile, textwrap, time, unittest
+import importlib.machinery, importlib.util, json, os, select, sqlite3, subprocess, sys, tempfile, textwrap, time, unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -699,7 +699,7 @@ class SignalLogCLI(QuotaBase):
         finally:
             db.close()
 
-    def private_codex_watch(self, scenario):
+    def private_codex_watch(self, scenario, *, write_failures=0, repair_store=False):
         private = Path(self.tmp.name)
         proxy = private / "codex"
         marker = private / "proxy-finished"
@@ -707,6 +707,7 @@ class SignalLogCLI(QuotaBase):
         proxy.write_text("#!" + sys.executable + "\n" + CODEX_PROXY_STUB + textwrap.dedent("""\
             import select
             import subprocess
+            import time
             from pathlib import Path
 
             def update(snapshot):
@@ -728,6 +729,13 @@ class SignalLogCLI(QuotaBase):
             assert read() == {"method": "initialized"}
             assert read() == {"id": 1, "method": "account/rateLimits/read"}
         """) + textwrap.dedent(f"""
+            def wait_for_write_failure(number):
+                marker = Path({str(private)!r}) / f"signal-failure-{{number}}"
+                deadline = time.monotonic() + 5
+                while not marker.exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(.02)
+
             def controller(*args):
                 result = subprocess.run([sys.executable, {str(SUP)!r}, *args],
                                         check=True, capture_output=True, text=True, timeout=3)
@@ -735,8 +743,35 @@ class SignalLogCLI(QuotaBase):
         """) + textwrap.dedent(scenario) + f"\nPath({str(marker)!r}).touch()\n")
         proxy.chmod(0o700)
         env = {**self.env, "PATH": f"{private}{os.pathsep}{os.defpath}"}
-        self.hook("codex", "", "--watch", env=env, expect=1,
-                  stderr="hos-quota-hook: codex watch app-server connection closed")
+        connection_closed = "hos-quota-hook: codex watch app-server connection closed\n"
+        if not write_failures:
+            self.hook("codex", "", "--watch", env=env, expect=1, stderr=connection_closed.strip())
+        else:
+            with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+                db.execute("""
+                    CREATE TRIGGER reject_native_recovery BEFORE INSERT ON journal
+                    WHEN NEW.event = 'signal' AND json_extract(NEW.detail, '$.kind') = 'quota_recovered'
+                    BEGIN SELECT RAISE(ABORT, 'Private write fault.'); END
+                """)
+            with subprocess.Popen([sys.executable, "-B", str(HOOK), "codex", "--watch"], env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as watcher:
+                try:
+                    for number in range(1, write_failures + 1):
+                        self.assertTrue(select.select([watcher.stderr], [], [], 5)[0],
+                                        "watcher did not report the failed recovery write")
+                        self.assertEqual(watcher.stderr.readline(), "hos-quota-hook: codex signal failed (exit 1)\n")
+                        self.assertEqual([row["kind"] for row in self.signal_rows()], ["quota_exhausted"])
+                        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+                            self.assertEqual(db.execute("SELECT COUNT(*) FROM quota_recoveries").fetchone()[0], 0)
+                            if repair_store:
+                                db.execute("DROP TRIGGER reject_native_recovery")
+                        (private / f"signal-failure-{number}").touch()
+                    self.assertEqual(watcher.communicate(timeout=6), ("", connection_closed))
+                    self.assertEqual(watcher.returncode, 1)
+                finally:
+                    if watcher.poll() is None:
+                        watcher.kill()
+                        watcher.wait(timeout=5)
         self.assertTrue(marker.exists(), "private proxy did not complete the expected protocol")
 
     def test_codex_watch_correlates_sparse_recovery_only_for_active_episode(self):
@@ -774,6 +809,45 @@ class SignalLogCLI(QuotaBase):
             update(sparse(90))
             quiet()  # at most two refresh reads for the same exhaustion
         """)
+        self.assertEqual([row["kind"] for row in self.signal_rows()], ["quota_exhausted"])
+
+    def test_codex_watch_rechecks_identical_window_after_a_failed_recovery_write(self):
+        self.env["HOS_SUPERVISOR_PROJECT"] = "codex-write-retry"
+        self.sup("init", "--holder", "codex:fixture")
+        self.private_codex_watch("""
+            result(1, snapshot(100, 60), allowed=False)
+            update(sparse(70))
+            assert read() == {"id": 2, "method": "account/rateLimits/read"}
+            update(sparse(70))  # This copy arrived before the failed write.
+            result(2, snapshot(10, 70))
+            wait_for_write_failure(1)
+            quiet()  # Wait for a fresh hint rather than retrying the pending copy.
+            update(sparse(70))
+            assert read() == {"id": 3, "method": "account/rateLimits/read"}
+            result(3, snapshot(10, 70))
+            update(sparse(70))
+            quiet()
+        """, write_failures=1, repair_store=True)
+        exhausted, recovered = self.signal_rows()
+        self.assertEqual((exhausted["kind"], recovered["kind"]), ("quota_exhausted", "quota_recovered"))
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db:
+            self.assertEqual(db.execute("SELECT signal_id, exhausted_id FROM quota_recoveries").fetchall(),
+                             [(recovered["id"], exhausted["id"])])
+
+    def test_codex_watch_failed_write_retries_still_spend_the_read_budget(self):
+        self.env["HOS_SUPERVISOR_PROJECT"] = "codex-write-budget"
+        self.sup("init", "--holder", "codex:fixture")
+        self.private_codex_watch("""
+            result(1, snapshot(100, 60), allowed=False)
+            for attempt, request in enumerate((2, 3), start=1):
+                update(sparse(70))
+                assert read() == {"id": request, "method": "account/rateLimits/read"}
+                result(request, snapshot(10, 70))
+                wait_for_write_failure(attempt)
+            update(sparse(70))
+            update(sparse(80))
+            quiet()
+        """, write_failures=2)
         self.assertEqual([row["kind"] for row in self.signal_rows()], ["quota_exhausted"])
 
     def test_codex_watch_refresh_requires_true_backend_permission(self):

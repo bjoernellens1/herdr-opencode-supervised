@@ -32,6 +32,7 @@ MAX_ROUTING_READY_NOTICES = 2
 ACCOUNT_POLL_SECONDS = 60.0
 QUOTA_READ_PARAMS = {"excludeResetCreditDetails": True, "supportsLunaReserve": False}
 UNMANAGED_WATCH_PIN = object()
+SIGNAL_WRITE_FAILED = object()
 EVENT_ID = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
 CLAUDE_ERRORS = {
     "rate_limit", "authentication_failed", "oauth_org_not_allowed", "account_on_hold",
@@ -88,7 +89,7 @@ def signal(source, kind, dedupe, detail, expected=None, pin=None, account_scope=
         args += ["--expect-holder", pin["holder"], "--expect-generation", str(pin["generation"])]
     if account_scope is not None:
         args += ["--account-scope", account_scope]
-    run_supervisor(source, "signal", *args)
+    return run_supervisor(source, "signal", *args)
 
 
 def exhaustion(source, pin=None):
@@ -249,7 +250,9 @@ def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scop
         if not codex_windows_match(windows, hinted):
             return
     if expected is not None and codex_windows_match(windows, previous):
-        signal("codex", "quota_recovered", f"ok|{expected}", {}, expected, pin=pin, account_scope=account_scope)
+        if signal("codex", "quota_recovered", f"ok|{expected}", {}, expected,
+                  pin=pin, account_scope=account_scope) is None:
+            return SIGNAL_WRITE_FAILED
 
 
 def json_object(raw):
@@ -695,6 +698,7 @@ def watch_codex_connection(process, pin=None):
     next_id = 2
     refresh = queued = last_hint = None
     attempted_episode, attempted_windows = None, []
+    refresh_reads = 0
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
         transport.connect(selector)
@@ -706,9 +710,11 @@ def watch_codex_connection(process, pin=None):
                 episode, _, windows = queued
                 if attempted_episode != episode:
                     attempted_episode, attempted_windows = episode, []
-                if (windows not in attempted_windows and len(attempted_windows) < MAX_REFRESH_READS
+                    refresh_reads = 0
+                if (windows not in attempted_windows and refresh_reads < MAX_REFRESH_READS
                         and exhaustion("codex", pin)[0] == episode):
                     attempted_windows.append(windows)
+                    refresh_reads += 1
                     pending, refresh = next_id, queued
                     next_id += 1
                     send({"id": pending, "method": "account/rateLimits/read"})
@@ -733,7 +739,13 @@ def watch_codex_connection(process, pin=None):
                         if failed:
                             diagnostic("codex", "watch", "quota refresh failed")
                         elif refresh is not None:
-                            handle_codex(event, refresh=refresh, pin=pin)
+                            outcome = handle_codex(event, refresh=refresh, pin=pin)
+                            if outcome is SIGNAL_WRITE_FAILED:
+                                # A new hint must trigger a new correlated read. Keep
+                                # this read charged to the current episode's budget.
+                                attempted_windows.remove(refresh[2])
+                                if queued == refresh:
+                                    queued = None
                         pending = refresh = None
                     elif failed:
                         diagnostic("codex", "watch", "app-server request failed")

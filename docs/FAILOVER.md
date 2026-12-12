@@ -660,6 +660,20 @@ python3 -B tests/fixtures/private_claude_handover.py --operator-pi-dispatch \
   --pi-prefix /absolute/path/to/pinned/pi/package
 ```
 
+For one separately approved native NPU explorer, add `--npu-action ID`,
+`--npu-worktree PATH`, and `--npu-opencode PATH` to the native resume command.
+The resume offers one worker route. Choose the NPU flags or the Pi flags.
+Use a registered linked checkout and the canonical native OpenCode binary
+outside both checkouts. The launcher binds its file identity and the
+worker checkout to the private attested launch.
+
+Approve the [native NPU payload](bench/NATIVE_NPU_DELEGATION.md) for the exact
+core and worktree before dispatch. The resumed client uses `role: "explorer"`
+and `native_report: true` along with the approved action ID and full HEAD.
+The worker acquires its own NPU and worktree leases and records its report
+through the native scoped client. The resumed supervisor can then read and
+acknowledge that report.
+
 The private native fixture runs Codex 0.177.1 or 0.177.3 with a trusted fixture hook and a
 scripted provider. A different existing thread reaches the provider and all
 three HOS tools refuse it. The approved thread keeps its original rollout,

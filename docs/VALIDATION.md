@@ -425,3 +425,34 @@ owned process and verified the original inode and manager state. Herdr
 candidate lookup was substituted in that check. End-to-end recovery with a
 live managed worker and authenticated cloud continuation remain open.
 [Scoped recovery](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/171)
+
+### Workstation runtime and panel validation, 2026-12-12
+
+The workstation activated `2cf23e234abcd737aa21b2c037ffbbc83b84345b`
+from a clean checkout after the installer's offline suite passed. All 41
+fixed package files matched the reviewed revision, including 30 runtime
+scripts. The host profile and isolated OpenCode configuration retained
+their checksums. The installed default reports Q4/MTP at 128K with one
+slot. Both gateway status routes reported idle and both accelerator
+services were unloaded. `hos doctor` passed. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48963667826)
+
+The sealed rollback at
+`~/.local/state/hos/repair-backups/20261212-113450-2233986` contains 59
+regular files and seven symlinks. The saved files, modes and link targets
+matched their manifest, whose SHA-256 is
+`a98e7dd7fcf89fe57785a62ada88e231dc856277281ce876ee1625f22734e075`.
+Use `scripts/hos-install rollback --backup <snapshot-directory>` to restore
+the previous runtime.
+
+The installed Q8 memory-admission code passed three simulated headroom
+checks for MTP at 512K with one slot and caches disabled. Text passed at
+94.00 GiB available. The BF16 projector profile refused 97.99 GiB and
+passed at 98.00 GiB. This checks the installed admission rule against
+controlled memory samples. [Projector reserve](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/178)
+
+Agenttrail, Usage, its two widgets, and Agent Chat passed the installed
+Herdr App 0.1.21 loader check. The checks reported warnings about async
+work stranded during reload. The Agenttrail loopback feed independently
+reported the current canonical plan with `stale: false`. The installed
+mod directory and the layout containing Map and Usage had no Blueprint
+entry. The Usage check covered loader and layout configuration.

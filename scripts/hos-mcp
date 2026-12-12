@@ -879,7 +879,7 @@ def verify_resume_handover(receipt):
         raise RuntimeError(f"FENCED: {receipt['provider'].title()} resume ownership or approved checkpoint check failed")
     branch_bound = require_verified_handover(json_object(result.stdout), receipt["project"], receipt["holder"],
                                              receipt["generation"], receipt["revision"], branch)
-    if branch_bound and (require_resume_attestation() != receipt or git_head_branch(worktree) != branch):
+    if require_resume_attestation() != receipt or (branch_bound and git_head_branch(worktree) != branch):
         raise RuntimeError("FENCED: the resumed checkout changed during handover verification")
     return result.stdout.strip()
 

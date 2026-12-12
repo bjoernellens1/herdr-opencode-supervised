@@ -26,9 +26,15 @@ TASK = f"Return only {MARKER}. Use no tools and make no edits."
 PROMPT = "Inspect the private HOS tools for the operator-approved Pi assignment."
 NO_OPTION = "Default Codex resume does not offer Pi delegation."
 WRONG_THREAD = "The wrong Codex thread could not dispatch Pi."
-COMPLETE = "Codex received the exact approved Pi spawn receipt."
+COMPLETE = "Codex acknowledged the durable report from the exact approved Pi session."
 WRONG_ACTION = "FENCED: resumed Pi request does not match the approved launch"
 FENCED_THREAD = "FENCED: Codex resume lacks a valid attestation for this launch"
+TURNS = {
+    "default": (),
+    "wrong-thread": ("hos_spawn",),
+    "approved": ("hos_spawn", "hos_spawn", "hos_spawn", "hos_inbox", "hos_ack", "hos_ack", "hos_inbox"),
+}
+CODEX_REQUESTS = 2 + sum(len(turns) + 1 for turns in TURNS.values())
 
 
 def encoded(value):
@@ -88,12 +94,21 @@ class DelegationResponses(ResumeResponses):
             (previous,) = [row["output"] for row in payload["input"] if row.get("type") == "function_call_output"
                            and row.get("call_id") == f"call_{mode}_{step - 1}"]
             trial.check_result(previous, mode, step)
-        turns = {"default": (), "wrong-thread": (ACTION,), "approved": (WRONG, ACTION)}[mode]
+        turns = TURNS[mode]
         require(step <= len(turns), f"unexpected extra private Codex turn: {mode}")
         if step < len(turns):
+            tool = turns[step]
+            if tool == "hos_spawn":
+                arguments = dict(trial.spawn, action_id=WRONG if mode == "approved" and step == 0 else ACTION)
+            elif tool == "hos_ack":
+                arguments = {"id": trial.inbox_report_id}
+            else:
+                if step == 3:
+                    trial.pending_report = wait_for(trial.worker_report, "Pi did not deliver a durable report")
+                arguments = {"unacked": True}
             item = {"type": "function_call", "id": f"fc_{mode}_{step}", "call_id": f"call_{mode}_{step}",
-                    "namespace": namespace["name"], "name": "hos_spawn", "status": "completed",
-                    "arguments": json.dumps(dict(trial.spawn, action_id=turns[step]))}
+                    "namespace": namespace["name"], "name": tool, "status": "completed",
+                    "arguments": json.dumps(arguments)}
         else:
             answer = {"default": NO_OPTION, "wrong-thread": WRONG_THREAD, "approved": COMPLETE}[mode]
             item = {"type": "message", "id": f"msg_{mode}", "role": "assistant", "status": "completed",
@@ -140,6 +155,11 @@ class PiResume(Trial):
     def action(self):
         return self.controller("action-status", ACTION)
 
+    def worker_report(self):
+        reports = [item for item in self.controller("inbox") if item["id"] != REPORT]
+        require(len(reports) <= 1, "more than one native Pi report was committed")
+        return reports[0] if reports else None
+
     def check_result(self, previous, mode, step):
         outputs = [previous] if isinstance(previous, str) else [item["text"] for item in previous if "text" in item]
         if mode == "wrong-thread" or step == 1:
@@ -148,10 +168,32 @@ class PiResume(Trial):
                     and not self.hos.shared_registry() and not self.native("ls", "--all", "--json")["terminals"],
                     f"{mode} refusal touched worker state, or did not return the exact fence: {outputs}")
             return
-        (result,) = [json.loads(value) for value in outputs if value.lstrip().startswith("{")]
-        action = self.action()
-        require(result == action and action["state"] == "applied" and action["payload_sha256"] == self.digest
-                and re.fullmatch(rf"{self.core}:t[0-9a-z]+", action["reference"]), "wrong native spawn result")
+        (result,) = [json.loads(value) for value in outputs if value.lstrip().startswith(("{", "["))]
+        tool = TURNS[mode][step - 1]
+        if tool == "hos_spawn":
+            action = self.action()
+            require(result == action and action["state"] == "applied" and action["payload_sha256"] == self.digest
+                    and re.fullmatch(rf"{self.core}:t[0-9a-z]+", action["reference"]), "wrong native spawn result")
+            terminals = self.native("ls", "--all", "--json")["terminals"]
+            require(len(terminals) == 1, "spawn re-delivery created a second native terminal")
+        elif step == 4:
+            original, worker = result
+            require(original["id"] == REPORT and worker == self.pending_report and worker["acked_by"] is None
+                    and worker["generation"] == 3 and worker["body"].splitlines()[-1].strip() == MARKER,
+                    "resumed inbox did not return the exact pending Pi report")
+            self.inbox_report_id = worker["id"]
+        elif tool == "hos_ack":
+            expected = "acked" if step == 5 else "already_acked"
+            require(result == {"id": self.inbox_report_id, expected: True}, "wrong native acknowledgment receipt")
+            observed = self.worker_report()
+            require(observed["acked_by"] == CLOUD and observed["acked_generation"] == 3,
+                    "the approved resume holder did not own the durable acknowledgment")
+            if step == 5:
+                self.acknowledged_report = observed
+            else:
+                require(observed == self.acknowledged_report, "acknowledgment replay changed the durable report")
+        else:
+            require([item["id"] for item in result] == [REPORT], "acknowledgment affected another pending report")
 
     def pi_reply(self, handler, body, sid):
         action = self.action()
@@ -197,7 +239,8 @@ class PiResume(Trial):
         result = subprocess.run(args, cwd=self.repo, env={**self.env, "TMPDIR": str(self.launch_temp)},
                                 text=True, capture_output=True, timeout=25)
         require(result.returncode == 0, f"private operator resume failed: {server.error or result.stderr[-1800:]}")
-        self.verify_finish(server, original, result.stdout, COMPLETE if pi else NO_OPTION, 3 if pi else 1)
+        mode = "approved" if pi else "default"
+        self.verify_finish(server, original, result.stdout, COMPLETE if pi else NO_OPTION, len(TURNS[mode]) + 1)
         require(server.operator_observed is not None, "official launcher did not produce native attestation")
         directory, _, nonce = server.operator_observed
         require(not directory.exists() and not list(self.launch_temp.iterdir()), "private operator artifacts survived resume")
@@ -239,8 +282,10 @@ class PiResume(Trial):
 
         wait_for(finished, "approved native Pi child did not finish", timeout=12)
         custody = self.controller("pi-custody", ACTION)
-        reports = self.controller("inbox")
-        (report,) = [item for item in reports if item["id"] != REPORT]
+        report = self.worker_report()
+        acknowledgments = [json.loads(row["detail"]) for row in self.controller("journal") if row["event"] == "ack"]
+        require(acknowledgments == [{"id": report["id"], "by": CLOUD, "generation": 3}],
+                "private native resume did not journal exactly one report acknowledgment")
         ((_, sid),) = self.host.requests
         directory = self.hos.ASSIGNMENTS / ".pi" / custody["job"] / "sessions"
         (transcript,) = directory.iterdir()
@@ -248,12 +293,15 @@ class PiResume(Trial):
         require(custody["session"] == sid == json.loads(data.splitlines()[0])["id"]
                 and custody["evidence"] == [len(data), info.st_dev, info.st_ino, sha(data)]
                 and custody["report_sha256"] == sha(report["body"].encode()) and custody["report_id"] == report["id"]
-                and custody["reference"] == action["reference"] and report["generation"] == 3
+                and custody["reference"] == action["reference"] and report == self.acknowledged_report
                 and report["body"].splitlines()[-1].strip() == MARKER and MARKER.encode() in data
                 and not self.hos.shared_registry() and not self.host.held(self.host.lease_names[-1])
                 and not self.git("-C", self.worker, "status", "--porcelain"), "Pi custody or exact lease cleanup failed")
-        return {"verified": True, "codex": self.version, "provider": "scripted CPU", "codex_requests": 8,
+        return {"verified": True, "codex": self.version, "provider": "scripted CPU",
+                "codex_requests": CODEX_REQUESTS,
                 "pi_requests": 1, "spawn_reference": action["reference"], "pi_session": sid, "report": report["id"],
+                "report_acknowledged_by": report["acked_by"], "report_acknowledged_generation": report["acked_generation"],
+                "spawn_replay_kept_one_terminal": True, "ack_replay_preserved_report": True,
                 "unconfigured_spawn_hidden": True, "wrong_native_thread_refused": True, "wrong_action_refused": True}
 
     def exercise(self, server):
@@ -272,7 +320,8 @@ class PiResume(Trial):
         require(self.action() == self.approval and not self.host.requests, "default launch started Pi")
         wrong = self.wrong_native_thread(server, other, approved)
         selected = self.operator_resume(server, original, approved, pi=True)
-        require(len({default, wrong, selected}) == 3 and server.posts == server.requests == 8 and not self.host.errors,
+        require(len({default, wrong, selected}) == 3 and server.posts == server.requests == CODEX_REQUESTS
+                and not self.host.errors,
                 "private launch counts or isolation changed")
         return self.result()
 

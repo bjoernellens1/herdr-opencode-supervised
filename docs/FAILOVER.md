@@ -633,8 +633,11 @@ Pi path. Client approvals still apply.
 
 The private native Codex replay exercises this path with
 `tests/fixtures/private_codex_attested_resume.py --operator-pi` and the
-pinned `--codex`, `--hc`, and `--pi-prefix` paths. It verifies one native
-Pi spawn and its durable session report. The default launcher omits the
+pinned `--codex`, `--hc`, and `--pi-prefix` paths. The resumed client
+receives the original spawn receipt on retry, reads the exact durable Pi
+report through MCP, and acknowledges it under the claimed generation.
+Replaying the acknowledgment preserves one journal entry and the unrelated
+pending report. The default launcher omits the
 spawn tool, and the wrong thread and wrong action are fenced. The Claude
 replay with `--operator-pi-refusal` and `--claude` verifies that the opted-in
 client rejects a mismatched action without using the intended approval.

@@ -16,14 +16,20 @@ import os
 import re
 import select
 import socket
+import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
 import threading
 import time
+import uuid
 
 HERE = Path(__file__).resolve().parent
 OBSERVER_PREFIX = "/observer"
+# Keep these in the namespace older gateways reject before touching a model.
+PI_SHARED_OWNER = OBSERVER_PREFIX + "/pi-shared/owner"
+PI_SHARED_CHAT = OBSERVER_PREFIX + "/pi-shared/v1/chat/completions"
+PI_SHARED_HEADERS = ("X-HOS-Shared-Worker", "X-HOS-Shared-Registration")
 GPU_AGENT_MAX_REQUEST_BYTES = 8 << 20  # Gufo 0.41.0 --max-request-bytes default
 GATEWAY_PORTS = {"gpu": 18090, "npu": 18091}  # model servers stay on hos.PORTS (18080 / 18081)
 OPENCODE_SESSION_HEADERS = ("x-opencode-session", "x-opencode-session-id", "x-session-affinity", "x-session-id")
@@ -50,6 +56,7 @@ class Lane:
         self.profile = None        # NPU profile currently loaded
         self.active = 0
         self.passthrough_active = 0  # in-flight requests proxied to another owner's server (shared mode)
+        self.pi_epoch = None       # An individual gateway-owned GPU lease, separate from a Gufo invocation.
         self.last = clock()
         self.observer_profile = None  # disabled unless explicitly enabled by the operator
 
@@ -129,6 +136,55 @@ class Lane:
             self.active += 1
             return False
 
+    def require_pi_owner(self):
+        if self.hos.preempt_requested(self.backend):
+            raise Unavailable("accelerator reserved for an experiment")
+        if self.backend != "gpu" or not self.held or self.pi_epoch is None or self.hos.lease_status("gpu") != "held":
+            raise Unavailable("shared Pi requires an already-owned gateway GPU lane")
+
+    def pi_owner(self):
+        with self.mutex:
+            return self.pi_owner_locked()
+
+    def pi_owner_locked(self):
+        self.require_pi_owner()
+        try:
+            native = self.hos.pi_shared_gpu_profile()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            raise Unavailable("shared Pi cannot attest the active Gufo profile") from exc
+        return {"lease": self.pi_epoch, "gufo": native}
+
+    def pi_registration(self, registration):
+        try:
+            return self.hos.pi_shared_registration(*registration)
+        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            raise Unavailable("shared Pi registration is absent or stale") from exc
+
+    def begin_pi(self, registration, model_id):
+        with self.mutex:
+            self.require_pi_owner()
+            if model_id != self.hos.MODELS["gpu"]:
+                raise Unavailable("shared Pi model does not match the owned lane")
+            pin = self.pi_registration(registration)
+            owner = self.pi_owner_locked()
+            if pin["owner"] != owner:
+                raise Unavailable("shared Pi GPU owner changed")
+            self.require_pi_owner()
+            self.active += 1
+            return owner
+
+    def verify_pi_connection(self, registration, owner):
+        # Verify again after TCP connect. The request will only go over that socket.
+        with self.mutex:
+            self.require_pi_owner()
+            try:
+                native = list(self.hos.overlap_systemd_invocation("gpu"))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                raise Unavailable("shared Pi GPU invocation disappeared") from exc
+            if owner != {"lease": self.pi_epoch, "gufo": native} or self.pi_registration(registration)["owner"] != owner:
+                raise Unavailable("shared Pi GPU owner changed before request forwarding")
+            self.require_pi_owner()
+
     def _recover_owned_gpu(self):
         """Start a replacement only for a fresh request after the old lane has drained."""
         hos = self.hos
@@ -171,6 +227,8 @@ class Lane:
             stack.close()
             raise Unavailable(f"model start failed: {exc}", retry=60) from exc
         self.stack, self.profile = stack, profile
+        if self.backend == "gpu":
+            self.pi_epoch = uuid.uuid4().hex
 
     def _start_model(self, profile):
         hos = self.hos
@@ -203,6 +261,7 @@ class Lane:
                 self.hos.stop(self.backend)
             finally:
                 stack, self.stack, self.profile = self.stack, None, None
+                self.pi_epoch = None
                 if stack:
                     stack.close()
             return True
@@ -603,6 +662,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         lane = self.lane
+        if self.path == PI_SHARED_OWNER:
+            try:
+                return self.reply(200, lane.pi_owner())
+            except Unavailable as exc:
+                return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
         if self.path.startswith(OBSERVER_PREFIX + "/"):
             if self.path != OBSERVER_PREFIX + "/v1/models":
                 return self.reply(404, {"error": {"message": "unknown observer endpoint"}})
@@ -619,12 +683,16 @@ class Handler(BaseHTTPRequestHandler):
         self.proxy(None)
 
     def do_POST(self):
-        observer = self.path.startswith(OBSERVER_PREFIX + "/")
+        pi_shared = self.path == PI_SHARED_CHAT
+        observer = not pi_shared and self.path.startswith(OBSERVER_PREFIX + "/")
+        if pi_shared and (len(self.headers.get_all("Content-Length", [])) != 1
+                          or self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Expect")):
+            return self.reject_body(400, "invalid shared Pi request framing")
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return self.reject_body(400, "invalid request size")
-        if length < 0 or (observer and not length):
+        if length < 0 or ((observer or pi_shared) and not length):
             return self.reject_body(400, "invalid request size")
         if observer and length > 524288:
             return self.reject_body(413, "observer request exceeds size limit")
@@ -633,6 +701,12 @@ class Handler(BaseHTTPRequestHandler):
         data = self.rfile.read(length) if length else b""
         if len(data) != length:
             return self.reject_body(400, "incomplete request body")
+        if pi_shared:
+            registrations = [self.headers.get_all(name, []) for name in PI_SHARED_HEADERS]
+            if any(len(values) != 1 for values in registrations):
+                return self.reject_body(400, "one exact shared Pi registration is required")
+            return self.proxy(data, target="/v1/chat/completions",
+                              pi_registration=tuple(values[0] for values in registrations))
         if not observer:
             return self.proxy(data)
         if self.path != OBSERVER_PREFIX + "/v1/chat/completions":
@@ -656,7 +730,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         return self.reply(status, {"error": {"message": message}}, [("Connection", "close")])
 
-    def proxy(self, data, target=None, source="agent"):
+    def proxy(self, data, target=None, source="agent", *, pi_registration=None):
         lane = self.lane
         model_id = None
         prompt_progress_requested = False
@@ -668,7 +742,12 @@ class Handler(BaseHTTPRequestHandler):
                     prompt_progress_requested = request.get("return_progress") is True
                 del request
         try:
-            passthrough = lane.begin(model_id)
+            owner = None
+            if pi_registration is not None:
+                owner = lane.begin_pi(pi_registration, model_id)
+                passthrough = False
+            else:
+                passthrough = lane.begin(model_id)
         except Unavailable as exc:
             if source == "observer":
                 record_metric(lane.hos, lane.backend, 0, 503, {}, source=source)
@@ -695,8 +774,17 @@ class Handler(BaseHTTPRequestHandler):
                 conn.sock.settimeout(timeout)
             else:
                 conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=timeout)
+            if pi_registration is not None:
+                if conn.sock is None:
+                    conn.connect()
+                try:
+                    lane.verify_pi_connection(pi_registration, owner)
+                except Unavailable as exc:
+                    return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
+            dropped = {"host", "connection", "content-length", "x-hos-managed-chat",
+                       *(name.lower() for name in PI_SHARED_HEADERS)}
             headers = {k: v for k, v in self.headers.items()
-                       if k.lower() not in {"host", "connection", "content-length", "x-hos-managed-chat"}}
+                       if k.lower() not in dropped}
             conn.request(self.command, target or self.path, body=data, headers=headers)
             res = conn.getresponse()
             headers_sent = True
@@ -753,7 +841,7 @@ class Handler(BaseHTTPRequestHandler):
             phase = watchdog.phase if watchdog is not None else None
             if phase is not None:
                 self._watchdog_abort(phase, headers_sent, streaming)
-            elif passthrough and not headers_sent:
+            elif (passthrough or pi_registration is not None) and not headers_sent:
                 # shared mode: the owner's model server died before answering; clean 503, no lease churn
                 return self.reply(503, {"error": {"message": "model server for " + lane.backend +
                                                                " is no longer running"}},

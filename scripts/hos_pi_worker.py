@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import socket
 import socketserver
@@ -117,6 +118,7 @@ class PiWorkerSpec:
     step_limit: int
     writable_files: tuple[Path, ...] = ()
     backend: PiBackend = PiBackend.GPU
+    shared: bool = False
 
 
 @dataclass(frozen=True)
@@ -188,11 +190,13 @@ def readable(policy, relative, *, directory=False):
 
 
 def validate(spec):
-    require(spec.backend is PiBackend.GPU and spec.role in ROLES, "unsupported Pi backend or role")
+    require(spec.backend is PiBackend.GPU and spec.role in ROLES and type(spec.shared) is bool,
+            "unsupported Pi backend, role, or sharing mode")
     require(spec.context in {131072, 262144} and spec.effort in {"off", "low", "medium", "high", "xhigh"}
             and type(spec.output_limit) is int and 1 <= spec.output_limit <= 32768
             and type(spec.step_limit) is int and 1 <= spec.step_limit <= 200,
             "unsupported Pi context, reasoning or role limits")
+    require(not spec.shared or spec.context == 131072, "Shared Pi requires a 128K context")
     worktree, package = canonical(spec.worktree), canonical(spec.package_prefix)
     state = Path(spec.state_dir)
     require(state.is_absolute() and canonical(state.parent) / state.name == state,
@@ -214,12 +218,15 @@ def validate(spec):
         info = path.stat()
         require(path.is_file() and info.st_nlink == 1 and info.st_uid == os.getuid(), "Pi can edit only owned existing files")
     work_info = worktree.stat()
-    return {"backend": spec.backend.value, "workspace": str(worktree), "workspace_identity": [work_info.st_dev, work_info.st_ino],
-            "role": spec.role, "context": spec.context, "effort": spec.effort, "output_limit": spec.output_limit,
-            "step_limit": spec.step_limit, "writable_files": sorted(map(str, writes)), "package": str(package),
-            "pi_version": VERSION,
-            "role_policy_sha256": hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest(),
-            "numbered_read_sha256": hashlib.sha256(numbered_read_extension()).hexdigest()}
+    identity = {"backend": spec.backend.value, "workspace": str(worktree), "workspace_identity": [work_info.st_dev, work_info.st_ino],
+                "role": spec.role, "context": spec.context, "effort": spec.effort, "output_limit": spec.output_limit,
+                "step_limit": spec.step_limit, "writable_files": sorted(map(str, writes)), "package": str(package),
+                "pi_version": VERSION,
+                "role_policy_sha256": hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest(),
+                "numbered_read_sha256": hashlib.sha256(numbered_read_extension()).hexdigest()}
+    if spec.shared:
+        identity["shared"] = True
+    return identity
 
 
 def check_mounts(root):
@@ -232,11 +239,14 @@ def check_mounts(root):
             require(not stat.S_ISSOCK((Path(directory) / name).lstat().st_mode), "Pi workspace contains a Unix socket")
 
 
-def check_leases(worktree, fds):
+def check_leases(worktree, fds, *, shared=False):
     state = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hos"
     worktree_id = hashlib.sha1(str(worktree).encode()).hexdigest()[:16]
     expected = set()
-    for name in ("gpu", "agent-gpu", "wt-" + worktree_id):
+    if shared:
+        require(len(fds) == 1, "Shared Pi inherits only its exact HOS worktree lease")
+    names = ("wt-" + worktree_id,) if shared else ("gpu", "agent-gpu", "wt-" + worktree_id)
+    for name in names:
         info = (state / (name + ".lock")).lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid(),
                 "invalid HOS lock file")
@@ -246,7 +256,16 @@ def check_leases(worktree, fds):
         lines = Path(f"/proc/self/fdinfo/{fd}").read_text()
         if re.search(r"^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+", lines, re.MULTILINE):
             expected.discard((info.st_dev, info.st_ino))
-    require(not expected, "Pi candidate requires the HOS GPU, agent-gpu and worktree leases")
+    detail = "Shared Pi requires the HOS worktree lease" if shared else "Pi candidate requires the HOS GPU, agent-gpu and worktree leases"
+    require(not expected, detail)
+
+
+def shared_route(spec, registration):
+    require(isinstance(registration, tuple) and len(registration) == 2, "Shared Pi requires its launcher registration")
+    hos = runpy.run_path(str(SCRIPTS / "hos"))
+    pin = hos["pi_shared_registration"](*registration, parent=os.getppid(), worktree=spec.worktree)
+    require(hos["pi_shared_owner"]() == pin["owner"], "The shared Pi GPU owner changed before launch")
+    return hos["GATEWAY_PORTS"]["gpu"], hos["PI_SHARED_CHAT"], dict(zip(hos["PI_SHARED_HEADERS"], registration))
 
 
 def package_cli(package):
@@ -357,7 +376,10 @@ def configure(control, spec):
     (control / "shell").write_text(SHELL_GUARD)
     (control / "shell").chmod(0o500)
     write_json(control / "shell-rules.json", [rule for rule in policy["permissions"] if rule["action"] in ("shell", "*")])
-    write_json(config / "settings.json", {"shellPath": "/control/shell", "quietStartup": True})
+    settings = {"shellPath": "/control/shell", "quietStartup": True}
+    if spec.shared:
+        settings["retry"] = {"enabled": False, "provider": {"maxRetries": 0}}
+    write_json(config / "settings.json", settings)
     model = {"id": MODEL, "name": MODEL, "reasoning": spec.effort != "off", "input": ["text"],
              "contextWindow": spec.context, "maxTokens": spec.output_limit}
     write_json(config / "models.json", {"providers": {"hos": {"baseUrl": f"http://127.0.0.1:{BRIDGE_PORT}/v1",
@@ -568,8 +590,9 @@ class ModelRelay(BaseHTTPRequestHandler):
                        max_tokens=spec.output_limit, stream_options={"include_usage": True})
         started = False
         peer = None
+        port, route, shared_headers = self.server.target
         try:
-            with closing(http.client.HTTPConnection("127.0.0.1", 18080, timeout=5)) as upstream:
+            with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as upstream:
                 upstream.connect()
                 peer = upstream.sock
                 peer.settimeout(self.server.upstream_timeout)
@@ -578,8 +601,8 @@ class ModelRelay(BaseHTTPRequestHandler):
                     if self.server.closing:
                         return
                     self.server.connections.add(peer)
-                upstream.request("POST", "/v1/chat/completions", json.dumps(request),
-                                 {"Content-Type": "application/json", "X-Session-Id": self.server.session_id})
+                upstream.request("POST", route, json.dumps(request),
+                                 {"Content-Type": "application/json", "X-Session-Id": self.server.session_id, **shared_headers})
                 with upstream.getresponse() as response:
                     content = response.getheader("Content-Type") or ""
                     started = True
@@ -599,12 +622,13 @@ class ModelRelay(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def model_relay(path, spec, tools, session_id, timeout):
+def model_relay(path, spec, tools, session_id, timeout, *, target=None):
     class PrivateRelay(socketserver.ThreadingUnixStreamServer):
         daemon_threads = True
 
     with PrivateRelay(str(path), ModelRelay) as server:
         server.spec, server.tools, server.session_id = spec, set(tools), session_id
+        server.target = target or (18080, "/v1/chat/completions", {})
         server.requests, server.admit, server.upstream_timeout = 0, threading.Lock(), timeout
         server.connections, server.connections_lock, server.closing = set(), threading.Lock(), False
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .025}, daemon=True)
@@ -643,15 +667,17 @@ def normalized_output(lines, stream, session_id):
     return error
 
 
-def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fds=()):
-    """Run one private Pi worker turn while the HOS caller holds both leases."""
+def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fds=(), shared_registration=None):
+    """Run one private Pi turn with either exclusive leases or a live shared registration."""
     identity = validate(spec)
     require(isinstance(prompt, str) and bool(prompt.strip()) and len(prompt.encode()) <= 32000 and "\0" not in prompt,
             "Pi requires a bounded nonempty worker prompt")
     timeout = 420 if timeout is None else timeout
     require(type(timeout) in (float, int) and math.isfinite(timeout) and 0 < timeout <= 3600, "invalid Pi timeout")
     require(session_id is None or native_uuid(session_id), "Pi resume requires an exact canonical native UUID")
-    check_leases(spec.worktree, lease_fds)
+    require(spec.shared == (shared_registration is not None), "Pi sharing mode does not match the launcher registration")
+    check_leases(spec.worktree, lease_fds, shared=spec.shared)
+    target = shared_route(spec, shared_registration) if spec.shared else None
     check_mounts(spec.worktree)
     pi = package_cli(spec.package_prefix)
     with assignment(spec), tempfile.TemporaryDirectory(prefix="hos-pi-worker-") as directory, ExitStack() as mounts:
@@ -693,7 +719,7 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
                "--extension", "/control/hos-numbered-read.mjs", "--no-skills",
                "--no-mcp", "--no-context-files", "--no-prompt-templates", "--no-themes", "--", prompt]
         relay = Path(directory) / "model.sock"
-        with model_relay(relay, spec, tools, session_id, timeout), tempfile.TemporaryFile() as raw:
+        with model_relay(relay, spec, tools, session_id, timeout, target=target), tempfile.TemporaryFile() as raw:
             child = sp.Popen(sandbox(spec, control, cli, relay, writable=writable), stdin=sp.DEVNULL,
                              stdout=raw, stderr=stderr, env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
                              pass_fds=tuple(writable.values()))
@@ -732,14 +758,20 @@ def main():
     parser.add_argument("--lease-fd", type=int, action="append", default=[])
     parser.add_argument("--writable-file", type=Path, action="append", default=[])
     parser.add_argument("--session-id")
+    parser.add_argument("--shared-worker")
+    parser.add_argument("--shared-registration")
     parser.add_argument("--timeout", type=float)
     args = parser.parse_args()
+    shared = args.shared_worker is not None or args.shared_registration is not None
+    if shared and (not args.shared_worker or not args.shared_registration):
+        parser.error("Shared Pi requires both launcher registration fields")
+    registration = (args.shared_worker, args.shared_registration) if shared else None
     spec = PiWorkerSpec(args.worktree, args.state_dir, args.package_prefix, args.role, args.context,
-                        args.effort, args.output_limit, args.step_limit, tuple(args.writable_file))
+                        args.effort, args.output_limit, args.step_limit, tuple(args.writable_file), shared=shared)
     try:
         prompt = sys.stdin.buffer.read(32001).decode("utf-8")
         result = run(spec, prompt, sys.stdout, sys.stderr, session_id=args.session_id,
-                     timeout=args.timeout, lease_fds=args.lease_fd)
+                     timeout=args.timeout, lease_fds=args.lease_fd, shared_registration=registration)
         return result.status
     except (OSError, KeyError, ValueError, RuntimeError, sp.SubprocessError) as error:
         print(f"Pi worker refused: {error}", file=sys.stderr)

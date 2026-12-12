@@ -35,6 +35,10 @@ ASSIGNMENTS = HOME / ".local/state/hos/assignments"
 METRICS = HOME / ".local/state/hos/metrics.jsonl"
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor")
 WORKER_HARNESSES = ("opencode", "pi")
+# Older gateways reject unknown endpoints in this namespace before taking a model lease.
+PI_SHARED_OWNER = "/observer/pi-shared/owner"
+PI_SHARED_CHAT = "/observer/pi-shared/v1/chat/completions"
+PI_SHARED_HEADERS = ("X-HOS-Shared-Worker", "X-HOS-Shared-Registration")
 LOCAL_SUPERVISOR_ROLE = "local-supervisor"
 HANDOVER_MCP_SERVER = "hos-handover"
 HANDOVER_MCP_ACTION = f"{HANDOVER_MCP_SERVER}_hos_handover"
@@ -335,10 +339,19 @@ def guard_exclusive_start(backend):
     if names:
         raise RuntimeError(f"shared workers active on {backend}: {', '.join(names)}; exclusive start refused")
 
-def shared_unregister(identity):
+def shared_unregister(identity, *, token=None):
     with contextlib.ExitStack() as stack:
         acquire(stack, ["shared-registry"], wait=True)
-        (STATE / f"shared-{identity}.json").unlink(missing_ok=True)
+        path = STATE / f"shared-{identity}.json"
+        if token is not None:
+            try:
+                record = json.loads(path.read_text())
+            except FileNotFoundError:
+                return
+            pin = record.get("pi") if isinstance(record, dict) else None
+            if not isinstance(pin, dict) or pin.get("token") != token:
+                return
+        path.unlink(missing_ok=True)
 
 def shared_session_gib(env):
     raw = env.get("HOS_SHARE_SESSION_GIB") or os.environ.get("HOS_SHARE_SESSION_GIB") or 2
@@ -360,7 +373,7 @@ def shared_reservation_gib(entries, env):
         total += budget
     return total
 
-def shared_attach(backend, args, model):
+def shared_attach(backend, args, model, *, pi_pin=None):
     """Reserve shared-session headroom and publish the registration as one operation."""
     env = host_env()
     session_gib, floor = shared_session_gib(env), mem_floor_gib(env)
@@ -382,13 +395,18 @@ def shared_attach(backend, args, model):
                                f"- shared reservations {reserved:.1f} GiB - session {session_gib:.1f} GiB "
                                f"< floor {floor:.1f} GiB (HOS_SHARE_SESSION_GIB in host.env)")
         require_shared_owner(backend)
-        ensure_gateway(backend)
+        if pi_pin is None:
+            ensure_gateway(backend)
+        elif not gateway_up(backend):
+            raise RuntimeError("The owned GPU gateway disappeared during Pi registration")
         require_shared_owner(backend)
         start = proc_start(os.getpid())
         if start is None:
             raise RuntimeError("Cannot establish shared worker process identity")
         rec = {"name": identity, "backend": backend, "pid": os.getpid(), "start": start,
                "model": model, "created": time.time(), "reservation_gib": session_gib}
+        if pi_pin is not None:
+            rec["pi"] = pi_pin
         path = STATE / f"shared-{identity}.json"
         tmp = path.with_suffix(".json.tmp")
         try:
@@ -397,6 +415,63 @@ def shared_attach(backend, args, model):
         finally:
             tmp.unlink(missing_ok=True)
     return identity
+
+def pi_shared_registration(name, token, *, parent=None, worktree=None):
+    if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,120}", name)
+            or not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)):
+        raise ValueError("Invalid shared Pi registration identity")
+    rec = next((rec for rec in shared_registry() if rec["name"] == name), None)
+    pin = rec.get("pi") if rec is not None else None
+    if (not isinstance(pin, dict) or pin.get("token") != token or not isinstance(pin.get("owner"), dict)
+            or not isinstance(pin.get("worktree"), str)
+            or rec["backend"] != "gpu" or rec["model"] != MODELS["gpu"]
+            or (parent is not None and rec["pid"] != parent)
+            or (worktree is not None and pin.get("worktree") != str(worktree))):
+        raise RuntimeError("The exact Pi shared worker registration is no longer live")
+    root = Path(pin["worktree"])
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise RuntimeError("The registered Pi worktree changed")
+    info = root.stat()
+    if pin.get("checkout") != [info.st_dev, info.st_ino]:
+        raise RuntimeError("The registered Pi worktree changed")
+    return pin
+
+def pi_shared_owner():
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", GATEWAY_PORTS["gpu"], timeout=10)) as conn:
+        conn.request("GET", PI_SHARED_OWNER)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError("Shared Pi requires a compatible gateway with an already-active owned Q4/MTP lane")
+        owner = managed_object(response.read(4096))
+    epoch = owner.get("lease")
+    gufo = owner.get("gufo")
+    if (set(owner) != {"lease", "gufo"} or not isinstance(epoch, str) or not re.fullmatch(r"[a-f0-9]{32}", epoch)
+            or not isinstance(gufo, list) or len(gufo) != 4):
+        raise RuntimeError("Shared Pi gateway returned an invalid owner identity")
+    return owner
+
+def pi_shared_gpu_profile():
+    """Attest the running GPU unit independently of the gateway admission state."""
+    env = host_env()
+    relative = Path(env.get("GUFO_MODEL_REL") or "")
+    if ((gpu_quantization(env), gpu_speculative(env), gpu_context(env), gpu_sessions(env), gpu_vision(env))
+            != ("q4", "mtp", 131072, 1, False) or relative.is_absolute() or ".." in relative.parts
+            or relative.name.lower() != "qwen4-35b-a3b-ud-q4_k_xl-00001-of-00002.gguf"):
+        raise RuntimeError("Shared Pi requires the pinned Q4/MTP 128K single-slot text profile")
+    identity = overlap_systemd_invocation("gpu")
+    argv = os.fsdecode(Path(f"/proc/{identity[1]}/cmdline").read_bytes()).rstrip("\0").split("\0")
+    path = f"/models/{relative}"
+    expected = {"--speculative": "mtp", "--context": "131072", "--sessions": "1",
+                "--served-model-name": MODELS["gpu"], "--model": path}
+    code, raw = gufo_probe("/props")
+    props = telemetry_json(raw)
+    if ("--dflash-model" in argv or not all([arg for option, arg in zip(argv, argv[1:]) if option == flag] == [value]
+                for flag, value in expected.items()) or code != 200 or not isinstance(props, dict)
+            or props.get("model_path") != path or gufo_model_info(raw) != {
+                "model": MODELS["gpu"], "context_per_slot_tokens": 131072, "configured_slots": 1, "vision": False}
+            or overlap_systemd_invocation("gpu") != identity):
+        raise RuntimeError("The active Gufo invocation does not match the shared Pi profile")
+    return list(identity)
 
 def mem_available_gib():
     for line in Path("/proc/meminfo").read_text().splitlines():
@@ -1002,8 +1077,9 @@ def worker_harness(args):
     return harness
 
 def pi_worker_options(args, root):
-    if args.backend != "gpu" or getattr(args, "share", False) or share_mode():
-        raise ValueError("Pi workers require the exclusive GPU worker lane")
+    shared = getattr(args, "share", False)
+    if args.backend != "gpu" or (share_mode() and not shared):
+        raise ValueError("Pi workers require the GPU lane and explicit --share for gateway sharing")
     if getattr(args, "opencode", None) or getattr(args, "npu_profile", None):
         raise ValueError("Pi workers do not accept OpenCode or NPU options")
     saved = getattr(args, "pi_options", None)
@@ -1031,6 +1107,8 @@ def pi_worker_options(args, root):
     options = dict(package_prefix=str(package), context=context, effort=effort,
                    output_limit=min(output, context), step_limit=gpu_step_limits(settings)[args.role],
                    writable_files=list(writable))
+    if shared:
+        options["shared"] = True
     if saved is not None and options != saved:
         raise RuntimeError("The Pi assignment profile changed after launch")
     return options
@@ -1042,7 +1120,8 @@ def pi_job_spec(driver, root, role, job_id, options):
                                package_prefix=Path(options["package_prefix"]), role=role,
                                context=options["context"], effort=options["effort"],
                                output_limit=options["output_limit"], step_limit=options["step_limit"],
-                               writable_files=tuple(Path(name) for name in options["writable_files"]))
+                               writable_files=tuple(Path(name) for name in options["writable_files"]),
+                               shared=options.get("shared", False))
 
 def prepare_pi_job(root, role, job_id, options):
     driver = pi_driver()
@@ -1054,7 +1133,7 @@ def prepare_pi_job(root, role, job_id, options):
     driver.validate(spec)
     return spec
 
-def pi_worker_command(spec, resume, timeout, fds):
+def pi_worker_command(spec, resume, timeout, fds, registration=None):
     driver = Path(__file__).resolve().with_name("hos_pi_worker.py")
     argv = [sys.executable, "-I", str(driver), "--worktree", str(spec.worktree), "--state-dir", str(spec.state_dir),
             "--package-prefix", str(spec.package_prefix), "--role", spec.role, "--context", str(spec.context),
@@ -1066,6 +1145,9 @@ def pi_worker_command(spec, resume, timeout, fds):
         argv.append(f"--writable-file={path}")
     if resume:
         argv.extend(("--session-id", resume))
+    if registration is not None:
+        name, token = registration
+        argv.extend(("--shared-worker", name, "--shared-registration", token))
     return argv
 
 def worker(args, track=None, *, task_text=None, managed=None):
@@ -1088,8 +1170,8 @@ def worker(args, track=None, *, task_text=None, managed=None):
             warm_managed_gpu()
         backend, fds = worker_locks(locks, args.backend, args.role)
         shared = not fds
-        if harness == "pi" and (backend != "gpu" or shared):
-            raise RuntimeError("Pi did not acquire the exclusive GPU worker lane")
+        if harness == "pi" and (backend != "gpu" or shared != pi_spec.shared):
+            raise RuntimeError("Pi did not acquire the configured GPU worker lane")
         if harness == "opencode":
             cli = args.opencode or "opencode"
             print("OpenCode:", require_opencode_v2(cli), flush=True)
@@ -1098,10 +1180,22 @@ def worker(args, track=None, *, task_text=None, managed=None):
         print(f"backend={backend} role={args.role}" + (" shared=1 (reusing the running server; no lease held)" if shared else ""), flush=True)
         profile = getattr(args, "npu_profile", None) or DEFAULT_NPU_PROFILE
         gate = None if shared else start_admission(locks)
+        pi_registration = None
         if shared:
             require_shared_server(backend, profile)  # the owner's server must already be up; never stop/start it here
-            shared_identity = shared_attach(backend, args, "worker" if backend == "gpu" else profile)
-            locks.callback(shared_unregister, shared_identity)
+            if harness == "pi":
+                # Query the lane before shared_attach takes model-start and shared-registry locks.
+                # The gateway revalidates this snapshot against the registration on each request.
+                owner = pi_shared_owner()
+                token = uuid.uuid4().hex
+                checkout = root.stat()
+                pin = dict(token=token, owner=owner, worktree=str(root), checkout=[checkout.st_dev, checkout.st_ino])
+                shared_identity = shared_attach(backend, args, MODELS["gpu"], pi_pin=pin)
+                locks.callback(shared_unregister, shared_identity, token=token)
+                pi_registration = (shared_identity, token)
+            else:
+                shared_identity = shared_attach(backend, args, "worker" if backend == "gpu" else profile)
+                locks.callback(shared_unregister, shared_identity)
             if managed is not None:
                 verify_managed_gpu()
                 verify_managed_worker(managed, root)
@@ -1150,7 +1244,7 @@ def worker(args, track=None, *, task_text=None, managed=None):
                     with tempfile.TemporaryFile(mode="w+") as data:
                         data.write(prompt)
                         data.seek(0)
-                        rc = run_child(pi_worker_command(pi_spec, resume, args.timeout, inherited), cwd=root,
+                        rc = run_child(pi_worker_command(pi_spec, resume, args.timeout, inherited, pi_registration), cwd=root,
                                        timeout=args.timeout + 10, stdout=out, env=env, fds=inherited, stdin=data)
                 else:
                     rc = run_child([cli,"run","--standalone","--model",f"hos-{backend}/{model_name}",
@@ -2844,7 +2938,7 @@ def assignment_session(rec, *, strict=True):
     try:
         if assignment_harness(rec) != "pi":
             return session_id(rec["log"])
-        if rec["backend"] != "gpu" or rec.get("share"):
+        if rec["backend"] != "gpu" or bool(rec.get("share")) != rec["pi_options"].get("shared", False):
             raise ValueError("Invalid Pi assignment backend")
         driver = pi_driver()
         spec = pi_job_spec(driver, rec["worktree"], rec["role"], rec["pi_job_id"], rec["pi_options"])
@@ -3003,7 +3097,7 @@ def lease_hold(args):
                             role=rec["role"], timeout=rec["timeout"], opencode=rec["opencode"],
                             npu_profile=rec["npu_profile"], log=rec["log"], resume_session=rec.get("resume_turn"),
                             effort=rec.get("effort"), name=rec.get("name") or args.name,
-                            harness=harness, pi_options=rec.get("pi_options"),
+                            harness=harness, pi_options=rec.get("pi_options"), share=rec.get("share", False),
                             pi_job_id=rec.get("pi_job_id"))
     if rec.get("share"):
         os.environ["HOS_SHARE"] = "1"  # this assignment shares its backend with whoever holds the lease
@@ -3252,6 +3346,8 @@ def logs(args):
 
 def release_after_cancel(rec):
     """Unload the model of a stopped assignment, but only if nobody else holds the lease."""
+    if assignment_harness(rec) == "pi" and rec.get("share"):
+        return "shared GPU owner left alone"
     backends = ["npu"] if rec["backend"] == "npu" else ["gpu"]
     try:
         with contextlib.ExitStack() as stack:
@@ -4210,7 +4306,8 @@ def main():
                    help="share the accelerator with its current lease holder (HOS_SHARE=1) on every turn of this "
                         "assignment, so it runs alongside e.g. hos chat instead of failing BUSY")
     for headless in (w, a):
-        headless.add_argument("--harness", choices=WORKER_HARNESSES, default="opencode")
+        headless.add_argument("--harness", choices=WORKER_HARNESSES, default="opencode",
+                              help="local harness (Pi sharing requires an already-owned gateway GPU lane)")
         headless.add_argument("--pi-package", help="absolute npm prefix for pinned Pi 1.10.0")
         headless.add_argument("--pi-writable-file", action="append",
                               help="existing file relative to the worktree that Pi may edit (repeatable)")

@@ -39,6 +39,7 @@ class ModelFixture(BaseHTTPRequestHandler):
         script = self.server.scripts[prompt]
         with self.server.receipts_lock:
             self.server.receipts.append(prompt)
+            self.server.request_headers[prompt] = dict(self.headers.items())
         script.received.set()
         try:
             while True:
@@ -135,6 +136,7 @@ class LifecycleFixture:
         upstream = stack.enter_context(running_server(ModelFixture))
         upstream.scripts = {PROMPTS[name]: script for name, script in self.scripts.items()}
         upstream.receipts = self.receipts = []
+        upstream.request_headers = self.request_headers = {}
         upstream.receipts_lock = threading.Lock()
         self.hos.PORTS = {"gpu": upstream.server_port}
         self.lane = gw.Lane(self.hos, "gpu", clock=lambda: self.elapsed)
@@ -180,14 +182,13 @@ class LifecycleFixture:
             if self.lane.held:
                 self.lane._release()
 
-    def request(self, stack, name, **options):
+    def request(self, stack, name, *, path="/v1/chat/completions", headers=None, **options):
         connection = stack.enter_context(contextlib.closing(
             http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=4),
         ))
         body = json.dumps({"model": "hos-qwen4", "stream": True, **options,
                            "messages": [{"role": "user", "content": PROMPTS[name]}]})
-        connection.request("POST", "/v1/chat/completions", body=body,
-                           headers={"Content-Type": "application/json"})
+        connection.request("POST", path, body=body, headers={"Content-Type": "application/json", **(headers or {})})
         return connection
 
     def metrics(self):
@@ -215,6 +216,79 @@ class SharedLifecycle(unittest.TestCase):
             first = response.readline()
         self.assertTrue(first.startswith(b"data: "), first)
         return json.loads(first[6:])
+
+    def register_pi(self, fixture, stack):
+        hos = fixture.hos
+        invocation = ("a" * 32, os.getpid(), hos.proc_start(os.getpid()), "/private/hos-gpu.service")
+        hos.pi_shared_gpu_profile = lambda: list(invocation)
+        hos.overlap_systemd_invocation = lambda backend: invocation
+        fixture.allow_ready.set()
+        fixture.lane.end(fixture.lane.begin(hos.MODELS["gpu"]))
+        owner = hos.pi_shared_owner()
+        self.assertEqual(owner, {"lease": fixture.lane.pi_epoch, "gufo": list(invocation)})
+        checkout = hos.STATE.parent
+        info = checkout.stat()
+        token = "d" * 32
+        name = hos.shared_attach("gpu", SimpleNamespace(name="pi"), hos.MODELS["gpu"], pi_pin={
+            "owner": owner, "token": token, "worktree": str(checkout), "checkout": [info.st_dev, info.st_ino],
+        })
+        stack.callback(hos.shared_unregister, name, token=token)
+        return dict(zip(gw.PI_SHARED_HEADERS, (name, token)))
+
+    def test_scoped_pi_never_starts_a_cold_or_external_owner_lane(self):
+        with self.fixture() as (fixture, stack), contextlib.ExitStack() as owner:
+            for external in (False, True):
+                with self.subTest(external=external):
+                    if external:
+                        fixture.hos.acquire(owner, ["gpu", "agent-gpu"])
+                        fixture.service_state = "active"
+                    with fixture.request(stack, "probe", path=gw.PI_SHARED_CHAT,
+                                         headers=dict(zip(gw.PI_SHARED_HEADERS, ("pi", "d" * 32)))).getresponse() as refused:
+                        self.assertEqual(refused.status, 503)
+                        refused.read()
+                    self.assertFalse(fixture.lane.held)
+                    self.assertEqual(fixture.receipts, [])
+                    self.assertEqual(fixture.service_actions, [])
+
+    def test_scoped_pi_refuses_stale_registration_and_changed_connected_invocation(self):
+        with self.fixture() as (fixture, stack):
+            headers = self.register_pi(fixture, stack)
+            baseline = fixture.service_actions.copy()
+            changed = list(fixture.hos.overlap_systemd_invocation("gpu"))
+            changed[0] = "b" * 32
+            fixture.hos.overlap_systemd_invocation = lambda backend: tuple(changed)
+            with fixture.request(stack, "probe", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as refused:
+                self.assertEqual(refused.status, 503)
+                self.assertIn(b"owner changed before request forwarding", refused.read())
+            fixture.hos.shared_unregister("pi", token="d" * 32)
+            with fixture.request(stack, "probe", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as stale:
+                self.assertEqual(stale.status, 503)
+                self.assertIn(b"registration is absent or stale", stale.read())
+            self.assertEqual(fixture.service_actions, baseline)
+            self.assertEqual(fixture.receipts, [])
+
+    def test_scoped_pi_admitted_stream_drains_before_queued_experiment_without_next_request(self):
+        with self.fixture() as (fixture, stack), contextlib.ExitStack() as experiment:
+            headers = self.register_pi(fixture, stack)
+            baseline = fixture.service_actions.copy()
+            slow = fixture.scripts["slow"]
+            slow.feed("headers", event({"content": "in flight"}))
+            request = fixture.request(stack, "slow", path=gw.PI_SHARED_CHAT, headers=headers)
+            self.assertTrue(slow.received.wait(2))
+            self.assertTrue(set(fixture.request_headers[PROMPTS["slow"]]).isdisjoint(gw.PI_SHARED_HEADERS))
+            fixture.hos.acquire(experiment, ["experiment-gpu"])
+            with fixture.request(stack, "probe", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as blocked:
+                self.assertEqual(blocked.status, 503)
+                self.assertIn(b"reserved for an experiment", blocked.read())
+            self.assertFalse(fixture.lane.reap())
+            self.assertEqual(fixture.lane.status()["active"], 1)
+            slow.feed(event({"content": "drained"}), b"data: [DONE]\n\n", "finish")
+            with request.getresponse() as completed:
+                self.assertEqual(completed.status, 200)
+                self.assertIn(b"drained", completed.read())
+            self.wait_for(lambda: fixture.lane.status()["active"] == 0, "shared Pi stream did not drain")
+            self.assertEqual(fixture.service_actions, baseline)
+            self.assertEqual(fixture.receipts, [PROMPTS["slow"]])
 
     def test_prefill_watchdog_cancels_only_its_client_and_reservation_rejects_new_work(self):
         with self.fixture() as (fixture, stack), contextlib.ExitStack() as owner:

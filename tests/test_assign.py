@@ -530,7 +530,7 @@ class PiHeadless(Base):
         self.assertEqual(hos.load_record("pi1"), previous)
 
     def test_rejects_unsupported_options_before_creating_an_assignment(self):
-        incompatible = ({"backend": "auto"}, {"backend": "npu"}, {"share": True}, {"opencode": "opencode"},
+        incompatible = ({"backend": "auto"}, {"backend": "npu"}, {"opencode": "opencode"},
                         {"pi_package": "relative"}, {"harness": "opencode"}, {"pi_writable_file": ["linked.txt"]},
                         {"role": "explorer", "pi_writable_file": ["editable.txt"]})
         for changes in incompatible:
@@ -538,8 +538,68 @@ class PiHeadless(Base):
                 hos.assign(self.args(**changes))
         with patch.object(hos, "host_env", return_value={"HOS_GPU_QUANTIZATION": "q8"}), self.assertRaises(ValueError):
             hos.assign(self.args())
+        with patch.dict(os.environ, {"HOS_SHARE": "gpu"}), self.assertRaisesRegex(ValueError, "explicit --share"):
+            hos.assign(self.args())
         self.assertFalse(hos.record_path("pi1").exists())
         self.assertEqual(self.hc_calls, [])
+
+    def test_shared_pi_steer_renews_registration_without_taking_owner_leases(self):
+        self.out(hos.assign, self.args(share=True))
+        owner_pin = {"lease": "a" * 32, "gufo": ["b" * 32, os.getpid(), "1", "/unit"]}
+        turns = []
+
+        def pi_turn(argv, **kwargs):
+            (row,) = hos.shared_registry()
+            token = argv[argv.index("--shared-registration") + 1]
+            self.assertEqual(argv[argv.index("--shared-worker") + 1], "pi1")
+            self.assertEqual(row["pi"]["owner"], owner_pin)
+            self.assertEqual(hos.pi_shared_registration("pi1", token, parent=os.getpid(), worktree=self.worktree), row["pi"])
+            self.assertEqual(len(kwargs["fds"]), 1)
+            self.assertEqual(hos.lease_status("gpu"), "held")
+            self.assertEqual(hos.lease_status("agent-gpu"), "held")
+            resume = argv[argv.index("--session-id") + 1] if "--session-id" in argv else None
+            turns.append((token, resume))
+            return 0
+
+        def finish():
+            rec = hos.load_record("pi1")
+            self.assertEqual(hos.lease_hold(argparse.Namespace(name="pi1", pi_turn=rec["pi_turn"])), 0)
+            self.terminals[rec["pi_terminal"]]["state"] = "finished"
+            hos.update_record("pi1", pid=None, start=None)
+            self.assertEqual(hos.shared_registry(), [])
+
+        with contextlib.ExitStack() as owner, patch.object(hos, "require_shared_owner"), \
+             patch.object(hos, "ready"), patch.object(hos, "gateway_up", return_value=True), \
+             patch.object(hos, "pi_shared_owner", return_value=owner_pin), patch.object(hos, "run_child", side_effect=pi_turn), \
+             patch.object(hos, "stop") as stop:
+            hos.acquire(owner, ["gpu", "agent-gpu"])
+            self.out(finish)
+            self.out(hos.steer, argparse.Namespace(name="pi1", text="continue"))
+            self.out(finish)
+            self.assertEqual(hos.release_after_cancel(hos.load_record("pi1")), "shared GPU owner left alone")
+            stop.assert_not_called()
+        self.assertNotEqual(turns[0][0], turns[1][0])
+        self.assertEqual([turn[1] for turn in turns], [None, self.native_session])
+        self.assertEqual(hos.load_record("pi1")["session"], self.native_session)
+
+    def test_shared_pi_rechecks_experiment_after_reading_gateway_owner(self):
+        self.out(hos.assign, self.args(share=True))
+        rec = hos.load_record("pi1")
+        with contextlib.ExitStack() as owner, patch.object(hos, "port_open", return_value=True), \
+             patch.object(hos, "ready"), patch.object(hos, "run_child") as launch, patch.object(hos, "stop") as stop, \
+             patch.object(hos, "ctl", return_value=argparse.Namespace(stdout="active")):
+            hos.acquire(owner, ["gpu", "agent-gpu"])
+
+            def queued_owner():
+                hos.acquire(owner, ["experiment-gpu"])
+                return {"lease": "a" * 32, "gufo": ["b" * 32, os.getpid(), "1", "/unit"]}
+
+            with patch.object(hos, "pi_shared_owner", side_effect=queued_owner):
+                self.assertEqual(hos.lease_hold(argparse.Namespace(name="pi1", pi_turn=rec["pi_turn"])), 75)
+            launch.assert_not_called()
+            stop.assert_not_called()
+            self.assertEqual(hos.shared_registry(), [])
+            self.assertEqual(hos.load_record("pi1")["state"], "busy")
 
     def test_operator_lock_refuses_stale_steer_cancel_and_reassignment(self):
         self.out(hos.assign, self.args())

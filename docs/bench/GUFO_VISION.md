@@ -357,5 +357,33 @@ Before starting Gufo, the installed HOS gateway returned HTTP 413 for a
 declared 8,388,609-byte body with zero body bytes sent. The gateway stayed
 idle and the inference service stayed inactive. The private run released
 both accelerator reservations and restored the original Q4/MTP 128K,
-one-slot text profile. Vision remains opt-in pending the production profile
-decision and user-facing harness qualification for the denser attachments.
+one-slot text profile.
+
+### Provisioned Q8 vision default
+
+The optional Q8/MTP 256K one-slot profile defaults to vision when the
+BF16 projector is provisioned and `HOS_GPU_VISION` is absent. An explicit
+`HOS_GPU_VISION=0` selects text for this profile. HOS adds 8 GiB to its
+memory estimate for the projector and advertises image input to OpenCode
+after Gufo confirms that it loaded the projector.
+
+A second reserved native run on 2026-12-12 used the reviewed selection
+code and left `HOS_GPU_VISION` unset. Gufo confirmed the exact projector
+and returned all six facts from three fresh private 1080p screenshots.
+It used 6,236 prompt and 286 completion tokens, first output arrived at
+7.48 s, and the request completed in 11.66 s. Available RAM fell to
+58.46 GiB. The cold gateway body-limit check passed again. The invocation
+and both leases released.
+
+The workstation activated `59c648f` with a sealed rollback snapshot,
+passed the offline suite, and retained its primary Q4/MTP text profile.
+The installed preview verified both Q8 projector selection and the
+explicit text setting.
+
+A separate reserved run used OpenCode 2.5.1 with the vision flag omitted.
+The private relay verified the exact three fresh 1080p PNG attachments
+and forwarded one request to Gufo. OpenCode displayed the same visible
+reply as the native stream, scoring 6/6. Gufo used 6,656 prompt and 342
+completion tokens. Native first output was at 6.96 s and the OpenCode
+client completed in 11.45 s. Minimum available RAM was 58.58 GiB.
+The owned invocation and reservations released.

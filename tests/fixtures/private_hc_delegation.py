@@ -244,15 +244,18 @@ def wait_for(check, reason, seconds=10):
     raise RuntimeError(reason)
 
 
+def worker_argv(root, spec):
+    return [sys.executable, "-u", str(root / "pinned-worker.py"), canonical(spec).decode()]
+
+
 def worker_grant(root, spec):
-    script = root / "pinned-worker.py"
-    script.write_text(WORKER)
+    (root / "pinned-worker.py").write_text(WORKER)
     grant = root / "approved-delegation.json"
     grant.write_bytes(canonical(["run", "--bg", "--on", "peer", "--name",
                                  spec.get("worker_name", "private-pinned-worker"), "--no-notify",
                                  "--cwd", spec["checkout"],
                                  *(arg for item in spec["labels"].items() for arg in ("--label", "=".join(item))),
-                                 "--", sys.executable, "-u", str(script), canonical(spec).decode()]))
+                                 "--", *worker_argv(root, spec)]))
     return grant
 
 
@@ -690,7 +693,7 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
 def delegation(root, source_env, destination_env, source_core, destination_core, parent, destination_peer,
                run, native, collision, screen, await_screen, *, partition=False, peer_restart=False,
                stop_reconnect=False, installed_runtime=None, partial_edits=False, source_restart=False,
-               spawn_receipt_loss=False):
+               spawn_receipt_loss=False, operator_reconcile=False):
     fail_unless(not partial_edits or partition and installed_runtime is None,
                 "partial edits require the isolated source partition fixture")
     scripts = SCRIPTS
@@ -755,7 +758,25 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
         spec["partition"] = {key: str(remote_repo.parent / f"partition-{key}") for key in ("started", "finish", "callbacks")}
     if partial_edits:
         spec["partial_edit"] = {"path": TASK_PATH, "before_sha256": sha(APPROVED_BYTES), "content": PARTIAL_BYTES.decode()}
-    digest = sha(canonical(spec))
+    approval_payload = spec
+    if operator_reconcile:
+        inventory = resource_rpc(source_env["HC_SOCKET"], "machine.list", {})["result"]
+        peer, = [row for row in inventory["machines"] if row["name"] == "peer"]
+        fail_unless((peer["id"], peer["state"]) == (destination_core, "connected"), "private launch pin route unavailable")
+        approval_payload = {"source_core": source_core, "peer": "peer", "core": destination_core,
+                            "route": [peer["target"], peer["via"], peer.get("session")], "parent": parent,
+                            "cwd": str(checkout), "name": "private-pinned-worker", "argv": worker_argv(root, spec)}
+        pin_path = root / "operator-launch-pin.json"
+        pin_path.write_bytes(canonical(approval_payload))
+
+    def product_reconcile(path, generation="1", *, expected=0):
+        command = [sys.executable, "-B", str(scripts / "hos"), "reconcile-remote-spawn", PROJECT, ACTION,
+                   "--holder", OWNER, "--generation", generation, "--pin-file", str(path)]
+        result = sp.run(command, env=authority_env, text=True, capture_output=True, timeout=16)
+        fail_unless(result.returncode == expected, f"remote spawn reconciliation returned {result.returncode}: {result.stderr[:250]}")
+        return json.loads(result.stdout) if result.stdout else None
+
+    digest = sha(canonical(approval_payload))
     approval = (ACTION, *pin, "--kind", "spawn", "--target", f"worktree:{destination_core}:{worktree_identity}",
                 "--payload-sha256", digest)
     controller("action-approve", *approval)
@@ -766,6 +787,7 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     sentinel = collision(source_env, "sentinel", name="private-pinned-worker")
     sentinel_before = native(source_env, "get", sentinel)
     await_screen(source_env, sentinel, "READY sentinel")
+    product_receipt = None
     if spawn_receipt_loss:
         command = json.loads(grant_path.read_bytes())
         argv = command[command.index("--") + 1:]
@@ -792,7 +814,20 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
             fail_unless(len(matches) <= 1, "the reserved spawn appeared more than once in native inventory")
             return matches[0]["address"] if matches else None
 
-        qualified = wait_for(find_spawn, "native inventory did not recover the one reserved spawn")
+        if operator_reconcile:
+            pending = controller("action-resolve", ACTION, *pin, "--outcome", "unknown")
+            wrong = root / "wrong-operator-launch-pin.json"
+            wrong.write_bytes(canonical({**approval_payload, "name": "wrong-worker"}))
+            fail_unless(product_reconcile(wrong, expected=1) is None
+                        and product_reconcile(pin_path, "2", expected=1) is None
+                        and controller("action-status", ACTION) == pending and pending["state"] == "uncertain",
+                        "wrong pin or stale generation changed the unresolved action")
+            product_receipt = product_reconcile(pin_path)
+            resolved_core, resolved_terminal = product_receipt["reference"].split(":")
+            fail_unless(resolved_core == destination_core, "production reconciliation selected the wrong core")
+            qualified = "peer/" + resolved_terminal
+        else:
+            qualified = wait_for(find_spawn, "native inventory did not recover the one reserved spawn")
         remote_id = qualified.split("/", 1)[1]
     else:
         native(source_env, "send", parent, "HOS-START-PINNED-WORKER")
@@ -811,7 +846,7 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     await_screen(source_env, qualified, "PINNED-READY " + approved)
     fail_unless(not evidence.exists(), "workload executed before the scoped steering request")
     reference = f"{destination_core}:{remote_id}"
-    applied = controller("action-resolve", ACTION, *pin, "--outcome", "applied", "--reference", reference)
+    applied = product_receipt or controller("action-resolve", ACTION, *pin, "--outcome", "applied", "--reference", reference)
     fail_unless(applied["state"] == "applied" and applied["reference"] == reference and applied["payload_sha256"] == digest,
                 "source authority did not persist the verified remote launch")
 
@@ -941,7 +976,8 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
         fault_evidence = {"approved_partial_file": TASK_PATH, "approved_partial_sha256": expected["partial_sha256"],
                           "head_and_only_approved_file_preserved_at_ack": True}
     elif spawn_receipt_loss:
-        resolved = controller("action-resolve", ACTION, *pin, "--outcome", "applied", "--reference", reference)
+        resolved = (product_reconcile(pin_path) if operator_reconcile else
+                    controller("action-resolve", ACTION, *pin, "--outcome", "applied", "--reference", reference))
         effects = [row for row in controller("journal") if row["event"] == "action_applied"
                    and json.loads(row["detail"])["id"] == ACTION]
         final = native(destination_env, "get", remote_id)
@@ -953,6 +989,8 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                     "spawn recovery changed the native worker or repeated the committed delivery")
         fault_evidence = {"native_spawn_receipt_discarded": True, "pending_spawn_fenced_transfer": True,
                           "exact_spawn_recovered_from_inventory": True, "applied_spawn_receipts": len(effects)}
+        if operator_reconcile:
+            fault_evidence["operator_command_refused_wrong_pin_and_generation"] = True
     elif not source_restart:
         # The worker must refuse the next scoped input on its own destination-side HEAD check.
         git(destination_env, checkout, "checkout", "--quiet", "--detach", drifted)

@@ -3767,6 +3767,27 @@ def herdr_status_snapshot():
     return None
 
 
+@contextlib.contextmanager
+def authenticated_herdr_connection(timeout):
+    path = herdr_status_socket()
+    if not path.is_absolute():
+        raise OSError("Herdr socket requires an absolute path")
+    identity = path.lstat()
+    if not stat.S_ISSOCK(identity.st_mode) or identity.st_uid != os.geteuid():
+        raise OSError("Herdr socket does not belong to the current user")
+    deadline = time.monotonic() + timeout
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(timeout)
+        connection.connect(str(path))
+        creds = struct.Struct("3i")
+        _, uid, _ = creds.unpack(connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, creds.size))
+        current = path.lstat()
+        if (uid != os.geteuid() or (current.st_dev, current.st_ino, current.st_mode, current.st_uid)
+                != (identity.st_dev, identity.st_ino, identity.st_mode, identity.st_uid)):
+            raise OSError("Herdr socket identity changed")
+        yield connection, deadline
+
+
 REMOTE_MEMORY_REPORTER = r"""
 import json
 import re
@@ -3821,6 +3842,91 @@ def connected_resource_route(snapshot, alias, core):
     return target, via, session
 
 
+def read_remote_spawn_pin(path):
+    with path.open("rb") as stream:
+        raw = stream.read(32769)
+    if len(raw) > 32768:
+        raise ValueError("remote spawn pin exceeds 32 KiB")
+
+    def unique_fields(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("remote spawn pin repeats a field")
+        return value
+
+    try:
+        pin = json.loads(raw, object_pairs_hook=unique_fields)
+    except RecursionError as exc:
+        raise ValueError("remote spawn pin is too deeply nested") from exc
+    fields = {"source_core", "peer", "core", "route", "parent", "cwd", "name", "argv"}
+    if not isinstance(pin, dict) or pin.keys() != fields:
+        raise ValueError("remote spawn pin is missing exact native launch fields")
+    patterns = {"source_core": r"[a-f0-9]{32}", "peer": r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}",
+                "core": r"[a-f0-9]{32}", "parent": r"t[0-9a-z]+", "name": NAME_RE}
+    if any(not isinstance(pin[key], str) or not re.fullmatch(pattern, pin[key]) for key, pattern in patterns.items()):
+        raise ValueError("remote spawn pin has an invalid native identifier")
+    cwd, route, argv = (pin[key] for key in ("cwd", "route", "argv"))
+    if (pin["source_core"] == pin["core"] or not isinstance(cwd, str) or not Path(cwd).is_absolute()
+            or cwd.startswith("//") or str(Path(cwd)) != cwd or ".." in Path(cwd).parts or "\0" in cwd
+            or not isinstance(route, list) or len(route) != 3 or not isinstance(route[0], str) or not route[0]
+            or type(route[1]) is not bool or route[2] is not None and not isinstance(route[2], str)
+            or not isinstance(argv, list) or not argv or not all(isinstance(part, str) and "\0" not in part for part in argv)
+            or not argv[0]):
+        raise ValueError("remote spawn pin requires a distinct destination and exact route, checkout and command")
+    # Reject surrogate code points that a Unix path cannot represent as UTF-8.
+    cwd.encode()
+    return pin, hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def observed_remote_spawn(pin, project, action, worktree):
+    with authenticated_herdr_connection(6) as (connection, deadline):
+        source = herdr_status_call(connection, "server.status", {}, deadline)
+        if source is None or not isinstance(source.get("core"), dict) or source["core"].get("id") != pin["source_core"]:
+            raise RuntimeError("current Herdr core does not match the approved remote spawn source")
+        snapshot = herdr_status_call(connection, "terminal.list", {}, deadline, request_id=2)
+    if connected_resource_route(snapshot, pin["peer"], pin["core"]) != tuple(pin["route"]):
+        raise RuntimeError("the approved remote spawn route is unavailable or changed")
+    labels = {"hos-project": project, "hos-action": action, "hos-worktree": worktree}
+    rows = snapshot.get("terminals")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise RuntimeError("remote spawn inventory is unavailable")
+    matches = [row for row in rows if isinstance(row.get("address"), str)
+               and re.fullmatch(rf"{re.escape(pin['peer'])}/t[0-9a-z]+", row["address"])
+               and (row.get("parent"), row.get("cwd"), row.get("name"), row.get("labels"), row.get("argv"))
+               == (pin["parent"], pin["cwd"], pin["name"], labels, pin["argv"])]
+    if (len(matches) != 1 or matches[0].get("state") != "live" or type(matches[0].get("pid")) is not int
+            or matches[0]["pid"] <= 0):
+        raise RuntimeError("remote spawn has no unique matching live terminal")
+    return f"{pin['core']}:{matches[0]['address'].split('/', 1)[1]}"
+
+
+def reconcile_remote_spawn(args):
+    pin, digest = read_remote_spawn_pin(args.pin_file)
+    request = {"project": args.project}
+    holder = ("--holder", args.holder, "--generation", str(args.generation))
+    owner = managed_controller(request, "check", *holder)
+    if (owner.get("managed") is not True or owner.get("ok") is not True
+            or (owner.get("holder"), owner.get("generation")) != (args.holder, args.generation)):
+        raise RuntimeError("remote spawn reconciliation requires its active project holder")
+    worktree = hashlib.sha256(os.fsencode(pin["cwd"])).hexdigest()
+    action = managed_controller(request, "action-status", args.action_id)
+    exact = {"project": args.project, "id": args.action_id, "holder": args.holder, "generation": args.generation,
+             "kind": "spawn", "target": f"worktree:{pin['core']}:{worktree}", "payload_sha256": digest}
+    if any(action.get(key) != value for key, value in exact.items()):
+        raise RuntimeError("remote spawn pin does not match the approved recorded action")
+    if action.get("state") == "applied" and re.fullmatch(rf"{pin['core']}:t[0-9a-z]+", action.get("reference") or ""):
+        print(json.dumps(action))
+        return
+    if action.get("state") not in {"reserved", "uncertain"} or action.get("reference") is not None:
+        raise RuntimeError("remote spawn requires a pending reserved or uncertain action")
+    reference = observed_remote_spawn(pin, args.project, args.action_id, worktree)
+    receipt = managed_controller(request, "action-resolve", args.action_id, *holder,
+                                 "--outcome", "applied", "--reference", reference)
+    if any(receipt.get(key) != value for key, value in {**exact, "state": "applied", "reference": reference}.items()):
+        raise RuntimeError("remote spawn resolution did not return the exact applied action")
+    print(json.dumps(receipt))
+
+
 def remote_memory_values(result, nonce):
     if (result is None or type(result.get("code")) is not int or result["code"] != 0
             or result.get("signal") is not None or result.get("timed_out") is not False
@@ -3855,22 +3961,7 @@ def remote_resource_snapshot(alias, core, *, include_route=False):
         raise ValueError("Remote resource sampling requires a peer alias and full native core ID")
     report = {"source": "herdr", "peer": alias, "core": core, "resource_state": "unavailable", "resources": None}
     try:
-        path = herdr_status_socket()
-        if not path.is_absolute():
-            return report
-        identity = path.lstat()
-        if not stat.S_ISSOCK(identity.st_mode) or identity.st_uid != os.geteuid():
-            return report
-        deadline = time.monotonic() + 6
-        with socket.socket(socket.AF_UNIX) as connection:
-            connection.settimeout(6)
-            connection.connect(str(path))
-            creds = struct.Struct("3i")
-            _, uid, _ = creds.unpack(connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, creds.size))
-            current = path.lstat()
-            if (uid != os.geteuid() or (current.st_dev, current.st_ino, current.st_mode, current.st_uid)
-                    != (identity.st_dev, identity.st_ino, identity.st_mode, identity.st_uid)):
-                return report
+        with authenticated_herdr_connection(6) as (connection, deadline):
             before = herdr_status_call(connection, "machine.list", {}, deadline)
             route = connected_resource_route(before, alias, core)
             if route is None:
@@ -4995,6 +5086,12 @@ def main():
                                help="sample Linux or macOS host memory once on this trusted, already-connected Herdr peer")
     remote_status.add_argument("--remote-memory", nargs=2, metavar=("PEER", "CORE_ID"),
                                help="include one host memory sample from the pinned Herdr peer in the human overview")
+    reconcile = subs.add_parser("reconcile-remote-spawn", help="settle an approved pending spawn from exact live Herdr inventory")
+    reconcile.add_argument("project")
+    reconcile.add_argument("action_id")
+    reconcile.add_argument("--holder", required=True)
+    reconcile.add_argument("--generation", type=int, required=True)
+    reconcile.add_argument("--pin-file", type=Path, required=True)
     w = subs.add_parser("worktree")
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
     gp = subs.add_parser("gpu-profile", help="Show GPU context, queue limit, steps, cache and memory admission")
@@ -5119,6 +5216,7 @@ def main():
             print(json.dumps(remote_overview(), indent=2))
         elif args.cmd == "status" and args.remote_memory:
             doctor(remote_memory=remote_resource_snapshot(*args.remote_memory, include_route=True))
+        elif args.cmd == "reconcile-remote-spawn": reconcile_remote_spawn(args)
         elif args.cmd in {"doctor","status"}: doctor()
         elif args.cmd == "worktree": make_worktree(args.repo,args.task,args.ref)
         elif args.cmd == "gpu-profile": gpu_profile(args)

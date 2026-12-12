@@ -239,6 +239,37 @@ class RemoteResourceSnapshot(unittest.TestCase):
             status_calls = [row for line in calls.read_text().splitlines() if (row := json.loads(line))[0] == "status"]
         self.assertEqual(status_calls, [["status"], ["status"], ["status", *explicit]])
 
+    def test_remote_spawn_observation_requires_an_exact_unique_native_launch(self):
+        source_core = "c" * 32
+        route = registered_peer()
+        pin = {"source_core": source_core, "peer": "peer", "core": CORE,
+               "route": (route["target"], route["via"], route["session"]), "parent": "t1",
+               "cwd": WORKTREE, "name": "worker", "argv": ["private-command"]}
+        observed = {**terminal("peer/t1"), "parent": "t1", "pid": 42}
+        cases = (([route], [observed], source_core, True),
+                 ([route], [observed], "d" * 32, False),
+                 ([{**route, "target": "changed"}], [observed], source_core, False),
+                 ([route, {**route, "name": "alias"}], [observed], source_core, False),
+                 ([route], [{**observed, "argv": ["changed"]}], source_core, False),
+                 ([route], [{**observed, "parent": "t2"}], source_core, False),
+                 ([route], [{**observed, "pid": 0}], source_core, False),
+                 ([route], [observed, {**observed, "address": "peer/t2", "pid": 43}], source_core, False))
+        for machines, terminals, self_core, accepted in cases:
+            def respond(row, position):
+                if position == 1:
+                    self.assertEqual(row["method"], "server.status")
+                    return {"result": {"core": {"id": self_core}}}
+                self.assertEqual(row["method"], "terminal.list")
+                return {"result": {"machines": machines, "terminals": terminals}}
+
+            with self.subTest(machines=machines, terminals=terminals, source=self_core), self.private_rpc(respond):
+                if accepted:
+                    self.assertEqual(hos.observed_remote_spawn(pin, "private-project", "spawn-approved", WORKTREE_SHA),
+                                     CORE + ":t1")
+                else:
+                    with self.assertRaises(RuntimeError):
+                        hos.observed_remote_spawn(pin, "private-project", "spawn-approved", WORKTREE_SHA)
+
     def test_disconnected_replaced_or_ambiguous_registrations_do_not_dispatch(self):
         cases = ([registered_peer(state="unreachable")], [registered_peer(id="b" * 32)],
                  [registered_peer(), registered_peer(name="other")], [registered_peer(via="true")])

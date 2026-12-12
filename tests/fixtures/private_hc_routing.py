@@ -208,7 +208,8 @@ def probe(args):
                               run, native, collision, screen, await_screen, partition=partition,
                               peer_restart=args.peer_restart, stop_reconnect=args.stop_reconnect,
                               installed_runtime=args.installed_hos, partial_edits=args.partial_edits,
-                              source_restart=args.source_restart, spawn_receipt_loss=args.spawn_receipt_loss)
+                              source_restart=args.source_restart, spawn_receipt_loss=args.spawn_receipt_loss,
+                              operator_reconcile=args.operator_reconcile)
 
         native(source_env, "send", left, "HOS-START-CHILD")
         launched = await_screen(source_env, left, "CHILD ADDRESS ")
@@ -256,6 +257,7 @@ def main():
     fault.add_argument("--source-restart", action="store_true", help="reconcile a pending Stop after replacing the source core")
     fault.add_argument("--stop-reconnect", action="store_true", help="reconcile a scoped native Stop across private pipe loss")
     fault.add_argument("--spawn-receipt-loss", action="store_true", help="recover a committed native spawn without its reply")
+    parser.add_argument("--operator-reconcile", action="store_true", help="use the HOS operator command for spawn recovery")
     parser.add_argument("--installed-hos", type=Path, help="directory containing the installed HOS scripts to verify")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -263,6 +265,8 @@ def main():
         parser.error("use an absolute installed hc path")
     if args.installed_hos is not None and (not args.partition or not args.installed_hos.is_absolute()):
         parser.error("--installed-hos requires --partition and an absolute directory")
+    if args.operator_reconcile and not args.spawn_receipt_loss:
+        parser.error("--operator-reconcile requires --spawn-receipt-loss")
     if args.outside_netns is None:
         bwrap = shutil.which("bwrap")
         if not bwrap:
@@ -296,6 +300,8 @@ def main():
             argv.append("--stop-reconnect")
         if args.spawn_receipt_loss:
             argv.append("--spawn-receipt-loss")
+        if args.operator_reconcile:
+            argv.append("--operator-reconcile")
         if args.installed_hos is not None:
             argv += ["--installed-hos", str(PRIVATE_RUNTIME)]
         return subprocess.run(argv, timeout=50).returncode

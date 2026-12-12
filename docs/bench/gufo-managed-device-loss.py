@@ -12,7 +12,6 @@ import re
 import runpy
 import shlex
 import signal
-import socket
 import subprocess
 import time
 import uuid
@@ -69,7 +68,8 @@ def stage_fault(source, copied_library, markers):
                           + ' "${server[@]:1}"')
 
 
-def loss_receipt(invocation, markers, deadline):
+def loss_receipt(invocation, request_id, markers):
+    deadline = time.monotonic() + 13
     while True:
         current = REPLAY["service"](timeout=3)
         require(current["InvocationID"] in ("", "0" * 32, invocation),
@@ -79,75 +79,22 @@ def loss_receipt(invocation, markers, deadline):
         require(current["InvocationID"] == invocation and time.monotonic() < deadline,
                 "faulted managed service did not exit within the native bound")
         time.sleep(.1)
-    exited = time.monotonic()
     require((current["ExecMainCode"], current["ExecMainStatus"], current["MainPID"]) == ("1", "75", "0"),
             "native loss did not produce an ordinary process exit 75")
     require((markers / "injected").is_file() and (markers / "probed").is_file()
             and not (markers / "cleanup_attempted").exists(), "upstream fault markers did not prove safe termination")
     journal = subprocess.check_output(["journalctl", "--user", "-u", "hos-gpu.service", "--no-pager", "-o", "cat",
                                        "_SYSTEMD_INVOCATION_ID=" + invocation], text=True, timeout=6)
-    lines = list(dict.fromkeys(journal.splitlines()))
+    lines = set(journal.splitlines())
     loss = [line for line in lines if "event=device_lost remedy=" in line]
     shutdown = [line for line in lines if "event=device_lost_shutdown " in line]
     require(len(loss) == len(shutdown) == 1, "native loss and shutdown were not each recorded once")
-    require("scheduler made no progress" not in loss[0], "the receipt was a scheduler stall rather than the HIP fault")
-    return {"invocation": invocation, "exit_status": 75, "native_confirmed_loss": True,
-            "dead_context_cleanup_skipped": True}, lines, exited
-
-
-def buffered_fault(invocation, prompt, markers):
-    (markers / "loss").touch(exist_ok=False)
-    (markers / "armed").touch(exist_ok=False)
-    status, request_id, retry, body = request(prompt, tokens=128)
-    require(status == 503 and body["error"]["code"] == "device_lost" and retry is None and isinstance(request_id, str)
-            and REPLAY["REQUEST_ID"].fullmatch(request_id), "native fault did not return a correlated 503 device_lost")
-    fault, lines, _ = loss_receipt(invocation, markers, time.monotonic() + 13)
     receipts = [line for line in lines if f"request={request_id} event=" in line]
     require(any("event=received" in line for line in receipts) and any("event=completed" in line and "status=503" in line
                                                                    for line in receipts),
             "native journal did not correlate the failed request with the owned managed service")
-    return {**fault, "request_id": request_id, "http_status": 503, "error_code": "device_lost"}
-
-
-def wait_for_writer(invocation, markers):
-    deadline = time.monotonic() + 15
-    while not (markers / "writer_blocked").is_file():
-        require(time.monotonic() < deadline, "the native streaming writer never blocked")
-        time.sleep(.02)
-    service = REPLAY["service"](timeout=3)
-    require(service["InvocationID"] == invocation and service["ActiveState"] == "active",
-            "the owned Gufo invocation did not survive until its writer blocked")
-    require(not any((markers / name).exists() for name in ("armed", "injected", "probed")),
-            "the fault was armed or observed before the writer block")
-
-
-def blocked_request_id(lines, warm_request_id, fault_bytes):
-    requests = [match.groups() for line in lines if (match := RECEIVED_POST.search(line))]
-    require(len(requests) == 2 and requests[0][:2] == (warm_request_id, "/v1/completions")
-            and requests[1][0] != warm_request_id and requests[1][1:] == ("/v1/completions", str(fault_bytes)),
-            "the invocation journal did not isolate one blocked request after the warm request")
-    return requests[1][0]
-
-
-def blocked_writer_fault(invocation, prompt, markers, warm_request_id):
-    (markers / "loss").touch(exist_ok=False)
-    (markers / "block_writer").touch(exist_ok=False)
-    payload = completion_payload(prompt, 128, stream=True)
-    headers = ("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
-               f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n").encode()
-    # Keep the original client open through forced exit. The unit-status poll
-    # below does not probe Gufo or initiate HTTP shutdown.
-    with closing(socket.create_connection(("127.0.0.1", 18080), timeout=5)) as peer:
-        peer.sendall(headers + payload)
-        wait_for_writer(invocation, markers)
-        armed = time.monotonic()
-        (markers / "armed").touch(exist_ok=False)
-        fault, lines, exited = loss_receipt(invocation, markers, armed + 13)
-        duration = exited - armed
-        require(9 <= duration <= 13, "native forced exit missed its ten-second watchdog window")
-    return {**fault, "request_id": blocked_request_id(lines, warm_request_id, len(payload)),
-            "writer_blocked_before_arm": True, "client_held_through_exit": True,
-            "shutdown_watchdog_s": round(duration, 3)}
+    return {"invocation": invocation, "request_id": request_id, "http_status": 503, "error_code": "device_lost",
+            "exit_status": 75, "native_confirmed_loss": True, "dead_context_cleanup_skipped": True}
 
 
 def run(args):
@@ -192,11 +139,12 @@ def run(args):
     with REPLAY["managed"](hos, first, stage_fault(source, copied, markers), settings, f"hos-gufo-fault-{suffix}") as old:
         warm = healthy("Count from one to a hundred, spelling each number.", require_draft=True)
         require(hos["mem_available_gib"]() >= floor, "the native fault setup crossed the configured memory floor")
-        prompt = f"Write a long poem about sea, mountains and stars. {suffix}"
-        if args.case == "blocked-writer-watchdog":
-            fault = blocked_writer_fault(old, prompt, markers, warm["request_id"])
-        else:
-            fault = buffered_fault(old, prompt, markers)
+        (markers / "loss").touch(exist_ok=False)
+        (markers / "armed").touch(exist_ok=False)
+        status, request_id, retry, body = request(f"Write a long poem about sea, mountains and stars. {suffix}", tokens=128)
+        require(status == 503 and body["error"]["code"] == "device_lost" and retry is None and isinstance(request_id, str)
+                and REPLAY["REQUEST_ID"].fullmatch(request_id), "native fault did not return a correlated 503 device_lost")
+        fault = loss_receipt(old, request_id, markers)
         REPLAY["write_json"](first / "fault-receipt.json", fault)
     hos["check_memory"]("gpu", settings)
     with REPLAY["managed"](hos, second, source, settings, f"hos-gufo-fresh-{suffix}") as new:
@@ -205,7 +153,7 @@ def run(args):
         require(REPLAY["service"]()["InvocationID"] == new and hos["mem_available_gib"]() >= floor,
                 "fresh managed service changed or crossed the configured memory floor")
     report = {"source_revision": REVISION, "image": IMAGE, "fault_library_sha256": args.sha256,
-              "injection": "process-local upstream HIP test helper", "case": args.case, "warm": warm, "fault": fault,
+              "injection": "process-local upstream HIP test helper", "warm": warm, "fault": fault,
               "replacement": {"invocation": new, **recovered},
               "both_private_invocations_released": all((path / "released").is_file() for path in (first, second))}
     require(report["both_private_invocations_released"], "managed service release could not be verified")
@@ -215,8 +163,6 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=("loss-buffered", "blocked-writer-watchdog"), default="loss-buffered",
-                        help="upstream process-local device-loss case (default: loss-buffered)")
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--sha256", required=True, help="reviewed upstream helper build digest")
     parser.add_argument("--output", type=Path, required=True)

@@ -299,12 +299,15 @@ and external NPU holders matched the pre-run checks. The injected request
 was sent once. Physical reset, scheduler-stall expiry, and automatic gateway
 replacement after a real GPU failure remain separate acceptance checks.
 
-Add `--case blocked-writer-watchdog` to exercise Gufo's built-in forced-exit
-watchdog. The same guarded launcher keeps one streaming client connected
-while the upstream helper blocks its HTTP writer. The test arms one HIP
-fault only after the writer blocks, correlates the single fault request to
-the managed invocation, and requires native loss, shutdown and ordinary
-exit status 75 between nine and thirteen seconds after arming. It then
-starts a fresh managed invocation and verifies a new completion and
-cleanup. The forced-exit watchdog starts after confirmed device loss.
-Expiry of the configurable scheduler stall timer is a separate check.
+### Blocked-writer probe on the pinned image
+
+A 2026-12-12 host run tried the pinned upstream blocked-writer case with the
+same managed Q4/MTP profile. The warm request and the streaming request
+completed, including all 128 requested streaming tokens. The helper did
+not record its writer-block marker, so the wrapper left the fault disarmed.
+The service and all four leases returned to their pre-run state.
+
+The pinned server uses the asynchronous Rust HTTP transport. Qualification
+of its blocked-writer shutdown path remains open. This outcome leaves the
+verified buffered device loss and the configurable scheduler timer as
+separate tests. [Pinned upstream case](https://github.com/gufo-org/gufo/blob/06aea4c2a05a199eb053e10a14ec6ee4b858673f/tests/functional/device_loss.py)

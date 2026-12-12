@@ -182,6 +182,53 @@ class RemoteResourceSnapshot(unittest.TestCase):
                                                "available_memory_bytes": 20 << 30})
         self.assertEqual(actual["route"], ("private-custom-command", True, "private-linux"))
 
+    def test_pinned_sampling_refuses_changed_source_or_transport_before_dispatch(self):
+        source = "c" * 32
+        route = registered_peer()
+        pin = {"source_core": source, "peer": "peer", "core": CORE,
+               "route": (route["target"], route["via"], route["session"])}
+        for observed_core, machines in (
+                ("d" * 32, [route]), (source, [{**route, "target": "changed"}]),
+                (source, [{**route, "via": False}]), (source, [{**route, "session": "changed"}])):
+            def respond(row, position):
+                if position == 1:
+                    self.assertEqual(row["method"], "server.status")
+                    return {"result": {"core": {"id": observed_core}}}
+                self.assertEqual(row["method"], "machine.list")
+                return {"result": {"machines": machines}}
+
+            with self.subTest(observed_core=observed_core, machines=machines), self.private_rpc(respond) as requests:
+                report = hos.remote_resource_snapshot("peer", CORE, route_pin=pin)
+            self.assertIsNone(report["resources"])
+            methods = ["server.status", "machine.list"] if observed_core == source else ["server.status"]
+            self.assertEqual([row["method"] for row in requests], methods)
+        with patch.object(hos, "herdr_status_socket", side_effect=AssertionError("mismatched pin accessed the socket")):
+            with self.assertRaisesRegex(ValueError, "do not match the approved route pin"):
+                hos.remote_resource_snapshot("other", CORE, route_pin=pin)
+
+    def test_human_pinned_sample_renders_the_same_authenticated_inventory(self):
+        source = "c" * 32
+        machine_row = registered_peer()
+        route = ("private-custom-command", True, "private-mac")
+        pin = {"source_core": source, "peer": "peer", "core": CORE, "route": route}
+
+        def respond(row, position):
+            self.assertEqual(row["method"], ("server.status", "machine.list", "machine.exec", "terminal.list")[position - 1])
+            if position == 1:
+                return {"result": {"core": {"id": source}}}
+            if position == 3:
+                return {"result": native_sample(row["params"]["argv"][-1], linux=True)}
+            return {"result": {"machines": [machine_row], "terminals": [terminal("peer/t1")]}}
+
+        with self.private_rpc(respond):
+            actual = hos.remote_resource_snapshot("peer", CORE, include_route=True, route_pin=pin)
+        with patch.object(hos, "herdr_status_snapshot", side_effect=AssertionError("replaced display source")), \
+                patch.object(hos, "remote_managed_actions"):
+            lines = "\n".join(hos.remote_status_lines(remote_memory=actual))
+        self.assertIn("host memory 20.0 of 24.0 GiB available", lines)
+        self.assertIn("remote: peer/t1 worker (live, idle)", lines)
+        self.assertNotIn("private-custom-command", lines)
+
     def test_read_only_overview_still_uses_only_terminal_list(self):
         with self.private_rpc(lambda *_: {"result": {"machines": [registered_peer()], "terminals": []}}) as requests:
             peer, = hos.remote_overview()["peers"]
@@ -232,12 +279,13 @@ class RemoteResourceSnapshot(unittest.TestCase):
             for name in ("hc", "id"):
                 (path / name).symlink_to("/usr/bin/true")
             explicit = ["--remote-memory", "peer", CORE]
-            for arguments in ([], [], explicit):
+            with_pin = [*explicit, "--remote-route-pin", str(path / "approved.json")]
+            for arguments in ([], [], explicit, with_pin):
                 result = subprocess.run([SCRIPTS / "hos-dash", *arguments], env={"PATH": f"{root}:/usr/bin:/bin"},
                                         capture_output=True, text=True, timeout=5, check=True)
                 self.assertIn("remote: fixture", result.stdout)
             status_calls = [row for line in calls.read_text().splitlines() if (row := json.loads(line))[0] == "status"]
-        self.assertEqual(status_calls, [["status"], ["status"], ["status", *explicit]])
+        self.assertEqual(status_calls, [["status"], ["status"], ["status", *explicit], ["status", *with_pin]])
 
     def test_remote_spawn_observation_requires_an_exact_unique_native_launch(self):
         source_core = "c" * 32

@@ -93,4 +93,34 @@ python3 -B tests/fixtures/private_claude_mem_observer.py --check-opencode-hook \
 
 The fixture copies the V2 plugin from the verified release archive into the private OpenCode plugin directory. Two scripted loopback turn requests drive one native `read` with the original synthetic file path and marker. The plugin delegates one Read observation and one separate session summary through the actual HOS observer gateway. Both upstream observer calls carry no Authorization header. The fixture verifies the observation in the native API and checks that both records link to the exact native OpenCode session ID, `opencode` source and `fixture/alpha` project in SQLite. The main Claude Code fixture continues to cover pause, foreground deferral and same-name project isolation. [Pinned OpenCode plugin integration](https://github.com/thedotmack/claude-mem/blob/v17.3.5/docs/public/platform-integration.mdx#supported-harnesses)
 
-The [native Codex fixture](CODEX_CLAUDE_MEM_OBSERVER.md) verifies private prompt, post-tool observation and Stop summary intake. Real NPU routing and preemption under foreground and exclusive workloads, prolonged contention, production worker lifecycle and observer accuracy on real logs remain open.
+The [native Codex fixture](CODEX_CLAUDE_MEM_OBSERVER.md) verifies private prompt, post-tool observation and Stop summary intake. Active-workload preemption, prolonged contention, production worker lifecycle and observer accuracy on real logs remain open.
+
+## Physical managed NPU observation
+
+With the workstation NPU free and the managed service inactive, run the
+opt-in observer trial with the reviewed archive and local runtime binaries.
+
+```bash
+python3 -B tests/fixtures/private_claude_mem_physical_observer.py \
+  --archive "$cmem_fixture_dir/claude-mem-17.3.5.tgz" \
+  --bun "$(command -v bun)" --node "$(command -v node)"
+```
+
+The native worker starts with a disposable store and synthetic `Read`
+event. Its loopback-only Bubblewrap network reaches one private gateway
+socket through a Unix relay. The gateway uses the installed FastFlowLM
+service, the balanced MiniCPM model, and the real HOS agent and device
+leases. The foreground-lock and pause controls probe the same handler
+directly. The intervening native observation must retain the synthetic
+error, exact run ID, and original file path in SQLite and the observation
+API. The runner compares the exact service invocation, checks real token
+usage, reaps its owned model and verifies selector restoration. The
+checks cover a single physical observation and live gateway deferral.
+
+The physical pilot on 2026-12-12 used `minicpm5:15b-a2.5b`. The real
+gateway returned HTTP 503 with the foreground slot held, 200 for the
+native observation, and 503 when paused. FastFlowLM reported 2,120 input
+and 218 output tokens. One native observation was committed. The
+owned model unloaded and the original selector was restored. The
+foreground control held the real slot lock without a competing
+generation.

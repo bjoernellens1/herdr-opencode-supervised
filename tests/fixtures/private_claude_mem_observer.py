@@ -208,7 +208,7 @@ def worker_json(path, port=WORKER_PORT):
 
 
 @contextmanager
-def native_worker(env, expected_version, port=WORKER_PORT):
+def native_worker(env, expected_version, port=WORKER_PORT, *, llm_timeout_ms=LLM_TIMEOUT_MS):
     log = ROOT / "claude-mem-worker.log"
     with log.open("ab") as saved:
         worker = subprocess.Popen([*WORKER, "--daemon"], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
@@ -235,7 +235,7 @@ def native_worker(env, expected_version, port=WORKER_PORT):
                         "CLAUDE_MEM_CHROMA_ENABLED": "false", "CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER": "off",
                         "CLAUDE_MEM_WORKER_AUTOSTART": "false", "CLAUDE_MEM_TRANSCRIPTS_ENABLED": "false",
                         "CLAUDE_MEM_SERVER_VECTOR_SEARCH": "false",
-                        "CLAUDE_MEM_LLM_TIMEOUT_MS": LLM_TIMEOUT_MS,
+                        "CLAUDE_MEM_LLM_TIMEOUT_MS": llm_timeout_ms,
                         "CLAUDE_MEM_OPENAI_COMPAT_BASE_URL": f"http://127.0.0.1:{GATEWAY_PORT}/observer/v1"}
             require(all(str(settings.get(key)).lower() == value for key, value in expected.items()),
                     "native worker effective settings conflict with the fixture")

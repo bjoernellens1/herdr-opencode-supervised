@@ -552,15 +552,19 @@ class SignalLogCLI(QuotaBase):
         self.assertEqual(latest["status"], "exhausted")
         self.assertEqual(len(self.signal_rows()), 1)
 
-    def pinned_claude_takeover(self):
+    def pinned_claude_takeover(self, *, verified=False, earlier_session=None):
         self.env.update(HOS_SUPERVISOR_PROJECT="claude-handback", HOS_SUPERVISOR_AUTO_FAILOVER="1")
         self.sup("init", "--holder", "claude:original")
         pin = dict(self.env, HOS_SUPERVISOR_ID="claude:original", HOS_SUPERVISOR_GEN="1")
+        if earlier_session is not None:
+            self.hook("claude", json.dumps(dict(CLAUDE_LIMIT, session_id=earlier_session)), "--pinned", env=pin)
         self.hook("claude", json.dumps(CLAUDE_LIMIT), "--pinned", env=pin)
         exhausted = self.quota_status("claude")["signal_id"]
-        attempt = self.sup_json("activation-reserve", "--source", "claude", "--cloud-holder", "claude:original",
-                                "--local-holder", "local-supervisor", "--generation", "1", "--signal-id", str(exhausted),
-                                "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')["attempt"]
+        activation = ("--source", "claude", "--cloud-holder", "claude:original", "--local-holder", "local-supervisor",
+                      "--generation", "1", "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}',
+                      *(("--verified-feed",) if verified else ()))
+        planned = self.sup_json("activation-plan", *activation)
+        attempt = self.sup_json("activation-reserve", *activation, "--signal-id", str(planned["signal_id"]))["attempt"]
         receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
         self.assertEqual(self.sup_json("activation-finalize", "--receipt",
                                        json.dumps(dict(receipt, outcome="ready", terminal="fixture-local")))["state"], "active")
@@ -588,6 +592,47 @@ class SignalLogCLI(QuotaBase):
         owner = self.sup_json(*stage, str(recovered["id"]))["owner"]
         self.assertEqual((owner["holder"], owner["generation"], owner["pending_holder"]),
                          ("local-supervisor", 2, "claude:original"))
+
+    def test_verified_claude_handback_checks_recovery_session_at_write_stage_and_claim(self):
+        pin, exhausted, stage = self.pinned_claude_takeover(verified=True, earlier_session="another-thread")
+        before = self.signal_rows()
+        self.assertEqual(len(before), 2)
+        recovery = ("signal", "--source", "claude", "--kind", "quota_recovered", "--expect-exhausted", str(exhausted),
+                    "--expect-holder", "claude:original", "--expect-generation", "1", "--dedupe", f"ok|{exhausted}")
+        for detail in ('{"session_id":"another-thread"}', "{}", '{"session_id":"s1","session_id":"s1"}'):
+            with self.subTest(detail=detail):
+                self.assertEqual(self.sup_json(*recovery, "--detail", detail), {"stale": True})
+        self.assertEqual(self.signal_rows(), before)
+
+        self.hook("claude", json.dumps(CLAUDE_STOP), "--pinned", env=pin)
+        recovered = self.signal_rows()[-1]
+        self.assertEqual(json.loads(recovered["detail"]), {"session_id": "s1"})
+        db_path = self.state / "supervisor.db"
+        with closing(sqlite3.connect(db_path)) as db:
+            # The first verified report starts the episode, but the latest
+            # verified observation is the one approved for this activation.
+            self.assertEqual(db.execute("SELECT a.signal_id, f.observation_id FROM activations a "
+                                        "JOIN verified_activation_feeds f ON f.attempt_id=a.id").fetchone(),
+                             (before[0]["id"], exhausted))
+
+        def preexisting_detail(detail):
+            with closing(sqlite3.connect(db_path)) as old, old:
+                old.execute("UPDATE signals SET detail=? WHERE id=?", (detail, recovered["id"]))
+
+        stage += (str(recovered["id"]),)
+        claim = ("handback-claim", "--attempt", stage[2], "--holder", "claude:original",
+                 "--generation", "2", "--checkpoint-sequence", "1", "--approve")
+        preexisting_detail('{"session_id":"another-thread"}')
+        self.assertIn("no matching fresh recovery", self.sup(*stage, expect=4).stderr)
+        self.assertEqual(self.sup_json("owner")["state"], "active")
+        preexisting_detail(recovered["detail"])
+        self.assertEqual(self.sup_json(*stage)["owner"]["state"], "managed_handback_pending")
+        preexisting_detail('{"session_id":"another-thread"}')
+        self.assertIn("no matching fresh recovery", self.sup(*claim, expect=4).stderr)
+        self.assertEqual(self.sup_json("owner")["state"], "managed_handback_pending")
+        preexisting_detail(recovered["detail"])
+        owner = self.sup_json(*claim)["owner"]
+        self.assertEqual((owner["holder"], owner["generation"], owner["state"]), ("claude:original", 3, "active"))
 
     def test_pinned_activation_refuses_handback_from_later_unpinned_claude_episode(self):
         _, exhausted, stage = self.pinned_claude_takeover()

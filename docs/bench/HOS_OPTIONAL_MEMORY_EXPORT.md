@@ -55,6 +55,19 @@ the exact native assistant event supplies visible text even when the message
 also contains other block types. The artifact contains only provenance metadata
 and digests. Both runs use zero model requests.
 
+For a branch-bound checkpoint, Claude's selected assistant row must record
+the approved branch. Codex checks the rollout header as session-level
+evidence. Per-turn Codex branch attribution remains unverified. The private
+replay rejects a mismatched native branch with the correct checkout and
+revision before writing any export.
+
+```bash
+for source in claude codex; do
+  python3 -B tests/fixtures/private_memex_export.py --source "$source" \
+    --memex /absolute/path/to/pinned/memex --different-native-branch
+done
+```
+
 ## Reviewed Claude-Mem observation export
 
 `hos-context claude-mem-export` prepares one digest-only artifact from a

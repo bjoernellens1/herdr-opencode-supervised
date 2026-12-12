@@ -60,6 +60,8 @@ Procedure, per round: start the GPU model (Qwen4, `hos-qwen4`) and drive it alon
 
 Each round requires positive throughput for both models in their solo and concurrent phases. The report records `request_overlap_s`, the longest interval when successful GPU and NPU requests were both in flight as measured by the client. A round needs positive request overlap to pass. Use GPU and XRT telemetry during physical qualification to verify device activity and rule out unrelated workloads.
 
+The report also requires verified final shutdown of both managed services. It records cleanup errors by backend and preserves the original error if the run was already interrupted or failed.
+
 ## F. Token economy and quality
 
 Create 20+ bounded tasks (navigation, mechanical edits, test creation, simple bugfixes, log triage), fixed acceptance tests. For each supervisor separately, compare cloud-only vs cloud+local GPU vs cloud+small NPU for eligible tasks, using identical starting trees and no contamination between arms. Log accepted/failed/retried tasks, elapsed time including cold load and review, local tokens if available, supervisor cloud tokens, scope violations, test failures and cost per accepted task. Require no degradation on critical acceptance criteria. Tune reasoning/quantization and role routing only after evidence.

@@ -3110,8 +3110,10 @@ def evaluate_overlap(report, th):
 
 def evaluate_worker_overlap(report, th):
     rounds = report.get("rounds", [])
+    cleanup_verified = report.get("cleanup", {}).get("verified") is True
     checks = [check("completed rounds", len(rounds), th["pairs"],
-                    len(rounds) >= th["pairs"] and report.get("status") == "completed")]
+                    len(rounds) >= th["pairs"] and report.get("status") == "completed"),
+              check("managed server cleanup verified", cleanup_verified, True, cleanup_verified)]
     overlapping = sum(0 < (r.get("request_overlap_s") or 0) < math.inf for r in rounds)
     checks.append(check("rounds with overlapping requests", overlapping, len(rounds),
                         bool(rounds) and overlapping == len(rounds)))
@@ -3141,8 +3143,11 @@ def render_markdown(report):
                      f" | {'ok' if c['ok'] else 'EXCEEDED'} |")
     if report.get("kernel_errors"):
         lines += ["", "## Kernel log errors", "", *["    " + e for e in report["kernel_errors"]]]
+    raw = {k: report.get(k) for k in ("pairs", "rounds", "npu", "mem", "warmup")}
+    if "cleanup" in report:
+        raw["cleanup"] = report["cleanup"]
     lines += ["", "## Metadata", "", "```json", json.dumps(report["meta"], indent=2), "```", "", "## Raw runs", "", "```json",
-              json.dumps({k: report.get(k) for k in ("pairs", "rounds", "npu", "mem", "warmup")}, indent=2), "```", ""]
+              json.dumps(raw, indent=2), "```", ""]
     return "\n".join(lines)
 
 def finish_validation(report, checks, out, name):
@@ -3161,9 +3166,10 @@ def validation_meta(args, th):
             "args": {k: v for k, v in vars(args).items() if k != "func"}}
 
 @contextlib.contextmanager
-def validation_session():
+def validation_session(*, cleanup=None):
     """Admission + gpu + npu leases (like hos experiment) with both managed servers stopped; every server
-    started through start() is stopped again on every exit path, then the leases are dropped."""
+    started through start() is stopped again on exit, then the leases are dropped. Record final stop results
+    in cleanup when the caller provides it."""
     started = []
     with contextlib.ExitStack() as stack:
         reservation_fds = acquire(stack, [experiment_lock("gpu"), experiment_lock("npu")], wait=True)
@@ -3185,7 +3191,11 @@ def validation_session():
                 try:
                     stop(backend)
                 except BaseException as exc:
+                    if cleanup is not None:
+                        cleanup["errors"].append({"backend": backend, "error": repr(exc)})
                     print(f"CLEANUP FAILED for {backend}: {exc}", file=sys.stderr)
+            if cleanup is not None:
+                cleanup["verified"] = not cleanup["errors"]
 
 def run_workload(command, log, timeout, regex, fds):
     start = CLOCK()
@@ -3260,11 +3270,12 @@ def validate_worker_overlap(args):
     npu_model, gpu_model = NPU_PROFILES[args.npu_profile], MODELS["gpu"]
     name = "worker-overlap-" + time.strftime("%Y%m%d-%H%M%S")
     out = Path(args.out) if args.out else VALIDATION_DIR / name
+    cleanup = {"verified": False, "errors": []}
     report = {"title": "hos validate worker-overlap: GPU LLM + NPU LLM at the same time", "status": "running",
-              "rounds": [], "meta": validation_meta(args, th)}
+              "rounds": [], "meta": validation_meta(args, th), "cleanup": cleanup}
     since, sampler = time.strftime("%Y-%m-%d %H:%M:%S"), MemSampler()
     try:
-        with validation_session() as (_, start):
+        with validation_session(cleanup=cleanup) as (_, start):
             need = footprint_gib("gpu", env) + footprint_gib(args.npu_profile, env)
             if mem_available_gib() - need < th["floor"]:
                 raise RuntimeError(f"Memory admission refused: MemAvailable {mem_available_gib():.1f} GiB - both "
@@ -3299,7 +3310,9 @@ def validate_worker_overlap(args):
                                          "gpu_both": both["gpu"].tps, "npu_both": both["npu"].tps,
                                          "request_overlap_s": overlap_s,
                                          "errors": [e for d in drivers for e in d.errors]})
-            report["status"] = "completed"
+        if not cleanup["verified"]:
+            raise RuntimeError("Final GPU/NPU server cleanup could not be verified")
+        report["status"] = "completed"
     except BaseException as exc:
         report["status"], report["error"] = "aborted", repr(exc)
         raise

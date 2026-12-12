@@ -179,6 +179,7 @@ class Evaluation(unittest.TestCase):
 
     def worker_report(self, gpu=(100, 90), npu=(20, 18), **over):
         report = {"status": "completed", "kernel_log_available": True, "kernel_errors": [], "mem": {"min_gib": 40.0},
+                  "cleanup": {"verified": True, "errors": []},
                   "rounds": [{"gpu_alone": gpu[0], "gpu_both": gpu[1], "npu_alone": npu[0], "npu_both": npu[1],
                               "request_overlap_s": 1.0, "errors": []} for _ in range(3)]}
         report.update(over)
@@ -198,6 +199,11 @@ class Evaluation(unittest.TestCase):
                     report = self.worker_report()
                     report["rounds"][1][key] = value
                     self.assertFalse(self.passed(hos.evaluate_worker_overlap(report, self.TH)))
+
+    def test_worker_overlap_requires_verified_cleanup(self):
+        for cleanup in ({}, {"verified": False}):
+            with self.subTest(cleanup=cleanup):
+                self.assertFalse(self.passed(hos.evaluate_worker_overlap(self.worker_report(cleanup=cleanup), self.TH)))
 
     def test_request_overlap_requires_a_positive_intersection(self):
         self.assertEqual(hos.longest_request_overlap([(0, 2), (4, 7)], [(2, 4), (7, 8)]), 0)
@@ -312,6 +318,7 @@ class Validation(Base):
         self.assertNotIn("touch ", out.getvalue())
         report = json.loads(next((self.root / "w").glob("*.json")).read_text())
         self.assertTrue(report["within_reference"])
+        self.assertEqual(report["cleanup"], {"verified": True, "errors": []})
         self.assertEqual(len(report["rounds"]), 2)
         self.assertTrue(all(r["request_overlap_s"] > 0 for r in report["rounds"]))
         self.assertEqual(reservations, [("held",) * 4] * 4)
@@ -319,6 +326,34 @@ class Validation(Base):
             self.assertEqual(hos.lease_status(name), "free")
         self.assertEqual(self.events[-2:], ["stop-npu", "stop-gpu"])
         self.assertIn("ctl-start-hos-gpu.service", self.events)
+
+    def test_worker_overlap_aborts_when_final_cleanup_fails(self):
+        args = argparse.Namespace(pairs=1, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,
+                                  load_seconds=0.05, max_tps_drop=15.0, what="worker-overlap")
+
+        def stop(backend):
+            self.events.append("stop-" + backend)
+            if backend == "npu" and self.events.count("stop-npu") == 3:
+                raise RuntimeError("could not read NPU state")
+
+        with patch.object(hos, "require_local_gpu_model"), patch.object(hos, "stop", side_effect=stop), \
+             patch.object(hos, "longest_request_overlap", return_value=1.0), \
+             patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaisesRegex(RuntimeError, "Final GPU/NPU server cleanup could not be verified"):
+                hos.validate(args)
+        report = json.loads(next((self.root / "w").glob("*.json")).read_text())
+        self.assertEqual(report["status"], "aborted")
+        self.assertEqual(len(report["rounds"]), 1)
+        self.assertFalse(report["within_reference"])
+        self.assertEqual([c["name"] for c in report["checks"] if not c["ok"]],
+                         ["completed rounds", "managed server cleanup verified"])
+        self.assertEqual(report["cleanup"], {"verified": False, "errors": [
+            {"backend": "npu", "error": "RuntimeError('could not read NPU state')"},
+        ]})
+        self.assertIn("could not read NPU state", next((self.root / "w").glob("*.md")).read_text())
+        self.assertEqual(self.events[-2:], ["stop-npu", "stop-gpu"])
+        self.assertEqual(hos.lease_status("gpu"), "free")
+        self.assertEqual(hos.lease_status("npu"), "free")
 
     def test_worker_overlap_interrupt(self):
         args = argparse.Namespace(pairs=2, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,
@@ -330,11 +365,21 @@ class Validation(Base):
                 if calls["n"] == 2:
                     raise KeyboardInterrupt
             return 100, 5.0
+        def stop(backend):
+            self.events.append("stop-" + backend)
+            if backend == "npu" and self.events.count("stop-npu") == 2:
+                raise RuntimeError("could not read NPU state")
+
         with patch.object(hos, "require_local_gpu_model"), patch.object(hos, "chat_request", side_effect=request), \
-             patch("sys.stdout", new_callable=io.StringIO):
+             patch.object(hos, "stop", side_effect=stop), patch("sys.stdout", new_callable=io.StringIO), \
+             patch("sys.stderr", new_callable=io.StringIO):
             with self.assertRaises(KeyboardInterrupt):
                 hos.validate(args)
-        self.assertIn("stop-gpu", self.events[2:])
+        report = json.loads(next((self.root / "w").glob("*.json")).read_text())
+        self.assertEqual(report["error"], "KeyboardInterrupt()")
+        self.assertFalse(report["cleanup"]["verified"])
+        self.assertEqual(report["cleanup"]["errors"][0]["backend"], "npu")
+        self.assertEqual(self.events[-2:], ["stop-npu", "stop-gpu"])
         self.assertEqual(hos.lease_status("gpu"), "free")
 
 if __name__ == "__main__":

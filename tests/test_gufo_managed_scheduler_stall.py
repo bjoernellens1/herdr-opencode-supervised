@@ -35,7 +35,8 @@ class GufoManagedSchedulerStall(unittest.TestCase):
     def test_receipt_requires_one_exact_configured_timeout(self):
         classify = RUNNER["native_stall_events"]
         rows = witness()
-        result = classify([*rows, rows[-1]], EXPECTED, HELD)
+        duplicate_copies = [{**row, "MESSAGE": row["MESSAGE"] + "\n"} for row in rows]
+        result = classify([*rows, *duplicate_copies], EXPECTED, HELD)
         self.assertEqual(result["scheduler_expiry_s"], 62)
         self.assertEqual(result["exit_status"], 75)
         for reason in ("HIP error", "scheduler made no progress for 300000 ms"):

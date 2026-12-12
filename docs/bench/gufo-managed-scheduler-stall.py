@@ -173,7 +173,8 @@ def native_stall_events(journal, expected, held):
     for row in journal:
         line = row.get("MESSAGE")
         if isinstance(line, str):
-            messages.setdefault(line, int(row["__MONOTONIC_TIMESTAMP"]))
+            # Podman and the unit log the same line with different line endings.
+            messages.setdefault(line.rstrip("\r\n"), int(row["__MONOTONIC_TIMESTAMP"]))
     posts = [match.groups() for line in messages if (match := BASE["RECEIVED_POST"].search(line))]
     require(len(posts) == len(expected) and all(
         request_id == wanted["request_id"] and path == "/v1/completions"

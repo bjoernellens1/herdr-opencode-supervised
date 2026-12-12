@@ -41,9 +41,36 @@ ANSWER = "HOS-LAUNCHER-7"
 SCOPED_SEED_NAME = "scope-pi-seed"
 PHYSICAL_SOCKET = "/physical-gufo.sock"
 PHYSICAL_TASK = f"Reply with only {ANSWER}. Do not use any tools or inspect any files."
-PHYSICAL_PROMPT = ("Execute the bounded task below; return a short evidence report. "
-                   "Do not launch GPU/NPU jobs or background processes (accelerators are hidden from your shell).\n\n"
-                   + PHYSICAL_TASK)
+WORKER_SCOPE = "Do not launch GPU/NPU jobs or background processes (accelerators are hidden from your shell).\n\n"
+INITIAL_LEAD = "Execute the bounded task below; return a short evidence report. "
+RESUME_LEAD = ("Continue your previous session. The supervisor sends this update; it supersedes conflicting "
+               "earlier instructions. Return a short evidence report.\n\n")
+PHYSICAL_PROMPT = INITIAL_LEAD + WORKER_SCOPE + PHYSICAL_TASK
+RECOVERY_KEY = "HOS-PARENT-RECOVERY-29"
+RECOVERY_STARTED = "HOS-PARENT-SEED-STARTED"
+RECOVERY_TASK = (f"Remember the exact key {RECOVERY_KEY}. Start your reply with the exact line {RECOVERY_STARTED}. "
+                 "Then write 96 numbered lines, each in the form '1. retained private note'. "
+                 "Continue through 96. Do not inspect files or use tools.")
+RECOVERY_UPDATE = "Reply with only the exact key from my previous turn. Do not inspect files or use tools."
+RECOVERY_PROMPTS = (INITIAL_LEAD + WORKER_SCOPE + RECOVERY_TASK, RESUME_LEAD + WORKER_SCOPE + RECOVERY_UPDATE)
+
+
+def message_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and all(part.get("type") == "text" for part in content):
+        return "".join(part["text"] for part in content)
+    return None
+
+
+def recovery_turn(messages):
+    users = [message_text(row["content"]) for row in messages if row["role"] == "user"]
+    assistants = [message_text(row["content"]) for row in messages if row["role"] == "assistant"]
+    if users == list(RECOVERY_PROMPTS[:1]) and not assistants:
+        return 0
+    require(users == list(RECOVERY_PROMPTS) and len(assistants) == 1 and isinstance(assistants[0], str)
+            and assistants[0].lstrip().startswith(RECOVERY_STARTED), "unexpected exact Pi recovery history")
+    return 1
 
 
 def require(condition, detail):
@@ -68,12 +95,16 @@ def wait_for(predicate, detail, timeout=12):
     raise RuntimeError(detail)
 
 
-def physical_identity(path):
+def physical_rpc(path):
     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", 18080, timeout=8)) as connection:
         connection.request("GET", path)
         with connection.getresponse() as response:
             require(response.status == 200, "physical Gufo attestation failed")
-            identity = json.load(response)
+            return json.load(response)
+
+
+def physical_identity(path):
+    identity = physical_rpc(path)
     require(set(identity) == {"unit", "gufo"} and all(len(identity[key]) == 4 for key in identity),
             "unexpected physical Gufo identity")
     return identity
@@ -137,12 +168,24 @@ class GufoFixture(BaseHTTPRequestHandler):
                 require(not fixture.held("agent-gpu") and self.headers.get("X-HOS-Shared-Registration") is None
                         and self.headers.get("X-HOS-Shared-Worker") is None, "Shared worker borrowed or leaked authority")
             require(not fixture.held("npu") and not fixture.held("agent-npu"), "GPU launch acquired an unrelated NPU lease")
+            turn = recovery_turn(body["messages"]) if fixture.parent_recovery else None
             users = [json.dumps(row["content"]) for row in body["messages"] if row["role"] == "user"]
-            require(users and SEED in users[0], "Original user turn missing from native session")
+            require(fixture.parent_recovery or users and SEED in users[0], "Original user turn missing from native session")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            if len(users) == 1:
+            if fixture.parent_recovery:
+                require(len(fixture.requests) == turn and (not turn or fixture.requests[0][1] == sid),
+                        "unexpected scripted recovery request or session")
+                fixture.requests.append(("seed" if turn == 0 else "continuation", sid))
+                if turn == 0:
+                    self.emit(RECOVERY_STARTED + "\n")
+                    fixture.recovery_active.set()
+                    require(fixture.recovery_release.wait(10), "private parent boundary was not reached")
+                    self.emit("Synthetic seed finished.", "stop")
+                else:
+                    self.emit(RECOVERY_KEY, "stop")
+            elif len(users) == 1:
                 if fixture.capture_authority:
                     fixture.scoped_authority = fixture.capture_authority()
                 fixture.requests.append(("seed", sid))
@@ -186,6 +229,10 @@ class PhysicalGufoBridge(BaseHTTPRequestHandler):
             if self.path == "/v1/models":
                 self.server.attest(profile=True)
                 return self.reply({"data": [{"id": MODEL}]})
+            if self.path == "/fixture/recovery-progress" and self.server.parent_recovery:
+                seen = bool(self.server.seed_outputs)
+                active = seen and not self.server.seed_finished and self.server.gpu_processing()
+                return self.reply({"seed_visible": seen, "physical_slot_active": bool(active)})
             return self.send_error(404)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             self.server.errors.append(str(error))
@@ -203,20 +250,23 @@ class PhysicalGufoBridge(BaseHTTPRequestHandler):
             users = [row["content"] for row in messages if row["role"] == "user"]
             sessions = self.headers.get_all("X-Session-Id", [])
             session = sessions[0] if len(sessions) == 1 else ""
+            recovery = getattr(self.server, "parent_recovery", False)
+            turn = recovery_turn(messages) if recovery else 0
+            roles = {"system", "user", "assistant"} if recovery else {"system", "user"}
             require(len(data) == int(lengths[0]) and body["model"] == MODEL and body["stream"] is True
                     and body["reasoning_effort"] == "none"
-                    and all(row["role"] in {"system", "user"} and not row.get("tool_calls") for row in messages)
-                    and users in ([PHYSICAL_PROMPT], [[{"type": "text", "text": PHYSICAL_PROMPT}]])
+                    and all(row["role"] in roles and not row.get("tool_calls") for row in messages)
+                    and (recovery or users in ([PHYSICAL_PROMPT], [[{"type": "text", "text": PHYSICAL_PROMPT}]]))
                     and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", session)
                     and not any(key in self.headers for key in ("Authorization", "Cookie", "X-Api-Key",
                                                                "X-HOS-Shared-Registration", "X-HOS-Shared-Worker")),
                     "physical relay refused a request outside the exact approved assignment")
-        except (RuntimeError, ValueError, TypeError, KeyError) as error:
+        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError) as error:
             self.server.errors.append(str(error))
             return self.send_error(400)
         with self.server.guard:
-            if self.server.sessions:
-                self.server.errors.append("physical relay received a second generation request")
+            if len(self.server.sessions) != turn or (turn and self.server.sessions[0] != session):
+                self.server.errors.append("physical relay refused a repeated or unrelated generation request")
                 return self.send_error(409)
             self.server.sessions.append(session)
         try:
@@ -231,15 +281,30 @@ class PhysicalGufoBridge(BaseHTTPRequestHandler):
                     self.send_response(200)
                     self.send_header("Content-Type", kind)
                     self.end_headers()
-                    while chunk := response.read1(8192):
-                        self.wfile.write(chunk)
-        except (OSError, RuntimeError, http.client.HTTPException, subprocess.SubprocessError) as error:
+                    if recovery and turn == 0:
+                        self.recovery_seed(response)
+                    else:
+                        while chunk := response.read1(8192):
+                            self.wfile.write(chunk)
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as error:
             self.server.errors.append(str(error))
+
+    def recovery_seed(self, response):
+        while line := response.readline(8192):
+            if line.startswith(b"data:"):
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    self.server.seed_finished = True
+                elif any(row.get("delta", {}).get("content") for row in json.loads(data).get("choices", [])):
+                    self.server.seed_outputs.append(time.monotonic_ns())
+            self.wfile.write(line)
+        require(self.server.seed_finished, "recovery seed did not finish its physical SSE stream")
 
 
 def hardware_shared(command):
-    from private_hos_managed_chat_panel import gpu_drained, reserved_gufo
+    from private_hos_managed_chat_panel import gpu_drained, gpu_progress, reserved_gufo
 
+    recovery = "--parent-recovery" in command
     with reserved_gufo() as (hos, epoch, floor), tempfile.TemporaryDirectory(prefix="hos-physical-pi-shared-") as temporary:
         expected = hos["pi_shared_gpu_profile"]()
         require(expected["unit"][0] == epoch and gpu_drained(hos), "physical Gufo owner did not start idle")
@@ -257,6 +322,8 @@ def hardware_shared(command):
         with Bridge(str(path), PhysicalGufoBridge) as bridge, contextlib.ExitStack() as cleanup:
             bridge.attest, bridge.ready = attest, lambda: hos["gufo_probe"]("/ready")[0] == 200
             bridge.port, bridge.errors, bridge.sessions, bridge.guard = hos["PORTS"]["gpu"], [], [], threading.Lock()
+            bridge.parent_recovery = recovery
+            bridge.seed_outputs, bridge.seed_finished, bridge.gpu_processing = [], False, lambda: gpu_progress(hos)
             server = threading.Thread(target=bridge.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
             server.start()
             cleanup.callback(server.join, 2)
@@ -264,7 +331,7 @@ def hardware_shared(command):
             index = command.index("--")
             argv = [*command[:index], "--ro-bind", str(path), PHYSICAL_SOCKET, *command[index:]]
             with subprocess.Popen(argv, stdout=subprocess.PIPE, text=True) as child:
-                readings, deadline = [], time.monotonic() + 55
+                readings, deadline = [], time.monotonic() + (80 if recovery else 55)
                 try:
                     while child.poll() is None:
                         require(time.monotonic() < deadline, "private shared Pi physical assignment timed out")
@@ -284,11 +351,21 @@ def hardware_shared(command):
                 stdout = child.communicate(timeout=3)[0]
             require(child.returncode == 0, f"private shared Pi assignment failed: {bridge.errors!r}")
             result = json.loads(stdout)
-            require(result.get("verified") is True and bridge.sessions == [result["session"]] and not bridge.errors,
-                    f"expected one exact approved physical generation: {bridge.errors!r}")
+            count = 2 if recovery else 1
+            require(result.get("verified") is True and bridge.sessions == [result["session"]] * count and not bridge.errors,
+                    f"unexpected approved physical generation count, session or relay error: {bridge.errors!r}")
+            if recovery:
+                boundary = result["parent_lost_monotonic_ns"]
+                require(result["physical_slot_active_after_parent_loss"] and bridge.seed_finished
+                        and bridge.seed_outputs[0] < boundary < bridge.seed_outputs[-1],
+                        "no physical first-turn output straddled the exact parent-loss boundary")
+                result.update(physical_output_continued_after_parent_loss=True,
+                              physical_output_after_parent_loss_s=(bridge.seed_outputs[-1] - boundary) / 1e9)
+            else:
+                result["one_exact_physical_request"] = True
             wait_for(lambda: gpu_drained(hos), "physical Gufo slot or queue did not drain")
             attest(profile=True)
-        result.update(physical_gufo=True, one_exact_physical_request=True, same_physical_invocation=True,
+        result.update(physical_gufo=True, exact_physical_requests=count, same_physical_invocation=True,
                       physical_slot_and_queue_drained=True, min_available_gib=min(readings), memory_floor_gib=floor)
     result["managed_gpu_released"] = True
     return result
@@ -334,9 +411,10 @@ class GpuUnitFixture(socketserver.StreamRequestHandler):
 
 
 class HostFixture:
-    def __init__(self, path, shared=False, physical=False):
+    def __init__(self, path, shared=False, physical=False, parent_recovery=False):
         self.shared = shared
         self.physical = physical
+        self.parent_recovery = parent_recovery
         self.effort = "none"
         self.capture_authority = None
         self.gpu = None
@@ -344,6 +422,7 @@ class HostFixture:
         self.invocation = self.container_id = ""
         self.requests, self.transitions, self.errors = [], [], []
         self.continuation_active, self.continue_reply = threading.Event(), threading.Event()
+        self.recovery_active, self.recovery_release = threading.Event(), threading.Event()
         self.runtime = path / "runtime"
         self.runtime.mkdir(mode=0o700)
         self.address = path / "systemd.sock"
@@ -396,6 +475,7 @@ class HostFixture:
                 yield
             finally:
                 self.continue_reply.set()
+                self.recovery_release.set()
                 server.shutdown()
                 worker.join(2)
                 self.stop_gpu()
@@ -677,13 +757,69 @@ def scoped_trial(hos, host, repo, checkout):
             "adapter_died_after_dispatch": True, "requests_before_dispatch_reconciled": 0}
 
 
-def probe(outside_netns, shared, operator_default, scoped, physical=False):
+def lose_parent(host, hos, lane, parent, checkout, assignment):
+    def visible():
+        if host.physical:
+            return physical_rpc("/fixture/recovery-progress")["seed_visible"]
+        return host.recovery_active.is_set()
+
+    def native(address):
+        return json.loads(run(HC, "get", address, "--json").stdout)
+
+    wait_for(visible, "the first Pi seed did not emit output", timeout=22 if host.physical else 8)
+    record = assignment()
+    child = native(record["pi_terminal"])
+    require(child["state"] == "live" and child["parent"] == parent and child["cwd"] == str(checkout)
+            and child["pid"] == record["pi_native_pid"] and hos.proc_start(child["pid"]) == record["pi_native_start"],
+            "the exact Pi worker was not live under the disposable parent")
+    registration, = hos.shared_registry()
+    require(registration["name"] == NAME and registration["pid"] == child["pid"] and lane.status()["active"] == 1,
+            "the disposable Pi child did not own the active private shared registration")
+    run(HC, "kill", parent, "--json")
+    wait_for(lambda: native(parent)["state"] == "finished", "the disposable native parent did not exit", timeout=4)
+    boundary = time.monotonic_ns()
+    after = native(record["pi_terminal"])
+    require(after["state"] == "live" and after["address"] == child["address"] and after["pid"] == child["pid"]
+            and hos.proc_start(after["pid"]) == record["pi_native_start"] and hos.shared_registry() == [registration]
+            and lane.status()["active"] == 1, "the exact Pi child or registration did not survive parent loss")
+    evidence = {"parent_loss": True, "exact_live_child_survived": True}
+    if host.physical:
+        require(physical_rpc("/fixture/recovery-progress")["physical_slot_active"],
+                "the physical Gufo slot was not active after native parent loss")
+        evidence.update(parent_lost_monotonic_ns=boundary, physical_slot_active_after_parent_loss=True)
+    else:
+        host.recovery_release.set()
+    return evidence
+
+
+def recovery_result(hos, lane, checkout, first, sessions, transcript, seed_bytes, finished, physical):
+    require(run(HOS, "logs", NAME).stdout.splitlines().count(RECOVERY_STARTED) == 1,
+            "the original Pi seed did not finish and persist the expected marker")
+    run(HOS, "steer", NAME, RECOVERY_UPDATE)
+    resumed = wait_for(finished, "the Pi recovery continuation did not finish", timeout=35 if physical else 12)
+    native = json.loads(run(HC, "get", resumed["pi_terminal"], "--json").stdout)
+    require(all(resumed[key] == first[key] for key in ("name", "created", "worktree", "pi_job_id", "pi_core", "session", "log"))
+            and resumed["pi_terminal"] != first["pi_terminal"] and resumed["pi_turn"] != first["pi_turn"]
+            and resumed["steers"] == 1 and native["cwd"] == str(checkout) and not native.get("parent")
+            and run(HOS, "logs", NAME).stdout.splitlines().count(RECOVERY_KEY) == 1,
+            "explicit Pi steer did not reuse the original owned session in a new scoped terminal")
+    final = transcript.read_bytes()
+    require(list(sessions.iterdir()) == [transcript] and final.startswith(seed_bytes) and len(final) > len(seed_bytes)
+            and not run("git", "status", "--porcelain", cwd=checkout).stdout
+            and hos.shared_registry() == [] and lane.status()["active"] == 0 and hos.pi_shared_owner().get("unit"),
+            "Pi recovery replaced its native transcript or left a changed checkout or active registration")
+    return {"same_native_session_after_parent_loss": True, "same_assignment_and_checkout": True,
+            "new_exact_terminal_on_steer": True, "prior_transcript_preserved": True,
+            "exact_recovered_answer": True, "explicit_steers": 1}
+
+
+def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
     with tempfile.TemporaryDirectory(prefix="pi-launcher-") as temporary:
         scratch = Path(temporary)
-        host = HostFixture(scratch, shared=shared, physical=physical)
+        host = HostFixture(scratch, shared=shared, physical=physical, parent_recovery=parent_recovery)
         home, bin_dir, repo, checkout = (scratch / part for part in ("home", "bin", "repo", "checkout"))
         for path in (home, bin_dir, repo):
             path.mkdir(mode=0o700)
@@ -705,7 +841,7 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False):
         worktree_lease = "wt-" + digest
         host.lease_names = ("gpu", worktree_lease) if shared else ("gpu", "agent-gpu", worktree_lease)
         task = scratch / "task.txt"
-        task.write_text(PHYSICAL_TASK if physical else SEED)
+        task.write_text(RECOVERY_TASK if parent_recovery else PHYSICAL_TASK if physical else SEED)
         record = home / ".local/state/hos/assignments" / f"{NAME}.json"
 
         def assignment():
@@ -746,9 +882,14 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False):
             try:
                 runtime = (("explorer", "--effort", "off") if operator_default
                            else ("light-editor", "--harness", "pi", "--pi-package", "/package"))
+                parent = None
+                if parent_recovery:
+                    parent = json.loads(run(HC, "run", "--json", "--bg", "--name", "disposable-pi-parent", "--no-parent",
+                                            "--cwd", str(checkout), "--", "/usr/bin/sleep", "90").stdout)["address"]
                 run(HOS, "assign", *runtime, "--name", NAME,
                     "--worktree", str(checkout), "--task", str(task), "--timeout", "30" if physical else "25",
-                    *(("--share",) if shared else ()))
+                    *(("--share",) if shared else ()), env=dict(os.environ, HC_TERMINAL_ID=parent) if parent else None)
+                recovery = lose_parent(host, hos, lane, parent, checkout, assignment) if parent else {}
                 first = wait_for(finished, "First native HOS Pi assignment did not finish", timeout=35 if physical else 12)
                 require(first["harness"] == "pi" and first["session"] and host.held("gpu") == shared
                         and not host.held(worktree_lease) and not host.held("agent-gpu"),
@@ -758,6 +899,13 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False):
                 seed_bytes = transcript.read_bytes()
                 require(json.loads(seed_bytes.splitlines()[0])["id"] == first["session"],
                         "First HOS receipt did not match the Pi native transcript header")
+                if parent:
+                    recovery.update(recovery_result(hos, lane, checkout, first, sessions, transcript, seed_bytes, finished, physical))
+                    require(not host.held(worktree_lease) and not host.held("agent-gpu") and not host.errors
+                            and (physical or host.requests == [("seed", first["session"]), ("continuation", first["session"])])
+                            and (not physical or not host.transitions), "unexpected provider requests or private recovery leases")
+                    return {"verified": True, "pi": "1.10.0", "session": first["session"], "shared_gateway": True,
+                            "registration_released": True, **recovery}
                 if physical:
                     require(run(HOS, "logs", NAME).stdout.splitlines().count(ANSWER) == 1
                             and hos.shared_registry() == [] and not run("git", "status", "--porcelain", cwd=checkout).stdout
@@ -816,6 +964,7 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False):
                         f"Unexpected private requests or cleanup: {host.errors}, {host.transitions}, {host.requests}")
             finally:
                 host.continue_reply.set()
+                host.recovery_release.set()
                 run(HC, "server", "stop", "--json")
         require(host.gpu is None and not any(host.held(lease) for lease in ("gpu", "agent-gpu", worktree_lease))
                 and (not shared or host.transitions == ["stop", "start", "stop"]),
@@ -863,11 +1012,15 @@ def main():
     modes.add_argument("--operator-default", action="store_true", help="exercise implicit Pi selection and policy rollback")
     modes.add_argument("--scoped", action="store_true", help="exercise supervisor-approved shared Pi delegation")
     modes.add_argument("--live-shared", action="store_true", help="exercise one shared Pi turn on exclusively leased physical Gufo")
+    parser.add_argument("--parent-recovery", action="store_true", help="verify a private shared Pi worker outlives its native parent")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.parent_recovery and not (args.shared or args.live_shared):
+        parser.error("--parent-recovery requires --shared or --live-shared")
     if args.outside_netns:
         print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared,
-                               args.operator_default, args.scoped, physical=args.live_shared), indent=2))
+                               args.operator_default, args.scoped, physical=args.live_shared,
+                               parent_recovery=args.parent_recovery), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -897,6 +1050,8 @@ def main():
         command.append("--scoped")
     if args.operator_default:
         command.append("--operator-default")
+    if args.parent_recovery:
+        command.append("--parent-recovery")
     if args.live_shared:
         require(shutil.which("socat"), "socat is required for the private physical Gufo relay")
         command.append("--live-shared")

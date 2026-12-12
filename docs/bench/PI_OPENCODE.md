@@ -1,6 +1,6 @@
 # Pi and OpenCode short harness pilot
 
-Keep Qwen4 Q4/MTP with the managed OpenCode harness as the HOS default. Pi reduced input-token overhead in this pilot. Q8 took longer in both lean harnesses and had the same task outcomes.
+Pi is the HOS default for eligible new standalone Qwen4 Q4/MTP 128K single-slot text work. OpenCode remains the default for shared GPU, NPU, and automatic routing. Pi reduced input-token overhead in this pilot. Q8 took longer in both lean harnesses and had the same task outcomes.
 
 ## Setup
 
@@ -144,6 +144,27 @@ physical invocation stayed stable, its slot and queue drained, and the fixture
 unloaded it. Minimum available host memory was 77.333 GiB against a 16 GiB
 floor. The installed shared gateway and any promotion to a shared default
 remain open.
+
+### Pi parent loss and session recovery on physical Gufo
+
+```bash
+hos experiment --exclusive -- python3 -B tests/fixtures/private_hos_pi_launcher.py \
+  --live-shared --parent-recovery --pi-prefix /absolute/path/to/pi-installation \
+  --hc /absolute/path/to/hc
+```
+
+On 2026-12-12, a disposable native Herdr parent exited while its Pi 1.10.0
+child was generating on the private Q4/MTP 128K shared test lane. The original
+child's terminal, PID, and registration survived. The physical Gufo slot was
+active after the parent exited, and native output continued for 3.962 seconds.
+After the first turn finished, one operator `hos steer` created a new terminal
+for the same assignment, checkout, and Pi UUID. It preserved the original
+transcript and retrieved the exact synthetic key. The same Gufo invocation
+served both requests, the slot and queue drained, and the fixture unloaded
+its GPU service. Minimum available memory was 75.802 GiB against a 16 GiB
+floor. The scripted control uses `--shared --parent-recovery`. This recovery
+uses the persisted first-turn transcript. Installed shared gateway validation
+and gateway-process-loss recovery on physical Gufo remain open.
 
 ## Installed standalone default
 

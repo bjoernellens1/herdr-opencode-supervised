@@ -2607,8 +2607,7 @@ def memory_export_binding(root, ref, payload, project, checkpoint, root_identity
     if capture is None:
         return "stale"
     native_source = capture["source"]
-    allowed_sources = ("codex", "claude") if source == "memex" else ("codex",)
-    if ((capture["kind"], capture["task"]) != ("transcript", ref["task"]) or native_source not in allowed_sources
+    if ((capture["kind"], capture["task"]) != ("transcript", ref["task"]) or native_source not in ("codex", "claude")
             or capture["id"] != f"{native_source}-{capture['sha256'][:24]}"
             or capture["path"] != f"{native_source}-{capture['sha256']}.jsonl"):
         return "conflicting"

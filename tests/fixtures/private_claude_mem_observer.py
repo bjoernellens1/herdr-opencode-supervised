@@ -719,7 +719,8 @@ def opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version, 
 
 
 def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_opencode_hook,
-          check_warm_exclusive=False, check_ordinary_worker=False, check_opencode_binding=False):
+          check_warm_exclusive=False, check_ordinary_worker=False, check_opencode_binding=False,
+          check_claude_export=False):
     require(outside_netns != os.readlink("/proc/self/ns/net")
             and {name for _, name in socket.if_nameindex()} == {"lo"}
             and Path.home() == ROOT / "home"
@@ -756,6 +757,10 @@ def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_
     # v17.3.5 migrates an explicitly saved media-capture false to true on first boot.
     env = dict(os.environ, CLAUDE_MEM_DATA_DIR=str(data), CLAUDE_MEM_TELEMETRY="false", DO_NOT_TRACK="1",
                CLAUDE_MEM_MEDIA_CAPTURE_ENABLED="false", CLAUDE_MEM_MEDIA_INFERENCE_ENABLED="false")
+    if check_claude_export:
+        from private_claude_mem_claude_export import verified_observation
+        print(json.dumps(verified_observation(alpha, data, env, version), indent=2))
+        return
     if check_ordinary_worker:
         from private_claude_mem_ordinary_worker import ordinary_worker_probe
         print(json.dumps(ordinary_worker_probe(alpha, settings, env, version), indent=2))
@@ -871,6 +876,7 @@ def main():
     parser.add_argument("--bun", type=Path, help="absolute local Bun binary path")
     parser.add_argument("--node", type=Path, help="absolute local Node binary path")
     parser.add_argument("--opencode", type=Path, help="absolute path to the native OpenCode V2.5.1 executable")
+    parser.add_argument("--claude", type=Path, help="absolute path to native Claude Code 2.1.345")
     parser.add_argument("--check-mcp-scope", action="store_true", help="compare explicit native MCP queries in both stores")
     parser.add_argument("--check-pending-restart", action="store_true",
                         help="verify the native stop/start outcome and explicit recovery after the five-minute gap threshold")
@@ -878,6 +884,8 @@ def main():
                         help="verify native OpenCode V2 Read observation intake")
     parser.add_argument("--check-opencode-binding", action="store_true",
                         help="compare stock OpenCode V2 observation linkage to a private modified plugin copy")
+    parser.add_argument("--check-claude-export", action="store_true",
+                        help="verify exact native Claude Bash observation capture and approved attachment")
     parser.add_argument("--check-warm-exclusive", action="store_true",
                         help="verify native warm preemption, exclusive withholding and retry after release")
     parser.add_argument("--check-ordinary-worker", action="store_true",
@@ -888,11 +896,17 @@ def main():
     if args.outside_netns:
         probe(args.outside_netns, args.version, args.check_mcp_scope, args.check_pending_restart,
               args.check_opencode_hook, args.check_warm_exclusive, args.check_ordinary_worker,
-              args.check_opencode_binding)
+              args.check_opencode_binding, args.check_claude_export)
         return 0
     if args.archive is None or any(path is None or not path.is_absolute() for path in (args.bun, args.node)):
         parser.error("provide the archive and absolute paths to Bun and Node")
     opencode_hook = args.check_opencode_hook or args.check_opencode_binding
+    if args.check_claude_export:
+        if args.claude is None or not args.claude.is_absolute():
+            parser.error("--check-claude-export requires the absolute native --claude binary")
+        if any((args.check_mcp_scope, args.check_pending_restart, opencode_hook,
+                args.check_ordinary_worker, args.check_warm_exclusive)):
+            parser.error("--check-claude-export runs separately from other fixture modes")
     if (opencode_hook or args.check_ordinary_worker) and (args.opencode is None or not args.opencode.is_absolute()):
         parser.error("this fixture mode requires the absolute native --opencode binary")
     if args.check_ordinary_worker and any((args.check_mcp_scope, args.check_pending_restart,
@@ -926,9 +940,13 @@ def main():
                          "--ro-bind", str(repository / "config/opencode.json"), "/fixture/opencode.json"))
         if opencode_hook:
             argv.extend(("--ro-bind", str(bundle.parent / "dist/opencode-plugin/index.js"), "/fixture/opencode-plugin.js"))
-        if args.check_opencode_binding:
+        if args.check_opencode_binding or args.check_claude_export:
             for script in ("hos-handover-capture", "hos-supervisor", "hos-plan-attribution"):
                 argv.extend(("--ro-bind", str(repository / "scripts" / script), str(SCRIPTS / script)))
+        if args.check_claude_export:
+            helper = fixture.with_name("private_claude_mem_claude_export.py")
+            argv.extend(("--ro-bind", str(helper), "/fixture/" + helper.name,
+                         "--ro-bind", str(args.claude.resolve(strict=True)), "/runtime/claude"))
         if args.check_ordinary_worker:
             helper = fixture.with_name("private_claude_mem_ordinary_worker.py")
             argv.extend(("--ro-bind", str(helper), "/fixture/" + helper.name))
@@ -946,9 +964,11 @@ def main():
             argv.append("--check-warm-exclusive")
         if args.check_ordinary_worker:
             argv.append("--check-ordinary-worker")
+        if args.check_claude_export:
+            argv.append("--check-claude-export")
         result = subprocess.run(argv, timeout=(370 if args.check_pending_restart else 50)
                                 + (20 if opencode_hook else 0)
-                                + (20 if args.check_opencode_binding else 0)
+                                + (20 if args.check_opencode_binding or args.check_claude_export else 0)
                                 + (35 if args.check_warm_exclusive else 0))
         if args.check_opencode_binding:
             verified_archive_bytes(args.archive, lock)

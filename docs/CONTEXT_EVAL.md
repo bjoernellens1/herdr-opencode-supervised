@@ -160,6 +160,22 @@ still verify, while the managed MCP reader refuses to return the checkpoint.
 After restoring the approved HEAD, the same native OpenCode terminal receives
 the exact checkpoint and completes its first turn through the scripted provider.
 
+### Resume an incomplete branch across harnesses (H1)
+
+```bash
+python3 -B tests/fixtures/private_hos_h1_branch.py \
+  --hc /absolute/path/to/hc --opencode /absolute/path/to/opencode \
+  --codex /absolute/path/to/codex
+```
+
+In the private fixture, Codex 0.177.1 records the incomplete task in its native
+rollout. HOS captures that evidence and saves an approved checkpoint with the
+named branch, full HEAD and remaining check. Herdr 0.1.23 starts OpenCode 2.5.1
+at the same branch and revision. The first scripted provider request has a
+generic continuation prompt. The receiving session gets the details through
+the verified HOS tool and displays the saved goal, branch, revision, remaining
+check and evidence hash in its native terminal. The checkpoint remains intact.
+
 ### Restricted explorer tool policy (P1)
 
 ```bash

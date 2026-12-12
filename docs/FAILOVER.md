@@ -1026,6 +1026,21 @@ native readback. A retry preserves one report, one provenance record and one
 journal entry, all bound to the approved action and terminal. The fixture also
 refuses foreign and retired workers and observes zero stale upstream requests.
 
+Run the private Claude 2.1.345 resume replay with OpenCode 2.5.1 to test the
+consumer's acknowledgment receipt. Both providers use scripted loopback.
+
+```bash
+/usr/bin/python3 -B tests/fixtures/private_claude_handover.py \
+  --claude "$HOME/.local/bin/claude" --operator-npu-dispatch \
+  --hc "$HOME/.local/bin/hc" --opencode "$HOME/.npm-global/bin/opencode" --lose-ack-reply
+```
+
+The fixture kills the real private controller after SQLite commits the exact
+worker report acknowledgment and before it emits success. The resumed MCP
+tool reports an unknown outcome. Claude retries `hos_ack` with the same report
+ID and receives `already_acked`. The original row and single journal entry
+stay unchanged. Definite ownership and checkpoint rejections remain fenced.
+
 For native spawn recovery, run the disposable Herdr fixture with the installed
 `hc` executable. It kills the MCP adapter after a verified native spawn but before
 receipt commit. Ownership remains interlocked until the exact terminal receipt is

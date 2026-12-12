@@ -372,3 +372,33 @@ benchmark state directory with SHA-256
 `9e0abbdc2a27eed27690d382ae9a9ac4b5f49634c2ce602ee275108439ff7f0a`.
 The installed production gateway under a physical GPU reset remains a
 separate qualification.
+
+### Gateway-owned replacement after confirmed HIP loss
+
+```bash
+hos experiment --exclusive -- python3 -B docs/bench/gufo-gateway-hip-recovery.py \
+  --library /absolute/private/libdevice_loss_faults.so \
+  --sha256 <reviewed-helper-sha256> --output /absolute/private/new-receipt
+```
+
+The private lane loads the installed HOS gateway and verifies that the
+gateway, runtime and GPU launcher match the reviewed checkout. The four
+HOS experiment leases cover the real Q4/MTP 128K Gufo invocations. The
+pinned upstream HIP helper runs only inside the first container.
+
+The host run on 2026-12-12 completed a 32-token warm request with native
+MTP speculation. The next request returned HTTP 503 with native
+`device_lost`. Gufo confirmed the fault and exited normally with status
+75. The gateway retained the same private lease, drained the request and
+refused a new request during a fixture reservation. The native journal
+showed exactly the warm and fault requests on the original invocation.
+The first request after reservation release started a distinct invocation
+and completed 32 tokens. The replacement journal showed only that fresh
+request. Both invocations and all leases released.
+
+The private receipt is `native-gufo-hip-gateway.AXyvku/run/verification.json`
+under the HOS benchmark state directory, with SHA-256
+`2f447f41ae4fcd9025a622b268759b5486256080187d5a382141bb8f9625832b`.
+This validates a process-local HIP failure through the installed gateway
+code in a private lane. Production gateway recovery after a physical
+device reset remains open.

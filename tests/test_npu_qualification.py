@@ -114,6 +114,9 @@ class NpuQualificationTests(unittest.TestCase):
 
     def test_native_launch_refuses_before_service_calls_without_lease_or_local_model(self):
         host = Mock()
+        with self.assertRaisesRegex(ValueError, "requires the fast documenter trial"):
+            PROBE.run_one(host, "light", "light-editor", Path("/unused"), "opencode", {}, lean_documenter=True)
+        self.assertEqual(host.mock_calls, [])
         host.require_exclusive_experiment_fds.side_effect = RuntimeError("no inherited leases")
         with self.assertRaisesRegex(RuntimeError, "no inherited leases"):
             PROBE.run_one(host, "light", "light-editor", Path("/unused"), "opencode", {})
@@ -209,14 +212,18 @@ class NpuQualificationTests(unittest.TestCase):
 
     def test_native_runner_reuses_session_and_owns_only_selected_npu_service(self):
         manifest = PROBE.read_json(PROBE.MANIFEST)
-        with tempfile.TemporaryDirectory() as temp:
-            self.verify_two_turn_trial(Path(temp), manifest)
+        for profile, role, model, lean in (("quality", "explorer", "qwen4:35b-a3b", False),
+                                            ("fast", "documenter", "inkling-2-dflash2:mini", True)):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as temp:
+                self.holders.reset_mock()
+                self.verify_two_turn_trial(Path(temp), manifest, profile, role, model, lean)
 
-    def verify_two_turn_trial(self, temp, manifest):
+    def verify_two_turn_trial(self, temp, manifest, profile, role, model, lean):
         host, _ = self.managed_host(temp / "runtime")
-        host.NPU_PROFILES = {"quality": "qwen4:35b-a3b"}
+        host.NPU_PROFILES = {profile: model}
         host.local_env.return_value = {}
-        host.local_opencode_config.return_value = {"model": "hos-npu/quality"}
+        host.local_opencode_config.return_value = {"model": f"hos-npu/{profile}"}
+        host.load_base_agent.return_value = {"permissions": [{"action": "read", "resource": "*", "effect": "allow"}]}
         host.require_opencode_v2.return_value = "opencode v2.5.1"
 
         def fake_child(args, *, stdout, **kwargs):
@@ -227,18 +234,29 @@ class NpuQualificationTests(unittest.TestCase):
         root = temp / "run"
         with redirect_stdout(io.StringIO()):
             PROBE.prepare(root, manifest)
-        result = PROBE.run_one(host, "quality", "explorer", root, "opencode",
-                               {"model_listed_installed": True, "dependency": None})
+        result = PROBE.run_one(host, profile, role, root, "opencode",
+                               {"model_listed_installed": True, "dependency": None}, lean_documenter=lean)
         first, warm = host.run_child.call_args_list
         self.assertNotIn("--session", first.args[0])
         self.assertEqual(warm.args[0][-3:-1], ["--session", "observed-session"])
-        isolated = PROBE.read_json(root / "quality/native/config/opencode/opencode.json")
+        isolated = PROBE.read_json(root / profile / "native/config/opencode/opencode.json")
         self.assertEqual(list(isolated["providers"]), ["hos-npu"])
+        for call in (first, warm):
+            overlay = json.loads(call.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+            self.assertEqual(call.kwargs["timeout"], 180 if lean else 600)
+            if lean:
+                self.assertEqual(overlay["agents"]["hos-documenter"]["permissions"], [
+                    {"action": "read", "resource": "*", "effect": "allow"},
+                    {"action": "shell", "resource": "*", "effect": "deny"},
+                ])
+                self.assertEqual(overlay["agents"]["hos-documenter"]["system"], PROBE.LEAN_DOCUMENTER_SYSTEM)
+            else:
+                self.assertNotIn("agents", overlay)
         self.assertEqual({row["service_epoch"] for row in result["turns"]}, {"a" * 32})
         self.assertEqual(self.holders.call_count, 2)
         host.require_exclusive_experiment_fds.assert_called_once()
-        host.select_npu_model.assert_called_once_with("qwen4:35b-a3b")
-        host.ready.assert_called_once_with("npu", "qwen4:35b-a3b")
+        host.select_npu_model.assert_called_once_with(model)
+        host.ready.assert_called_once_with("npu", model)
         host.stop.assert_called_once_with("npu")
 
         self.assertFalse((host.STATE / "npu.env").exists())

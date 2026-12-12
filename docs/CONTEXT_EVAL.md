@@ -91,6 +91,39 @@ from the OpenCode V2 database remains open.
 
 Both fixtures use private scripted providers and separate native sessions.
 
+### Native project isolation and stale evidence (M4 and M5)
+
+```bash
+for gate in M4 M5; do
+  python3 -B tests/fixtures/private_cross_harness_memory.py --gate "$gate" \
+    --claude /absolute/path/to/claude --codex /absolute/path/to/codex \
+    --opencode /absolute/path/to/opencode --memex /absolute/path/to/verified/memex
+done
+```
+
+In M4 separate native Claude sessions record alpha and beta decisions.
+The fixture publishes each decision into its own HOS project inbox. Fresh
+Codex and OpenCode sessions in the alpha source checkout and linked worktree
+each read the exact alpha decision in one managed inbox call. All eight
+provider requests exclude the beta marker.
+
+In M5 a new alpha commit updates the policy from batch limit 17 to 29.
+Scoped Memex lookup recovers the original unchanged native record and refuses
+the earlier revision and the unrelated beta source. HOS marks the verified
+old memory stale. Two fresh OpenCode sessions read the stale report and
+independently use native `read` on their current checkout. Both return batch
+limit 29 and the new marker, with the old value labeled stale. The fixture
+receipt includes both commits and the original transcript digest. These
+checks use private scripted providers and the managed inbox.
+
+### Source-verified call flow (G1)
+
+In the disposable alpha checkout, run `graft build` and
+`graft callers run --direction out --depth 1`. Graft 0.30.1 reported
+`src/runner.py:3` as the caller and `src/router.py:1` as the callee.
+An independent Python AST check of the tracked source matched those
+definitions and the exact call site at `src/runner.py:4`.
+
 ### Scoped context and observer controls
 
 ```sh

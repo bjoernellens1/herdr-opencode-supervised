@@ -147,6 +147,7 @@ SUPERVISION_POLICIES = {
 IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 LOCAL_HOLDER = re.compile(r"local(?:[-:][a-zA-Z0-9][a-zA-Z0-9_.:-]{0,121})?")
 NATIVE_TERMINAL = re.compile(r"t[0-9a-z]+")
+NATIVE_WORKTREE_TARGET = re.compile(r"worktree:([a-f0-9]{32}):[a-f0-9]{64}")
 HANDOVER_PATH = re.compile(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+){0,15}")
 HANDOVER_DIGEST = re.compile(r"[0-9a-f]{64}")
 HANDOVER_REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
@@ -616,7 +617,7 @@ def cmd_pi_continuation_recovery(args):
                 or not 1 <= prior["generation"] <= args.generation
                 or (prior["generation"] == args.generation) != (worker is not None)):
             raise Conflict("Pi recovery requires a current applied worker and an exact retired spawn")
-        target = re.fullmatch(r"worktree:([a-f0-9]{32}):[a-f0-9]{64}", current["target"])
+        target = NATIVE_WORKTREE_TARGET.fullmatch(current["target"])
         if target is None or any(not ref.startswith(target[1] + ":") for ref in references):
             raise Conflict("Pi recovery terminal references do not share the approved worktree core")
         source, order = read_pi_custody(db, args.project, args.source_action)
@@ -2861,6 +2862,12 @@ def cmd_action_resolve(args):
             raise NotFound("no such action in this project")
         if (row["holder"], row["generation"]) != (args.holder, args.generation):
             raise Fenced("FENCED: action belongs to another holder generation")
+        if state == "applied" and row["kind"] == "spawn":
+            target = NATIVE_WORKTREE_TARGET.fullmatch(row["target"])
+            if target is not None:
+                core, _, terminal = (args.reference or "").partition(":")
+                if core != target[1] or not NATIVE_TERMINAL.fullmatch(terminal):
+                    raise Usage("an applied native spawn requires a terminal reference on the approved Herdr core")
         if (row["state"], row["reference"]) != (state, args.reference):
             if row["state"] not in ("reserved", "uncertain"):
                 raise Conflict("action must be pending or already have the same resolution")
@@ -3095,7 +3102,7 @@ def main(argv=None):
         s.add_argument("--generation", required=True, type=int)
         if command == "action-resolve":
             s.add_argument("--outcome", required=True, choices=tuple(ACTION_OUTCOMES))
-            s.add_argument("--reference", help="observed stable identifier for an applied effect")
+            s.add_argument("--reference", help="observed identifier for an applied effect (core:terminal for native spawn)")
         else:
             s.add_argument("--kind", required=True, choices=ACTION_KINDS)
             s.add_argument("--target", required=True)

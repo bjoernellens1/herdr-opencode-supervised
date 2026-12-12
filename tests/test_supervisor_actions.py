@@ -100,6 +100,25 @@ class ActionLedger(SupBase):
         self.assertFalse(self.reserve()["granted"])
         self.assertEqual(self.call("transfer", "--to", "claude")["generation"], 2)
 
+    def test_native_spawn_requires_a_terminal_receipt_on_the_approved_core(self):
+        core = "a" * 32
+        scope = {"kind": "spawn", "target": f"worktree:{core}:{self.digest}"}
+        self.approve(**scope)
+        reserved = self.reserve(**scope)["action"]
+        self.resolve("applied", expect=2)
+        self.assertEqual(self.call("action-status"), reserved)
+        pending = self.resolve("unknown")
+        for reference in ("legacy-terminal", f"{core}:t", f"{core}:t1:turn:0", "b" * 32 + ":t1"):
+            with self.subTest(reference=reference):
+                self.resolve("applied", "request-1", "--reference", reference, expect=2)
+                self.assertEqual(self.call("action-status"), pending)
+        self.call("transfer", "--to", "claude", expect=4)
+        reference = f"{core}:t12z"
+        applied = self.resolve("applied", "request-1", "--reference", reference)
+        self.assertEqual((applied["state"], applied["reference"]), ("applied", reference))
+        self.assertEqual(self.resolve("applied", "request-1", "--reference", reference), applied)
+        self.assertEqual(self.call("transfer", "--to", "claude")["generation"], 2)
+
     def test_f4_activation_stays_queued_while_effect_is_pending(self):
         self.approve()
         self.reserve()

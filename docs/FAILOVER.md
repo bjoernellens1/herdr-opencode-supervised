@@ -699,6 +699,24 @@ python3 -B tests/fixtures/private_claude_handover.py --operator-pi-dispatch \
   --pi-prefix /absolute/path/to/pinned/pi/package
 ```
 
+The physical Pi replay kept Claude Code 2.1.345 on a scripted loopback
+provider. The original attested Claude session dispatched one registered
+Pi 1.10.0 explorer through a private HOS gateway. Gufo Q4/MTP ran at 128K
+with one slot and vision disabled. It returned the exact reply in one request,
+and Claude read and acknowledged the matching durable report under generation 3.
+The checkpoint stayed unchanged. Gufo kept the same invocation, the slot and
+queue drained, and both accelerator services were inactive afterward. Available
+memory reached a low of 76.909 GiB. The admission floor was 16 GiB. The private stdout receipt has SHA-256
+`dc06b2aa0e1eb57f643450981295d382ec08af798bc49ec138702122bf6098be`.
+Authenticated Claude and the ordinary installed shared gateway remain separate
+qualification gates.
+
+```bash
+hos experiment --exclusive -- python3 -B tests/fixtures/private_claude_handover.py \
+  --operator-pi-dispatch --live-q4 --claude /absolute/path/to/claude \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
 For one separately approved native NPU explorer, add `--npu-action ID`,
 `--npu-worktree PATH`, and `--npu-opencode PATH` to the native resume command.
 The resume offers one worker route. Choose the NPU flags or the Pi flags.

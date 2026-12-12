@@ -332,10 +332,43 @@ seconds after the held upload and exited normally with status 75. The request
 opened a native SSE stream and emitted zero model output. A separately
 started clean invocation generated 64 tokens. Both managed invocations,
 the four leases, the original configuration and the unrelated NPU holders
-were verified after cleanup. Automatic gateway replacement remains open.
+were verified after cleanup. The gateway-owned replacement replay is below.
 
 The initial held run also recorded native expiry at 72.129 seconds and exit
 75. Duplicate journal lines with different line endings caused its receipt
 to fail before replacement. The completed rerun used the corrected parser.
 Its private `native-gufo-scheduler-stall.VO5lD1/run/verification.json` receipt
 has SHA-256 `ab6934d09de11a7b9852b6e46172c2658ea883217efd677ae8ad5e1ebae04e2d`.
+
+### Gateway-owned replacement after native scheduler loss
+
+```bash
+hos experiment --exclusive -- python3 -B docs/bench/gufo-gateway-scheduler-recovery.py \
+  --output /absolute/private/new-receipt
+```
+
+The private gateway uses the installed HOS lane and request handler logic with
+isolated lease state and metrics. The outer HOS experiment holds and verifies
+the four workstation leases. Only the private gateway starts the fault and
+replacement invocations. The fixture pins the normal user service, container
+identity, Gufo image and profile, and stops only the managed invocation it
+can identify. It uses Q4/MTP at 128K with one slot.
+
+On 2026-12-12, a native 32-token warm request exercised MTP. The next request
+held the same process-local scheduler call and opened an SSE stream. Gufo
+logged the exact 60,000 ms scheduler-loss reason at 74.181 seconds and exited
+75. That request drained with zero model output. A private reservation
+returned HTTP 503 with zero upstream POSTs and zero replacement starts.
+The first fresh request after release alone reached a distinct managed
+invocation and returned 32 tokens. The gateway retained its original private
+lease across the fault and replacement, and the journals contained exactly
+two POSTs on the old invocation and one on the replacement.
+
+Both invocations and all four workstation leases released. The original host
+configuration, service states and unrelated NPU holders were verified after
+cleanup. The receipt is
+`native-gufo-gateway-recovery.LhDOyI/run/verification.json` in the HOS
+benchmark state directory with SHA-256
+`9e0abbdc2a27eed27690d382ae9a9ac4b5f49634c2ce602ee275108439ff7f0a`.
+The installed production gateway under a physical GPU reset remains a
+separate qualification.

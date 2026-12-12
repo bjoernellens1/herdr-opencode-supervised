@@ -93,6 +93,27 @@ core. The old action and the fresh action each produce one effect. This covers
 private process replacement with fresh native state. Host reboot, authenticated
 cross-machine transport and production remote mutation require live qualification.
 
+## Remote Stop across a transport cut
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" --stop-reconnect
+```
+
+The private Herdr 0.1.23 fixture reserves a Stop in the source ledger and
+cuts the byte pipe. The native request returns `unavailable`. Reconnecting
+proves that the same core, terminal, and process remain live. The source
+records the absent outcome and rejects replay of that approval.
+
+A fresh approval stops the exact remote terminal. A second cut occurs
+before the source records the dispatch result. The pending action blocks
+another delivery and transfer of ownership. After reconnect, the original
+terminal is still attributable to the same core, PID, checkout, command,
+and labels, and its native receipt records `finished` with reason `killed`.
+The source reconciles one applied event and retains the acknowledged report
+and same-address source terminal. This exercises the operator-led ledger
+and native Stop over a private byte pipe. Production remote dispatch and
+authenticated host transport require live qualification.
+
 ## HOS peer overview
 
 `hos status` and `hos-dash` show the native connection state and up to 12

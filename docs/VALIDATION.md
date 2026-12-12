@@ -456,3 +456,24 @@ work stranded during reload. The Agenttrail loopback feed independently
 reported the current canonical plan with `stale: false`. The installed
 mod directory and the layout containing Map and Usage had no Blueprint
 entry. The Usage check covered loader and layout configuration.
+
+### Scoped Pi delegation rollout, 2026-12-12
+
+The workstation activated `8f901c4` after main CI and the installer’s
+offline acceptance suite passed. The installed HOS CLI, gateway,
+supervisor, MCP bridge, Pi worker, and both managed ACP entry points
+matched the reviewed files byte for byte. The installer sealed a
+69-entry rollback under `~/.local/state/hos/repair-backups/`. The host
+configuration and isolated OpenCode configuration kept their previous
+checksums. Pi 1.10.0 remains the default for eligible new standalone
+Q4/MTP text jobs. The HOS gateway restarted while both lanes were idle,
+then reported zero active and passthrough requests. Both accelerator
+services stayed inactive, and `hos doctor` passed. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48978914460)
+
+The private installed-layout replay used native Herdr, HOS and Pi with a
+scripted provider. It discarded one reply after the report and custody
+record had committed, then retried and resumed the exact Pi session
+under the next supervisor generation. The original authority was fenced.
+The fixture recorded exactly two provider requests and two durable reports.
+Live shared GPU admission and authenticated supervisor routing remain
+open. [Scoped delegation and custody](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/202)

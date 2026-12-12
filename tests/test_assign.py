@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 loader = importlib.machinery.SourceFileLoader("hos_assign", str(Path(__file__).resolve().parents[1] / "scripts/hos"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -423,6 +423,8 @@ if event == "initial progress":
 class PiHeadless(Base):
     native_session = "6b080d16-b791-4a2d-a0ca-1414ee9a95df"
     native_core = "9" * 32
+    q4_model = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    q4 = {"GUFO_MODEL_REL": q4_model}
     q8_model = "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
     q8 = {"HOS_GPU_QUANTIZATION": "q8", "GUFO_MODEL_REL": q8_model, "HOS_GPU_CONTEXT": "262144",
           "GUFO_SPECULATIVE": "mtp", "HOS_GPU_SESSIONS": "1", "HOS_GPU_VISION": "0"}
@@ -430,6 +432,7 @@ class PiHeadless(Base):
     def setUp(self):
         super().setUp()
         self.enterContext(patch.dict(os.environ, {"HOS_SHARE": "off"}))
+        self.enterContext(patch.object(hos, "host_env", return_value=self.q4))
         self.package = self.root / "package"
         metadata = self.package / "node_modules/@earendil-works/pi-coding-agent/package.json"
         metadata.parent.mkdir(parents=True)
@@ -475,14 +478,14 @@ class PiHeadless(Base):
         return argparse.Namespace(**(args | changes))
 
     def select_default(self, settings=None, **changes):
-        opts = {"HOS_GPU_WORKER_HARNESS": "pi"}
+        opts = self.q4 | {"HOS_GPU_WORKER_HARNESS": "pi"}
         args = self.args(**({"role": "explorer", "harness": None, "pi_package": None} | changes))
         with patch.object(hos, "host_env", return_value=opts | (settings or {})):
             hos.select_new_worker_harness(args)
         return args
 
     def test_operator_default_selects_pi_for_both_public_entry_points(self):
-        settings = {"HOS_GPU_WORKER_HARNESS": "pi", "HOS_PI_PACKAGE": str(self.package)}
+        settings = self.q4 | {"HOS_GPU_WORKER_HARNESS": "pi", "HOS_PI_PACKAGE": str(self.package)}
         for command in ("assign", "worker"):
             role = ["explorer"] if command == "assign" else ["--role", "explorer"]
             argv = ["hos", command, *role, "--worktree", str(self.worktree), "--task", str(self.task)]
@@ -511,7 +514,8 @@ class PiHeadless(Base):
             with self.subTest(inherited_share=share), patch.dict(os.environ, {"HOS_SHARE": share}):
                 self.assertEqual(self.select_default().harness, "opencode")
         for settings in ({"HOS_GPU_WORKER_HARNESS": "opencode"}, {"HOS_GPU_QUANTIZATION": "q8"},
-                         {"GUFO_SPECULATIVE": "dflash2"}, {"HOS_GPU_CONTEXT": "262144"}, {"HOS_GPU_SESSIONS": "2"}):
+                         {"GUFO_SPECULATIVE": "dflash2"}, {"HOS_GPU_CONTEXT": "262144"}, {"HOS_GPU_SESSIONS": "2"},
+                         {"GUFO_MODEL_REL": "other.gguf"}, {"GUFO_MODEL_REL": "../" + self.q4_model}):
             with self.subTest(settings=settings):
                 self.assertEqual(self.select_default(settings).harness, "opencode")
         explicit = self.select_default({"HOS_GPU_WORKER_HARNESS": "opencode"},
@@ -519,7 +523,7 @@ class PiHeadless(Base):
         self.assertEqual((explicit.backend, explicit.harness, explicit.pi_package), ("gpu", "pi", str(self.package)))
 
     def test_operator_default_preserves_pi_write_scope(self):
-        with patch.object(hos, "host_env", return_value={"HOS_PI_PACKAGE": str(self.package)}):
+        with patch.object(hos, "host_env", return_value=self.q4 | {"HOS_PI_PACKAGE": str(self.package)}):
             args = self.select_default(role="implementer", pi_writable_file=["editable.txt"])
             self.out(hos.assign, args)
             for path in ("missing.txt", "linked.txt"):
@@ -532,7 +536,7 @@ class PiHeadless(Base):
     def test_explicit_pi_uses_configured_prefix_only_when_omitted(self):
         override = self.root / "override-package"
         override.mkdir()
-        with patch.object(hos, "host_env", return_value={"HOS_PI_PACKAGE": str(self.package)}):
+        with patch.object(hos, "host_env", return_value=self.q4 | {"HOS_PI_PACKAGE": str(self.package)}):
             implicit_prefix = hos.pi_worker_options(self.args(pi_package=None), self.worktree)
             explicit_prefix = hos.pi_worker_options(self.args(pi_package=str(override)), self.worktree)
         self.assertEqual(implicit_prefix["package_prefix"], str(self.package))
@@ -575,9 +579,36 @@ class PiHeadless(Base):
             with self.subTest(key=key), patch.object(hos, "host_env", return_value=self.q8 | {key: value}):
                 with self.assertRaisesRegex(ValueError, "pinned Q8/MTP 256K"):
                     hos.pi_worker_options(self.args(), self.worktree)
-        with patch.object(hos, "host_env", return_value={}):
+        with patch.object(hos, "host_env", return_value=self.q4):
             with self.assertRaisesRegex(RuntimeError, "profile changed"):
                 hos.pi_worker_options(self.args(pi_options=pinned), self.worktree)
+
+    def test_implicit_pi_refuses_unattested_runtime_and_releases_leases(self):
+        args = self.select_default(pi_package=str(self.package))
+        self.out(hos.assign, args)
+        rec = hos.load_record("pi1")
+        with (
+            patch.object(hos, "require_local_gpu_model"), patch.object(hos, "stop") as stop,
+            patch.object(hos, "ready"), patch.object(hos, "run_child") as run,
+            patch.object(hos, "attest_pi_gpu_profile", side_effect=RuntimeError("unapproved runtime")) as attest,
+            self.assertRaisesRegex(RuntimeError, "unapproved runtime"),
+        ):
+            self.out(hos.lease_hold, argparse.Namespace(name="pi1", pi_turn=rec["pi_turn"]))
+        self.assertIn("unapproved runtime", hos.load_record("pi1")["error"])
+        attest.assert_called_once_with(Path(self.q4_model), 131072)
+        run.assert_not_called()
+        self.assertEqual(stop.call_args_list, [call("gpu"), call("gpu")])
+        for lease in ("gpu", "agent-gpu"):
+            self.assertEqual(hos.lease_status(lease), "free")
+
+    def test_standalone_pi_binds_shard_path_and_accepts_legacy_record(self):
+        expected = hos.pi_worker_options(self.args(), self.worktree)
+        legacy = expected.copy()
+        self.assertEqual(legacy.pop("model_relative"), self.q4_model)
+        self.assertEqual(hos.pi_worker_options(self.args(pi_options=legacy), self.worktree), expected)
+        with patch.object(hos, "host_env", return_value={"GUFO_MODEL_REL": "new-root/" + self.q4_model}):
+            with self.assertRaisesRegex(RuntimeError, "profile changed"):
+                hos.pi_worker_options(self.args(pi_options=expected), self.worktree)
 
     def test_assignment_uses_normal_leases_and_preserves_exact_native_identity(self):
         self.out(hos.assign, self.args(pi_writable_file=["editable.txt"]))
@@ -604,6 +635,7 @@ class PiHeadless(Base):
             hos.update_record("pi1", pid=None, start=None)
 
         with patch.object(hos, "require_local_gpu_model"), patch.object(hos, "stop"), patch.object(hos, "ready"), \
+             patch.object(hos, "attest_pi_gpu_profile"), \
              patch.object(hos, "run_child", side_effect=pi_run), patch.object(hos, "require_opencode_v2") as opencode:
             first_report = self.out(hold)
             finished = hos.load_record("pi1")

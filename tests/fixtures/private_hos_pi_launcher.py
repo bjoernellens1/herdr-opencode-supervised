@@ -27,6 +27,7 @@ import uuid
 
 
 HOS = "/candidate/lib/hos"
+STANDALONE_HOS = "/candidate/lib/hos-under-test"
 GATEWAY = "/candidate/lib/hos-gateway"
 SUPERVISOR = "/candidate/lib/hos-supervisor"
 REAL_SUPERVISOR = "/fixture/hos-supervisor"
@@ -141,7 +142,7 @@ class GufoFixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         bodies = {"/ready": {"status": "ok"}, "/v1/models": {"data": [{"id": MODEL}]}, "/props": {
-            "model_alias": MODEL, "model_path": "/models/" + MODEL_REL, "modalities": {"vision": False},
+            "model_alias": MODEL, "model_path": "/models/" + self.server.fixture.props_model, "modalities": {"vision": False},
             "default_generation_settings": {"n_ctx": 131072}, "total_slots": 1,
         }}
         if self.path not in bodies:
@@ -469,6 +470,9 @@ class GpuUnitFixture(socketserver.StreamRequestHandler):
                 if fixture.physical:
                     physical_identity("/fixture/identity")
                 answer = "active\n" if fixture.gpu or fixture.physical else "inactive\n"
+            elif argv == ["--fixture-container"]:
+                require(fixture.container_process is not None, "No private container witness")
+                answer = json.dumps([fixture.container_id, fixture.container_process.pid])
             elif argv in (expected[:4] + ["-p", "InvocationID", "hos-gpu.service"],
                           expected[:4] + ["-p", "InvocationID", "-p", "MainPID", "-p", "ControlGroup", "hos-gpu.service"]):
                 active = fixture.unit_process is not None and fixture.unit_process.poll() is None
@@ -482,8 +486,7 @@ class GpuUnitFixture(socketserver.StreamRequestHandler):
                 fixture.transitions.append(argv[1])
                 if argv[1] == "start":
                     require(fixture.gpu is None, "GPU fixture was started twice")
-                    if fixture.shared:
-                        fixture.start_witnesses()
+                    fixture.start_witnesses()
                     fixture.gpu = ThreadingHTTPServer(("127.0.0.1", 18080), GufoFixture)
                     fixture.gpu.fixture = fixture
                     fixture.gpu_thread = threading.Thread(target=fixture.gpu.serve_forever, kwargs={"poll_interval": .02})
@@ -508,6 +511,7 @@ class HostFixture:
         self.capture_authority = None
         self.native_scope = None
         self.gpu = None
+        self.props_model = MODEL_REL
         self.unit_process = self.container_process = None
         self.invocation = self.container_id = ""
         self.requests, self.transitions, self.errors = [], [], []
@@ -573,14 +577,36 @@ class HostFixture:
             require(not worker.is_alive(), "Private service shim did not exit")
 
 
-def unit_shim(argv):
+def unit_reply(argv):
     with socket.socket(socket.AF_UNIX) as control:
         control.connect(os.environ["FIXTURE_SYSTEMD_SOCKET"])
         control.sendall(json.dumps(argv).encode() + b"\n")
         with control.makefile("rb") as incoming:
-            reply = json.loads(incoming.readline())
+            return json.loads(incoming.readline())
+
+
+def unit_shim(argv):
+    reply = unit_reply(argv)
     print(reply["stdout"], end="")
     return reply["status"]
+
+
+def standalone_cli():
+    hos = runpy.run_path(STANDALONE_HOS)["main"].__globals__
+
+    def container_witness(service_group, *, timeout):
+        require(service_group == "/fixture/hos-gpu.service" and 0 < timeout <= 2, "Unexpected fixture container probe")
+        reply = unit_reply(["--fixture-container"])
+        require(reply["status"] == 0, "Private container witness is unavailable")
+        identity, pid = json.loads(reply["stdout"])
+        start = hos["proc_start"](pid)
+        require(start is not None, "Private container witness disappeared")
+        return identity, pid, start, f"/fixture/libpod-{identity}.scope"
+
+    # Podman/cgroups are outside this namespace. Keep the candidate's systemd,
+    # /proc argv, HTTP /props, identity comparison and lock paths intact.
+    hos.update(__file__=HOS, overlap_gpu_container=container_witness)
+    return hos["main"]()
 
 
 @contextlib.contextmanager
@@ -923,7 +949,7 @@ def cancel_recovery_result(host, checkout, first, transcript, seed_bytes, assign
     def native(address):
         return json.loads(run(HC, "get", address, "--json").stdout)
 
-    proc_start = runpy.run_path(HOS)["proc_start"]
+    proc_start = runpy.run_path(STANDALONE_HOS)["proc_start"]
     require(first["harness"] == "pi" and first["pi_options"]["package_prefix"] == "/package" and not first.get("share"),
             "the original standalone assignment did not use the installed Pi default")
     sibling = json.loads(run(HC, "run", "--json", "--bg", "--name", "unrelated-private-sibling", "--no-parent",
@@ -1183,7 +1209,24 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                 if shared:
                     require(hos.shared_registry() == [], "A completed shared turn retained its registration")
                     check_stale_owner(hos, host, checkout)
-                expected_transitions = ["stop", "start"] if shared else ["stop", "start", "stop"] * 2
+                if operator_default:
+                    env.write_text(gpu_settings + "HOS_GPU_WORKER_HARNESS=pi\nHOS_PI_PACKAGE=/package\n")
+                    host.props_model = "unapproved.gguf"
+                    denied_name = "unattested-pi"
+                    run(HOS, "assign", *runtime, "--name", denied_name, "--worktree", str(checkout),
+                        "--task", str(task), "--timeout", "25")
+                    denied_path = record.with_name(f"{denied_name}.json")
+
+                    def refused():
+                        refused_record = json.loads(denied_path.read_text())
+                        if refused_record["state"] == "failed":
+                            require(refused_record["harness"] == "pi" and refused_record["session"] is None
+                                    and "does not match the approved Pi profile" in refused_record["error"],
+                                    "Unapproved runtime failed on an unrelated guard")
+                            return json.loads(run(HC, "get", refused_record["pi_terminal"], "--json").stdout)["state"] == "finished"
+
+                    wait_for(refused, "Unapproved Gufo properties did not stop the native assignment")
+                expected_transitions = ["stop", "start"] if shared else ["stop", "start", "stop"] * (3 if operator_default else 2)
                 require(not host.errors and (host.gpu is not None) == shared and host.held("gpu") == shared
                         and not host.held("agent-gpu") and not host.held(worktree_lease)
                         and host.transitions == expected_transitions
@@ -1201,11 +1244,14 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
             "installed_layout": True, "same_native_session": True, "stale_native_turn_refused": True,
             "provider_requests": len(host.requests), "exact_leases_released": True, "private_teardown": True,
             **({"pi_handover_verified": True, "replaced_native_inode_refused": True} if handover_capture else {}),
-            **({"operator_default_selected": True, "resume_survived_policy_rollback": True} if operator_default else {}),
+            **({"operator_default_selected": True, "resume_survived_policy_rollback": True,
+                "mismatched_runtime_refused_before_model_request": True} if operator_default else {}),
             **({"shared_gateway": True, "queued_experiment_refused": True, "changed_container_refused": True} if shared else {})}
 
 
 def main():
+    if sys.argv[0] == HOS:
+        return standalone_cli()
     if sys.argv[1:2] == ["--hc-dispatch-fault"]:
         return interrupted_scoped_spawn(sys.argv[2:])
     if sys.argv[0] == SUPERVISOR:
@@ -1286,6 +1332,9 @@ def main():
     if args.handover_capture:
         for name in ("hos-handover-capture", "hos-plan-attribution"):
             files[f"/candidate/lib/{name}"] = repo / "scripts" / name
+    if not (args.shared or args.scoped or args.live_shared or args.native_scoped):
+        files[STANDALONE_HOS] = files[HOS]
+        files[HOS] = self
     if args.scoped:
         files[REAL_SUPERVISOR] = files[SUPERVISOR]
         files[SUPERVISOR] = self

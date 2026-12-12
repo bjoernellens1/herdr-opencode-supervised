@@ -60,3 +60,42 @@ answer pairs with the original acceptance rubric and separate completion
 and write-scope checks. Some answers included their worktree path. Compare
 elapsed time and provider-side usage across matched quantizations. The
 elapsed metric excludes model loading and includes rejected attempts.
+
+### Measured results, 2026-12-12
+
+All 24 Pi trials completed with one native session each. All six scoped
+implementation repairs passed their independent CPU tests. Native usage
+and cached-token counts reconciled with Gufo's request journal on every
+Pi trial. Both owned invocations released and the host configuration
+checksums matched after the campaign.
+
+| Model | Harness | Strict accepts | Total wall | Input tokens | Uncached input tokens | Wall per accept |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Q4/MTP | OpenCode | 9/12 | 1362.58 s | 3,014,325 | 308,224 | 151.40 s |
+| Q4/MTP | Pi | 8/12 | 777.16 s | 1,589,733 | 211,170 | 97.15 s |
+| Q8/MTP | OpenCode | 8/12 | 2057.33 s | 2,735,971 | 277,969 | 257.17 s |
+| Q8/MTP | Pi | 7/12 | 1447.98 s | 2,045,344 | 207,836 | 206.85 s |
+
+The published OpenCode baseline remains 10/12 on each model. The same
+strict regrade applied to both harnesses rejected OpenCode R3 on both
+quantizations for omitting a terminal positive `timings.cache_n` SSE
+example. The Q8 OpenCode answer also failed S1 on project scoping. The Pi
+runs grouped all Q4 tasks before all Q8 tasks. OpenCode used earlier
+rotated blocks and a Q8 supplement.
+
+Pi cut total time and input tokens by 43.0% and 47.3% on Q4/MTP. It cut
+uncached input by 31.5%. On Q8/MTP the reductions were 29.6% in total time,
+25.2% in input, and 25.2% in uncached input. Pi generated 71,155 tokens on
+Q4 and 79,782 on Q8. Pi on Q8 took 86.3% more wall time than Pi on Q4 and
+accepted one fewer case in this single run per configuration.
+
+Pi rejected cases were E1, E3, R3, and S3 on Q4 and E2, E3, R1, R3, and S3
+on Q8. The Q4 E1 answer received the correct unnumbered source windows
+and cited several incorrect lines. Q8 met the E1 citation requirement and
+missed the E2 drain/admission order plus the R1 fresh-install distinction.
+The candidate's numbered-read remediation is evaluated separately from
+these first-attempt scores.
+
+The verified primary HOS configuration remains managed OpenCode with
+Q4/MTP at 128K and one slot. Pi's full production qualification has
+separate permission, native lifecycle, and model-backed vision gates.

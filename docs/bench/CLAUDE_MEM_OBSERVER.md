@@ -37,4 +37,18 @@ In the shared store, native MCP started from beta can explicitly search alpha an
 
 Keep the shared Claude-Mem server out of managed HOS MCP registrations and role allowlists. The stock [OpenCode policies](../../config/opencode.json) deny tools by default. The managed local supervisor has a verified `hos_handover` reader pinned to its project, holder and checkout. Opt-in delegation adds individual `hos-scope` actions. Separate Claude-Mem stores isolate records delivered by the selected worker. Same-user filesystem and loopback access still follow OS permissions. [Pinned project naming and explicit query behavior](https://github.com/thedotmack/claude-mem/blob/v17.3.5/docs/public/configuration.mdx#project-names)
 
-Codex and OpenCode hook acceptance, real NPU routing and preemption under foreground and exclusive workloads, recovery after prolonged contention or worker restart, and observer accuracy on real logs remain open.
+## Pending tool use across native stop and start
+
+Add `--check-pending-restart` to run a five-minute check with a fresh private data directory. It can run with `--check-mcp-scope`.
+
+```bash
+python3 -B tests/fixtures/private_claude_mem_observer.py --check-pending-restart \
+  --archive "$cmem_fixture_dir/claude-mem-17.3.5.tgz" \
+  --bun "$(command -v bun)" --node "$(command -v node)"
+```
+
+One native `Read` is pending after the foreground agent slot rejects the observer request with 503. The fixture keeps the slot reserved while the worker handles SIGTERM and a new process starts with the same database. The native shutdown ledger records one discarded live observer input, and the original tool-use row remains intact. After release, the new worker forwards no request through the five-minute gap threshold. The immediate `observer recover` preview reports one pending tool use and zero candidates.
+
+Once the capture is five minutes old, the native recovery preview selects its original row as an unobserved gap. The fixture runs `observer recover --session <id> --max-paid-sends 1 --json --yes` and checks one gateway 200, one scripted provider request without Authorization and one committed observation containing the original marker and file path. Recovery uses the existing capture without submitting another hook event. The agent slot returns to free. These counts apply to the pinned release and this private stop/start sequence.
+
+Codex and OpenCode hook acceptance, real NPU routing and preemption under foreground and exclusive workloads, prolonged contention, production worker lifecycle and observer accuracy on real logs remain open.

@@ -81,6 +81,11 @@ the same `project`, `repository`, `revision`, `source` and `task`. The reader ve
 and digest and reports `missing`, `stale`, `conflicting`, `oversized`, `unavailable` or
 `verified` as applicable. It does not inject memory prose or change approved task state.
 
+Use a canonical evidence directory for `handover-context`. The reader holds that
+directory open while checking the plan and all evidence. A move or replacement during
+verification makes the bundle unavailable. A read pinned to a holder, generation and
+checkpoint sequence checks that scope again after the filesystem checks.
+
 After reviewing a local export, the current holder can approve its exact digest and attach
 it to the current checkpoint.
 

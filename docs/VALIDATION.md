@@ -551,3 +551,33 @@ the installed shared GPU path for Pi, authenticated end-to-end handback,
 the measured cloud memory campaign, physical GPU reset recovery, and
 Mac model and remote production qualification. The measured profile
 comparisons apply to their named task sets. See [production acceptance](../PLAN.md#acceptance).
+
+### Installed reviewed memory attachment, 2026-12-12
+
+The workstation activated `5aaf478553d8268741fb590ce4f8f1b0a0fea856`.
+The offline release checks passed. Nine runtime files matched the reviewed
+source, including the controller. Both configuration files matched the sealed
+pre-install snapshot. The gateway retained the same invocation, both
+accelerators were idle, and `hos doctor` passed. The installed policy still
+selects Pi for eligible standalone Q4/MTP text work at 128K with one slot.
+[Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49000984969)
+
+The installer verified the sealed 69-entry snapshot at
+`~/.local/state/hos/repair-backups/20261212-180051-2269186`.
+Its inventory SHA-256 is
+`ca1c49a40668d49df7cdf73c69aa95e5de619c2e3bd39a1bbc564451cbb7e744`.
+Use `scripts/hos-install rollback --backup <snapshot-directory>` during
+an idle window.
+
+A provider-free native Herdr, OpenCode and Memex replay used the exact installed
+controller bytes. The current holder attached the verified export once. A former
+holder and a stale sequence were refused. Readback distinguished missing,
+conflicting, restored and stale artifacts. The attached memory text stayed
+private and both the pending report and the prior acknowledgement survived.
+[Reviewed attachment evidence](bench/HOS_OPTIONAL_MEMORY_EXPORT.md)
+
+In a separate private handback, one native OpenCode worker on leased Q4/MTP
+produced the exact report that the resumed authenticated Codex thread
+acknowledged under generation 3. Exhaustion and local activation were
+synthetic. The installed shared run with a still-active worker and
+the measured cloud memory campaign remain open. [Handback evidence](FAILOVER.md#linked-authenticated-codex-handback)

@@ -152,7 +152,7 @@ class Lane:
             native = self.hos.pi_shared_gpu_profile()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             raise Unavailable("shared Pi cannot attest the active Gufo profile") from exc
-        return {"lease": self.pi_epoch, "gufo": native}
+        return {"lease": self.pi_epoch, **native}
 
     def pi_registration(self, registration):
         try:
@@ -178,10 +178,10 @@ class Lane:
         with self.mutex:
             self.require_pi_owner()
             try:
-                native = list(self.hos.overlap_systemd_invocation("gpu"))
+                native = self.hos.pi_shared_gpu_identity()
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 raise Unavailable("shared Pi GPU invocation disappeared") from exc
-            if owner != {"lease": self.pi_epoch, "gufo": native} or self.pi_registration(registration)["owner"] != owner:
+            if owner != {"lease": self.pi_epoch, **native} or self.pi_registration(registration)["owner"] != owner:
                 raise Unavailable("shared Pi GPU owner changed before request forwarding")
             self.require_pi_owner()
 

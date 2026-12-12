@@ -445,10 +445,18 @@ def pi_shared_owner():
         owner = managed_object(response.read(4096))
     epoch = owner.get("lease")
     gufo = owner.get("gufo")
-    if (set(owner) != {"lease", "gufo"} or not isinstance(epoch, str) or not re.fullmatch(r"[a-f0-9]{32}", epoch)
-            or not isinstance(gufo, list) or len(gufo) != 4):
+    unit = owner.get("unit")
+    if (set(owner) != {"lease", "unit", "gufo"} or not isinstance(epoch, str) or not re.fullmatch(r"[a-f0-9]{32}", epoch)
+            or not isinstance(gufo, list) or len(gufo) != 4 or not isinstance(unit, list) or len(unit) != 4):
         raise RuntimeError("Shared Pi gateway returned an invalid owner identity")
     return owner
+
+def pi_shared_gpu_identity():
+    service = overlap_systemd_invocation("gpu", timeout=1.5)
+    gufo = overlap_gpu_container(service[3], timeout=2)
+    if gufo_service_epoch() != ("active", service[0]):
+        raise RuntimeError("The GPU unit changed while verifying the Gufo container")
+    return {"unit": list(service), "gufo": list(gufo)}
 
 def pi_shared_gpu_profile():
     """Attest the running GPU unit independently of the gateway admission state."""
@@ -458,8 +466,8 @@ def pi_shared_gpu_profile():
             != ("q4", "mtp", 131072, 1, False) or relative.is_absolute() or ".." in relative.parts
             or relative.name.lower() != "qwen4-35b-a3b-ud-q4_k_xl-00001-of-00002.gguf"):
         raise RuntimeError("Shared Pi requires the pinned Q4/MTP 128K single-slot text profile")
-    identity = overlap_systemd_invocation("gpu")
-    argv = os.fsdecode(Path(f"/proc/{identity[1]}/cmdline").read_bytes()).rstrip("\0").split("\0")
+    identity = pi_shared_gpu_identity()
+    argv = os.fsdecode(Path(f"/proc/{identity['unit'][1]}/cmdline").read_bytes()).rstrip("\0").split("\0")
     path = f"/models/{relative}"
     expected = {"--speculative": "mtp", "--context": "131072", "--sessions": "1",
                 "--served-model-name": MODELS["gpu"], "--model": path}
@@ -469,9 +477,9 @@ def pi_shared_gpu_profile():
                 for flag, value in expected.items()) or code != 200 or not isinstance(props, dict)
             or props.get("model_path") != path or gufo_model_info(raw) != {
                 "model": MODELS["gpu"], "context_per_slot_tokens": 131072, "configured_slots": 1, "vision": False}
-            or overlap_systemd_invocation("gpu") != identity):
+            or pi_shared_gpu_identity() != identity):
         raise RuntimeError("The active Gufo invocation does not match the shared Pi profile")
-    return list(identity)
+    return identity
 
 def mem_available_gib():
     for line in Path("/proc/meminfo").read_text().splitlines():
@@ -3874,10 +3882,10 @@ def require_idle_overlap_npu(device):
         raise RuntimeError("Physical overlap could not verify visible NPU device holders")
 
 
-def overlap_systemd_invocation(backend):
+def overlap_systemd_invocation(backend, *, timeout=3):
     result = sp.run(["systemctl", "--user", "show", "-p", "ActiveState", "-p", "InvocationID",
                      "-p", "MainPID", "-p", "ControlGroup", unit(backend)],
-                    capture_output=True, text=True, check=True, timeout=3)
+                    capture_output=True, text=True, check=True, timeout=timeout)
     values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
     epoch, pid, group = (values.get(key, "") for key in ("InvocationID", "MainPID", "ControlGroup"))
     if (values.get("ActiveState") != "active" or not re.fullmatch(r"[a-f0-9]{32}", epoch)
@@ -3898,9 +3906,9 @@ def overlap_process_group(pid, *, proc_root=Path("/proc")):
     return unified[0]
 
 
-def overlap_gpu_container(service_group):
+def overlap_gpu_container(service_group, *, timeout=5):
     result = sp.run(["/usr/bin/podman", "container", "inspect", "--format", "{{.Id}} {{.State.Pid}} {{.State.Running}}",
-                     "hos-gufo"], capture_output=True, text=True, check=True, timeout=5)
+                     "hos-gufo"], capture_output=True, text=True, check=True, timeout=timeout)
     match = re.fullmatch(r"([a-f0-9]{64}) ([1-9][0-9]*) true\s*", result.stdout)
     if not match:
         raise RuntimeError("Cannot attest the running HOS Gufo container")

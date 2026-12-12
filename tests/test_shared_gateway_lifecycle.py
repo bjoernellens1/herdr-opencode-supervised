@@ -219,13 +219,14 @@ class SharedLifecycle(unittest.TestCase):
 
     def register_pi(self, fixture, stack):
         hos = fixture.hos
-        invocation = ("a" * 32, os.getpid(), hos.proc_start(os.getpid()), "/private/hos-gpu.service")
-        hos.pi_shared_gpu_profile = lambda: list(invocation)
-        hos.overlap_systemd_invocation = lambda backend: invocation
+        invocation = {"unit": ["a" * 32, os.getpid(), hos.proc_start(os.getpid()), "/private/hos-gpu.service"],
+                      "gufo": ["b" * 64, os.getpid(), hos.proc_start(os.getpid()), "/private/gufo"]}
+        hos.pi_shared_gpu_profile = lambda: invocation
+        hos.pi_shared_gpu_identity = lambda: invocation
         fixture.allow_ready.set()
         fixture.lane.end(fixture.lane.begin(hos.MODELS["gpu"]))
         owner = hos.pi_shared_owner()
-        self.assertEqual(owner, {"lease": fixture.lane.pi_epoch, "gufo": list(invocation)})
+        self.assertEqual(owner, {"lease": fixture.lane.pi_epoch, **invocation})
         checkout = hos.STATE.parent
         info = checkout.stat()
         token = "d" * 32
@@ -254,12 +255,14 @@ class SharedLifecycle(unittest.TestCase):
         with self.fixture() as (fixture, stack):
             headers = self.register_pi(fixture, stack)
             baseline = fixture.service_actions.copy()
-            changed = list(fixture.hos.overlap_systemd_invocation("gpu"))
-            changed[0] = "b" * 32
-            fixture.hos.overlap_systemd_invocation = lambda backend: tuple(changed)
-            with fixture.request(stack, "probe", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as refused:
-                self.assertEqual(refused.status, 503)
-                self.assertIn(b"owner changed before request forwarding", refused.read())
+            original = fixture.hos.pi_shared_gpu_identity()
+            for key, identity in (("unit", "c" * 32), ("gufo", "c" * 64)):
+                with self.subTest(changed=key):
+                    changed = dict(original, **{key: [identity, *original[key][1:]]})
+                    fixture.hos.pi_shared_gpu_identity = lambda: changed
+                    with fixture.request(stack, "probe", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as refused:
+                        self.assertEqual(refused.status, 503)
+                        self.assertIn(b"owner changed before request forwarding", refused.read())
             fixture.hos.shared_unregister("pi", token="d" * 32)
             with fixture.request(stack, "probe", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as stale:
                 self.assertEqual(stale.status, 503)

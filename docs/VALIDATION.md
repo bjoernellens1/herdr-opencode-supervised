@@ -512,3 +512,42 @@ native Pi session. Ordinary shared GPU operation has a scripted
 qualification and awaits a live managed gateway window. Authenticated
 cloud handback remains a separate production acceptance item.
 [Matched harness results and scope](bench/PI_OPENCODE.md)
+
+### Installed quota watcher and readiness report, 2026-12-12
+
+The workstation activated `1a5e5c3ad07fdf49b5ef21d8c3155e2a4d127495`.
+The installer passed the offline suite and matched nine installed runtime
+files to the reviewed commit, including the quota hook. The two
+configuration checksums and the running gateway invocation matched
+before and after activation. Both managed accelerators were idle and
+`hos doctor` passed. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48996612324)
+
+The verified rollback at
+`~/.local/state/hos/repair-backups/20261212-171755-1329909` contains 62
+regular files and seven symlinks. Its inventory SHA-256 is
+`76a20674a6acf3aee6c2ea260c95297b13b0412da10342cb0eee662b1cf75faf`.
+Use `scripts/hos-install rollback --backup <snapshot-directory>` during
+an idle window.
+
+The installed watcher matched the real Codex account and quota on its
+protected Unix socket during a private simulated takeover. It linked
+one recovery to the exact synthetic exhaustion. The local holder
+retained authority until the explicit generation-3 handback. The run
+made no model turns and kept the login and production ledger unchanged.
+[Watcher scope and remaining handback gates](FAILOVER.md)
+
+The normal worker baseline remains single-slot Q4/MTP at 128K, with Pi
+for eligible standalone jobs and OpenCode for shared GPU, NPU and
+automatic routing. Q8/MTP at 256K is opt-in. The 12-task matched model
+comparison accepted 10/12 on both Q4/MTP and Q8/MTP, at 136.26 and
+205.73 seconds per accept. The separate strict Q4 harness comparison
+measured 97.15 seconds per accept on Pi and 151.40 on OpenCode, with 8/12
+and 9/12 accepts respectively. The NPU observer passed live deferral and
+same-event retry behind an ordinary worker. Its production enablement
+is a separate step. [Model results](bench/Q8_TASKS.md) · [Harness results](bench/PI_OPENCODE.md) · [NPU observer results](bench/CLAUDE_MEM_OBSERVER.md)
+
+The acceptance roadmap retains the open production gates. These include
+the installed shared GPU path for Pi, authenticated end-to-end handback,
+the measured cloud memory campaign, physical GPU reset recovery, and
+Mac model and remote production qualification. The measured profile
+comparisons apply to their named task sets. See [production acceptance](../PLAN.md#acceptance).

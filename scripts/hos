@@ -1590,6 +1590,103 @@ def verify_scoped_opencode(cli, root, env, overlay):
             or any(not isinstance(rule, dict) or rule.get("effect") != "deny" for rule in actual[start + len(expected):])):
         raise RuntimeError("The merged OpenCode role changed the scoped permissions")
 
+def managed_chat_config(backend, model, role, overlay):
+    """Build the isolated role and provider from the shipped base and the selected lane."""
+    here = Path(__file__).resolve().parent
+    packaged = here / "context" / "managed-chat-opencode.json"
+    source = packaged if packaged.is_file() else here.parent / "config" / "opencode.json"
+    config = json.loads(source.read_text())
+    provider, profile = model.split("/", 1)
+    role_key = "hos-" + role
+    selected = config["providers"][provider]
+    selected["models"] = {profile: selected["models"][profile]}
+    config["providers"] = {provider: selected}
+    config["agents"] = {role_key: config["agents"][role_key]}
+    config["policies"] = [
+        {"action": "provider.use", "resource": "*", "effect": "deny"},
+        {"action": "provider.use", "resource": provider, "effect": "allow"},
+    ]
+
+    def apply(base, changes):
+        for key, value in changes.items():
+            if isinstance(value, dict) and isinstance(base.get(key), dict):
+                apply(base[key], value)
+            else:
+                base[key] = value
+
+    for key in ("model", "default_agent", "compaction", "tool_output"):
+        if key in overlay:
+            config[key] = overlay[key]
+    apply(selected, overlay["providers"][provider])
+    apply(config["agents"][role_key], overlay.get("agents", {}).get(role_key, {}))
+    expected_url = f"http://127.0.0.1:{GATEWAY_PORTS[backend]}/v1"
+    if selected["settings"]["baseURL"] != expected_url or set(selected["models"]) != {profile}:
+        raise RuntimeError("Managed Agent Chat requires only the selected HOS gateway and model")
+    return config
+
+
+def managed_chat_launch(root, backend, model, role, cli, overlay):
+    """Pin the current operator and the native terminal before starting a managed child."""
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+    generation = os.environ.get("HOS_SUPERVISOR_GEN", "")
+    address = os.environ.get("HC_TERMINAL_ID", "")
+    identity = r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}"
+    if (project == "default" or not re.fullmatch(identity, project) or not re.fullmatch(identity, holder)
+            or not re.fullmatch(r"[1-9][0-9]{0,18}", generation) or not re.fullmatch(r"t[0-9a-z]+", address)):
+        raise ValueError("Managed Agent Chat requires an explicit project owner, generation and Herdr terminal")
+    if Path(git(root, "rev-parse", "--show-toplevel", clean_env=True)) != root:
+        raise ValueError("Managed Agent Chat requires the Git checkout root")
+    revision = git(root, "rev-parse", "--verify", "HEAD", clean_env=True)
+    if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", revision):
+        raise RuntimeError("Managed Agent Chat could not verify the checkout revision")
+    checked = managed_controller({"project": project}, "check", "--holder", holder, "--generation", generation)
+    if (checked.get("managed") is not True or checked.get("ok") is not True
+            or (checked.get("holder"), checked.get("generation")) != (holder, int(generation))):
+        raise RuntimeError("Managed Agent Chat requires the current managed project owner")
+    transport = herdr_status_socket().resolve(strict=True)
+    if not transport.is_socket():
+        raise RuntimeError("Managed Agent Chat requires a live local Herdr socket")
+    hc_path = shutil.which(os.environ.get("HOS_HC") or "hc")
+    if hc_path is None:
+        raise RuntimeError("Managed Agent Chat requires the Herdr core CLI")
+    hc_path = Path(hc_path).resolve(strict=True)
+    env = local_env()
+    env["HC_SOCKET"] = str(transport)
+
+    def native(*args):
+        result = sp.run([hc_path, *args, "--json"], env=env, check=True, capture_output=True, text=True, timeout=5)
+        return managed_object(result.stdout)
+
+    def core_id():
+        row = native("server", "status").get("core")
+        return row.get("id", "") if isinstance(row, dict) else ""
+
+    core = core_id()
+    terminal = native("get", address)
+    labels = terminal.get("labels") or {}
+    pid = os.getpid()
+    start = proc_start(pid)
+    if (not isinstance(core, str) or not re.fullmatch(r"[a-f0-9]{32}", core) or core_id() != core
+            or (terminal.get("address"), terminal.get("state"), terminal.get("pid"), terminal.get("cwd"))
+            != (address, "live", pid, str(root)) or terminal.get("keep") is not False
+            or not isinstance(labels, dict) or labels.get("hos-project") != project
+            or labels.get("hos-managed-acp") != "1" or not start):
+        raise RuntimeError("Managed Agent Chat requires the exact live labeled Herdr terminal")
+    here = Path(__file__).resolve().parent
+    service = here / "hos-managed-chat"
+    if not (service.is_file() and (here / "hos-managed-chat-sandbox").is_file()):
+        raise RuntimeError("Managed Agent Chat runtime and worker sandbox are required")
+    env["OPENCODE_CONFIG_CONTENT"] = json.dumps(managed_chat_config(backend, model, role, overlay))
+    env["HOS_MANAGED_CHAT_BACKEND"] = backend
+    env["HOS_MANAGED_CHAT_OPENCODE"] = str(cli)
+    env["HOS_MANAGED_CHAT_WORKTREE"] = str(root)
+    return [sys.executable, "-I", "-B", str(service), "serve", "--project", project, "--holder", holder,
+            "--generation", generation, "--worker", f"{core}:{address}", "--terminal-pid", str(pid),
+            "--terminal-start", start, "--worktree", str(root), "--expect-head", revision,
+            "--model", model, "--agent", "hos-" + role, "--hc", str(hc_path)], env
+
+
 def agent(args):
     """Interactive OpenCode terminal that holds NO accelerator while idle: its provider points at hos-gateway,
     which takes the lease and loads the model per request and unloads after the warm TTL. Meant to run inside an
@@ -1600,6 +1697,9 @@ def agent(args):
     if backend == "auto":
         backend = "npu" if role in NPU_ROLES else "gpu"
     local_supervisor = role == LOCAL_SUPERVISOR_ROLE
+    managed_chat = getattr(args, "managed_chat", False)
+    if managed_chat and local_supervisor:
+        raise ValueError("Managed Agent Chat requires a local worker role")
     if backend == "npu" and role not in NPU_ROLES and not local_supervisor:
         raise ValueError("Role not eligible for NPU")
     name = args.name or f"{role}-{os.getpid()}"
@@ -1638,7 +1738,18 @@ def agent(args):
                 raise ValueError("Strict scoped tools require auditable OpenCode CLI settings on disk")
             add_strict_scoped_plugin(overlay)
     cli = args.opencode or "opencode"
+    if managed_chat:
+        if not Path(cli).is_absolute():
+            raise ValueError("Managed Agent Chat requires --opencode with an absolute native binary path")
+        cli = Path(cli).resolve(strict=True)
+        with cli.open("rb") as stream:
+            if stream.read(4) != b"\x7fELF":
+                raise ValueError("Managed Agent Chat requires the native Linux OpenCode binary")
+        if getattr(args, "exit_after_idle", None):
+            raise ValueError("Close the managed Agent Chat terminal explicitly")
     version = require_opencode_v2(cli)
+    if managed_chat and version != "opencode v2.5.1":
+        raise ValueError("Managed Agent Chat requires OpenCode 2.5.1")
     if strict_scoped:
         version_match = re.search(r"(?<![\w.])v?2\.(\d+)\.(\d+)(?![\w.])", version)
         if not version_match or tuple(map(int, version_match.groups())) < (5, 1):
@@ -1653,6 +1764,11 @@ def agent(args):
         env = local_env()
         if local_supervisor:
             env["HOS_MCP_LOCAL_SUPERVISOR"] = "1"
+        elif managed_chat:
+            settings = host_env()
+            settings.pop("HOS_GH_READ_REPOS", None)
+            overlay = local_opencode_config(backend, role, model, gateway=True, env=settings,
+                                            effort_override=effort_override)
         else:
             overlay = local_opencode_config(backend, role, model, gateway=True, effort_override=effort_override)
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay)
@@ -1664,18 +1780,21 @@ def agent(args):
             pin = local_supervisor_reservation(args, backend, lane_profile, name, root, strict_delegation=delegation)
             env[STRICT_SCOPED_MANIFEST] = strict_schema_manifest(root, delegation, pin, env,
                                                                overlay["mcp"]["servers"][SCOPED_MCP_SERVER])
+        command = [cli, "--standalone", str(root)]
+        if managed_chat:
+            command, env = managed_chat_launch(root, backend, model, role, cli, overlay)
         ensure_gateway(backend)
         print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)
-        child = sp.Popen([cli, "--standalone", str(root)], env=env, cwd=root)
+        child = sp.Popen(command, env=env, cwd=root)
         stop_status = threading.Event()
         idle_arg = getattr(args, "exit_after_idle", None)
         idle_s = idle_arg if idle_arg is not None else int(os.environ.get("HOS_AGENT_IDLE_EXIT", "0"))
         closed = threading.Event()
-        if idle_s > 0:
+        if idle_s > 0 and not managed_chat:
             def close():
                 closed.set(); child.terminate()
             threading.Thread(target=idle_watch, args=(backend, idle_s, stop_status, close), daemon=True).start()
-        if not local_supervisor and sys.stdout.isatty():
+        if not local_supervisor and not managed_chat and sys.stdout.isatty():
             def emit(data):
                 sys.stdout.buffer.write(data); sys.stdout.buffer.flush()
             threading.Thread(target=status_loop, args=(backend, stop_status, emit), daemon=True).start()
@@ -1687,6 +1806,12 @@ def agent(args):
             code = child.wait()
         except BaseException:
             child.terminate()
+            if managed_chat:
+                try:
+                    child.wait(timeout=12)
+                except sp.TimeoutExpired:
+                    child.kill()
+                    child.wait()
             raise
         finally:
             stop_status.set()
@@ -3277,6 +3402,7 @@ def main():
     ag.add_argument("--backend", choices=["gpu","npu","auto"], default="auto")
     ag.add_argument("--name"); ag.add_argument("--npu-profile", choices=sorted(NPU_PROFILES)); ag.add_argument("--opencode")
     ag.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")
+    ag.add_argument("--managed-chat", action="store_true", help="Run the approval-scoped Agent Chat worker in its Herdr terminal")
     ag.add_argument("--exit-after-idle", type=int, metavar="SECONDS",
                     help="close the agent and its terminal after this long idle following real work (0 = never; env HOS_AGENT_IDLE_EXIT)")
     rp = subs.add_parser("report", help="Worker: send a short message to the agent that started you")

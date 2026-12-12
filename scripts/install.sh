@@ -15,10 +15,11 @@ install -m 600 "opencode-plugins/$strict_plugin/index.js" "$lib/$strict_plugin/i
 install -m 755 scripts/hos scripts/hos-supervisor scripts/hos-activate scripts/hos-quota-hook \
   scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-gateway scripts/hos-mcp \
   scripts/hos-acp scripts/hos-transcript-follow scripts/hos-context scripts/hos-context-eval \
-  scripts/hos-cloud-resume scripts/hos-cloud-session-hook scripts/hos-handover-capture scripts/hos-plan-attribution "$lib/"
+  scripts/hos-cloud-resume scripts/hos-cloud-session-hook scripts/hos-handover-capture scripts/hos-plan-attribution \
+  scripts/hos-managed-chat scripts/hos-managed-chat-sandbox scripts/hos-managed-acp scripts/hos-managed-acp-parent.py "$lib/"
 ln -sfn "$lib/hos" "$HOME/.local/bin/hos"
 ln -sfn "$lib/hos-activate" "$HOME/.local/bin/hos-activate"
-for name in hos-quota-hook hos-cloud-resume; do
+for name in hos-quota-hook hos-cloud-resume hos-managed-chat; do
   entry="$HOME/.local/bin/$name"
   if [[ ! -e "$entry" && ! -L "$entry" ]]; then
     ln -sT "$lib/$name" "$entry"
@@ -27,6 +28,7 @@ done
 install -d -m 700 "$lib/context"
 install -m 600 context/extensions.json context/claude-mem.json "$lib/context/"
 install -m 600 context/extensions.json "$lib/context/release-extensions.json"
+install -m 600 config/opencode.json "$lib/context/managed-chat-opencode.json"
 ln -sfn "$lib/hos-context" "$HOME/.local/bin/hos-context"
 ln -sfn "$lib/hos-context-eval" "$HOME/.local/bin/hos-context-eval"
 # Backend-aware OpenCode wrapper (routes `opencode --backend <gpu|npu>` through

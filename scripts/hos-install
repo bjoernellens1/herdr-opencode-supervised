@@ -19,8 +19,9 @@ CLAUDE_CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 AGENTS_DIR="${HOS_AGENTS_DIR:-$HOME/.agents}"
 SCRIPTS=(hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash hos-gateway hos-mcp
          hos-acp hos-transcript-follow hos-context hos-context-eval
-         hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution)
-PRESERVED_COMMANDS=(hos-quota-hook hos-cloud-resume)
+         hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution
+         hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py)
+PRESERVED_COMMANDS=(hos-quota-hook hos-cloud-resume hos-managed-chat)
 STRICT_PLUGIN=hos-strict-scoped-gpu
 
 die() {
@@ -115,6 +116,7 @@ targets() {
   printf 'context/extensions.json\t%s\n' "$LIB_DIR/context/extensions.json"
   printf 'context/claude-mem.json\t%s\n' "$LIB_DIR/context/claude-mem.json"
   printf 'context/release-extensions.json\t%s\n' "$LIB_DIR/context/release-extensions.json"
+  printf 'context/managed-chat-opencode.json\t%s\n' "$LIB_DIR/context/managed-chat-opencode.json"
   printf 'config/opencode.json\t%s\n' "$CONFIG_DIR/opencode.json"
   printf 'config/host.env\t%s\n' "$HOST_ENV"   # reference copy only; never replaced
   # Herdr agent templates and supervisor skills activate adds only; snapshot them
@@ -384,6 +386,7 @@ do_activate() {
     [[ -e "$LIB_DIR/context/$f" ]] || install -m 600 "$repo/context/$f" "$LIB_DIR/context/$f"
   done
   install -m 600 "$repo/context/extensions.json" "$LIB_DIR/context/release-extensions.json"
+  install -m 600 "$repo/config/opencode.json" "$LIB_DIR/context/managed-chat-opencode.json"
   # Herdr agent templates (hc run <role> reads these): additive only, so new
   # roles in a revision arrive while user-modified templates are preserved.
   local t; mkdir -p "$TEMPLATES_DIR"

@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Verify the actual managed Herdr launch and approval path with private scripted inference."""
+
+import argparse
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess as sp
+import sys
+import threading
+import time
+
+from native_opencode_readiness import fixture_env, is_prompt
+from private_hos_continuation import scripted_stream
+from private_managed_acp import require
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+ROOT = Path("/scratch")
+PROJECT = "managed-chat-fixture"
+HOLDER = "codex:operator"
+PROMPT = "Private managed Chat production route probe."
+REPLY = "Private native gateway partial reply."
+MODEL = "hos-qwen4"
+
+
+class Gateway(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path != "/v1/models":
+            return self.send_error(404)
+        body = json.dumps({"object": "list", "data": [{"id": MODEL, "object": "model"}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        if self.path != "/v1/chat/completions" or not 1 <= size <= 128 * 1024:
+            return self.send_error(400)
+        payload = json.loads(self.rfile.read(size))
+        messages = payload["messages"]
+        users = [row["content"] for row in messages if row["role"] == "user"]
+        system = " ".join(str(row["content"]) for row in messages if row["role"] == "system").lower()
+        session = self.headers.get("x-opencode-session-id")
+        primary = len(users) == 1 and is_prompt(users[0], PROMPT) and "title generator" not in system
+        if payload.get("model") != MODEL or not users or PROMPT not in json.dumps(users):
+            self.server.unexpected.append(self.path)
+            return self.send_error(400)
+        self.server.requests.append(("primary" if primary else "title", session))
+        data = scripted_stream(MODEL, {"content": REPLY if primary else "Private managed Chat"}, "stop")
+        if primary:
+            data = data.split(b"\n\n", 1)[0] + b"\n\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+            if primary:
+                self.server.admitted.set()
+                self.connection.settimeout(25)
+                if self.connection.recv(1) == b"":
+                    self.server.disconnected.set()
+        except (BrokenPipeError, ConnectionResetError):
+            if primary:
+                self.server.disconnected.set()
+        except TimeoutError:
+            pass
+
+
+def until(observe, description, timeout=24):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if result := observe():
+            return result
+        time.sleep(.08)
+    raise RuntimeError(description)
+
+
+def probe(hc, opencode, drive=None):
+    with ExitStack() as stack:
+        gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 18090), Gateway))
+        gateway.requests, gateway.unexpected = [], []
+        gateway.admitted, gateway.disconnected = threading.Event(), threading.Event()
+        server = threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": .03}, daemon=True)
+        server.start()
+        stack.callback(server.join, 2)
+        stack.callback(gateway.shutdown)
+        root = ROOT / "operator"
+        root.mkdir(mode=0o700)
+        checkout = root / "checkout"
+        checkout.mkdir(mode=0o700)
+        env = fixture_env(root, 18090)
+        env.pop("OPENCODE_CONFIG_CONTENT", None)
+        env.update(HOS_HC=str(hc), HOS_SUPERVISOR_STATE_DIR=str(root / "ledger"),
+                   HOS_SUPERVISOR_PROJECT=PROJECT, HOS_SUPERVISOR_ID=HOLDER, HOS_SUPERVISOR_GEN="1",
+                   HOS_SUPERVISOR_AUTO_FAILOVER="1", HOS_HOST_ENV=str(root / "host.env"))
+        (root / "host.env").write_text("HOS_GPU_QUANTIZATION=q4\n")
+
+        def run(*argv, timeout=9):
+            return sp.run(argv, cwd=checkout, env=env, text=True, capture_output=True, timeout=timeout)
+
+        def successful(*argv, timeout=9):
+            result = run(*argv, timeout=timeout)
+            require(result.returncode == 0, f"private command failed: {result.stderr[:320]}")
+            return result.stdout.strip()
+
+        def native(*argv):
+            return json.loads(successful(str(hc), *argv, "--json") or "{}")
+
+        def controller(*argv):
+            raw = successful(sys.executable, "-B", str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, *argv)
+            return json.loads(raw) if raw else {}
+
+        successful("git", "init", "-q")
+        successful("git", "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid",
+                   "commit", "--allow-empty", "-qm", "Managed Agent Chat fixture")
+        controller("init", "--holder", HOLDER)
+        native("server", "start")
+        stack.callback(native, "server", "stop")
+        core = native("server", "status")["core"]["id"]
+        launched = json.loads(successful(str(hc), "run", "--bg", "--json", "--name", "private-chat-route",
+                                          "--no-parent", "--cwd", str(checkout), "--label", f"hos-project={PROJECT}",
+                                          "--label", "hos-managed-acp=1", "--",
+                                          sys.executable, "-B", str(SCRIPTS / "hos"), "agent", "--managed-chat",
+                                          "--backend", "gpu", "--role", "light-editor", "--name", "private-chat-route",
+                                          "--opencode", str(opencode), str(checkout)))
+        address = launched["address"]
+        worker = f"{core}:{address}"
+        endpoint = Path(f"/run/user/{os.getuid()}/hos-chat") / worker / "chat.sock"
+
+        def request(op, *, rejected=False, **fields):
+            command = json.dumps({"op": op, **fields})
+            result = run(sys.executable, "-B", str(SCRIPTS / "hos-managed-chat"), "request",
+                         "--worker", worker, "--json", command, timeout=70)
+            reply = json.loads(result.stdout)
+            require(reply.get("ok") is (not rejected) and (result.returncode == 0) is (not rejected),
+                    f"unexpected managed {op} status: {reply}")
+            return reply.get("result")
+
+        def connected():
+            if endpoint.is_socket():
+                return request("status")
+            terminal = native("get", address)
+            if terminal["state"] == "finished":
+                screen = native("read", address, "--lines", "12")
+                raise RuntimeError(f"normal HOS launch exited before the private endpoint: {screen}")
+            return None
+
+        selected = until(connected, "normal HOS launch did not publish its private endpoint")
+        invocation = selected["invocation"]
+        require(selected["worker"] == worker and gateway.requests == [], "launch contacted unintended inference")
+        original_terminal = native("get", address)
+
+        def approve(handle):
+            action = request("approval", invocation=invocation, handle=handle)
+            require((action["project"], action["holder"], action["generation"]) == (PROJECT, HOLDER, 1),
+                    "approval description could not be tied to the exact owner")
+            controller("action-approve", action["id"], "--holder", HOLDER, "--generation", "1",
+                       "--kind", action["kind"], "--target", action["target"], "--payload-sha256", action["payload_sha256"])
+
+        if drive is not None:
+            execution = drive(stack=stack, env=env, checkout=checkout, worker=worker, invocation=invocation,
+                              request=request, approve=approve, gateway=gateway)
+        else:
+            send = request("prepare", invocation=invocation, kind="send", text=PROMPT)
+            execution = send["execution"]
+            request("execute", invocation=invocation, handle=send["handle"], rejected=True)
+            require(gateway.requests == [], "unapproved Send reached the gateway")
+            approve(send["handle"])
+            request("execute", invocation=invocation, handle=send["handle"])
+            require(gateway.admitted.wait(14), "approved native prompt did not reach the private gateway")
+            running = until(lambda: (status if (status := request("status", invocation=invocation))["state"] == "running" else None),
+                            "native execution did not become visible")
+            require(running["execution"] == execution, "status changed the approved execution")
+            stop = request("prepare", invocation=invocation, kind="stop", execution=execution)
+            approve(stop["handle"])
+            request("execute", invocation=invocation, handle=stop["handle"])
+        require(gateway.disconnected.wait(4), "exact native Stop did not close the selected gateway stream")
+        final = request("status", invocation=invocation)
+        terminal = native("get", address)
+        primary = [session for kind, session in gateway.requests if kind == "primary"]
+        require(len(primary) == 1 and primary[0] and not gateway.unexpected
+                and final["execution"] == execution and final["stop_reason"] == "cancelled"
+                and (terminal["pid"], terminal["state"]) == (original_terminal["pid"], "live"),
+                "provider, terminal or execution identity differed from authorized Send and Stop")
+        return {"actual_hos_agent_entrypoint": True, "approval_before_gateway_dispatch": True, "managed_panel_used": drive is not None,
+                "matched_native_terminal_and_execution": True, "native_stop_disconnected_gateway": True,
+                "primary_requests": len(primary), "native_session": primary[0], "runtime": "private scripted GPU route"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hc", required=True, type=Path)
+    parser.add_argument("--opencode", required=True, type=Path)
+    parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.outside_netns:
+        require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
+                and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
+                "fixture requires private loopback and no accelerator nodes")
+        print(json.dumps(probe(args.hc, args.opencode), indent=2))
+        return 0
+    bwrap = shutil.which("bwrap")
+    if not bwrap or not args.hc.is_absolute() or not args.opencode.is_absolute():
+        parser.error("Bubblewrap and absolute native binary paths are required")
+    argv = [bwrap, "--unshare-pid", "--unshare-net", "--unshare-ipc", "--die-with-parent", "--new-session",
+            "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", str(ROOT),
+            "--tmpfs", "/run", "--perms", "0700", "--dir", f"/run/user/{os.getuid()}",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64", "--ro-bind", str(SCRIPTS.parent), "/hos",
+            "--ro-bind", str(args.hc.resolve(strict=True)), "/hc", "--ro-bind", str(args.opencode.resolve(strict=True)), "/opencode",
+            "--setenv", "LANG", "C.UTF-8", "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(ROOT),
+            "--", "/usr/bin/python3", "-B", f"/hos/tests/fixtures/{Path(__file__).name}",
+            "--hc", "/hc", "--opencode", "/opencode", "--outside-netns", os.readlink("/proc/self/ns/net")]
+    return sp.run(argv, timeout=110).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -597,3 +597,20 @@ bytes. Each close hook published one receipt. A separate approval attached
 the exact transcript reference and advanced the checkpoint once. The stale
 approval failed. The providers were scripted and no credentials were mounted.
 [Native capture procedure](CONTEXT_HANDOVER.md#enroll-one-cloud-session-for-an-approved-assignment)
+
+### Installed revision binding, quota retry and report provenance, 2026-12-12
+
+The workstation activated `75be488c136936cddb64a22809da64b2fb3b77a9` from
+reviewed main. Eleven installed runtime entry points matched that revision.
+The installer verified both configuration files, the existing gateway
+invocation, the Pi standalone default, and idle accelerators. It sealed a
+69-entry rollback snapshot at
+`~/.local/state/hos/repair-backups/20261212-185201-3410744`. Its inventory
+SHA-256 is `6019f56ac31c33dbf4f8312d52829bac7092061b1f23a4823a404e736d96b153`.
+
+The bound OpenCode revision survived a private native gateway restart and
+same-session continuation with the exact installed bytes. The two quota
+tests verified rollback after a failed journal write, recovery from one
+later fresh hint, and the total read limit. Eleven action-ledger tests
+verified native report provenance, retry behavior, and legacy compatibility.
+These scoped checks used disposable processes and scripted inference.

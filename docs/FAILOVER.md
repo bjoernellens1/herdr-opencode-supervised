@@ -35,6 +35,15 @@ are never fenced. A server adopts the current generation at startup if it is the
 
 ## Durable report retries
 
+Trusted native publishers can pass `--native-provenance` to `scripts/hos-supervisor
+report` along with the approved `--spawn`, `--reference`, `--holder`,
+`--generation`, and explicit `--id`. The report and its applied native spawn
+binding commit together. An approved retry must match that binding and the
+original report. Read the bound action, terminal, owner generation and report
+digest with `scripts/hos-supervisor --project team-hos native-report-source REPORT_ID`.
+That command returns metadata without the report body. Older report IDs keep
+their existing behavior and cannot be republished as native provenance.
+
 `hos report` stores a copy before sending it to the parent terminal. The default durable ID
 uses the project, the Herdr terminal ID when available, and the message text. A retry resolves
 to the same ID even when the first attempt could only use the terminal ID as the worker name.

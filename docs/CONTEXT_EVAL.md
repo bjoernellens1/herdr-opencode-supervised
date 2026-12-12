@@ -155,8 +155,11 @@ after release of a private foreground NPU agent slot. In the optional pending-ev
 stopping the worker under the held lease discards one live observer input and preserves
 its captured tool use. The replacement makes no automatic retry after release. Once the
 capture reaches the five-minute gap threshold, native explicit recovery commits it with one
-scripted request. Prolonged contention, physical NPU contention, warm preemption and
-exclusive reservation remain open.
+scripted request. The [private native warm and exclusive check](bench/CLAUDE_MEM_OBSERVER.md#warm-npu-preemption-and-exclusive-reservation-r1)
+verified that the warm model gives up its lease before TTL, the exclusive child
+owns all four accelerator locks, and one pending native event commits once
+through scripted inference after release. Prolonged contention and physical NPU
+preemption remain open.
 
 The [private native takeover fixture](bench/HOS_TAKEOVER_CONTINUATION.md) also
 checks the H2 revision boundary. It switches the activated disposable worktree

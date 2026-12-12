@@ -37,6 +37,35 @@ In the shared store, native MCP started from beta can explicitly search alpha an
 
 Keep the shared Claude-Mem server out of managed HOS MCP registrations and role allowlists. The stock [OpenCode policies](../../config/opencode.json) deny tools by default. The managed local supervisor has a verified `hos_handover` reader pinned to its project, holder and checkout. Opt-in delegation adds individual `hos-scope` actions. Separate Claude-Mem stores isolate records delivered by the selected worker. Same-user filesystem and loopback access still follow OS permissions. [Pinned project naming and explicit query behavior](https://github.com/thedotmack/claude-mem/blob/v17.3.5/docs/public/configuration.mdx#project-names)
 
+## Warm NPU preemption and exclusive reservation (R1)
+
+```bash
+python3 -B tests/fixtures/private_claude_mem_observer.py --check-warm-exclusive \
+  --archive "$cmem_fixture_dir/claude-mem-17.3.5.tgz" \
+  --bun "$(command -v bun)" --node "$(command -v node)"
+```
+
+A successful observer request leaves the private NPU gateway warm. The fixture
+runs the actual `hos experiment --exclusive` reservation and the gateway's
+normal lease and reap code. It substitutes scripted start and stop calls for
+the physical model lifecycle. The pinned Claude-Mem worker submits one native
+Read while the experiment is waiting for the warm lease. The gateway returns
+503 with retry guidance, does not call the provider or load a model, and the
+worker retains one pending tool use. The gateway releases its warm lease
+before the configured TTL. A foreground child then verifies that it inherited
+both lane leases and both experiment reservations. A separate observer request
+still returns 503 while the child holds the exclusive lease.
+
+After release, the native worker retries the original Read once at the provider
+and commits one observation with the exact source marker and file path. The
+private gateway unloads again and all experiment, model and agent leases return
+to free. This verifies R1 warm and exclusive contention with the native worker,
+real HOS gateway and private scripted inference. The private run on 2026-12-12
+recorded gateway statuses `200, 503, 503, 200`.
+The worker retained one pending tool use, committed it once after release, and
+sent zero provider calls while reserved. Physical NPU execution and production
+contention measurements remain open.
+
 ## Pending tool use across native stop and start
 
 Add `--check-pending-restart` to run a five-minute check with a fresh private data directory. It can run with `--check-mcp-scope`.

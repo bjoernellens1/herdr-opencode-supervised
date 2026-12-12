@@ -908,7 +908,53 @@ def cancel_recovery_result(host, checkout, first, transcript, seed_bytes, assign
             "prior_transcript_preserved": True, "exact_recovered_answer": True, "exact_leases_released": True}
 
 
-def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False, cancel_recovery=False):
+def check_pi_handover(repo, record, transcript, scratch):
+    task, project = "native-pi-capture", "private-pi-handover"
+    plan = f"- [~] Verify Pi capture {{#{task}}}\n  by: {NAME}\n".encode()
+    (repo / "PLAN.md").write_bytes(plan)
+    artifacts = scratch / "handover-evidence"
+    artifacts.mkdir(mode=0o700)
+    state = Path.home() / ".local/state/hos"
+    capture = ("/candidate/lib/hos-handover-capture", "--project", project, "--task", task,
+               "--repo", str(repo), "--hos-state", str(state), "--artifact-root", str(artifacts))
+    native = transcript.read_bytes()
+    digest = hashlib.sha256(native).hexdigest()
+    revision = run("git", "rev-parse", "HEAD", cwd=record["worktree"]).stdout.strip()
+    require(record["pi_transcript"]["evidence"][3] == digest and record["pi_transcript"]["revision"] == revision,
+            "completed Pi assignment lacks the exact native revision and transcript")
+    projection = json.loads(run(*capture).stdout)
+    reference = projection["evidence"]
+    raw = (artifacts / reference["path"]).read_bytes()
+    require(projection["assistant_events"] == 2 and projection["assignment"]["source"] == "pi"
+            and reference["session"] == record["session"]
+            and json.loads(raw.splitlines()[0])["source_sha256"] == digest
+            and ANSWER.encode() not in raw and transcript.read_bytes() == native,
+            "Pi projection did not preserve the exact scope or omitted metadata boundary")
+    env = dict(os.environ, HOS_SUPERVISOR_STATE_DIR=str(scratch / "handover-store"),
+               HOS_SUPERVISOR_POLICY="auto-failover", HOS_SUPERVISOR_AUTO_FAILOVER="1")
+    checkpoint = {
+        "repository": "fixture/hos", "revision": revision,
+        "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(plan).hexdigest()},
+        "tasks": [{"id": task, "title": "Verify Pi capture", "state": "active", "acceptance": ["Verify exact metadata."]}],
+        "assignments": [projection["assignment"]], "pending_decisions": [], "evidence": [reference],
+    }
+    ctl = (SUPERVISOR, "--project", project)
+    run(*ctl, "init", "--holder", "codex", env=env)
+    run(*ctl, "handover-save", "--holder", "codex", "--generation", "1", "--expect-sequence", "0",
+        data=json.dumps(checkpoint), env=env)
+    context = json.loads(run(*ctl, "handover-context", "--artifact-root", str(artifacts), env=env).stdout)
+    require(context["verification"]["evidence"][reference["id"]]["status"] == "verified",
+            "the real controller could not verify the Pi transcript projection")
+    replacement = transcript.with_suffix(".replacement")
+    replacement.touch(mode=0o600)
+    replacement.write_bytes(native)
+    replacement.replace(transcript)
+    require(run(*capture, check=False).returncode == 2 and list(artifacts.iterdir()) == [artifacts / reference["path"]],
+            "Pi capture accepted a replacement inode with identical bytes")
+
+
+def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False, cancel_recovery=False,
+          handover_capture=False):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
@@ -1051,6 +1097,8 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                 require(list(sessions.iterdir()) == [transcript] and resumed.startswith(seed_bytes)
                         and len(resumed) > len(seed_bytes) and not run("git", "status", "--porcelain", cwd=checkout).stdout,
                         "Pi replaced its preceding session or modified the read-only worktree")
+                if handover_capture:
+                    check_pi_handover(repo, next_turn, transcript, scratch)
                 if shared:
                     require(hos.shared_registry() == [], "A completed shared turn retained its registration")
                     check_stale_owner(hos, host, checkout)
@@ -1071,6 +1119,7 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
     return {"verified": True, "pi": "1.10.0", "provider": "scripted CPU", "real_private_herdr": True,
             "installed_layout": True, "same_native_session": True, "stale_native_turn_refused": True,
             "provider_requests": len(host.requests), "exact_leases_released": True, "private_teardown": True,
+            **({"pi_handover_verified": True, "replaced_native_inode_refused": True} if handover_capture else {}),
             **({"operator_default_selected": True, "resume_survived_policy_rollback": True} if operator_default else {}),
             **({"shared_gateway": True, "queued_experiment_refused": True, "changed_container_refused": True} if shared else {})}
 
@@ -1112,16 +1161,20 @@ def main():
     modes.add_argument("--live-shared", action="store_true", help="exercise one shared Pi turn on exclusively leased physical Gufo")
     parser.add_argument("--parent-recovery", action="store_true", help="verify a private shared Pi worker outlives its native parent")
     parser.add_argument("--cancel-recovery", action="store_true", help="cancel a live standalone default Pi turn and resume its session")
+    parser.add_argument("--handover-capture", action="store_true", help="verify the completed Pi session as handover evidence")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_recovery and not (args.shared or args.live_shared):
         parser.error("--parent-recovery requires --shared or --live-shared")
     if args.cancel_recovery and not args.operator_default:
         parser.error("--cancel-recovery requires --operator-default")
+    if args.handover_capture and (not args.operator_default or args.cancel_recovery):
+        parser.error("--handover-capture requires the normal --operator-default two-turn replay")
     if args.outside_netns:
         print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared,
                                args.operator_default, args.scoped, physical=args.live_shared,
-                               parent_recovery=args.parent_recovery, cancel_recovery=args.cancel_recovery), indent=2))
+                               parent_recovery=args.parent_recovery, cancel_recovery=args.cancel_recovery,
+                               handover_capture=args.handover_capture), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -1135,6 +1188,9 @@ def main():
              "/candidate/lib/hos-numbered-read.mjs": repo / "pi-extensions/hos-numbered-read.mjs",
              "/candidate/lib/context/managed-chat-opencode.json": repo / "config/opencode.json",
              "/package": args.pi_prefix.resolve(strict=True)}
+    if args.handover_capture:
+        for name in ("hos-handover-capture", "hos-plan-attribution"):
+            files[f"/candidate/lib/{name}"] = repo / "scripts" / name
     if args.scoped:
         files[REAL_SUPERVISOR] = files[SUPERVISOR]
         files[SUPERVISOR] = self
@@ -1151,6 +1207,8 @@ def main():
         command.append("--scoped")
     if args.operator_default:
         command.append("--operator-default")
+    if args.handover_capture:
+        command.append("--handover-capture")
     if args.parent_recovery:
         command.append("--parent-recovery")
     if args.cancel_recovery:

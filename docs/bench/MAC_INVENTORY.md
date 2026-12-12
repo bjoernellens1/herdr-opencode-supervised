@@ -118,6 +118,28 @@ embedding sidecar, and a separate tokenizer. Its dedicated
 `Qwen35Generator` matches that layout. The general smoke loader expects
 the different `model_config.json` and `hf_model` layout. [Pinned Qwen conversion](https://huggingface.co/mlboydaisuke/qwen3.5-2B-CoreML/blob/a5c0fe1d22f1bb00a19ff8e05d60d3fd07b30d74/README.md) · [Dedicated generator](https://github.com/anubis770/coreml-llm/blob/930f45aa63490a0bf49e59fd1558254ec1d07cb7/Sources/CoreMLLLM/Qwen35Generator.swift)
 
+### Qwen3.5-2B load and memory guard
+
+The private Swift adapter used the pinned `Qwen35Generator` and the
+four-chunk Qwen3.5-2B INT8 conversion. It verified 13 model files, totaling
+2,900,459,908 bytes, and three tokenizer/configuration files from
+`Qwen/Qwen3.5-2B@15852e8c16360a2fea060d615a32b45270f8a8fc`. Each source
+chunk's checked cache tensor shape includes a 2,048-position dimension.
+[Pinned conversion files](https://huggingface.co/mlboydaisuke/qwen3.5-2B-CoreML/tree/a5c0fe1d22f1bb00a19ff8e05d60d3fd07b30d74/qwen3_5_2b_decode_chunks) · [Pinned tokenizer files](https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc)
+
+With the GPU benchmark idle, native pressure was normal and the
+system-reported free-memory percentage was 52%. Core ML converted each
+`.mlpackage` to a local compiled bundle in under 0.1 s. The four-chunk
+CPU-and-ANE load took 8.589 s. The smoke used a short text prompt and a
+16-token output cap. The runtime streamed three native token IDs before
+the safety controller terminated its own process at 10.0 s, when macOS
+pressure rose to warning and the reported free-memory percentage fell to
+40%. Existing swap usage stayed at 1,055.44 MiB. The three IDs were
+`11751`, `13`, and `198`. The process exited at the warning guard with
+no rerun. CPU-and-ANE was the requested mode. The run ended before a
+per-device execution sample could be collected. The complete smoke,
+ANE placement for this model and safe-tier admission remain open.
+
 ## Next acceptance gates
 
 Prepare matched synthetic tasks and independent checks using the existing

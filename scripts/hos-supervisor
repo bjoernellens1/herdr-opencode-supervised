@@ -530,18 +530,51 @@ def pi_worker_running(worker):
         raise Conflict("Pi worker process identity cannot be read") from exc
 
 
+def pi_worker_terminal_target(project, action_id, reference, worker, state):
+    match = re.fullmatch(r"([a-f0-9]{32}):(t[0-9a-z]+)", reference)
+    if match is None:
+        raise Usage("Pi worker requires an exact Herdr core and terminal reference")
+    core, terminal = match.groups()
+    hc = os.environ.get("HOS_HC") or "hc"
+
+    def read(*command):
+        response = subprocess.run([hc, *command, "--json"], capture_output=True, check=True, timeout=2)
+        document = json.loads(response.stdout)
+        if not isinstance(document, dict):
+            raise ValueError("invalid Herdr response")
+        return document
+
+    try:
+        native_core = read("server", "status").get("core")
+        native = read("get", terminal)
+        cwd = native.get("cwd")
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+            raise ValueError("missing Herdr checkout")
+        identity = hashlib.sha256(os.fsencode(cwd)).hexdigest()
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+        raise Conflict("Pi worker identity requires a verified Herdr terminal") from exc
+    labels = native.get("labels")
+    if (not isinstance(native_core, dict) or native_core.get("id") != core
+            or (native.get("address"), native.get("state"), native.get("pid")) != (terminal, state, worker["pid"])
+            or not isinstance(labels, dict)
+            or (labels.get("hos-project"), labels.get("hos-action"), labels.get("hos-worktree"))
+            != (project, action_id, identity)):
+        raise Conflict("Pi worker identity does not match the exact Herdr terminal")
+    return f"worktree:{core}:{identity}"
+
+
 def cmd_pi_worker_pin(args):
     action_scope(args)
     worker = parse_pi_worker(args.worker)
     encoded = json.dumps(worker, sort_keys=True, separators=(",", ":"))
+    target = pi_worker_terminal_target(args.project, args.id, args.reference, worker, "live")
     with closing(connect(args.project)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         require_action_holder(db, args)
         action = action_row(db, args.project, args.id)
         if (action is None or (action["kind"], action["state"], action["holder"], action["generation"],
-                               action["reference"]) != ("spawn", "applied", args.holder, args.generation, args.reference)
-                or not re.fullmatch(r"[a-f0-9]{32}:t[0-9a-z]+", args.reference)
-                or not action["target"].startswith(f"worktree:{args.reference.split(':')[0]}:")
+                               action["reference"], action["target"])
+                != ("spawn", "applied", args.holder, args.generation, args.reference, target)
                 or pi_worker_retired(db, args.project, args.id) or not pi_worker_running(worker)):
             raise Conflict("Pi worker identity requires a matching live applied spawn")
         stored = db.execute("SELECT worker FROM pi_worker_pins WHERE project=? AND action_id=?",
@@ -568,6 +601,8 @@ def cmd_pi_continuation_recovery(args):
         raise Usage("invalid Pi continuation recovery evidence") from None
     expected = parse_pi_custody(json.dumps({"session": args.session, "job": args.job, "evidence": evidence}))
     worker = parse_pi_worker(args.prior_worker) if args.prior_worker is not None else None
+    finished_target = (pi_worker_terminal_target(args.project, args.prior_action, args.reference, worker, "finished")
+                       if worker is not None else None)
     with closing(connect(args.project, readonly=worker is None)) as db, db:
         db.execute("BEGIN IMMEDIATE" if worker is not None else "BEGIN")
         require_action_holder(db, args)
@@ -608,7 +643,8 @@ def cmd_pi_continuation_recovery(args):
         if worker is not None:
             pinned = db.execute("SELECT worker FROM pi_worker_pins WHERE project=? AND action_id=?",
                                (args.project, args.prior_action)).fetchone()
-            if (prior["holder"] != args.holder or pi_worker_retired(db, args.project, args.id)
+            if (prior["holder"] != args.holder or current["target"] != finished_target
+                    or pi_worker_retired(db, args.project, args.id)
                     or pinned is None or json.loads(pinned["worker"]) != worker or pi_worker_running(worker)):
                 raise Conflict("Pi recovery requires the exact pinned worker to have died")
             if not pi_worker_retired(db, args.project, args.prior_action):

@@ -195,7 +195,8 @@ class ActionLedger(SupBase):
 
     def pi_recovery_fixture(self, *, committed_interrupted=False, newer=False, same_owner=False):
         core = "a" * 32
-        target = f"worktree:{core}:" + "b" * 64
+        checkout = hashlib.sha256(self.tmp.name.encode()).hexdigest() if same_owner else "b" * 64
+        target = f"worktree:{core}:{checkout}"
         native = {"session": "01a2658c-8169-7c8e-81fb-091e976b12cf", "job": "c" * 32,
                   "evidence": [128, 24, 42, "d" * 64]}
         successor = "claude:next"
@@ -269,8 +270,17 @@ class ActionLedger(SupBase):
         boot = Path("/proc/sys/kernel/random/boot_id")
         if not boot.is_file():
             self.skipTest("same-generation worker identity requires Linux procfs")
-        options, _, native = self.pi_recovery_fixture(same_owner=True)
+        options, target, native = self.pi_recovery_fixture(same_owner=True)
         namespace = Path("/proc/self/ns/pid").stat()
+        hc = Path(self.tmp.name) / "hc"
+        terminal_path = hc.with_name("terminal.json")
+        hc.write_text(f"#!{sys.executable}\n"
+                      "import json, sys\n"
+                      f"from pathlib import Path\n"
+                      f"print(json.dumps({{'core': {{'id': {'a' * 32!r}}}}}) if sys.argv[1] == 'server' "
+                      f"else Path({str(terminal_path)!r}).read_text())\n")
+        hc.chmod(0o700)
+        self.env["HOS_HC"] = str(hc)
         with subprocess.Popen(["sleep", "60"]) as process:
             try:
                 status = Path("/proc", str(process.pid), "stat").read_text()
@@ -279,6 +289,12 @@ class ActionLedger(SupBase):
                           "pid_namespace": [namespace.st_dev, namespace.st_ino]}
                 pin = ("pi-worker-pin", options["prior-action"], *self.authority(),
                        "--reference", options["reference"], "--worker", json.dumps(worker))
+                native_row = {"address": "t2", "state": "live", "pid": process.pid, "cwd": self.tmp.name,
+                              "labels": {"hos-project": self.project, "hos-action": options["prior-action"],
+                                         "hos-worktree": target.rsplit(":", 1)[-1]}}
+                terminal_path.write_text(json.dumps({**native_row, "pid": process.pid + 1}))
+                self.call(*pin, expect=4)
+                terminal_path.write_text(json.dumps(native_row))
                 self.assertEqual(self.call(*pin), {"worker": worker})
                 self.assertEqual(self.call(*pin), {"worker": worker})
                 self.call_pi_recovery(options, expect=4)
@@ -288,6 +304,8 @@ class ActionLedger(SupBase):
                 process.kill()
                 process.wait(timeout=5)
 
+        self.call_pi_recovery(options, expect=4)
+        terminal_path.write_text(json.dumps({**native_row, "state": "finished"}))
         self.call_pi_recovery({**options, "prior-worker": json.dumps({**worker, "start": "0"})}, expect=4)
         report_id = hashlib.sha256(json.dumps(
             ["hos-scoped-pi", self.project, options["prior-action"]], separators=(",", ":")).encode()).hexdigest()[:32]

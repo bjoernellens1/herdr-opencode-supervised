@@ -1393,6 +1393,19 @@ def handover_scope(project):
         raise Usage("handover requires an explicit logical project other than 'default'")
 
 
+def store_handover(db, args, sequence, checkpoint, encoded):
+    db.execute(
+        "INSERT INTO handovers(project, sequence, holder, generation, updated, checkpoint) VALUES (?,?,?,?,?,?) "
+        "ON CONFLICT(project) DO UPDATE SET sequence=excluded.sequence, holder=excluded.holder, "
+        "generation=excluded.generation, updated=excluded.updated, checkpoint=excluded.checkpoint",
+        (args.project, sequence + 1, args.holder, args.generation, time.time(), encoded),
+    )
+    result = {"sequence": sequence + 1, "holder": args.holder, "generation": args.generation}
+    journal(db, args.project, "handover_saved", dict(result, revision=checkpoint["revision"],
+                                                   plan_sha256=checkpoint["plan"]["sha256"]))
+    return result
+
+
 def cmd_handover_save(args):
     handover_scope(args.project)
     if not handover_match(args.holder, IDENTITY):
@@ -1418,16 +1431,7 @@ def cmd_handover_save(args):
         sequence = row["sequence"] if row is not None else 0
         if sequence != args.expect_sequence:
             raise Conflict("handover checkpoint changed; reread it before updating")
-        db.execute(
-            "INSERT INTO handovers(project, sequence, holder, generation, updated, checkpoint) VALUES (?,?,?,?,?,?) "
-            "ON CONFLICT(project) DO UPDATE SET sequence=excluded.sequence, holder=excluded.holder, "
-            "generation=excluded.generation, updated=excluded.updated, checkpoint=excluded.checkpoint",
-            (args.project, sequence + 1, args.holder, args.generation, time.time(),
-             json.dumps(checkpoint, sort_keys=True)),
-        )
-        result = {"sequence": sequence + 1, "holder": args.holder, "generation": args.generation}
-        journal(db, args.project, "handover_saved", dict(result, revision=checkpoint["revision"],
-                                                       plan_sha256=checkpoint["plan"]["sha256"]))
+        result = store_handover(db, args, sequence, checkpoint, json.dumps(checkpoint, sort_keys=True))
     print(json.dumps(result))
     return EXIT_OK
 
@@ -2319,6 +2323,50 @@ def artifact_check(root, ref, project, checkpoint, *, source_sha256=None, root_i
     return {"status": "verified"}
 
 
+def cmd_handover_memory_attach(args):
+    scope = checkpoint_scope_args(args)
+    if (not handover_match(args.id, IDENTITY) or not handover_match(args.task, IDENTITY)
+            or not handover_path(args.path) or not handover_match(args.sha256, HANDOVER_DIGEST)):
+        raise Usage("memory attachment requires an evidence ID, task, relative path and exact SHA-256")
+    ref = {"id": args.id, "task": args.task, "kind": "memory", "source": args.source,
+           "path": args.path, "sha256": args.sha256, "session": None}
+    with closing(connect(args.project, readonly=True)) as db, db:
+        db.execute("BEGIN")
+        require_checkpoint_scope(db, args.project, scope)
+        row = cloud_checkpoint_row(db, args.project)
+    checkpoint = json.loads(row["checkpoint"])
+    existing = next((entry for entry in checkpoint["evidence"] if entry["id"] == args.id), None)
+    if existing is not None and existing != ref:
+        raise Conflict("approved evidence ID already refers to a different artifact")
+    if existing is None:
+        checkpoint["evidence"].append(ref)
+    validate_checkpoint(checkpoint)
+    encoded = json.dumps(checkpoint, sort_keys=True)
+    if len(encoded.encode()) > HANDOVER_CHECKPOINT_BYTES:
+        raise Usage("handover checkpoint exceeds 32 KiB")
+
+    checkout = cloud_absolute(args.checkout)
+    cloud_directory(checkout)
+    _, revision = cloud_git(checkout)
+    branch = checkpoint.get("branch")
+    if revision != checkpoint["revision"] or (branch is not None and cloud_git_branch(checkout) != branch):
+        raise Conflict("checkpoint branch and revision must match the approved Git checkout")
+    root = cloud_absolute(args.artifact_root)
+    status = artifact_check(root, ref, args.project, checkpoint, root_identity=cloud_directory(root))["status"]
+    if status != "verified":
+        raise Conflict(f"optional memory export is {status}")
+
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        require_checkpoint_scope(db, args.project, scope)
+        if existing is None:
+            result = store_handover(db, args, args.expect_sequence, checkpoint, encoded)
+        else:
+            result = {key: row[key] for key in ("sequence", "holder", "generation")}
+    print(json.dumps({**result, "evidence_id": args.id, "added": existing is None}))
+    return EXIT_OK
+
+
 def cmd_handover_read(args):
     handover_scope(args.project)
     result = handover_read(args.project, scope=checkpoint_scope_args(args))
@@ -2540,6 +2588,18 @@ def main(argv=None):
     s = sub.add_parser("handover-context", help="also verify local checkpoint evidence")
     s.add_argument("--artifact-root", help="trusted directory (default: $HOS_HANDOVER_ARTIFACT_ROOT)")
     add_checkpoint_scope(s)
+    s = sub.add_parser("handover-memory-attach", help="attach one reviewed optional memory export")
+    s.add_argument("--holder", required=True)
+    s.add_argument("--generation", type=int, required=True)
+    s.add_argument("--expect-sequence", type=int, required=True)
+    s.add_argument("--checkout", required=True, help="exact Git worktree root")
+    s.add_argument("--artifact-root", required=True)
+    s.add_argument("--id", required=True, help="stable evidence ID")
+    s.add_argument("--task", required=True)
+    s.add_argument("--source", required=True, choices=HANDOVER_SOURCES["memory"])
+    s.add_argument("--path", required=True, help="relative path beneath the reviewed artifact root")
+    s.add_argument("--sha256", required=True, help="reviewed export digest")
+    s.add_argument("--approve", required=True, action="store_true")
     for command, purpose in (
         ("cloud-session-enroll", "approve one native cloud session for the current checkpoint and owner"),
         ("cloud-session-bind", "bind root lifecycle metadata from a trusted native hook on stdin"),
@@ -2623,7 +2683,7 @@ def main(argv=None):
                 "activation-reserve": cmd_activation_reserve, "activation-status": cmd_activation_status,
                 "bootstrap-plan": cmd_bootstrap, "bootstrap-reserve": cmd_bootstrap,
                 "activation-finalize": cmd_activation_finalize, "activation-rebind": cmd_activation_rebind,
-                "handover-save": cmd_handover_save,
+                "handover-save": cmd_handover_save, "handover-memory-attach": cmd_handover_memory_attach,
                 "handover-read": cmd_handover_read, "handover-context": cmd_handover_read,
                 "cloud-session-enroll": cmd_cloud_enroll, "cloud-session-bind": cmd_cloud_bind,
                 "cloud-session-resume-check": cmd_cloud_resume_check, "cloud-session-resume-attest": cmd_cloud_resume_attest,

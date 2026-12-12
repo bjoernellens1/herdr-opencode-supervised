@@ -129,6 +129,51 @@ class DurableHandover(SupBase):
         winner = next(i for i, result in enumerate(results) if result.returncode == 0)
         self.assertEqual(row["checkpoint"]["revision"], f"{winner:040x}")
 
+    def test_operator_memory_attachment_checks_exact_scope_and_preserves_checkpoint(self):
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(self.root), *args], env=self.env, text=True, timeout=5).strip()
+
+        git("init", "--initial-branch=approved", "--quiet")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "--message=fixture", "--quiet")
+        revision = git("rev-parse", "HEAD")
+        checkpoint = dict(self.snapshot, branch="refs/heads/approved", revision=revision)
+        self.save(checkpoint, checkout=self.root)
+        self.call("report", "--id", "r1", "--worker", "reviewer", "--text", "private worker evidence")
+        envelope = dict(project=self.project, repository=checkpoint["repository"], revision=revision,
+                        source="memex", task="test-hos", native_export="DO-NOT-DISCLOSE")
+        original = self.store("memex.json", json.dumps(envelope))
+        before = self.context()
+
+        def attach(digest, *, sequence=1, name="memex.json", expect=0):
+            return self.call("handover-memory-attach", "--holder", "codex", "--generation", "1",
+                             "--expect-sequence", str(sequence), "--checkout", str(self.root),
+                             "--artifact-root", str(self.root), "--id", "memex-proof", "--task", "test-hos",
+                             "--source", "memex", "--path", name, "--sha256", digest, "--approve", expect=expect)
+
+        attach("0" * 64, expect=4)
+        foreign = self.store("foreign.json", json.dumps(dict(envelope, project="another-project")))
+        attach(foreign["sha256"], name=foreign["path"], expect=4)
+        (self.root / "link.json").symlink_to("memex.json")
+        attach(original["sha256"], name="link.json", expect=4)
+        git("switch", "--quiet", "-c", "alias")
+        attach(original["sha256"], expect=4)
+        git("switch", "--quiet", "approved")
+        self.assertEqual(self.context(), before)
+        self.assertEqual(attach(original["sha256"]), {"sequence": 2, "holder": "codex", "generation": 1,
+                                                     "evidence_id": "memex-proof", "added": True})
+        attach(original["sha256"], expect=4)
+        self.assertFalse(attach(original["sha256"], sequence=2)["added"])
+        attach(foreign["sha256"], sequence=2, name=foreign["path"], expect=4)
+        after = self.context()
+        evidence = dict(original, id="memex-proof", kind="memory", source="memex", task="test-hos", session=None)
+        self.assertEqual(after["handover"]["checkpoint"], dict(checkpoint, evidence=[evidence]))
+        self.assertEqual(after["handover"]["sequence"], 2)
+        self.assertEqual(after["reports"], before["reports"])
+        self.assertEqual(after["verification"]["evidence"], {"memex-proof": {"status": "verified"}})
+        self.assertNotIn("DO-NOT-DISCLOSE", json.dumps(after))
+
     def test_validation_rejects_bad_provenance_and_unbounded_or_sensitive_text(self):
         self.save("{" * 33000, expect=2)
         self.save('{"revision":"different",' + json.dumps(self.snapshot)[1:], expect=2)

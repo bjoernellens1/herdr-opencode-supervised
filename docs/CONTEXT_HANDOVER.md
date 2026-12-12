@@ -81,6 +81,22 @@ the same `project`, `repository`, `revision`, `source` and `task`. The reader ve
 and digest and reports `missing`, `stale`, `conflicting`, `oversized`, `unavailable` or
 `verified` as applicable. It does not inject memory prose or change approved task state.
 
+After reviewing a local export, the current holder can approve its exact digest and attach
+it to the current checkpoint.
+
+```sh
+hos-supervisor --project team-hos handover-memory-attach \
+  --holder codex --generation 1 --expect-sequence 3 \
+  --checkout /path/to/hos-plan-worktree --artifact-root /path/to/approved-evidence \
+  --id reviewed-memory --task approved-task-id --source memex \
+  --path reviewed-memory.json --sha256 "$reviewed_sha256" --approve
+```
+
+The command verifies the exact approved Git revision and branch, task and export metadata
+before it appends the reference. It checks the current holder, generation and sequence again
+at commit. The first attachment advances the sequence by one. An identical retry with the
+current sequence returns `added: false`. A reused ID with different evidence fails.
+
 ### Capture metadata from a named OpenCode assignment
 
 Run the helper from the HOS checkout with an existing evidence directory. The canonical

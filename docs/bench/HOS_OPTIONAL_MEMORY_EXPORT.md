@@ -16,9 +16,11 @@ its session, original source path and exact text.
 
 The fixture wraps the native JSON export in the existing HOS optional-memory
 format. It supplies the HOS project, repository, task and observed Git revision.
-The activated handover reader sees no reference until the current holder saves
-it with the expected checkpoint sequence. The former holder and a stale
-sequence both fail to attach it. The reader reports `verified` at the original
+The activated handover reader sees no reference until the current holder uses
+`handover-memory-attach --approve` with the exact digest and expected checkpoint
+sequence. The former holder and an incorrect sequence both fail to attach it.
+Retrying at the current sequence returns the existing attachment without creating
+another checkpoint. The reader reports `verified` at the original
 revision, `missing` when the exact attachment is removed, and `conflicting`
 when replacement bytes disagree with the recorded digest. Restoring the original
 bytes returns `verified` at the same checkpoint sequence. An explicit checkpoint

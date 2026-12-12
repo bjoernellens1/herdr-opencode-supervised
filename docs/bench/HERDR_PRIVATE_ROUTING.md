@@ -58,6 +58,50 @@ second execution. The worker's reverse lookup of the unrelated same-address
 terminal was denied. Real cross-machine transport, production remote action
 authority and destination model admission require separate verification.
 
+## Authenticated revision-pinned Linux-to-Mac delegation
+
+On December 12, 2026, two disposable Herdr 0.1.23 cores used the verified
+SSH route over Tailscale. The source transferred a synthetic Git bundle
+into Mac scratch. A private HOS ledger approved one native worker for the
+exact destination core, linked checkout, and full Git revision. The
+worker checked the Git common directory, origin, lineage and HEAD before
+executing one read-only task on a committed file.
+
+The worker's implicit reverse grant delivered one tagged callback to the
+exact originating Linux parent. Reverse lookup of the unrelated
+same-address source terminal was denied. The source retained one applied
+spawn and one acknowledged, deduplicated worker report. Replay renewed no
+spawn grant. The checkout stayed clean, both private cores and their
+fixture processes stopped, and the Mac scratch and SSH control socket
+were removed. The run took 15.89 seconds with a scripted CPU worker.
+
+The private runner reused `TERMINAL_PROBE` from
+`tests/fixtures/private_hc_routing.py` and `WORKER` from
+`tests/fixtures/private_hc_delegation.py`. The shipped local replay
+exercises the same task and parent grant on a private byte pipe.
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" --delegation
+```
+
+For the connected replay, keep the SSH identity and control path under
+the operator's private state. Start a strict, pinned SSH control socket,
+then place its path in `$PRIVATE_PROOF_DIR/control-path.txt`. Run the saved
+private fixture with the reviewed HOS checkout and a fresh proof
+directory. It uses bounded subprocess and observation deadlines.
+
+```bash
+python3 -B "$PRIVATE_PROOF_RUNNER" "$HOS_CHECKOUT" "$PRIVATE_PROOF_DIR"
+```
+
+The private fixture SHA-256 is
+`9226d86600a155fc74d9f40c6ca7ab61f127899bf720b7677dca6f0f28c302bd`.
+The receipt SHA-256 is
+`8dd95219b529ede663f95e5be96510596ba4553a67a22e3a7bd78b292e94a072`.
+This verifies operator-led scripted delegation and report delivery over an
+authenticated link. Model-backed work, resource admission, live
+takeover or reconnect, and production dispatch authority remain open.
+
 ## Peer loss and reconnect fixture
 
 ```bash

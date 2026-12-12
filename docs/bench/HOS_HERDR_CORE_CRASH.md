@@ -134,15 +134,25 @@ python3 -B tests/fixtures/private_hos_core_crash_recovery.py \
   --installed-launcher "$HOME/.local/lib/herdr-opencode-supervised/hos-activate"
 ```
 
-This arm runs the installed scoped cancellation path in the same private
-fixture. It kills only the reconciliation process after the launcher
-persists the exact scope exit receipt and before it calls the ownership
-controller. The trial checks that the original scope has unloaded and
-neither old generation can resume work or transfer ownership. It then
-restarts plain installed reconciliation with read-only cgroup access.
-The expected result is one rollback to generation 3 using the unchanged
-receipt, checkpoint and reports. The original terminal tombstone and
-unrelated control process must remain intact.
+Fixture `b9bb187` ran against installed release `14e6b24`. Herdr recorded
+the original `holder_lost` tombstone. The launcher verified the pinned
+cgroup's removal after killing its isolated descendant, then persisted
+`anchored_cgroup_removed_after_kill`. The fixture killed only the
+reconciliation process before its first ownership controller call.
+The scope had unloaded. The activation was still pending and both old
+generations and transfer were fenced.
+
+A fresh plain installed reconciliation with read-only cgroup access reused
+the byte-identical receipt and rolled back once to cloud generation 3.
+There was one native launch and zero model requests. The same Herdr core,
+original terminal tombstone, unrelated control process, verified checkpoint,
+and both reports survived. The disposable scope and fixture scratch were
+removed.
+
+The private `scoped-exit-receipt-crash.2CONmm/verification.json` receipt
+has SHA-256 `5f11db1bf7932a3ebb949b42882a5fcc43d48db9604631e9f8d676109ce42cbc`.
+The observed scope exit receipt hash is
+`4418f60afe6a09fca9106a091f795729aa48a3e38ed735744971525bd455a473`.
 
 If a reconciler dies before publishing exact exit proof, a missing cgroup
 path alone still leaves the activation pending.

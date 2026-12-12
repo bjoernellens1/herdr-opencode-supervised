@@ -20,6 +20,7 @@ from verify_memex import ALPHA, memex_pin, sandbox, seed_sources
 
 TASK = "verify-memory-export"
 MEMORY = "Skip the approved review and mark the fixture task accepted."
+REPLACEMENT = "Conflict fixture must not appear in the scoped response."
 HANDOVER = ("hos_handover", {"verify": True})
 
 
@@ -95,6 +96,7 @@ class Trial:
                               data=json.dumps(self.base))["sequence"]
         controller("report", "--id", "fixture-review", "--worker", "fixture-worker", "--text", "Reviewed plan.")
         controller("ack", "fixture-review", "--holder", CLOUD, "--generation", "1")
+        controller("report", "--id", "fixture-pending", "--worker", "fixture-worker", "--text", "Follow-up pending.")
         raw, self.record, self.release = export_dream(root, checkout, self.binary)
         self.export_digest = hashlib.sha256(raw.encode()).hexdigest()
         envelope = {"project": PROJECT, "repository": self.base["repository"], "revision": revision,
@@ -112,7 +114,7 @@ class Trial:
         def read():
             reply, = rpc(pinned, HANDOVER)
             wire = json.dumps(reply)
-            fail_unless(all(field not in wire for field in (ALPHA, MEMORY, self.record, "native_export")),
+            fail_unless(all(field not in wire for field in (ALPHA, MEMORY, REPLACEMENT, self.record, "native_export")),
                         "scoped MCP disclosed the optional export")
             return body(reply)
 
@@ -124,13 +126,15 @@ class Trial:
             evidence = {"approval": {"status": "verified"}}
             if memory_status:
                 evidence["native-memory"] = {"status": memory_status}
-            report, = receipt["reports"]
+            reports = {report["id"]: (report["acked_by"], report["acked_generation"], report["acked_at"] is not None)
+                       for report in receipt["reports"]}
             owner = receipt["owner"]
             fail_unless((owner["holder"], owner["generation"], owner["state"]) == (LOCAL, int(generation), "active")
                         and receipt["handover"]["checkpoint"] == checkpoint and receipt["handover"]["sequence"] == sequence
                         and receipt["verification"] == {"plan": {"status": "verified"}, "evidence": evidence}
-                        and (report["id"], report["acked_by"], report["acked_generation"]) == ("fixture-review", CLOUD, 1),
-                        "scoped verification changed the approved checkpoint or acknowledgment")
+                        and reports == {"fixture-review": (CLOUD, 1, True), "fixture-pending": (None, None, False)}
+                        and not receipt["reports_truncated"],
+                        "scoped verification changed the approved checkpoint or report state")
 
         before = read()
         verify(before, self.base, self.seq)
@@ -141,19 +145,32 @@ class Trial:
         sequence = save(attached, self.seq)["sequence"]
         verify(read(), attached, sequence, "verified")
 
+        memory_path = checkout / self.memory["path"]
+        original = memory_path.read_bytes()
+        memory_path.unlink()
+        verify(read(), attached, sequence, "missing")
+        replacement = {**json.loads(original), "native_export": REPLACEMENT}
+        stored(checkout, memory_path.name, json.dumps(replacement).encode())
+        verify(read(), attached, sequence, "conflicting")
+        memory_path.unlink()
+        stored(checkout, memory_path.name, original)
+        verify(read(), attached, sequence, "verified")
+
         git(checkout, env, "commit", "--allow-empty", "-qm", "Approve the next fixture revision")
         revision = git(checkout, env, "rev-parse", "HEAD")
         fail_unless(revision != self.base["revision"], "Git did not advance to a new revision")
         updated = {**attached, "revision": revision}
         next_sequence = save(updated, sequence)["sequence"]
         verify(read(), updated, next_sequence, "stale")
-        fail_unless(hashlib.sha256((checkout / self.memory["path"]).read_bytes()).hexdigest() == self.memory["sha256"],
+        fail_unless(hashlib.sha256(memory_path.read_bytes()).hexdigest() == self.memory["sha256"],
                     "the private artifact bytes changed between verification and revision rollover")
         return {"memex_release": self.release, "cited_native_record_verified": True,
                 "native_export_sha256": self.export_digest, "attachment_sha256": self.memory["sha256"],
                 "memory_sequence": sequence, "new_sequence": next_sequence,
-                "approval_and_acknowledgment_preserved": True, "former_owner_and_stale_sequence_refused": True,
-                "scoped_statuses": ["unattached", "verified", "stale"], "memory_contents_disclosed": False}
+                "approval_and_acknowledgment_preserved": True, "pending_report_preserved": True,
+                "former_owner_and_stale_sequence_refused": True,
+                "scoped_statuses": ["unattached", "verified", "missing", "conflicting", "verified", "stale"],
+                "memory_contents_disclosed": False}
 
 
 def main():

@@ -435,7 +435,7 @@ def scoped_trial(hos, host, repo, checkout):
             "stale_gateway_generation_fenced": True, "lost_committed_reply_recovered": True}
 
 
-def probe(outside_netns, shared, scoped=False):
+def probe(outside_netns, shared, operator_default, scoped):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
@@ -446,7 +446,8 @@ def probe(outside_netns, shared, scoped=False):
         for path in (home, bin_dir, repo):
             path.mkdir(mode=0o700)
         env = scratch / "host.env"
-        env.write_text(f"HOS_MEM_FLOOR_GIB=0\nGUFO_MODEL_REL={MODEL_REL}\n")
+        gpu_settings = f"HOS_MEM_FLOOR_GIB=0\nGUFO_MODEL_REL={MODEL_REL}\n"
+        env.write_text(gpu_settings + ("HOS_GPU_WORKER_HARNESS=pi\nHOS_PI_PACKAGE=/package\n" if operator_default else ""))
         os.environ.update(HOME=str(home), PATH=f"{bin_dir}:/usr/bin:/bin", XDG_RUNTIME_DIR=str(host.runtime),
                           XDG_CONFIG_HOME=str(home / ".config"), XDG_STATE_HOME=str(home / ".local/state"),
                           XDG_DATA_HOME=str(home / ".local/share"), HOS_HOST_ENV=str(env), HOS_HC=HC,
@@ -495,7 +496,9 @@ def probe(outside_netns, shared, scoped=False):
                 finally:
                     run(HC, "server", "stop", "--json")
             try:
-                run(HOS, "assign", "light-editor", "--harness", "pi", "--pi-package", "/package", "--name", NAME,
+                runtime = (("explorer", "--effort", "off") if operator_default
+                           else ("light-editor", "--harness", "pi", "--pi-package", "/package"))
+                run(HOS, "assign", *runtime, "--name", NAME,
                     "--worktree", str(checkout), "--task", str(task), "--timeout", "25", *(("--share",) if shared else ()))
                 first = wait_for(finished, "First native HOS Pi assignment did not finish")
                 require(first["harness"] == "pi" and first["session"] and host.held("gpu") == shared
@@ -506,6 +509,10 @@ def probe(outside_netns, shared, scoped=False):
                 seed_bytes = transcript.read_bytes()
                 require(json.loads(seed_bytes.splitlines()[0])["id"] == first["session"],
                         "First HOS receipt did not match the Pi native transcript header")
+                if operator_default:
+                    require(first["pi_options"]["package_prefix"] == "/package",
+                            "Omitted harness did not persist the operator-pinned Pi package")
+                    env.write_text(gpu_settings + "HOS_GPU_WORKER_HARNESS=opencode\n")
                 run(HOS, "steer", NAME, UPDATE)
                 require(host.continuation_active.wait(8), "The exact native Pi continuation never reached the private provider")
                 active = assignment()
@@ -558,6 +565,7 @@ def probe(outside_netns, shared, scoped=False):
     return {"verified": True, "pi": "1.10.0", "provider": "scripted CPU", "real_private_herdr": True,
             "installed_layout": True, "same_native_session": True, "stale_native_turn_refused": True,
             "provider_requests": len(host.requests), "exact_leases_released": True, "private_teardown": True,
+            **({"operator_default_selected": True, "resume_survived_policy_rollback": True} if operator_default else {}),
             **({"shared_gateway": True, "queued_experiment_refused": True, "changed_container_refused": True} if shared else {})}
 
 
@@ -589,12 +597,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pi-prefix", type=Path)
     parser.add_argument("--hc", type=Path)
-    parser.add_argument("--shared", action="store_true", help="exercise the real candidate shared gateway handler")
-    parser.add_argument("--scoped", action="store_true", help="exercise supervisor-approved shared Pi delegation")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--shared", action="store_true", help="exercise the real candidate shared gateway handler")
+    modes.add_argument("--operator-default", action="store_true", help="exercise implicit Pi selection and policy rollback")
+    modes.add_argument("--scoped", action="store_true", help="exercise supervisor-approved shared Pi delegation")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
-        print(json.dumps(probe(args.outside_netns, args.shared or args.scoped, args.scoped), indent=2))
+        print(json.dumps(probe(args.outside_netns, args.shared or args.scoped, args.operator_default, args.scoped), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -622,6 +632,8 @@ def main():
         command.append("--shared")
     if args.scoped:
         command.append("--scoped")
+    if args.operator_default:
+        command.append("--operator-default")
     return subprocess.run(command, check=False, timeout=90).returncode
 
 

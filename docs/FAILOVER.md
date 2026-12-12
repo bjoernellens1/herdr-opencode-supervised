@@ -185,6 +185,31 @@ ownership changes still require their own evidence. A private native Codex
 0.177.3 check reached the account lookup without credentials and returned
 only `account_unavailable`.
 
+### Scoped native Codex watcher
+
+Start the opt-in watcher on the existing trusted Codex 0.177.3 app-server
+socket. Use the same independently verified owner-only scope file as the
+account attribution probe. Pass the resolved direct socket path and the
+explicit project. Pin the original Codex holder and generation if starting
+during its still-active, account-scoped local takeover.
+
+```sh
+HOS_SUPERVISOR_PROJECT=project-name hos-quota-hook codex --watch-account \
+  --socket /absolute/trusted.sock --expected-scope-file /private/expected-scope.json
+```
+
+The watcher brackets the account quota read with cached session metadata
+checks. It requires the expected account and workspace, the same active
+login, fresh canonical Codex windows, and explicit backend permission to
+confirm recovery. It stops on account change and permits recovery for a
+retired pin only during its exact still-active local takeover. The ledger
+stores a digest of the scope and verifies authority again before committing
+recovery. The process waits 60 seconds between reads, with a five-second
+cycle deadline. Run one feed for the intended project and account. This
+mode uses no daemon startup, thread attachment, or agent turns. Use
+reviewed approval for handback. An authenticated provider transition is
+still an open qualification. [Pinned Codex account protocol](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L330-L364)
+
 ### Signal writes and recovery guard
 
 `hos-supervisor signal --expect-exhausted ID` records a recovery only if that exhaustion remains the

@@ -149,11 +149,12 @@ HANDOVER_REPORTS = 50
 CLOUD_HOOK_BYTES = 16 * 1024
 CLOUD_ENROLLMENT_ID = re.compile(r"[a-f0-9]{32}")
 CLOUD_SESSION = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+PI_SESSION = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
 CODEX_ROLLOUT = re.compile(
     r"rollout-([0-9]{4})-([0-9]{2})-([0-9]{2})T[0-9]{2}-[0-9]{2}-[0-9]{2}-(.+)\.jsonl")
 HANDOVER_SOURCES = {
     "artifact": ("host",),
-    "transcript": ("claude", "codex", "opencode"),
+    "transcript": ("claude", "codex", "opencode", "pi"),
     "memory": ("memex", "claude-mem", "graft"),
 }
 HANDOVER_SECRET = re.compile(
@@ -396,7 +397,7 @@ def parse_pi_custody(raw):
     job = value.get("job")
     if (set(value) != {"session", "evidence", "job"}
             or not isinstance(session, str)
-            or not re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", session)
+            or not PI_SESSION.fullmatch(session)
             or not isinstance(job, str) or not re.fullmatch(r"[a-f0-9]{32}", job)
             or not isinstance(evidence, list) or len(evidence) != 4
             or not all(type(item) is int and item >= 0 for item in evidence[:3])
@@ -1421,8 +1422,9 @@ def validate_checkpoint(checkpoint):
     sessions = set()
     for row in assignments:
         source, session = row["source"], row["session"]
+        session_pattern = PI_SESSION if source == "pi" else IDENTITY
         if source not in HANDOVER_SOURCES["transcript"] or (session is not None
-                and not handover_match(session, IDENTITY)):
+                and not handover_match(session, session_pattern)):
             raise Usage("assignment requires a native source and a session ID or null")
         if session is not None:
             sessions.add((row["task"], source, session))
@@ -1435,7 +1437,8 @@ def validate_checkpoint(checkpoint):
                 or not handover_path(row["path"]) or not handover_match(row["sha256"], HANDOVER_DIGEST)):
             raise Usage("evidence requires a known source and kind, a relative path and SHA-256")
         if kind == "transcript":
-            if not handover_match(session, IDENTITY) or (row["task"], source, session) not in sessions:
+            session_pattern = PI_SESSION if source == "pi" else IDENTITY
+            if not handover_match(session, session_pattern) or (row["task"], source, session) not in sessions:
                 raise Usage("transcript evidence must match a registered task, source and session")
         elif session is not None:
             raise Usage("only transcript evidence may declare a session")
@@ -2339,6 +2342,10 @@ def transcript_capture_binding(raw, ref, project, checkpoint, source_sha256=None
     header = handover_json(lines[0])
     fields = {"project", "task", "assignment", "revision", "source_sha256"}
     source, session = ref["source"], ref["session"]
+    pi = source == "pi"
+    if pi and (not handover_match(session, PI_SESSION) or ref["path"] != f"pi-{ref['sha256']}.jsonl"
+               or ref["id"] != f"pi-{ref['sha256'][:24]}"):
+        return "conflicting"
     filename = ref["path"].rsplit("/", 1)[-1]
     capture_header = (header.get("type") == "session" and "source_sha256" in header
                       if source == "opencode" else bool(fields.intersection(header)))
@@ -2362,8 +2369,9 @@ def transcript_capture_binding(raw, ref, project, checkpoint, source_sha256=None
             or (not legacy_opencode and not handover_match(header.get("revision"), HANDOVER_REVISION))
             or not handover_match(header.get("source_sha256"), HANDOVER_DIGEST)):
         return "conflicting"
-    if source_sha256 is not None and (header.keys() != native_header.keys() | fields
-                                      or header["source_sha256"] != source_sha256):
+    if (pi or source_sha256 is not None) and header.keys() != native_header.keys() | fields:
+        return "conflicting"
+    if source_sha256 is not None and header["source_sha256"] != source_sha256:
         return "conflicting"
     if any(handover_json(line) != marker for line in lines[1:]):
         return "conflicting"

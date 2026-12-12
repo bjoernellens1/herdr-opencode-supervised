@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
@@ -36,6 +37,7 @@ NAME = "pi-launcher"
 SEED = "Remember the key HOS-LAUNCHER-7."
 UPDATE = "Return the remembered key."
 ANSWER = "HOS-LAUNCHER-7"
+SCOPED_SEED_NAME = "scope-pi-seed"
 
 
 def require(condition, detail):
@@ -284,6 +286,20 @@ def registration_headers(hos, name, token):
     return dict(zip(hos.PI_SHARED_HEADERS, (name, token)))
 
 
+def interrupted_scoped_spawn(argv):
+    if argv[:5] != ["run", "--json", "--bg", "--name", SCOPED_SEED_NAME]:
+        os.execv(HC, [HC, *argv])
+    caller = os.getppid()
+    result = run(HC, *argv)
+    checkpoint = Path.home() / ".pi-dispatch-before-reply.json"
+    with checkpoint.open("x") as stream:
+        json.dump({"argv": argv, "receipt": json.loads(result.stdout)}, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.kill(caller, signal.SIGKILL)
+    return 0
+
+
 def check_stale_owner(hos, host, checkout):
     owner = hos.pi_shared_owner()
     token = "9" * 32
@@ -335,10 +351,15 @@ def scoped_trial(hos, host, repo, checkout):
                           "--generation", authority["HOS_SUPERVISOR_GEN"], "--kind", "spawn", "--target", target,
                           "--payload-sha256", digest)
 
-    def spawn(args, authority, *, expect_error=False):
+    def spawn(args, authority, *, expect_error=False, interrupt=False):
         request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                    "params": {"name": "hos_spawn", "arguments": args}}
-        reply = json.loads(run(MCP, env=authority, data=json.dumps(request) + "\n").stdout)["result"]
+        response = run(MCP, env=authority, data=json.dumps(request) + "\n", check=not interrupt)
+        if interrupt:
+            require(response.returncode == -signal.SIGKILL and not response.stdout,
+                    "The private MCP adapter did not die after its native dispatch")
+            return
+        reply = json.loads(response.stdout)["result"]
         require(bool(reply.get("isError")) == expect_error, f"Unexpected managed spawn response: {reply}")
         return reply["content"][0]["text"] if expect_error else json.loads(reply["content"][0]["text"])
 
@@ -360,12 +381,46 @@ def scoped_trial(hos, host, repo, checkout):
     authorize(legacy, cloud_env, legacy=True)
     require("another owner generation, target or payload" in spawn(legacy, cloud_env, expect_error=True)
             and not host.requests, "A legacy approval authorized Pi without a candidate review")
-    seed = arguments("pi-seed", "scope-pi-seed", SEED)
-    authorize(seed, cloud_env)
-    first = spawn(seed, cloud_env)
-    require(first["state"] == "applied", "Initial Pi dispatch was not committed")
-    finished(first)
-    require(spawn(seed, cloud_env) == first, "A replay changed the initial dispatch")
+    seed = arguments("pi-seed", SCOPED_SEED_NAME, SEED)
+    approved = authorize(seed, cloud_env)
+    wrapper = Path.home() / "hc-drop-dispatch-reply"
+    wrapper.write_text(f'#!/bin/sh\nexec /usr/bin/python3 -B {SELF} --hc-dispatch-fault "$@"\n')
+    wrapper.chmod(0o700)
+    fault_env = dict(cloud_env, HOS_HC=str(wrapper))
+    spawn(seed, fault_env, interrupt=True)
+    checkpoint = json.loads((Path.home() / ".pi-dispatch-before-reply.json").read_text())
+    address = checkpoint["receipt"]["address"]
+    reference = f"{core}:{address}"
+    held = controller("action-status", seed["action_id"])
+    native = json.loads(run(HC, "get", address, "--json").stdout)
+    expected_labels = {"hos-project": project, "hos-action": seed["action_id"], "hos-worktree": target.split(":")[2]}
+    require(held["state"] == "reserved" and held["reference"] is None
+            and held["payload_sha256"] == approved["payload_sha256"]
+            and native["address"] == address and native["name"] == seed["name"] and native["cwd"] == str(checkout)
+            and native["state"] == "live" and native["labels"] == expected_labels
+            and native["argv"] == checkpoint["argv"][checkpoint["argv"].index("--") + 1:]
+            and json.loads(run(HC, "server", "status", "--json").stdout)["core"]["id"] == core,
+            "The pending approval did not match exactly one live native Pi dispatch")
+    wait_for(lambda: host.held(host.lease_names[-1]), "The live Pi worker did not acquire its private worktree lock")
+    require(spawn(seed, fault_env) == held
+            and controller("transfer", "--to", "codex:successor", check=False).returncode == 4
+            and not host.requests and not hos.shared_registry() and not controller("inbox")
+            and controller("pi-custody", seed["action_id"], check=False).returncode == 2,
+            "An uncommitted Pi dispatch ran inference, published evidence, or allowed transfer")
+    pin = ("--holder", cloud, "--generation", "1")
+    resolution = ("action-resolve", seed["action_id"], *pin, "--outcome", "applied", "--reference", reference)
+    first = controller(*resolution)
+    require(first["state"] == "applied" and controller(*resolution) == first,
+            "Exact Pi dispatch reconciliation did not commit exactly once")
+    recovered = finished(first)
+    terminals = json.loads(run(HC, "ls", "--all", "--label", f"hos-action={seed['action_id']}", "--json").stdout)
+    require(spawn(seed, fault_env) == first and recovered["pid"] == native["pid"]
+            and [row["address"] for row in terminals["terminals"]] == [address],
+            "Reconciliation, restart or retry duplicated the native Pi worker")
+    dispatch_events = [row["event"] for row in controller("journal") if row["event"].startswith("action_")
+                       and json.loads(row["detail"]).get("id") == seed["action_id"]]
+    require(dispatch_events == ["action_approved", "action_reserved", "action_applied"],
+            "The original Pi dispatch journal contains duplicate effects")
     first_report, = controller("inbox")
     receipt = controller("pi-custody", seed["action_id"])
     fault = Path.home() / ".lost-pi-report-reply.json"
@@ -379,10 +434,10 @@ def scoped_trial(hos, host, repo, checkout):
     require(first_report["generation"] == 1 and sid in first_report["body"]
             and receipt["reference"] == first["reference"], "First durable report did not bind the exact native session")
 
-    signal = controller("signal", "--source", "codex", "--kind", "quota_exhausted")
+    exhaustion = controller("signal", "--source", "codex", "--kind", "quota_exhausted")
     lane = json.dumps({"npu": {"state": "ready", "profile": "light", "qualified": True}})
     attempt = controller("activation-reserve", "--source", "codex", "--cloud-holder", cloud, "--generation", "1",
-                         "--local-holder", local, "--lanes", lane, "--signal-id", str(signal["id"]))["attempt"]
+                         "--local-holder", local, "--lanes", lane, "--signal-id", str(exhaustion["id"]))["attempt"]
     parent = json.loads(run(HC, "run", "--json", "--bg", "--name", attempt["launch_name"], "--cwd", repo,
                            "--no-parent", "--label", "hos-activation=" + attempt["id"], "--", "/usr/bin/sleep", "90").stdout)
     proof = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
@@ -432,7 +487,8 @@ def scoped_trial(hos, host, repo, checkout):
             "A superseded action reached Gufo, left a lease or published a report")
     return {"scoped_pi": True, "cloud_to_npu_supervisor": True, "legacy_and_stale_approval_refused": True,
             "durable_reports": 2, "same_native_session": True, "provider_requests": 2,
-            "stale_gateway_generation_fenced": True, "lost_committed_reply_recovered": True}
+            "stale_gateway_generation_fenced": True, "lost_committed_reply_recovered": True,
+            "adapter_died_after_dispatch": True, "requests_before_dispatch_reconciled": 0}
 
 
 def probe(outside_netns, shared, operator_default, scoped):
@@ -570,6 +626,8 @@ def probe(outside_netns, shared, operator_default, scoped):
 
 
 def main():
+    if sys.argv[1:2] == ["--hc-dispatch-fault"]:
+        return interrupted_scoped_spawn(sys.argv[2:])
     if sys.argv[0] == SUPERVISOR:
         args = sys.argv[1:]
         command = [REAL_SUPERVISOR, *args]

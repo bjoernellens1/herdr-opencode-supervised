@@ -204,5 +204,38 @@ with the exact source marker and path. The gateway's four-second fixture
 TTL retires the idle observer service and releases the remaining leases.
 
 The fixture uses loopback-only Bubblewrap with private directories, scripted
-CPU inference and a service-control shim. Production enablement and
-ordinary-worker contention on the physical NPU remain open.
+CPU inference and a service-control shim.
+
+## Ordinary worker contention on the physical NPU
+
+Use the profile already selected on the host. Matching it preserves the
+selector's bytes and mode through the ordinary worker lifecycle. The GPU-only
+reservation leaves standard NPU admission available to both clients.
+
+```bash
+hos experiment -- python3 -B tests/fixtures/private_claude_mem_physical_ordinary_worker.py \
+  --profile quality --archive /absolute/path/to/claude-mem-17.3.5.tgz \
+  --bun /absolute/path/to/bun --node /absolute/path/to/node \
+  --opencode /absolute/path/to/native/opencode --output-dir /new/absolute/receipt
+```
+
+On 2026-12-12, a native OpenCode 2.5.1 ordinary worker held the real NPU,
+agent and checkout leases on FastFlowLM `qwen4:35b-a3b`. The private HOS
+observer gateway returned 503 1.52 seconds after the first visible output.
+The same ordinary invocation generated output for another 27.47 seconds
+and finished. Claude-Mem v17.3.5 retried the original event once. FastFlowLM
+`minicpm5:15b-a2.5b` served it with 2,120 input and 251 output tokens. The
+native store committed one observation with the exact source path and run
+ID. Both owners released their leases, the warm observer model unloaded,
+and the selector bytes and mode matched the starting state. Production
+observer enablement remains an operator decision.
+
+The first attempt confirmed physical overlap and 503, then reached its
+165-second deadline before a retry completed. The pinned transport treats
+503 as transient and schedules the first retry at its 150-second request
+timeout plus up to 25% jitter. The gateway still returns `Retry-After: 60`.
+This arm sets a private 55-second request timeout. The second attempt
+stopped at a 45-second first-output guard during foreground prefill. The
+passing quality-profile arm used a 75-second first-output guard and a
+105-second worker limit. The output directory retains private synthetic
+logs, relay diagnostics, and any completed foreground receipt on failure.

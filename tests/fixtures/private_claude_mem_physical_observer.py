@@ -31,7 +31,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def inner(version, outer_netns):
+def inner(version, outer_netns, llm_timeout_ms=TIMEOUT):
     fixture = runpy.run_path("/fixture/observer.py")
     require(os.readlink("/proc/self/ns/net") != outer_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
@@ -52,7 +52,7 @@ def inner(version, outer_netns):
         CLAUDE_MEM_WORKER_AUTOSTART="false", CLAUDE_MEM_OBSERVER_ENABLED="true",
         CLAUDE_MEM_CHROMA_ENABLED="false", CLAUDE_MEM_SERVER_VECTOR_SEARCH="false",
         CLAUDE_MEM_TRANSCRIPTS_ENABLED="false", CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE="1",
-        CLAUDE_MEM_LLM_TIMEOUT_MS=TIMEOUT, CLAUDE_MEM_OPENAI_COMPAT_BASE_URL=f"http://127.0.0.1:{PORT}/observer/v1",
+        CLAUDE_MEM_LLM_TIMEOUT_MS=llm_timeout_ms, CLAUDE_MEM_OPENAI_COMPAT_BASE_URL=f"http://127.0.0.1:{PORT}/observer/v1",
     )
     (data / "settings.json").write_text(json.dumps(settings))
     env = dict(os.environ, CLAUDE_MEM_DATA_DIR=str(data), CLAUDE_MEM_TELEMETRY="false", DO_NOT_TRACK="1",
@@ -69,7 +69,7 @@ def inner(version, outer_netns):
 
     try:
         fixture["wait_for"](listening, "private relay unavailable")
-        with fixture["native_worker"](env, version, llm_timeout_ms=TIMEOUT):
+        with fixture["native_worker"](env, version, llm_timeout_ms=llm_timeout_ms):
             fixture["observe"]("alpha-physical", path.parent, env)
             rows = fixture["wait_for"](lambda: fixture["observations"](data), "expected native observation was not stored",
                                        seconds=165)
@@ -430,10 +430,13 @@ def main():
                       help="verify an active observer drains before an official foreground experiment")
     mode.add_argument("--attest-foreground-admission", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--inside", nargs=2, metavar=("VERSION", "OUTER_NETNS"), help=argparse.SUPPRESS)
+    parser.add_argument("--inside-llm-timeout-ms", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.inside_llm_timeout_ms is not None and (not args.inside or not 500 <= args.inside_llm_timeout_ms <= 300000):
+        parser.error("--inside-llm-timeout-ms requires --inside and 500 to 300000 milliseconds")
     os.umask(0o077)
     if args.inside:
-        inner(*args.inside)
+        inner(*args.inside, llm_timeout_ms=str(args.inside_llm_timeout_ms or TIMEOUT))
         return
     if args.attest_foreground_admission:
         attest_foreground_admission()

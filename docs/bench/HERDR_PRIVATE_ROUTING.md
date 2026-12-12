@@ -166,6 +166,22 @@ core. The old action and the fresh action each produce one effect. This covers
 private process replacement with fresh native state. Host reboot, authenticated
 cross-machine transport and production remote mutation require live qualification.
 
+## Remote spawn without its native reply
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" --spawn-receipt-loss
+```
+
+Two disposable Herdr 0.1.23 cores ran on one Linux host. The fixture
+launched the approved worker through Herdr and discarded the native
+client's reply while the source ledger still held a reservation. The
+reservation denied a second delivery and blocked ownership transfer.
+The fixture found the existing worker in the live inventory by its
+exact destination core, parent, checkout, labels, and command, then
+verified the PID on both cores before recording the applied receipt.
+The original worker produced one report. Repeating reconciliation kept
+one applied spawn, and the same-address source terminal stayed isolated.
+
 ## Remote Stop across a transport cut
 
 ```bash

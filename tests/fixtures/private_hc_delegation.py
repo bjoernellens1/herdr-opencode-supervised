@@ -689,7 +689,8 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
 
 def delegation(root, source_env, destination_env, source_core, destination_core, parent, destination_peer,
                run, native, collision, screen, await_screen, *, partition=False, peer_restart=False,
-               stop_reconnect=False, installed_runtime=None, partial_edits=False, source_restart=False):
+               stop_reconnect=False, installed_runtime=None, partial_edits=False, source_restart=False,
+               spawn_receipt_loss=False):
     fail_unless(not partial_edits or partition and installed_runtime is None,
                 "partial edits require the isolated source partition fixture")
     scripts = SCRIPTS
@@ -765,12 +766,42 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     sentinel = collision(source_env, "sentinel", name="private-pinned-worker")
     sentinel_before = native(source_env, "get", sentinel)
     await_screen(source_env, sentinel, "READY sentinel")
-    native(source_env, "send", parent, "HOS-START-PINNED-WORKER")
-    launch_screen = await_screen(source_env, parent, "DELEGATED ADDRESS ")
-    match = re.search(r"(?m)^DELEGATED ADDRESS (peer/(t[0-9a-z]+))\s*$", launch_screen)
-    fail_unless(match and match[2] == sentinel and match[2] != destination_peer and not grant_path.exists(),
+    if spawn_receipt_loss:
+        command = json.loads(grant_path.read_bytes())
+        argv = command[command.index("--") + 1:]
+        native(source_env, "send", parent, "HOS-START-WITHOUT-RECEIPT")
+        launch_screen = await_screen(source_env, parent, "DELEGATION RECEIPT DISCARDED")
+        fail_unless("DELEGATED ADDRESS " not in launch_screen and not grant_path.exists()
+                    and controller("action-status", ACTION) == granted["action"]
+                    and granted["action"]["state"] == "reserved" and granted["action"]["reference"] is None
+                    and controller("action-reserve", *approval) == {"granted": False, "action": granted["action"]}
+                    and controller("transfer", "--to", "codex:unexpected-takeover", expect=4) is None
+                    and controller("inbox") == [],
+                    "the unresolved spawn could redeliver, transfer, or expose an unverified result")
+
+        def find_spawn():
+            # The raw inventory preserves the native core ID.
+            inventory = resource_rpc(source_env["HC_SOCKET"], "terminal.list", {})["result"]
+            peers = [row for row in inventory["machines"] if row["name"] == "peer"]
+            if len(peers) != 1 or (peers[0]["id"], peers[0]["state"]) != (destination_core, "connected"):
+                return None
+            matches = [row for row in inventory["terminals"] if row.get("state") == "live"
+                       and re.fullmatch(r"peer/t[0-9a-z]+", row.get("address", ""))
+                       and (row.get("parent"), row.get("cwd"), row.get("labels"), row.get("argv"))
+                       == (parent, str(checkout), labels, argv)]
+            fail_unless(len(matches) <= 1, "the reserved spawn appeared more than once in native inventory")
+            return matches[0]["address"] if matches else None
+
+        qualified = wait_for(find_spawn, "native inventory did not recover the one reserved spawn")
+        remote_id = qualified.split("/", 1)[1]
+    else:
+        native(source_env, "send", parent, "HOS-START-PINNED-WORKER")
+        launch_screen = await_screen(source_env, parent, "DELEGATED ADDRESS ")
+        match = re.search(r"(?m)^DELEGATED ADDRESS (peer/(t[0-9a-z]+))\s*$", launch_screen)
+        fail_unless(match is not None, "the verified fixture launch did not publish its receipt")
+        qualified, remote_id = match.groups()
+    fail_unless(remote_id == sentinel and remote_id != destination_peer and not grant_path.exists(),
                 "the verified fixture launch did not collide with the source sentinel")
-    qualified, remote_id = match.groups()
     remote, routed = native(destination_env, "get", remote_id), native(source_env, "get", qualified)
     fail_unless(routed["address"] == qualified and routed["parent"] == parent and remote["address"] == remote_id
                 and remote["name"] == sentinel_before["name"] and remote["pid"] != sentinel_before["pid"]
@@ -909,6 +940,19 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
         verify_partial_checkout(spec, destination_env)
         fault_evidence = {"approved_partial_file": TASK_PATH, "approved_partial_sha256": expected["partial_sha256"],
                           "head_and_only_approved_file_preserved_at_ack": True}
+    elif spawn_receipt_loss:
+        resolved = controller("action-resolve", ACTION, *pin, "--outcome", "applied", "--reference", reference)
+        effects = [row for row in controller("journal") if row["event"] == "action_applied"
+                   and json.loads(row["detail"])["id"] == ACTION]
+        final = native(destination_env, "get", remote_id)
+        fail_unless(resolved == applied and len(effects) == 1
+                    and controller("action-reserve", *approval) == {"granted": False, "action": applied}
+                    and all(final[key] == remote[key] for key in ("state", "pid", "cwd", "labels", "argv"))
+                    and git(destination_env, checkout, "rev-parse", "--verify", "HEAD") == approved
+                    and find_spawn() == qualified,
+                    "spawn recovery changed the native worker or repeated the committed delivery")
+        fault_evidence = {"native_spawn_receipt_discarded": True, "pending_spawn_fenced_transfer": True,
+                          "exact_spawn_recovered_from_inventory": True, "applied_spawn_receipts": len(effects)}
     elif not source_restart:
         # The worker must refuse the next scoped input on its own destination-side HEAD check.
         git(destination_env, checkout, "checkout", "--quiet", "--detach", drifted)

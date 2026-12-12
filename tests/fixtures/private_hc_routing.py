@@ -46,10 +46,15 @@ for line in sys.stdin:
                      '--name', 'reverse-child', '--label', 'fixture=child', '--cwd', home,
                      '--', sys.executable, '-u', __file__, 'child', own_core, own_id)
         print(f'CHILD ADDRESS {started["address"]}', flush=True)
-    if role == 'source' and message in ('HOS-START-PINNED-WORKER', 'HOS-START-REPLACEMENT-WORKER'):
+    if role == 'source' and message in ('HOS-START-PINNED-WORKER', 'HOS-START-REPLACEMENT-WORKER',
+                                        'HOS-START-WITHOUT-RECEIPT'):
         grant = Path(__file__).with_name('approved-delegation.json')
         command = json.loads(grant.read_bytes())
         grant.unlink()
+        if message == 'HOS-START-WITHOUT-RECEIPT':
+            subprocess.run(['hc', '--json', *command], stdout=subprocess.DEVNULL, check=True, timeout=8)
+            print('DELEGATION RECEIPT DISCARDED', flush=True)
+            continue
         started = hc(*command)
         launch = 'DELEGATED' if message == 'HOS-START-PINNED-WORKER' else 'REBOUND'
         print(f'{launch} ADDRESS {started["address"]}', flush=True)
@@ -197,13 +202,13 @@ def probe(args):
         fail_unless(denied.returncode != 0 and "may only reach the terminals here that started its own" in denied.stderr,
                     "the destination could reach the source without a native parent grant")
 
-        if args.delegation or partition or args.peer_restart or args.stop_reconnect or args.source_restart:
+        if args.delegation or partition or args.peer_restart or args.stop_reconnect or args.source_restart or args.spawn_receipt_loss:
             from private_hc_delegation import delegation
             return delegation(root, source_env, destination_env, source_core, destination_core, left, right,
                               run, native, collision, screen, await_screen, partition=partition,
                               peer_restart=args.peer_restart, stop_reconnect=args.stop_reconnect,
                               installed_runtime=args.installed_hos, partial_edits=args.partial_edits,
-                              source_restart=args.source_restart)
+                              source_restart=args.source_restart, spawn_receipt_loss=args.spawn_receipt_loss)
 
         native(source_env, "send", left, "HOS-START-CHILD")
         launched = await_screen(source_env, left, "CHILD ADDRESS ")
@@ -250,6 +255,7 @@ def main():
     fault.add_argument("--peer-restart", action="store_true", help="replace the destination core behind the private pipe")
     fault.add_argument("--source-restart", action="store_true", help="reconcile a pending Stop after replacing the source core")
     fault.add_argument("--stop-reconnect", action="store_true", help="reconcile a scoped native Stop across private pipe loss")
+    fault.add_argument("--spawn-receipt-loss", action="store_true", help="recover a committed native spawn without its reply")
     parser.add_argument("--installed-hos", type=Path, help="directory containing the installed HOS scripts to verify")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -288,6 +294,8 @@ def main():
             argv.append("--source-restart")
         if args.stop_reconnect:
             argv.append("--stop-reconnect")
+        if args.spawn_receipt_loss:
+            argv.append("--spawn-receipt-loss")
         if args.installed_hos is not None:
             argv += ["--installed-hos", str(PRIVATE_RUNTIME)]
         return subprocess.run(argv, timeout=50).returncode

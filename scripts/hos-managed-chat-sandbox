@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler
 
 
 PORTS = {"gpu": 18090, "npu": 18091}
+PI_MANAGED_CHAT_POST = "/observer/pi-chat/v1/chat/completions"
 MAX_BODY = 8 * 1024 * 1024
 FORWARDED_HEADERS = {"accept", "content-type", "x-opencode-session", "x-opencode-session-id",
                      "x-session-affinity", "x-session-id"}
@@ -83,8 +84,11 @@ def owned_paths(environ, harness="opencode"):
     if state.is_relative_to(checkout) or checkout.is_relative_to(state):
         raise ValueError("worker data directory must be separate from the worktree")
     if harness == "pi":
+        if executable.is_relative_to(checkout) or checkout.is_relative_to(executable):
+            raise ValueError("The Pi package and checkout must be disjoint")
         driver = runpy.run_path(str(Path(__file__).with_name("hos_pi_worker.py")))
         driver["package_cli"](executable)
+        driver["check_mounts"](executable)
     elif not executable.is_file() or not os.access(executable, os.X_OK):
         raise ValueError("resolved native OpenCode executable is unavailable")
     # Bind mounts include submounts. Reject a worktree/state that would expose
@@ -183,6 +187,15 @@ class GatewayRequest(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.server.session_path is not None and self.path == "/v1/models":
+            data = json.dumps({"object": "list", "data": [{"id": self.server.model_id, "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         self.relay("/v1/models")
 
     def do_POST(self):
@@ -232,6 +245,7 @@ class GatewayRequest(BaseHTTPRequestHandler):
                     return self.send_error(403)
                 headers = {key: value for key, value in headers.items() if key.lower() in {"accept", "content-type"}}
                 headers["X-Session-Id"] = native_session
+                path = PI_MANAGED_CHAT_POST
             headers["X-HOS-Managed-Chat"] = "1"
         started = False
         try:

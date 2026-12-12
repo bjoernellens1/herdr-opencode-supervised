@@ -264,9 +264,19 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_pac
         gateway.requests, gateway.unexpected = [], []
         gateway.admitted, gateway.disconnected = threading.Event(), threading.Event()
         gateway_runtime = runpy.run_path(str(SCRIPTS / "hos-gateway"))
+        profile = {"valid": True}
+        identity = {"unit": ["private-scripted-unit"], "container": ["private-scripted-container"]}
+
+        def pi_profile():
+            if not profile["valid"]:
+                raise RuntimeError("Private warm Gufo profile mismatch")
+            return identity
+
         fixture_hos = SimpleNamespace(PORTS={backend: gateway.server_port}, MODELS={"gpu": MODELS["gpu"]},
                                       NPU_PROFILES={"light": MODELS["npu"]},
-                                      METRICS=root / "gateway-metrics.jsonl", preempt_requested=lambda _: False)
+                                      METRICS=root / "gateway-metrics.jsonl", preempt_requested=lambda _: False,
+                                      pi_gpu_settings=lambda: None, pi_shared_gpu_profile=pi_profile,
+                                      pi_shared_gpu_identity=lambda: identity)
         lane = gateway_runtime["Lane"](fixture_hos, backend)
         lane.owner_running = lambda: True  # The fixture borrows an upstream without acquiring another lease.
         handler = type("PrivateManagedChatGateway", (gateway_runtime["Handler"],),
@@ -341,6 +351,15 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_pac
         selected = until(connected, "normal HOS launch did not publish its private endpoint")
         invocation = selected["invocation"]
         require(selected["worker"] == worker and gateway.requests == [], "launch contacted unintended inference")
+        if pi_package:
+            profile["valid"] = False
+            try:
+                with closing(http.client.HTTPConnection("127.0.0.1", gateway_port, timeout=4)) as probe:
+                    probe.request("POST", gateway_runtime["PI_MANAGED_CHAT_POST"], json.dumps({"model": MODELS["gpu"]}))
+                    with probe.getresponse() as refused:
+                        require(refused.status == 503 and gateway.requests == [], "Wrong warm Gufo profile reached inference")
+            finally:
+                profile["valid"] = True
         original_terminal = native("get", address)
 
         def approve(handle):

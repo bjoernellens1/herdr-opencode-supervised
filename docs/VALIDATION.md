@@ -263,3 +263,15 @@ each have separate qualification checks.
 Remaining release evidence includes authenticated cloud continuation and paired
 productivity, real GPU device-loss recovery, physical NPU coexistence and stop
 from the Agent Chat panel bound to the exact managed execution.
+
+The host activated `285e1f0` after main CI and its offline checks passed.
+The installer sealed a 51-entry rollback snapshot. All 18 installed scripts
+and packaged pins matched the reviewed source. The five configuration
+checksums matched and both managed backends were unloaded. The installed
+Claude and pinned Codex 0.177.1 launchers each resumed the claimed native
+session with a private scripted provider and acknowledged the report under
+generation 3. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48903699192)
+
+The default Codex binary advanced to 0.177.3 during this rollout. Both
+0.177.1 and 0.177.3 passed the exact private headless launcher fixture,
+including the wrong-thread, hook and MCP refusal checks and receipt cleanup.

@@ -2,6 +2,7 @@
 """Recover a lost scoped native send receipt on an isolated Herdr core."""
 
 import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ from private_hos_running_worker_handback import actor, json_bytes, sha, wait_for
 NAME = "send-recovery-worker"
 SPAWN = "private-recovery-worker-spawn"
 SEND = "private-crash-send"
+REPLACEMENT_SEND = "private-fresh-send"
 START = "HOS-PRIVATE-START-SEND-FIXTURE"
 MESSAGE = "HOS-PRIVATE-SEND-RECEIPT-ONCE"
 
@@ -50,7 +52,29 @@ for line in sys.stdin:
     (templates / "explorer.md").write_text(f"---\nname: explorer\ncommand: {command}\n---\n")
 
 
-def recover_send(root, worker, env, native, controller, attempt):
+def install_pre_delivery_send_checkpoint(root, hc, expected):
+    checkpoint = root / "native-send-before.jsonl"
+    wrapper = root / "hc-crash-before-send"
+    wrapper.write_text(f"""#!{sys.executable}
+import json, os, signal, sys
+
+argv = sys.argv[1:]
+if argv == {list(expected)!r}:
+    with open({str(checkpoint)!r}, "a") as log:
+        first = log.tell() == 0
+        log.write(json.dumps({{'argv': argv, 'forwarded': not first}}) + '\\n')
+        log.flush()
+        os.fsync(log.fileno())
+    if first:
+        os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit(0)
+os.execv({hc!r}, [{hc!r}, *argv])
+""")
+    wrapper.chmod(0o700)
+    return wrapper, checkpoint
+
+
+def recover_send(root, worker, env, native, controller, attempt, *, before_delivery=False):
     generation = attempt["generation"]
     supervisor = native("get", attempt["terminal"], "--json")
     local = {**actor(env, LOCAL, generation), "HOS_MCP_LOCAL_SUPERVISOR": "1",
@@ -78,6 +102,14 @@ def recover_send(root, worker, env, native, controller, attempt):
     def screen():
         return native("read", address, "--json", "--lines", "40")["text"]
 
+    def observe_worker():
+        observed = native("get", address, "--json")
+        fail_unless(native("server", "status", "--json")["core"]["id"] == core
+                    and all(observed[key] == original[key] for key in
+                            ("state", "address", "pid", "argv", "labels", "cwd", "parent", "template")),
+                    "the native core or worker identity changed")
+        return observed
+
     wait_for(lambda: "WORKER READY FOR SEND" in screen(), "the scripted interactive worker did not become ready")
     _, checkpoint, _ = save_checkpoint(root, supervisor, env, controller, local_pin)
     recovery = controller("signal", "--source", attempt["source"], "--kind", "quota_recovered",
@@ -91,7 +123,11 @@ def recover_send(root, worker, env, native, controller, attempt):
     approval = (SEND, *local_pin, "--kind", "send", "--target", target, "--payload-sha256", digest)
     controller("action-approve", *approval)
     send_argv = ("send", "--json", "--", address, MESSAGE)
-    wrapper, dispatches = install_dispatch_checkpoint(root, env["HOS_HC"], send_argv, exact=True)
+    if before_delivery:
+        original_turn = observe_worker()["turn"]
+        wrapper, dispatches = install_pre_delivery_send_checkpoint(root, env["HOS_HC"], send_argv)
+    else:
+        wrapper, dispatches = install_dispatch_checkpoint(root, env["HOS_HC"], send_argv, exact=True)
     request = ("hos_send", {"action_id": SEND, "spawn_action_id": SPAWN, "text": MESSAGE})
     adapted = {**local, "HOS_HC": str(wrapper)}
     rpc_line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -99,34 +135,77 @@ def recover_send(root, worker, env, native, controller, attempt):
     lost = subprocess.run([sys.executable, "-B", str(SCRIPTS / "hos-mcp")], env=adapted, text=True,
                           input=rpc_line + "\n", capture_output=True, timeout=15)
     fail_unless(lost.returncode == -signal.SIGKILL and not lost.stdout,
-                f"adapter did not die after real native send and before the reply: {lost.stderr[:350]}")
+                f"adapter did not die at the native send checkpoint: {lost.stderr[:350]}")
     pending = controller("action-status", SEND)
     fail_unless(pending["state"] == "reserved" and pending["reference"] is None
                 and pending["target"] == target and pending["payload_sha256"] == digest,
                 "crashed adapter did not leave the exact durable reservation")
     owner_before = controller("owner")
-    controller(*stage, expect=4)
+    if before_delivery:
+        blocked = subprocess.run([sys.executable, str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, *stage],
+                                 env=env, capture_output=True, text=True, timeout=12)
+        fail_unless(blocked.returncode == 4 and f"action {SEND!r} is reserved; reconcile its external effect first"
+                    in blocked.stderr, f"managed handback did not refuse the exact pending action: {blocked.stderr[:350]}")
+    else:
+        controller(*stage, expect=4)
     fail_unless(controller("owner") == owner_before and controller("action-status") == pending,
                 "reserved send did not block managed handback atomically")
     fail_unless(body(rpc(adapted, request)[0]) == pending, "restarted adapter did not return the existing reservation")
+
+    delivery = root / "worker-delivery.jsonl"
+    exact_delivery = {"input": MESSAGE, "from": f"{supervisor['address']} {supervisor['name']}", "pid": original["pid"]}
+    if before_delivery:
+        def verify_no_delivery():
+            fail_unless(observe_worker()["turn"] == original_turn and not delivery.exists()
+                        and "WORKER RECEIVED APPROVED INPUT" not in screen()
+                        and [json.loads(row) for row in dispatches.read_text().splitlines()]
+                        == [{"argv": list(send_argv), "forwarded": False}],
+                        "the original approval forwarded input or changed the native worker turn")
+
+        verify_no_delivery()
+        absent = controller("action-resolve", SEND, *local_pin, "--outcome", "absent")
+        fail_unless(absent["state"] == "absent" and absent["reference"] is None
+                    and controller("action-status") is None and body(rpc(adapted, request)[0]) == absent,
+                    "restarted adapter did not return the exact absent record")
+        replacement = (request[0], {**request[1], "action_id": REPLACEMENT_SEND})
+        denied = rpc(adapted, replacement)[0]
+        fail_unless(denied["isError"] and "action requires a matching approval" in denied["content"][0]["text"],
+                    "a new action entered delivery before exact approval")
+        verify_no_delivery()
+
+        controller("action-approve", REPLACEMENT_SEND, *approval[1:])
+        fresh = body(rpc(adapted, replacement)[0])
+        turn = fresh.get("delivery", {}).get("turn")
+        applied = controller("action-status", REPLACEMENT_SEND)
+        fail_unless(type(turn) is int and 0 <= turn < 2**64
+                    and applied["state"] == "applied" and applied["reference"] == f"{reference}:turn:{turn}"
+                    and fresh == {**applied, "delivery": {"submitted": True, "turn": turn}},
+                    f"fresh approval did not establish the exact native submission receipt: "
+                    f"{original_turn=}, {fresh=}, {applied=}")
+        wait_for(lambda: "WORKER RECEIVED APPROVED INPUT" in screen(), "the worker did not receive the new approved input")
+        fail_unless(body(rpc(adapted, request)[0]) == absent and body(rpc(adapted, replacement)[0]) == fresh
+                    and observe_worker()["turn"] == turn and controller("action-status") is None
+                    and [json.loads(row) for row in dispatches.read_text().splitlines()]
+                    == [{"argv": list(send_argv), "forwarded": forwarded} for forwarded in (False, True)]
+                    and [json.loads(row) for row in delivery.read_text().splitlines()] == [exact_delivery],
+                    "receipt replay did not preserve exactly one approved delivery to the same worker")
+        return {"adapter_killed_before_delivery": True, "state_after_restart": pending["state"],
+                "managed_handback_blocked_while_pending": True, "durable_state": absent["state"],
+                "worker_deliveries_before_fresh_approval": 0, "dispatches": 1, "worker_deliveries": 1,
+                "replacement_state": applied["state"], "durable_reference": applied["reference"],
+                "same_worker_survived": True}
 
     dispatch, = [json.loads(row) for row in dispatches.read_text().splitlines()]
     receipt = json.loads(dispatch["receipt"])
     turn = receipt.get("turn")
     fail_unless(dispatch["argv"] == list(send_argv) and dispatch["returncode"] == 0
                 and type(turn) is int and 0 <= turn < 2**64, "native receipt did not establish the exact submission")
-    delivery = root / "worker-delivery.jsonl"
     try:
         wait_for(lambda: "WORKER RECEIVED APPROVED INPUT" in screen(), "the native worker did not observe the submitted input")
     except RuntimeError as error:
         raise RuntimeError(f"{error} (receipt={receipt}, screen={screen()[-700:]!r})") from error
-    exact_delivery = {"input": MESSAGE, "from": f"{supervisor['address']} {supervisor['name']}", "pid": original["pid"]}
-
     def verify_delivery():
-        observed = native("get", address, "--json")
-        fail_unless(native("server", "status", "--json")["core"]["id"] == core
-                    and all(observed[key] == original[key] for key in ("state", "address", "pid", "argv", "labels", "cwd"))
-                    and observed["turn"] == turn and len(dispatches.read_text().splitlines()) == 1
+        fail_unless(observe_worker()["turn"] == turn and len(dispatches.read_text().splitlines()) == 1
                     and [json.loads(line) for line in delivery.read_text().splitlines()] == [exact_delivery],
                     "native task, terminal identity or exactly-once evidence did not match")
 
@@ -155,6 +234,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True)
     parser.add_argument("--opencode", required=True)
+    parser.add_argument("--crash-before-delivery", action="store_true",
+                        help="stop the adapter after reservation and before forwarding its native send")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.scoped = True
@@ -164,12 +245,16 @@ def main():
         bwrap = shutil.which("bwrap")
         if not bwrap:
             parser.error("Bubblewrap is required")
-        return subprocess.run([bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
-                               "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-                               "--tmpfs", "/run/user", "--", sys.executable, "-B", str(Path(__file__).resolve()),
-                               "--hc", args.hc, "--opencode", args.opencode,
-                               "--outside-netns", os.readlink("/proc/self/ns/net")], timeout=60).returncode
-    result = probe(args, before_activation=setup, after_activation=recover_send, evidence_key="send_recovery")
+        command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
+                   "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                   "--tmpfs", "/run/user", "--", sys.executable, "-B", str(Path(__file__).resolve()),
+                   "--hc", args.hc, "--opencode", args.opencode,
+                   "--outside-netns", os.readlink("/proc/self/ns/net")]
+        if args.crash_before_delivery:
+            command.append("--crash-before-delivery")
+        return subprocess.run(command, timeout=60).returncode
+    result = probe(args, before_activation=setup, evidence_key="send_recovery",
+                   after_activation=partial(recover_send, before_delivery=args.crash_before_delivery))
     print(json.dumps(result, indent=2))
     return 0 if result["verified"] and "send_recovery" in result else 1
 

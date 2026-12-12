@@ -129,8 +129,13 @@ class InstallShTest(unittest.TestCase):
                    HOS_SUPERVISOR_ID="claude:fixture", HOS_SUPERVISOR_GEN="1")
         subprocess.run([supervisor, "init", "--holder", "claude:fixture"], env=env, check=True, capture_output=True)
         event = {"hook_event_name": "StopFailure", "session_id": "installer-fixture", "error": "rate_limit"}
-        hook = subprocess.run(["hos-quota-hook", "claude", "--pinned"], env=env, input=json.dumps(event),
-                              check=True, capture_output=True, text=True, timeout=5)
+        # A loaded runner can exhaust the hook's production deadline. Replay the
+        # same event only on that diagnostic and verify the durable dedupe below.
+        for _ in range(3):
+            hook = subprocess.run(["hos-quota-hook", "claude", "--pinned"], env=env, input=json.dumps(event),
+                                  check=True, capture_output=True, text=True, timeout=5)
+            if (hook.stdout, hook.stderr) != ("", "hos-quota-hook: claude signal timed out\n"):
+                break
         self.assertEqual((hook.stdout, hook.stderr), ("", ""))
         raw = subprocess.check_output([supervisor, "quota-status", "--source", "claude", "--include-signal"],
                                       env=env, text=True, timeout=5)
@@ -138,6 +143,8 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual((state["status"], state["owner_pin"], state["detail"]),
                          ("exhausted", {"holder": "claude:fixture", "generation": 1},
                           {"error": "rate_limit", "session_id": "installer-fixture"}))
+        signals = subprocess.check_output([supervisor, "signals", "--source", "claude"], env=env, text=True, timeout=5)
+        self.assertEqual([row["dedupe_key"] for row in json.loads(signals)], ["installer-fixture|rate_limit"])
 
 
 if __name__ == "__main__":

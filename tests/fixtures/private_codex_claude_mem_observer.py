@@ -33,6 +33,10 @@ FINAL = "Read the fixture log."
 SUMMARY = "Completed the native Codex fixture read."
 HOOK_EVENTS = ("UserPromptSubmit", "PostToolUse", "Stop")
 PROJECT = "fixture/alpha"
+HOS_PROJECT = "fixture-observation-binding"
+TASK = "native-observation"
+ASSIGNMENT = "native-codex"
+HOLDER = "codex:observer-fixture"
 REMOTE = "https://example.invalid/" + PROJECT + ".git"
 EXEC_RESULT = re.compile(
     r"Chunk ID: [a-f0-9]{6}\nWall time: [0-9]+\.[0-9]+ seconds\nProcess exited with code 0\n"
@@ -122,7 +126,7 @@ def observation_matches_tool(row, expected, command, stdout):
             and json.loads(row["tool_response"]) == stdout)
 
 
-def verify_observation_binding(data, observation_id, session, checkout, revision):
+def verify_observation_binding(data, observation_id, session, checkout, revision, *, verify_export=False):
     capture = runpy.run_path("/hos/scripts/hos-handover-capture")
     store = capture["STORE"]
     native_root = ROOT / "codex" / "sessions"
@@ -149,8 +153,7 @@ def verify_observation_binding(data, observation_id, session, checkout, revision
 
     data_digest = hashlib.sha256(native).hexdigest()
     evidence, projection = capture["project_metadata"](
-        "codex", session, {"project": "fixture-observation-binding", "task": "native-observation",
-                           "assignment": "native-codex"},
+        "codex", session, {"project": HOS_PROJECT, "task": TASK, "assignment": ASSIGNMENT},
         {"type": "session_meta", "payload": {"id": session}, "revision": revision},
         {"type": "response_item", "payload": {"type": "message", "role": "assistant"}},
         assistant_events, data_digest,
@@ -161,11 +164,11 @@ def verify_observation_binding(data, observation_id, session, checkout, revision
     capture["put_artifact"](evidence_root, ref["path"], evidence)
     checkpoint = {"revision": revision, "assignments": [projection["assignment"]]}
     verification = store["artifact_check"](
-        evidence_root, ref, "fixture-observation-binding", checkpoint, source_sha256=data_digest)
+        evidence_root, ref, HOS_PROJECT, checkpoint, source_sha256=data_digest)
     require(verification == {"status": "verified", "session": session, "assistant_events": 1}
-            and store["artifact_check"](evidence_root, ref, "fixture-observation-binding",
+            and store["artifact_check"](evidence_root, ref, HOS_PROJECT,
                                         dict(checkpoint, revision="a" * 40), source_sha256=data_digest)["status"] == "stale"
-            and store["artifact_check"](evidence_root, ref, "fixture-observation-binding",
+            and store["artifact_check"](evidence_root, ref, HOS_PROJECT,
                                         checkpoint, source_sha256="b" * 64)["status"] == "conflicting"
             and all(value.encode() not in evidence for value in (COMMAND, MARKER, TOOL_CALL, str(rollout))),
             "HOS projection did not retain the approved revision and metadata-only disclosure")
@@ -185,12 +188,135 @@ def verify_observation_binding(data, observation_id, session, checkout, revision
     }.items():
         require(not observation_matches_tool(dict(observed, **{field: foreign}), expected, arguments["cmd"], result["stdout"]),
                 f"observation verifier accepted a substituted {field}")
-    return {"tool_use_id_matches_rollout": True, "exact_command_and_stdout_bound": True,
-            "approved_revision_verified": True, "metadata_only_projection_verified": True,
-            "foreign_scope_and_changed_tool_bytes_refused": True}
+    result = {"tool_use_id_matches_rollout": True, "exact_command_and_stdout_bound": True,
+              "approved_revision_verified": True, "metadata_only_projection_verified": True,
+              "foreign_scope_and_changed_tool_bytes_refused": True}
+    if verify_export:
+        result.update(verify_export_attachment(
+            data, observation_id, session, checkout, revision, branch, rollout, evidence_root, ref))
+    return result
 
 
-def probe(outside_netns, version, *, verify_binding=False):
+def sqlite_snapshot(source, destination, change=None):
+    with (closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as native,
+          closing(sqlite3.connect(destination)) as copy):
+        native.backup(copy)
+        copy.execute("PRAGMA journal_mode=DELETE")
+        if change is not None:
+            copy.execute(*change)
+            copy.commit()
+    destination.chmod(0o600)
+    return hashlib.sha256(destination.read_bytes()).hexdigest()
+
+
+def verify_export_attachment(data, observation_id, session, checkout, revision, branch, rollout, artifacts, ref):
+    scripts = Path("/hos/scripts")
+    state, snapshots = ROOT / "observation-authority", ROOT / "observer-snapshots"
+    snapshots.mkdir(mode=0o700)
+    env = {"PATH": os.defpath, "HOME": str(Path.home()), "HOS_SUPERVISOR_STATE_DIR": str(state)}
+    private = (COMMAND, MARKER, TOOL_CALL, str(rollout), str(snapshots), TITLE)
+
+    def cli(script, *argv, data=None, expected=0):
+        result = subprocess.run([scripts / script, *argv], cwd=checkout, env=env, input=data, text=True,
+                                capture_output=True, timeout=8)
+        require(all(value not in result.stdout + result.stderr for value in private), "CLI exposed native evidence")
+        require(result.returncode == expected,
+                f"private {script} returned {result.returncode}: {result.stderr[:200]}")
+        if expected != 0:
+            require(not result.stdout.strip(), "refused export returned evidence")
+            return None
+        return json.loads(result.stdout)
+
+    def ctl(*argv, data=None):
+        return cli("hos-supervisor", "--project", HOS_PROJECT, *argv,
+                   data=json.dumps(data) if data is not None else None)
+
+    plan = (checkout / "PLAN.md").read_bytes()
+    (artifacts / "PLAN.md").write_bytes(plan)
+    approved = {"repository": PROJECT, "revision": revision, "branch": "refs/heads/" + branch,
+                "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(plan).hexdigest()},
+                "tasks": [{"id": TASK, "title": "Verify one native observation", "state": "active",
+                           "acceptance": ["Verify the exact triggering call and output."]}],
+                "assignments": [{"name": ASSIGNMENT, "task": TASK, "source": "codex", "session": None}],
+                "pending_decisions": [], "evidence": []}
+    pin = ("--holder", HOLDER, "--generation", "1")
+    cloud_pin = (*pin, "--source", "codex")
+    ctl("init", "--holder", HOLDER)
+    ctl("handover-save", *pin, "--expect-sequence", "0", "--checkout", str(checkout), data=approved)
+    enrollment = ctl("cloud-session-enroll", *cloud_pin, "--approve", "--expect-sequence", "1",
+                     "--task", TASK, "--assignment", ASSIGNMENT, "--repo", str(checkout),
+                     "--worktree", str(checkout), "--provider-root", str(ROOT / "codex" / "sessions"))
+    ctl("cloud-session-bind", *cloud_pin, "--enrollment", enrollment["id"],
+        data={"session_id": session, "cwd": str(checkout), "transcript_path": str(rollout),
+              "hook_event_name": "SessionStart", "source": "startup"})
+    publication = cli("hos-handover-capture", "--project", HOS_PROJECT, *cloud_pin,
+                      "--enrollment", enrollment["id"], "--artifact-root", str(artifacts))
+    require(publication["evidence"] == ref, "approved publication did not match the exact native projection")
+    ctl("cloud-capture-attach", *cloud_pin, "--approve", "--expect-sequence", "1",
+        "--artifact-root", str(artifacts), data=publication)
+
+    original = data / "claude-mem.db"
+    snapshot = snapshots / "reviewed.db"
+    digest = sqlite_snapshot(original, snapshot)
+    ledger = state / "supervisor.db"
+    before = ctl("handover-context", "--artifact-root", str(artifacts))
+    ledger_bytes = ledger.read_bytes()
+    original_bytes = original.read_bytes()
+    artifact_names = set(artifacts.iterdir())
+    options = {
+        "project": HOS_PROJECT, "holder": HOLDER, "generation": "1", "expect-sequence": "2", "task": TASK,
+        "checkout": str(checkout), "artifact-root": str(artifacts), "native-transcript": str(rollout),
+        "transcript-evidence": ref["id"], "snapshot": str(snapshot), "snapshot-sha256": digest,
+        "observer-project": PROJECT, "observation-id": str(observation_id),
+    }
+
+    def export(*, expected=0, **changes):
+        argv = [arg for key, value in (options | changes).items() for arg in ("--" + key, value)]
+        return cli("hos-context", "claude-mem-export", "--approve", *argv, expected=expected)
+
+    for changes in ({"expect-sequence": "1"}, {"holder": "codex:other"}, {"snapshot-sha256": "0" * 64},
+                    {"observer-project": "fixture/foreign"}, {"observation-id": str(observation_id + 1)}):
+        export(expected=1, **changes)
+    for field, foreign in (("content_session_id", "foreign-session"), ("tool_use_id", "foreign-use"),
+                           ("tool_input", json.dumps({"command": COMMAND + " other"})),
+                           ("tool_response", json.dumps("substituted stdout"))):
+        changed = snapshots / f"changed-{field}.db"
+        changed_sha = sqlite_snapshot(original, changed, (f"UPDATE tool_uses SET {field} = ?", (foreign,)))
+        export(expected=1, snapshot=str(changed), **{"snapshot-sha256": changed_sha})
+    require(set(artifacts.iterdir()) == artifact_names, "refused export created an artifact")
+
+    first = export()
+    artifact = artifacts / first["path"]
+    raw = artifact.read_bytes()
+    require(export() == first and set(artifacts.iterdir()) == artifact_names | {artifact}
+            and ctl("handover-context", "--artifact-root", str(artifacts)) == before
+            and ledger.read_bytes() == ledger_bytes and original.read_bytes() == original_bytes
+            and hashlib.sha256(snapshot.read_bytes()).hexdigest() == digest
+            and not any(snapshot.with_name(snapshot.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")),
+            "export altered custody or native data, or did not reuse the content-addressed file")
+    require(hashlib.sha256(raw).hexdigest() == first["sha256"] and artifact.stat().st_mode & 0o777 == 0o600
+            and all(value.encode() not in raw for value in private),
+            "memory artifact exposed native content or mismatched its digest")
+
+    ctl("handover-memory-attach", *pin, "--approve", "--expect-sequence", "2", "--checkout", str(checkout),
+        "--artifact-root", str(artifacts), "--id", first["id"], "--task", TASK, "--source", "claude-mem",
+        "--path", first["path"], "--sha256", first["sha256"])
+    after = ctl("handover-context", "--artifact-root", str(artifacts))
+    memory = {"id": first["id"], "task": TASK, "kind": "memory", "source": "claude-mem", "path": first["path"],
+              "sha256": first["sha256"], "session": None}
+    expected = before["handover"]["checkpoint"]
+    require(before["handover"]["sequence"] == 2 and after["handover"]["sequence"] == 3
+            and before["owner"] == after["owner"]
+            and after["handover"]["checkpoint"] == dict(expected, evidence=[*expected["evidence"], memory])
+            and before["verification"]["evidence"][ref["id"]]["status"] == "verified"
+            and after["verification"]["evidence"] == {**before["verification"]["evidence"],
+                                                      first["id"]: {"status": "verified"}},
+            "separate explicit memory attachment did not verify exactly once under the same owner")
+    return {"scoped_claude_mem_export_read_only": True, "separate_claude_mem_attachment_verified": True,
+            "private_digest_only_export": True, "foreign_or_tampered_snapshot_evidence_refused": True}
+
+
+def probe(outside_netns, version, *, verify_binding=False, verify_export=False):
     require(outside_netns != os.readlink("/proc/self/ns/net")
             and {name for _, name in socket.if_nameindex()} == {"lo"}
             and Path.home() == ROOT / "home"
@@ -204,7 +330,11 @@ def probe(outside_netns, version, *, verify_binding=False):
     invoke(["git", "remote", "add", "origin", REMOTE], cwd=checkout)
     BUILD_LOG.write_text(f"synthetic trace\n{MARKER}\n")
     if verify_binding:
-        invoke(["git", "add", "build.log"], cwd=checkout)
+        files = ["build.log"]
+        if verify_export:
+            (checkout / "PLAN.md").write_text(f"- [~] Verify one native observation {{#{TASK}}}\n  by: {ASSIGNMENT}\n")
+            files.append("PLAN.md")
+        invoke(["git", "add", *files], cwd=checkout)
         invoke(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                 "commit", "-qm", "approved fixture input"], cwd=checkout)
         revision = invoke(["git", "rev-parse", "--verify", "HEAD"], cwd=checkout).strip()
@@ -248,8 +378,6 @@ def probe(outside_netns, version, *, verify_binding=False):
             require(observed[:6] == (session, "fixture/alpha", "codex", "Bash", rows[0][0], str(checkout))
                     and str(BUILD_LOG) in observed[6] and MARKER in observed[7],
                     f"observed tool call differs: {observed}")
-            if verify_binding:
-                binding = verify_observation_binding(data, rows[0][0], session, checkout, revision)
             summaries = wait_for(lambda: session_summaries(data), "native Codex Stop did not commit a summary")
             require(summaries == [(session, "codex", "fixture/alpha", SUMMARY)],
                     "Codex summary does not match the same native thread and project")
@@ -258,6 +386,8 @@ def probe(outside_netns, version, *, verify_binding=False):
                     and [(row["backend"], row["source"], row["status"]) for row in observer_metrics(hos)]
                     == [("npu", "observer", 200)] * 2, "observer forwarding scope/count differs")
             wait_for(lambda: hos.lease_status("agent-npu") == "free", "observer did not release its private agent slot")
+    if verify_binding:
+        binding = verify_observation_binding(data, rows[0][0], session, checkout, revision, verify_export=verify_export)
     print(json.dumps({"codex": CODEX_VERSION, "claude_mem": version, "codex_requests": codex.codex_requests,
                       "observer_requests": len(observer.requests), "observer_request_kinds": observer.request_kinds,
                       "observer_authorization_header": False, "committed_observation": True,
@@ -270,11 +400,15 @@ def main():
         parser.add_argument(f"--{name}", type=Path)
     parser.add_argument("--verify-observation-binding", action="store_true",
                         help="also verify exact native tool use against the approved Git revision and HOS projection")
+    parser.add_argument("--verify-export-attachment", action="store_true",
+                        help="also export and explicitly attach one private observation to the approved checkpoint")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--version", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    verify_binding = args.verify_observation_binding or args.verify_export_attachment
     if args.outside_netns:
-        probe(args.outside_netns, args.version, verify_binding=args.verify_observation_binding)
+        probe(args.outside_netns, args.version, verify_binding=verify_binding,
+              verify_export=args.verify_export_attachment)
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap or args.archive is None or any(path is None or not path.is_absolute()
@@ -302,7 +436,7 @@ def main():
                 "--setenv", "PATH", "/runtime:/usr/bin:/bin", "--setenv", "HOME", "/scratch/home",
                 "--setenv", "BUN_INSTALL_CACHE_DIR", "/scratch/bun-cache", "--chdir", str(ROOT)]
         scripts = ("hos", "hos-gateway", "hos-context")
-        if args.verify_observation_binding:
+        if verify_binding:
             scripts += ("hos-supervisor", "hos-handover-capture", "hos-plan-attribution")
         for script in scripts:
             argv.extend(("--ro-bind", str(repository / "scripts" / script), f"/hos/scripts/{script}"))
@@ -311,9 +445,11 @@ def main():
             argv.extend(("--ro-bind", str(repository / "tests/fixtures" / fixture), f"/hos/tests/fixtures/{fixture}"))
         argv.extend(("--", "/usr/bin/python3", "-B", f"/hos/tests/fixtures/{Path(__file__).name}",
                      "--outside-netns", os.readlink("/proc/self/ns/net"), "--version", lock["version"]))
-        if args.verify_observation_binding:
+        if args.verify_export_attachment:
+            argv.append("--verify-export-attachment")
+        elif verify_binding:
             argv.append("--verify-observation-binding")
-        return subprocess.run(argv, timeout=55).returncode
+        return subprocess.run(argv, timeout=65).returncode
 
 
 if __name__ == "__main__":

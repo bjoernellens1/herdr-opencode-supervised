@@ -89,12 +89,24 @@ class Agent(unittest.TestCase):
         pinned = {"HOS_SUPERVISOR_PROJECT": "test", "HOS_SUPERVISOR_ID": "codex:test",
                   "HOS_SUPERVISOR_GEN": "1", "HC_TERMINAL_ID": "t2"}
         with patch.dict(os.environ, pinned, clear=True), \
-             patch.object(hos, "git", side_effect=[self.tmp.name, "1" * 40]), \
-             patch.object(hos, "managed_controller", return_value={"managed": False}), \
+             patch.object(hos.sp, "check_output", side_effect=[self.tmp.name, "1" * 40, '{"managed":false}']), \
              patch.object(hos, "herdr_status_socket") as socket_path:
             with self.assertRaisesRegex(RuntimeError, "current managed project owner"):
                 hos.managed_chat_launch(Path(self.tmp.name), "gpu", "hos-gpu/worker", "implementer", "/opencode", {})
         socket_path.assert_not_called()
+
+    def test_managed_chat_refuses_writable_runtime_and_supervisor_state(self):
+        project = Path(self.tmp.name)
+        pinned = {"HOS_SUPERVISOR_PROJECT": "test", "HOS_SUPERVISOR_ID": "codex:test",
+                  "HOS_SUPERVISOR_GEN": "1", "HC_TERMINAL_ID": "t2"}
+        with patch.dict(os.environ, pinned, clear=True), patch.object(hos.sp, "check_output") as child:
+            with self.assertRaisesRegex(RuntimeError, "separate installed or trusted runtime"):
+                hos.managed_chat_launch(Path(hos.__file__).resolve().parents[1], "gpu", "hos-gpu/worker",
+                                        "implementer", "/opencode", {})
+            with patch.dict(os.environ, {"HOS_SUPERVISOR_STATE_DIR": str(project / "ledger")}):
+                with self.assertRaisesRegex(ValueError, "operator state and worktree must be separate"):
+                    hos.managed_chat_launch(project, "gpu", "hos-gpu/worker", "implementer", "/opencode", {})
+            child.assert_not_called()
 
     def test_cloud_keys_removed(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "x"}):

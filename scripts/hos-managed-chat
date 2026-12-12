@@ -30,6 +30,8 @@ import uuid
 SCRIPTS = Path(__file__).resolve().parent
 PARENT = runpy.run_path(str(SCRIPTS / "hos-managed-acp-parent.py"))
 ManagedActions = PARENT["ManagedActions"]
+require_separate_workspace = PARENT["require_separate_workspace"]
+operator_environment = PARENT["operator_environment"]
 HEX_ID, IDENTITY, WORKER = (PARENT[name] for name in ("HEX_ID", "IDENTITY", "WORKER"))
 MAX_REQUEST = 160 * 1024
 MAX_BROKER_LINE = 256 * 1024
@@ -38,7 +40,7 @@ MAX_OUTPUT = 16000
 ACTIVE = {"starting", "running", "stopping", "draining"}
 ACTION_STATES = {"approved", "reserved", "applied", "absent", "uncertain"}
 DEFAULT_RUNTIME = Path(f"/run/user/{os.geteuid()}/hos-chat")
-BROKER_ENV = {"LANG", "LC_ALL", "PATH", "HOME", "OPENCODE_CONFIG_CONTENT", "HOS_MANAGED_CHAT_OPENCODE",
+BROKER_ENV = {"LANG", "LC_ALL", "HOME", "OPENCODE_CONFIG_CONTENT", "HOS_MANAGED_CHAT_OPENCODE",
               "HOS_MANAGED_CHAT_WORKTREE", "HOS_MANAGED_CHAT_BACKEND", "HOS_MANAGED_CHAT_STATE"}
 
 
@@ -339,9 +341,16 @@ def serve(args):
             "managed chat must run within the verified native terminal")
     sandbox = SCRIPTS / "hos-managed-chat-sandbox"
     require(sandbox.is_file() and os.access(sandbox, os.X_OK), "the trusted managed chat sandbox is unavailable")
+    supervisor_state = os.environ.get("HOS_SUPERVISOR_STATE_DIR") or Path.home() / ".local/state/hos/supervisor"
+    native_socket = os.environ.get("HC_SOCKET", "")
+    require_separate_workspace(args.worktree, sys.executable, args.hc, native_socket, args.runtime_dir, supervisor_state,
+                               os.environ["HOS_MANAGED_CHAT_OPENCODE"], SCRIPTS,
+                               *(SCRIPTS / name for name in ("hos-managed-chat", "hos-managed-chat-sandbox",
+                                  "hos-managed-acp", "hos-managed-acp-parent.py", "hos-supervisor")))
+    trusted_env = operator_environment(os.environ)
 
     def run(*argv, not_found=False):
-        completed = sp.run(argv, cwd=args.worktree, capture_output=True, timeout=8)
+        completed = sp.run(argv, cwd=args.worktree, env=trusted_env, capture_output=True, timeout=8)
         if not_found and completed.returncode == 2 and completed.stderr == b"not found: no such action in this project\n":
             return None
         require(completed.returncode == 0, "native terminal or supervisor refused the request")
@@ -356,7 +365,7 @@ def serve(args):
         return row
 
     def controller(*argv):
-        return run(sys.executable, "-B", SCRIPTS / "hos-supervisor", "--project", args.project, *argv,
+        return run(sys.executable, "-I", "-B", SCRIPTS / "hos-supervisor", "--project", args.project, *argv,
                    not_found=argv[0] == "action-status")
 
     def core():
@@ -385,8 +394,9 @@ def serve(args):
         state = endpoint.parent / "worker"
         state.mkdir(mode=0o700)
         broker_env = {key: value for key, value in os.environ.items() if key in BROKER_ENV}
+        broker_env["PATH"] = "/usr/bin:/bin"
         broker_env["HOS_MANAGED_CHAT_STATE"] = str(state)
-        process = sp.Popen((sys.executable, "-B", SCRIPTS / "hos-managed-acp", "--opencode", sandbox,
+        process = sp.Popen((sys.executable, "-I", "-B", SCRIPTS / "hos-managed-acp", "--opencode", sandbox,
                             "--worktree", args.worktree, "--expect-head", args.expect_head, "--worker", args.worker,
                             "--model", args.model, "--agent", args.agent, "--timeout", str(args.timeout)),
                            cwd=args.worktree, env=broker_env, stdin=sp.PIPE, stdout=sp.PIPE)

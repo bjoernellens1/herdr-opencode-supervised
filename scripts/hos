@@ -1635,12 +1635,31 @@ def managed_chat_launch(root, backend, model, role, cli, overlay):
     if (project == "default" or not re.fullmatch(identity, project) or not re.fullmatch(identity, holder)
             or not re.fullmatch(r"[1-9][0-9]{0,18}", generation) or not re.fullmatch(r"t[0-9a-z]+", address)):
         raise ValueError("Managed Agent Chat requires an explicit project owner, generation and Herdr terminal")
-    if Path(git(root, "rev-parse", "--show-toplevel", clean_env=True)) != root:
+    here = Path(__file__).resolve().parent
+    service = here / "hos-managed-chat"
+    if here.is_relative_to(root) or not (service.is_file() and (here / "hos-managed-chat-sandbox").is_file()):
+        raise RuntimeError("Managed Agent Chat needs a separate installed or trusted runtime")
+    library = here / "hos-managed-acp-parent.py"
+    if library.resolve().is_relative_to(root):
+        raise RuntimeError("Managed Agent Chat runtime cannot be inside the worktree")
+    rules = runpy.run_path(str(library))
+    supervisor_state = os.environ.get("HOS_SUPERVISOR_STATE_DIR") or HOME / ".local/state/hos/supervisor"
+    rules["require_separate_workspace"](root, sys.executable, supervisor_state, service, here / "hos-supervisor",
+                                        here / "hos-managed-chat-sandbox", here / "hos-managed-acp")
+    trusted_env = rules["operator_environment"](os.environ)
+
+    def trusted_git(*args):
+        return sp.check_output(["/usr/bin/git", "-C", str(root), *args],
+                               env=trusted_env, text=True, timeout=5).strip()
+
+    if Path(trusted_git("rev-parse", "--show-toplevel")) != root:
         raise ValueError("Managed Agent Chat requires the Git checkout root")
-    revision = git(root, "rev-parse", "--verify", "HEAD", clean_env=True)
+    revision = trusted_git("rev-parse", "--verify", "HEAD")
     if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", revision):
         raise RuntimeError("Managed Agent Chat could not verify the checkout revision")
-    checked = managed_controller({"project": project}, "check", "--holder", holder, "--generation", generation)
+    checked = managed_object(sp.check_output(
+        [sys.executable, "-I", "-B", str(here / "hos-supervisor"), "--project", project,
+         "check", "--holder", holder, "--generation", generation], env=trusted_env, text=True, timeout=8))
     if (checked.get("managed") is not True or checked.get("ok") is not True
             or (checked.get("holder"), checked.get("generation")) != (holder, int(generation))):
         raise RuntimeError("Managed Agent Chat requires the current managed project owner")
@@ -1650,8 +1669,9 @@ def managed_chat_launch(root, backend, model, role, cli, overlay):
     hc_path = shutil.which(os.environ.get("HOS_HC") or "hc")
     if hc_path is None:
         raise RuntimeError("Managed Agent Chat requires the Herdr core CLI")
+    rules["require_separate_workspace"](root, hc_path, transport, Path(f"/run/user/{os.getuid()}/hos-chat"))
     hc_path = Path(hc_path).resolve(strict=True)
-    env = local_env()
+    env = trusted_env
     env["HC_SOCKET"] = str(transport)
 
     def native(*args):
@@ -1673,10 +1693,6 @@ def managed_chat_launch(root, backend, model, role, cli, overlay):
             or not isinstance(labels, dict) or labels.get("hos-project") != project
             or labels.get("hos-managed-acp") != "1" or not start):
         raise RuntimeError("Managed Agent Chat requires the exact live labeled Herdr terminal")
-    here = Path(__file__).resolve().parent
-    service = here / "hos-managed-chat"
-    if not (service.is_file() and (here / "hos-managed-chat-sandbox").is_file()):
-        raise RuntimeError("Managed Agent Chat runtime and worker sandbox are required")
     env["OPENCODE_CONFIG_CONTENT"] = json.dumps(managed_chat_config(backend, model, role, overlay))
     env["HOS_MANAGED_CHAT_BACKEND"] = backend
     env["HOS_MANAGED_CHAT_OPENCODE"] = str(cli)
@@ -1748,9 +1764,13 @@ def agent(args):
             add_strict_scoped_plugin(overlay)
     cli = args.opencode or "opencode"
     if managed_chat:
-        if not Path(cli).is_absolute():
+        path = Path(cli)
+        if not path.is_absolute():
             raise ValueError("Managed Agent Chat requires --opencode with an absolute native binary path")
-        cli = Path(cli).resolve(strict=True)
+        cli = path.resolve(strict=True)
+        here = Path(__file__).resolve().parent
+        if any(location.is_relative_to(root) for location in (here, path, cli, Path(sys.executable), Path(sys.executable).resolve())):
+            raise ValueError("Managed Agent Chat runtime and OpenCode binary must be outside the worktree")
         with cli.open("rb") as stream:
             if stream.read(4) != b"\x7fELF":
                 raise ValueError("Managed Agent Chat requires the native Linux OpenCode binary")

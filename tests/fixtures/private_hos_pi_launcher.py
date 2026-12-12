@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import select
 import shutil
 import signal
 import socket
@@ -53,6 +54,8 @@ RECOVERY_TASK = (f"Remember the exact key {RECOVERY_KEY}. Start your reply with 
                  "Continue through 96. Do not inspect files or use tools.")
 RECOVERY_UPDATE = "Reply with only the exact key from my previous turn. Do not inspect files or use tools."
 RECOVERY_PROMPTS = (INITIAL_LEAD + WORKER_SCOPE + RECOVERY_TASK, RESUME_LEAD + WORKER_SCOPE + RECOVERY_UPDATE)
+CANCEL_HOLD = "Begin a synthetic draft without changing the remembered key."
+CANCEL_PARTIAL = "Synthetic partial draft."
 
 
 def message_text(content):
@@ -155,6 +158,38 @@ class GufoFixture(BaseHTTPRequestHandler):
         self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
         self.wfile.flush()
 
+    def cancel_turn(self, fixture, messages, session):
+        order = ("seed", "held", "recovery")
+        index = len(fixture.requests)
+        require(index < len(order) and all(previous[1] == session for previous in fixture.requests),
+                "unexpected cancellation provider retry or native UUID")
+        users = [message_text(row["content"]) for row in messages if row["role"] == "user"]
+        assistants = [message_text(row["content"]) for row in messages if row["role"] == "assistant"]
+        seed, hold, recall = (INITIAL_LEAD + WORKER_SCOPE + SEED, RESUME_LEAD + WORKER_SCOPE + CANCEL_HOLD,
+                              RESUME_LEAD + WORKER_SCOPE + UPDATE)
+        expected = (([seed],), ([seed, hold],), ([seed, recall], [seed, hold, recall]))
+        require(users in expected[index] and all(row["role"] in {"system", "user", "assistant"}
+                and not row.get("tool_calls") for row in messages)
+                and (assistants == [] if index == 0 else assistants in (["Saved."], ["Saved.", CANCEL_PARTIAL])),
+                f"unexpected provider history for {order[index]}")
+        fixture.requests.append((order[index], session))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if index != 1:
+            self.emit("Saved." if index == 0 else ANSWER, "stop")
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
+        self.emit(CANCEL_PARTIAL)
+        fixture.cancel_held.set()
+        readable, _, _ = select.select([self.connection], [], [], 8)
+        require(readable, "cancelled Pi provider connection did not close")
+        try:
+            require(self.connection.recv(1, socket.MSG_PEEK) == b"", "unexpected bytes after held Pi request")
+        except ConnectionResetError:
+            pass
+        fixture.cancel_closed.set()
+
     def do_POST(self):
         fixture = self.server.fixture
         try:
@@ -168,6 +203,8 @@ class GufoFixture(BaseHTTPRequestHandler):
                 require(not fixture.held("agent-gpu") and self.headers.get("X-HOS-Shared-Registration") is None
                         and self.headers.get("X-HOS-Shared-Worker") is None, "Shared worker borrowed or leaked authority")
             require(not fixture.held("npu") and not fixture.held("agent-npu"), "GPU launch acquired an unrelated NPU lease")
+            if fixture.cancel_recovery:
+                return self.cancel_turn(fixture, body["messages"], sid)
             turn = recovery_turn(body["messages"]) if fixture.parent_recovery else None
             users = [json.dumps(row["content"]) for row in body["messages"] if row["role"] == "user"]
             require(fixture.parent_recovery or users and SEED in users[0], "Original user turn missing from native session")
@@ -411,10 +448,11 @@ class GpuUnitFixture(socketserver.StreamRequestHandler):
 
 
 class HostFixture:
-    def __init__(self, path, shared=False, physical=False, parent_recovery=False):
+    def __init__(self, path, shared=False, physical=False, parent_recovery=False, cancel_recovery=False):
         self.shared = shared
         self.physical = physical
         self.parent_recovery = parent_recovery
+        self.cancel_recovery = cancel_recovery
         self.effort = "none"
         self.capture_authority = None
         self.gpu = None
@@ -423,6 +461,7 @@ class HostFixture:
         self.requests, self.transitions, self.errors = [], [], []
         self.continuation_active, self.continue_reply = threading.Event(), threading.Event()
         self.recovery_active, self.recovery_release = threading.Event(), threading.Event()
+        self.cancel_held, self.cancel_closed = threading.Event(), threading.Event()
         self.runtime = path / "runtime"
         self.runtime.mkdir(mode=0o700)
         self.address = path / "systemd.sock"
@@ -813,13 +852,70 @@ def recovery_result(hos, lane, checkout, first, sessions, transcript, seed_bytes
             "exact_recovered_answer": True, "explicit_steers": 1}
 
 
-def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False):
+def cancel_recovery_result(host, checkout, first, transcript, seed_bytes, assignment, finished):
+    def native(address):
+        return json.loads(run(HC, "get", address, "--json").stdout)
+
+    proc_start = runpy.run_path(HOS)["proc_start"]
+    require(first["harness"] == "pi" and first["pi_options"]["package_prefix"] == "/package" and not first.get("share"),
+            "the original standalone assignment did not use the installed Pi default")
+    sibling = json.loads(run(HC, "run", "--json", "--bg", "--name", "unrelated-private-sibling", "--no-parent",
+                              "--cwd", str(checkout), "--", "/usr/bin/sleep", "60").stdout)["address"]
+    sibling_pid = native(sibling)["pid"]
+    sibling_start = proc_start(sibling_pid)
+    require(sibling_start and native(sibling)["state"] == "live", "private sibling identity was unavailable")
+
+    run(HOS, "steer", NAME, CANCEL_HOLD)
+    require(host.cancel_held.wait(8), "the held native Pi request did not reach the CPU provider")
+    active = assignment()
+    terminal = native(active["pi_terminal"])
+    require(active["state"] == "running" and active["session"] == first["session"] and active["steers"] == 1
+            and terminal["address"] == active["pi_terminal"] != first["pi_terminal"] and terminal["state"] == "live"
+            and terminal["pid"] == active["pi_native_pid"] and proc_start(terminal["pid"]) == active["pi_native_start"]
+            and terminal["labels"]["hos-pi-turn"] == active["pi_turn"] and all(host.held(lease) for lease in host.lease_names)
+            and host.gpu is not None and not host.cancel_closed.is_set(), "the exact interrupted Pi turn did not own its leases")
+
+    run(HOS, "cancel", NAME)
+    stopped = assignment()
+    require(host.cancel_closed.wait(4) and stopped["state"] == "cancelled" and stopped["pi_turn"] == active["pi_turn"]
+            and stopped["session"] == first["session"] and native(active["pi_terminal"])["state"] == "finished"
+            and proc_start(terminal["pid"]) != active["pi_native_start"]
+            and native(sibling)["state"] == "live" and native(sibling)["pid"] == sibling_pid
+            and proc_start(sibling_pid) == sibling_start and host.gpu is None
+            and not any(host.held(lease) for lease in host.lease_names), "cancel did not retire only its exact Pi turn and leases")
+    stopped_prefix = transcript.read_bytes()
+    require(stopped_prefix.startswith(seed_bytes), "cancellation replaced the original Pi transcript prefix")
+
+    run(HOS, "steer", NAME, UPDATE)
+    resumed = wait_for(finished, "the explicitly resumed Pi assignment did not finish")
+    require(all(resumed[key] == first[key] for key in ("name", "created", "worktree", "pi_job_id", "pi_core",
+                                                     "pi_options", "session", "log"))
+            and resumed["steers"] == 2 and resumed["pi_terminal"] not in (first["pi_terminal"], active["pi_terminal"])
+            and resumed["pi_turn"] not in (first["pi_turn"], active["pi_turn"])
+            and run(HOS, "logs", NAME).stdout.splitlines().count(ANSWER) == 1
+            and native(sibling)["state"] == "live" and proc_start(sibling_pid) == sibling_start,
+            "explicit resume did not preserve the canceled assignment, exact answer and unrelated terminal")
+    final = transcript.read_bytes()
+    require(list(transcript.parent.iterdir()) == [transcript] and final.startswith(stopped_prefix)
+            and len(final) > len(stopped_prefix) and not run("git", "status", "--porcelain", cwd=checkout).stdout
+            and host.requests == [(phase, first["session"]) for phase in ("seed", "held", "recovery")]
+            and host.transitions.count("start") == 3 and not host.errors and host.gpu is None
+            and not any(host.held(lease) for lease in host.lease_names), "unexpected provider requests, transcript or cleanup")
+    return {"verified": True, "operator_default_selected": True, "pi": "1.10.0", "provider": "scripted CPU",
+            "provider_requests": len(host.requests), "exact_in_flight_cancel": True, "provider_closed_before_terminal_frame": True,
+            "unrelated_private_terminal_survived": True, "leased_service_released_after_cancel": True,
+            "same_native_session_after_cancel": True, "new_exact_terminal_on_resume": True,
+            "prior_transcript_preserved": True, "exact_recovered_answer": True, "exact_leases_released": True}
+
+
+def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False, cancel_recovery=False):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
     with tempfile.TemporaryDirectory(prefix="pi-launcher-") as temporary:
         scratch = Path(temporary)
-        host = HostFixture(scratch, shared=shared, physical=physical, parent_recovery=parent_recovery)
+        host = HostFixture(scratch, shared=shared, physical=physical, parent_recovery=parent_recovery,
+                           cancel_recovery=cancel_recovery)
         home, bin_dir, repo, checkout = (scratch / part for part in ("home", "bin", "repo", "checkout"))
         for path in (home, bin_dir, repo):
             path.mkdir(mode=0o700)
@@ -899,6 +995,8 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                 seed_bytes = transcript.read_bytes()
                 require(json.loads(seed_bytes.splitlines()[0])["id"] == first["session"],
                         "First HOS receipt did not match the Pi native transcript header")
+                if cancel_recovery:
+                    return cancel_recovery_result(host, checkout, first, transcript, seed_bytes, assignment, finished)
                 if parent:
                     recovery.update(recovery_result(hos, lane, checkout, first, sessions, transcript, seed_bytes, finished, physical))
                     require(not host.held(worktree_lease) and not host.held("agent-gpu") and not host.errors
@@ -1013,14 +1111,17 @@ def main():
     modes.add_argument("--scoped", action="store_true", help="exercise supervisor-approved shared Pi delegation")
     modes.add_argument("--live-shared", action="store_true", help="exercise one shared Pi turn on exclusively leased physical Gufo")
     parser.add_argument("--parent-recovery", action="store_true", help="verify a private shared Pi worker outlives its native parent")
+    parser.add_argument("--cancel-recovery", action="store_true", help="cancel a live standalone default Pi turn and resume its session")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_recovery and not (args.shared or args.live_shared):
         parser.error("--parent-recovery requires --shared or --live-shared")
+    if args.cancel_recovery and not args.operator_default:
+        parser.error("--cancel-recovery requires --operator-default")
     if args.outside_netns:
         print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared,
                                args.operator_default, args.scoped, physical=args.live_shared,
-                               parent_recovery=args.parent_recovery), indent=2))
+                               parent_recovery=args.parent_recovery, cancel_recovery=args.cancel_recovery), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -1052,6 +1153,8 @@ def main():
         command.append("--operator-default")
     if args.parent_recovery:
         command.append("--parent-recovery")
+    if args.cancel_recovery:
+        command.append("--cancel-recovery")
     if args.live_shared:
         require(shutil.which("socat"), "socat is required for the private physical Gufo relay")
         command.append("--live-shared")

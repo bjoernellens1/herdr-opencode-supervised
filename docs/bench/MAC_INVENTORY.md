@@ -95,6 +95,29 @@ The model processes exited. Runtime streaming, tool calls, physical ANE
 inference and concurrent GPU use remain open.
 [Core ML compute-unit configurations](https://developer.apple.com/documentation/coreml/mlcomputeunits) · [Apple runtime profiling](https://developer.apple.com/videos/play/wwdc2022/10027/)
 
+### Synthetic ANE platform control
+
+On the same Mac, a 9.3 KB Core ML neural network applied a centered
+3 × 3 convolution with gain two and ReLU to an all-ones tensor of shape
+`[1, 16, 64, 64]`. Both the CPU-only and CPU-and-ANE controls produced
+all 65,536 expected values. The model SHA-256 was
+`23c3cfb052517347cd1096891e0440870aadcb7dd4990ed4e92f4ba2b826cce4`.
+
+The public compute plan preferred the CPU for both layers in the CPU-only
+control and the ANE for both layers in the CPU-and-ANE control. Sampling
+the owned inference processes observed the ANE request submission
+`ANE_ProgramSendRequest` and completion callback `syncFrameDone` in the
+CPU-and-ANE run. The CPU-only sample showed neither. Native memory
+pressure was normal and existing swap usage was unchanged after the
+control. [Apple compute-plan interpretation](https://developer.apple.com/documentation/coreml/mlcomputeplan-1w21n/deviceusage/preferred)
+
+This qualifies the Mac's Core ML CPU and ANE prediction paths on the
+synthetic graph. The pinned LFM failure above remains unresolved.
+The pinned Qwen3.5-2B conversion uses all four `.mlpackage` chunks, the FP16
+embedding sidecar, and a separate tokenizer. Its dedicated
+`Qwen35Generator` matches that layout. The general smoke loader expects
+the different `model_config.json` and `hf_model` layout. [Pinned Qwen conversion](https://huggingface.co/mlboydaisuke/qwen3.5-2B-CoreML/blob/a5c0fe1d22f1bb00a19ff8e05d60d3fd07b30d74/README.md) · [Dedicated generator](https://github.com/anubis770/coreml-llm/blob/930f45aa63490a0bf49e59fd1558254ec1d07cb7/Sources/CoreMLLLM/Qwen35Generator.swift)
+
 ## Next acceptance gates
 
 Prepare matched synthetic tasks and independent checks using the existing

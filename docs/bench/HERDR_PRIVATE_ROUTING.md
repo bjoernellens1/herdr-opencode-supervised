@@ -402,6 +402,19 @@ samples from the pinned destination across a private transport cut and
 refused the disconnected and replacement cores. The transport fixture
 also rejected a stale nonce and a mismatched registered transport.
 
+### Preserve a partial edit through a transport cut
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc /absolute/path/to/hc --partial-edits
+```
+
+Two disposable Herdr 0.1.23 cores on one Linux host ran a revision-pinned
+worker with approval for one existing file. Before the cut, the worker
+verified the original bytes and wrote the approved partial change.
+The exact file bytes, sole modified path, and Git HEAD survived the
+partition and reconnect to the same native worker. A stale Stop stayed
+fenced, and the receiving generation acknowledged one durable report.
+
 ## Authenticated physical route
 
 On 2026-12-12, a private Linux Herdr core connected to a private MacBook

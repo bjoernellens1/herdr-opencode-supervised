@@ -20,6 +20,7 @@ PROJECT, OWNER, ACTION = "private-remote-project", "codex:private-remote", "remo
 ORIGIN = "https://fixture.invalid/private-remote-project.git"
 TASK_PATH = "acceptance.txt"
 APPROVED_BYTES = b"Private destination accepted the pinned checkout.\n"
+PARTIAL_BYTES = APPROVED_BYTES + b"One preapproved partial edit before transport loss.\n"
 
 
 def resource_rpc(socket_path, method, params):
@@ -40,6 +41,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import subprocess as sp
 import sys
 import termios
@@ -113,6 +115,21 @@ def sample_resources(nonce, version):
     print('PINNED-RESOURCE-SAMPLED ' + nonce, flush=True)
     return version + 1
 
+def write_partial(edit):
+    target = edit['path']
+    if target != spec['task'] or Path(target).name != target:
+        raise RuntimeError('partial output is outside the approved named file')
+    with os.fdopen(os.open(target, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), 'r+b') as out:
+        info = os.fstat(out.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or sha(out.read(4096)) != edit['before_sha256']:
+            raise RuntimeError('partial output does not match the approved existing file')
+        out.seek(0)
+        out.write(edit['content'].encode())
+        out.truncate()
+        out.flush()
+        os.fsync(out.fileno())
+
+
 def callback(evidence):
     result = sp.run(['hc', '--json', 'send', parent, 'HOS-RESULT-' + sha(evidence)[:16], '--if', 'idle'],
                     capture_output=True, text=True, timeout=8)
@@ -141,6 +158,8 @@ for line in sys.stdin:
     if partition:
         if pending is not None:
             raise RuntimeError('the already executed private task cannot execute again')
+        if edit := spec.get('partial_edit'):
+            write_partial(edit)
         Path(partition['started']).touch()
         deadline = time.monotonic() + 20
         while not Path(partition['finish']).is_file():
@@ -151,6 +170,10 @@ for line in sys.stdin:
     result = sp.check_output(['git', 'show', spec['revision'] + ':' + spec['task']], timeout=5)
     receipt = {'project': spec['project'], 'action': spec['action'], 'head': spec['revision'], 'sha256': sha(result),
                'core': spec['destination_core'], 'terminal': terminal['address']}
+    if edit := spec.get('partial_edit'):
+        receipt['partial_sha256'] = sha(Path(edit['path']).read_bytes())
+        if receipt['partial_sha256'] != sha(edit['content'].encode()):
+            raise RuntimeError('partial output changed before the report')
     evidence = json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()
     with open(spec['evidence'], 'ab') as stream:
         stream.write(evidence + b'\n')
@@ -233,6 +256,16 @@ def worker_grant(root, spec):
     return grant
 
 
+def verify_partial_checkout(spec, destination_env):
+    checkout = spec["checkout"]
+    edit = spec["partial_edit"]
+    fail_unless(git(destination_env, checkout, "rev-parse", "--verify", "HEAD") == spec["revision"]
+                and git(destination_env, checkout, "status", "--porcelain=v1", "--untracked-files=all")
+                == f"M {edit['path']}"
+                and (Path(checkout) / edit["path"]).read_bytes() == edit["content"].encode(),
+                "the destination lost the exact partial bytes or changed the approved HEAD or another file")
+
+
 def finish_across_partition(root, source_env, destination_env, native, screen, await_screen, controller, approval,
                             qualified, parent, remote, expected_receipt, spec, applied, observe, resources, first_sample):
     """Partition only the tunnel. Reconcile from the same authorized native worker and source ledger."""
@@ -240,6 +273,14 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
     path = {key: Path(value) for key, value in spec["partition"].items()}
     stop = root / "partition-peer"
     source_hc = Path(source_env["HOME"]).parent / "bin/hc"
+    stale_stop = None
+    if "partial_edit" in spec:
+        reference = applied["reference"]
+        payload = {"spawn_action_id": ACTION, "reference": reference}
+        stale_stop = ("remote-stale-partial-stop", *approval[1:5], "--kind", "cancel",
+                      "--target", f"terminal:{reference}", "--payload-sha256", sha(canonical(payload)))
+        controller("action-approve", *stale_stop)
+        approved_stop = controller("action-status", stale_stop[0])
 
     def routed_worker():
         return sp.run([source_hc, "--json", "get", qualified], cwd=source_env["HOME"], env=source_env,
@@ -249,6 +290,8 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
         return [json.loads(row) for row in path["callbacks"].read_text().splitlines()] if path["callbacks"].is_file() else []
 
     wait_for(path["started"].is_file, "the approved worker did not start before partition")
+    if stale_stop:
+        verify_partial_checkout(spec, destination_env)
     try:
         stop.touch()
         wait_for((root / "partition-observed").is_file, "the active byte pipe never observed the partition")
@@ -271,6 +314,9 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
         new_pin = ("--holder", successor, "--generation", "2")
         controller("action-reserve", *approval, expect=3)
         controller("action-approve", approval[0], *new_pin, *approval[5:], expect=4)
+        if stale_stop:
+            controller("action-reserve", *stale_stop, expect=3)
+            verify_partial_checkout(spec, destination_env)
         path["finish"].touch()
         offline = wait_for(callbacks, "offline worker never attempted the native callback", seconds=12)
         fail_unless(len(offline) == 1 and offline[0]["rc"] != 0 and not controller("inbox")
@@ -290,6 +336,11 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
                 and native(source_env, "server", "status")["core"]["id"] == spec["source_core"]
                 and native(destination_env, "server", "status")["core"]["id"] == spec["destination_core"],
                 "the reconnected worker or either native core changed identity")
+    if stale_stop:
+        controller("action-reserve", *stale_stop, expect=3)
+        fail_unless(controller("action-status", stale_stop[0]) == approved_stop and routed["state"] == "live",
+                    "stale Stop changed the exact live worker or acquired a grant")
+        verify_partial_checkout(spec, destination_env)
     observe(connected=True, phase="reconnected")
     fresh_nonce = secrets.token_hex(16)
     fail_unless(resources["routed"]().get("result") == first_sample and resources["verify"](fresh_nonce) is None,
@@ -306,8 +357,12 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
                 f"native parent grant could not deliver after reconnection: {receipt_attempts[-1]}")
     fail_unless(await_screen(source_env, parent, expected_receipt).count(expected_receipt) == 1,
                 "the reconnected native callback did not reach precisely its original parent")
+    partial_evidence = ({
+        "partial_edit_preserved_before_during_and_after_cut": True,
+        "stale_stop_refused_offline_and_reconnected": True,
+    } if stale_stop else {})
     return new_pin, {
-        "peer_loss_observed": True, "same_worker_reconnected": True, "completed_while_disconnected": True,
+        **partial_evidence, "peer_loss_observed": True, "same_worker_reconnected": True, "completed_while_disconnected": True,
         "offline_callback_error": receipt_attempts[0]["error"], "callback_recovered": True,
         "duplicate_grant_refused": True, "stale_source_generation_fenced": True,
         "original_action_could_not_be_reapproved_after_transfer": True,
@@ -532,7 +587,9 @@ def stop_across_reconnect(root, source_env, destination_env, native, controller,
 
 def delegation(root, source_env, destination_env, source_core, destination_core, parent, destination_peer,
                run, native, collision, screen, await_screen, *, partition=False, peer_restart=False,
-               stop_reconnect=False, installed_runtime=None):
+               stop_reconnect=False, installed_runtime=None, partial_edits=False):
+    fail_unless(not partial_edits or partition and installed_runtime is None,
+                "partial edits require the isolated source partition fixture")
     scripts = SCRIPTS
     installed_evidence = {}
     if installed_runtime is not None:
@@ -593,6 +650,8 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
             "origin": ORIGIN, "lineage": approved, "revision": approved, "task": TASK_PATH, "evidence": str(evidence)}
     if partition:
         spec["partition"] = {key: str(remote_repo.parent / f"partition-{key}") for key in ("started", "finish", "callbacks")}
+    if partial_edits:
+        spec["partial_edit"] = {"path": TASK_PATH, "before_sha256": sha(APPROVED_BYTES), "content": PARTIAL_BYTES.decode()}
     digest = sha(canonical(spec))
     approval = (ACTION, *pin, "--kind", "spawn", "--target", f"worktree:{destination_core}:{worktree_identity}",
                 "--payload-sha256", digest)
@@ -625,6 +684,8 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
 
     expected = {"project": PROJECT, "action": ACTION, "head": approved, "sha256": sha(APPROVED_BYTES),
                 "core": destination_core, "terminal": remote_id}
+    if partial_edits:
+        expected["partial_sha256"] = sha(PARTIAL_BYTES)
     expected_receipt = f'RECEIVED source <hc from="{qualified}">HOS-RESULT-{sha(canonical(expected))[:16]}</hc>'
 
     def observe(*, connected, phase=None):
@@ -741,6 +802,10 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                                                     pending_approval, sent["turn"])
     elif stop_reconnect:
         fault_evidence = stop_across_reconnect(root, authority_env, destination_env, native, controller, pin, applied, remote)
+    elif partial_edits:
+        verify_partial_checkout(spec, destination_env)
+        fault_evidence = {"approved_partial_file": TASK_PATH, "approved_partial_sha256": expected["partial_sha256"],
+                          "head_and_only_approved_file_preserved_at_ack": True}
     else:
         # The worker must refuse the next scoped input on its own destination-side HEAD check.
         git(destination_env, checkout, "checkout", "--quiet", "--detach", drifted)
@@ -766,7 +831,8 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                 and controller("inbox", "--unacked") == [] and controller("action-status", ACTION) == applied
                 and not any(Path(destination_env["HOME"]).parent.rglob("supervisor.db")),
                 "the acknowledgement and launch receipt did not survive source-store reopen")
-    fail_unless(not git(destination_env, checkout, "status", "--porcelain"), "the worker modified the disposable checkout")
+    if not partial_edits:
+        fail_unless(not git(destination_env, checkout, "status", "--porcelain"), "the worker modified the disposable checkout")
     return {"hc": run(source_env, "-V"), "source_core": source_core, "destination_core": destination_core,
             "project": PROJECT, "native_worker": qualified, "source_terminal_with_same_id": sentinel,
             "approved_revision": approved, "destination_effects": 1,

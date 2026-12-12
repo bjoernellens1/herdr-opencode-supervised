@@ -2997,7 +2997,7 @@ def managed_worker(raw):
             os.environ.pop(key)
     os.environ["HOS_SHARE"] = "gpu"
     args = argparse.Namespace(worktree=request["cwd"], role=request["role"], backend="gpu",
-                              timeout=1800, opencode=None, name=request["name"])
+                              timeout=1800, opencode=None, harness="opencode", name=request["name"])
     if scoped_pi:
         pi = request["pi"]
         if (not isinstance(pi, dict) or set(pi) != {"package", "writable_files", "resume_action_id", "session_id"}

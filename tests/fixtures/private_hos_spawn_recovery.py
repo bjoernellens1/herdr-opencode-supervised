@@ -89,7 +89,8 @@ def recover_absent_spawn(root, worker, native, controller, core, labels, argv, p
     retry = invoke()
     fail_unless(not retry["isError"] and json.loads(retry["content"][0]["text"]) == pending,
                 "a fresh adapter did not preserve the reserved action")
-    controller("transfer", "--to", "codex:fixture-successor", expect=4)
+    controller("transfer", "--to", "codex:fixture-successor", expect=4,
+               diagnostic=f"action {ACTION!r} is reserved; reconcile its external effect first")
     assert_no_worker()
     stored = controller("action-resolve", ACTION, *pin, "--outcome", "absent")
     retry = invoke()
@@ -230,9 +231,11 @@ time.sleep(30)
         def native(*argv):
             return json.loads(run(hc, *argv).stdout)
 
-        def controller(command, *argv, expect=0):
+        def controller(command, *argv, expect=0, diagnostic=None):
             result = run(sys.executable, "-B", str(SCRIPTS / "hos-supervisor"), "--project", PROJECT,
                          command, *argv, expect=expect)
+            if diagnostic is not None:
+                fail_unless(diagnostic in result.stderr, f"unexpected private controller refusal: {result.stderr[:300]}")
             return json.loads(result.stdout) if result.stdout else None
 
         run("git", "init", "-q")

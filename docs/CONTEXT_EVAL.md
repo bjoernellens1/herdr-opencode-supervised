@@ -151,9 +151,12 @@ These are CPU checks of the project boundary, durable context recovery and selec
 controls. [The pinned native observer fixture](bench/CLAUDE_MEM_OBSERVER.md) also checks
 O1 evidence, same-name project SessionStart context, the gateway pause across a native
 worker restart, and a native 503 followed by a successful retry of the original event
-after release of a private foreground NPU agent slot. Queue recovery after prolonged
-contention or worker restart, and physical NPU contention, warm preemption and exclusive
-reservation remain open.
+after release of a private foreground NPU agent slot. In the optional pending-event check,
+stopping the worker under the held lease discards one live observer input and preserves
+its captured tool use. The replacement makes no automatic retry after release. Once the
+capture reaches the five-minute gap threshold, native explicit recovery commits it with one
+scripted request. Prolonged contention, physical NPU contention, warm preemption and
+exclusive reservation remain open.
 
 The [private native takeover fixture](bench/HOS_TAKEOVER_CONTINUATION.md) also
 checks the H2 revision boundary. It switches the activated disposable worktree

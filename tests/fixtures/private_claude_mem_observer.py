@@ -30,6 +30,7 @@ WORKER = ["/runtime/bun", "--no-install", "/bundle/scripts/worker-service.cjs"]
 WORKER_PORT, GATEWAY_PORT = 38273, 38274
 MODEL = "minicpm5:15b-a2.5b"
 LLM_TIMEOUT_MS = "4000"
+RECOVERY_GAP_SECONDS = 300  # v17.3.5 treats newer, uncommitted tool uses as pending.
 MARKER = "ERROR fixture: router boundary regression; run_id=FIXTURE-R42"
 TITLE = "Router boundary regression"
 BUILD_LOG = ROOT / "alpha" / "project" / "build.log"
@@ -302,7 +303,96 @@ def native_observer_counts(session, env):
     return coverage["counts"]
 
 
-def probe(outside_netns, version, check_mcp_scope):
+def pending_restart_probe(hos, admitted, provider, alpha, settings, env, version):
+    data = ROOT / "claude-mem-pending-restart"
+    data.mkdir()
+    (data / "settings.json").write_text(json.dumps(settings))
+    env = dict(env, CLAUDE_MEM_DATA_DIR=str(data))
+    invoke([sys.executable, "-B", str(SCRIPTS / "hos-context"), "observer", "resume"])
+    metric_start, request_start, admission_start = len(observer_metrics(hos)), len(provider.requests), len(admitted)
+    session = "alpha-pending-restart"
+
+    def gateway_attempts():
+        return [(row["backend"], row["source"], row["status"]) for row in observer_metrics(hos)[metric_start:]]
+
+    def captured_tool_use():
+        with closing(sqlite3.connect(f"{(data / 'claude-mem.db').as_uri()}?mode=ro", uri=True)) as db:
+            rows = db.execute("""
+                SELECT id, tool_use_id, tool_name, tool_input, tool_response, created_at_epoch
+                FROM tool_uses WHERE content_session_id = ?
+            """, (session,)).fetchall()
+        require(len(rows) == 1 and rows[0][1:3] == (session + "-read", "Read")
+                and str(BUILD_LOG) in rows[0][3] and MARKER in rows[0][4],
+                "restart arm did not preserve the exact native tool use")
+        return rows[0]
+
+    def require_no_forwarding():
+        require(gateway_attempts() == [("npu", "observer", 503)] and len(admitted) == admission_start
+                and len(provider.requests) == request_start and not observations(data),
+                "restart arm changed its single lease refusal or forwarded the event without recovery")
+
+    with ExitStack() as foreground:
+        hos.acquire(foreground, ["agent-npu"])
+        with native_worker(env, version) as first_pid:
+            require(hos.lease_status("agent-npu") == "held" and not hos.preempt_requested("npu")
+                    and not (hos.CONFIG / "context-observer.paused").exists(),
+                    "restart arm requires foreground lease refusal as its sole gate")
+            observe(session, alpha, env)
+            wait_for(gateway_attempts, "restart arm did not reach the foreground gate")
+            require_no_forwarding()
+            pending = native_observer_counts(session, env)
+            require(pending["pending"] == sum(pending.values()) == 1, "restart arm requires one pending tool use")
+            original = captured_tool_use()
+
+        require((data / ".worker-clean-shutdown").is_file(), "first native worker did not stop cleanly")
+        losses = json.loads((data / "observer-loss.json").read_text())
+        require(losses["discardedObserverInputsTotal"] == 1 and losses["lastInputLossKind"] == "discarded",
+                "native shutdown did not record discarding one live observer input")
+        require(captured_tool_use() == original, "native stop changed the durable tool use")
+
+        with native_worker(env, version) as restarted_pid:
+            require(restarted_pid != first_pid and captured_tool_use() == original,
+                    "worker start did not replace the first worker over the original tool use")
+            foreground.close()
+            require(hos.lease_status("agent-npu") == "free", "restart arm failed to release the foreground lease")
+
+            recover = [*WORKER, "observer", "recover", "--session", session, "--max-paid-sends", "1", "--json"]
+            immediate = json.loads(invoke(recover, env=env))
+            require(immediate["candidateCount"] == 0 and immediate["counts"]["pending"] == 1,
+                    "native recovery preview did not preserve the fresh pending classification")
+            require_no_forwarding()
+
+            seconds_to_gap = RECOVERY_GAP_SECONDS + original[-1] / 1000 - time.time()
+            require(0 < seconds_to_gap <= RECOVERY_GAP_SECONDS, "unexpected native capture timestamp")
+            time.sleep(seconds_to_gap + .25)
+            preview = json.loads(invoke(recover, env=env))
+            require(preview["candidateCount"] == preview["counts"]["unobserved_gap"] == 1
+                    and preview["candidateIds"] == [original[0]] and preview["toolNames"] == ["Read"],
+                    "native recovery preview did not select the original unobserved tool use")
+            require_no_forwarding()
+
+            run = json.loads(invoke([*recover, "--yes"], env=env))
+            require((run["status"], run["observed"], run["remainingGap"]) == ("completed", 1, 0),
+                    f"native explicit recovery did not observe the original tool use: {run['status']}")
+            wait_for(lambda: len(gateway_attempts()) >= 2, "gateway did not record explicit recovery")
+            require(gateway_attempts() == [("npu", "observer", 503), ("npu", "observer", 200)]
+                    and provider.requests[request_start:] == [(MODEL, True, False)]
+                    and admitted[admission_start:] == [MODEL], "explicit recovery did not forward the event once")
+            committed = native_observer_counts(session, env)
+            rows = observations(data)
+            require(committed["committed"] == sum(committed.values()) == len(rows) == 1
+                    and captured_tool_use() == original and rows[0][1:3] == (TITLE, "fixture/alpha")
+                    and MARKER in rows[0][3] and str(BUILD_LOG) in rows[0][4],
+                    "explicit recovery did not commit exactly one observation from the original tool use")
+            wait_for(lambda: hos.lease_status("agent-npu") == "free", "explicit recovery retained the agent lease")
+
+    return {"durable_tool_uses_retained": 1, "live_observer_inputs_discarded": 1, "automatic_provider_requests": 0,
+            "immediate_recovery_candidates": 0, "gap_age_seconds": RECOVERY_GAP_SECONDS,
+            "explicit_recovery_status": run["status"], "explicit_recovery_provider_requests": 1,
+            "committed_tool_uses": committed["committed"]}
+
+
+def probe(outside_netns, version, check_mcp_scope, check_pending_restart):
     require(outside_netns != os.readlink("/proc/self/ns/net")
             and {name for _, name in socket.if_nameindex()} == {"lo"}
             and Path.home() == ROOT / "home"
@@ -396,9 +486,11 @@ def probe(outside_netns, version, check_mcp_scope):
                     and admitted == [MODEL] * expected_requests,
                     "unexpected upstream request or model admission during pause")
             require(hos.lease_status("agent-npu") == "free", "observer leaked the private agent-slot lease")
+            if check_pending_restart:
+                scope["pending_restart"] = pending_restart_probe(hos, admitted, provider, alpha, settings, env, version)
     print(json.dumps({"version": version, "runtime": runtime, "native_o1": True, "same_name_context_isolation": True,
                       "foreground_slot_deferral_and_recovery": True,
-                      "gateway_pause_survived_worker_restart": True, "scripted_provider_requests": expected_requests,
+                      "gateway_pause_survived_worker_restart": True, "scripted_provider_requests": len(provider.requests),
                       "provider_authorization_header": False, **scope}, indent=2))
 
 
@@ -429,11 +521,13 @@ def main():
     parser.add_argument("--bun", type=Path, help="absolute local Bun binary path")
     parser.add_argument("--node", type=Path, help="absolute local Node binary path")
     parser.add_argument("--check-mcp-scope", action="store_true", help="compare explicit native MCP queries in both stores")
+    parser.add_argument("--check-pending-restart", action="store_true",
+                        help="verify the native stop/start outcome and explicit recovery after the five-minute gap threshold")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--version", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
-        probe(args.outside_netns, args.version, args.check_mcp_scope)
+        probe(args.outside_netns, args.version, args.check_mcp_scope, args.check_pending_restart)
         return 0
     if args.archive is None or any(path is None or not path.is_absolute() for path in (args.bun, args.node)):
         parser.error("provide the archive and absolute paths to Bun and Node")
@@ -464,7 +558,9 @@ def main():
                      os.readlink("/proc/self/ns/net"), "--version", lock["version"]))
         if args.check_mcp_scope:
             argv.append("--check-mcp-scope")
-        return subprocess.run(argv, timeout=50).returncode
+        if args.check_pending_restart:
+            argv.append("--check-pending-restart")
+        return subprocess.run(argv, timeout=370 if args.check_pending_restart else 50).returncode
 
 
 if __name__ == "__main__":

@@ -3329,21 +3329,44 @@ def lease_hold(args):
     def update(**fields):
         update_record(args.name, expected_pi_turn=turn, **fields)
 
+    transcript_revision = rec.get("transcript_revision")
+
+    def checkout_revision():
+        try:
+            revision = git(ns.worktree, "rev-parse", "--verify", "HEAD", clean_env=True)
+        except (OSError, sp.SubprocessError):
+            return None
+        return revision if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision) else None
+
     def track(state, **fields):
+        nonlocal transcript_revision
+        if state == "running" and harness == "opencode":
+            current = checkout_revision()
+            if not ns.resume_session and not Path(ns.log).exists():
+                transcript_revision = current
+            elif current != transcript_revision:
+                transcript_revision = None
+            fields["transcript_revision"] = transcript_revision
         update(state=state, **fields)
+
+    def finish(**fields):
+        if harness == "opencode" and transcript_revision and checkout_revision() != transcript_revision:
+            fields["transcript_revision"] = None
+        update(finished=time.time(), **fields)
+
     try:
         rc = worker(ns, track)
         session = assignment_session(rec, strict=rc == 0)
         if ns.harness == "pi" and rc == 0 and not session:
             raise RuntimeError("Pi completed without a verified persisted session")
-        update(state="done" if rc == 0 else "failed", rc=rc, finished=time.time(), session=session)
+        finish(state="done" if rc == 0 else "failed", rc=rc, session=session)
         return rc
     except Busy as exc:
         update(state="busy", error=str(exc), finished=time.time())
         print("BUSY: " + str(exc), file=sys.stderr)
         return 75
     except KeyboardInterrupt:
-        update(state="cancelled", finished=time.time(), session=assignment_session(rec, strict=False))
+        finish(state="cancelled", session=assignment_session(rec, strict=False))
         print("Cancelled; lease released and model stopped.", file=sys.stderr)
         return 130
     except BaseException as exc:

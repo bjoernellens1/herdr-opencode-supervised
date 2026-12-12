@@ -147,13 +147,15 @@ class LeaseHold(Base):
 
     def test_lease_and_record_follow_the_worker_process(self):
         seen = {}
+        revision = "a" * 40
         def run(argv, **kw):
             seen["leases"] = (hos.lease_status("gpu"), hos.lease_status("npu"))
             seen["state"] = hos.load_record("w1")["state"]
             seen["argv"] = argv
             Path(kw["stdout"].name).write_text('{"type":"text","sessionID":"ses_1","part":{"text":"hi"}}\n')
             return 0
-        with patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "require_local_gpu_model"), \
+        with patch.object(hos, "git", side_effect=lambda _, *args, **kw: revision if args[-1] == "HEAD" else str(self.worktree)), \
+             patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "require_local_gpu_model"), \
              patch.object(hos, "stop"), patch.object(hos, "assert_off"), patch.object(hos, "ctl"), \
              patch.object(hos, "ready"), patch.object(hos, "run_child", side_effect=run), \
              contextlib.redirect_stdout(io.StringIO()):
@@ -163,6 +165,7 @@ class LeaseHold(Base):
         self.assertNotIn("--session", seen["argv"])
         rec = hos.load_record("w1")
         self.assertEqual((rec["state"], rec["rc"], rec["session"], rec["pid"]), ("done", 0, "ses_1", os.getpid()))
+        self.assertEqual(rec["transcript_revision"], revision)
         self.assertEqual((hos.lease_status("gpu"), hos.lease_status("npu")), ("free", "free"))
 
     def test_busy_cancel_and_failure_states(self):
@@ -185,11 +188,12 @@ class LeaseHold(Base):
             return 0
         steer_file = self.root / "steer.md"
         steer_file.write_text("also do X")
-        with patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "require_local_gpu_model"), \
+        with patch.object(hos, "git", side_effect=lambda _, *args, **kw: "b" * 40 if args[-1] == "HEAD" else str(self.worktree)), \
+             patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "require_local_gpu_model"), \
              patch.object(hos, "stop"), patch.object(hos, "assert_off"), patch.object(hos, "ctl"), \
              patch.object(hos, "ready"), patch.object(hos, "run_child", side_effect=run), \
              contextlib.redirect_stdout(io.StringIO()) as out:
-            self.run_hold(resume_turn="ses_9", task_file=str(steer_file))
+            self.run_hold(resume_turn="ses_9", task_file=str(steer_file), transcript_revision="a" * 40)
         argv = seen["argv"]
         self.assertEqual(argv[argv.index("--session") + 1], "ses_9")
         self.assertIn("also do X", argv[-1])
@@ -197,6 +201,7 @@ class LeaseHold(Base):
         self.assertEqual(log.read_text().splitlines()[0], "old line")
         self.assertIn("new", out.getvalue())
         self.assertNotIn("old line", out.getvalue())
+        self.assertIsNone(hos.load_record("w1")["transcript_revision"])
 
 class EffortPersistence(Base):
     """An explicit --effort override is persisted by assign and must reach the worker on every turn."""

@@ -2283,20 +2283,26 @@ def transcript_capture_binding(raw, ref, project, checkpoint, source_sha256=None
     fields = {"project", "task", "assignment", "revision", "source_sha256"}
     source, session = ref["source"], ref["session"]
     filename = ref["path"].rsplit("/", 1)[-1]
-    generated = re.fullmatch(source + r"-[0-9a-f]{64}\.jsonl", filename) or bool(fields.intersection(header))
+    capture_header = (header.get("type") == "session" and "source_sha256" in header
+                      if source == "opencode" else bool(fields.intersection(header)))
+    generated = re.fullmatch(source + r"-[0-9a-f]{64}\.jsonl", filename) or capture_header
     if not generated:
         return None
     if source == "codex":
         native_header = {"type": "session_meta", "payload": {"id": session}}
         marker = {"type": "response_item", "payload": {"type": "message", "role": "assistant"}}
-    else:
+    elif source == "claude":
         native_header = {"type": "session", "sessionId": session}
         marker = {"type": "assistant", "sessionId": session}
+    else:
+        native_header = {"type": "session", "sessionID": session}
+        marker = {"type": "text", "sessionID": session}
+    legacy_opencode = source == "opencode" and "revision" not in header
     expected = {"name": header.get("assignment"), "task": ref["task"], "source": source, "session": session}
     if (any(header.get(key) != value for key, value in native_header.items())
             or header.get("project") != project or header.get("task") != ref["task"]
             or expected not in checkpoint["assignments"]
-            or not handover_match(header.get("revision"), HANDOVER_REVISION)
+            or (not legacy_opencode and not handover_match(header.get("revision"), HANDOVER_REVISION))
             or not handover_match(header.get("source_sha256"), HANDOVER_DIGEST)):
         return "conflicting"
     if source_sha256 is not None and (header.keys() != native_header.keys() | fields
@@ -2304,6 +2310,8 @@ def transcript_capture_binding(raw, ref, project, checkpoint, source_sha256=None
         return "conflicting"
     if any(handover_json(line) != marker for line in lines[1:]):
         return "conflicting"
+    if legacy_opencode:
+        return "unavailable"
     if header["revision"] != checkpoint["revision"]:
         return "stale"
     return None
@@ -2320,10 +2328,9 @@ def artifact_check(root, ref, project, checkpoint, *, source_sha256=None, root_i
             metadata = transcript_metadata(raw, ref["source"], ref["session"])
             if metadata is None:
                 return {"status": "conflicting"}
-            if ref["source"] in ("codex", "claude"):
-                status = transcript_capture_binding(raw, ref, project, checkpoint, source_sha256)
-                if status is not None:
-                    return {"status": status}
+            status = transcript_capture_binding(raw, ref, project, checkpoint, source_sha256)
+            if status is not None:
+                return {"status": status, **(metadata if status == "unavailable" else {})}
             return {"status": "verified", **metadata}
         if ref.get("kind") == "memory":
             payload = handover_json(raw)

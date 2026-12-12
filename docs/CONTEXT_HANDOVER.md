@@ -140,11 +140,17 @@ assignment metadata. The helper does not search for an interactive session whose
 no native log.
 
 The private, content-addressed file records session and task identity, the source-byte hash
-and assistant-event markers. Assistant prose, user messages, tool arguments and absolute log
-paths stay out of both the file and command output. The emitted `assignment` and `evidence`
-objects can be added to the approved checkpoint. Save it with `handover-save` and use the same
-artifact directory for `handover-context`, which verifies the exported file's digest and
-session metadata. The capture leaves owner and checkpoint state to the fenced save.
+and assistant-event markers. New assignments record the Git revision when the worker
+enters its native turn with the worktree lock held. Capture verifies that revision against
+the checkout. A continuation across revisions keeps its session but clears the shared
+log's revision binding. Handover marks a revision-bound capture `stale` when the approved
+checkpoint advances. Older or mixed-revision logs still export session metadata, with
+revision verification `unavailable`.
+
+Assistant prose, user messages, tool arguments and absolute log paths stay out of the
+file and command output. Save the emitted `assignment` and `evidence` objects with
+`handover-save`. Use the same artifact directory for `handover-context` to verify them.
+The capture leaves owner and checkpoint state to the fenced save.
 
 ### Capture metadata from a registered Codex rollout
 

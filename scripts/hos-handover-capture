@@ -312,12 +312,18 @@ def export(args):
         header, marker, count, source_sha256 = cloud_metadata(
             source, session, worktree, revision, root, Path(path), expected_digest=expected_digest)
     else:
+        revision = record.get("transcript_revision")
+        if revision is not None and (not STORE["handover_match"](revision, STORE["HANDOVER_REVISION"])
+                                     or git_revision(worktree) != revision):
+            raise ValueError("OpenCode transcript revision does not match its current worktree")
         raw = native_log(state, name, Path(path))
         count = matching_metadata(raw, session)["assistant_events"]
         header = {"type": "session", "sessionID": session}
+        if revision is not None:
+            header["revision"] = revision
         marker = {"type": "text", "sessionID": session}
         source_sha256 = hashlib.sha256(raw).hexdigest()
-    if source in ("codex", "claude") and git_revision(worktree) != revision:
+    if revision is not None and git_revision(worktree) != revision:
         raise ValueError("native assignment worktree revision changed during capture")
     if record_bytes != assignment_record(state, name) or plan != PLAN["read_bounded"](plan_path, 256 * 1024):
         raise ValueError("plan or assignment changed during capture")

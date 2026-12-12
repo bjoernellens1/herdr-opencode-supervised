@@ -58,7 +58,8 @@ class NativeHandoverCapture(unittest.TestCase):
                                         "-c", "user.email=fixture@example.invalid", *args], text=True, env=self.env)
 
     def write_record(self, **updates):
-        data = {"name": NAME, "worktree": str(self.worktree), "session": SESSION, "log": str(self.log)}
+        data = {"name": NAME, "worktree": str(self.worktree), "session": SESSION, "log": str(self.log),
+                "transcript_revision": self.git("rev-parse", "HEAD").strip()}
         self.record.write_text(json.dumps({**data, **updates}))
 
     def write_log(self, events):
@@ -126,6 +127,7 @@ class NativeHandoverCapture(unittest.TestCase):
         header, *events = [json.loads(line) for line in raw.splitlines()]
         self.assertEqual(header["source_sha256"], hashlib.sha256(self.log.read_bytes()).hexdigest())
         self.assertEqual((header["project"], header["task"], header["assignment"]), (PROJECT, TASK, NAME))
+        self.assertEqual(header["revision"], self.git("rev-parse", "HEAD").strip())
         self.assertEqual(events, [{"type": "text", "sessionID": SESSION}] * 2)
         (self.artifacts / "PLAN.md").write_text(self.plan)
         checkpoint = {
@@ -140,6 +142,26 @@ class NativeHandoverCapture(unittest.TestCase):
         context = self.supervisor("handover-context", "--artifact-root", str(self.artifacts))
         summary = context["verification"]["evidence"][evidence["id"]]
         self.assertEqual(summary, {"status": "verified", "session": SESSION, "assistant_events": 2})
+        self.git("commit", "-q", "--allow-empty", "-m", "Move the checkpoint")
+        checkpoint["revision"] = self.git("rev-parse", "HEAD").strip()
+        self.supervisor("handover-save", "--holder", "codex", "--generation", "1",
+                        "--expect-sequence", "1", data=checkpoint)
+        context = self.supervisor("handover-context", "--artifact-root", str(self.artifacts))
+        self.assertEqual(context["verification"]["evidence"][evidence["id"]], {"status": "stale"})
+
+        self.write_record(transcript_revision=None)
+        legacy = self.capture()
+        checkpoint["evidence"] = [legacy["evidence"]]
+        self.supervisor("handover-save", "--holder", "codex", "--generation", "1",
+                        "--expect-sequence", "2", data=checkpoint)
+        context = self.supervisor("handover-context", "--artifact-root", str(self.artifacts))
+        self.assertEqual(context["verification"]["evidence"][legacy["evidence"]["id"]],
+                         {"status": "unavailable", "session": SESSION, "assistant_events": 2})
+
+    def test_opencode_capture_refuses_moved_worktree(self):
+        self.git("commit", "-q", "--allow-empty", "-m", "Move the worker branch")
+        self.git("-C", str(self.worktree), "checkout", "--detach", "-q", self.git("rev-parse", "HEAD").strip())
+        self.assertIn("revision does not match", self.capture(expect=2))
 
     def test_missing_and_ambiguous_evidence_is_not_guessed(self):
         self.write_record(session=None)
@@ -369,6 +391,7 @@ class NativeHandoverCapture(unittest.TestCase):
         self.assertNotEqual(stale_revision, revision)
         self.git("-C", str(self.worktree), "checkout", "--detach", "-q", revision)
         self.assertEqual(self.git("-C", str(self.worktree), "rev-parse", "HEAD").strip(), revision)
+        self.write_record(transcript_revision=revision)
         capture = self.capture()
         evidence = capture["evidence"]
         (self.artifacts / "PLAN.md").write_text(self.plan)

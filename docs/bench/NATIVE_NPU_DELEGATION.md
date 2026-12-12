@@ -143,3 +143,16 @@ is fully received. The NPU starts when its approved request reaches the second
 relay. The receipt binds native request intervals and unchanged stream digests
 to the owned processes. A live run requires positive XDNA progress inside
 the NPU interval and verified cleanup of both services.
+
+On 2026-12-12, the scripted replay completed the exact native spawn and
+worker-authored report with one request per lane. The leased physical attempt
+stopped at Q8 cold load before either model received a request. The host audit
+recorded three enforced denials of `map` on `/dev/kfd` for the pinned Gufo
+container, and Gufo exited after reporting a HIP memory fault. The conflict
+matches [the Gufo Podman SELinux report](https://github.com/gufo-org/gufo/issues/264).
+The container was removed, both accelerator leases were released, and the
+installed gateway process and configuration digests verified against baseline.
+
+The private diagnostic receipt SHA-256 is
+`1a8bfba13fb486dc8f3c8d5525ea0b7fb3ac7b24cd1526bbc58994b61bec0eda`.
+The physical chain awaits a confined Gufo device policy accepted on this host.

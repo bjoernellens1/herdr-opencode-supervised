@@ -70,6 +70,23 @@ def file_pin(path):
     return before, digest
 
 
+def gufo_service_override(config_root):
+    variables = shlex.split(output("/usr/bin/systemctl", "--user", "show", "hos-gpu.service",
+                                   "--property=Environment", "--value"))
+    selected = [variable.split("=", 1)[1] for variable in variables
+                if variable.startswith("CONTAINERS_CONF_OVERRIDE=")]
+    if not selected:
+        return None
+    require(len(selected) == 1, "Gufo service has ambiguous Podman configuration")
+    path = Path(selected[0])
+    require(path.is_absolute() and path.resolve(strict=True) == path and path.is_relative_to(config_root)
+            and path.is_file(), "Gufo service override must be a canonical HOS configuration file")
+    info = path.stat()
+    require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+            "Gufo service override must be private and owner-controlled")
+    return path, file_pin(path)
+
+
 def wait_ready(probe, verify, stopped, timeout):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline and not stopped.is_set():
@@ -123,6 +140,7 @@ class Host:
         require(self.flm == Path.home() / ".local/lib/fastflowlm-1.0.15/flm"
                 and self.flm.is_file() and os.access(self.flm, os.X_OK), "use the pinned private FastFlowLM 1.0.15 binary")
         self.flm_metadata, self.flm_sha = file_pin(self.flm)
+        self.gufo_override = gufo_service_override(self.hos["CONFIG"])
         self.check_cold()
         self.gufo_launch = runpy.run_path(str(BENCH / "gufo-stall-replay.py"))["stage_launcher"]
         self.minimum = self.hos["mem_available_gib"]()
@@ -217,16 +235,29 @@ class Host:
         launch.write_text(launcher.replace(anchor, anchor + " " + shlex.join(
             ["--cidfile", str(cid_file), "--label", f"io.hos.native-chain={nonce}"])))
         env = {key: value for key, value in self.hos["local_env"]().items()
-               if not key.startswith(("GUFO_", "HOS_GPU_"))}
+               if not key.startswith(("GUFO_", "HOS_GPU_", "CONTAINERS_CONF"))
+               and key not in {"CONTAINER_HOST", "CONTAINER_CONNECTION"}}
         env["HOS_HOST_ENV"] = str(profile)
-        with (self.root / "gufo.log").open("xb") as log:
+        require(gufo_service_override(self.hos["CONFIG"]) == self.gufo_override,
+                "Gufo service override changed before private startup")
+        if self.gufo_override is not None:
+            env["CONTAINERS_CONF_OVERRIDE"] = str(self.gufo_override[0])
+        log_path = self.root / "gufo.log"
+        with log_path.open("xb") as log:
             process = sp.Popen(["/usr/bin/bash", str(launch)], env=env, stdin=sp.DEVNULL,
                                stdout=log, stderr=sp.STDOUT, start_new_session=True)
             print("native-chain: private Q8 startup", file=sys.stderr, flush=True)
             try:
                 def alive():
                     self.memory()
-                    require(process.poll() is None, "owned Gufo launcher exited before readiness")
+                    status = process.poll()
+                    if status is not None:
+                        with log_path.open("rb") as diagnostic:
+                            diagnostic.seek(max(0, log_path.stat().st_size - 32768))
+                            tail = diagnostic.read(32768)
+                        if b"Memory critical error" in tail and b"Reason: Memory in use." in tail:
+                            raise RuntimeError(f"owned Gufo exited ({status}) after a HIP memory-in-use fault")
+                        raise RuntimeError(f"owned Gufo launcher exited ({status})")
 
                 def identify():
                     alive()
@@ -241,7 +272,10 @@ class Host:
                     allowed = {f"libpod-{cid}.scope", f"libpod-{cid}", f"libpod-payload-{cid}"}
                     require(start is not None and allowed.intersection(Path(group).parts),
                             "Gufo process does not belong to the attested container")
-                    return {"cid": cid, "pid": pid, "start": start, "cgroup": group}
+                    value = {"cid": cid, "pid": pid, "start": start, "cgroup": group}
+                    if self.gufo_override is not None:
+                        value["podman_config_sha256"] = self.gufo_override[1][1]
+                    return value
 
                 wait_ready(lambda: cid_file.is_file() and self.hos["gufo_probe"]("/ready")[0] == 200,
                            alive, self.stopped, 135)

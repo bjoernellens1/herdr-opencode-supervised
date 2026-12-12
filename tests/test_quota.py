@@ -30,6 +30,48 @@ CREATE TABLE IF NOT EXISTS journal(
 """
 
 
+CODEX_PROXY_STUB = textwrap.dedent(r"""
+    import base64
+    import hashlib
+    import json
+    import sys
+
+    assert sys.argv[1:] == ["app-server", "proxy"]
+    source, sink = sys.stdin.buffer, sys.stdout.buffer
+    assert source.readline() == b"GET /rpc HTTP/1.1\r\n"
+    headers = {}
+    while True:
+        line = source.readline(16384)
+        assert line
+        if line == b"\r\n":
+            break
+        name, _, value = line.partition(b":")
+        headers[name] = value.strip()
+    accept = base64.b64encode(hashlib.sha1(headers[b"Sec-WebSocket-Key"] +
+                                          b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+    sink.write(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+               b"Upgrade: websocket\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+    sink.flush()
+
+    def read():
+        first, length = source.read(2)
+        assert first == 0x81 and length & 0x80
+        size = length & 0x7f
+        if size == 126:
+            size = int.from_bytes(source.read(2), "big")
+        mask = source.read(4)
+        return json.loads(bytes(byte ^ mask[index % 4] for index, byte in enumerate(source.read(size))))
+
+    def send(payload):
+        raw = json.dumps(payload).encode()
+        header = bytes((0x81, min(len(raw), 126)))
+        if len(raw) >= 126:
+            header += len(raw).to_bytes(2, "big")
+        sink.write(header + raw)
+        sink.flush()
+""")
+
+
 def load_hook():
     """Import scripts/hos-quota-hook as a module (for direct main() calls if ever needed)."""
     ld = importlib.machinery.SourceFileLoader("hos_quota_hook", str(HOOK))
@@ -605,14 +647,7 @@ class SignalLogCLI(QuotaBase):
 
     def test_codex_watch_correlates_read_and_prefers_native_update(self):
         proxy = Path(self.tmp.name) / "codex"
-        proxy.write_text("#!" + sys.executable + "\n" + textwrap.dedent("""\
-            import json
-            import sys
-            assert sys.argv[1:] == ["app-server", "proxy"]
-            def read():
-                return json.loads(sys.stdin.readline())
-            def send(payload):
-                print(json.dumps(payload), flush=True)
+        proxy.write_text("#!" + sys.executable + "\n" + CODEX_PROXY_STUB + textwrap.dedent("""\
             assert read()["method"] == "initialize"
             send({"id": 0, "result": {}})
             assert read()["method"] == "initialized"
@@ -631,6 +666,17 @@ class SignalLogCLI(QuotaBase):
         self.hook("codex", "", "--watch", env=env, expect=1,
                   stderr="hos-quota-hook: codex watch app-server connection closed")
         self.assertEqual([row["kind"] for row in self.signal_rows()], ["quota_exhausted"])
+
+    def test_codex_watcher_rejects_bad_upgrade_without_leaking_headers(self):
+        proxy = Path(self.tmp.name) / "codex"
+        stub = CODEX_PROXY_STUB.replace(' + accept + ', ' + b"private_invalid_nonce" + ')
+        proxy.write_text("#!" + sys.executable + "\n" + stub)
+        proxy.chmod(0o700)
+        env = dict(self.env, PATH=str(proxy.parent) + os.pathsep + os.defpath)
+        result = self.hook("codex", "", "--watch", env=env, expect=1,
+                           stderr="hos-quota-hook: codex watch invalid app-server transport")
+        self.assertNotIn("private_invalid_nonce", result.stderr)
+        self.assertEqual(self.signal_rows(), [])
 
     def test_existing_db_without_signals_table_is_upgraded(self):
         self.state.mkdir(parents=True, exist_ok=True)
@@ -658,18 +704,11 @@ class SignalLogCLI(QuotaBase):
         proxy = private / "codex"
         marker = private / "proxy-finished"
         marker.unlink(missing_ok=True)
-        proxy.write_text("#!" + sys.executable + "\n" + textwrap.dedent("""\
-            import json
+        proxy.write_text("#!" + sys.executable + "\n" + CODEX_PROXY_STUB + textwrap.dedent("""\
             import select
             import subprocess
-            import sys
             from pathlib import Path
 
-            assert sys.argv[1:] == ["app-server", "proxy"]
-            def read():
-                return json.loads(sys.stdin.readline())
-            def send(payload):
-                print(json.dumps(payload), flush=True)
             def update(snapshot):
                 send({"method": "account/rateLimits/updated", "params": {"rateLimits": snapshot}})
             def result(request_id, snapshot, allowed=True):
@@ -882,6 +921,38 @@ class SignalLogCLI(QuotaBase):
         self.assertEqual(len(self.signal_rows()), 3)
         ready = self.sup_json("activation-plan", *plan)
         self.assertEqual((ready["status"], ready["signal_id"]), ("ready", legacy["id"]))
+
+
+class CodexSocketTests(unittest.TestCase):
+    def test_fragmented_text_ping_and_oversized_message(self):
+        import io
+        from types import SimpleNamespace
+
+        mod = load_hook()
+        sink = io.BytesIO()
+        wire = mod.CodexSocket(SimpleNamespace(stdin=sink))
+        self.assertEqual(list(wire.feed(b'\x01\x05{"id"')), [])
+        self.assertEqual(list(wire.feed(b'\x89\x01p\x80\x03:1}')), [{"id": 1}])
+        pong = sink.getvalue()
+        self.assertEqual(pong[:2], b"\x8a\x81")
+        self.assertEqual(pong[2] ^ pong[6], ord("p"))
+
+        size = mod.MAX_INPUT + 1
+        self.assertEqual(list(wire.feed(b"\x81\x7f" + size.to_bytes(8, "big"))), [])
+        while size:
+            chunk = min(size, 4096)
+            self.assertEqual(list(wire.feed(b"x" * chunk)), [])
+            self.assertLessEqual(len(wire.message), mod.MAX_INPUT)
+            size -= chunk
+        self.assertEqual(list(wire.feed(b'\x81\x09{\n"id":2')), [])
+        self.assertEqual(list(wire.feed(b"}")), [{"id": 2}])
+
+    def test_unexpected_mask_fragment_and_protocol_flags_are_rejected(self):
+        mod = load_hook()
+        for frame in (b"\x81\x80", b"\x80\x00", b"\xc1\x00", b"\x09\x00",
+                      b"\x81\x7e\x00\x01x", b"\x81\x01\xff"):
+            with self.subTest(frame=frame), self.assertRaises(ValueError):
+                list(mod.CodexSocket(None).feed(frame))
 
 
 class HookModuleLoadable(unittest.TestCase):

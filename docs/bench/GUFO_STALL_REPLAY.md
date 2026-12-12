@@ -259,7 +259,13 @@ An already-streaming peer receives an incomplete stream. The gateway drains
 both requests and refuses new traffic while the shared owner still holds
 the lease. An explicit replacement process on the same port receives only
 the fresh request. The fixture verifies the transport and lease behavior.
-Managed Gufo device-loss detection and restart still require host evidence.
+A second private process test exercises a lane owned by the gateway. Gufo's
+scripted exit leaves the gateway holding its original lease. An unfinished peer
+stream drains, and fresh requests receive 503 during unverified container cleanup
+or an experiment reservation. Once both clear, the next request rechecks memory,
+starts one replacement under the same gateway lease and reaches only that new
+process. Both old requests remain failed. Physical Gufo device-loss detection and
+replacement still require host evidence.
 
 Report repeated stalls by arm, actual cache, prompt and generated counts, memory
 floor, the last progress point and native error or exit evidence. An apparent

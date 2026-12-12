@@ -124,15 +124,35 @@ class Lane:
                 if self.passthrough_active:
                     raise Unavailable("waiting for requests from the previous model owner", retry=5)
                 self._acquire(want)
+            elif self.backend == "gpu" and not hos.port_open("gpu"):
+                self._recover_owned_gpu()
             self.active += 1
             return False
+
+    def _recover_owned_gpu(self):
+        """Start a replacement only for a fresh request after the old lane has drained."""
+        hos = self.hos
+        if self.active:
+            raise Unavailable("GPU requests from the previous invocation are draining", retry=5)
+        try:
+            with contextlib.ExitStack() as start:
+                hos.start_admission(start)
+                if hos.preempt_requested("gpu"):
+                    raise Unavailable("accelerator reserved for an experiment")
+                # Keep the existing lane lease and shared registrations. Verify that
+                # systemd and Podman have both finished cleanup before starting.
+                hos.assert_off("gpu")
+                self._start_model(None)
+        except Unavailable:
+            raise
+        except Exception as exc:
+            raise Unavailable(f"GPU model recovery deferred: {exc}", retry=60) from exc
 
     def _acquire(self, profile):
         hos = self.hos
         if hos.preempt_requested(self.backend):
             raise Unavailable("accelerator reserved for an experiment")
         stack = contextlib.ExitStack()
-        started = False
         try:
             with contextlib.ExitStack() as admission:
                 hos.acquire(admission, ["admission"])
@@ -142,26 +162,32 @@ class Lane:
             gate = hos.start_admission(stack)
             hos.guard_exclusive_start(self.backend)
             hos.stop(self.backend)  # defensive: nothing else should be running on a lane we just leased
-            key = (profile or "gpu")
-            hos.check_memory(key, hos.host_env())
-            if self.backend == "npu":
-                hos.select_npu_model(hos.NPU_PROFILES[profile])
-            else:
-                hos.require_local_gpu_model()
-            started = True
-            hos.ctl("start", hos.unit(self.backend))
-            hos.ready(self.backend, hos.NPU_PROFILES[profile] if self.backend == "npu" else None)
+            self._start_model(profile)
             gate.close()
         except hos.Busy as exc:
             stack.close()
             raise Unavailable(f"accelerator reserved ({exc})") from exc
         except BaseException as exc:
-            if started:
-                with contextlib.suppress(Exception):
-                    hos.stop(self.backend)
             stack.close()
             raise Unavailable(f"model start failed: {exc}", retry=60) from exc
         self.stack, self.profile = stack, profile
+
+    def _start_model(self, profile):
+        hos = self.hos
+        hos.check_memory(profile or "gpu", hos.host_env())
+        if self.backend == "npu":
+            hos.select_npu_model(hos.NPU_PROFILES[profile])
+        else:
+            hos.require_local_gpu_model()
+        if hos.preempt_requested(self.backend):
+            raise Unavailable("accelerator reserved for an experiment")
+        try:
+            hos.ctl("start", hos.unit(self.backend))
+            hos.ready(self.backend, hos.NPU_PROFILES[profile] if self.backend == "npu" else None)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                hos.stop(self.backend)
+            raise
 
     def _release(self):
         # Serialize normal idle/profile-switch unload against shared registration.

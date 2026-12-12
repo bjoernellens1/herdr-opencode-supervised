@@ -428,6 +428,28 @@ Missing total usage, invalid duration, duplicate usage and failed or incomplete
 streams yield no row. Record those runs in the coverage report. The importer runs
 offline, and the separate reviewer receipt records task acceptance.
 
+### First authenticated matched pair
+
+The initial cold campaign froze 20 source tasks and counterbalanced the two
+arms. Pinned Memex and Claude-Mem each recovered all six literal public
+source excerpts during offline preparation. For the live navigation canary,
+the baseline could read six synthetic history excerpts and the memory arm
+could read one preselected topical excerpt. Both used the same frozen
+repository, user prompt, permissions, and Codex 0.177.3 client configured
+for `gpt-6.2-sol` at high effort. The two fresh native receipts matched the
+frozen order. The independent source checker accepted both answers and
+verified both citations in each answer.
+
+| Arm | Total input | Cache read | Uncached input | Output | Wall time | Evidence |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 64,736 | 47,872 | 16,864 | 387 | 27.005 s | 2/2 |
+| Memory | 63,619 | 52,992 | 10,627 | 314 | 20.890 s | 2/2 |
+
+Both native receipts reported zero cache-write tokens. The strict collector
+imported two observations and left 38 slots unfilled. These are one cold
+pair with preselected evidence. The matched campaign, live retrieval, warm
+continuation and manual handover measurements remain open.
+
 ### Import a resumed Codex turn
 
 Capture the local app-server JSONL stream and the complete canonical rollout for

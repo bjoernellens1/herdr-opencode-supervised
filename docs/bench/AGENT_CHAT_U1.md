@@ -50,6 +50,24 @@ for Send. Replay uses the original ledger receipt. An uncertain delivery
 requires reconciliation. The app can call an adapter under that boundary
 while the parent retains the broker pipe.
 
-The fixture uses an explicit synthetic worker address and a loopback provider.
-U1 remains open until the approved parent, real Herdr terminal and Agent Chat
-window are tested together.
+The broker fixture uses an explicit synthetic worker address and a loopback
+provider. The separate parent fixture binds that broker to a real private
+Herdr core and live terminal, and reserves Send and Stop through the real
+supervisor ledger.
+
+```bash
+python3 -B tests/fixtures/private_managed_acp_parent.py \
+  --opencode /absolute/path/to/opencode --hc /absolute/path/to/hc
+```
+
+The parent fixture verifies that a stale owner, altered text and replayed
+actions reach no broker delivery. The approved Stop resolves after the exact
+native reply and retirement. A deliberately lost Stop receipt leaves the
+action uncertain and fences retry and owner transfer. Both turns use the
+same native OpenCode session and verified terminal address. The terminal is a
+passive anchor in this fixture.
+
+The pinned Agent Chat preview rendered in a separate Xvfb window with an
+isolated app home and software rendering. A real mouse click dismissed the
+welcome modal. U1 still requires the live panel to drive the approved parent
+on the same managed terminal and qualified HOS provider route.

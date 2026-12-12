@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import socket
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from threading import Thread
 from types import SimpleNamespace
@@ -174,16 +176,68 @@ class RemoteResourceSnapshot(unittest.TestCase):
             return {"result": native_sample(row["params"]["argv"][-1], linux=True)}
 
         with self.private_rpc(respond) as requests:
-            actual = hos.remote_resource_snapshot("peer", CORE)
+            actual = hos.remote_resource_snapshot("peer", CORE, include_route=True)
         self.assertEqual([row["method"] for row in requests], ["machine.list", "machine.exec", "machine.list"])
         self.assertEqual(actual["resources"], {"observed_unix_ms": 1234, "total_memory_bytes": 24 << 30,
                                                "available_memory_bytes": 20 << 30})
+        self.assertEqual(actual["route"], ("private-custom-command", True, "private-linux"))
 
     def test_read_only_overview_still_uses_only_terminal_list(self):
         with self.private_rpc(lambda *_: {"result": {"machines": [registered_peer()], "terminals": []}}) as requests:
             peer, = hos.remote_overview()["peers"]
         self.assertIsNone(peer["resources"])
         self.assertEqual([row["method"] for row in requests], ["terminal.list"])
+
+    def test_human_status_only_uses_memory_for_the_same_unique_connected_route(self):
+        memory = {"peer": "peer", "core": CORE, "route": ("private-custom-command", True, "private-mac"),
+                  "resources": {"observed_unix_ms": 1234, "total_memory_bytes": 24 << 30, "available_memory_bytes": 20 << 30}}
+        cases = (([registered_peer()], True, True),
+                 ([registered_peer(state="unreachable")], False, False),
+                 ([registered_peer(id="b" * 32)], False, True),
+                 ([registered_peer(target="changed")], False, True),
+                 ([registered_peer(via=False)], False, True),
+                 ([registered_peer(session="other")], False, True),
+                 ([registered_peer(), registered_peer(name="other")], False, True),
+                 ([registered_peer(), registered_peer(id="b" * 32)], False, False))
+        for rows, observed, worker_visible in cases:
+            snapshot = {"machines": rows, "terminals": [terminal("peer/t1")]}
+            with self.subTest(rows=rows), patch.object(hos, "herdr_status_snapshot", return_value=snapshot), \
+                    patch.object(hos, "remote_managed_actions"):
+                lines = "\n".join(hos.remote_status_lines(remote_memory=memory))
+            self.assertIn(f"remote: peer ({CORE})", lines)
+            self.assertEqual("host memory 20.0 of 24.0 GiB available" in lines, observed)
+            self.assertEqual("host memory unavailable" in lines, not observed)
+            self.assertEqual("remote: peer/t1 worker (live, idle)" in lines, worker_visible)
+
+    def test_human_status_opt_in_uses_the_pinned_sampler(self):
+        report = {"peer": "peer", "core": CORE, "resources": None}
+        with patch.object(hos.sys, "argv", ["hos", "status", "--remote-memory", "peer", CORE]), \
+                patch.object(hos.os, "umask"), patch.object(hos.signal, "signal"), \
+                patch.object(hos, "remote_resource_snapshot", return_value=report) as sample, patch.object(hos, "doctor") as overview:
+            self.assertEqual(hos.main(), 0)
+        sample.assert_called_once_with("peer", CORE, include_route=True)
+        overview.assert_called_once_with(remote_memory=report)
+
+    def test_dashboard_only_passes_an_explicit_pin_to_status(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            calls = path / "calls.jsonl"
+            command = path / "hos"
+            command.write_text(f"#!{sys.executable}\n"
+                               "import json, sys\n"
+                               f"with open({str(calls)!r}, 'a') as log:\n"
+                               "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                               "print('remote: fixture')\n")
+            command.chmod(0o700)
+            for name in ("hc", "id"):
+                (path / name).symlink_to("/usr/bin/true")
+            explicit = ["--remote-memory", "peer", CORE]
+            for arguments in ([], [], explicit):
+                result = subprocess.run([SCRIPTS / "hos-dash", *arguments], env={"PATH": f"{root}:/usr/bin:/bin"},
+                                        capture_output=True, text=True, timeout=5, check=True)
+                self.assertIn("remote: fixture", result.stdout)
+            status_calls = [row for line in calls.read_text().splitlines() if (row := json.loads(line))[0] == "status"]
+        self.assertEqual(status_calls, [["status"], ["status"], ["status", *explicit]])
 
     def test_disconnected_replaced_or_ambiguous_registrations_do_not_dispatch(self):
         cases = ([registered_peer(state="unreachable")], [registered_peer(id="b" * 32)],

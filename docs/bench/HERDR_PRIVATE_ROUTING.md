@@ -416,6 +416,24 @@ samples from the pinned destination across a private transport cut and
 refused the disconnected and replacement cores. The transport fixture
 also rejected a stale nonce and a mismatched registered transport.
 
+For a human overview with one fresh sample from the approved peer, use
+
+```bash
+hos status --remote-memory peer "$approved_core_id"
+hos-dash --remote-memory peer "$approved_core_id"
+```
+
+Both commands show the memory sample alongside the inventory for that exact
+connected core. A failed sample shows host memory as unavailable and leaves
+the native worker inventory visible. Ordinary dashboard refreshes use
+inventory alone. Each explicitly pinned invocation runs one bounded request
+and displays host memory for that refresh.
+
+The private Linux fixture checked both displays before disconnect, during
+the cut, after reconnect, and when the registered peer returned a different
+core. It also checked that a wrong memory pin leaves the connected native
+worker visible.
+
 ### Preserve a partial edit through a transport cut
 
 ```bash

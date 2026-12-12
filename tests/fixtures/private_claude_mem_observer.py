@@ -37,6 +37,10 @@ BUILD_LOG = ROOT / "alpha" / "project" / "build.log"
 BETA_MARKER = "BETA-PRIVATE-FIXTURE-76"
 BETA_TITLE = "Independent beta fixture"
 BETA_LOG = ROOT / "beta" / "project" / "build.log"
+OPENCODE_PROMPT = "Read build.log and report the synthetic regression."
+OPENCODE_MODEL = "fixture-opencode"
+OPENCODE_READ = "fixture-opencode-read"
+OPENCODE_SUMMARY = "Completed the native OpenCode fixture read."
 
 
 def require(condition, message):
@@ -85,11 +89,17 @@ class ScriptedProvider(BaseHTTPRequestHandler):
         title, marker, path = ((BETA_TITLE, BETA_MARKER, BETA_LOG) if BETA_MARKER.encode() in payload
                                else (TITLE, MARKER, BUILD_LOG))
         self.server.requests.append((body.get("model"), marker.encode() in payload, "Authorization" in self.headers))
-        text = (f"<observation><type>discovery</type><title>{title}</title>"
-                f"<subtitle>Exact evidence from build.log</subtitle><facts><fact>{marker}</fact></facts>"
-                f"<narrative>The synthetic build log records {marker}.</narrative>"
-                f"<concepts><concept>problem-solution</concept></concepts>"
-                f"<files_read><file>{path}</file></files_read><files_modified></files_modified></observation>")
+        summary = hasattr(self.server, "opencode_kinds") and b"ONLY accepted root tag is <summary>" in payload
+        if hasattr(self.server, "opencode_kinds"):
+            self.server.opencode_kinds.append("summary" if summary else "observation")
+        if summary:
+            text = f"<summary><completed>{OPENCODE_SUMMARY}</completed></summary>"
+        else:
+            text = (f"<observation><type>discovery</type><title>{title}</title>"
+                    f"<subtitle>Exact evidence from build.log</subtitle><facts><fact>{marker}</fact></facts>"
+                    f"<narrative>The synthetic build log records {marker}.</narrative>"
+                    f"<concepts><concept>problem-solution</concept></concepts>"
+                    f"<files_read><file>{path}</file></files_read><files_modified></files_modified></observation>")
         if body.get("stream") is True:
             parts = [{"id": "fixture", "object": "chat.completion.chunk", "created": 0, "model": MODEL,
                       "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
@@ -104,6 +114,48 @@ class ScriptedProvider(BaseHTTPRequestHandler):
             content_type = "application/json"
         self.send_response(200)
         self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(output)))
+        self.end_headers()
+        self.wfile.write(output)
+
+
+class ScriptedOpenCode(BaseHTTPRequestHandler):
+    log_message = ScriptedProvider.log_message
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        if self.path != "/v1/chat/completions" or not 1 <= size <= 512 * 1024:
+            return self.send_error(400)
+        body = json.loads(self.rfile.read(size))
+        messages = body["messages"]
+        wire = json.dumps(messages)
+        index = len(self.server.requests)
+        self.server.requests.append(index)
+        try:
+            require(index in (0, 1) and body["model"] == OPENCODE_MODEL and body["stream"] is True
+                    and self.headers.get("Authorization") == "Bearer fixture-opencode-only"
+                    and OPENCODE_PROMPT in wire, "unexpected OpenCode fixture request")
+            if index == 0:
+                tools = {item["function"]["name"]: item["function"] for item in body["tools"]}
+                require(MARKER not in wire and set(tools) == {"read"}, "unexpected tool or pre-existing evidence")
+                key, = set(tools["read"]["parameters"]["properties"]).intersection({"path", "filePath", "file_path"})
+                delta = {"role": "assistant", "tool_calls": [{"index": 0, "id": OPENCODE_READ, "type": "function",
+                         "function": {"name": "read", "arguments": json.dumps({key: str(BUILD_LOG)})}}]}
+                finish = "tool_calls"
+            else:
+                result, = [item["content"] for item in messages
+                           if item.get("role") == "tool" and item.get("tool_call_id") == OPENCODE_READ]
+                require(MARKER in result, "native OpenCode did not read the fixture evidence")
+                delta, finish = {"role": "assistant", "content": "The fixture read completed."}, "stop"
+        except (RuntimeError, ValueError, KeyError) as error:
+            self.server.error = str(error)
+            return self.send_error(400)
+        frames = [{"id": "fixture-opencode", "object": "chat.completion.chunk", "created": 1,
+                   "model": OPENCODE_MODEL, "choices": [{"index": 0, "delta": part, "finish_reason": reason}]}
+                  for part, reason in ((delta, None), ({}, finish))]
+        output = ("".join("data: " + json.dumps(frame) + "\n\n" for frame in frames) + "data: [DONE]\n\n").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(output)))
         self.end_headers()
         self.wfile.write(output)
@@ -392,7 +444,90 @@ def pending_restart_probe(hos, admitted, provider, alpha, settings, env, version
             "committed_tool_uses": committed["committed"]}
 
 
-def probe(outside_netns, version, check_mcp_scope, check_pending_restart):
+def opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version):
+    require(invoke(["/runtime/opencode", "--version"]).strip() == "opencode v2.5.1",
+            "OpenCode hook fixture requires OpenCode V2.5.1")
+    data = ROOT / "claude-mem-opencode"
+    data.mkdir()
+    (data / "settings.json").write_text(json.dumps(settings))
+    env = dict(env, CLAUDE_MEM_DATA_DIR=str(data))
+    home = ROOT / "opencode-home"
+    home.mkdir(mode=0o700)
+    env["HOME"] = str(home)
+    # The reviewed V2 plugin is discovered only in this private config.
+    for suffix in ("CONFIG", "CACHE", "DATA", "STATE"):
+        path = home / suffix.lower()
+        path.mkdir(mode=0o700)
+        env[f"XDG_{suffix}_HOME"] = str(path)
+    plugins = home / "config/opencode/plugins"
+    plugins.mkdir(parents=True)
+    shutil.copyfile("/fixture/opencode-plugin.js", plugins / "claude-mem.js")
+    for feature in ("AUTOUPDATE", "MODELS_FETCH", "FREE_MODELS", "PROJECT_CONFIG", "CLAUDE_CODE"):
+        env["OPENCODE_DISABLE_" + feature] = "1"
+    invoke([sys.executable, "-B", str(SCRIPTS / "hos-context"), "observer", "resume"])
+    request_start, admission_start = len(provider.requests), len(admitted)
+    metric_start = len(observer_metrics(hos))
+    provider.opencode_kinds = []
+    with native_worker(env, version), serve(ScriptedOpenCode) as turn:
+        turn.requests, turn.error = [], None
+        base = json.loads(Path("/fixture/opencode.json").read_text())
+        opencode_provider = base["providers"]["hos-gpu"]
+        opencode_provider["settings"] = {"baseURL": f"http://127.0.0.1:{turn.server_port}/v1",
+                                         "apiKey": "fixture-opencode-only"}
+        opencode_provider["models"]["worker"]["modelID"] = OPENCODE_MODEL
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
+            "model": "hos-gpu/worker", "small_model": "hos-gpu/worker", "default_agent": "memory-probe",
+            "agents": {"memory-probe": {"mode": "primary", "permissions": [
+                {"action": "*", "resource": "*", "effect": "deny"},
+                {"action": "read", "resource": "*", "effect": "allow"},
+            ]}}, "compaction": {"auto": False, "background": False}, "policies": base["policies"],
+            "providers": {"hos-gpu": opencode_provider},
+        })
+        result = subprocess.run(["/runtime/opencode", "run", "--standalone", "--archived", "--format", "json",
+                                 "--title", "HOS observer fixture", OPENCODE_PROMPT], cwd=alpha, env=env,
+                                capture_output=True, text=True, timeout=16)
+        require(result.returncode == 0 and turn.error is None and turn.requests == [0, 1],
+                f"native OpenCode Read turn failed: {turn.error or result.stderr[-750:]!r}")
+        events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        sessions = {row["sessionID"] for row in events if row.get("sessionID")}
+        require(len(sessions) == 1, "OpenCode did not report one native session ID")
+        session, = sessions
+        rows = wait_for(lambda: observations(data), "OpenCode V2 observer did not commit a native observation")
+        require(len(rows) == 1, "OpenCode V2 observer created multiple observations")
+        record_id, title, project, facts, files = rows[0]
+        require((title, project) == (TITLE, "fixture/alpha") and MARKER in facts and str(BUILD_LOG) in files,
+                "OpenCode observation does not preserve the exact project, marker and source")
+        record = json.dumps(worker_json(f"/api/observation/{record_id}"))
+        require(MARKER in record and str(BUILD_LOG) in record, "native worker lookup lost OpenCode evidence")
+
+        def summarize():
+            with closing(sqlite3.connect(f"{(data / 'claude-mem.db').as_uri()}?mode=ro", uri=True)) as db:
+                return db.execute("""
+                    SELECT s.content_session_id, s.platform_source, s.project, summary.completed
+                    FROM session_summaries summary JOIN sdk_sessions s ON summary.memory_session_id = s.memory_session_id
+                """).fetchall()
+
+        summary = wait_for(summarize, "OpenCode V2 observer did not commit the session summary")
+        require(summary == [(session, "opencode", "fixture/alpha", OPENCODE_SUMMARY)],
+                "OpenCode summary does not match the same native session")
+        with closing(sqlite3.connect(f"{(data / 'claude-mem.db').as_uri()}?mode=ro", uri=True)) as db:
+            source = db.execute("""
+                SELECT s.content_session_id, s.platform_source, s.project
+                FROM observations o JOIN sdk_sessions s ON o.memory_session_id = s.memory_session_id
+                WHERE o.id = ?
+            """, (record_id,)).fetchall()
+        require(source == [(session, "opencode", "fixture/alpha")],
+                "OpenCode observation does not match the native session and source")
+        require(observations(data) == rows and provider.opencode_kinds == ["observation", "summary"]
+                and provider.requests[request_start:] == [(MODEL, True, False)] * 2
+                and admitted[admission_start:] == [MODEL, MODEL]
+                and [row["status"] for row in observer_metrics(hos)[metric_start:]] == [200, 200],
+                "unexpected or credential-bearing observer upstream request")
+    return {"version": "2.5.1", "project": "fixture/alpha", "native_session": session, "read_observations": 1,
+            "session_summaries": 1, "scripted_turn_requests": len(turn.requests), "scripted_observer_requests": 2}
+
+
+def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_opencode_hook):
     require(outside_netns != os.readlink("/proc/self/ns/net")
             and {name for _, name in socket.if_nameindex()} == {"lo"}
             and Path.home() == ROOT / "home"
@@ -488,6 +623,8 @@ def probe(outside_netns, version, check_mcp_scope, check_pending_restart):
             require(hos.lease_status("agent-npu") == "free", "observer leaked the private agent-slot lease")
             if check_pending_restart:
                 scope["pending_restart"] = pending_restart_probe(hos, admitted, provider, alpha, settings, env, version)
+            if check_opencode_hook:
+                scope["opencode_hook"] = opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version)
     print(json.dumps({"version": version, "runtime": runtime, "native_o1": True, "same_name_context_isolation": True,
                       "foreground_slot_deferral_and_recovery": True,
                       "gateway_pause_survived_worker_restart": True, "scripted_provider_requests": len(provider.requests),
@@ -520,17 +657,22 @@ def main():
     parser.add_argument("--archive", type=Path, help="reviewed public claude-mem-17.3.5.tgz")
     parser.add_argument("--bun", type=Path, help="absolute local Bun binary path")
     parser.add_argument("--node", type=Path, help="absolute local Node binary path")
+    parser.add_argument("--opencode", type=Path, help="absolute path to the native OpenCode V2.5.1 executable")
     parser.add_argument("--check-mcp-scope", action="store_true", help="compare explicit native MCP queries in both stores")
     parser.add_argument("--check-pending-restart", action="store_true",
                         help="verify the native stop/start outcome and explicit recovery after the five-minute gap threshold")
+    parser.add_argument("--check-opencode-hook", action="store_true",
+                        help="verify native OpenCode V2 Read observation intake")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--version", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
-        probe(args.outside_netns, args.version, args.check_mcp_scope, args.check_pending_restart)
+        probe(args.outside_netns, args.version, args.check_mcp_scope, args.check_pending_restart, args.check_opencode_hook)
         return 0
     if args.archive is None or any(path is None or not path.is_absolute() for path in (args.bun, args.node)):
         parser.error("provide the archive and absolute paths to Bun and Node")
+    if args.check_opencode_hook and (args.opencode is None or not args.opencode.is_absolute()):
+        parser.error("--check-opencode-hook requires the absolute native --opencode binary")
     bwrap = shutil.which("bwrap")
     if not bwrap:
         parser.error("Bubblewrap is required")
@@ -554,13 +696,20 @@ def main():
                 "--setenv", "BUN_INSTALL_CACHE_DIR", "/scratch/bun-cache", "--chdir", str(ROOT)]
         for script in ("hos", "hos-gateway", "hos-context"):
             argv.extend(("--ro-bind", str(repository / "scripts" / script), str(SCRIPTS / script)))
+        if args.check_opencode_hook:
+            argv.extend(("--ro-bind", str(args.opencode.resolve(strict=True)), "/runtime/opencode",
+                         "--ro-bind", str(bundle.parent / "dist/opencode-plugin/index.js"), "/fixture/opencode-plugin.js",
+                         "--ro-bind", str(repository / "config/opencode.json"), "/fixture/opencode.json"))
         argv.extend(("--", "/usr/bin/python3", "-B", "/fixture/observer.py", "--outside-netns",
                      os.readlink("/proc/self/ns/net"), "--version", lock["version"]))
         if args.check_mcp_scope:
             argv.append("--check-mcp-scope")
         if args.check_pending_restart:
             argv.append("--check-pending-restart")
-        return subprocess.run(argv, timeout=370 if args.check_pending_restart else 50).returncode
+        if args.check_opencode_hook:
+            argv.append("--check-opencode-hook")
+        return subprocess.run(argv, timeout=(370 if args.check_pending_restart else 50)
+                              + (20 if args.check_opencode_hook else 0)).returncode
 
 
 if __name__ == "__main__":

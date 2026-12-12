@@ -190,6 +190,79 @@ class ActionLedger(SupBase):
         return ("report", "--worker", worker, "--text", body, "--id", report,
                 "--spawn", action, "--reference", reference, *self.authority(), "--native-provenance")
 
+    def pi_recovery_fixture(self, *, committed_interrupted=False, newer=False):
+        core = "a" * 32
+        target = f"worktree:{core}:" + "b" * 64
+        native = {"session": "01a2658c-8169-7c8e-81fb-091e976b12cf", "job": "c" * 32,
+                  "evidence": [128, 24, 42, "d" * 64]}
+        successor = "claude:next"
+
+        def applied(action, terminal, holder=None, generation=1):
+            reference = f"{core}:{terminal}"
+            options = {"holder": holder, "generation": generation, "kind": "spawn", "target": target}
+            self.approve(action, **options)
+            self.assertTrue(self.reserve(action, **options)["granted"])
+            self.call("action-resolve", action, *self.authority(holder, generation),
+                      "--outcome", "applied", "--reference", reference)
+            return reference
+
+        def report(action, reference, evidence):
+            key = json.dumps(["hos-scoped-pi", self.project, action], separators=(",", ":")).encode()
+            report_id = hashlib.sha256(key).hexdigest()[:32]
+            self.call("report", "--id", report_id, "--worker", "pi-worker", "--text", f"Report for {action}",
+                      "--spawn", action, "--reference", reference, *self.authority(),
+                      "--pi-custody", json.dumps(dict(native, evidence=evidence)))
+
+        seed = applied("committed", "t1")
+        report("committed", seed, native["evidence"])
+        interrupted = applied("interrupted", "t2")
+        if committed_interrupted:
+            report("interrupted", interrupted, [192, 24, 42, "e" * 64])
+        if newer:
+            report("newer", applied("newer", "t3"), [192, 24, 42, "e" * 64])
+        self.assertEqual(self.call("transfer", "--to", successor)["generation"], 2)
+        worker = applied("successor", "t4", successor, 2)
+        return {
+            "action": "successor", "holder": successor, "generation": "2",
+            "worker-reference": worker, "prior-action": "interrupted", "reference": interrupted,
+            "prior-payload-sha256": self.digest, "source-action": "committed", "job": native["job"],
+            "session": native["session"], "evidence": json.dumps(native["evidence"]),
+        }, target, native
+
+    def call_pi_recovery(self, options, *, expect=0):
+        arguments = tuple(arg for key, value in options.items() for arg in ("--" + key, value))
+        return self.call("pi-continuation-recovery", *arguments, expect=expect)
+
+    def test_pi_recovery_grants_only_exact_retired_and_current_actions_read_only(self):
+        options, target, native = self.pi_recovery_fixture()
+        database = self.state / "supervisor.db"
+        before = database.read_bytes()
+        result = self.call_pi_recovery(options)
+        self.assertEqual(result, {"recoverable": True, "project": self.project, "action_id": "successor",
+                                  "prior_action_id": "interrupted", "source_action_id": "committed",
+                                  "generation": 2, "prior_generation": 1, "target": target,
+                                  "reference": options["reference"], "worker_reference": options["worker-reference"],
+                                  "payload_sha256": self.digest, **native})
+        self.assertEqual(self.call_pi_recovery(options), result)
+        for field, value, code in (
+                ("generation", "1", 3), ("worker-reference", "a" * 32 + ":t8", 4),
+                ("reference", "a" * 32 + ":t9", 4), ("prior-payload-sha256", "e" * 64, 4),
+                ("source-action", "interrupted", 2), ("job", "e" * 32, 4),
+                ("evidence", '[128,24,42,"' + "e" * 64 + '"]', 4)):
+            with self.subTest(field=field):
+                self.call_pi_recovery({**options, field: value}, expect=code)
+        self.assertEqual(database.read_bytes(), before)
+
+    def test_pi_recovery_refuses_crashed_action_with_committed_report(self):
+        options, _, _ = self.pi_recovery_fixture(committed_interrupted=True)
+        self.call_pi_recovery(options, expect=4)
+        self.assertEqual(len(self.call("inbox")), 2)
+
+    def test_pi_recovery_refuses_superseded_source_even_if_crashed_action_has_no_report(self):
+        options, _, _ = self.pi_recovery_fixture(newer=True)
+        self.call_pi_recovery(options, expect=4)
+        self.assertEqual(len(self.call("inbox")), 2)
+
     def test_native_report_readback_replay_and_generation_fence(self):
         action, report, reference = "request-1", "native-report", "a" * 32 + ":t1"
         body = "Fixture native NPU report"

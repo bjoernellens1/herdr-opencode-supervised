@@ -195,7 +195,9 @@ files: [scripts/hos, scripts/hos-mcp, scripts/hos-acp, scripts/hos-mirror, herdr
 - [~] Complete representative NPU light/balanced/fast/quality tasks, cache and continuation checks {#native-npu}
   by: cloud-vision
   tech: All four FastFlowLM models, the Inkling base dependency and matching OpenCode entries passed read-only preflight. Four private two-turn fixtures are staged. Ten CPU tests cover identity, admission, scoring and exact restoration of the runtime model selector. The staged runner checks visible holders of the physical NPU node before trial setup and again before startup. The read-only host check reported three visible holders. The reserved native run remains open.
-- [ ] Validate GPU+NPU concurrent operation, memory admission and exclusive reservation {#native-hybrid}
+- [~] Validate GPU+NPU concurrent operation, memory admission and exclusive reservation {#native-hybrid}
+  by: codex
+  tech: The existing worker-overlap command requires positive solo and concurrent throughput for both lanes in every round, a positive intersection of successful request intervals, and verified shutdown of both managed services. The synchronized CPU fixture proves both accelerator leases and both experiment reservations were held during overlap and released afterward. Physical qualification still requires device telemetry and a dedicated window without outside NPU device holders.
 - [~] Demonstrate Claude, Codex and local supervisors delegating native GPU/NPU workers {#native-delegation}
   by: cloud-sharing
   tech: The shared GPU worker path verifies the approved native action, terminal, checkout and Q8 lane before joining the HOS registry. CPU fixtures preserve the supervisor slot and assign durable reports to the same project. Live deployment and both accelerator paths still require qualification.

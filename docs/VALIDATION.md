@@ -631,3 +631,20 @@ FastFlowLM request. Native OpenCode executed the model's approved tool call
 and returned the durable report receipt for the applied spawn. The NPU
 selector, service, and leases all verified after teardown. The supervisor
 was a private stand-in. [Native NPU delegation evidence](bench/NATIVE_NPU_DELEGATION.md#one-request-physical-trial)
+
+### Installed revision-only handover and remote memory display, 2026-12-12
+
+The workstation runs `bbba4b90bb1f2f22a4bbea0fdfbfd41152004ac8`. Main CI
+passed and all 33 installed runtime scripts matched the revision. The sealed
+70-entry rollback verified with inventory SHA-256
+`5aeb8f0f505d2e7fa94df75036b309f2c998726ef854ccbbc74694e700fc3214`.
+Both host configuration files verified and eligible standalone Q4/MTP jobs
+still select Pi. The gateway reloaded while idle, and both accelerator lanes
+reported zero active requests and free leases afterward.
+
+Private native replays using the verified installed scripts passed Claude
+session resumption and checkpoint readback with a scripted provider, and
+Linux remote-memory display across disconnect, reconnect and replacement.
+The resource replay issued zero model requests and preserved worker
+inventory when the requested memory sample was unavailable.
+[Remote evidence](bench/HERDR_PRIVATE_ROUTING.md)

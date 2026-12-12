@@ -102,6 +102,22 @@ The proactive fixture checks explicit local bootstrap, generation-2 adoption of
 the sealed checkpoint, report continuity and local-only refusal. The separate
 running-worker fixture checks a scripted native worker across a quota-triggered
 handback. The cloud fixture checks native session binding and metadata publication
-against private scripted providers. Together they rehearse the component mechanics for this pilot. The
-composed proactive handback on S3 and the matched model, account and usage
-measurements still need live benchmark evidence.
+against private scripted providers. Together they rehearse the component mechanics for this pilot.
+
+Use the prepared S3 case to rehearse the complete proactive transfer in one
+private run.
+
+```bash
+python3 -B tests/fixtures/private_hos_proactive.py \
+  --hc "$(command -v hc)" --opencode /absolute/path/to/real/opencode \
+  --s3-case "$pilot/S3"
+```
+
+The fixture checks the original prompt and case digests, stages one real dirty
+`src/planner.py` edit in a disposable linked checkout, and seals the case inputs,
+partial patch, interrupted assignment identity and pending report. A private HOS
+reservation models the waiting experiment through the approved claim. Generation 2
+reads the same verified checkpoint and acknowledges the exact report. The old
+retry approval remains fenced and the dirty diff stays byte-identical. The run
+makes zero model requests and uses a private cloud adapter. The live four-arm
+comparison, provider usage, and model-quality scoring remain open.

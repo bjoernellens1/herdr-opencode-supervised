@@ -81,6 +81,31 @@ This qualification measures a bounded warm session and reports elapsed time and
 observed memory. Measure projector overhead and sustained concurrency at 256K.
 Vision stays opt-in until the deployment checks are satisfied.
 
+### Paired projector overhead at 256K
+
+The one-slot Q8/MTP benchmark runs three separately owned managed invocations
+with the BF16 projector off, on, then off. Both arms use the same pinned Gufo
+and Q8 weights with retained RAM and SSD checkpoints disabled. Each load
+warms up once. Four identical text controls are paired by seed and checked
+for matching token counts, zero prompt reuse, and exact replies. The
+vision-enabled load finishes with the existing dashboard-and-plot case.
+
+```bash
+hos experiment --exclusive -- python3 -B docs/bench/gufo-projector-overhead.py \
+  --output /absolute/private/new-projector-run
+```
+
+The receipt shows pre-launch, ready and minimum available host memory, plus
+wall time, Gufo time to first token, and native prefill and decode times.
+Gufo TTFT comes from a single-request metric delta on the same invocation.
+The host memory delta includes other on-host activity and is not an allocation
+measurement. The mixed-image case bounds the observation to those two fixture
+images. Its result does not change the configured 4 GiB admission allowance.
+The runner verifies cleanup of its managed invocations and the original
+host configuration and NPU holders. Verify lease release outside the command.
+
+### Observed sustained-session results
+
 On 2026-12-11, both native 256K one-slot arms scored 14/14 facts over all six
 turns. MTP took 28.11 s and reached 60.13 GiB minimum available RAM. DFlash2
 took 25.24 s and reached 57.95 GiB. Each arm ran once with a 16 GiB floor.

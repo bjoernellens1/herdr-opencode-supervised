@@ -185,6 +185,29 @@ class RemoteResourceSnapshot(unittest.TestCase):
         self.assertIsNone(peer["resources"])
         self.assertEqual([row["method"] for row in requests], ["terminal.list"])
 
+    def test_human_status_only_uses_memory_for_the_same_connected_core(self):
+        memory = {"peer": "peer", "core": CORE, "resources": {
+            "observed_unix_ms": 1234, "total_memory_bytes": 24 << 30, "available_memory_bytes": 20 << 30,
+        }}
+        for machine_row, observed in ((registered_peer(), True),
+                                      (registered_peer(state="unreachable"), False),
+                                      (registered_peer(id="b" * 32), False)):
+            snapshot = {"machines": [machine_row], "terminals": []}
+            with self.subTest(machine_row=machine_row), patch.object(hos, "herdr_status_snapshot", return_value=snapshot):
+                lines = "\n".join(hos.remote_status_lines(remote_memory=memory))
+            self.assertIn(f"remote: peer ({CORE})", lines)
+            self.assertEqual("host memory 20.0 of 24.0 GiB available" in lines, observed)
+            self.assertEqual("host memory unavailable" in lines, not observed)
+
+    def test_human_status_opt_in_uses_the_pinned_sampler(self):
+        report = {"peer": "peer", "core": CORE, "resources": None}
+        with patch.object(hos.sys, "argv", ["hos", "status", "--remote-memory", "peer", CORE]), \
+                patch.object(hos.os, "umask"), patch.object(hos.signal, "signal"), \
+                patch.object(hos, "remote_resource_snapshot", return_value=report) as sample, patch.object(hos, "doctor") as overview:
+            self.assertEqual(hos.main(), 0)
+        sample.assert_called_once_with("peer", CORE)
+        overview.assert_called_once_with(remote_memory=report)
+
     def test_disconnected_replaced_or_ambiguous_registrations_do_not_dispatch(self):
         cases = ([registered_peer(state="unreachable")], [registered_peer(id="b" * 32)],
                  [registered_peer(), registered_peer(name="other")], [registered_peer(via="true")])

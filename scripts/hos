@@ -3889,6 +3889,18 @@ def remote_resource_snapshot(alias, core):
     return report
 
 
+def remote_memory_text(values):
+    if values is None:
+        return "host memory unavailable"
+    total = values["total_memory_bytes"] / (1 << 30)
+    if "available_memory_bytes" in values:
+        available = values["available_memory_bytes"] / (1 << 30)
+        usage = f"{available:.1f} of {total:.1f} GiB available"
+    else:
+        usage = f"{total:.1f} GiB total, {values['system_memory_free_percent']}% system-wide free"
+    return f"host memory {usage}"
+
+
 def remote_managed_actions(candidates):
     """Match native labels and checkout to source-owned applied spawn receipts only."""
     if not candidates:
@@ -3957,22 +3969,32 @@ def remote_overview():
     return result
 
 
-def remote_status_lines():
+def remote_status_lines(*, remote_memory=None):
     overview = remote_overview()
+    fallback = []
+    if remote_memory is not None:
+        alias, core = remote_memory["peer"], remote_memory["core"]
+        fallback = [f"remote: {alias} ({core}), host memory unavailable"]
     if overview["peer_inventory"] == "unavailable":
-        return ["remote: Herdr peer inventory unavailable"]
+        return ["remote: Herdr peer inventory unavailable", *fallback]
     if not overview["peers"]:
-        return ["remote: no configured Herdr peers"]
+        return ["remote: no configured Herdr peers", *fallback]
     lines = []
     for peer in overview["peers"]:
+        name, resources = peer["name"], "resources unavailable"
+        if remote_memory is not None and (name, peer["core"]) == (alias, core):
+            name = f"{name} ({core})"
+            samples = remote_memory["resources"] if peer["connection"] == "connected" else None
+            resources = remote_memory_text(samples)
+            fallback = []
         suffix = ", live worker list limited" if peer["workers_truncated"] else ""
-        lines.append(f"remote: {peer['name']} {peer['connection']}, worker inventory {peer['worker_inventory']}{suffix}, resources unavailable")
+        lines.append(f"remote: {name} {peer['connection']}, worker inventory {peer['worker_inventory']}{suffix}, {resources}")
         for worker in peer["workers"]:
             status = f"live, {worker['activity']}" if worker["activity"] else "live, activity unavailable"
             name = f" {worker['name']}" if worker["name"] else ""
             managed = f", HOS project {worker['managed']['project']}" if worker["managed"] else ""
             lines.append(f"remote: {worker['address']}{name} ({status}{managed})")
-    return lines
+    return lines + fallback
 
 
 def agents(args):
@@ -4895,7 +4917,7 @@ def validate_worker_overlap(args):
 def validate(args):
     return validate_overlap(args) if args.what == "overlap" else validate_worker_overlap(args)
 
-def status_lines():
+def status_lines(*, remote_memory=None):
     """Concurrency policy and what is running per accelerator right now."""
     live = []
     for path in sorted(ASSIGNMENTS.glob("*.json")):
@@ -4921,7 +4943,7 @@ def status_lines():
     if auto:
         lines.append("auto-routed assignments: " + ", ".join(auto))
     lines.append(f"memory admission: floor {mem_floor_gib(host_env()):.0f} GiB, MemAvailable {mem_available_gib():.1f} GiB")
-    return lines + remote_status_lines() + offload_hint()
+    return lines + remote_status_lines(remote_memory=remote_memory) + offload_hint()
 
 def local_model_active():
     """A managed model server (worker or assignment) is up; an experiment alone does not count."""
@@ -4936,13 +4958,13 @@ def offload_hint():
                 "accelerator experiments stay on this machine, under hos experiment"]
     return ["job-offload commands (HOS_JOB_OFFLOAD_COMMANDS): " + (", ".join(runners) or "none configured")]
 
-def doctor():
+def doctor(*, remote_memory=None):
     for name in ("podman","systemctl","git","opencode","opencode2","herdr","claude","codex","flm","xrt-smi","rocminfo"):
         print(f"{name}: {shutil.which(name) or 'not found'}")
     for p in ("/dev/kfd","/dev/dri","/dev/accel","/sys/class/kfd/kfd/topology/nodes"):
         print(f"{p}: {Path(p).exists()}")
     print("host config:", CONFIG / "host.env")
-    print("\n".join(status_lines()))
+    print("\n".join(status_lines(remote_memory=remote_memory)))
     for name in ("admission", "gpu", "npu"):
         print(name + " lease:", lease_status(name))
     for backend in PORTS:
@@ -4962,6 +4984,8 @@ def main():
     remote_status.add_argument("--remote-json", action="store_true", help="show the read-only Herdr peer and worker overview")
     remote_status.add_argument("--remote-resources", nargs=2, metavar=("PEER", "CORE_ID"),
                                help="sample Linux or macOS host memory once on this trusted, already-connected Herdr peer")
+    remote_status.add_argument("--remote-memory", nargs=2, metavar=("PEER", "CORE_ID"),
+                               help="include one host memory sample from the pinned Herdr peer in the human overview")
     w = subs.add_parser("worktree")
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
     gp = subs.add_parser("gpu-profile", help="Show GPU context, queue limit, steps, cache and memory admission")
@@ -5084,6 +5108,8 @@ def main():
             return 0 if report["resource_state"] == "observed" else 1
         if args.cmd == "status" and args.remote_json:
             print(json.dumps(remote_overview(), indent=2))
+        elif args.cmd == "status" and args.remote_memory:
+            doctor(remote_memory=remote_resource_snapshot(*args.remote_memory))
         elif args.cmd in {"doctor","status"}: doctor()
         elif args.cmd == "worktree": make_worktree(args.repo,args.task,args.ref)
         elif args.cmd == "gpu-profile": gpu_profile(args)

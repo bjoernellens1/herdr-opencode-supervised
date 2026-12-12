@@ -141,7 +141,8 @@ class Trial:
                     "HOS_HANDOVER_ARTIFACT_ROOT": str(self.repo), "HOS_SUPERVISOR_AUTO_FAILOVER": "1",
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
         self.version = self.command("/codex", "--version")
-        require(self.version == "codex-cli 0.177.1", "fixture requires installed Codex 0.177.1")
+        require(self.version in ("codex-cli 0.177.1", "codex-cli 0.177.3"),
+                "fixture requires installed Codex 0.177.1 or 0.177.3")
         plan = b"# Fixture\n\n- [~] Review the pending report {#review}\n"
         (self.repo / "PLAN.md").write_bytes(plan)
         self.git("init", "-q")
@@ -379,7 +380,7 @@ def main():
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap or not args.codex.is_absolute():
-        parser.error("Bubblewrap and an absolute installed Codex 0.177.1 path are required")
+        parser.error("Bubblewrap and an absolute installed Codex 0.177.1 or 0.177.3 path are required")
     with tempfile.TemporaryDirectory(prefix="hos-native-codex-resume-") as temp:
         passwd, hooks = Path(temp, "passwd"), Path(temp, "hooks.json")
         passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}::/scratch/fixture-home:/bin/sh\n")

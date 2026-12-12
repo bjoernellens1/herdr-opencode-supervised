@@ -23,7 +23,7 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 CLAUDE_VERSION = "2.1.345 (Claude Code)"
-CODEX_VERSION = "codex-cli 0.177.1"
+CODEX_VERSIONS = ("codex-cli 0.177.1", "codex-cli 0.177.3")
 RESUME_NAMES = ("hos_handover", "hos_inbox", "hos_ack")
 RESUME_TOOLS = ",".join("mcp__hos__" + name for name in RESUME_NAMES)
 
@@ -66,9 +66,9 @@ def verified_client(explicit, provider):
         raise ValueError(f"An absolute path to the qualified {provider} CLI is required")
     path = Path(path).resolve(strict=True)
     version = subprocess.run((path, "--version"), capture_output=True, text=True, timeout=5)
-    expected = CODEX_VERSION if provider == "codex" else CLAUDE_VERSION
-    if version.returncode or version.stdout.strip() != expected:
-        raise ValueError(f"This resume workflow requires {expected}")
+    expected = CODEX_VERSIONS if provider == "codex" else (CLAUDE_VERSION,)
+    if version.returncode or version.stdout.strip() not in expected:
+        raise ValueError(f"This resume workflow requires {' or '.join(expected)}")
     return path
 
 

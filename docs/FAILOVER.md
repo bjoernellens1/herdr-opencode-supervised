@@ -492,7 +492,7 @@ python3 -B tests/fixtures/private_codex_attested_resume.py \
   --codex /absolute/path/to/codex
 ```
 
-The private native fixture runs Codex 0.177.1 with a trusted fixture hook and a
+The private native fixture runs Codex 0.177.1 or 0.177.3 with a trusted fixture hook and a
 scripted provider. A different existing thread reaches the provider and all
 three HOS tools refuse it. The approved thread keeps its original rollout,
 receives a nonce-bound attestation, verifies the checkpoint and pending report,

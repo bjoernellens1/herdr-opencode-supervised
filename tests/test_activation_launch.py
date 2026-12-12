@@ -1,5 +1,6 @@
 """CPU-only launch fixtures with the actual SQLite activation controller."""
 import contextlib
+import errno
 import fcntl
 import hashlib
 import importlib.machinery
@@ -532,6 +533,49 @@ class NativeActivation(SupBase):
         self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
         self.assertFalse(launcher.scope_exit_path(path).exists())
         self.assertEqual(self.call("owner")["generation"], 2)
+
+    def test_scoped_kill_unlink_receipt_allows_replay_after_unload(self):
+        attempt, path, events, kill = self.finished_private_scope()
+        reconcile = ("reconcile", "--attempt", attempt["id"])
+        receipt = launcher.scope_exit_path(path)
+        reached_unload = False
+        native_write, native_empty = os.write, launcher.scope_empty
+        native_properties, native_finalize = launcher.scope_properties, launcher.finalize
+
+        def finish(fd, payload):
+            nonlocal reached_unload
+            self.assertEqual(os.fstat(fd).st_ino, kill.stat().st_ino)
+            result = native_write(fd, payload)
+            for entry in events.parent.iterdir():
+                entry.unlink()
+            events.parent.rmdir()
+            reached_unload = True
+            return result
+
+        def empty(fd):
+            if reached_unload:
+                raise OSError(errno.ENODEV, "fixture kernfs revoked the events file")
+            return native_empty(fd)
+
+        def properties(unit):
+            if reached_unload:
+                return {"LoadState": "not-found", "ActiveState": "inactive"}
+            return native_properties(unit)
+
+        def interrupt_finalization(current, outcome, address=None):
+            if outcome == "absent":
+                self.assertEqual(launcher.scoped_json(receipt)["observation"], launcher.SCOPE_EXIT_REMOVED)
+                raise RuntimeError("fixture interrupted before controller finalization")
+            return native_finalize(current, outcome, address)
+
+        with patch.object(launcher.os, "write", side_effect=finish) as stop, \
+                patch.object(launcher, "scope_empty", side_effect=empty), \
+                patch.object(launcher, "scope_properties", side_effect=properties):
+            with patch.object(launcher, "finalize", side_effect=interrupt_finalization):
+                self.assertEqual(self.command(*reconcile, "--cancel-scope")["state"], "needs_reconciliation")
+            self.assertEqual(self.command(*reconcile)["state"], "rolled_back")
+            stop.assert_called_once()
+        self.assertEqual(self.call("owner")["generation"], 3)
 
     def test_scope_enrollment_publishes_one_exact_proof_before_agent_exec(self):
         fake_root, groups = self.private_scope()

@@ -334,10 +334,13 @@ HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-activate --project my-project reconcile \
 For a finished terminal launched with `--linux-scope`, use `reconcile --attempt
 "$attempt_id" --cancel-scope` to explicitly force-stop any descendants in that
 attempt's verified Linux scope. The launcher opens the original cgroup before
-sending SIGKILL and records kernel-confirmed recursive population zero before
-rolling back. It holds the worktree and lane leases through rollback. A missing,
-replaced or unverified scope stays pending unless the exact exit was already
-recorded. Plain `--cancel` retains terminal-only cancellation.
+sending SIGKILL and records recursive population zero before rolling back. When
+systemd immediately unloads the scope after the kernel accepts the kill, the
+launcher instead requires proof that the pinned kernel directory was unlinked
+and its original path is absent. It holds the worktree and lane leases through
+rollback. A missing, replaced or unverified scope at the start stays pending
+unless the exact exit was already recorded. Plain `--cancel` retains
+terminal-only cancellation.
 
 A lost launch response followed by an empty inventory leaves both holders fenced because Herdr
 may still fulfill the request. Inspect the same Herdr server and preserve its terminal history

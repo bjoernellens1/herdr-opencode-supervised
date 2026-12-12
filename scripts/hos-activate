@@ -2,6 +2,7 @@
 """Opt-in watch, launch and reconciliation for one managed HOS supervisor reservation."""
 import argparse
 import contextlib
+import errno
 import fcntl
 import hashlib
 import importlib.machinery
@@ -36,6 +37,8 @@ SCOPE_START = "_start-scope"
 SCOPE_ENTRY = "_enroll-scope"
 SCOPE_PIN = "HOS_ACTIVATION_SCOPE_ID"
 SCOPE_PROPERTIES = "Id,LoadState,ActiveState,Transient,Delegate,KillMode,ControlGroup,InvocationID"
+SCOPE_EXIT_EMPTY = "anchored_recursive_population_zero"
+SCOPE_EXIT_REMOVED = "anchored_cgroup_removed_after_kill"
 
 
 
@@ -473,6 +476,31 @@ def pinned_scope_events(guards, location, witness):
     return directory, events
 
 
+def scope_path_absent(location):
+    try:
+        location.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def killed_scope_unlinked(directory, location, witness):
+    info = os.fstat(directory)
+    if (info.st_dev, info.st_ino) != (witness["cgroup_device"], witness["cgroup_inode"]):
+        raise scope_failure("anchored cgroup descriptor changed")
+    if info.st_nlink != 0:
+        return False
+    if not scope_path_absent(location):
+        raise scope_failure("original cgroup location was reused during cancellation")
+    manager = scope_properties(witness["unit"])
+    if (manager.get("LoadState"), manager.get("ActiveState")) == ("not-found", "inactive"):
+        return True
+    if (manager.get("InvocationID") != witness["invocation"]
+            or manager.get("ControlGroup") not in ("", witness["cgroup"])):
+        raise scope_failure("systemd scope identity changed during cancellation")
+    return False
+
+
 def scope_cancel_tree(attempt, intent, row, path, witness, location, deadline):
     with contextlib.ExitStack() as pinned:
         directory, events = pinned_scope_events(pinned, location, witness)
@@ -492,14 +520,23 @@ def scope_cancel_tree(attempt, intent, row, path, witness, location, deadline):
             exit_scope_manager(witness, active=True)
             if os.write(kill, b"1") != 1:
                 raise scope_failure("could not cancel the exact cgroup")
-            while not scope_empty(events):
+            while True:
+                try:
+                    if scope_empty(events):
+                        return SCOPE_EXIT_EMPTY
+                except OSError as exc:
+                    if exc.errno != errno.ENODEV:
+                        raise
+                    # Kernfs can revoke the events file as systemd removes an
+                    # empty cgroup. Only an observed successful pinned kill
+                    # followed by exact kernel unlink and unload proves exit.
+                    if killed_scope_unlinked(directory, location, witness):
+                        return SCOPE_EXIT_REMOVED
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return False
+                    return None
                 time.sleep(min(.025, remaining))
-        # A disappeared scope or unreadable event before population zero is
-        # observed never establishes exit.
-        return True
+        return SCOPE_EXIT_EMPTY
 
 
 def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
@@ -513,16 +550,20 @@ def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
             or row.get("reason") not in {"holder_lost", "exited", "killed", "signaled", "stopped_by_restart"}):
         return None
     witness, location = scope_exit_witness(path, intent, row)
-    proof = {"version": 1, "observation": "anchored_recursive_population_zero",
-             "witness_sha256": hashlib.sha256(scope_json(witness).encode()).hexdigest()}
+    witness_digest = hashlib.sha256(scope_json(witness).encode()).hexdigest()
     try:
         saved = scoped_json(receipt)
     except FileNotFoundError:
         if not cancel:
             return None
         saved = None
-    if saved is not None and scope_json(saved) != scope_json(proof):
-        raise scope_failure("scope exit receipt no longer matches the original witness")
+    if saved is not None:
+        if (saved.keys() != {"version", "observation", "witness_sha256"}
+                or type(saved["version"]) is not int or saved["version"] != 1
+                or saved["witness_sha256"] != witness_digest
+                or saved["observation"] not in (SCOPE_EXIT_EMPTY, SCOPE_EXIT_REMOVED)):
+            raise scope_failure("scope exit receipt no longer matches the original witness")
+        observation = saved["observation"]
     with contextlib.ExitStack() as guards:
         backend = attempt["backend"]
         hos.acquire(guards, ["agent-" + backend, backend])
@@ -532,19 +573,23 @@ def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
         hos.worktree_lock(guards, Path(root))
         if "revision" in intent and not checkout_matches(hos, root, intent["revision"], clean_env=True):
             return None
-        if saved is None and not scope_cancel_tree(attempt, intent, row, path, witness, location, deadline):
-            return None
+        if saved is None:
+            observation = scope_cancel_tree(attempt, intent, row, path, witness, location, deadline)
+            if observation is None:
+                return None
         if (native_candidate(attempt, intent) != row
                 or scope_exit_witness(path, intent, row) != (witness, location)):
             raise scope_failure("native cancellation evidence changed before finalization")
-        # Population zero must be seen through a pinned handle at least once.
-        # An unloaded scope is eligible here only with that positive proof.
         if exit_scope_manager(witness):
+            if observation == SCOPE_EXIT_REMOVED:
+                raise scope_failure("previously removed scope became loaded again")
             _, events = pinned_scope_events(guards, location, witness)
             if not scope_empty(events):
                 return None
+        elif not scope_path_absent(location):
+            raise scope_failure("original cgroup location is still present or was reused")
         if saved is None:
-            save_scope_witness(receipt, proof)
+            save_scope_witness(receipt, {"version": 1, "observation": observation, "witness_sha256": witness_digest})
         rec = assignment(hos, attempt["launch_name"])
         if (hos.proc_start(witness["pid"]) == witness["start"]
                 or (rec is not None and (not matching_assignment(attempt, intent, address, rec) or running_pid(hos, rec)))

@@ -24,4 +24,32 @@ of delivery to the verified worker instance.
 [Pinned ACP prompt cancellation](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/cli/src/acp/turn.ts#L427-L445) ·
 [Pinned standalone instance ownership](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/cli/src/services/standalone.ts#L17-L55)
 
-U1 remains open. The loader and helper tests did not send or interrupt any live session.
+## Exact Stop in an owned ACP session
+
+```bash
+python3 -B tests/fixtures/private_managed_acp.py \
+  --opencode /absolute/path/to/opencode
+```
+
+In the private OpenCode 2.5.1 fixture, `hos-managed-acp` owns the native session
+and serializes prompts over a private pipe. A Stop is bound to the broker
+invocation, worker, native session and execution. The broker sends
+`$/cancel_request` with that execution's JSON-RPC prompt ID. The fixture
+observes the exact cancelled reply and a disconnected provider request.
+The broker waits for the private child and its process group to retire before
+admitting another prompt. A new child resumes the same native session. An old
+or duplicate Stop leaves the next prompt running. An uncertain reply or
+forced retirement seals the broker against new prompts.
+
+The HOS parent owns authorization and configuration. It must pin the live
+Herdr core and terminal, checkout and revision, selected role, and verified
+provider route. Before delivery it reserves one approved action through the
+supervisor ledger. Bind the operation kind, broker invocation, worker, native
+session and execution ID into the approved payload. Also bind the prompt hash
+for Send. Replay uses the original ledger receipt. An uncertain delivery
+requires reconciliation. The app can call an adapter under that boundary
+while the parent retains the broker pipe.
+
+The fixture uses an explicit synthetic worker address and a loopback provider.
+U1 remains open until the approved parent, real Herdr terminal and Agent Chat
+window are tested together.

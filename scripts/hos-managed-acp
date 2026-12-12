@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Private JSON-lines broker for a single managed OpenCode ACP conversation.
+
+The caller authenticates and reserves its operation before using this broker.
+The broker owns the only route to its private native session. A terminal reply
+plus child exit is required before admitting another prompt to that session.
+
+Send {"id":1,"method":"scope"} to get worker, session and invocation IDs.
+For prompt, stop and status supply these IDs and one 32-digit hexadecimal
+execution ID in params. Only prompt also takes text. Prompts return admission
+before the native reply. Text and the terminal result arrive separately as
+execution/text and execution/finished events.
+"""
+
+import argparse
+import itertools
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import signal
+import subprocess as sp
+import sys
+import threading
+import time
+import uuid
+
+
+MAX_LINE = 256 * 1024
+HEX_ID = re.compile(r"[a-f0-9]{32}")
+WORKER = re.compile(r"[a-f0-9]{32}:t[0-9a-z]+")
+REVISION = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
+SESSION = re.compile(r"ses_[0-9A-Za-z]+")
+MODEL = re.compile(r"hos-(?:gpu|npu)/[a-z][a-z0-9-]*")
+AGENT = re.compile(r"hos-[a-z][a-z0-9-]*")
+TERMINAL_REASONS = {"end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"}
+
+
+def write_line(stream, message):
+    stream.write(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+    stream.flush()
+
+
+def git(checkout, *args):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    return sp.check_output(("git", "-C", str(checkout), *args), env=env, text=True, timeout=5).strip()
+
+
+class NativeACP:
+    def __init__(self, binary, worktree):
+        self.incoming = queue.Queue(maxsize=128)
+        self.writes = threading.Lock()
+        self.lifecycle = threading.Lock()
+        self.child = sp.Popen((str(binary), "acp"), cwd=worktree, stdin=sp.PIPE, stdout=sp.PIPE, start_new_session=True)
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        try:
+            with self.child.stdout as stream:
+                while raw := stream.readline(MAX_LINE + 1):
+                    if len(raw) > MAX_LINE:
+                        break
+                    row = json.loads(raw)
+                    if not isinstance(row, dict):
+                        break
+                    self.incoming.put(row, timeout=2)
+        except (ValueError, RecursionError, OSError, queue.Full):
+            pass
+        try:
+            self.incoming.put(None, timeout=2)
+        except queue.Full:
+            pass
+
+    def send(self, method, params, *, request=None):
+        row = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request is not None:
+            row["id"] = request
+        with self.writes:
+            write_line(self.child.stdin, row)
+
+    def wait(self, request, timeout, *, handle_update=lambda _: None):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                row = self.incoming.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if row is None:
+                raise RuntimeError("native ACP process closed before the matching reply")
+            method = row.get("method")
+            if method == "session/update":
+                handle_update(row.get("params"))
+            elif method is not None and "id" in row:
+                self.refuse_native_request(row)
+            elif method is None:
+                if type(row.get("id")) is not int or row["id"] != request:
+                    raise RuntimeError("unexpected native ACP reply identity")
+                if "error" in row or not isinstance(row.get("result"), dict):
+                    raise RuntimeError("native ACP request did not return a result")
+                return row["result"]
+        raise RuntimeError("timed out waiting for the matching native ACP reply")
+
+    def refuse_native_request(self, row):
+        reply = {"jsonrpc": "2.0", "id": row["id"]}
+        if row["method"] == "session/request_permission":
+            reply["result"] = {"outcome": {"outcome": "cancelled"}}
+        else:
+            reply["error"] = {"code": -32601, "message": "Native client operation unavailable in managed ACP"}
+        with self.writes:
+            write_line(self.child.stdin, reply)
+
+    def retire(self):
+        try:
+            with self.writes:
+                self.child.stdin.close()
+        except (OSError, ValueError):
+            pass
+        with self.lifecycle:
+            if self.child.returncode is not None:
+                return False
+            clean_status = self.wait_for_group_exit(5)
+            if clean_status is not None:
+                return clean_status == 0
+            self.force_stop_owned_group()
+        return False
+
+    def wait_for_group_exit(self, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                # Keep the leader waitable until its group has drained. Reaping
+                # early would release the process number that pins the PGID.
+                exited = os.waitid(os.P_PID, self.child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if exited is not None and not self.group_has_live_members():
+                    return self.child.wait()
+            except OSError:
+                return None
+            time.sleep(.05)
+        return None
+
+    def group_has_live_members(self):
+        group = str(self.child.pid).encode()
+        for process in Path("/proc").iterdir():
+            if not process.name.isdecimal():
+                continue
+            try:
+                fields = (process / "stat").read_bytes().rpartition(b") ")[2].split()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if fields[2:4] == [group, group] and fields[0] not in (b"Z", b"X", b"x"):
+                return True
+        return False
+
+    def force_stop(self):
+        with self.lifecycle:
+            return self.force_stop_owned_group()
+
+    def force_stop_owned_group(self):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if self.child.returncode is not None:
+                return False
+            try:
+                # Confirm that this broker still owns the unreaped child
+                # before delivering a signal to its original process group.
+                os.waitid(os.P_PID, self.child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                os.killpg(self.child.pid, sig)
+            except OSError:
+                return False
+            if self.wait_for_group_exit(3) is not None:
+                return True
+        return False
+
+
+class Broker:
+    def __init__(self, args):
+        self.args = args
+        self.lock = threading.Lock()
+        self.output = threading.Lock()
+        self.counter = itertools.count(1)
+        self.invocation = uuid.uuid4().hex
+        self.session = args.session
+        self.native = None
+        self.active = None
+        self.history = {}
+        self.thread = None
+        self.closed = False
+        self.shutting_down = threading.Event()
+
+    def output_line(self, message):
+        with self.output:
+            write_line(sys.stdout.buffer, message)
+
+    def verify_checkout(self):
+        root = str(self.args.worktree)
+        if git(root, "rev-parse", "--show-toplevel") != root or git(root, "rev-parse", "HEAD") != self.args.expect_head:
+            raise RuntimeError("approved managed ACP checkout or revision changed")
+
+    def open(self):
+        self.verify_checkout()
+        with self.lock:
+            if self.shutting_down.is_set():
+                raise RuntimeError("managed ACP broker is shutting down")
+            native = NativeACP(self.args.opencode, self.args.worktree)
+            self.native = native
+        try:
+            request = next(self.counter)
+            native.send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}, request=request)
+            result = native.wait(request, 15)
+            if result.get("protocolVersion") != 1 or result.get("agentInfo", {}).get("version") != "2.5.1":
+                raise RuntimeError("managed ACP requires OpenCode 2.5.1 with protocol version 1")
+            params = {"cwd": str(self.args.worktree), "mcpServers": []}
+            method = "session/new"
+            if self.session is not None:
+                method = "session/resume"
+                params["sessionId"] = self.session
+            request = next(self.counter)
+            native.send(method, params, request=request)
+            result = native.wait(request, 15)
+            session = result.get("sessionId", self.session)
+            if not isinstance(session, str) or not SESSION.fullmatch(session) or (self.session is not None and session != self.session):
+                raise RuntimeError("native ACP returned a different session")
+            selected = {row.get("id"): row.get("currentValue") for row in result.get("configOptions", [])}
+            if (selected.get("model"), selected.get("mode")) != (self.args.model, self.args.agent):
+                raise RuntimeError("native ACP role or provider differs from the pinned launch")
+            self.session = session
+            return native
+        except BaseException:
+            native.retire()
+            raise
+
+    def scope(self):
+        return {"worker": self.args.worker, "session": self.session, "invocation": self.invocation}
+
+    def describe(self):
+        return dict(self.scope(), worktree=str(self.args.worktree), revision=self.args.expect_head,
+                    model=self.args.model, agent=self.args.agent)
+
+    def execution(self, params, *, prompt=False):
+        allowed = {"worker", "session", "invocation", "execution"}
+        if prompt:
+            allowed.add("text")
+        if not isinstance(params, dict) or set(params) != allowed or any(params[key] != value for key, value in self.scope().items()):
+            raise ValueError("request does not match the managed ACP worker, session and invocation")
+        execution = params["execution"]
+        if not isinstance(execution, str) or not HEX_ID.fullmatch(execution):
+            raise ValueError("managed ACP execution requires a 32-digit hexadecimal ID")
+        return execution
+
+    def prompt(self, params):
+        execution = self.execution(params, prompt=True)
+        text = params["text"]
+        if not isinstance(text, str) or not text.strip() or text.lstrip().startswith("/") or "\0" in text or len(text.encode()) > 24000:
+            raise ValueError("managed ACP requires a bounded non-command text prompt")
+        with self.lock:
+            if self.closed or self.active is not None or execution in self.history:
+                raise ValueError("execution is replayed or managed ACP worker is unavailable")
+            if len(self.history) >= 4096:
+                raise ValueError("managed ACP invocation reached its execution history limit")
+            record = {"execution": execution, "state": "starting", "request": None, "stop_sent": False}
+            self.active = record
+            self.thread = threading.Thread(target=self.run, args=(record, text), daemon=True)
+            self.thread.start()
+            return dict(record)
+
+    def stop(self, params):
+        execution = self.execution(params)
+        with self.lock:
+            if execution in self.history:
+                return dict(self.history[execution], replay=True)
+            record = self.active
+            if record is None or record["execution"] != execution:
+                raise ValueError("managed ACP execution is not active")
+            if record["state"] in ("stopping", "draining"):
+                return dict(record, replay=True)
+            self.verify_checkout()
+            if record["state"] == "running":
+                record["stop_sent"] = True
+                record["state"] = "stopping"
+                try:
+                    self.native.send("$/cancel_request", {"requestId": record["request"]})
+                except (OSError, ValueError):
+                    self.closed = True
+                    raise
+            else:
+                record["state"] = "stopping"
+            return dict(record, replay=False)
+
+    def status(self, params):
+        execution = self.execution(params)
+        with self.lock:
+            if self.active is not None and self.active["execution"] == execution:
+                return dict(self.active)
+            if execution in self.history:
+                return dict(self.history[execution])
+            raise ValueError("unknown managed ACP execution")
+
+    def update(self, record, params):
+        if not isinstance(params, dict) or params.get("sessionId") != self.session:
+            return
+        update = params.get("update")
+        if not isinstance(update, dict) or update.get("sessionUpdate") != "agent_message_chunk":
+            return
+        content = update.get("content")
+        if isinstance(content, dict) and content.get("type") == "text" and isinstance(content.get("text"), str):
+            self.output_line({"event": "execution/text", **self.scope(), "execution": record["execution"],
+                              "text": content["text"]})
+
+    def run(self, record, text):
+        native = self.native
+        reason, failure = None, False
+        try:
+            native = native or self.open()
+            with self.lock:
+                self.native = native
+                if record["state"] == "stopping":
+                    reason = "cancelled"
+                else:
+                    self.verify_checkout()
+                    request = next(self.counter)
+                    record.update(state="running", request=request)
+                    native.send("session/prompt", {"sessionId": self.session, "prompt": [{"type": "text", "text": text}]},
+                                request=request)
+            if reason is None:
+                native_wait = native.wait(request, self.args.timeout, handle_update=lambda params: self.update(record, params))
+                reason = native_wait.get("stopReason")
+                if reason not in TERMINAL_REASONS:
+                    raise RuntimeError("native ACP prompt reply lacks a recognized stop reason")
+        except (ValueError, TypeError, KeyError, RuntimeError, OSError, sp.SubprocessError):
+            failure = True
+        with self.lock:
+            if record["state"] != "stopping":
+                record["state"] = "draining"
+        drained = native.retire() if native is not None else False
+        with self.lock:
+            self.native = None
+            self.active = None
+            self.closed |= failure or not drained
+            record.update(state="uncertain" if self.closed else "finished", stopReason=reason, retired=drained,
+                          native_reply=reason is not None and record["request"] is not None)
+            self.history[record["execution"]] = record
+        self.output_line({"event": "execution/finished", **self.scope(), **record})
+
+    def close(self):
+        self.shutting_down.set()
+        with self.lock:
+            active = self.active
+            native = self.native
+        if active is not None:
+            try:
+                self.stop(dict(self.scope(), execution=active["execution"]))
+            except (ValueError, RuntimeError, OSError, sp.SubprocessError):
+                pass
+            self.thread.join(timeout=9)
+            if self.thread.is_alive():
+                with self.lock:
+                    native = self.native
+                if native is not None:
+                    native.force_stop()
+                self.thread.join(timeout=4)
+        elif native is not None:
+            native.retire()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--opencode", type=Path, required=True)
+    parser.add_argument("--worktree", type=Path, required=True)
+    parser.add_argument("--expect-head", required=True)
+    parser.add_argument("--worker", required=True, help="verified Herdr core:terminal address supplied by the caller")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--agent", required=True)
+    parser.add_argument("--session", help="an exact persisted native session, if reconnecting after verified drain")
+    parser.add_argument("--timeout", type=int, default=1800)
+    args = parser.parse_args(argv)
+    if (not args.opencode.is_absolute() or not args.worktree.is_absolute() or args.worktree.resolve() != args.worktree
+            or not REVISION.fullmatch(args.expect_head) or not WORKER.fullmatch(args.worker) or not MODEL.fullmatch(args.model)
+            or not AGENT.fullmatch(args.agent) or (args.session is not None and not SESSION.fullmatch(args.session))
+            or not 1 <= args.timeout <= 3600):
+        parser.error("explicit absolute paths, exact worker/head/model/role, and bounded timeout are required")
+    broker = Broker(args)
+    methods = {"prompt": broker.prompt, "stop": broker.stop, "status": broker.status}
+    try:
+        broker.open()
+        while raw := sys.stdin.buffer.readline(MAX_LINE + 1):
+            request = None
+            try:
+                if len(raw) > MAX_LINE:
+                    raise ValueError("managed ACP request exceeds input bound")
+                row = json.loads(raw)
+                if not isinstance(row, dict) or type(row.get("id")) is not int or not isinstance(row.get("method"), str):
+                    raise ValueError("managed ACP requires an integer ID and an explicit method")
+                request = row["id"]
+                result = broker.describe() if row["method"] == "scope" else methods[row["method"]](row.get("params"))
+                broker.output_line({"id": request, "result": result})
+            except (KeyError, ValueError, RecursionError, RuntimeError, OSError, sp.SubprocessError):
+                broker.output_line({"id": request, "error": "managed ACP request was refused"})
+                if len(raw) > MAX_LINE:
+                    return 1
+    except (ValueError, RuntimeError, OSError, sp.SubprocessError) as error:
+        print(f"managed ACP startup failed: {error}", file=sys.stderr)
+        return 1
+    finally:
+        broker.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -467,6 +467,23 @@ managed local and resumed cloud handover tools check that binding again when
 reading the checkpoint. Omit the branch and checkout option for a revision-only
 checkpoint, including a detached checkout. Existing checkpoint JSON remains valid.
 
+The private H1 branch replay starts with an unfinished task from Codex 0.177.1 or
+Claude Code 2.1.345. The receiver uses Herdr 0.1.23 and OpenCode 2.5.1 to read
+the exact session, branch, revision, remaining check, and evidence digest through
+`hos_handover`. Both runs refuse a branch alias at the same HEAD and preserve
+the checkpoint sequence and prior report acknowledgements. The Claude run
+also verifies the metadata-only native transcript capture and refuses it
+when the artifact changes. Both providers are scripted in private namespaces.
+
+```bash
+python3 -B tests/fixtures/private_hos_h1_branch.py \
+  --hc /absolute/path/to/hc --opencode /absolute/path/to/opencode \
+  --codex /absolute/path/to/codex
+python3 -B tests/fixtures/private_hos_h1_branch.py \
+  --hc /absolute/path/to/hc --opencode /absolute/path/to/opencode \
+  --claude /absolute/path/to/claude
+```
+
 ```bash
 HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-supervisor --project my-project handback-stage \
   --attempt "$activation_id" --holder local-supervisor --generation 2 \

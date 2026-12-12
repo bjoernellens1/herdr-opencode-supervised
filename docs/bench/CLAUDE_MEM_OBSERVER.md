@@ -95,6 +95,24 @@ The fixture copies the V2 plugin from the verified release archive into the priv
 
 The [native Codex fixture](CODEX_CLAUDE_MEM_OBSERVER.md) verifies private prompt, post-tool observation and Stop summary intake. Prolonged contention and observer accuracy on real logs remain open.
 
+### Exact OpenCode observation provenance
+
+The pinned Claude-Mem v17.3.5 OpenCode V2 plugin records the observation and
+its OpenCode session, while the selected observation has no link to the
+specific native Read call. Exact export requires that link.
+
+Run the private observer fixture with `--check-opencode-binding`, the pinned
+archive, Bun, Node, and the native OpenCode executable. It compares the
+unmodified build with a disposable copy that passes the native call ID
+through the V2 completion hook. The comparison pins both plugin hashes and
+verifies the reviewed archive before and after the run. The modified copy
+matched the selected observation to the exact native session, checkout,
+Read input, and output. HOS verified the corresponding metadata-only log
+capture at the approved Git revision.
+
+This comparison used scripted loopback providers. Exact export from the
+stock OpenCode V2 observer remains open.
+
 ## Physical managed NPU observation
 
 With the workstation NPU free and the managed service inactive, run the

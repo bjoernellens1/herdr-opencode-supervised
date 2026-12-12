@@ -106,6 +106,7 @@ export function renderHosManaged(view) {
         .child(div().font_semibold().text_color(t.foreground).child("Managed Agent Chat"))
         .when(Boolean(state.worker), (el) => el.child(div().text_size(12).text_color(t.dim).child(state.worker))))
       .child(div().text_size(12).text_color(t.dim).child(statusLabel(state)))
+      .when(Boolean(state.notice), (el) => el.child(div().text_size(12).text_color(t.dim).child(state.notice)))
       .child(feed)
       .child(composer));
 }

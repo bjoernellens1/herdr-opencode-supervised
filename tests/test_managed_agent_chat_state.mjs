@@ -91,3 +91,30 @@ test("An invalid managed route never calls a client", async () => {
   assert.equal(state.canExecute(), false);
   await state.execute();
 });
+
+test("A single Stop click waits for a background read without changing its execution", async () => {
+  for (const observed of [A, B]) {
+    const {state, status, action, calls} = harness({state: "running", execution: A});
+    action.kind = "stop";
+    await state.refresh();
+    const call = state.call;
+    let finishRead;
+    state.call = async (worker, body) => {
+      if (body.op === "status") await new Promise((resolve) => { finishRead = resolve; });
+      return call(worker, body);
+    };
+    const refreshing = state.refresh();
+    assert.equal(state.canPrepare("stop"), true);
+    const clicked = state.prepare("stop");
+    assert.equal(calls.some(({body}) => body.op === "prepare"), false);
+    status.execution = observed;
+    finishRead();
+    await Promise.all([refreshing, clicked]);
+    if (observed === A) {
+      assert.deepEqual(calls.at(-1).body, {op: "prepare", kind: "stop", execution: A, invocation: INVOCATION});
+    } else {
+      assert.equal(calls.some(({body}) => body.op === "prepare"), false);
+      assert.match(state.notice, /terminal changed/);
+    }
+  }
+});

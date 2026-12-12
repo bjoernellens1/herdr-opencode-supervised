@@ -14,8 +14,10 @@ export class ManagedChatState {
     this.action = null;
     this.lastSent = null;
     this.busy = false;
+    this.refreshing = null;
     this.unavailable = false;
     this.reopen = false;
+    this.notice = null;
   }
 
   async request(body) {
@@ -32,7 +34,10 @@ export class ManagedChatState {
   async perform(task) {
     if (this.busy || !this.worker || this.reopen) return;
     this.busy = true;
+    this.notice = null;
     try {
+      await this.refreshing;
+      if (this.unavailable || this.reopen || !this.status) return;
       const result = await task();
       this.unavailable = false;
       return result;
@@ -44,8 +49,14 @@ export class ManagedChatState {
     }
   }
 
-  async refresh() {
-    return this.perform(async () => {
+  refresh() {
+    if (this.busy || this.refreshing || !this.worker || this.reopen) return;
+    this.refreshing = this.readStatus().finally(() => { this.refreshing = null; });
+    return this.refreshing;
+  }
+
+  async readStatus() {
+    try {
       const result = await this.request({op: "status"});
       if (!TURN_STATES.has(result.state)
           || !(result.execution === null || (typeof result.execution === "string" && ID.test(result.execution)))
@@ -58,11 +69,19 @@ export class ManagedChatState {
         const action = await this.request({op: "action", handle: this.action.handle});
         this.setAction(action, this.action);
       }
-    });
+      this.unavailable = false;
+    } catch (_error) {
+      this.unavailable = true;
+      this.status = null;
+    }
   }
 
   canPrepare(kind, text) {
-    if (!this.status || this.busy || this.reopen || this.unavailable
+    return !this.busy && this.preparable(kind, text);
+  }
+
+  preparable(kind, text) {
+    if (!this.status || this.reopen || this.unavailable
         || (this.action && (!SETTLED.has(this.action.state) || this.action.state === "uncertain"))) return false;
     if (kind === "stop") return this.status.state === "running" && ID.test(this.status.execution);
     return kind === "send" && (this.status.state === "idle" || this.status.state === "finished")
@@ -74,6 +93,10 @@ export class ManagedChatState {
     const expected = {kind, text: kind === "send" ? text : null};
     const fields = kind === "send" ? {text} : {execution: this.status.execution};
     return this.perform(async () => {
+      if (!this.preparable(kind, text) || (kind === "stop" && fields.execution !== this.status.execution)) {
+        this.notice = "The terminal changed before this action could be prepared.";
+        return;
+      }
       const action = await this.request({op: "prepare", kind, ...fields});
       if (action.state !== "pending" || (kind === "stop" && action.execution !== fields.execution)) {
         throw new Error("Prepared action differs from the requested turn");
@@ -99,9 +122,14 @@ export class ManagedChatState {
 
   async execute() {
     if (!this.canExecute()) return;
+    const expected = this.action;
     return this.perform(async () => {
-      const action = await this.request({op: "execute", handle: this.action.handle});
-      this.setAction(action, this.action);
+      if (this.action?.handle !== expected.handle || this.action.state !== "approved") {
+        this.notice = "The selected action is no longer ready for delivery.";
+        return;
+      }
+      const action = await this.request({op: "execute", handle: expected.handle});
+      this.setAction(action, expected);
     });
   }
 }

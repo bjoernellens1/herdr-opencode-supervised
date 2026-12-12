@@ -43,7 +43,7 @@ def request_ids(invocation, expected):
     return [row[0] for row in posts]
 
 
-def pinned_process_loss(before, attest, in_flight):
+def pinned_process_loss(before, attest, in_flight, hos, expected_posts):
     """Signal only the exact container member witnessed in the running trial."""
     container, pid, start, group = before["gufo"]
     require(re.fullmatch(r"[a-f0-9]{64}", container)
@@ -51,8 +51,13 @@ def pinned_process_loss(before, attest, in_flight):
     descriptor = os.pidfd_open(pid)
     try:
         # A PID reused before pidfd_open must fail the full post-open recheck.
-        require(attest() == before and in_flight() and attest() == before,
+        require(attest() == before and in_flight(),
                 "Gufo ownership or worker activity changed before the injected loss")
+        require(request_ids(before["unit"][0], 2) == expected_posts,
+                "Gufo request identity changed before the injected loss")
+        no_unrelated_hip_holders(hos, before["gufo"])
+        require(in_flight() and attest() == before,
+                "Gufo ownership or worker activity changed at the cut")
         signal.pidfd_send_signal(descriptor, signal.SIGKILL)
     finally:
         os.close(descriptor)
@@ -202,8 +207,7 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
 
         await_evidence(in_flight, "the private shared turn never reached the old native slot")
         old_posts = request_ids(old_invocation, 2)
-        no_unrelated_hip_holders(hos, old["gufo"])
-        pinned_process_loss(old, attest, in_flight)
+        pinned_process_loss(old, attest, in_flight, hos, old_posts)
         interrupted = await_evidence(lambda: finished(1), "the interrupted private worker did not settle")
         require(interrupted["state"] == "failed" and interrupted["session"] == first["session"]
                 and terminal(interrupted)["exit_code"] != 0

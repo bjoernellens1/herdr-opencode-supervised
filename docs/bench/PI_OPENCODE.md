@@ -99,3 +99,20 @@ these first-attempt scores.
 The verified primary HOS configuration remains managed OpenCode with
 Q4/MTP at 128K and one slot. Pi's full production qualification has
 separate permission, native lifecycle, and model-backed vision gates.
+
+## Managed launcher check
+
+```bash
+python3 -B tests/fixtures/private_hos_pi_launcher.py \
+  --pi-prefix /absolute/path/to/pi-installation --hc /absolute/path/to/hc
+```
+
+The Linux fixture uses pinned Pi 1.10.0, a private native Herdr core and
+the installed HOS command layout inside Bubblewrap. Run it with a Pi
+installation that contains `node_modules` and its npm lockfile. A
+scripted Gufo endpoint and unit shim serve two requests on CPU. The
+fixture checks that `hos assign --harness pi` and `hos steer` each hold
+the GPU, agent and worktree leases, preserve the native Pi session and
+original transcript, reject the old turn token and release the leases.
+It also verifies the worktree remains clean. Physical inference is
+covered separately by the scoped text and vision qualifications.

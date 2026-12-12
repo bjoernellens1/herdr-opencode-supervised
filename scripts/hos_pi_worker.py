@@ -1,10 +1,11 @@
 """Opt-in native Pi adapter for an already-owned HOS GPU worker."""
 
 import argparse
-from contextlib import contextmanager, closing
+from contextlib import ExitStack, contextmanager, closing
 from dataclasses import dataclass
 from enum import Enum
 import fcntl
+from fnmatch import fnmatchcase
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler
@@ -13,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import socketserver
 import stat
@@ -35,6 +37,7 @@ MAX_JSON = 8 * 1024 * 1024
 BASE_TOOLS = ("read", "grep", "find", "ls", "bash")
 ROLES = {"implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor"}
 WRITE_ROLES = {"implementer", "tester", "documenter", "light-editor"}
+PRIVATE_ENTRIES = {".git", ".pi"}
 SESSION_BOOT = """
 import {SessionManager} from 'file:///package/node_modules/@earendil-works/pi-coding-agent/dist/index.js';
 console.log(SessionManager.create('/work', '/session').getSessionId());
@@ -149,6 +152,33 @@ def private(path, directory, *, mode=None):
     return info
 
 
+def role_policy(role):
+    source = SCRIPTS.parent / "config/opencode.json"
+    if not source.is_file():
+        source = SCRIPTS / "context/managed-chat-opencode.json"
+    require(source.is_file(), "trusted HOS role policy is missing")
+    return json.loads(canonical(source).read_text())["agents"]["hos-" + role]
+
+
+def permits(policy, action, relative, *, directory=False):
+    # Match the role's workspace-relative file rules. Also supply an explicit
+    # relative prefix so */.ssh/* covers a checkout-root credential directory.
+    value = relative.as_posix() + ("/" if directory else "")
+    effect = "deny"
+    for rule in policy["permissions"]:
+        if rule["action"] in {action, "*"} and any(
+            fnmatchcase(path, rule["resource"]) for path in (value, "./" + value)
+        ):
+            effect = rule["effect"]
+    return effect == "allow"
+
+
+def readable(policy, relative, *, directory=False):
+    return (not PRIVATE_ENTRIES.intersection(relative.parts)
+            and all(permits(policy, "read", parent, directory=True) for parent in relative.parents if parent != Path("."))
+            and permits(policy, "read", relative, directory=directory))
+
+
 def validate(spec):
     require(spec.backend is PiBackend.GPU and spec.role in ROLES, "unsupported Pi backend or role")
     require(spec.context in {131072, 262144} and spec.effort in {"off", "low", "medium", "high", "xhigh"}
@@ -164,11 +194,14 @@ def validate(spec):
     require(not SCRIPTS.is_relative_to(worktree) and worktree.is_dir() and package.is_dir(),
             "Pi requires a workspace separate from its trusted runtime")
     require(not spec.writable_files or spec.role in WRITE_ROLES, "read-only Pi role cannot modify workspace files")
+    policy = role_policy(spec.role)
     writes = tuple(Path(item) for item in spec.writable_files)
     require(len(writes) == len(set(writes)) and len(writes) <= 64, "invalid Pi writable file scope")
     for relative in writes:
         require(not relative.is_absolute() and relative.parts and ".." not in relative.parts
                 and ".git" not in relative.parts and ".pi" not in relative.parts, "invalid Pi writable file")
+        require(readable(policy, relative) and permits(policy, "edit", relative),
+                "HOS role policy denies the requested Pi writable file")
         path = canonical(worktree / relative)
         info = path.stat()
         require(path.is_file() and info.st_nlink == 1 and info.st_uid == os.getuid(), "Pi can edit only owned existing files")
@@ -176,16 +209,16 @@ def validate(spec):
     return {"backend": spec.backend.value, "workspace": str(worktree), "workspace_identity": [work_info.st_dev, work_info.st_ino],
             "role": spec.role, "context": spec.context, "effort": spec.effort, "output_limit": spec.output_limit,
             "step_limit": spec.step_limit, "writable_files": sorted(map(str, writes)), "package": str(package),
-            "pi_version": VERSION}
+            "pi_version": VERSION,
+            "role_policy_sha256": hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()}
 
 
 def check_mounts(root):
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         mount = Path(re.sub(r"\\([0-7]{3})", lambda value: chr(int(value[1], 8)), line.split()[4]))
         require(mount == root or not mount.is_relative_to(root), "Pi mount contains a nested mount")
-    skip = {".git", ".pi"}
     for directory, folders, files in os.walk(root, followlinks=False):
-        folders[:] = [name for name in folders if name not in skip]
+        folders[:] = [name for name in folders if name not in PRIVATE_ENTRIES]
         for name in files:
             require(not stat.S_ISSOCK((Path(directory) / name).lstat().st_mode), "Pi workspace contains a Unix socket")
 
@@ -194,7 +227,7 @@ def check_leases(worktree, fds):
     state = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hos"
     worktree_id = hashlib.sha1(str(worktree).encode()).hexdigest()[:16]
     expected = set()
-    for name in ("gpu", "wt-" + worktree_id):
+    for name in ("gpu", "agent-gpu", "wt-" + worktree_id):
         info = (state / (name + ".lock")).lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid(),
                 "invalid HOS lock file")
@@ -204,7 +237,7 @@ def check_leases(worktree, fds):
         lines = Path(f"/proc/self/fdinfo/{fd}").read_text()
         if re.search(r"^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+", lines, re.MULTILINE):
             expected.discard((info.st_dev, info.st_ino))
-    require(not expected, "Pi candidate requires the HOS GPU and worktree leases")
+    require(not expected, "Pi candidate requires the HOS GPU, agent-gpu and worktree leases")
 
 
 def package_cli(package):
@@ -307,11 +340,7 @@ def assignment(spec):
 
 
 def configure(control, spec):
-    source = SCRIPTS.parent / "config/opencode.json"
-    if not source.is_file():
-        source = SCRIPTS / "context/managed-chat-opencode.json"
-    require(source.is_file(), "trusted HOS role policy is missing")
-    policy = json.loads(canonical(source).read_text())["agents"]["hos-" + spec.role]
+    policy = role_policy(spec.role)
     config = control / "pi"
     config.mkdir(mode=0o700)
     (control / "role.txt").write_text(policy["system"])
@@ -325,26 +354,70 @@ def configure(control, spec):
                "apiKey": "local-placeholder", "api": "openai-completions", "models": [model]}}})
 
 
-def sandbox(spec, control, argv, relay=None):
+def snapshot_workspace(spec, view, policy, mounts):
+    """Copy allowed checkout bytes without exposing denied inodes to any child."""
+    root = spec.worktree
+    view.mkdir(mode=0o700)
+    omitted, links, writable = set(), [], {}
+    for directory, folders, files, dirfd in os.fwalk(root, follow_symlinks=False):
+        relative = Path(directory).relative_to(root)
+        for name in folders + files:
+            path = relative / name
+            info = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+            is_dir = stat.S_ISDIR(info.st_mode)
+            if not readable(policy, path, directory=is_dir):
+                omitted.add(path)
+                if name in folders:
+                    folders.remove(name)
+                continue
+            destination = view / path
+            if is_dir:
+                destination.mkdir(mode=0o700)
+            elif stat.S_ISLNK(info.st_mode):
+                links.append(path)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+                with os.fdopen(descriptor, "rb") as source, destination.open("xb") as target:
+                    opened = os.fstat(source.fileno())
+                    require(stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1
+                            and (opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino),
+                            "Pi workspace file changed during policy projection")
+                    shutil.copyfileobj(source, target)
+                    target.flush()
+                    os.fchmod(target.fileno(), (info.st_mode & 0o500) | 0o400)
+                    if path in spec.writable_files:
+                        writable[path] = os.dup(source.fileno())
+                        mounts.callback(os.close, writable[path])
+            else:
+                omitted.add(path)
+    for path in links:
+        try:
+            target = (root / path).resolve(strict=True).relative_to(root)
+        except (OSError, ValueError, RuntimeError):
+            omitted.add(path)
+            continue
+        if readable(policy, target) and (view / target).exists():
+            (view / path).symlink_to(os.path.relpath(target, path.parent))
+        else:
+            omitted.add(path)
+    require(writable.keys() == set(spec.writable_files), "Pi writable file was excluded by the workspace policy")
+    return omitted, writable
+
+
+def sandbox(spec, control, argv, relay=None, *, writable=None):
     args = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled",
             "--die-with-parent", "--new-session", "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
             "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local", "--symlink", "usr/bin", "/bin",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-            "--ro-bind", str(spec.worktree), "/work", "--ro-bind", str(spec.package_prefix), "/package",
+            "--ro-bind", str(control / "work"), "/work", "--ro-bind", str(spec.package_prefix), "/package",
             "--ro-bind", str(control), "/control", "--bind", str(spec.state_dir / "sessions"), "/session",
             "--tmpfs", "/agent", "--tmpfs", "/home/pi", "--chdir", "/work"]
     for name in ("models.json", "settings.json"):
         args += ["--ro-bind", str(control / "pi" / name), "/agent/" + name]
-    # Do not expose Git common directories, worktree links, hooks or project Pi resources.
-    for name in (".git", ".pi"):
-        path = spec.worktree / name
-        require(not path.is_symlink(), "symbolic Git or Pi project metadata is unsupported")
-        if path.is_dir():
-            args += ["--tmpfs", "/work/" + name]
-        elif path.is_file():
-            args += ["--ro-bind", "/dev/null", "/work/" + name]
-    for path in spec.writable_files:
-        args += ["--bind", str(spec.worktree / path), "/work/" + str(path)]
+    for path, descriptor in (writable or {}).items():
+        require((control / "work" / path).is_file() and not (control / "work" / path).is_symlink(),
+                "Pi writable file was excluded by the workspace policy")
+        args += ["--bind", f"/proc/self/fd/{descriptor}", "/work/" + str(path)]
     env = {"HOME": "/home/pi", "LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "TERM": "dumb", "PI_OFFLINE": "1",
            "PI_CODING_AGENT_DIR": "/agent", "XDG_CACHE_HOME": "/tmp", "XDG_STATE_HOME": "/tmp",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
@@ -360,22 +433,57 @@ def sandbox(spec, control, argv, relay=None):
     return args
 
 
-def git_view(worktree, target):
+def git_view(worktree, target, policy, omitted):
     env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
            "GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0"}
     common = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
-    actual = sp.check_output(common + ["rev-parse", "--show-toplevel", "HEAD"], cwd=worktree, env=env,
+    actual = sp.check_output(common + ["rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}"], cwd=worktree, env=env,
                              timeout=10, text=True).splitlines()
-    require(len(actual) == 2 and actual[0] == str(worktree) and re.fullmatch(r"[a-f0-9]{40}", actual[1]),
+    require(len(actual) == 3 and actual[0] == str(worktree) and all(re.fullmatch(r"[a-f0-9]{40}", ref) for ref in actual[1:]),
             "Pi requires an exact Git workspace and committed HEAD")
-    head = actual[1]
+    head, tree = actual[1:]
+    objects, denied, hidden = {head, tree}, set(), []
+    entries = sp.check_output(common + ["ls-tree", "-r", "-t", "-z", "--full-tree", head],
+                              cwd=worktree, env=env, timeout=15)
+    blobs = []
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        description, path = entry.split(b"\t", 1)
+        _, kind, oid = description.decode("ascii").split()
+        require(re.fullmatch(r"[a-f0-9]{40}", oid), "invalid private Git object id")
+        if kind == "tree":
+            objects.add(oid)
+        elif kind == "blob":
+            relative = Path(os.fsdecode(path))
+            blocked = not readable(policy, relative) or relative in omitted or any(
+                parent in omitted for parent in relative.parents)
+            if blocked:
+                denied.add(oid)
+            blobs.append((oid, path, blocked))
+    for oid, path, blocked in blobs:
+        if blocked or oid in denied:
+            hidden.append(path)
+        else:
+            objects.add(oid)
     sp.run(common + ["init", "-q", "--bare", str(target)], env=env, check=True, timeout=10)
     git = common + ["--git-dir", str(target)]
-    sp.run(git + ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--depth=1", worktree.as_uri(), head],
-           env=env, check=True, timeout=20)
+    # Pack exactly the selected object IDs, without traversal or reusing
+    # deltas that could include an excluded file as their base.
+    with tempfile.TemporaryFile() as pack:
+        sp.run(common + ["pack-objects", "--stdout", "--window=0", "--no-reuse-object", "--no-reuse-delta"],
+               cwd=worktree, env=env, input=("\n".join(sorted(objects)) + "\n").encode(),
+               stdout=pack, check=True, timeout=30)
+        pack.seek(0)
+        sp.run(git + ["index-pack", "--stdin"], env=env, stdin=pack, stdout=sp.DEVNULL, check=True, timeout=20)
+    (target / "shallow").write_text(head + "\n")
     sp.run(git + ["update-ref", "HEAD", head], env=env, check=True, timeout=10)
     sp.run(git + ["config", "core.bare", "false"], env=env, check=True, timeout=10)
     sp.run(git + ["read-tree", head], env=env, check=True, timeout=10)
+    if hidden:
+        sp.run(git + ["update-index", "--skip-worktree", "-z", "--stdin"], env=env,
+               input=b"\0".join(hidden) + b"\0", check=True, timeout=10)
+    return {Path(os.fsdecode(path)) for oid, path, blocked in blobs if not blocked and oid in denied}
 
 
 def valid_messages(messages):
@@ -536,7 +644,7 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
     check_leases(spec.worktree, lease_fds)
     check_mounts(spec.worktree)
     pi = package_cli(spec.package_prefix)
-    with assignment(spec), tempfile.TemporaryDirectory(prefix="hos-pi-worker-") as directory:
+    with assignment(spec), tempfile.TemporaryDirectory(prefix="hos-pi-worker-") as directory, ExitStack() as mounts:
         owner = owner_record(spec, identity)
         sessions = spec.state_dir / "sessions"
         previous = None
@@ -553,7 +661,14 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
         control = Path(directory) / "control"
         control.mkdir(mode=0o700)
         configure(control, spec)
-        git_view(spec.worktree, control / "git")
+        policy = role_policy(spec.role)
+        view = control / "work"
+        omitted, writable = snapshot_workspace(spec, view, policy, mounts)
+        for alias in git_view(spec.worktree, control / "git", policy, omitted):
+            entry = view / alias
+            if entry.is_file() or entry.is_symlink():
+                entry.unlink()
+            require(alias not in writable, "Pi writable file aliases an object excluded by the workspace policy")
         if owner is None:
             create = sandbox(spec, control, [NODE, "--input-type=module", "-e", SESSION_BOOT])
             session_id = sp.check_output(create, text=True, timeout=15).strip()
@@ -568,8 +683,9 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
                "--no-mcp", "--no-context-files", "--no-prompt-templates", "--no-themes", "--", prompt]
         relay = Path(directory) / "model.sock"
         with model_relay(relay, spec, tools, session_id, timeout), tempfile.TemporaryFile() as raw:
-            child = sp.Popen(sandbox(spec, control, cli, relay), stdin=sp.DEVNULL, stdout=raw, stderr=stderr,
-                             env={"PATH": "/usr/bin:/bin"}, start_new_session=True, close_fds=True)
+            child = sp.Popen(sandbox(spec, control, cli, relay, writable=writable), stdin=sp.DEVNULL,
+                             stdout=raw, stderr=stderr, env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
+                             pass_fds=tuple(writable.values()))
             try:
                 status = child.wait(timeout=timeout)
             except sp.TimeoutExpired:

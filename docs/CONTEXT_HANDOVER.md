@@ -235,6 +235,19 @@ another approval. The previous sequence cannot be used to commit again.
 
 The private lifecycle fixture with `--publish-metadata` exercised both
 pinned native CLIs, including receipt publication and an identical retry.
+Run its opt-in attachment check with the same private loopback responses.
+
+```sh
+python3 -B tests/fixtures/private_cloud_session_lifecycle.py \
+  --codex /absolute/path/to/codex --claude /absolute/path/to/claude \
+  --publish-metadata --adapter --attach-capture
+```
+
+Codex 0.177.1 and Claude Code 2.1.345 each published a metadata-only
+receipt through their native close hook. The fixture attached the receipt
+with explicit approval, verified checkpoint sequence 2 and its transcript
+reference, and refused the stale approval. Each client used one scripted
+loopback turn and no account credentials.
 
 For a single explicitly enrolled launch, copy the fields from
 `config/cloud-session-hook.example.json` into an owner-only manifest with the

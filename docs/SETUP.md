@@ -125,13 +125,14 @@ HOS_GPU_WORKER_HARNESS=pi
 HOS_PI_PACKAGE=/absolute/path/to/pinned/pi-installation
 ```
 
-Use an explicit `--backend gpu` with Q4/MTP, 128K, one slot and text input.
+Omit `--backend` or use `--backend gpu` with Q4/MTP, 128K, one slot and text input.
 Explorers, reviewers and triage workers can use the policy as read-only jobs.
 Writers must name the approved existing files with `--pi-writable-file`.
-Unspecified or automatic backend selection, NPU work, shared jobs and
+Automatic backend selection, NPU work, shared jobs and
 OpenCode-specific options keep their existing behavior. The policy covers
 new standalone headless jobs. See the [matched Q4/MTP evidence](bench/PI_OPENCODE.md).
 
+Explicit `--harness pi` also uses `HOS_PI_PACKAGE` if `--pi-package` is omitted.
 Use `--harness opencode` to override the policy for one job. Restore the
 operator setting to `opencode` to switch new jobs back. Assignments retain
 their original harness and package on resume. The installer preserves

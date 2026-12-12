@@ -1098,12 +1098,10 @@ def pi_worker_gpu_profile(settings):
 
 def select_new_worker_harness(args):
     """Resolve operator policy only for new public worker and assign invocations."""
-    explicit_backend = args.backend
-    args.backend = explicit_backend or "gpu"
     if args.harness is not None:
         return
     args.harness = "opencode"
-    if (explicit_backend != "gpu" or args.share or share_mode()
+    if (args.backend != "gpu" or args.share
             or args.opencode is not None or args.npu_profile is not None
             or (args.role not in PI_READ_ONLY_ROLES and not args.pi_writable_file)):
         return
@@ -1111,13 +1109,8 @@ def select_new_worker_harness(args):
     policy = settings.get("HOS_GPU_WORKER_HARNESS", os.environ.get("HOS_GPU_WORKER_HARNESS", "opencode"))
     if policy not in WORKER_HARNESSES:
         raise ValueError("HOS_GPU_WORKER_HARNESS must be opencode or pi")
-    if policy != "pi" or not pi_worker_gpu_profile(settings):
-        return
-    if args.pi_package is None:
-        args.pi_package = settings.get("HOS_PI_PACKAGE", os.environ.get("HOS_PI_PACKAGE"))
-    if not args.pi_package or not Path(args.pi_package).is_absolute():
-        raise ValueError("The Pi GPU worker policy requires an absolute HOS_PI_PACKAGE")
-    args.harness = "pi"
+    if policy == "pi" and not share_mode() and pi_worker_gpu_profile(settings):
+        args.harness = "pi"
 
 
 def pi_worker_options(args, root):
@@ -1126,10 +1119,13 @@ def pi_worker_options(args, root):
         raise ValueError("Pi workers require the GPU lane and explicit --share for gateway sharing")
     if getattr(args, "opencode", None) or getattr(args, "npu_profile", None):
         raise ValueError("Pi workers do not accept OpenCode or NPU options")
+    settings = host_env()
     saved = getattr(args, "pi_options", None)
     package = saved["package_prefix"] if saved is not None else getattr(args, "pi_package", None)
+    if saved is None and package is None:
+        package = settings.get("HOS_PI_PACKAGE", os.environ.get("HOS_PI_PACKAGE"))
     if not package or not Path(package).is_absolute():
-        raise ValueError("Pi workers require an absolute --pi-package path")
+        raise ValueError("Pi workers require an absolute --pi-package path or HOS_PI_PACKAGE")
     package = Path(package).resolve(strict=True)
     writable = saved["writable_files"] if saved is not None else getattr(args, "pi_writable_file", ()) or ()
     if writable and args.role in PI_READ_ONLY_ROLES:
@@ -1142,7 +1138,6 @@ def pi_worker_options(args, root):
             raise ValueError("Pi writable files must be named existing regular files in the worktree without symlinks")
     if len(set(writable)) != len(writable):
         raise ValueError("Pi writable files must be distinct")
-    settings = host_env()
     if not pi_worker_gpu_profile(settings):
         raise ValueError("Pi workers require the single-slot Q4/MTP 128K text profile")
     context = gpu_context(settings)
@@ -4338,7 +4333,7 @@ def main():
     pr = subs.add_parser("pr-read", help="Read an approved GitHub PR with fixed read-only gh commands")
     pr.add_argument("repository"); pr.add_argument("number", type=int); pr.add_argument("kind", choices=PR_READ_KINDS)
     w = subs.add_parser("worker")
-    w.add_argument("--backend",choices=("gpu","npu","auto"))
+    w.add_argument("--backend",choices=("gpu","npu","auto"),default="gpu")
     w.add_argument("--role",choices=ROLES,required=True)
     w.add_argument("--worktree",required=True); w.add_argument("--task",required=True)
     w.add_argument("--timeout",type=int,metavar="SECONDS",default=1800)
@@ -4360,7 +4355,7 @@ def main():
     a.add_argument("role", choices=ROLES)
     a.add_argument("--worktree", required=True); a.add_argument("--task", required=True)
     a.add_argument("--name", help="1-32 of a-z 0-9 - _ (default ROLE-xxxxxx)")
-    a.add_argument("--backend", choices=("gpu","npu","auto"))
+    a.add_argument("--backend", choices=("gpu","npu","auto"), default="gpu")
     a.add_argument("--timeout", type=int, metavar="SECONDS", default=1800)
     a.add_argument("--opencode"); a.add_argument("--npu-profile", choices=sorted(NPU_PROFILES))
     a.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")

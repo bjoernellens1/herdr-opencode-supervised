@@ -352,7 +352,7 @@ def probe(outside_netns, shared, operator_default):
                 require(status == 400 and not host.requests, "Missing authority was sent to the warm GPU provider")
             run(HC, "server", "start", "--json")
             try:
-                runtime = (("explorer", "--backend", "gpu", "--effort", "off") if operator_default
+                runtime = (("explorer", "--effort", "off") if operator_default
                            else ("light-editor", "--harness", "pi", "--pi-package", "/package"))
                 run(HOS, "assign", *runtime, "--name", NAME,
                     "--worktree", str(checkout), "--task", str(task), "--timeout", "25", *(("--share",) if shared else ()))

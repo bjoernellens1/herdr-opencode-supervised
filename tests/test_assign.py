@@ -467,7 +467,7 @@ class PiHeadless(Base):
         return argparse.Namespace(**(args | changes))
 
     def select_default(self, settings=None, **changes):
-        opts = {"HOS_GPU_WORKER_HARNESS": "pi", "HOS_PI_PACKAGE": str(self.package)}
+        opts = {"HOS_GPU_WORKER_HARNESS": "pi"}
         args = self.args(**({"role": "explorer", "harness": None, "pi_package": None} | changes))
         with patch.object(hos, "host_env", return_value=opts | (settings or {})):
             hos.select_new_worker_harness(args)
@@ -477,7 +477,7 @@ class PiHeadless(Base):
         settings = {"HOS_GPU_WORKER_HARNESS": "pi", "HOS_PI_PACKAGE": str(self.package)}
         for command in ("assign", "worker"):
             role = ["explorer"] if command == "assign" else ["--role", "explorer"]
-            argv = ["hos", command, *role, "--backend", "gpu", "--worktree", str(self.worktree), "--task", str(self.task)]
+            argv = ["hos", command, *role, "--worktree", str(self.worktree), "--task", str(self.task)]
             with (
                 self.subTest(command=command),
                 patch.object(sys, "argv", argv),
@@ -487,10 +487,11 @@ class PiHeadless(Base):
             ):
                 hos.main()
                 args, = launch.call_args.args
-                self.assertEqual((args.backend, args.harness, args.pi_package), ("gpu", "pi", str(self.package)))
+                self.assertEqual((args.backend, args.harness), ("gpu", "pi"))
+                self.assertEqual(hos.pi_worker_options(args, self.worktree)["package_prefix"], str(self.package))
 
     def test_operator_default_preserves_legacy_and_explicit_selections(self):
-        ineligible = ({"backend": None}, {"backend": "auto"}, {"backend": "npu"},
+        ineligible = ({"backend": "auto"}, {"backend": "npu"},
                       {"opencode": "/usr/bin/opencode"}, {"npu_profile": "light"},
                       {"role": "implementer"}, {"share": True}, {"harness": "opencode"})
         for changes in ineligible:
@@ -506,21 +507,36 @@ class PiHeadless(Base):
             with self.subTest(settings=settings):
                 self.assertEqual(self.select_default(settings).harness, "opencode")
         explicit = self.select_default({"HOS_GPU_WORKER_HARNESS": "opencode"},
-                                       backend=None, harness="pi", pi_package=str(self.package))
+                                       harness="pi", pi_package=str(self.package))
         self.assertEqual((explicit.backend, explicit.harness, explicit.pi_package), ("gpu", "pi", str(self.package)))
 
-    def test_operator_default_preserves_pi_write_scope_and_rejects_missing_package(self):
-        args = self.select_default(role="implementer", pi_writable_file=["editable.txt"])
-        self.out(hos.assign, args)
+    def test_operator_default_preserves_pi_write_scope(self):
+        with patch.object(hos, "host_env", return_value={"HOS_PI_PACKAGE": str(self.package)}):
+            args = self.select_default(role="implementer", pi_writable_file=["editable.txt"])
+            self.out(hos.assign, args)
+            for path in ("missing.txt", "linked.txt"):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "existing regular files"):
+                    hos.assign(self.select_default(role="implementer", pi_writable_file=[path]))
         record = hos.load_record("pi1")
         self.assertEqual(record["harness"], "pi")
         self.assertEqual(record["pi_options"]["writable_files"], ["editable.txt"])
-        for path in ("missing.txt", "linked.txt"):
-            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "existing regular files"):
-                hos.assign(self.select_default(role="implementer", pi_writable_file=[path]))
-        for package in ("", "relative"):
-            with self.subTest(package=package), self.assertRaisesRegex(ValueError, "absolute HOS_PI_PACKAGE"):
-                self.select_default({"HOS_PI_PACKAGE": package})
+
+    def test_explicit_pi_uses_configured_prefix_only_when_omitted(self):
+        override = self.root / "override-package"
+        override.mkdir()
+        with patch.object(hos, "host_env", return_value={"HOS_PI_PACKAGE": str(self.package)}):
+            implicit_prefix = hos.pi_worker_options(self.args(pi_package=None), self.worktree)
+            explicit_prefix = hos.pi_worker_options(self.args(pi_package=str(override)), self.worktree)
+        self.assertEqual(implicit_prefix["package_prefix"], str(self.package))
+        self.assertEqual(explicit_prefix["package_prefix"], str(override))
+        for settings in ({}, {"HOS_PI_PACKAGE": "relative"}):
+            with (
+                self.subTest(settings=settings),
+                patch.dict(os.environ, {"HOS_PI_PACKAGE": ""}),
+                patch.object(hos, "host_env", return_value=settings),
+                self.assertRaisesRegex(ValueError, "absolute --pi-package path"),
+            ):
+                hos.pi_worker_options(self.args(pi_package=None), self.worktree)
 
     def test_assignment_uses_normal_leases_and_preserves_exact_native_identity(self):
         self.out(hos.assign, self.args(pi_writable_file=["editable.txt"]))

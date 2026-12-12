@@ -58,33 +58,42 @@ and digests. Both runs use zero model requests.
 ## Reviewed Claude-Mem observation export
 
 `hos-context claude-mem-export` prepares one digest-only artifact from a
-reviewed native Claude-Mem 17.3.5 observation of a Codex 0.177.3 shell call.
+reviewed native Claude-Mem 17.3.5 observation of a Codex 0.177.3 shell call
+or a Claude Code 2.1.345 Bash call.
 Use a standalone SQLite snapshot in an owner-only directory and approve its
 SHA-256. Select the exact Claude-Mem project label and native observation ID.
 The branch-bound HOS checkpoint must already reference the metadata capture
-for the exact Codex rollout and active task.
+for the exact native session and active task.
 
 ```bash
 hos-context claude-mem-export --approve \
   --project "$project" --holder "$holder" --generation "$generation" \
   --expect-sequence "$sequence" --task "$task" --checkout "$checkout" \
   --artifact-root "$artifacts" --transcript-evidence "$evidence_id" \
-  --native-transcript "$rollout" --observer-project "$observer_project" \
+  --native-transcript "$transcript" --observer-project "$observer_project" \
   --observation-id "$observation_id" --snapshot "$snapshot" \
   --snapshot-sha256 "$snapshot_sha256"
 ```
 
-The export verifies one linked native Bash call, including the tool-use ID,
-command, and successful shell output, against the sealed rollout. It reads
-the selected snapshot in memory with SQLite writes disabled. Supported
-output uses the untruncated Codex shell result format. Generated observation
-prose, tool input and output, and raw transcript text stay private. Review
-the returned digest and use the separate `handover-memory-attach --approve`
-operation to attach it to the current checkpoint.
+The exporter checks the current holder and checkpoint sequence, the approved
+Git branch and revision, the attached capture's digest, and the original
+transcript hash recorded in that capture. It reads the selected SQLite snapshot
+in memory with writes disabled. The observation must match the captured
+session, provider, checkout, tool-use ID, and command. Supported output is
+the untruncated Codex shell result or a successful Claude Bash result with
+matching stdout and no stderr. Claude's paired assistant call and user
+result must belong to the approved branch. The artifact records the logical
+HOS scope, the approved capture ID and transcript hash, and digests of the
+snapshot and exact observation binding. The tool-use ID, command, stdout,
+observer prose, and raw transcript stay in the private source files. Review
+the returned digest and use `handover-memory-attach --approve` to attach it.
 
 Attachment and handover reads verify that generated Memex and Claude-Mem
-exports still cite the exact approved Codex capture. Replacing that capture
-at the same Git revision makes an older export stale. Manual memory artifacts
+exports still cite the exact approved native capture. Replacing that capture
+at the same Git revision makes an older export stale. New Claude-Mem artifacts
+also record the approved branch. A same-HEAD alias makes those exports stale
+until the approved branch is restored. Earlier Codex exports without a branch
+continue to use their existing capture checks. Manual memory artifacts
 without generated transcript provenance use the checkpoint's metadata and
 digest checks.
 
@@ -100,3 +109,13 @@ In the replay the exporter refused changes to the approval scope, snapshot
 digest, observation selection, session, and tool-use evidence. The successful
 export preserved the snapshot, observer database, and HOS ledger byte for
 byte. Explicit attachment advanced the checkpoint once under the same owner.
+
+The private Claude replay ran one native Bash call and the stock Claude-Mem
+hook against scripted loopback providers. Changing stdout or the tool-use ID
+in the approved snapshot prevented export. The successful digest-only export
+preserved the ledger and observer files, and explicit attachment verified.
+
+```bash
+python3 -B tests/fixtures/private_claude_mem_observer.py \
+  --check-claude-export --archive "$archive" --bun "$bun" --node "$node" --claude "$claude"
+```

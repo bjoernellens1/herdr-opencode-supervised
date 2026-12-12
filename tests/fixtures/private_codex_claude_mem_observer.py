@@ -295,6 +295,7 @@ def verify_export_attachment(data, observation_id, session, checkout, revision, 
             and not any(snapshot.with_name(snapshot.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")),
             "export altered custody or native data, or did not reuse the content-addressed file")
     require(hashlib.sha256(raw).hexdigest() == first["sha256"] and artifact.stat().st_mode & 0o777 == 0o600
+            and json.loads(raw)["branch"] == approved["branch"]
             and all(value.encode() not in raw for value in private),
             "memory artifact exposed native content or mismatched its digest")
 

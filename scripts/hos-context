@@ -31,7 +31,7 @@ BINARIES = ("hc", "herdr-app", "hos", "claude", "codex", "opencode", "node",
 MEMEX_FIELDS = ("machine", "role", "source", "source_path", "session_id", "record_id", "text")
 MEMEX_MAX_OUTPUT = 128 * 1024
 MEMEX_MAX_LIMIT = 12
-MEMEX_TRANSCRIPT_SOURCES = ("codex", "claude")
+REVIEWED_TRANSCRIPT_SOURCES = ("codex", "claude")
 CLAUDE_MEM_SNAPSHOT_BYTES = 64 * 1024 * 1024
 CLAUDE_MEM_RECORD_BYTES = 16 * 1024
 
@@ -374,7 +374,7 @@ def memex_find(args):
         return 1
 
 
-def transcript_export_anchor(store, args, checkout, artifacts, directory, *, sources=("codex",)):
+def transcript_export_anchor(store, args, checkout, artifacts, directory):
     scope = store["checkpoint_scope_args"](args)
     review = store["handover_read"](args.project, scope=scope)
     handover = review["handover"]
@@ -387,7 +387,8 @@ def transcript_export_anchor(store, args, checkout, artifacts, directory, *, sou
     if not any(row["id"] == args.task and row["state"] == "active" for row in checkpoint["tasks"]):
         raise ValueError("memory export requires an approved active task")
     ref = next((row for row in checkpoint["evidence"] if row["id"] == args.transcript_evidence), None)
-    if (ref is None or (ref["kind"], ref["task"]) != ("transcript", args.task) or ref["source"] not in sources
+    if (ref is None or (ref["kind"], ref["task"]) != ("transcript", args.task)
+            or ref["source"] not in REVIEWED_TRANSCRIPT_SOURCES
             or ref["id"] != f"{ref['source']}-{ref['sha256'][:24]}"
             or ref["path"] != f"{ref['source']}-{ref['sha256']}.jsonl"):
         raise ValueError("memory export requires the task's exact attached native capture")
@@ -485,7 +486,7 @@ def memex_export(args):
             raise ValueError("memory export requires a private artifact directory")
         if artifacts.is_relative_to(index) or index.is_relative_to(artifacts):
             raise ValueError("the private evidence directory and Memex index must be separate")
-        anchor = transcript_export_anchor(store, args, checkout, artifacts, directory, sources=MEMEX_TRANSCRIPT_SOURCES)
+        anchor = transcript_export_anchor(store, args, checkout, artifacts, directory)
         _, handover, ref, source_digest, assistant_events = anchor
         checkpoint = handover["checkpoint"]
         source, session = ref["source"], ref["session"]
@@ -509,7 +510,7 @@ def memex_export(args):
         if (hashlib.sha256(native).hexdigest() != source_digest or count != assistant_events
                 or not contains_record(native, record, store["handover_json"])):
             raise ValueError("cited record does not match the exact captured native transcript")
-        if transcript_export_anchor(store, args, checkout, artifacts, directory, sources=MEMEX_TRANSCRIPT_SOURCES) != anchor:
+        if transcript_export_anchor(store, args, checkout, artifacts, directory) != anchor:
             raise ValueError("approved export scope changed during verification")
 
         payload = {"project": args.project, "repository": checkpoint["repository"],
@@ -553,7 +554,7 @@ def claude_mem_snapshot(store, path, digest):
     return raw
 
 
-def claude_mem_observation(snapshot, observation_id, session, project, checkout):
+def claude_mem_observation(snapshot, observation_id, session, project, checkout, source):
     with closing(sqlite3.connect(":memory:")) as db:
         db.deserialize(snapshot)
         db.execute("PRAGMA trusted_schema = OFF")
@@ -579,13 +580,13 @@ def claude_mem_observation(snapshot, observation_id, session, project, checkout)
             FROM sdk_sessions WHERE memory_session_id = ? LIMIT 2
         """, (observation["memory_session_id"],)).fetchall()
     scope = {
-        "project": project, "platform_source": "codex", "content_session_id": session,
+        "project": project, "platform_source": source, "content_session_id": session,
     }
     if (observation["project"] != project or dict(sdk) != scope
             or observed["memory_session_id"] != observation["memory_session_id"]
             or any(observed[key] != value for key, value in scope.items())
             or (observed["cwd"], observed["tool_name"]) != (str(checkout), "Bash")):
-        raise ValueError("the observation does not match the approved Codex scope")
+        raise ValueError("the observation does not match the approved native scope")
     for key in ("tool_use_id", "tool_input", "tool_response"):
         if (not isinstance(observed[key], str) or not observed[key]
                 or len(observed[key].encode()) > CLAUDE_MEM_RECORD_BYTES):
@@ -624,6 +625,48 @@ def verify_observed_codex_tool(native, observed, parse):
         raise ValueError("the tool response does not match the exact native shell output")
 
 
+def verify_observed_claude_tool(native, observed, parse, branch):
+    frames = []
+    for line in native.splitlines():
+        if not line.strip():
+            continue
+        row = parse(line)
+        if row.get("type") not in {"assistant", "user"}:
+            continue
+        message = row.get("message", {})
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if ((kind == "tool_use" and part.get("id") == observed["tool_use_id"])
+                    or (kind == "tool_result" and part.get("tool_use_id") == observed["tool_use_id"])):
+                frames.append((row, message, part))
+    (assistant, first, call), (user, second, result) = frames
+    arguments, output = call.get("input"), user.get("toolUseResult")
+    call_id = assistant.get("uuid")
+    if ((assistant["type"], first.get("role"), call["type"], call.get("name")) != ("assistant", "assistant", "tool_use", "Bash")
+            or (user["type"], second.get("role"), result["type"]) != ("user", "user", "tool_result")
+            or not isinstance(call_id, str) or not call_id
+            or user.get("parentUuid") != call_id or user.get("sourceToolAssistantUUID") != call_id
+            or (assistant.get("gitBranch"), user.get("gitBranch")) != (branch, branch)
+            or assistant.get("isApiErrorMessage", False) is not False
+            or assistant.get("isCompactSummary", False) is not False
+            or not isinstance(arguments, dict) or set(arguments) != {"command"}
+            or not isinstance(arguments["command"], str) or not arguments["command"]
+            or parse(observed["tool_input"]) != arguments):
+        raise ValueError("the observation does not match the exact native Claude Bash call")
+    if (result.get("is_error") is not False or not isinstance(output, dict)
+            or set(output) != {"stdout", "stderr", "interrupted", "isImage", "noOutputExpected"}
+            or not isinstance(output["stdout"], str) or not output["stdout"]
+            or output["stderr"] != "" or any(output[key] is not False for key in ("interrupted", "isImage", "noOutputExpected"))
+            or result.get("content") != output["stdout"]
+            or json.dumps(parse(observed["tool_response"]), sort_keys=True) != json.dumps(output, sort_keys=True)):
+        raise ValueError("the observation does not match the exact successful Claude Bash output")
+
+
 def claude_mem_export(args):
     capture = runpy.run_path(str(HERE / "hos-handover-capture"))
     store = capture["STORE"]
@@ -642,26 +685,36 @@ def claude_mem_export(args):
         anchor = transcript_export_anchor(store, args, checkout, artifacts, directory)
         _, handover, ref, source_digest, assistant_events = anchor
         checkpoint = handover["checkpoint"]
-        session = ref["session"]
+        session, source = ref["session"], ref["source"]
         branch = checkpoint.get("branch")
         if not branch:
             raise ValueError("the observation export requires a branch-bound checkpoint")
-        native_root = transcript.parents[3]
-        native = capture["codex_log"](native_root, transcript, session, checkout, checkpoint["revision"],
-                                     store["cloud_directory"](native_root))
-        if (hashlib.sha256(native).hexdigest() != source_digest
-                or capture["codex_metadata"](native, checkout) != assistant_events
-                or "refs/heads/" + store["handover_json"](native.splitlines()[0])["payload"]["git"]["branch"] != branch):
+        parse = store["handover_json"]
+        if source == "codex":
+            native_root = transcript.parents[3]
+            native = capture["codex_log"](native_root, transcript, session, checkout, checkpoint["revision"],
+                                         store["cloud_directory"](native_root))
+            count = capture["codex_metadata"](native, checkout)
+            if "refs/heads/" + parse(native.splitlines()[0])["payload"]["git"]["branch"] != branch:
+                raise ValueError("the native rollout is from a different branch")
+        else:
+            native_root = transcript.parent
+            native = capture["claude_log"](native_root, transcript, session, store["cloud_directory"](native_root))
+            count = capture["claude_metadata"](native, session, checkout)
+        if hashlib.sha256(native).hexdigest() != source_digest or count != assistant_events:
             raise ValueError("the native rollout no longer matches the approved transcript")
         snapshot = claude_mem_snapshot(store, database, args.snapshot_sha256)
-        observed = claude_mem_observation(snapshot, args.observation_id, session, args.observer_project, checkout)
-        verify_observed_codex_tool(native, observed, store["handover_json"])
+        observed = claude_mem_observation(snapshot, args.observation_id, session, args.observer_project, checkout, source)
+        if source == "codex":
+            verify_observed_codex_tool(native, observed, parse)
+        else:
+            verify_observed_claude_tool(native, observed, parse, branch.removeprefix("refs/heads/"))
         if transcript_export_anchor(store, args, checkout, artifacts, directory) != anchor:
             raise ValueError("approved export scope changed during verification")
 
         binding = json.dumps([args.observation_id, observed], sort_keys=True, separators=(",", ":")).encode()
         payload = {"project": args.project, "repository": checkpoint["repository"],
-                   "revision": checkpoint["revision"], "source": "claude-mem", "task": args.task,
+                   "revision": checkpoint["revision"], "branch": branch, "source": "claude-mem", "task": args.task,
                    "provenance": {"snapshot_sha256": args.snapshot_sha256,
                                   "observation_binding_sha256": hashlib.sha256(binding).hexdigest(),
                                   "transcript_evidence": ref["id"], "transcript_sha256": source_digest}}
@@ -707,15 +760,15 @@ def main():
         epilog="Review the returned digest and use the separate handover-memory-attach command to attach it.",
     )
     observer_export = subs.add_parser(
-        "claude-mem-export", help="prepare digest-only evidence for one observation of a native Codex tool call",
+        "claude-mem-export", help="prepare digest-only evidence for one observation of a native Codex or Claude tool call",
         epilog="Review the returned digest and use the separate handover-memory-attach command to attach it.",
     )
     shared_export_args = (
         ("project", "explicit HOS project"), ("holder", "current active owner"), ("task", "approved active task"),
-        ("checkout", "exact Git checkout recorded by the Codex rollout"),
+        ("checkout", "exact Git checkout recorded by the native transcript"),
         ("artifact-root", "private evidence directory holding the attached capture"),
-        ("native-transcript", "exact canonical path of the captured Codex rollout"),
-        ("transcript-evidence", "attached HOS Codex transcript evidence ID"),
+        ("native-transcript", "exact canonical path of the captured native transcript"),
+        ("transcript-evidence", "attached HOS native transcript evidence ID"),
     )
     for subcommand in (export, observer_export):
         for flag, description in shared_export_args:

@@ -1562,6 +1562,11 @@ def handover_path(value):
             and not {".", ".."}.intersection(value.split("/")))
 
 
+def handover_branch(value):
+    return (handover_prose(value, 255) and value.startswith("refs/heads/")
+            and subprocess.run(["git", "check-ref-format", value], capture_output=True, timeout=2).returncode == 0)
+
+
 def handover_rows(checkpoint, key, size, fields, primary):
     rows = checkpoint[key]
     if not isinstance(rows, list) or len(rows) > size:
@@ -1590,9 +1595,7 @@ def validate_checkpoint(checkpoint):
     fields = "repository revision plan tasks assignments pending_decisions evidence"
     if isinstance(checkpoint, dict) and "branch" in checkpoint:
         fields += " branch"
-        branch = checkpoint["branch"]
-        if (not handover_prose(branch, 255) or not branch.startswith("refs/heads/")
-                or subprocess.run(["git", "check-ref-format", branch], capture_output=True, timeout=2).returncode):
+        if not handover_branch(checkpoint["branch"]):
             raise Usage("checkpoint branch must be a full Git refs/heads reference")
     if (not handover_object(checkpoint, fields) or not handover_path(checkpoint["repository"])
             or not handover_match(checkpoint["revision"], HANDOVER_REVISION)):
@@ -2607,11 +2610,16 @@ def memory_export_binding(root, ref, payload, project, checkpoint, root_identity
     if capture is None:
         return "stale"
     native_source = capture["source"]
-    allowed_sources = ("codex", "claude") if source == "memex" else ("codex",)
-    if ((capture["kind"], capture["task"]) != ("transcript", ref["task"]) or native_source not in allowed_sources
+    if ((capture["kind"], capture["task"]) != ("transcript", ref["task"]) or native_source not in ("codex", "claude")
             or capture["id"] != f"{native_source}-{capture['sha256'][:24]}"
             or capture["path"] != f"{native_source}-{capture['sha256']}.jsonl"):
         return "conflicting"
+    if source == "claude-mem" and (native_source == "claude" or "branch" in payload):
+        branch = payload.get("branch")
+        if not handover_branch(branch):
+            return "conflicting"
+        if branch != checkpoint.get("branch"):
+            return "stale"
     return artifact_check(root, capture, project, checkpoint, source_sha256=provenance["transcript_sha256"],
                           root_identity=root_identity)["status"]
 

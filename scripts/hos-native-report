@@ -1,0 +1,108 @@
+#!/usr/bin/python3 -I
+"""One-purpose scoped `hos report` client and its launch-owned socket handler."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+
+
+SOCKET = "/run/hos-report.sock"
+MAX_FRAME = 25000
+REPORT_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
+
+
+def report_input(text, report_id):
+    if not isinstance(text, str) or not text.strip() or "\0" in text or len(text.encode()) > 4000:
+        raise ValueError("Give 1-4000 bytes of plain report text")
+    if report_id is not None and (not isinstance(report_id, str) or not REPORT_ID.fullmatch(report_id)):
+        raise ValueError("Invalid report ID")
+    return text.strip(), report_id
+
+
+def read_frame(stream):
+    raw = stream.readline(MAX_FRAME + 1)
+    if len(raw) > MAX_FRAME or not raw.endswith(b"\n"):
+        raise ValueError("Invalid report frame")
+    return json.loads(raw)
+
+
+def frame(value):
+    return json.dumps(value, separators=(",", ":")).encode() + b"\n"
+
+
+def proc_identity(pid):
+    fields = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b") ")[2].split()
+    return int(fields[1]), fields[19]
+
+
+def owned_peer(connection, owner):
+    credentials = struct.Struct("3i")
+    current, uid, _ = credentials.unpack(connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size))
+    if uid != os.geteuid() or current <= 1:
+        return False
+    for _ in range(64):
+        parent, start = proc_identity(current)
+        if (current, start) == owner:
+            return True
+        if parent <= 1:
+            break
+        current = parent
+    return False
+
+
+class ReportRequest(socketserver.StreamRequestHandler):
+    timeout = 2
+
+    def handle(self):
+        response = {"ok": False}
+        try:
+            if not owned_peer(self.connection, self.server.owner):
+                raise ValueError("foreign report process")
+            request = read_frame(self.rfile)
+            if not isinstance(request, dict) or set(request) != {"text", "id"}:
+                raise ValueError("invalid report request")
+            text, report_id = report_input(request["text"], request["id"])
+            if not owned_peer(self.connection, self.server.owner):
+                raise ValueError("report process exited")
+            response = {"ok": True, "id": self.server.publish(text, report_id)}
+        except (OSError, ValueError, RuntimeError, IndexError, RecursionError, subprocess.SubprocessError):
+            pass
+        try:
+            self.wfile.write(frame(response))
+        except OSError:
+            pass
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="hos")
+    parser.add_argument("command", choices=("report",))
+    parser.add_argument("--id")
+    parser.add_argument("text", nargs="+")
+    args = parser.parse_args()
+    try:
+        text, report_id = report_input(" ".join(args.text), args.id)
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(30)
+            connection.connect(SOCKET)
+            connection.sendall(frame({"text": text, "id": report_id}))
+            with connection.makefile("rb") as stream:
+                receipt = read_frame(stream)
+        report_id = receipt.get("id") if isinstance(receipt, dict) else None
+        if not isinstance(report_id, str) or not REPORT_ID.fullmatch(report_id) or receipt.get("ok") is not True:
+            raise RuntimeError("The scoped report was not confirmed")
+        print(f"stored report {report_id}")
+        return 0
+    except (OSError, ValueError, RuntimeError):
+        print("The scoped report was not confirmed", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

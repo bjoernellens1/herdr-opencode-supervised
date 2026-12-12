@@ -17,6 +17,7 @@ import select
 import shutil
 import signal
 import socket
+import socketserver
 import sqlite3
 import statistics
 import stat
@@ -1214,7 +1215,7 @@ def worker(args, track=None, *, task_text=None, managed=None):
         if managed is not None:
             verify_managed_worker(managed, root)
             if scoped_pi:
-                await_managed_pi_dispatch(managed)
+                await_managed_worker_dispatch(managed, "Scoped Pi")
                 verify_managed_worker(managed, root, applied=True)
                 pi_spec, resume = prepare_managed_pi(args, root, managed)
                 pi_shared_owner()
@@ -2758,6 +2759,15 @@ def managed_controller(request, command, *args):
     return managed_object(result.stdout)
 
 
+def managed_worker_payload_digest(request):
+    payload = {key: request[key] for key in ("cwd", "git_common_dir", "expected_head", "name", "role", "task", "mode")}
+    if request["mode"] == "shared-gpu-q4-pi":
+        payload["pi"] = request["pi"]
+    if request["mode"] == "native-npu-report":
+        payload.update(opencode=request["opencode"], profile=request["profile"])
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def verify_managed_worker(request, root, *, applied=False):
     worktree_identity = hashlib.sha256(os.fsencode(root)).hexdigest()
     common_dir = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve(strict=True)
@@ -2769,11 +2779,8 @@ def verify_managed_worker(request, root, *, applied=False):
     if checked.get("managed") is not True or checked.get("ok") is not True:
         raise RuntimeError("native worker requires current managed ownership")
     event = managed_controller(request, "action-status", request["action_id"])
-    payload = {key: request[key] for key in ("cwd", "git_common_dir", "expected_head", "name", "role", "task", "mode")}
+    digest = managed_worker_payload_digest(request)
     scoped_pi = request["mode"] == "shared-gpu-q4-pi"
-    if scoped_pi:
-        payload["pi"] = request["pi"]
-    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     target = f"worktree:{request['core']}:{worktree_identity}"
     authority = {key: request[key] for key in ("project", "holder", "generation")}
     authority.update(id=request["action_id"], kind="spawn", target=target, payload_sha256=digest)
@@ -2828,7 +2835,7 @@ def verify_managed_parent(request, activation, launch_generation):
         raise RuntimeError("native worker requires an audited local supervisor rebind")
 
 
-def await_managed_pi_dispatch(request):
+def await_managed_worker_dispatch(request, label):
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         action = managed_controller(request, "action-status", request["action_id"])
@@ -2837,7 +2844,7 @@ def await_managed_pi_dispatch(request):
         if action.get("state") != "reserved":
             break
         time.sleep(0.1)
-    raise RuntimeError("Scoped Pi requires an applied native dispatch receipt before inference")
+    raise RuntimeError(f"{label} requires an applied native dispatch receipt before inference")
 
 
 def managed_pi_action_id(project, action_id):
@@ -2995,6 +3002,103 @@ def warm_managed_gpu():
     verify_managed_gpu()
 
 
+def publish_native_worker_report(request, root, text, retry_id):
+    verify_managed_worker(request, root, applied=True)
+    project, action = request["project"], request["action_id"]
+    reference = f"{request['core']}:{os.environ['HC_TERMINAL_ID']}"
+    retry = ["id", retry_id] if retry_id is not None else ["text", text]
+    identity = ["hos-native-worker-report", project, action, reference, retry]
+    report_id = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()[:32]
+    try:
+        managed_controller(request, "report", "--worker", request["name"], f"--text={text}", "--id", report_id,
+                           "--spawn", action, "--reference", reference, "--holder", request["holder"],
+                           "--generation", str(request["generation"]), "--native-provenance")
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError):
+        # A committed receipt can survive a lost controller reply.
+        pass
+    stored = managed_controller(request, "native-report-source", report_id)
+    expected = {"project": project, "action_id": action, "report_id": report_id, "reference": reference,
+                "holder": request["holder"], "generation": request["generation"], "worker": request["name"],
+                "target": f"worktree:{request['core']}:{hashlib.sha256(os.fsencode(root)).hexdigest()}",
+                "payload_sha256": managed_worker_payload_digest(request),
+                "report_sha256": hashlib.sha256(text.encode()).hexdigest()}
+    if any(stored.get(key) != value for key, value in expected.items()):
+        raise RuntimeError("Stored report does not match the owned native worker")
+    verify_managed_worker(request, root, applied=True)
+    return report_id
+
+
+def managed_native_npu_worker(request):
+    root = Path(request["cwd"]).resolve(strict=True)
+    cli = Path(request["opencode"])
+    here = Path(__file__).resolve().parent
+    client = here / "hos-native-report"
+    sandbox_module = here / "hos-managed-chat-sandbox"
+    parent = runpy.run_path(str(here / "hos-managed-acp-parent.py"))
+    parent["require_separate_workspace"](root, here, cli, client, sandbox_module, sys.executable,
+                                         herdr_status_socket(), *parent["supervisor_authority_paths"](os.environ))
+    if not cli.is_absolute() or cli.resolve(strict=True) != cli or not cli.is_file():
+        raise ValueError("Scoped NPU reporting needs the canonical native OpenCode path")
+    with cli.open("rb") as stream:
+        if stream.read(4) != b"\x7fELF":
+            raise ValueError("Scoped NPU reporting requires a native Linux OpenCode binary")
+    verify_managed_worker(request, root)
+    await_managed_worker_dispatch(request, "Scoped NPU report worker")
+    backend, role = "npu", "explorer"
+    model = f"hos-npu/{request['profile']}"
+    sandbox = runpy.run_path(str(sandbox_module))
+    report = runpy.run_path(str(client))
+    config = managed_chat_config(backend, model, role, local_opencode_config(backend, role, model, gateway=True))
+    for key in ("mcp", "plugins", "plugin"):
+        config.pop(key, None)
+    config["agents"]["hos-explorer"]["system"] = (
+        "Explore the approved checkout read-only. HOS has verified the pinned revision and Git metadata is hidden. "
+        "When finished, execute hos report with a short plain-text result."
+    )
+    with contextlib.ExitStack() as stack:
+        worktree_lock(stack, root)
+        acquire(stack, ["agent-npu"])
+        verify_managed_worker(request, root, applied=True)
+        if require_opencode_v2(str(cli)) != "opencode v2.5.1":
+            raise ValueError("Scoped NPU reporting requires OpenCode 2.5.1")
+        ensure_gateway(backend)
+        scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="hos-native-worker-")))
+        data = scratch / "data"
+        data.mkdir(mode=0o700)
+        port, model_id, overlay = sandbox["route_config"]({"HOS_MANAGED_CHAT_BACKEND": backend,
+                                                          "OPENCODE_CONFIG_CONTENT": json.dumps(config)})
+        sandbox["owned_paths"]({"HOS_MANAGED_CHAT_WORKTREE": str(root), "HOS_MANAGED_CHAT_STATE": str(data),
+                                "HOS_MANAGED_CHAT_OPENCODE": str(cli)})
+        model_socket, report_socket = scratch / "model.sock", scratch / "report.sock"
+        command = sandbox["sandbox_command"](root, data, cli, model_socket, port, overlay,
+                                              native_report=(report_socket, client, request["task"]))
+        relay = stack.enter_context(sandbox["GatewayRelay"](
+            str(model_socket), port, model_id, authorize_post=lambda: verify_managed_worker(request, root, applied=True),
+        ))
+        listener = stack.enter_context(socketserver.UnixStreamServer(str(report_socket), report["ReportRequest"]))
+        listener.publish = lambda text, retry: publish_native_worker_report(request, root, text, retry)
+        model_thread = threading.Thread(target=relay.serve_forever, kwargs={"poll_interval": .05})
+        model_thread.start()
+        stack.callback(model_thread.join)
+        stack.callback(relay.shutdown)
+        child = sp.Popen(command, env=sandbox["BASE_ENV"], cwd=root)
+        try:
+            listener.owner = (child.pid, report["proc_identity"](child.pid)[1])
+            report_thread = threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": .05})
+            report_thread.start()
+            stack.callback(report_thread.join)
+            stack.callback(listener.shutdown)
+            return child.wait(timeout=1800)
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=4)
+                except sp.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+
 def managed_worker(raw):
     if len(raw.encode()) > 120000:
         raise ValueError("managed worker request is too large")
@@ -3002,10 +3106,12 @@ def managed_worker(raw):
     keys = {"cwd", "git_common_dir", "expected_head", "name", "role", "task", "mode", "project",
             "holder", "generation", "core", "action_id", "parent", "activation_id"}
     scoped_pi = request.get("mode") == "shared-gpu-q4-pi"
-    if (request.keys() != (keys | {"pi"} if scoped_pi else keys)
+    native_report = request.get("mode") == "native-npu-report"
+    extras = {"pi"} if scoped_pi else {"opencode", "profile"} if native_report else set()
+    if (request.keys() != keys | extras
             or type(request["generation"]) is not int or request["generation"] < 1
             or not all(isinstance(request[key], str) for key in keys - {"generation"})
-            or (not scoped_pi and (request["mode"] != "shared-gpu-q8"
+            or (not (scoped_pi or native_report) and (request["mode"] != "shared-gpu-q8"
                                   or request["role"] not in {"implementer", "tester", "reviewer"}))
             or request["role"] not in ROLES
             or not NAME_RE.fullmatch(request["name"]) or not request["task"].strip() or "\0" in request["task"]
@@ -3014,13 +3120,18 @@ def managed_worker(raw):
             or not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", request[key])
                        for key in ("project", "holder", "action_id"))
             or not re.fullmatch(r"[a-f0-9]{32}", request["core"])
-            or (not (scoped_pi and request["activation_id"] == request["parent"] == "")
+            or (not ((scoped_pi or native_report) and request["activation_id"] == request["parent"] == "")
                 and (not re.fullmatch(r"[a-f0-9]{32}", request["activation_id"])
                      or not re.fullmatch(r"t[0-9a-z]+", request["parent"])))):
-        raise ValueError("invalid managed GPU worker request")
+        raise ValueError("invalid managed worker request")
     for key in list(os.environ):
         if key.startswith("GIT_"):
             os.environ.pop(key)
+    if native_report:
+        if (request["role"] != "explorer" or request["profile"] != "light" or request["activation_id"] or request["parent"]
+                or not isinstance(request["opencode"], str)):
+            raise ValueError("invalid scoped native NPU worker request")
+        return managed_native_npu_worker(request)
     os.environ["HOS_SHARE"] = "gpu"
     args = argparse.Namespace(worktree=request["cwd"], role=request["role"], backend="gpu",
                               timeout=1800, opencode=None, harness="opencode", name=request["name"])

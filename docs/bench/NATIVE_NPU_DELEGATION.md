@@ -37,3 +37,16 @@ released the service and experiment leases.
 
 The verification receipt SHA-256 is
 `9cf34284a11729a2500fe1b444a630443314a2d849b6150a25f96a63bdfb6824`.
+
+## Worker-authored scoped reporting
+
+Set `HOS_MCP_NATIVE_NPU_OPENCODE` to the canonical native OpenCode 2.5.1 binary on an explicitly scoped supervisor adapter. An explorer request with `native_report: true` selects the opt-in headless NPU `light` route. The operator's approval must include the usual spawn fields and `mode: "native-npu-report"`, `profile: "light"`, and `opencode` set to the canonical binary path in the sorted JSON payload. The approval target remains the exact core and linked worktree. The task receives a read-only checkout.
+
+The OpenCode shell invokes `hos report` in the worker sandbox. A dedicated socket accepts only report text and an optional retry ID. The launcher checks the sending process descends from its exact sandbox child, verifies the applied spawn, and returns success after the report and its provenance are in the private ledger. Identical retries return the same report ID. The supervisor reads the report from its project inbox and can read its origin from the checkout with `scripts/hos-supervisor --project PROJECT native-report-source REPORT_ID`. For an installed runtime, use `$HOME/.local/lib/herdr-opencode-supervised/hos-supervisor` with the same arguments.
+
+```bash
+/usr/bin/python3 -B tests/fixtures/private_hos_native_worker_reports.py \
+  --hc "$HOME/.local/bin/hc" --opencode "$HOME/.npm-global/bin/opencode"
+```
+
+The CPU test uses a credential-free scripted loopback gateway. It exercises the real OpenCode shell twice, checks the same durable receipt both times, and refuses a same-user process from outside the worker. A generation change during an admitted request leaves the response in flight, but the retired worker's next report is refused and its next generation request never reaches the provider. The default inbox and checkout stay clean, and the private runtime is removed. Physical qualification of this worker-authored route remains outstanding.

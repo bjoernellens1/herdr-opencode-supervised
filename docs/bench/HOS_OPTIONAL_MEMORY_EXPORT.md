@@ -19,10 +19,15 @@ format. It supplies the HOS project, repository, task and observed Git revision.
 The activated handover reader sees no reference until the current holder saves
 it with the expected checkpoint sequence. The former holder and a stale
 sequence both fail to attach it. The reader reports `verified` at the original
-revision and `stale` for the same attachment bytes after an explicit checkpoint
-save at the next Git revision. Both reads preserve the active task, pending
-review, required plan and artifact, and prior acknowledgment. The MCP response
-omits the native memory text and citation ID.
+revision, `missing` when the exact attachment is removed, and `conflicting`
+when replacement bytes disagree with the recorded digest. Restoring the original
+bytes returns `verified` at the same checkpoint sequence. An explicit checkpoint
+save at the next Git revision makes the same attachment `stale`.
+
+Each read preserves the current owner and generation, active task, pending
+decision, required plan and artifact, and the states of one acknowledged
+report and one pending report. The MCP responses omit the native memory text,
+citation ID, and replacement payload.
 
 Verified with Herdr 0.1.23, OpenCode 2.5.1 and Memex 0.37.0 in a private loopback
 namespace. Herdr launches the real OpenCode terminal and the fixture calls the

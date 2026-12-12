@@ -148,3 +148,9 @@ invocation and verifies the original selector bytes and mode.
 This check covers an active native foreground request under the exclusive
 reservation. The ordinary foreground `agent-npu` gate and native observer
 retry are covered separately above.
+
+The physical contention trial on 2026-12-12 passed on `minicpm5:15b-a2.5b`.
+The observer returned 503 with a 60-second retry after the first native
+output. More output followed and the stream finished on the same FastFlowLM
+invocation. The handler never acquired the NPU or forwarded an observer
+request. The owned invocation shut down and the original selector was restored.

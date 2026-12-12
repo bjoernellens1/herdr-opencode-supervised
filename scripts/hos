@@ -478,20 +478,22 @@ def pi_gpu_settings():
 
 def pi_shared_gpu_profile():
     """Attest the running GPU unit independently of the gateway admission state."""
-    relative = pi_gpu_settings()
+    return attest_pi_gpu_profile(pi_gpu_settings(), 131072)
+
+def attest_pi_gpu_profile(relative, context):
     identity = pi_shared_gpu_identity()
     argv = os.fsdecode(Path(f"/proc/{identity['unit'][1]}/cmdline").read_bytes()).rstrip("\0").split("\0")
     path = f"/models/{relative}"
-    expected = {"--speculative": "mtp", "--context": "131072", "--sessions": "1",
+    expected = {"--speculative": "mtp", "--context": str(context), "--sessions": "1",
                 "--served-model-name": MODELS["gpu"], "--model": path}
     code, raw = gufo_probe("/props")
     props = telemetry_json(raw)
     if ("--dflash-model" in argv or not all([arg for option, arg in zip(argv, argv[1:]) if option == flag] == [value]
                 for flag, value in expected.items()) or code != 200 or not isinstance(props, dict)
             or props.get("model_path") != path or gufo_model_info(raw) != {
-                "model": MODELS["gpu"], "context_per_slot_tokens": 131072, "configured_slots": 1, "vision": False}
+                "model": MODELS["gpu"], "context_per_slot_tokens": context, "configured_slots": 1, "vision": False}
             or pi_shared_gpu_identity() != identity):
-        raise RuntimeError("The active Gufo invocation does not match the shared Pi profile")
+        raise RuntimeError("The active Gufo invocation does not match the approved Pi profile")
     return identity
 
 def mem_available_gib():
@@ -1108,6 +1110,16 @@ def pi_worker_gpu_profile(settings):
             and gpu_vision_projector(settings) is None)
 
 
+def pi_q8_text_model(settings):
+    relative = Path(settings.get("GUFO_MODEL_REL") or "")
+    if ((gpu_quantization(settings), gpu_speculative(settings), gpu_context(settings),
+         gpu_sessions(settings), gpu_vision(settings)) != ("q8", "mtp", 262144, 1, False)
+            or relative.is_absolute() or ".." in relative.parts
+            or relative.name.lower() != "qwen4-35b-a3b-ud-q8_k_xl-00001-of-00002.gguf"):
+        raise ValueError("Standalone Pi requires the Q4/MTP 128K or pinned Q8/MTP 256K single-slot text profile")
+    return relative
+
+
 def select_new_worker_harness(args):
     """Resolve operator policy only for new public worker and assign invocations."""
     if args.harness is not None:
@@ -1151,7 +1163,9 @@ def pi_worker_options(args, root):
     if len(set(writable)) != len(writable):
         raise ValueError("Pi writable files must be distinct")
     if not pi_worker_gpu_profile(settings):
-        raise ValueError("Pi workers require the single-slot Q4/MTP 128K text profile")
+        if shared:
+            raise ValueError("Shared Pi requires the single-slot Q4/MTP 128K text profile")
+        pi_q8_text_model(settings)
     context = gpu_context(settings)
     effort, output = gpu_reasoning(args.role, getattr(args, "effort", None))
     options = dict(package_prefix=str(package), context=context, effort=effort,
@@ -1278,6 +1292,8 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
             if not shared:
                 ctl("start", unit(backend))
                 ready(backend, NPU_PROFILES[profile] if backend == "npu" else None)
+                if harness == "pi" and pi_spec.context == 262144:
+                    attest_pi_gpu_profile(pi_q8_text_model(host_env()), pi_spec.context)
                 gate.close()
             if harness == "pi" and capture_pi is not None:
                 capture_pi(pi_spec, completed=False)

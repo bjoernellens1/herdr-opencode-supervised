@@ -21,7 +21,7 @@ _RENDER = Path("/dev/dri/renderD128")
 
 def _podman(*args, timeout=5, check=True):
     return subprocess.run(
-        ["/usr/bin/podman", *args], capture_output=True, text=True, timeout=timeout, check=check,
+        ["/usr/bin/podman", "--remote=false", *args], capture_output=True, text=True, timeout=timeout, check=check,
     )
 
 
@@ -270,7 +270,8 @@ def managed_gufo(hos, trace_dir, *, start, gpu_model, cleanup=None):
             or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700 or any(trace_dir.iterdir())):
         raise RuntimeError("Gufo profiling requires an empty, private, owned trace directory")
     instance = GufoProfiler(hos, trace_dir)
-    override = runpy.run_path(str(_HERE / "hos_rocp_unit.py"))["profiler_unit"]
+    unit_operations = runpy.run_path(str(_HERE / "hos_rocp_unit.py"))
+    override = unit_operations["profiler_unit"]
     primary = None
     entered = False
     with (trace_dir / ".owner").open("x", encoding="utf-8") as marker:
@@ -305,7 +306,8 @@ def managed_gufo(hos, trace_dir, *, start, gpu_model, cleanup=None):
         except BaseException as error:
             # The unit helper rolls back preflight refusals. An error after
             # entering its context can signal failed release of its override.
-            primary = _failure(primary, error, cleanup if entered else None)
+            lost_override = isinstance(error, unit_operations["ProfilerUnitCleanupError"])
+            primary = _failure(primary, error, cleanup if entered or lost_override else None)
     if primary is not None:
         instance._trace_identity = None
         raise primary.with_traceback(primary.__traceback__)

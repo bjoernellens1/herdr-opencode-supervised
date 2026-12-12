@@ -90,7 +90,7 @@ def _remove_witness(cid, receipt, name, token, environment):
         raise RuntimeError("Clock witness container cleanup could not be verified")
 
 
-def _run_witness(directory, witness, environment):
+def _run_witness(directory, witness, environment, cleanup):
     token = secrets.token_hex(12)
     name = f"hos-rocp-clock-{token}"
     receipt = directory / "cid"
@@ -106,6 +106,15 @@ def _run_witness(directory, witness, environment):
               _IMAGE, "--kernel-trace", "--output-format", "csv", "-d", "/trace", "--",
               "/bin/python3", "/probe.py", "capture"]
     cid = None
+
+    def release():
+        try:
+            _remove_witness(cid, receipt, name, token, environment)
+        except BaseException as error:
+            if cleanup is not None:
+                cleanup["errors"].append({"backend": "gpu", "error": f"Clock witness cleanup: {error!r}"})
+            raise
+
     try:
         created = _podman(*create, environment=environment, check=True)
         returned = created.stdout.strip()
@@ -125,11 +134,11 @@ def _run_witness(directory, witness, environment):
             raise RuntimeError("Clock witness profiler did not exit successfully")
     except BaseException as primary:
         try:
-            _remove_witness(cid, receipt, name, token, environment)
-        except Exception as cleanup:
-            raise primary from cleanup
+            release()
+        except BaseException as error:
+            raise primary from error
         raise
-    _remove_witness(cid, receipt, name, token, environment)
+    release()
     return started, ended
 
 
@@ -143,7 +152,7 @@ def _bounds(receipt):
     return start, end, lower, upper
 
 
-def capture_clock(hos, directory):
+def capture_clock(hos, directory, *, cleanup=None):
     """Run one private GPU-only witness and return the verified clock receipt."""
     hos["require_exclusive_experiment_fds"]("ROCprofiler clock calibration")
     hos["assert_off"]("gpu")
@@ -157,7 +166,7 @@ def capture_clock(hos, directory):
            for path in (directory, witness)):
         raise ValueError("Invalid clock witness mount path")
     directory.mkdir(mode=0o700)
-    started, ended = _run_witness(directory, witness, _environment(hos))
+    started, ended = _run_witness(directory, witness, _environment(hos), cleanup)
     capture = directory / "capture.json"
     traces = list((directory / "trace").glob("*/*_kernel_trace.csv"))
     if len(traces) != 1:

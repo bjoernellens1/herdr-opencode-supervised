@@ -18,6 +18,10 @@ _PROPERTIES = ("Id", "LoadState", "ActiveState", "NeedDaemonReload", "DropInPath
                "ExecCondition", "ExecStop", "ExecStopPost", "Restart", "SuccessExitStatus")
 
 
+class ProfilerUnitCleanupError(RuntimeError):
+    """The owned runtime override could not be verified and removed."""
+
+
 def _safe_path(value):
     path = Path(value)
     if not _SAFE_PATH.fullmatch(str(path)) or path.resolve(strict=True) != path:
@@ -153,10 +157,13 @@ def profiler_unit(trace_dir, guard, *, ctl, assert_off, runtime_dir=None, launch
             _require_off(ctl, assert_off)
             yield dropin
         finally:
-            if staged:
-                _unlink_owned(directory, stage, identity)
-            if published:
-                _require_off(ctl, assert_off)
-                _require_same_directory(folder, directory)
-                _unlink_owned(directory, _DROPIN, identity, content)
-                ctl("daemon-reload")
+            try:
+                if staged:
+                    _unlink_owned(directory, stage, identity)
+                if published:
+                    _require_off(ctl, assert_off)
+                    _require_same_directory(folder, directory)
+                    _unlink_owned(directory, _DROPIN, identity, content)
+                    ctl("daemon-reload")
+            except BaseException as error:
+                raise ProfilerUnitCleanupError(str(error)) from error

@@ -92,10 +92,10 @@ class ClockTests(unittest.TestCase):
                     "ctl": lambda *args: SimpleNamespace(stdout=""),
                     "unit": lambda backend: f"hos-{backend}.service"}
 
-    def capture(self, podman):
+    def capture(self, podman, cleanup=None):
         bounds = iter((1000, 2500))
         with patch.dict(CAPTURE.__globals__, _podman=podman, time=SimpleNamespace(monotonic_ns=bounds.__next__)):
-            return CAPTURE(self.hos, self.directory)
+            return CAPTURE(self.hos, self.directory, cleanup=cleanup)
 
     def test_isolated_witness_and_verified_removal(self):
         fake = WitnessPodman()
@@ -142,10 +142,12 @@ class ClockTests(unittest.TestCase):
 
     def test_foreign_container_is_never_started_or_removed(self):
         fake = WitnessPodman(foreign=True)
+        cleanup = {"errors": []}
         with self.assertRaisesRegex(RuntimeError, "container identity changed"):
-            self.capture(fake)
+            self.capture(fake, cleanup)
         self.assertFalse(fake.removed)
         self.assertFalse(any(args[0] == "start" for args in fake.calls))
+        self.assertIn("Clock witness cleanup", cleanup["errors"][0]["error"])
 
     def test_clock_namespace_mismatch_refuses_after_cleanup(self):
         fake = WitnessPodman(namespace="time:[unexpected]")

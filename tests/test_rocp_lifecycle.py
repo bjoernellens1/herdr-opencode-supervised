@@ -53,7 +53,7 @@ class GufoLifecycleTest(unittest.TestCase):
         return {
             "hos_rocp_session.py": {"attest_rocp_process": lambda *args, **kwargs: self.process},
             "hos_rocp_activity.py": {"read_rocp_activity": self.read_trace},
-            "hos_rocp_unit.py": {"profiler_unit": self.override},
+            "hos_rocp_unit.py": {"profiler_unit": self.override, "ProfilerUnitCleanupError": LookupError},
         }[Path(path).name]
 
     def read_trace(self, trace, **kwargs):

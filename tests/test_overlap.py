@@ -441,7 +441,8 @@ class Validation(Base):
         def initialize(collector, env, out, cleanup, *, npu_profile, floor):
             collector.env, collector.out, collector.cleanup = env, out, cleanup
             collector.npu_profile = npu_profile
-            collector.capture_clock = lambda _, directory: self.events.append(f"clock-{directory.parent.name}-{directory.name}")
+            collector.capture_clock = lambda _, directory, *, cleanup: self.events.append(
+                f"clock-{directory.parent.name}-{directory.name}")
             collector.clock_bounds = lambda *_: (0, 1, [-1, 1])
             collector.count_requests = counters["dispatches_in_requests"]
             collector.measure_dispatches = counters["measure_dispatch_progress"]

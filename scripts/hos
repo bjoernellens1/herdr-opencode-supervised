@@ -3560,7 +3560,7 @@ class OverlapRocpProgress(OverlapDeviceProgress):
     @contextlib.contextmanager
     def profile(self, root, gpu_model):
         root.mkdir(mode=0o700)
-        before = self.capture_clock(globals(), root / "before")
+        before = self.capture_clock(globals(), root / "before", cleanup=self.cleanup)
         trace = root / "gufo"
         trace.mkdir(mode=0o700)
         # This temporary override owns exact CID cleanup. The validation
@@ -3570,7 +3570,7 @@ class OverlapRocpProgress(OverlapDeviceProgress):
             yield invocation, before
 
     def read_profile(self, root, invocation, before, spans):
-        after = self.capture_clock(globals(), root / "after")
+        after = self.capture_clock(globals(), root / "after", cleanup=self.cleanup)
         offset, uncertainty, bounds = self.clock_bounds(before, after, spans)
         return invocation.dispatches(offset, uncertainty), bounds
 
@@ -3592,10 +3592,10 @@ class OverlapRocpProgress(OverlapDeviceProgress):
 
         with self.profile(paired_root, gpu_model) as (paired, before):
             chat_request("gpu", gpu_model, "warm up")
-            self.require_idle()
             with contextlib.ExitStack() as stack:
                 start_admission(stack)
                 check_memory(self.npu_profile, self.env)
+                self.require_idle()
                 npu_selection.select()
                 start("npu", npu_model)
             self.sample(self.ownership(), drm=False)

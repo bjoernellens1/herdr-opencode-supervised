@@ -149,9 +149,11 @@ visible through the context metrics reader. The fixture starts no observer or mo
 
 These are CPU checks of the project boundary, durable context recovery and selected P1/R1
 controls. [The pinned native observer fixture](bench/CLAUDE_MEM_OBSERVER.md) also checks
-O1 evidence, same-name project SessionStart context and the gateway pause across a native
-worker restart. Native observer queue recovery and real NPU contention, warm preemption
-and exclusive reservation remain separate gates.
+O1 evidence, same-name project SessionStart context, the gateway pause across a native
+worker restart, and a native 503 followed by a successful retry of the original event
+after release of a private foreground NPU agent slot. Queue recovery after prolonged
+contention or worker restart, and physical NPU contention, warm preemption and exclusive
+reservation remain open.
 
 The [private native takeover fixture](bench/HOS_TAKEOVER_CONTINUATION.md) also
 checks the H2 revision boundary. It switches the activated disposable worktree

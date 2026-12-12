@@ -605,6 +605,23 @@ native Ctrl-C and removed the private receipt directory. Codex recorded its
 first-run `tui.screen_reader_detection_done` preference. The rest of the
 profile's parsed settings and managed hook bytes matched the original.
 
+To verify the authenticated Codex continuation, pass an explicitly selected
+Codex credential file and approve the acknowledgment of the synthetic report.
+
+```bash
+python3 -B tests/fixtures/private_codex_authenticated_handback.py \
+  --codex /absolute/path/to/codex --auth-file /absolute/path/to/selected/auth.json \
+  --model gpt-6.2-sol --approve-ack
+```
+
+The fixture mounts that file read-only into a fresh profile and excludes
+existing profiles and native transcripts. It checks the shell's restricted
+filesystem and network before it makes the two native cloud turns. A
+successful run verifies the original thread, the scoped handover and inbox
+calls, and the durable generation-3 acknowledgment. Quota signals, local
+takeover and report contents are synthetic. Use `--check-only` without the
+credential and acknowledgment options for a provider-free preflight.
+
 Run the matching test with a worker still active in a separate linked worktree.
 
 ```bash

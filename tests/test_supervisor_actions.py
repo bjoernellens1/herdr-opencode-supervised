@@ -154,3 +154,34 @@ class ActionLedger(SupBase):
         self.call("transfer", "--to", "claude", expect=4)
         watch_event(None)
         self.assertEqual(self.resolve("applied")["state"], "applied")
+
+    def test_scoped_pi_report_and_native_custody_commit_together(self):
+        action, report, reference = "request-1", "fixture-pi-report", "a" * 32 + ":t1"
+        self.approve(kind="spawn")
+        self.reserve(kind="spawn")
+        self.resolve("applied", action, "--reference", reference)
+        native = {"session": "01a2658c-8169-7c8e-81fb-091e976b12cf", "job": "b" * 32,
+                  "evidence": [128, 24, 42, "c" * 64]}
+        body = "Fixture Pi report"
+        command = ("report", "--worker", "pi-worker", "--text", body, "--id", report,
+                   "--spawn", action, "--reference", reference, *self.authority())
+        database = self.state / "supervisor.db"
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("CREATE TRIGGER fail_pi_custody BEFORE INSERT ON pi_action_custody "
+                       "BEGIN SELECT RAISE(ABORT, 'fixture custody write failed'); END")
+        self.call(*command, "--pi-custody", json.dumps(native), expect=1)
+        self.assertEqual(self.call("inbox"), [])
+        self.call("pi-custody", action, expect=2)
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("DROP TRIGGER fail_pi_custody")
+        self.assertFalse(self.call(*command, "--pi-custody", json.dumps(native))["duplicate"])
+        self.assertTrue(self.call(*command, "--pi-custody", json.dumps(native, sort_keys=True))["duplicate"])
+        self.call(*command, "--pi-custody", json.dumps(dict(native, job="d" * 32)), expect=4)
+        self.assertEqual(len(self.call("inbox")), 1)
+        receipt = self.call("pi-custody", action)
+        self.assertEqual({key: receipt[key] for key in native}, native)
+        self.assertEqual((receipt["report_id"], receipt["report_sha256"]),
+                         (report, hashlib.sha256(body.encode()).hexdigest()))
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE reports SET body=? WHERE id=?", ("tampered body", report))
+        self.call("pi-custody", action, expect=4)

@@ -28,6 +28,7 @@ TERMINAL = re.compile(r"t[0-9a-z]+")
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "local-chat")
 WORKER_ROLES = tuple(role for role in ROLES if role != "local-chat")
 GPU_ROLES = {"implementer", "tester", "reviewer"}
+SCOPED_PI_PACKAGE = "HOS_MCP_PI_PACKAGE"
 RESUME_MANIFEST_ENV = "HOS_MCP_CLOUD_RESUME_MANIFEST"
 RESUME_NONCE_ENV = "HOS_MCP_CLOUD_RESUME_NONCE"
 RESUME_TOOLS = ("hos_handover", "hos_inbox", "hos_ack")
@@ -272,10 +273,12 @@ def t_scoped_spawn(a):
     holder = os.environ.get("HOS_SUPERVISOR_ID", "")
     if not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder) or GEN is None:
         raise RuntimeError("FENCED: managed spawn requires an explicit project and holder generation")
-    if not isinstance(a, dict) or set(a) != {"action_id", "role", "name", "task", "expected_head"}:
+    required = {"action_id", "role", "name", "task", "expected_head"}
+    optional = {"harness", "writable_files", "resume_action_id", "session_id"}
+    if not isinstance(a, dict) or not required <= a.keys() <= required | optional:
         raise ValueError("managed spawn requires action_id, role, name, task and expected_head")
     action_id, role, name, task, expected = (a[k] for k in ("action_id", "role", "name", "task", "expected_head"))
-    if not all(isinstance(value, str) for value in a.values()):
+    if not all(isinstance(a[key], str) for key in required):
         raise ValueError("managed spawn arguments must be strings")
     if (not IDENTITY.fullmatch(action_id) or not NAME.fullmatch(name) or role not in WORKER_ROLES or
             not task.strip() or len(task.encode()) > 24000 or "\0" in task or
@@ -283,6 +286,7 @@ def t_scoped_spawn(a):
         raise ValueError("invalid managed spawn arguments")
     expected = expected.lower()
     project_root, parent, activation = scoped_parent(project, holder, GEN)
+    pi = scoped_pi_inputs(a, activation)
     checkout = scoped_worktree(project_root, expected)
     cwd, common_dir = checkout
     core = native_core()
@@ -292,12 +296,15 @@ def t_scoped_spawn(a):
                "name": name, "role": role, "task": task}
     managed_share = bool(activation and activation.get("backend") == "gpu" and role in GPU_ROLES)
     argv = [role, f"{task}\n\nRequired checkout HEAD: {expected}. Verify before doing work."]
-    if managed_share:
-        if activation.get("profile") != "q8":
-            raise RuntimeError("managed GPU dispatch requires the active qualified Q8 lane")
-        payload["mode"] = "shared-gpu-q8"
+    if pi is not None:
+        payload.update(mode="shared-gpu-q4-pi", pi=pi)
+    if managed_share or pi is not None:
+        if pi is None:
+            if activation.get("profile") != "q8":
+                raise RuntimeError("managed GPU dispatch requires the active qualified Q8 lane")
+            payload["mode"] = "shared-gpu-q8"
         request = dict(payload, project=project, holder=holder, generation=GEN, core=core,
-                       action_id=action_id, parent=parent, activation_id=activation["id"])
+                       action_id=action_id, parent=parent or "", activation_id=activation["id"] if activation else "")
         encoded = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
         if len(encoded.encode()) > 120000:
             raise ValueError("managed worker request is too large for native dispatch")
@@ -343,13 +350,38 @@ def t_scoped_spawn(a):
         if (observed.get("address") != address or observed.get("name") != name or observed.get("cwd") != cwd or
                 not isinstance(observed_labels, dict) or any(observed_labels.get(k) != v for k, v in labels.items())):
             raise RuntimeError("native spawn receipt does not match the approved worker")
-        if managed_share and observed.get("argv") != argv:
+        if (managed_share or pi is not None) and observed.get("argv") != argv:
             raise RuntimeError("native spawn command does not match the approved GPU worker")
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
         project_action(project, "action-resolve", action_id, *pin, "--outcome", "unknown")
         raise RuntimeError("managed spawn outcome is uncertain; reconcile the recorded action before retrying") from exc
     return json.dumps(project_action(project, "action-resolve", action_id, *pin,
                                      "--outcome", "applied", "--reference", f"{core}:{address}"))
+
+
+def scoped_pi_inputs(args, activation):
+    harness = args.get("harness", "opencode")
+    if harness == "opencode":
+        if {"writable_files", "resume_action_id", "session_id"} & args.keys():
+            raise ValueError("Native Pi options require harness=pi")
+        return None
+    if harness != "pi":
+        raise ValueError("Unknown managed worker harness")
+    if activation and activation.get("backend") != "npu":
+        raise RuntimeError("Scoped Pi requires an independent Q4 gateway lane; this local activation owns the GPU")
+    package = Path(os.environ.get(SCOPED_PI_PACKAGE, ""))
+    if not package.is_absolute() or package != package.resolve(strict=True) or not package.is_dir():
+        raise ValueError(f"Scoped Pi requires an operator-configured absolute {SCOPED_PI_PACKAGE}")
+    files = args.get("writable_files", [])
+    if (not isinstance(files, list) or len(files) > 16 or not all(isinstance(file, str)
+            and 0 < len(file.encode()) <= 1024 and "\0" not in file for file in files)):
+        raise ValueError("Scoped Pi writable_files must name up to 16 existing worktree files")
+    prior, session = args.get("resume_action_id"), args.get("session_id")
+    if (prior is not None or session is not None) and (
+            not isinstance(prior, str) or not IDENTITY.fullmatch(prior) or prior == args["action_id"]
+            or not isinstance(session, str) or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", session)):
+        raise ValueError("Scoped Pi continuation requires the distinct source action and exact native session")
+    return {"package": str(package), "writable_files": files, "resume_action_id": prior, "session_id": session}
 
 
 def observed_spawn_worker(project, spawn_id, core, address, worktree):
@@ -744,6 +776,12 @@ TOOLS = {
 
 SCOPED_SPAWN_FIELDS = {"action_id": STR, "role": {"type": "string", "enum": list(WORKER_ROLES)},
                        "name": STR, "task": STR, "expected_head": STR}
+SCOPED_PI_FIELDS = {
+    "harness": {"type": "string", "enum": ["opencode", "pi"]},
+    "writable_files": {"type": "array", "items": STR, "maxItems": 16},
+    "resume_action_id": STR,
+    "session_id": STR,
+}
 SCOPED_CANCEL_FIELDS = {"action_id": STR, "spawn_action_id": STR}
 SCOPED_SEND_FIELDS = {"action_id": STR, "spawn_action_id": STR, "text": STR}
 LOCAL_REBIND = ("Adopt the new local generation after an approved handback abort.",
@@ -787,9 +825,18 @@ def active_tools():
             tools = {"hos_rebind": LOCAL_REBIND}
             if os.environ.get("HOS_MCP_DELEGATION_WORKTREE"):
                 tools.update((name, SCOPED_TOOLS[name]) for name in ("hos_spawn", "hos_cancel", "hos_send"))
-            return tools
-        return SCOPED_TOOLS
+            return scoped_pi_tools(tools)
+        return scoped_pi_tools(SCOPED_TOOLS)
     return {} if local else TOOLS
+
+
+def scoped_pi_tools(tools):
+    if "hos_spawn" not in tools or not os.environ.get(SCOPED_PI_PACKAGE):
+        return tools
+    _, properties, required, handler = tools["hos_spawn"]
+    description = ("Start one preapproved worker on this project's configured worktree. "
+                   "With harness=pi, a separately approved spawn can continue an exact prior action and native session.")
+    return dict(tools, hos_spawn=(description, {**properties, **SCOPED_PI_FIELDS}, required, handler))
 
 
 def handle(msg):

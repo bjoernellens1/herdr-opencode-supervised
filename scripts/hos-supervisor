@@ -109,6 +109,9 @@ CREATE TABLE IF NOT EXISTS supervisor_actions(
     PRIMARY KEY(project, id), CHECK (state IN ('approved','reserved','uncertain','applied','absent')));
 CREATE UNIQUE INDEX IF NOT EXISTS supervisor_one_pending_action ON supervisor_actions(project)
     WHERE state IN ('reserved','uncertain');
+CREATE TABLE IF NOT EXISTS pi_action_custody(
+    project TEXT NOT NULL, action_id TEXT NOT NULL, report_id TEXT NOT NULL UNIQUE,
+    native TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(project, action_id));
 """
 
 SIGNAL_KINDS = ("quota_exhausted", "quota_recovered", "api_error")
@@ -305,21 +308,50 @@ def cmd_report(args):
     sender = ("producer", args.producer) if args.producer else ("worker", args.worker)
     key = ["hos-report-v1", args.project, sender, args.text]
     rid = args.id or hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()[:32]
+    custody = parse_pi_custody(args.pi_custody) if args.pi_custody is not None else None
+    if custody is not None and not args.spawn:
+        raise Usage("Pi custody requires a fenced managed spawn report")
     db = connect(args.project)
     db.execute("BEGIN IMMEDIATE")
     try:
         row = owner_row(db, args.project)
         generation = row["generation"] if row else 0
+        if any(value is not None for value in (args.spawn, args.reference, args.holder, args.generation)):
+            if (not args.id or not isinstance(args.spawn, str) or not IDENTITY.fullmatch(args.spawn)
+                    or not isinstance(args.reference, str) or not re.fullmatch(r"[a-f0-9]{32}:t[0-9a-z]+", args.reference)
+                    or not isinstance(args.holder, str) or not IDENTITY.fullmatch(args.holder)
+                    or args.generation is None or args.generation < 1):
+                raise Usage("managed worker report requires an ID and exact spawn, reference, holder and generation")
+            if require_current(db, args.project, args.holder, args.generation) is None:
+                raise Fenced("FENCED: managed worker report has no current project owner")
+            action = action_row(db, args.project, args.spawn)
+            if (action is None or (action["kind"], action["state"], action["reference"],
+                                   action["holder"], action["generation"])
+                    != ("spawn", "applied", args.reference, args.holder, args.generation)):
+                raise Fenced("FENCED: managed worker report has no matching applied spawn")
+        publication = None
+        if custody is not None:
+            encoded = json.dumps(custody, sort_keys=True, separators=(",", ":"))
+            digest = pi_custody_digest(args.project, args.spawn, rid, args.reference, action["target"],
+                                       action["payload_sha256"], args.worker, generation, args.text, encoded)
+            publication = (args.project, args.spawn, rid, encoded, digest)
         existing = db.execute("SELECT body FROM reports WHERE id=? AND project=?",
                               (rid, args.project)).fetchone()
         if existing:
             if existing["body"] != args.text:
                 raise Conflict("report ID already identifies a different report")
+            if publication is not None:
+                previous = db.execute("SELECT * FROM pi_action_custody WHERE project=? AND action_id=?",
+                                      publication[:2]).fetchone()
+                if previous is None or tuple(previous) != publication:
+                    raise Conflict("report ID does not have the same committed Pi custody")
             db.rollback()
             print(json.dumps({"id": rid, "duplicate": True}))
             return EXIT_OK
         db.execute("INSERT INTO reports(id, project, worker, body, created, generation) VALUES (?,?,?,?,?,?)",
                    (rid, args.project, args.worker, args.text, time.time(), generation))
+        if publication is not None:
+            db.execute("INSERT INTO pi_action_custody VALUES (?,?,?,?,?)", publication)
         journal(db, args.project, "report", {"id": rid, "worker": args.worker, "generation": generation})
         db.commit()
         print(json.dumps({"id": rid, "duplicate": False}))
@@ -327,6 +359,51 @@ def cmd_report(args):
     except BaseException:
         db.rollback()
         raise
+
+
+def parse_pi_custody(raw):
+    value = activation_object(raw, "Pi custody")
+    evidence = value.get("evidence")
+    session = value.get("session")
+    job = value.get("job")
+    if (set(value) != {"session", "evidence", "job"}
+            or not isinstance(session, str)
+            or not re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", session)
+            or not isinstance(job, str) or not re.fullmatch(r"[a-f0-9]{32}", job)
+            or not isinstance(evidence, list) or len(evidence) != 4
+            or not all(type(item) is int and item >= 0 for item in evidence[:3])
+            or not evidence[0] or not evidence[2] or not handover_match(evidence[3], HANDOVER_DIGEST)):
+        raise Usage("invalid Pi native custody evidence")
+    return value
+
+
+def pi_custody_digest(project, action, report, reference, target, payload, worker, generation, body, native):
+    data = ["hos-pi-custody-v1", project, action, report, reference, target, payload, worker, generation, body, native]
+    return hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
+
+
+def cmd_pi_custody(args):
+    action_scope(args)
+    with closing(connect(args.project, readonly=True)) as db:
+        row = db.execute(
+            "SELECT p.report_id,p.native,p.digest,a.reference,a.target,a.payload_sha256,a.generation,r.worker,r.body "
+            "FROM pi_action_custody p JOIN supervisor_actions a ON a.project=p.project AND a.id=p.action_id "
+            "JOIN reports r ON r.project=p.project AND r.id=p.report_id AND r.generation=a.generation "
+            "WHERE p.project=? AND p.action_id=? AND a.kind='spawn' AND a.state='applied'",
+            (args.project, args.id),
+        ).fetchone()
+    if row is None:
+        raise NotFound("applied spawn has no committed Pi report and custody")
+    digest = pi_custody_digest(args.project, args.id, row["report_id"], row["reference"], row["target"],
+                               row["payload_sha256"], row["worker"], row["generation"], row["body"], row["native"])
+    if row["digest"] != digest:
+        raise Conflict("Pi custody does not match the committed report and spawn")
+    value = parse_pi_custody(row["native"])
+    result = {key: row[key] for key in ("report_id", "reference", "target", "generation", "worker")}
+    result.update(value, project=args.project, action_id=args.id,
+                  report_sha256=hashlib.sha256(row["body"].encode()).hexdigest())
+    print(json.dumps(result))
+    return EXIT_OK
 
 
 def checkpoint_scope_args(args):
@@ -2361,9 +2438,16 @@ def main(argv=None):
     s = sub.add_parser("report", help="store a durable report (dedupes by id)")
     s.add_argument("--worker", required=True)
     s.add_argument("--text", required=True)
+    s.add_argument("--spawn", help="fence a managed worker report to this applied spawn")
+    s.add_argument("--reference", help="exact managed native worker reference")
+    s.add_argument("--holder", help="expected active holder")
+    s.add_argument("--generation", type=int, help="expected active generation")
+    s.add_argument("--pi-custody", help="native Pi evidence to commit with the fenced report")
     identity = s.add_mutually_exclusive_group()
     identity.add_argument("--id", help="explicit identity for a report or its retries")
     identity.add_argument("--producer", help="stable identity when the worker display name can change")
+    s = sub.add_parser("pi-custody", help="read the joined committed report and exact native Pi custody")
+    s.add_argument("id", help="applied managed spawn action ID")
     s = sub.add_parser("inbox", help="list the project's reports, oldest first")
     s.add_argument("--unacked", action="store_true")
     add_checkpoint_scope(s)
@@ -2531,7 +2615,8 @@ def main(argv=None):
     project = args.project or os.environ.get("HOS_SUPERVISOR_PROJECT")
     args.project_explicit = project is not None
     args.project = project or "default"
-    handlers = {"init": cmd_init, "owner": cmd_owner, "policy": cmd_policy, "report": cmd_report, "inbox": cmd_inbox,
+    handlers = {"init": cmd_init, "owner": cmd_owner, "policy": cmd_policy, "report": cmd_report,
+                "pi-custody": cmd_pi_custody, "inbox": cmd_inbox,
                 "ack": cmd_ack, "check": cmd_check, "transfer": cmd_transfer, "handback": cmd_handback,
                 "claim": cmd_claim, "journal": cmd_journal, "signal": cmd_signal, "signals": cmd_signals,
                 "quota-status": cmd_quota_status, "activation-plan": cmd_activation_plan,

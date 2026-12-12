@@ -32,6 +32,7 @@ RUNTIME = ROOT / 'runtime'
 EVIDENCE = Path('/tmp/hos-agent-chat-evidence')
 MOD_REVISION = '708d89e5d71b5e1c3f7eaaeddd50145946c86a08'
 MOD_MAIN_SHA256 = '3eeb449f322703057119b0c4c92f34d9271b9538170169b44bf2276f75e48ca7'
+MOD_TREE_SHA256 = '7881c36588e73f0a070550f917dc369aa3d98dce0408cc705b55b0015b59f1eb'
 VERSIONS = {'herdr_app': 'herdr-app 0.1.21', 'hc': 'hc 0.1.23', 'opencode': 'opencode v2.5.1'}
 PROJECT, OWNER = 'private-u1-window', 'codex:private-u1'
 A, B = '1' * 32, '2' * 32
@@ -54,7 +55,16 @@ def replace_once(src, before, after):
 
 def copied_mod(source, apphome):
     dest = apphome / 'mods' / 'agent-chat'
-    shutil.copytree(source, dest)
+    shutil.copytree(source, dest, symlinks=True)
+    tree = hashlib.sha256()
+    for path in sorted(dest.rglob('*')):
+        require(not path.is_symlink(), 'the pinned Agent Chat source contains a symlink')
+        if path.is_dir():
+            continue
+        require(path.is_file(), 'the pinned Agent Chat source contains a special file')
+        tree.update(path.relative_to(dest).as_posix().encode() + b'\x00')
+        tree.update(hashlib.sha256(path.read_bytes()).digest())
+    require(tree.hexdigest() == MOD_TREE_SHA256, 'Agent Chat files differ from the pinned source tree')
     main = dest / 'main.js'
     raw = main.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == MOD_MAIN_SHA256, 'Agent Chat main.js differs from the pinned source')
@@ -275,6 +285,7 @@ def probe(args):
                 and native('server', 'status', '--json')['core']['id'] == core,
                 'provider effect or live terminal identity differed from the managed UI action receipts')
         evidence = {'versions': versions, 'mod_revision': MOD_REVISION, 'mod_main_sha256': MOD_MAIN_SHA256,
+                    'mod_tree_sha256': MOD_TREE_SHA256,
                     'actual_agent_chat_clicks': ['Send A', 'Stop A', 'Send B', 'replay Stop A'], 'same_live_herdr_terminal': True,
                     'same_native_opencode_session': True, 'native_stop_disconnected_a': True, 'old_stop_left_b_running': True,
                     'native_b_reply_exact': True, 'real_ledger_actions_dispatched': 3, 'private_loopback_primary_requests': 2}

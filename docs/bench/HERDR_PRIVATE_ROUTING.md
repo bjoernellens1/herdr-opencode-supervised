@@ -139,3 +139,19 @@ worker rows. Production resources were unavailable in all four phases.
 The separate native document probe verified the private challenge, while
 physical resource collection and authenticated cross-machine transport
 remain open.
+
+### Resource document writer attribution
+
+Herdr core 0.1.23 returns a document's `value` and `version` without
+the writer's identity. A private three-core test confirmed that another
+core with an authorized forward route could update the challenge document
+and claim the intended source's identity in its value. Version checks
+order document updates. The identity fields in the value come from the writer.
+
+Before displaying physical measurements, the destination reporter must
+authenticate the source of the challenge. The source must authenticate the
+destination reporter and bind the response to the exact applied spawn
+receipt, including the destination core, terminal, checkout and approved
+payload. The sample must carry its observation time and answer a fresh
+challenge after reconnect. The installed read-only overview displays
+`resources unavailable` until it can verify these conditions.

@@ -57,6 +57,10 @@ def poll(start, result, after=None):
             start + 2: [reply(start + 2, after or active_session())]}
 
 
+def routing_ready(**overrides):
+    return {"method": "account/updated", "params": {"reason": "workspaceRoutingReady", **overrides}}
+
+
 class ScriptedAppServer(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.settimeout(6)
@@ -301,6 +305,40 @@ class AccountProbe(unittest.TestCase):
         for canary in (USER, WORKSPACE, SESSION, EMAIL, RPC_ERROR):
             self.assertNotIn(canary, ledger)
 
+    def test_scoped_watch_accepts_routing_readiness_before_its_first_bracket(self):
+        self.supervisor("init", "--holder", "codex:cloud")
+        notice = routing_ready(authMode="chatgpt", planType="plus")
+        with self.server({0: [reply(0, {}), notice], **poll(1, scoped_quota(100, False)),
+                          4: [{"method": "account/login/completed"}]}) as received:
+            self.run_watch(status=1, reason="account_changed")
+        self.check_reads(received[:-1], 1)
+        self.assertEqual([row["kind"] for row in self.signals()], ["quota_exhausted"])
+
+    def test_scoped_watch_discards_any_bracket_racing_routing_readiness(self):
+        self.supervisor("init", "--holder", "codex:cloud")
+        for read in (1, 2, 3):
+            with self.subTest(read=read):
+                responses = {**poll(1, scoped_quota(100, False)), **poll(4, scoped_quota(10, True)),
+                             7: [{"method": "account/login/completed"}]}
+                # The after-response frame also checks the explicit queued-notice drain.
+                responses[read].append(routing_ready())
+                with self.server(responses) as received:
+                    self.run_watch(status=1, reason="account_changed")
+                self.check_reads(received[:-1], 2)
+                self.assertEqual([request["id"] for request in received[2:]], list(range(1, 8)))
+                self.assertEqual(self.signals(), [])
+
+    def test_scoped_watch_limits_repeated_routing_readiness(self):
+        self.supervisor("init", "--holder", "codex:cloud")
+        responses = {}
+        for attempt in (1, 4, 7):
+            responses.update(poll(attempt, scoped_quota(100, False)))
+            responses[attempt + 1].insert(0, routing_ready())
+        with self.server(responses) as received:
+            self.run_watch(status=1, reason="too_many_routing_ready_notices")
+        self.assertEqual([request["id"] for request in received[2:]], list(range(1, 9)))
+        self.assertEqual(self.signals(), [])
+
     def test_scoped_watch_refuses_account_changes_before_during_and_after_read(self):
         self.supervisor("init", "--holder", "codex:cloud")
         result = scoped_quota(100, False)
@@ -309,8 +347,9 @@ class AccountProbe(unittest.TestCase):
             (poll(1, result, after=active_session(session_id="replacement-login")), "account_changed", 3),
             ({**poll(1, result), 2: [reply(2, scoped_quota(100, False, account="foreign-workspace"))]},
              "quota_scope_mismatch", 2),
-            ({**poll(1, result), 2: [{"method": "account/updated", "params": {"reason": "workspaceRoutingReady"}},
-                                     reply(2, result)]}, "account_changed", 2),
+            ({**poll(1, result), 2: [routing_ready(reason="other"), reply(2, result)]}, "account_changed", 2),
+            ({**poll(1, result), 2: [routing_ready(workspaceAccountId="foreign-workspace"), reply(2, result)]},
+             "account_changed", 2),
             ({**poll(1, result), 3: [reply(3, active_session()), {"method": "account/login/completed"}]},
              "account_changed", 3),
         )
@@ -318,6 +357,18 @@ class AccountProbe(unittest.TestCase):
             with self.subTest(reason=reason, requests=requests), self.server(responses) as received:
                 self.run_watch(status=1, reason=reason)
                 self.assertEqual(len(received), requests + 2)
+                self.assertEqual(self.signals(), [])
+
+    def test_scoped_watch_rejects_replaced_login_after_routing_readiness(self):
+        self.supervisor("init", "--holder", "codex:cloud")
+        for read in (3, 4):
+            responses = {**poll(1, scoped_quota(100, False)),
+                         4: [reply(4, active_session(session_id="replacement-login"))]}
+            responses[2].append(routing_ready())
+            responses[read] = [reply(read, active_session(session_id="replacement-login"))]
+            with self.subTest(read=read), self.server(responses) as received:
+                self.run_watch(status=1, reason="account_changed")
+                self.assertEqual([request["id"] for request in received[2:]], list(range(1, read + 1)))
                 self.assertEqual(self.signals(), [])
 
     def test_scoped_watch_does_not_follow_replaced_login_between_cycles(self):
@@ -384,6 +435,20 @@ class AccountProbe(unittest.TestCase):
             self.run_watch()
         self.check_reads(received, 1)
         self.assertEqual([row["kind"] for row in self.signals()], ["quota_exhausted"])
+
+    def test_routing_ready_retry_does_not_authorize_transferred_owner(self):
+        self.supervisor("init", "--holder", "codex:cloud")
+        self.env.update(HOS_SUPERVISOR_ID="codex:cloud", HOS_SUPERVISOR_GEN="1")
+
+        def transferred():
+            self.supervisor("transfer", "--to", "codex:replacement")
+            return [reply(3, active_session()), routing_ready()]
+
+        snapshot = scoped_quota(100, False)
+        with self.server({**poll(1, snapshot), 3: transferred, **poll(4, snapshot)}) as received:
+            self.run_watch()
+        self.check_reads(received, 2)
+        self.assertEqual(self.signals(), [])
 
     def test_scoped_watch_rejects_another_scope_before_reading_any_account(self):
         self.start_episode()

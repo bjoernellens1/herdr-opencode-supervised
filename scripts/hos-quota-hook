@@ -28,6 +28,7 @@ MAX_REFRESH_READS = 2
 MAX_INPUT = 256 * 1024
 MAX_ACCOUNT_SCOPE = 4096
 MAX_ACCOUNT_FRAMES = 128
+MAX_ROUTING_READY_NOTICES = 2
 ACCOUNT_POLL_SECONDS = 60.0
 QUOTA_READ_PARAMS = {"excludeResetCreditDetails": True, "supportsLunaReserve": False}
 UNMANAGED_WATCH_PIN = object()
@@ -439,6 +440,7 @@ class CodexAccountConnection:
         self.socket = sock
         self.deadline = time.monotonic() + CONNECT_TIMEOUT
         self.strict_account_notices = strict_account_notices
+        self.routing_ready_notices = 0
         self.messages = deque()
         self.transport = CodexSocket(SimpleNamespace(stdin=self, stdout=self), strict_messages=True)
 
@@ -496,9 +498,16 @@ class CodexAccountConnection:
         event = message.get("method")
         if event == "account/updated":
             details = message.get("params")
-            if (self.strict_account_notices or not isinstance(details, dict)
-                    or details.get("reason") != "workspaceRoutingReady"):
+            if not isinstance(details, dict) or details.get("reason") != "workspaceRoutingReady":
                 raise CodexAccountError("account_changed")
+            if self.strict_account_notices:
+                # Codex v0.177.3 emits this reason after initial routing discovery
+                # for the same owner. The notice cannot attest a quota read.
+                if details.keys() - {"reason", "authMode", "planType"}:
+                    raise CodexAccountError("account_changed")
+                self.routing_ready_notices += 1
+                if self.routing_ready_notices > MAX_ROUTING_READY_NOTICES:
+                    raise CodexAccountError("too_many_routing_ready_notices")
         if event in ("account/login/completed", "account/gatewayOAuth/changed"):
             raise CodexAccountError("account_changed")
 
@@ -618,16 +627,22 @@ def scoped_codex_authority(pin, digest):
 
 def poll_scoped_codex(connection, request_ids, expected_scope, session):
     connection.deadline = time.monotonic() + CONNECT_TIMEOUT
-    connection.drain_account_notices()
-    before = codex_active_session(connection, next(request_ids), expected_scope)
-    if session is not None and before != session:
-        raise CodexAccountError("account_changed")
-    payload = codex_account_quota(connection, next(request_ids), expected_scope)
-    after = codex_active_session(connection, next(request_ids), expected_scope)
-    connection.drain_account_notices()
-    if before != after:
-        raise CodexAccountError("account_changed")
-    return before, payload
+    while True:
+        connection.drain_account_notices()
+        routing = connection.routing_ready_notices
+        before = codex_active_session(connection, next(request_ids), expected_scope)
+        if session is not None and before != session:
+            raise CodexAccountError("account_changed")
+        payload = codex_account_quota(connection, next(request_ids), expected_scope)
+        after = codex_active_session(connection, next(request_ids), expected_scope)
+        connection.drain_account_notices()
+        if before != after:
+            raise CodexAccountError("account_changed")
+        if connection.routing_ready_notices == routing:
+            return before, payload
+        # Discard this payload. Keep both the observed session and the original
+        # deadline while re-reading the full bracket on the same connection.
+        session = before
 
 
 def watch_scoped_codex(path, scope_file):

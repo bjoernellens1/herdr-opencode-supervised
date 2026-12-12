@@ -402,3 +402,18 @@ under the HOS benchmark state directory, with SHA-256
 This validates a process-local HIP failure through the installed gateway
 code in a private lane. Production gateway recovery after a physical
 device reset remains open.
+
+### Registered Pi continuation after a scheduler failure
+
+```bash
+python3 -B docs/bench/gufo-gateway-pi-recovery.py --replay \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
+The private scripted run used Pi 1.10.0, native Herdr, a linked checkout,
+and the real HOS gateway. The interrupted shared turn failed and preserved
+the original Pi UUID and committed transcript. A reservation blocked backend
+replacement. Once released, the gateway retained its lease and prepared a
+fresh backend. One explicit steer recalled the original key on the same
+session. The original invocation received two requests and the replacement
+received one. The private assignments and leases released.

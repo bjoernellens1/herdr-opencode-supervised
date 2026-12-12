@@ -5,8 +5,10 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -21,6 +23,8 @@ pi = hos.pi_driver()
 REAL_CONTROLLER = hos.managed_controller
 SESSION = "01a269c6-84cd-72b8-9ab1-b3063dae8a02"
 ACTION = "3" * 32
+WORKER = {"pid": 42, "start": "1234", "boot_id": "00000000-0000-0000-0000-000000000001",
+          "pid_namespace": [4, 25]}
 
 
 class NativeArchiveTests(unittest.TestCase):
@@ -150,6 +154,40 @@ class NativeArchiveTests(unittest.TestCase):
             self.begin(dict(current, generation=2), proof)
         proof.assert_not_called()
         self.assertEqual(self.session.read_bytes(), self.seed + self.retired)
+
+    def test_equal_generation_recovery_requires_v2_death_proof_and_pins_the_next_worker_under_lock(self):
+        retired, current = self.intents()
+        retired.update(version=2, worker=WORKER)
+        current.update(version=2, worker=dict(WORKER, pid=43, start="1235"), generation=retired["generation"])
+        self.pending.write_bytes(pi.continuation_bytes(retired))
+        proof = Mock(side_effect=RuntimeError("Herdr has not certified death"))
+        with self.assertRaisesRegex(RuntimeError, "has not certified death"):
+            self.begin(current, proof)
+        self.assertEqual(self.session.read_bytes(), self.seed + self.retired)
+        self.assertEqual(self.pending.read_bytes(), pi.continuation_bytes(retired))
+
+        def exact_pin():
+            self.assertEqual(pi.transcript_prefix(self.session), self.committed)
+            self.assertFalse(self.pending.exists())
+            with self.assertRaisesRegex(RuntimeError, "another Pi turn"):
+                with pi.assignment(self.spec):
+                    self.fail("worker pin released its assignment lock")
+
+        proof.side_effect = None
+        pi.begin_managed_continuation(self.spec, current, {}, lambda _: ACTION, proof, pin_current=exact_pin)
+        self.assertEqual(self.pending.read_bytes(), pi.continuation_bytes(current))
+        self.assertEqual(self.audit.read_bytes(), self.seed + self.retired)
+
+    def test_failed_pin_creates_no_v2_intent(self):
+        _, current = self.intents()
+        current.update(version=2, worker=WORKER)
+        self.pending.unlink()
+        self.session.write_bytes(self.seed)
+        with self.assertRaisesRegex(RuntimeError, "pin failed"):
+            pi.begin_managed_continuation(self.spec, current, {}, lambda _: ACTION, Mock(),
+                                          pin_current=Mock(side_effect=RuntimeError("pin failed")))
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(pi.transcript_prefix(self.session), self.committed)
 
     def test_restarts_after_audit_publication_and_after_truncation(self):
         retired, current = self.intents()
@@ -298,3 +336,92 @@ class PublicationFenceTests(unittest.TestCase):
                 with self.assertRaises(error) as caught:
                     REAL_CONTROLLER(self.request, command, *args)
                 self.assertIs(type(caught.exception), error)
+
+
+class NativeWorkerDeathTests(unittest.TestCase):
+    core = "a" * 32
+    target = f"worktree:{core}:" + "b" * 64
+    project = "fixture"
+    root = Path("/private/approved")
+
+    def herdr(self, pid, **overrides):
+        labels = {"hos-project": self.project, "hos-action": "crashed", "hos-worktree": "b" * 64}
+        row = dict(address="t2", state="finished", pid=pid, cwd=str(self.root), labels=labels)
+        row.update(overrides)
+        return [Mock(stdout=json.dumps({"core": {"id": self.core}})), Mock(stdout=json.dumps(row))]
+
+    def previous(self, worker):
+        return {"project": self.project, "target": self.target, "reference": f"{self.core}:t2", "action_id": "crashed",
+                "generation": 2, "payload_sha256": "c" * 64, "worker": worker}
+
+    def test_exact_tombstone_does_not_override_a_live_pinned_linux_process(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+        try:
+            worker = {"pid": child.pid, "start": hos.managed_pi_process(child.pid)[1],
+                      **hos.managed_pi_process_context()}
+            previous = self.previous(worker)
+            with patch.object(hos, "hc", side_effect=self.herdr(child.pid)):
+                with self.assertRaisesRegex(RuntimeError, "still live"):
+                    hos.verify_managed_pi_worker_death(previous, self.root)
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+        with patch.object(hos, "hc", side_effect=self.herdr(child.pid)):
+            hos.verify_managed_pi_worker_death(previous, self.root)
+
+    def test_no_tombstone_or_changed_namespace_does_not_prove_death(self):
+        with patch.object(hos, "hc", side_effect=self.herdr(WORKER["pid"], labels={})):
+            with self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                hos.verify_managed_pi_worker_death(self.previous(WORKER), self.root)
+        with patch.object(hos, "hc", side_effect=self.herdr(WORKER["pid"])), \
+                patch.object(hos, "managed_pi_process_context", return_value={"boot_id": "different", "pid_namespace": [4, 25]}):
+            with self.assertRaisesRegex(RuntimeError, "outside the current Linux boot or PID namespace"):
+                hos.verify_managed_pi_worker_death(self.previous(WORKER), self.root)
+
+    def test_same_generation_ledger_proof_binds_exact_native_worker(self):
+        previous = self.previous(WORKER)
+        current = {"project": self.project, "action_id": "fresh", "source_action_id": "seed", "generation": 2,
+                   "target": self.target, "session": SESSION, "job": ACTION, "evidence": [8, 1, 2, "d" * 64],
+                   "reference": f"{self.core}:t3"}
+        request = {"cwd": str(self.root), "project": self.project, "holder": "fixture-owner"}
+        with patch.object(hos, "verify_managed_pi_worker_death") as death, \
+                patch.object(hos, "managed_controller") as controller:
+            controller.return_value = dict({key: value for key, value in current.items() if key != "reference"},
+                                           recoverable=True, prior_action_id="crashed", prior_generation=2,
+                                           reference=previous["reference"], worker_reference=current["reference"],
+                                           payload_sha256=previous["payload_sha256"], prior_worker=WORKER)
+            hos.prove_abandoned_pi(request, current, previous)
+            death.assert_called_once_with(previous, self.root)
+            self.assertEqual(controller.call_args.args[1], "pi-continuation-recovery")
+            self.assertEqual(controller.call_args.args[-2], "--prior-worker")
+            self.assertEqual(json.loads(controller.call_args.args[-1]), WORKER)
+            controller.return_value["prior_worker"] = dict(WORKER, pid=999)
+            with self.assertRaisesRegex(RuntimeError, "requires exact proof"):
+                hos.prove_abandoned_pi(request, current, previous)
+
+    def test_gateway_refuses_retired_authority_while_accepting_legacy_ledgers(self):
+        with tempfile.TemporaryDirectory() as state:
+            path = Path(state) / "supervisor.db"
+            authority = {"project": self.project, "holder": "fixture-owner", "generation": 2, "action_id": "crashed",
+                         "core": self.core, "terminal": "t2", "database": str(path)}
+            target = f"worktree:{self.core}:{hashlib.sha256(os.fsencode(self.root)).hexdigest()}"
+            with sqlite3.connect(path) as db:
+                path.chmod(0o600)
+                info = path.stat()
+                authority["inode"] = [info.st_dev, info.st_ino]
+                db.execute("CREATE TABLE owner(holder, generation, project, state)")
+                db.execute("CREATE TABLE supervisor_actions(project, holder, generation, id, target, reference, kind, state)")
+                db.execute("INSERT INTO owner VALUES (?, ?, ?, 'active')", ("fixture-owner", 2, self.project))
+                db.execute("INSERT INTO supervisor_actions VALUES (?, ?, ?, ?, ?, ?, 'spawn', 'applied')",
+                           (self.project, "fixture-owner", 2, "crashed", target, f"{self.core}:t2"))
+                db.commit()
+                hos.verify_managed_pi_registration(authority, self.root)
+                db.execute("CREATE TABLE pi_worker_retirements(project, action_id)")
+                db.execute("INSERT INTO pi_worker_retirements VALUES (?, ?)", ("different-project", "crashed"))
+                db.commit()
+                hos.verify_managed_pi_registration(authority, self.root)
+                db.execute("INSERT INTO pi_worker_retirements VALUES (?, ?)", (self.project, "crashed"))
+                db.commit()
+                with self.assertRaisesRegex(RuntimeError, "no longer current"):
+                    hos.verify_managed_pi_registration(authority, self.root)
+            db.close()

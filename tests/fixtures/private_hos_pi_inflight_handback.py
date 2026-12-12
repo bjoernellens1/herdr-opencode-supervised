@@ -131,6 +131,134 @@ def kill_after_append(hos, host, worker, started, registration, transcript, orig
         os.close(descriptor)
 
 
+def same_owner_trial(*, hos, host, checkout, controller, authorize, arguments, finished,
+                     owner_env, seed, report, custody, transcript, original):
+    """Recover an interrupted, uncommitted append through a fresh approval within the same generation."""
+    project, holder, generation = (owner_env[key] for key in ("HOS_SUPERVISOR_PROJECT", "HOS_SUPERVISOR_ID",
+                                                               "HOS_SUPERVISOR_GEN"))
+    pin = ("--holder", holder, "--generation", generation)
+    owner = controller("check", *pin)
+    require(owner == {"managed": True, "ok": True, "holder": holder, "generation": int(generation), "state": "active"},
+            "same-owner fixture requires the exact active seed holder")
+    sid = custody["session"]
+    info = transcript.stat()
+    evidence = [len(original), info.st_dev, info.st_ino, sha(original)]
+    require(custody["generation"] == int(generation) and custody["evidence"] == evidence,
+            "the first committed report did not seal the exact native session under this holder")
+    host.native_scope = Continuations(host, sid)
+    follow = arguments("pi-interrupted-same-owner", "scope-pi-same-owner-interrupted", RETIRED_TASK,
+                       resume_action_id=seed["action_id"], session_id=sid)
+    retry = arguments("pi-retry-same-owner", "scope-pi-same-owner-retry", UPDATE,
+                      resume_action_id=seed["action_id"], session_id=sid)
+    state = transcript.parent.parent
+    intent_path = state / "continuation-intent.json"
+    archived_path = state / f"retired-{hos.managed_pi_action_id(project, follow['action_id'])}.jsonl"
+    archive_seal = archived_path.with_suffix(".jsonl.sha256")
+
+    def unfenced_custody():
+        require(controller("check", *pin) == owner and controller("inbox") == [report]
+                and controller("pi-custody", seed["action_id"]) == custody
+                and controller("pi-custody", follow["action_id"], check=False).returncode == 2
+                and host.requests == [("seed", sid), ("retired", sid)] and not host.errors,
+                "worker death changed current authority, seed custody, or native request cardinality")
+
+    authorize(follow, owner_env)
+    try:
+        with adapter(owner_env) as (_, call):
+            running = call("hos_spawn", follow)
+            require(running["state"] == "applied" and host.continuation_active.wait(6),
+                    "the approved same-owner Pi turn did not reach its held native provider")
+            address = running["reference"].split(":")[1]
+
+            def worker():
+                return json.loads(run(HC, "get", address, "--json").stdout)
+
+            started = worker()
+            (registration,) = hos.shared_registry()
+            require(started["state"] == "live" and started["parent"] is None and started["pid"] == registration["pid"]
+                    and running["holder"] == holder and running["generation"] == int(generation)
+                    and registration["pi"]["authority"]["action_id"] == follow["action_id"],
+                    "the interrupted worker was outside the exact owner and generation")
+            intent = json.loads(intent_path.read_bytes())
+            require(intent["action_id"] == follow["action_id"] and intent["source_action_id"] == seed["action_id"]
+                    and intent["reference"] == running["reference"] and intent["evidence"] == evidence
+                    and intent["session"] == sid and intent["job"] == custody["job"]
+                    and intent["generation"] == int(generation)
+                    and intent["payload_sha256"] == running["payload_sha256"],
+                    "the durable native append intent did not pin the original custody and worker")
+            appended = kill_after_append(hos, host, worker, started, registration, transcript, original, unfenced_custody)
+            tombstone = finished(running, succeeds=False)
+            require(tombstone["state"] == "finished" and tombstone["reason"] in {"exited", "killed"}
+                    and all(tombstone[key] == started[key] for key in ("pid", "address", "cwd", "labels", "argv")),
+                    "the killed worker did not leave its exact native Herdr tombstone")
+            wait_for(lambda: not hos.shared_registry() and not host.held(host.lease_names[-1]),
+                     "killed native worker registration or worktree lease survived")
+            require(transcript.read_bytes() == appended and not archived_path.exists()
+                    and json.loads(intent_path.read_bytes()) == intent and call("hos_spawn", follow) == running
+                    and controller("action-status", retry["action_id"], check=False).returncode == 2,
+                    "worker death restored early, changed intent, redelivered, or silently approved recovery")
+            unfenced_custody()
+
+            consent = authorize(retry, owner_env)
+            require(consent["state"] == "approved" and consent["holder"] == holder and consent["generation"] == int(generation),
+                    "fresh continuation did not receive one explicit approval from the same holder")
+            resumed = call("hos_spawn", retry)
+            completed = finished(resumed, succeeds=None)
+            if completed["exit_code"] != 0:
+                screen = run(HC, "read", completed["address"], check=False).stdout
+                if "pi-continuation-recovery is unavailable" in screen:
+                    proof = controller("pi-continuation-recovery", *pin, "--action", retry["action_id"],
+                                       "--prior-action", follow["action_id"], "--reference", running["reference"],
+                                       "--worker-reference", resumed["reference"], "--prior-payload-sha256",
+                                       running["payload_sha256"], "--source-action", seed["action_id"], "--session", sid,
+                                       "--job", custody["job"], "--evidence", json.dumps(evidence), check=False)
+                    if proof.returncode == 4 and "exact retired spawn" in proof.stderr:
+                        unfenced_custody()
+                        require(transcript.read_bytes() == appended and not archived_path.exists()
+                                and controller("pi-custody", retry["action_id"], check=False).returncode == 2,
+                                "released same-generation refusal changed the native append or accepted custody")
+                        raise RuntimeError("Released HOS reproduced the same-owner worker-death gap: recovery proof "
+                                           f"refused generation {generation} without a third request "
+                                           f"(tombstone {tombstone['reason']}/{tombstone['exit_code']}, "
+                                           f"seed {len(original)} bytes {sha(original)}, append {len(appended)} bytes {sha(appended)})")
+                raise RuntimeError(f"Fresh same-owner continuation did not recover: {screen[-1800:]}")
+            late = controller("report", "--id", hos.managed_pi_action_id(project, follow["action_id"]),
+                              "--worker", follow["name"], "--text", RETIRED_REPLY, "--spawn", follow["action_id"],
+                              "--reference", running["reference"], *pin,
+                              "--pi-custody", json.dumps({"job": custody["job"], "session": sid, "evidence": evidence}),
+                              check=False)
+            require(late.returncode == 3 and "managed Pi worker has been retired" in late.stderr,
+                    "the retired action could still report under the current owner")
+            recovered = controller("pi-custody", retry["action_id"])
+            reports = controller("inbox")
+            final = transcript.read_bytes()
+            require(call("hos_spawn", retry) == resumed and worker() == tombstone and controller("check", *pin) == owner
+                    and recovered["generation"] == int(generation) and recovered["session"] == sid
+                    and recovered["job"] == custody["job"] and recovered["reference"] == resumed["reference"]
+                    and recovered["evidence"] == [len(final), info.st_dev, info.st_ino, sha(final)]
+                    and final.startswith(original) and RETIRED_TASK.encode() not in final and RETIRED_REPLY.encode() not in final
+                    and archived_path.read_bytes() == appended and archive_seal.read_text() == f"{sha(appended)} {len(appended)}\n"
+                    and all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in (archived_path, archive_seal))
+                    and not intent_path.exists() and len(reports) == 2 and reports[0] == report
+                    and reports[1]["id"] == recovered["report_id"] and ANSWER in reports[1]["body"]
+                    and controller("pi-custody", follow["action_id"], check=False).returncode == 2
+                    and host.requests == [("seed", sid), ("retired", sid), ("recovered", sid)] and not host.errors
+                    and not hos.shared_registry() and not host.held(host.lease_names[-1])
+                    and not run("git", "status", "--porcelain", cwd=checkout).stdout,
+                    "fresh approval did not recover exact native Pi custody within the same owner generation")
+    finally:
+        host.continue_reply.set()
+
+    return {"verified": True, "provider": "scripted CPU", "native_session": sid, "same_owner_generation": int(generation),
+            "unchanged_owner": True, "tombstone_reason": tombstone["reason"], "tombstone_exit_code": tombstone["exit_code"],
+            "interrupted_reference": running["reference"], "applied_retry_reference": resumed["reference"],
+            "interrupted_report_absent": True, "late_retired_report_fenced": True,
+            "committed_report": report["id"], "recovered_report": recovered["report_id"],
+            "fresh_approval_recovered_once": True, "underlying_requests": len(host.requests),
+            "committed_prefix": {"bytes": len(original), "sha256": sha(original)},
+            "sealed_uncommitted_append": {"bytes": len(appended), "sha256": sha(appended)}}
+
+
 def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finished,
           cloud_env, local_env, attempt, parent, seed, follow, report, custody, transcript, original, worker_death=False):
     cloud, local = cloud_env["HOS_SUPERVISOR_ID"], local_env["HOS_SUPERVISOR_ID"]

@@ -2919,12 +2919,20 @@ def verify_managed_pi_registration(authority, root):
                target, reference)
     try:
         with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+            db.execute("BEGIN")
             row = db.execute(
                 "SELECT 1 FROM owner o JOIN supervisor_actions a "
                 "ON a.project=o.project AND a.holder=o.holder AND a.generation=o.generation "
                 "WHERE o.holder=? AND o.generation=? AND o.project=? AND o.state='active' "
                 "AND a.id=? AND a.target=? AND a.reference=? AND a.kind='spawn' AND a.state='applied'", current,
             ).fetchone()
+            if row is not None and db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pi_worker_retirements'"
+            ).fetchone() and db.execute(
+                "SELECT 1 FROM pi_worker_retirements WHERE project=? AND action_id=?",
+                (authority["project"], authority["action_id"]),
+            ).fetchone():
+                row = None
     except sqlite3.Error as exc:
         raise RuntimeError("Cannot verify current scoped Pi authority") from exc
     current_info = path.lstat()
@@ -2940,6 +2948,61 @@ def managed_pi_evidence(driver, spec, *, max_bytes=None):
     if transcript is None or (max_bytes is not None and transcript.stat().st_size > max_bytes):
         raise RuntimeError("The exact Pi transcript is missing or exceeds the shared capture limit")
     return session, list(driver.transcript_prefix(transcript))
+
+
+def managed_pi_process(pid, *, proc=Path("/proc")):
+    try:
+        raw = (proc / str(pid) / "stat").read_text()
+    except FileNotFoundError:
+        return None
+    command, separator, remainder = raw.rpartition(")")
+    fields = remainder.split()
+    if (not separator or not command.startswith(f"{pid} (") or len(fields) < 20
+            or not re.fullmatch(r"[A-Za-z]", fields[0]) or not re.fullmatch(r"[1-9][0-9]{0,19}", fields[19])):
+        raise RuntimeError("Cannot establish exact scoped Pi process identity")
+    return fields[0], fields[19]
+
+
+def managed_pi_process_context(*, proc=Path("/proc")):
+    if os.readlink(proc / "self") != str(os.getpid()):
+        raise RuntimeError("Cannot establish the scoped Pi PID namespace")
+    namespace = (proc / "self/ns/pid").stat()
+    return {"boot_id": (proc / "sys/kernel/random/boot_id").read_text().strip(),
+            "pid_namespace": [namespace.st_dev, namespace.st_ino]}
+
+
+def managed_pi_live_worker():
+    pid = os.getpid()
+    observed = managed_pi_process(pid)
+    if observed is None or observed[0] in {"X", "Z"}:
+        raise RuntimeError("Cannot attest the live scoped Pi worker process")
+    worker = {"pid": pid, "start": observed[1], **managed_pi_process_context()}
+    pi_driver().validate_continuation_worker(worker)
+    return worker
+
+
+def verify_managed_pi_worker_death(previous, root):
+    worker = previous["worker"]
+    pi_driver().validate_continuation_worker(worker)
+    core, terminal = previous["reference"].split(":")
+    status = managed_object(hc("server", "status", "--json").stdout).get("core")
+    row = managed_object(hc("get", terminal, "--json").stdout)
+    labels = row.get("labels")
+    if (not isinstance(status, dict) or status.get("id") != core or
+            (row.get("address"), row.get("state"), row.get("pid"), row.get("cwd"))
+            != (terminal, "finished", worker["pid"], str(root))
+            or not isinstance(labels, dict)
+            or any(labels.get(key) != value for key, value in {
+                "hos-project": previous["project"], "hos-action": previous["action_id"],
+                "hos-worktree": previous["target"].rsplit(":", 1)[-1],
+            }.items())):
+        raise RuntimeError("Herdr did not confirm exit of the exact scoped Pi worker")
+    context = managed_pi_process_context()
+    if any(worker[key] != value for key, value in context.items()):
+        raise RuntimeError("The scoped Pi worker is outside the current Linux boot or PID namespace")
+    observed = managed_pi_process(worker["pid"])
+    if observed is not None and observed[1] == worker["start"] and observed[0] not in {"X", "Z"}:
+        raise RuntimeError("The exact scoped Pi worker process is still live")
 
 
 def prepare_managed_pi(args, root, request):
@@ -2958,16 +3021,16 @@ def prepare_managed_pi(args, root, request):
             or type(prior.get("generation")) is not int or not 1 <= prior["generation"] <= request["generation"]):
         raise RuntimeError("Scoped Pi continuation does not match the approved source action and native session")
     spec = prepare_pi_job(root, args.role, prior["job"], options)
-    intent = {"version": 1, "project": project, "action_id": action_id, "generation": request["generation"],
+    intent = {"version": 2, "project": project, "action_id": action_id, "generation": request["generation"],
               "target": target, "reference": f"{request['core']}:{os.environ['HC_TERMINAL_ID']}",
               "payload_sha256": managed_worker_payload_digest(request), "source_action_id": source,
-              "session": resume, "job": prior["job"], "evidence": prior["evidence"]}
+              "session": resume, "job": prior["job"], "evidence": prior["evidence"], "worker": managed_pi_live_worker()}
     return spec, resume, intent, prior
 
 
 def prove_abandoned_pi(request, current, previous):
-    observed = managed_controller(
-        request, "pi-continuation-recovery", "--holder", request["holder"], "--generation", str(current["generation"]),
+    arguments = (
+        "--holder", request["holder"], "--generation", str(current["generation"]),
         "--action", current["action_id"], "--prior-action", previous["action_id"],
         "--reference", previous["reference"], "--worker-reference", current["reference"],
         "--prior-payload-sha256", previous["payload_sha256"], "--source-action", current["source_action_id"],
@@ -2978,6 +3041,12 @@ def prove_abandoned_pi(request, current, previous):
                 "prior_action_id": previous["action_id"], "prior_generation": previous["generation"],
                 "reference": previous["reference"], "worker_reference": current["reference"],
                 "payload_sha256": previous["payload_sha256"]}
+    if previous["generation"] == current["generation"]:
+        verify_managed_pi_worker_death(previous, Path(request["cwd"]))
+        worker = previous["worker"]
+        arguments += ("--prior-worker", json.dumps(worker, sort_keys=True, separators=(",", ":")))
+        expected["prior_worker"] = worker
+    observed = managed_controller(request, "pi-continuation-recovery", *arguments)
     if json.dumps(observed, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise RuntimeError("Scoped Pi recovery requires exact proof that the retired action did not publish")
 
@@ -2986,8 +3055,18 @@ def begin_managed_pi(request, spec, intent, custody):
     driver = pi_driver()
     driver.begin_managed_continuation(spec, intent, custody,
                                      lambda action: managed_pi_action_id(request["project"], action),
-                                     lambda pending: prove_abandoned_pi(request, intent, pending))
+                                     lambda pending: prove_abandoned_pi(request, intent, pending),
+                                     pin_current=lambda: pin_managed_pi_worker(request, intent))
     return driver.continuation_digest(intent)
+
+
+def pin_managed_pi_worker(request, intent):
+    worker = intent["worker"]
+    response = managed_controller(request, "pi-worker-pin", intent["action_id"], "--holder", request["holder"],
+                                  "--generation", str(intent["generation"]), "--reference", intent["reference"],
+                                  "--worker", json.dumps(worker, sort_keys=True, separators=(",", ":")))
+    if json.dumps(response, sort_keys=True) != json.dumps({"worker": worker}, sort_keys=True):
+        raise RuntimeError("Could not pin the exact scoped Pi worker process")
 
 
 def finish_managed_pi(request, root, spec, text, intent):

@@ -113,6 +113,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS supervisor_one_pending_action ON supervisor_ac
 CREATE TABLE IF NOT EXISTS pi_action_custody(
     project TEXT NOT NULL, action_id TEXT NOT NULL, report_id TEXT NOT NULL UNIQUE,
     native TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(project, action_id));
+CREATE TABLE IF NOT EXISTS pi_worker_pins(
+    project TEXT NOT NULL, action_id TEXT NOT NULL, worker TEXT NOT NULL,
+    PRIMARY KEY(project, action_id));
+CREATE TABLE IF NOT EXISTS pi_worker_retirements(
+    project TEXT NOT NULL, action_id TEXT NOT NULL,
+    PRIMARY KEY(project, action_id));
 CREATE TABLE IF NOT EXISTS native_report_sources(
     project TEXT NOT NULL, report_id TEXT NOT NULL, action_id TEXT NOT NULL,
     reference TEXT NOT NULL, holder TEXT NOT NULL, generation INTEGER NOT NULL,
@@ -349,6 +355,8 @@ def cmd_report(args):
                                    action["holder"], action["generation"])
                     != ("spawn", "applied", args.reference, args.holder, args.generation)):
                 raise Fenced("FENCED: managed worker report has no matching applied spawn")
+            if pi_worker_retired(db, args.project, args.spawn):
+                raise Fenced("FENCED: managed Pi worker has been retired")
         publication = None
         if custody is not None:
             encoded = json.dumps(custody, sort_keys=True, separators=(",", ":"))
@@ -483,6 +491,102 @@ def scoped_pi_report_id(project, action):
     return hashlib.sha256(json.dumps(["hos-scoped-pi", project, action], separators=(",", ":")).encode()).hexdigest()[:32]
 
 
+def pi_worker_retired(db, project, action):
+    return db.execute("SELECT 1 FROM pi_worker_retirements WHERE project=? AND action_id=?",
+                      (project, action)).fetchone() is not None
+
+
+def parse_pi_worker(raw):
+    if len(raw) > 512:
+        raise Usage("Pi worker identity is too large")
+    worker = activation_object(raw, "Pi worker identity")
+    if (set(worker) != {"pid", "start", "boot_id", "pid_namespace"}
+            or type(worker["pid"]) is not int or not 1 <= worker["pid"] < 2**31
+            or not handover_match(worker["start"], re.compile(r"[0-9]{1,20}"))
+            or not handover_match(worker["boot_id"], CLOUD_SESSION)
+            or not isinstance(worker["pid_namespace"], list) or len(worker["pid_namespace"]) != 2
+            or any(type(value) is not int or value <= 0 for value in worker["pid_namespace"])):
+        raise Usage("invalid Pi worker process identity")
+    return worker
+
+
+def pi_worker_running(worker):
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        namespace = Path("/proc/self/ns/pid").stat()
+        if boot != worker["boot_id"] or [namespace.st_dev, namespace.st_ino] != worker["pid_namespace"]:
+            raise Conflict("Pi worker identity is from a different boot or PID namespace")
+        try:
+            process = Path("/proc", str(worker["pid"]), "stat").read_text(errors="surrogateescape")
+        except FileNotFoundError:
+            return False
+        prefix, separator, fields = process.rpartition(") ")
+        fields = fields.split()
+        if (not separator or not prefix.startswith(f"{worker['pid']} (") or len(fields) <= 19
+                or not re.fullmatch(r"[0-9]+", fields[19])):
+            raise Conflict("Pi worker PID identity cannot be verified")
+        return fields[19] == worker["start"] and fields[0] not in ("Z", "X", "x")
+    except OSError as exc:
+        raise Conflict("Pi worker process identity cannot be read") from exc
+
+
+def pi_worker_terminal_target(project, action_id, reference, worker, state):
+    match = re.fullmatch(r"([a-f0-9]{32}):(t[0-9a-z]+)", reference)
+    if match is None:
+        raise Usage("Pi worker requires an exact Herdr core and terminal reference")
+    core, terminal = match.groups()
+    hc = os.environ.get("HOS_HC") or "hc"
+
+    def read(*command):
+        response = subprocess.run([hc, *command, "--json"], capture_output=True, check=True, timeout=2)
+        document = json.loads(response.stdout)
+        if not isinstance(document, dict):
+            raise ValueError("invalid Herdr response")
+        return document
+
+    try:
+        native_core = read("server", "status").get("core")
+        native = read("get", terminal)
+        cwd = native.get("cwd")
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+            raise ValueError("missing Herdr checkout")
+        identity = hashlib.sha256(os.fsencode(cwd)).hexdigest()
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+        raise Conflict("Pi worker identity requires a verified Herdr terminal") from exc
+    labels = native.get("labels")
+    if (not isinstance(native_core, dict) or native_core.get("id") != core
+            or (native.get("address"), native.get("state"), native.get("pid")) != (terminal, state, worker["pid"])
+            or not isinstance(labels, dict)
+            or (labels.get("hos-project"), labels.get("hos-action"), labels.get("hos-worktree"))
+            != (project, action_id, identity)):
+        raise Conflict("Pi worker identity does not match the exact Herdr terminal")
+    return f"worktree:{core}:{identity}"
+
+
+def cmd_pi_worker_pin(args):
+    action_scope(args)
+    worker = parse_pi_worker(args.worker)
+    encoded = json.dumps(worker, sort_keys=True, separators=(",", ":"))
+    target = pi_worker_terminal_target(args.project, args.id, args.reference, worker, "live")
+    with closing(connect(args.project)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        require_action_holder(db, args)
+        action = action_row(db, args.project, args.id)
+        if (action is None or (action["kind"], action["state"], action["holder"], action["generation"],
+                               action["reference"], action["target"])
+                != ("spawn", "applied", args.holder, args.generation, args.reference, target)
+                or pi_worker_retired(db, args.project, args.id) or not pi_worker_running(worker)):
+            raise Conflict("Pi worker identity requires a matching live applied spawn")
+        stored = db.execute("SELECT worker FROM pi_worker_pins WHERE project=? AND action_id=?",
+                            (args.project, args.id)).fetchone()
+        if stored is None:
+            db.execute("INSERT INTO pi_worker_pins VALUES (?,?,?)", (args.project, args.id, encoded))
+        elif stored["worker"] != encoded:
+            raise Conflict("the applied Pi worker already has a different process identity")
+    print(json.dumps({"worker": worker}))
+    return EXIT_OK
+
+
 def cmd_pi_continuation_recovery(args):
     action_scope(args)
     actions = (args.id, args.prior_action, args.source_action)
@@ -496,8 +600,11 @@ def cmd_pi_continuation_recovery(args):
     except (ValueError, RecursionError):
         raise Usage("invalid Pi continuation recovery evidence") from None
     expected = parse_pi_custody(json.dumps({"session": args.session, "job": args.job, "evidence": evidence}))
-    with closing(connect(args.project, readonly=True)) as db, db:
-        db.execute("BEGIN")
+    worker = parse_pi_worker(args.prior_worker) if args.prior_worker is not None else None
+    finished_target = (pi_worker_terminal_target(args.project, args.prior_action, args.reference, worker, "finished")
+                       if worker is not None else None)
+    with closing(connect(args.project, readonly=worker is None)) as db, db:
+        db.execute("BEGIN IMMEDIATE" if worker is not None else "BEGIN")
         require_action_holder(db, args)
         current = action_row(db, args.project, args.id)
         prior = action_row(db, args.project, args.prior_action)
@@ -506,7 +613,8 @@ def cmd_pi_continuation_recovery(args):
                 != ("spawn", "applied", args.holder, args.generation, args.worker_reference)
                 or (prior["kind"], prior["state"], prior["target"], prior["reference"], prior["payload_sha256"])
                 != ("spawn", "applied", current["target"], args.reference, args.prior_payload_sha256)
-                or not 1 <= prior["generation"] < args.generation):
+                or not 1 <= prior["generation"] <= args.generation
+                or (prior["generation"] == args.generation) != (worker is not None)):
             raise Conflict("Pi recovery requires a current applied worker and an exact retired spawn")
         target = re.fullmatch(r"worktree:([a-f0-9]{32}):[a-f0-9]{64}", current["target"])
         if target is None or any(not ref.startswith(target[1] + ":") for ref in references):
@@ -532,6 +640,18 @@ def cmd_pi_continuation_recovery(args):
             (args.project, order, args.job, args.session),
         ).fetchone():
             raise Conflict("the approved Pi session has newer or unresolved committed custody")
+        if worker is not None:
+            pinned = db.execute("SELECT worker FROM pi_worker_pins WHERE project=? AND action_id=?",
+                               (args.project, args.prior_action)).fetchone()
+            if (prior["holder"] != args.holder or current["target"] != finished_target
+                    or pi_worker_retired(db, args.project, args.id)
+                    or pinned is None or json.loads(pinned["worker"]) != worker or pi_worker_running(worker)):
+                raise Conflict("Pi recovery requires the exact pinned worker to have died")
+            if not pi_worker_retired(db, args.project, args.prior_action):
+                db.execute("INSERT INTO pi_worker_retirements VALUES (?,?)", (args.project, args.prior_action))
+                journal(db, args.project, "pi-worker-retired", {"action_id": args.prior_action,
+                        "reference": args.reference, "generation": args.generation})
+            expected["prior_worker"] = worker
     print(json.dumps({"recoverable": True, "project": args.project, "action_id": args.id,
                       "prior_action_id": args.prior_action, "source_action_id": args.source_action,
                       "generation": args.generation, "prior_generation": prior["generation"],
@@ -2749,6 +2869,12 @@ def main(argv=None):
     identity.add_argument("--producer", help="stable identity when the worker display name can change")
     s = sub.add_parser("pi-custody", help="read the joined committed report and exact native Pi custody")
     s.add_argument("id", help="applied managed spawn action ID")
+    s = sub.add_parser("pi-worker-pin", help="record the live process identity of an applied Pi worker")
+    s.add_argument("id")
+    s.add_argument("--holder", required=True)
+    s.add_argument("--generation", type=int, required=True)
+    s.add_argument("--reference", required=True)
+    s.add_argument("--worker", required=True, help="host Pi worker process identity as JSON")
     s = sub.add_parser("pi-continuation-recovery", help="verify whether a retired Pi continuation can restore committed custody")
     s.add_argument("--action", dest="id", required=True, help="current applied Pi spawn action")
     s.add_argument("--holder", required=True)
@@ -2761,6 +2887,7 @@ def main(argv=None):
     s.add_argument("--job", required=True)
     s.add_argument("--session", required=True)
     s.add_argument("--evidence", required=True, help="committed transcript fingerprint as JSON")
+    s.add_argument("--prior-worker", help="pinned host process identity for same-generation retirement")
     s = sub.add_parser("native-report-source", help="read the applied native spawn bound to a committed report")
     s.add_argument("id", help="report ID")
     s = sub.add_parser("inbox", help="list the project's reports, oldest first")
@@ -2951,7 +3078,8 @@ def main(argv=None):
     args.project_explicit = project is not None
     args.project = project or "default"
     handlers = {"init": cmd_init, "owner": cmd_owner, "policy": cmd_policy, "report": cmd_report,
-                "pi-custody": cmd_pi_custody, "pi-continuation-recovery": cmd_pi_continuation_recovery,
+                "pi-custody": cmd_pi_custody, "pi-worker-pin": cmd_pi_worker_pin,
+                "pi-continuation-recovery": cmd_pi_continuation_recovery,
                 "native-report-source": cmd_native_report_source, "inbox": cmd_inbox,
                 "ack": cmd_ack, "check": cmd_check, "transfer": cmd_transfer, "handback": cmd_handback,
                 "claim": cmd_claim, "journal": cmd_journal, "signal": cmd_signal, "signals": cmd_signals,

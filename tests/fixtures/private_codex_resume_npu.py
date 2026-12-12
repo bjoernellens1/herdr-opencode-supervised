@@ -1,11 +1,13 @@
 """Complete an attested native Codex resume and acknowledge one worker-authored NPU report."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import subprocess
+import threading
 
-from private_claude_npu_dispatch import OPEN_CODE, RUNTIME, NpuDispatch
+from private_claude_npu_dispatch import OPEN_CODE, RUNTIME, NpuDispatch, NpuGateway, held
 from private_codex_attested_resume import (CLOUD, CODEX_ANSWER, PROJECT, REPORT, ROOT, TOOLS, ResumeResponses, Trial,
                                            provider, require)
 from private_hos_pi_launcher import wait_for
@@ -15,6 +17,8 @@ ACTION = "resume-npu-action"
 PROMPT = "Dispatch the exact approved native NPU explorer, then acknowledge its durable report."
 COMPLETE = "Codex acknowledged the exact native OpenCode explorer report."
 TURNS = ("hos_spawn", "hos_inbox", "hos_ack")
+START_PROMPT = "Dispatch the exact approved native NPU explorer and finish this turn after receiving its launch receipt."
+STARTED = "Codex received the exact native OpenCode explorer launch receipt."
 
 
 def native_runtime_mounts():
@@ -37,12 +41,13 @@ class NpuResponses(ResumeResponses):
                 "expected credential-free private Responses input")
         payload = json.loads(self.rfile.read(size))
         wire = json.dumps(payload["input"])
-        require(payload["stream"] is True and PROMPT in wire and CODEX_ANSWER in wire,
+        server = self.server
+        require(payload["stream"] is True and server.prompt in wire and CODEX_ANSWER in wire
+                and (server.label != "npu_replay" or STARTED in wire),
                 "Codex missed the exact resumed prompt or original history")
         namespace, = [tool for tool in payload["tools"] if tool.get("name") == "mcp__hos"]
         tools = {tool["name"]: tool for tool in namespace["tools"]}
         require(set(tools) == {name for name, _ in TOOLS} | {"hos_spawn"}, "resumed Codex exposed unexpected MCP tools")
-        server = self.server
         spawn, step = server.dispatch.spawn, server.step
         schema = tools["hos_spawn"]["parameters"]
         require(set(schema["properties"]) == set(schema["required"]) == set(spawn)
@@ -56,12 +61,18 @@ class NpuResponses(ResumeResponses):
 
         if step:
             previous, = [row["output"] for row in payload["input"] if row.get("type") == "function_call_output"
-                         and row.get("call_id") == f"call_npu_{step - 1}"]
+                         and row.get("call_id") == f"call_{server.label}_{step - 1}"]
             outputs = [previous] if isinstance(previous, str) else [item["text"] for item in previous if "text" in item]
             result, = [json.loads(value) for value in outputs if value.lstrip().startswith(("{", "["))]
             if step == 1:
                 server.dispatch.check_spawn(result)
-                server.worker_proof, server.report = server.dispatch.finish(REPORT)
+                if server.label == "npu_start":
+                    server.first_action = result
+                    server.first_worker = server.dispatch.await_held(result)
+                elif server.label == "npu_replay":
+                    require(result == server.first_action, "new native resume did not replay the exact original spawn")
+                else:
+                    server.worker_proof, server.report = server.dispatch.finish(REPORT)
             elif step == 2:
                 original, worker = result
                 require(original["id"] == REPORT and worker == server.report and worker["acked_by"] is None,
@@ -69,21 +80,85 @@ class NpuResponses(ResumeResponses):
             else:
                 require(result == {"id": server.report["id"], "acked": True}, "wrong native Codex acknowledgment")
 
-        require(step <= len(TURNS), "unexpected extra private Codex turn")
-        if step < len(TURNS):
+        require(step <= len(server.turns), "unexpected extra private Codex turn")
+        if step < len(server.turns):
             arguments = spawn if step == 0 else {"unacked": True} if step == 1 else {"id": server.report["id"]}
-            item = {"type": "function_call", "id": f"fc_npu_{step}", "call_id": f"call_npu_{step}",
-                    "namespace": namespace["name"], "name": TURNS[step], "status": "completed",
+            item = {"type": "function_call", "id": f"fc_{server.label}_{step}", "call_id": f"call_{server.label}_{step}",
+                    "namespace": namespace["name"], "name": server.turns[step], "status": "completed",
                     "arguments": json.dumps(arguments)}
         else:
-            item = {"type": "message", "id": "msg_npu_complete", "role": "assistant", "status": "completed",
-                    "content": [{"type": "output_text", "text": COMPLETE, "annotations": []}]}
+            item = {"type": "message", "id": f"msg_{server.label}_complete", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": server.answer, "annotations": []}]}
         server.step += 1
         server.requests += 1
-        self.write_response(item, f"npu_{step}")
+        self.write_response(item, f"{server.label}_{step}")
 
 
-def run(dispatch_type=NpuDispatch):
+class HeldNpuGateway(NpuGateway):
+    def do_POST(self):
+        self.server.posts.append(self.path)
+        super().do_POST()
+
+    def report_turn(self, request):
+        if self.server.turn == 0:
+            self.require_native_worker()
+            trial = self.server.trial
+            trial.entered.set()
+            require(trial.release.wait(18), "the private NPU turn remained held past the test deadline")
+        return super().report_turn(request)
+
+
+class HeldNpuDispatch(NpuDispatch):
+    gateway_handler = HeldNpuGateway
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    @contextmanager
+    def serve(self):
+        with super().serve():
+            self.gateway.posts = []
+            try:
+                yield self
+            finally:
+                self.release.set()
+
+    def await_held(self, action):
+        require(self.entered.wait(8), "the private model request did not reach its hold point")
+        child = self.child(action)
+        pid, address = child["pid"], child["address"]
+        require(child["state"] == "live" and type(pid) is int and held("agent-npu") and held(self.worktree_lease)
+                and self.gateway.turn == 0 and not self.release.is_set(), "the exact native worker did not stay held")
+        start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        return address, pid, start
+
+
+def operator_resume(trial, server, original, *, label="npu", turns=TURNS, prompt=PROMPT, answer=COMPLETE):
+    server.phase, server.step, server.error = "resume", 0, None
+    server.label, server.turns, server.prompt, server.answer = label, turns, prompt, answer
+    server.operator_observed = None
+    dispatch, approved = server.dispatch, server.operator_scope
+    posts = server.posts
+    arguments = (*trial.operator_args(approved, prompt=prompt), "--npu-action", ACTION,
+                 "--npu-worktree", str(dispatch.worker), "--npu-opencode", str(OPEN_CODE))
+    command = subprocess.run(arguments, cwd=trial.repo, env=dict(trial.env, TMPDIR=str(trial.launch_temp)),
+                             text=True, capture_output=True, timeout=40)
+    require(command.returncode == 0 and server.error is None,
+            f"native Codex resume failed: {server.error or command.stderr[-1200:]}")
+    session, rollout, inode = original
+    rows = [json.loads(line) for line in command.stdout.splitlines()]
+    require(rollout.stat().st_ino == inode and answer.encode() in rollout.read_bytes()
+            and any(row.get("thread_id") == session for row in rows)
+            and any(row.get("item", {}).get("text") == answer for row in rows)
+            and server.posts == server.requests and server.step == server.posts - posts == len(turns) + 1,
+            "native Codex did not finish in the exact original thread")
+    directory, _, nonce = server.operator_observed
+    require(not directory.exists() and not list(trial.launch_temp.iterdir()), "private resume artifacts survived")
+    return nonce
+
+
+def run(dispatch_type=NpuDispatch, *, restart_supervisor=False):
     os.environ["HOME"] = str(Path.home())
     RUNTIME.mkdir(mode=0o700)
     trial = Trial(operator=True)
@@ -93,27 +168,31 @@ def run(dispatch_type=NpuDispatch):
         original, _, approved = trial.prepare_handback(server)
         with (trial.home / "config.toml").open("a") as stream:
             stream.write('\n[mcp_servers.hos.tools.hos_spawn]\napproval_mode = "approve"\n')
-        server.phase, server.step, server.error = "resume", 0, None
         server.operator_scope, server.launch_temp = approved, trial.launch_temp
+        if restart_supervisor:
+            dispatch_type = HeldNpuDispatch
         dispatch = dispatch_type(trial.command, trial.controller, trial.git, PROJECT, worker, ACTION, CLOUD,
                                   approved["revision"], approved["checkpoint_sequence"])
         with dispatch.serve():
             server.dispatch = dispatch
-            args = (*trial.operator_args(approved, prompt=PROMPT), "--npu-action", ACTION,
-                    "--npu-worktree", str(worker), "--npu-opencode", str(OPEN_CODE))
-            command = subprocess.run(args, cwd=trial.repo, env=dict(trial.env, TMPDIR=str(trial.launch_temp)),
-                                     text=True, capture_output=True, timeout=40)
-            require(command.returncode == 0 and server.error is None,
-                    f"native Codex resume failed: {server.error or command.stderr[-1200:]}")
-            session, rollout, inode = original
-            rows = [json.loads(line) for line in command.stdout.splitlines()]
-            require(rollout.stat().st_ino == inode and COMPLETE.encode() in rollout.read_bytes()
-                    and any(row.get("thread_id") == session for row in rows)
-                    and any(row.get("item", {}).get("text") == COMPLETE for row in rows)
-                    and server.step == len(TURNS) + 1 and server.posts == server.requests == len(TURNS) + 3,
-                    "native Codex did not finish in the exact original thread")
-            directory, _, _ = server.operator_observed
-            require(not directory.exists() and not list(trial.launch_temp.iterdir()), "private resume artifacts survived")
+            if restart_supervisor:
+                first_nonce = operator_resume(trial, server, original, label="npu_start", turns=("hos_spawn",),
+                                              prompt=START_PROMPT, answer=STARTED)
+                require(dispatch.await_held(server.first_action) == server.first_worker
+                        and [report["id"] for report in trial.controller("inbox")] == [REPORT],
+                        "the original native worker did not stay live across supervisor exit")
+                dispatch.release.set()
+                server.worker_proof, server.report = dispatch.finish(REPORT)
+                worker_posts = len(dispatch.gateway.posts)
+                second_nonce = operator_resume(trial, server, original, label="npu_replay")
+                terminals = dispatch.native("ls", "--all", "--json")["terminals"]
+                require(second_nonce != first_nonce and [item["address"] for item in terminals] == [server.first_worker[0]]
+                        and len(dispatch.gateway.posts) == worker_posts,
+                        "native resume replay duplicated worker delivery or reused attestation")
+                server.worker_proof.update(worker_outlived_first_resume=True, second_resume_replayed_exact_spawn=True,
+                                           worker_provider_posts_during_replay=0)
+            else:
+                operator_resume(trial, server, original)
             original_report, worker_report = trial.controller("inbox")
             require(original_report["id"] == REPORT and original_report["acked_by"] is None
                     and worker_report == dict(server.report, acked_by=CLOUD, acked_generation=3,

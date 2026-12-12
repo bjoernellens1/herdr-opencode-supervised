@@ -497,6 +497,7 @@ def main():
     modes.add_argument("--operator-interactive", action="store_true", help="exercise the operator launcher through a native PTY")
     modes.add_argument("--operator-pi", action="store_true", help="verify one approved Pi dispatch through native Codex")
     modes.add_argument("--operator-npu", action="store_true", help="verify one approved native NPU dispatch through Codex")
+    modes.add_argument("--operator-npu-restart", action="store_true", help="verify native NPU report recovery across two Codex launches")
     parser.add_argument("--hc", type=Path, help="absolute native Herdr CLI path for a worker dispatch")
     parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi package prefix for --operator-pi")
     parser.add_argument("--opencode", type=Path, help="absolute OpenCode 2.5.1 binary for --operator-npu")
@@ -511,10 +512,10 @@ def main():
 
             print(json.dumps(run(), indent=2))
             return 0
-        if args.operator_npu:
+        if args.operator_npu or args.operator_npu_restart:
             from private_codex_resume_npu import run
 
-            print(json.dumps(run(), indent=2))
+            print(json.dumps(run(restart_supervisor=args.operator_npu_restart), indent=2))
             return 0
         with provider(ResumeResponses) as server:
             print(json.dumps(Trial(operator=args.operator, interactive=args.operator_interactive).probe(server), indent=2))
@@ -546,14 +547,14 @@ def main():
             split = argv.index("--")
             argv[split:split] = mounts(SCRIPTS, args.hc, args.pi_prefix)
             argv.append("--operator-pi")
-        if args.operator_npu:
+        if args.operator_npu or args.operator_npu_restart:
             if not all(path is not None and path.is_absolute() for path in (args.hc, args.opencode)):
-                parser.error("--operator-npu requires absolute --hc and --opencode paths")
+                parser.error("the native NPU modes require absolute --hc and --opencode paths")
             from private_codex_resume_npu import mounts
 
             split = argv.index("--")
             argv[split:split] = mounts(args.hc, args.opencode)
-            argv.append("--operator-npu")
+            argv.append("--operator-npu-restart" if args.operator_npu_restart else "--operator-npu")
         return subprocess.run(argv, timeout=100).returncode
 
 

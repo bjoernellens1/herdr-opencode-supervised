@@ -1209,7 +1209,7 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
     resume = getattr(args, "resume_session", None)
     harness = worker_harness(args)
     scoped_pi = managed is not None and managed.get("mode") == "shared-gpu-q4-pi"
-    committed_pi_prefix = None
+    pi_intent = None
     if harness == "pi" and managed is None:
         pi_spec = prepare_pi_job(root, args.role, getattr(args, "pi_job_id", None) or uuid.uuid4().hex,
                                  pi_worker_options(args, root))
@@ -1220,7 +1220,7 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
             if scoped_pi:
                 await_managed_worker_dispatch(managed, "Scoped Pi")
                 verify_managed_worker(managed, root, applied=True)
-                pi_spec, resume, committed_pi_prefix = prepare_managed_pi(args, root, managed)
+                pi_spec, resume, pi_intent, pi_custody = prepare_managed_pi(args, root, managed)
                 pi_shared_owner()
             else:
                 warm_managed_gpu()
@@ -1305,7 +1305,11 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
                     with tempfile.TemporaryFile(mode="w+") as data:
                         data.write(prompt)
                         data.seek(0)
-                        rc = run_child(pi_worker_command(pi_spec, resume, args.timeout, inherited, pi_registration), cwd=root,
+                        command = pi_worker_command(pi_spec, resume, args.timeout, inherited, pi_registration)
+                        if pi_intent is not None:
+                            verify_managed_worker(managed, root, applied=True)
+                            command.extend(("--managed-continuation", begin_managed_pi(managed, pi_spec, pi_intent, pi_custody)))
+                        rc = run_child(command, cwd=root,
                                        timeout=args.timeout + 10, stdout=out, env=env, fds=inherited, stdin=data)
                 else:
                     rc = run_child([cli,"run","--standalone","--model",f"hos-{backend}/{model_name}",
@@ -1339,7 +1343,7 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
         text = "".join(snippets)[-4000:] or "No recognized text events; inspect the local log."
         print(text)
         if scoped_pi and rc == 0:
-            finish_managed_pi(managed, root, pi_spec, text, committed_pi_prefix)
+            finish_managed_pi(managed, root, pi_spec, text, pi_intent)
         if harness == "pi" and capture_pi is not None and rc == 0:
             capture_pi(pi_spec, completed=True)
         return rc
@@ -2946,8 +2950,7 @@ def prepare_managed_pi(args, root, request):
     source, resume = pi["resume_action_id"], pi["session_id"]
     options = pi_worker_options(args, root)
     if source is None:
-        return prepare_pi_job(root, args.role, job, options), None, None
-    driver = pi_driver()
+        return prepare_pi_job(root, args.role, job, options), None, None, None
     prior = managed_controller(request, "pi-custody", source)
     target = f"worktree:{request['core']}:{hashlib.sha256(os.fsencode(root)).hexdigest()}"
     if (prior.get("project") != project or prior.get("action_id") != source or prior.get("session") != resume
@@ -2955,24 +2958,52 @@ def prepare_managed_pi(args, root, request):
             or type(prior.get("generation")) is not int or not 1 <= prior["generation"] <= request["generation"]):
         raise RuntimeError("Scoped Pi continuation does not match the approved source action and native session")
     spec = prepare_pi_job(root, args.role, prior["job"], options)
-    committed = managed_pi_evidence(driver, spec)
-    if committed != (resume, prior["evidence"]):
-        raise RuntimeError("Scoped Pi source session changed since the approved completion")
-    return spec, resume, tuple(committed[1])
+    intent = {"version": 1, "project": project, "action_id": action_id, "generation": request["generation"],
+              "target": target, "reference": f"{request['core']}:{os.environ['HC_TERMINAL_ID']}",
+              "payload_sha256": managed_worker_payload_digest(request), "source_action_id": source,
+              "session": resume, "job": prior["job"], "evidence": prior["evidence"]}
+    return spec, resume, intent, prior
 
 
-def finish_managed_pi(request, root, spec, text, committed):
+def prove_abandoned_pi(request, current, previous):
+    observed = managed_controller(
+        request, "pi-continuation-recovery", "--holder", request["holder"], "--generation", str(current["generation"]),
+        "--action", current["action_id"], "--prior-action", previous["action_id"],
+        "--reference", previous["reference"], "--worker-reference", current["reference"],
+        "--prior-payload-sha256", previous["payload_sha256"], "--source-action", current["source_action_id"],
+        "--session", current["session"], "--job", current["job"],
+        "--evidence", json.dumps(current["evidence"], separators=(",", ":")))
+    expected = {"recoverable": True, **{key: current[key] for key in
+                ("project", "action_id", "source_action_id", "generation", "target", "session", "job", "evidence")},
+                "prior_action_id": previous["action_id"], "prior_generation": previous["generation"],
+                "reference": previous["reference"], "worker_reference": current["reference"],
+                "payload_sha256": previous["payload_sha256"]}
+    if observed.get("recoverable") is not True or observed != expected:
+        raise RuntimeError("Scoped Pi recovery requires exact proof that the retired action did not publish")
+
+
+def begin_managed_pi(request, spec, intent, custody):
+    driver = pi_driver()
+    driver.begin_managed_continuation(spec, intent, custody,
+                                     lambda action: managed_pi_action_id(request["project"], action),
+                                     lambda pending: prove_abandoned_pi(request, intent, pending))
+    return driver.continuation_digest(intent)
+
+
+def finish_managed_pi(request, root, spec, text, intent):
     try:
         verify_managed_worker(request, root, applied=True)
         publish_managed_pi(request, spec, text)
     except ManagedWorkerOwnerFenced:
-        if committed is not None:
+        if intent is not None:
             action = managed_pi_action_id(request["project"], request["action_id"])
             try:
-                pi_driver().archive_fenced_continuation(spec, request["pi"]["session_id"], committed, action)
+                pi_driver().end_managed_continuation(spec, intent, fenced_action=action)
             except (OSError, RuntimeError, ValueError) as error:
                 print(f"Scoped Pi could not restore its committed transcript: {error}", file=sys.stderr)
         raise
+    if intent is not None:
+        pi_driver().end_managed_continuation(spec, intent)
 
 
 def publish_managed_pi(request, spec, text):

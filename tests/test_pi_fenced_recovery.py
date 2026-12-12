@@ -117,12 +117,12 @@ class PublicationFenceTests(unittest.TestCase):
         self.root = Path("/private/fixture")
         self.spec = type("Spec", (), {"state_dir": self.root / ACTION, "worktree": self.root})()
 
-    def finish(self, committed=committed):
-        hos.finish_managed_pi(self.request, self.root, self.spec, "scripted result", committed)
+    def finish(self, intent=committed):
+        hos.finish_managed_pi(self.request, self.root, self.spec, "scripted result", intent)
 
     def assert_restored(self):
         action = hos.managed_pi_action_id(self.request["project"], self.request["action_id"])
-        self.driver.archive_fenced_continuation.assert_called_once_with(self.spec, SESSION, self.committed, action)
+        self.driver.end_managed_continuation.assert_called_once_with(self.spec, self.committed, fenced_action=action)
 
     def test_precise_pre_publication_fence_restores_without_attempting_report(self):
         self.verify.side_effect = hos.ManagedWorkerOwnerFenced("before publication")
@@ -144,7 +144,7 @@ class PublicationFenceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "no custody receipt"):
             self.finish()
         self.assertEqual([call.args[1] for call in self.controller.call_args_list], ["report", "report", "pi-custody"])
-        self.driver.archive_fenced_continuation.assert_not_called()
+        self.driver.end_managed_continuation.assert_not_called()
 
     def test_generic_verification_error_and_fenced_first_turn_leave_transcript_untouched(self):
         self.verify.side_effect = RuntimeError("controller unavailable")
@@ -152,9 +152,9 @@ class PublicationFenceTests(unittest.TestCase):
             self.finish()
         self.verify.side_effect = hos.ManagedWorkerOwnerFenced("first turn fenced")
         with self.assertRaisesRegex(hos.ManagedWorkerOwnerFenced, "first turn fenced"):
-            self.finish(committed=None)
+            self.finish(intent=None)
         self.controller.assert_not_called()
-        self.driver.archive_fenced_continuation.assert_not_called()
+        self.driver.end_managed_continuation.assert_not_called()
 
     def test_only_exact_controller_fence_codes_get_the_specialized_error(self):
         for command, args, code, error in (("check", (), 3, hos.ManagedWorkerOwnerFenced),

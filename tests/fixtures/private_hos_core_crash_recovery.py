@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -23,6 +24,7 @@ REPO = Path(__file__).resolve().parents[2]
 SCRIPTS = REPO / "scripts"
 PROJECT, CLOUD, LOCAL = "hos-core-crash", "claude:private-crash", "local-supervisor"
 ACTIVATION = SCRIPTS / "hos-activate"
+INSTALLED_ACTIVATION = Path("/hos-runtime/hos-activate")
 
 
 def wait_for(predicate, diagnostic, seconds=6):
@@ -42,7 +44,7 @@ def live_start(pid):
     return fields[19] if fields[0] != "Z" else None
 
 
-def install_candidate(root, checkout, env, *, survive_holder=False):
+def install_candidate(root, checkout, env, *, survive_holder=False, scoped=False):
     runtime = Path(env["XDG_RUNTIME_DIR"]) / "hos"
     runtime.mkdir(mode=0o700)
     worktree_key = hashlib.sha1(os.fsencode(checkout), usedforsecurity=False).hexdigest()[:16]
@@ -54,6 +56,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import time
 
 if {survive_holder!r}:
@@ -67,6 +70,21 @@ with open({str(marker)!r}, "x") as stream:
     os.fsync(stream.fileno())
 stop = Path({str(finished)!r})
 deadline = time.monotonic() + 30
+if {scoped!r}:
+    detach = stop.with_name("detach")
+    while not detach.exists() and not stop.exists() and time.monotonic() < deadline:
+        time.sleep(0.025)
+    if detach.exists():
+        try:
+            with open(os.devnull, "rb+") as null:
+                detached = subprocess.Popen(["/usr/bin/sleep", "35"], start_new_session=True,
+                                            stdin=null, stdout=null, stderr=null, env={{}})
+            fields = Path("/proc", str(detached.pid), "stat").read_text().rsplit(")", 1)[1].split()
+            temporary = stop.with_name("descendant.tmp")
+            temporary.write_text(json.dumps({{"descendant": detached.pid, "descendant_start": fields[19]}}))
+            temporary.rename(stop.with_name("descendant.json"))
+        except Exception as error:
+            stop.with_name("descendant-error").write_text(repr(error))
 while not stop.exists():
     if time.monotonic() >= deadline:
         raise RuntimeError("fixture did not finish candidate")
@@ -84,7 +102,7 @@ def lock_held(path):
     return False
 
 
-def launcher_command(child):
+def launcher_command(child, activation):
     # Leave reservation, intent writes, Herdr RPC, leases and reconciliation real.
     # Substitute a marker process and avoid model availability/memory checks.
     wrapper = """
@@ -101,10 +119,10 @@ def load_hos():
     return hos
 
 api["load_hos"] = load_hos
-api["launch_argv"] = lambda *args: [sys.executable, "-B", sys.argv[2]]
+api["launch_argv"] = lambda *args, **kwargs: ["/usr/bin/env", sys.executable, "-B", sys.argv[2]]
 sys.exit(main(sys.argv[3:]))
 """
-    return [sys.executable, "-B", "-c", wrapper, str(ACTIVATION), str(child)]
+    return [sys.executable, "-B", "-c", wrapper, str(activation), str(child)]
 
 
 def seal_checkpoint(checkout, revision, ctl):
@@ -130,13 +148,15 @@ def seal_checkpoint(checkout, revision, ctl):
     ctl("ack", "fixture-acknowledged", *pin)
 
 
-def probe(hc, outside_netns, outside_pidns, *, holder_loss=False):
+def probe(hc, outside_netns, outside_pidns, *, holder_loss=False, scoped_root=None):
+    scoped = scoped_root is not None
     fail_unless(outside_netns != os.readlink("/proc/self/ns/net")
-                and outside_pidns != os.readlink("/proc/self/ns/pid")
+                and (outside_pidns == os.readlink("/proc/self/ns/pid")) == scoped
                 and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
-                "the crash fixture needs private PID and loopback namespaces and no accelerator nodes")
-    with tempfile.TemporaryDirectory(prefix="hos-core-crash-") as directory, contextlib.ExitStack() as stack:
+                "the crash fixture has unexpected PID, network or accelerator isolation")
+    temporary = contextlib.nullcontext(scoped_root) if scoped else tempfile.TemporaryDirectory(prefix="hos-core-crash-")
+    with temporary as directory, contextlib.ExitStack() as stack:
         root = Path(directory)
         env = core_env(root / "native", hc)
         state, host_env = root / "supervisor", root / "host.env"
@@ -198,11 +218,12 @@ def probe(hc, outside_netns, outside_pidns, *, holder_loss=False):
         native("server", "start")
         stack.callback(native, "server", "stop")
         fail_unless(Path(env["HC_SOCKET"]).is_socket(), "Herdr did not bind the private socket")
-        candidate, marker, finish, locks = install_candidate(root, checkout, env, survive_holder=holder_loss)
-        watch = (*launcher_command(candidate), "--project", PROJECT, "watch", "--source", "claude",
+        candidate, marker, finish, locks = install_candidate(root, checkout, env, survive_holder=holder_loss, scoped=scoped)
+        activation = INSTALLED_ACTIVATION if scoped else ACTIVATION
+        watch = (*launcher_command(candidate, activation), "--project", PROJECT, "watch", "--source", "claude",
                  "--cloud-holder", CLOUD, "--generation", "1", "--local-holder", LOCAL,
                  "--worktree", str(checkout), "--revision", revision, "--wait", "20",
-                 "--watch-timeout", "20", "--poll-interval", "1")
+                 "--watch-timeout", "20", "--poll-interval", "1", *(("--linux-scope",) if scoped else ()))
         with subprocess.Popen(watch, cwd=repository, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launcher:
             try:
                 wait_for(lambda: marker.is_file() and marker.stat().st_size > 0, "native candidate did not start")
@@ -220,11 +241,12 @@ def probe(hc, outside_netns, outside_pidns, *, holder_loss=False):
                 terminal = native("get", address)
                 before = native("server", "status")
                 marker_before = marker.read_bytes()
+                marker_data = json.loads(marker_before)
                 fail_unless(attempt["state"] == "reserved" and attempt["signal_id"] == exhausted["id"]
                             and intent["verified_feed"] is True and intent["core"] == before["core"]["id"]
                             and terminal["argv"] == intent["argv"] and terminal["labels"]["hos-activation"] == attempt["id"]
                             and terminal["state"] == "live" and all(map(lock_held, locks))
-                            and json.loads(marker_before) == {"pid": terminal["pid"], "cwd": str(checkout)},
+                            and (marker_data["pid"], marker_data["cwd"]) == (terminal["pid"], str(checkout)),
                             "the pending activation was not bound to the exact live native candidate")
                 launcher.kill()
                 output, errors = launcher.communicate(timeout=5)
@@ -278,8 +300,35 @@ def probe(hc, outside_netns, outside_pidns, *, holder_loss=False):
         fail_unless(path.read_bytes() == intent_before and custody() == (context_before, reports_before),
                     "native crash altered the launch intent, checkpoint, or report custody")
 
-        reconcile = (sys.executable, "-B", str(ACTIVATION), "--project", PROJECT,
+        reconcile = (sys.executable, "-B", str(activation), "--project", PROJECT,
                      "reconcile", "--attempt", attempt["id"], "--wait", "0")
+        if scoped:
+            (root / "detach").touch()
+            descendant_marker = root / "descendant.json"
+
+            def detached_child():
+                error = root / "descendant-error"
+                if error.is_file():
+                    raise RuntimeError(error.read_text())
+                return json.loads(descendant_marker.read_bytes()) if descendant_marker.is_file() else None
+
+            marker_data.update(wait_for(detached_child, "candidate did not detach immediately after the tombstone"))
+            refused = json.loads(run(*reconcile, "--cancel-scope"))
+            descendant = marker_data["descendant"]
+            fail_unless(refused["state"] == "needs_reconciliation" and refused["terminal"] == address
+                        and all(map(lock_held, locks))
+                        and live_start(descendant) == marker_data["descendant_start"],
+                        "scope cancellation did not stay fenced while the original agent lease was held")
+            with subprocess.Popen(["/usr/bin/sleep", "20"], start_new_session=True, env=env) as control:
+                try:
+                    finish.touch()
+                    wait_for(lambda: not live_start(worker_pid), "orphaned candidate did not exit after its private release")
+                    fail_unless(not any(map(lock_held, locks)), "the original worker did not release its exact locks")
+                    return scoped_outcome(root, intent, path, historical, before, native, ctl, custody, pending,
+                                          context_before, reports_before, marker_data, control, reconcile, run)
+                finally:
+                    if control.poll() is None:
+                        control.terminate()
         uncertain = json.loads(run(*reconcile))
         retry_watch = json.loads(run(*watch))
         fail_unless(uncertain["state"] == "needs_reconciliation" and uncertain["terminal"] == address
@@ -365,10 +414,130 @@ def probe(hc, outside_netns, outside_pidns, *, holder_loss=False):
                 "candidate_exit": done["reason"], "rollback_generation": final["generation"]}
 
 
+def scoped_outcome(root, intent, path, last, before, native, ctl, custody, pending,
+                   context_before, reports_before, marker, control, reconcile, run):
+    witness = json.loads(path.with_suffix(".scope.json").read_bytes())
+    witness_before = path.with_suffix(".scope.json").read_bytes()
+    descendant = marker["descendant"]
+    group = witness["cgroup"]
+    fail_unless(witness["terminal"] == last["address"] and witness["pid"] == last["pid"]
+                and witness["core"] == before["core"]["id"] and last["reason"] == "holder_lost"
+                and live_start(descendant) == marker["descendant_start"]
+                and Path("/proc", str(descendant), "cgroup").read_text().splitlines() == ["0::" + group],
+                "the private descendant no longer belongs to the exact enrolled scope")
+    request = root / "cancel.json"
+    temporary = request.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"attempt": path.stem}))
+    temporary.rename(request)
+    receipt = root / "cancel-result.json"
+    rolled_back = wait_for(lambda: json.loads(receipt.read_bytes()) if receipt.is_file() else None,
+                           "private scoped cancellation did not return", seconds=15)
+    fail_unless(rolled_back["state"] == "rolled_back" and json.loads(run(*reconcile)) == rolled_back,
+                "installed scope witness did not produce one stable rollback")
+    exit_proof = json.loads(path.with_suffix(".scope-exit.json").read_bytes())
+    owner = ctl("owner")
+    new_pin = ("--holder", CLOUD, "--generation", "3", "--expect-sequence", "1")
+    ctl("check", "--holder", CLOUD, "--generation", "3")
+    ctl("check", "--holder", CLOUD, "--generation", "1", expect=3)
+    ctl("check", "--holder", LOCAL, "--generation", "2", expect=3)
+    events = [row["event"] for row in ctl("journal", "--tail", "100")]
+    launches = native("ls", "--all", "--label", f"hos-activation={path.stem}")["terminals"]
+    fail_unless((owner["holder"], owner["generation"], owner["state"]) == (CLOUD, 3, "active")
+                and not live_start(descendant) and not (Path("/sys/fs/cgroup") / group.lstrip("/")).exists()
+                and control.poll() is None
+                and native("get", last["address"]) == last and len(launches) == 1
+                and events.count("activation_reserved") == events.count("activation_rolled_back") == 1
+                and custody() == (context_before, reports_before) and ctl("inbox", "--unacked", *new_pin) == [pending]
+                and json.loads(path.read_bytes()) == intent and path.with_suffix(".scope.json").read_bytes() == witness_before
+                and exit_proof["observation"] in {"anchored_recursive_population_zero", "anchored_cgroup_removed_after_kill"},
+                "scope cleanup changed native identity, report custody, or activation cardinality")
+    return {"native_terminal_finish_reason": "holder_lost", "exact_scope_observation": exit_proof["observation"],
+            "rollback_generation": owner["generation"], "native_launches": len(launches),
+            "reports_preserved": len(reports_before), "unrelated_process_preserved": True,
+            "installed_cli": str(INSTALLED_ACTIVATION), "model_requests": 0}
+
+
+def scoped_cancel_mount(root, attempt):
+    fail_unless(re.fullmatch(r"[a-f0-9]{32}", attempt), "invalid private activation attempt")
+    path = root / "supervisor/launches" / (attempt + ".json")
+    intent, witness = (json.loads(item.read_bytes()) for item in (path, path.with_suffix(".scope.json")))
+    unit = "hos-activation-" + attempt + ".scope"
+    group = Path(witness["cgroup"])
+    fail_unless(intent["id"] == witness["id"] == attempt and intent["scope"]["unit"] == witness["unit"] == unit
+                and intent["root"] == str(root / "worktree") and group.is_absolute()
+                and group.as_posix() == witness["cgroup"] and ".." not in group.parts and group.name == unit,
+                "the requested scope was not enrolled by this private fixture")
+    location = Path("/sys/fs/cgroup") / group.relative_to("/")
+    identity = location.stat(follow_symlinks=False)
+    marker = json.loads((root / "candidate-started.json").read_bytes())
+    marker.update(json.loads((root / "descendant.json").read_bytes()))
+    pid = marker["descendant"]
+    proc = Path("/proc") / str(pid)
+    fail_unless((identity.st_dev, identity.st_ino) == (witness["cgroup_device"], witness["cgroup_inode"])
+                and marker["pid"] == witness["pid"] and live_start(pid) == marker["descendant_start"]
+                and (proc / "cwd").resolve(strict=True) == root / "worktree"
+                and (proc / "cgroup").read_text().splitlines() == ["0::" + group.as_posix()]
+                and (location / "cgroup.procs").read_text().split() == [str(pid)]
+                and "nr_descendants 0" in (location / "cgroup.stat").read_text().splitlines(),
+                "the exact private scope now contains different processes")
+    return str(location / "cgroup.kill")
+
+
+def run_scoped(bwrap, base, temporary, launcher):
+    root = Path(temporary) / "fixture"
+    root.mkdir(mode=0o700)
+    runtime = Path("/run/user") / str(os.getuid())
+    base += ["--ro-bind", "/sys/fs/cgroup", "/sys/fs/cgroup", "--dir", str(runtime)]
+    for socket_path in (runtime / "bus", runtime / "systemd/private"):
+        fail_unless(socket_path.is_socket(), f"systemd user manager socket is unavailable: {socket_path}")
+        base += ["--ro-bind", str(socket_path), str(socket_path)]
+    base += ["--bind", str(root), str(root), "--ro-bind", str(launcher.parent), "/hos-runtime"]
+    fixture = str(Path("/hos/tests/fixtures") / Path(__file__).name)
+    inner = [fixture, "--hc", "/hc", "--outside-netns", os.readlink("/proc/self/ns/net"),
+             "--outside-pidns", os.readlink("/proc/self/ns/pid"),
+             "--scoped-holder-loss", "--scoped-root", str(root)]
+    with subprocess.Popen([bwrap, *base, "--", "/usr/bin/python3", "-B", *inner]) as run:
+        try:
+            request = root / "cancel.json"
+            deadline = time.monotonic() + 42
+            while run.poll() is None and not request.exists() and time.monotonic() < deadline:
+                time.sleep(.025)
+            if run.poll() is not None:
+                return run.returncode
+            fail_unless(request.is_file(), "private Herdr recovery did not request its verified scope")
+            attempt = json.loads(request.read_bytes())["attempt"]
+            kill = scoped_cancel_mount(root, attempt)
+            native = root / "native"
+            env = {"HOME": str(native / "home"), "PATH": f"{native / 'bin'}:/usr/bin:/bin",
+                   "HC_SOCKET": str(native / "core.sock"), "HOS_HC": "/hc",
+                   "HOS_SUPERVISOR_STATE_DIR": str(root / "supervisor"),
+                   "HOS_HOST_ENV": str(root / "host.env"),
+                   "HOS_SUPERVISOR_POLICY": "auto-failover"}
+            env.update({f"XDG_{key}": str(native / key.lower()) for key in
+                        ("CONFIG_HOME", "STATE_HOME", "DATA_HOME", "CACHE_HOME", "RUNTIME_DIR")})
+            flags = [value for key, entry in env.items() for value in ("--setenv", key, entry)]
+            canceled = subprocess.run([bwrap, *base, "--bind", kill, kill, *flags, "--", "/usr/bin/python3", "-B",
+                                       str(INSTALLED_ACTIVATION), "--project", PROJECT, "reconcile", "--attempt",
+                                       attempt, "--cancel-scope", "--wait", "4"],
+                                      capture_output=True, timeout=9)
+            fail_unless(canceled.returncode == 0, canceled.stderr.decode(errors="replace")[:400])
+            result = root / "cancel-result.tmp"
+            result.write_bytes(canceled.stdout)
+            result.rename(root / "cancel-result.json")
+            return run.wait(timeout=12)
+        finally:
+            if run.poll() is None:
+                run.terminate()
+                run.wait(timeout=5)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True, type=Path)
     parser.add_argument("--holder-loss", action="store_true", help="kill the original native terminal holder instead of the core")
+    parser.add_argument("--scoped-holder-loss", action="store_true", help="reconcile the original disposable Linux scope")
+    parser.add_argument("--installed-launcher", type=Path)
+    parser.add_argument("--scoped-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--outside-pidns", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -377,7 +546,11 @@ def main():
     if args.outside_netns or args.outside_pidns:
         if not (args.outside_netns and args.outside_pidns):
             parser.error("the fixture must verify both private namespaces")
-        print(json.dumps(probe(str(args.hc), args.outside_netns, args.outside_pidns, holder_loss=args.holder_loss), indent=2))
+        if args.scoped_holder_loss and not args.scoped_root:
+            parser.error("the scoped fixture requires private shared scratch")
+        print(json.dumps(probe(str(args.hc), args.outside_netns, args.outside_pidns,
+                               holder_loss=args.holder_loss or args.scoped_holder_loss,
+                               scoped_root=args.scoped_root), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap:
@@ -386,12 +559,21 @@ def main():
         passwd = Path(temporary) / "passwd"
         passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}::/tmp:/bin/sh\n")
         fixture = Path("/hos/tests/fixtures") / Path(__file__).name
-        command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
+        base = ["--die-with-parent", "--new-session", "--unshare-net", "--unshare-ipc",
                    "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
                    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
                    "--symlink", "usr/lib64", "/lib64", "--ro-bind", str(passwd), "/etc/passwd",
                    "--ro-bind", str(REPO), "/hos", "--ro-bind", str(args.hc.resolve(strict=True)), "/hc",
-                   "--setenv", "LANG", "C.UTF-8", "--chdir", "/hos", "--", "/usr/bin/python3", "-B", str(fixture),
+                   "--setenv", "LANG", "C.UTF-8", "--chdir", "/hos"]
+        if args.scoped_holder_loss:
+            launcher = args.installed_launcher
+            if launcher is None or not launcher.is_absolute():
+                parser.error("--scoped-holder-loss requires --installed-launcher with an absolute path")
+            launcher = launcher.resolve(strict=True)
+            if launcher.name != "hos-activate" or not launcher.with_name("hos").is_file():
+                parser.error("use the installed hos-activate binary and its matching runtime directory")
+            return run_scoped(bwrap, base, temporary, launcher)
+        command = [bwrap, "--unshare-pid", *base, "--", "/usr/bin/python3", "-B", str(fixture),
                    "--hc", "/hc", "--outside-netns", os.readlink("/proc/self/ns/net"),
                    "--outside-pidns", os.readlink("/proc/self/ns/pid")]
         if args.holder_loss:

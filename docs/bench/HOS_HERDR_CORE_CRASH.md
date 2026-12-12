@@ -106,3 +106,22 @@ The private `native-scoped-activation.R2RUEb/verification.json` receipt
 has SHA-256 `f8e3062f774c5f5a8140a37637c0eb9fa4f601f45659eabcfbebca45c2679cd8`.
 A finished scoped terminal stays in reconciliation pending independent
 exit evidence.
+
+## Installed scoped holder-loss recovery
+
+```sh
+python3 -B tests/fixtures/private_hos_core_crash_recovery.py \
+  --hc "$HOME/.local/bin/hc" --scoped-holder-loss \
+  --installed-launcher "$HOME/.local/lib/herdr-opencode-supervised/hos-activate"
+```
+
+In the private fixture, Herdr recorded a real `holder_lost` tombstone and
+the installed cancellation command stayed fenced while the original
+candidate held its activation locks. After the candidate released those
+locks, its detached fixture child remained alone in the enrolled Linux
+scope. A separate Bubblewrap invocation exposed only that scope's verified
+`cgroup.kill` file for writes. The installed command recorded
+`anchored_cgroup_removed_after_kill` and restored the cloud holder in
+generation 3. Replay retained the same activation, one launch, and the two
+original reports. An unrelated fixture process survived. The candidate was a
+local marker process and made zero model requests.

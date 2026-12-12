@@ -114,8 +114,8 @@ agent lease while the approved native child owned the separate NPU agent
 lease. Two native shell calls returned the same durable generation-2 report.
 After transfer, the retired worker's next report was refused and zero stale
 requests reached the scripted NPU backend. The NPU agent lease was released.
-This replay used no GPU requests. Physical inference with a model-backed local
-supervisor remains an acceptance gate.
+This replay used scripted NPU responses and no GPU requests. The physical
+trial below verifies the model-backed chain.
 
 ### Single-turn physical supervisor chain
 
@@ -155,4 +155,20 @@ installed gateway process and configuration digests verified against baseline.
 
 The private diagnostic receipt SHA-256 is
 `1a8bfba13fb486dc8f3c8d5525ea0b7fb3ac7b24cd1526bbc58994b61bec0eda`.
-The physical chain awaits a confined Gufo device policy accepted on this host.
+
+The runner adopted the installed Gufo service's existing dedicated Podman
+configuration for the retry. It also pinned the portable FastFlowLM launcher
+and verified the bundled executable that the launcher starts. The final
+physical trial used source `eb3ec24` with Herdr 0.1.23 and OpenCode 2.5.1.
+Gufo completed the approved spawn response in 6.829 s. FastFlowLM completed
+the approved report response in 3.731 s with 518 attributed XDNA completions
+across 114 in-request samples. Both streams reached their native tools
+unchanged. The generation-2 worker report committed once, the lowest measured
+available memory was 62.71 GiB against a 16 GiB floor, and both backends and
+leases released. The installed gateway invocation and configuration digests
+verified against baseline.
+
+The private accepted receipt SHA-256 is
+`c2c43e6f2a2ac660f61e43b99c693872e8ed4c627077aac721ef1e47795b2433`.
+This verifies serial GPU-to-NPU delegation under private experiment
+reservations. Ordinary installed gateway routing remains a separate gate.

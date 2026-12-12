@@ -182,6 +182,80 @@ verified the PID on both cores before recording the applied receipt.
 The original worker produced one report. Repeating reconciliation kept
 one applied spawn, and the same-address source terminal stayed isolated.
 
+### Operator reconciliation of an approved spawn
+
+Save the exact launch pin before approving delivery. Use the same source
+project, action ID, holder and generation throughout the operation. The
+pin file contains exactly these fields. Replace the illustrative values
+with the approved native launch details.
+
+```json
+{
+  "source_core": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "peer": "peer",
+  "core": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "route": ["approved-transport-target", true, "approved-session"],
+  "parent": "t1",
+  "cwd": "/approved/linked-worktree",
+  "name": "approved-worker",
+  "argv": ["/usr/bin/python3", "/approved/worker.py", "approved-task"]
+}
+```
+
+The route array contains the native registration's target, `via`
+boolean and session name or `null`. Both cores use full native IDs.
+The parent is the local source terminal. The worker uses the specified
+destination checkout, name and argument list. Its native labels must
+match `hos-project=<project>`, `hos-action=<action>` and
+`hos-worktree=<checkout digest>`.
+
+Use the full canonical pin digest for the spawn approval's
+`--payload-sha256` and the computed worktree identity for its `--target`.
+This prints both values from the saved pin.
+
+```bash
+python3 - "$pin_file" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as file:
+    pin = json.load(file)
+canonical = json.dumps(pin, sort_keys=True, separators=(",", ":")).encode()
+checkout = hashlib.sha256(os.fsencode(pin["cwd"])).hexdigest()
+print(f"worktree:{pin['core']}:{checkout}")
+print(hashlib.sha256(canonical).hexdigest())
+PY
+```
+
+For a `reserved` or `uncertain` spawn whose delivery reply was lost, run
+the following command from the source with its supervisor ledger and
+configured Herdr socket.
+
+```bash
+hos reconcile-remote-spawn "$project" "$action" \
+  --holder "$holder" --generation "$generation" --pin-file "$pin_file"
+```
+
+The command records an applied receipt only when one live native
+terminal matches the original authority, full route and launch pin.
+An unavailable peer, different route or ambiguous match leaves the
+reservation pending. Repeating the operation returns the recorded
+receipt. The command does not spawn a worker or run a command on the
+destination. The destination launcher still verifies revision and
+runtime admission before doing work.
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" \
+  --spawn-receipt-loss --operator-reconcile
+```
+
+This replay used two private Herdr 0.1.23 cores on one Linux host.
+It refused a changed pin and stale holder generation, then recovered
+one applied spawn receipt and one acknowledged report from the
+original worker.
+
 ## Remote Stop across a transport cut
 
 ```bash

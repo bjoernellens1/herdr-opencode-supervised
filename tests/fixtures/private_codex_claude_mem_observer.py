@@ -16,7 +16,7 @@ import tempfile
 from private_claude_mem_observer import (
     BUILD_LOG, GATEWAY_PORT, LLM_TIMEOUT_MS, MARKER, MODEL, ROOT, TITLE, WORKER_PORT,
     ScriptedProvider, extract_verified, fixture_gateway, invoke, native_worker,
-    observations, observer_metrics, require, serve, wait_for,
+    observations, observer_metrics, require, serve, session_summaries, wait_for,
 )
 from private_cross_harness_memory import Provider, codex_message
 
@@ -27,6 +27,8 @@ PROMPT = "Read the synthetic build log exactly once using the shell."
 TOOL_CALL = "call_fixture_read"
 COMMAND = f"/usr/bin/cat {BUILD_LOG}"
 FINAL = "Read the fixture log."
+SUMMARY = "Completed the native Codex fixture read."
+HOOK_EVENTS = ("UserPromptSubmit", "PostToolUse", "Stop")
 
 
 class CodexResponses(Provider):
@@ -120,7 +122,8 @@ def probe(outside_netns, version):
                CLAUDE_MEM_TELEMETRY="false", DO_NOT_TRACK="1", CLAUDE_MEM_MEDIA_CAPTURE_ENABLED="false",
                CLAUDE_MEM_MEDIA_INFERENCE_ENABLED="false")
     with serve(ScriptedProvider) as observer, serve(CodexResponses) as codex:
-        observer.requests, codex.codex_requests, codex.error = [], 0, None
+        observer.requests, observer.request_kinds, observer.summary_text = [], [], SUMMARY
+        codex.codex_requests, codex.error = 0, None
         hos, admitted, gateway = fixture_gateway(observer.server_port)
         with gateway, native_worker(env, version):
             session = run_codex(f"http://127.0.0.1:{codex.server_port}", checkout, env)
@@ -138,13 +141,18 @@ def probe(outside_netns, version):
             require(observed[:6] == (session, "fixture/alpha", "codex", "Bash", rows[0][0], str(checkout))
                     and str(BUILD_LOG) in observed[6] and MARKER in observed[7],
                     f"observed tool call differs: {observed}")
-            require(observer.requests == [(MODEL, True, False)] and admitted == [MODEL]
+            summaries = wait_for(lambda: session_summaries(data), "native Codex Stop did not commit a summary")
+            require(summaries == [(session, "codex", "fixture/alpha", SUMMARY)],
+                    "Codex summary does not match the same native thread and project")
+            require(observations(data) == rows and observer.request_kinds == ["observation", "summary"]
+                    and observer.requests == [(MODEL, True, False)] * 2 and admitted == [MODEL, MODEL]
                     and [(row["backend"], row["source"], row["status"]) for row in observer_metrics(hos)]
-                    == [("npu", "observer", 200)], "observer forwarding scope/count differs")
+                    == [("npu", "observer", 200)] * 2, "observer forwarding scope/count differs")
             wait_for(lambda: hos.lease_status("agent-npu") == "free", "observer did not release its private agent slot")
-    print(json.dumps({"codex": CODEX_VERSION, "claude_mem": version, "codex_requests": 2,
-                      "observer_requests": 1, "observer_authorization_header": False,
-                      "committed_observation": True, "exact_native_session": True}, indent=2))
+    print(json.dumps({"codex": CODEX_VERSION, "claude_mem": version, "codex_requests": codex.codex_requests,
+                      "observer_requests": len(observer.requests), "observer_request_kinds": observer.request_kinds,
+                      "observer_authorization_header": False, "committed_observation": True,
+                      "session_summaries": len(summaries), "exact_native_session": True}, indent=2))
 
 
 def main():
@@ -170,7 +178,7 @@ def main():
         passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}::/scratch/home:/bin/sh\n")
         hooks = private / "hooks.json"
         upstream = json.loads((bundle / "hooks/codex-hooks.json").read_text())["hooks"]
-        hooks.write_text(json.dumps({"hooks": {event: upstream[event] for event in ("UserPromptSubmit", "PostToolUse")}}))
+        hooks.write_text(json.dumps({"hooks": {event: upstream[event] for event in HOOK_EVENTS}}))
         argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                 "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", str(ROOT),
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",

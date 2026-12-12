@@ -124,11 +124,25 @@ inventory records no Mac HOS checkout revision.
 | Model files | Nine files from revision `19a2cbf35254f146df4eb5e1d8917cb9bcdabd7f`, totaling 10,869,633,464 bytes (10.123 GiB). The three weight shards and tokenizer matched their published SHA-256 values. The template and remaining metadata matched their published Git blob IDs. [Pinned model tree](https://huggingface.co/nvythong/Qwen3.8-35B-A3B-Distill-mlx-2Bit/tree/19a2cbf35254f146df4eb5e1d8917cb9bcdabd7f) |
 | Network isolation | The macOS sandbox allowed the loopback socket check and denied the nonloopback connection. |
 
-The runtime import ran from a privately mounted, read-only disk image, which
-detached afterward. The first model-backed smoke was staged for a synthetic
-reviewer request through a separate private mount. Its configuration requested
-one slot at 64K with speculation off. The Mac went offline after the smoke
-controller reported the mount. Streaming tool output, effective context,
-inference memory measurements, and cleanup of the smoke run remain unverified.
-Inspect the existing receipt and service state on reconnect before starting
-another run.
+### Native smoke and memory admission
+
+The original private oMLX server became ready with one slot, a 65,536-token
+context limit, and speculation off. Its first streaming reviewer request
+returned HTTP 507 before model load. oMLX estimated 11,391,895,840 bytes
+(10.61 GiB) for the model. The `safe` tier enforced a 1.92 GiB dynamic
+ceiling under the 18.00 GiB static cap. The response stream contained zero
+bytes. Model-generated tool output, effective context occupancy, and
+loaded-model memory remain unverified.
+
+The original receipt records shutdown of the owned server and closure of its
+loopback listener. Swap stayed at 1,055.44 MiB and the lowest sampled macOS
+free-memory reading was 49%. Neither is a measurement of model residency.
+On reconnect, the owned server, runtime probe, and transfer assertion
+processes were absent, and the private runtime DMG was detached.
+
+A read-only `preview_tier_ceilings()["safe"]` call in the same pinned runtime
+reported a 935,199,584-byte dynamic ceiling (0.871 GiB), a 6 GiB reserve, an
+18 GiB static cap, and a dynamic binding constraint. The preview mount was
+detached afterward. Retry the single short smoke once the safe-tier preview
+has room for the model estimate plus runtime overhead, using a fresh receipt
+directory. [Pinned oMLX memory preview implementation](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/process_memory_enforcer.py#L320-L363)

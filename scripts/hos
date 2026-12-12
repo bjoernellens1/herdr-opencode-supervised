@@ -3897,7 +3897,10 @@ def observed_remote_spawn(pin, project, action, worktree):
     if (len(matches) != 1 or matches[0].get("state") != "live" or type(matches[0].get("pid")) is not int
             or matches[0]["pid"] <= 0):
         raise RuntimeError("remote spawn has no unique matching live terminal")
-    return f"{pin['core']}:{matches[0]['address'].split('/', 1)[1]}"
+    address = matches[0]["address"]
+    if sum(row.get("address") == address for row in rows) != 1:
+        raise RuntimeError("remote spawn address is ambiguous in native inventory")
+    return f"{pin['core']}:{address.split('/', 1)[1]}"
 
 
 def reconcile_remote_spawn(args):

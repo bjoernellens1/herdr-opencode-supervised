@@ -247,12 +247,15 @@ class RemoteResourceSnapshot(unittest.TestCase):
                "cwd": WORKTREE, "name": "worker", "argv": ["private-command"]}
         observed = {**terminal("peer/t1"), "parent": "t1", "pid": 42}
         cases = (([route], [observed], source_core, True),
+                 ([route, registered_peer(name="other", id="d" * 32)],
+                  [observed, {**observed, "address": "other/t1"}, {**observed, "address": "t1"}], source_core, True),
                  ([route], [observed], "d" * 32, False),
                  ([{**route, "target": "changed"}], [observed], source_core, False),
                  ([route, {**route, "name": "alias"}], [observed], source_core, False),
                  ([route], [{**observed, "argv": ["changed"]}], source_core, False),
                  ([route], [{**observed, "parent": "t2"}], source_core, False),
                  ([route], [{**observed, "pid": 0}], source_core, False),
+                 ([route], [observed, {**observed, "argv": ["changed"], "pid": 43}], source_core, False),
                  ([route], [observed, {**observed, "address": "peer/t2", "pid": 43}], source_core, False))
         for machines, terminals, self_core, accepted in cases:
             def respond(row, position):

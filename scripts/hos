@@ -3849,7 +3849,7 @@ def remote_memory_values(result, nonce):
     return {key: sample[key] for key in fields}
 
 
-def remote_resource_snapshot(alias, core):
+def remote_resource_snapshot(alias, core, *, include_route=False):
     """Ask an operator-pinned, already-connected Herdr peer for fresh host memory."""
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}", alias) or not re.fullmatch(r"[a-f0-9]{32}", core):
         raise ValueError("Remote resource sampling requires a peer alias and full native core ID")
@@ -3884,6 +3884,8 @@ def remote_resource_snapshot(alias, core):
             after = herdr_status_call(connection, "machine.list", {}, deadline, request_id=3)
             if connected_resource_route(after, alias, core) == route:
                 report.update(resource_state="observed", resources=values)
+                if include_route:
+                    report["route"] = route
     except (OSError, ValueError, TypeError, AttributeError, ImportError, RecursionError):
         pass
     return report
@@ -3920,7 +3922,10 @@ def remote_managed_actions(candidates):
 
 
 def remote_overview():
-    snapshot = herdr_status_snapshot()
+    return remote_overview_from_snapshot(herdr_status_snapshot())
+
+
+def remote_overview_from_snapshot(snapshot):
     result = {"source": "herdr", "peer_inventory": "unavailable", "peers": []}
     if snapshot is None:
         return result
@@ -3970,11 +3975,16 @@ def remote_overview():
 
 
 def remote_status_lines(*, remote_memory=None):
-    overview = remote_overview()
+    snapshot = herdr_status_snapshot()
+    overview = remote_overview_from_snapshot(snapshot)
     fallback = []
+    samples = None
     if remote_memory is not None:
         alias, core = remote_memory["peer"], remote_memory["core"]
         fallback = [f"remote: {alias} ({core}), host memory unavailable"]
+        route = remote_memory.get("route")
+        if route is not None and connected_resource_route(snapshot, alias, core) == route:
+            samples = remote_memory["resources"]
     if overview["peer_inventory"] == "unavailable":
         return ["remote: Herdr peer inventory unavailable", *fallback]
     if not overview["peers"]:
@@ -3984,7 +3994,6 @@ def remote_status_lines(*, remote_memory=None):
         name, resources = peer["name"], "resources unavailable"
         if remote_memory is not None and (name, peer["core"]) == (alias, core):
             name = f"{name} ({core})"
-            samples = remote_memory["resources"] if peer["connection"] == "connected" else None
             resources = remote_memory_text(samples)
             fallback = []
         suffix = ", live worker list limited" if peer["workers_truncated"] else ""
@@ -5109,7 +5118,7 @@ def main():
         if args.cmd == "status" and args.remote_json:
             print(json.dumps(remote_overview(), indent=2))
         elif args.cmd == "status" and args.remote_memory:
-            doctor(remote_memory=remote_resource_snapshot(*args.remote_memory))
+            doctor(remote_memory=remote_resource_snapshot(*args.remote_memory, include_route=True))
         elif args.cmd in {"doctor","status"}: doctor()
         elif args.cmd == "worktree": make_worktree(args.repo,args.task,args.ref)
         elif args.cmd == "gpu-profile": gpu_profile(args)

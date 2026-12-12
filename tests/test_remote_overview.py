@@ -176,10 +176,11 @@ class RemoteResourceSnapshot(unittest.TestCase):
             return {"result": native_sample(row["params"]["argv"][-1], linux=True)}
 
         with self.private_rpc(respond) as requests:
-            actual = hos.remote_resource_snapshot("peer", CORE)
+            actual = hos.remote_resource_snapshot("peer", CORE, include_route=True)
         self.assertEqual([row["method"] for row in requests], ["machine.list", "machine.exec", "machine.list"])
         self.assertEqual(actual["resources"], {"observed_unix_ms": 1234, "total_memory_bytes": 24 << 30,
                                                "available_memory_bytes": 20 << 30})
+        self.assertEqual(actual["route"], ("private-custom-command", True, "private-linux"))
 
     def test_read_only_overview_still_uses_only_terminal_list(self):
         with self.private_rpc(lambda *_: {"result": {"machines": [registered_peer()], "terminals": []}}) as requests:
@@ -187,19 +188,26 @@ class RemoteResourceSnapshot(unittest.TestCase):
         self.assertIsNone(peer["resources"])
         self.assertEqual([row["method"] for row in requests], ["terminal.list"])
 
-    def test_human_status_only_uses_memory_for_the_same_connected_core(self):
-        memory = {"peer": "peer", "core": CORE, "resources": {
-            "observed_unix_ms": 1234, "total_memory_bytes": 24 << 30, "available_memory_bytes": 20 << 30,
-        }}
-        for machine_row, observed in ((registered_peer(), True),
-                                      (registered_peer(state="unreachable"), False),
-                                      (registered_peer(id="b" * 32), False)):
-            snapshot = {"machines": [machine_row], "terminals": []}
-            with self.subTest(machine_row=machine_row), patch.object(hos, "herdr_status_snapshot", return_value=snapshot):
+    def test_human_status_only_uses_memory_for_the_same_unique_connected_route(self):
+        memory = {"peer": "peer", "core": CORE, "route": ("private-custom-command", True, "private-mac"),
+                  "resources": {"observed_unix_ms": 1234, "total_memory_bytes": 24 << 30, "available_memory_bytes": 20 << 30}}
+        cases = (([registered_peer()], True, True),
+                 ([registered_peer(state="unreachable")], False, False),
+                 ([registered_peer(id="b" * 32)], False, True),
+                 ([registered_peer(target="changed")], False, True),
+                 ([registered_peer(via=False)], False, True),
+                 ([registered_peer(session="other")], False, True),
+                 ([registered_peer(), registered_peer(name="other")], False, True),
+                 ([registered_peer(), registered_peer(id="b" * 32)], False, False))
+        for rows, observed, worker_visible in cases:
+            snapshot = {"machines": rows, "terminals": [terminal("peer/t1")]}
+            with self.subTest(rows=rows), patch.object(hos, "herdr_status_snapshot", return_value=snapshot), \
+                    patch.object(hos, "remote_managed_actions"):
                 lines = "\n".join(hos.remote_status_lines(remote_memory=memory))
             self.assertIn(f"remote: peer ({CORE})", lines)
             self.assertEqual("host memory 20.0 of 24.0 GiB available" in lines, observed)
             self.assertEqual("host memory unavailable" in lines, not observed)
+            self.assertEqual("remote: peer/t1 worker (live, idle)" in lines, worker_visible)
 
     def test_human_status_opt_in_uses_the_pinned_sampler(self):
         report = {"peer": "peer", "core": CORE, "resources": None}
@@ -207,7 +215,7 @@ class RemoteResourceSnapshot(unittest.TestCase):
                 patch.object(hos.os, "umask"), patch.object(hos.signal, "signal"), \
                 patch.object(hos, "remote_resource_snapshot", return_value=report) as sample, patch.object(hos, "doctor") as overview:
             self.assertEqual(hos.main(), 0)
-        sample.assert_called_once_with("peer", CORE)
+        sample.assert_called_once_with("peer", CORE, include_route=True)
         overview.assert_called_once_with(remote_memory=report)
 
     def test_dashboard_only_passes_an_explicit_pin_to_status(self):

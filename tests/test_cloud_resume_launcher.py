@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import runpy
 import stat
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -24,6 +25,48 @@ class ResumeLauncherTests(unittest.TestCase):
                          "session": "550e8400-e29b-41d4-a716-446655440000", "enrollment": "c" * 32,
                          "worktree": str(self.state), "revision": "b" * 40}
         self.env = {"HOS_SUPERVISOR_STATE_DIR": str(self.state), "HOS_HANDOVER_ARTIFACT_ROOT": str(self.state)}
+
+    def test_operator_preflight_checks_the_actual_checkpoint_branch(self):
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                cwd=self.state, text=True, stderr=subprocess.PIPE).strip()
+
+        git("init", "--initial-branch=approved", "--quiet")
+        git("commit", "--allow-empty", "--message=fixture", "--quiet")
+        revision = git("rev-parse", "HEAD")
+        git("branch", "alias")
+        approved = dict(self.approved, revision=revision)
+        args = SimpleNamespace(project=approved["project"], holder=approved["holder"], generation=approved["generation"],
+                               attempt=approved["attempt"], expect_sequence=approved["checkpoint_sequence"])
+        preflight = LAUNCH["resume_preflight"]
+        checkpoint = {"revision": revision, "branch": "refs/heads/approved"}
+        verified = {"project": args.project, "owner": {"holder": args.holder, "generation": args.generation,
+                                                         "state": "active"},
+                    "handover": {"project": args.project, "checkpoint": checkpoint},
+                    "verification": {"plan": {"status": "verified"}}}
+
+        def check(*, switch_during_verification=False):
+            def controller(*_args):
+                if _args[1][2] == "cloud-session-resume-check":
+                    return approved
+                if switch_during_verification:
+                    git("switch", "--quiet", "alias")
+                return verified
+
+            with patch.dict(preflight.__globals__, helper_json=controller):
+                return preflight(args, self.env)
+
+        self.assertEqual(check(), approved)
+        with self.assertRaisesRegex(ValueError, "changed during handback verification"):
+            check(switch_during_verification=True)
+        with self.assertRaisesRegex(RuntimeError, "branch does not match"):
+            check()
+        git("switch", "--detach", "--quiet", revision)
+        with self.assertRaisesRegex(RuntimeError, "branch does not match"):
+            check()
+        del checkpoint["branch"]
+        self.assertEqual(check(), approved)
 
     def test_only_one_launcher_holds_the_same_native_session(self):
         guard = LAUNCH["session_guard"]

@@ -87,3 +87,30 @@ and needs neither a Mac nor a model.
 ```bash
 python3 -B -m unittest discover -s tests -p test_mac_inventory.py
 ```
+
+## Workstation-to-Mac access and inventory, 2026-12-12
+
+The workstation reached the approved Mac over SSH using its saved host key.
+The native inventory on the Mac reported:
+
+| Item | Observed value |
+| --- | --- |
+| Architecture and chip | arm64, Apple M5 Pro |
+| Unified memory | 24 GiB |
+| Hardware identifier | Mac17,9 |
+| macOS | 27.2.1, build 26B131 |
+| Herdr core and app | 0.1.23 and 0.1.21 |
+| Herdr space | `macbook-supervisor` |
+
+The Mac app returned the named space through its existing inventory API.
+The Linux Herdr-core machine list was empty. Through the Mac's existing
+native Herdr machine route, one read-only `uname` call reached the Linux
+workstation and returned `Linux`. No machine profile was added. This
+qualifies access and a native read-only call in the Mac-to-Linux direction.
+Managed remote attach, send, and worker delegation retain their own gates.
+
+The stock inventory environment had no OpenCode, oMLX or llama.cpp server
+on the checked paths. Herdr core was verified with its installed executable
+path. No HOS checkout was found in the initial Mac workspace search, so the
+inventory records no Mac HOS checkout revision. The isolated runtime setup
+and GPU measurement are tracked under the Mac GPU qualification task.

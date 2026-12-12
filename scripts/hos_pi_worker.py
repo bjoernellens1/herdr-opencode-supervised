@@ -468,15 +468,15 @@ def read_continuation(state, spec):
         return intent
 
 
-def create_continuation(state, intent):
-    temporary = stage_name(CONTINUATION_INTENT)
+def publish_private_bytes(state, name, data):
+    temporary = stage_name(name)
     with create_stage(state, temporary) as stream:
         try:
             os.fchmod(stream.fileno(), 0o600)
-            stream.write(continuation_bytes(intent))
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-            os.link(temporary, CONTINUATION_INTENT, src_dir_fd=state, dst_dir_fd=state, follow_symlinks=False)
+            os.link(temporary, name, src_dir_fd=state, dst_dir_fd=state, follow_symlinks=False)
         finally:
             os.unlink(temporary, dir_fd=state)
     os.fsync(state)
@@ -526,7 +526,7 @@ def begin_managed_continuation(spec, intent, custody, archived_action, prove_aba
                 restore_continuation_locked(spec, session, committed, archived_action(pending["action_id"]), replay=True)
             clear_continuation(state, spec, pending)
         require(transcript_prefix(path) == committed, "Scoped Pi source session changed since the approved completion")
-        create_continuation(state, intent)
+        publish_private_bytes(state, CONTINUATION_INTENT, continuation_bytes(intent))
 
 
 @contextmanager
@@ -586,6 +586,7 @@ def restore_continuation_locked(spec, session_id, committed, action, *, replay=F
             try:
                 archive = open_stage(state, name)
             except FileNotFoundError:
+                require(name + ".sha256" not in os.listdir(state), "the retired Pi audit is missing")
                 if before.st_size == length:
                     require(transcript_prefix(path) == (length, device, inode, digest),
                             "the committed Pi transcript prefix digest changed")
@@ -601,6 +602,7 @@ def restore_continuation_locked(spec, session_id, committed, action, *, replay=F
                 return
         temporary = stage_name(name)
         archive = create_stage(state, temporary)
+        full = hashlib.sha256()
         try:
             with archive:
                 os.fchmod(archive.fileno(), 0o600)
@@ -614,6 +616,8 @@ def restore_continuation_locked(spec, session_id, committed, action, *, replay=F
                         prefix.update(block[:boundary])
                         prefix_left -= boundary
                     archive.write(block)
+                    if replay:
+                        full.update(block)
                     remaining -= len(block)
                 require(prefix.hexdigest() == digest, "the committed Pi transcript prefix digest changed")
                 archive.flush()
@@ -630,6 +634,8 @@ def restore_continuation_locked(spec, session_id, committed, action, *, replay=F
                 and stat.S_IMODE(archive.st_mode) == 0o600 and archive.st_size == before.st_size
                 and (archive.st_dev, archive.st_ino, archive.st_mtime_ns) == (copied.st_dev, copied.st_ino, copied.st_mtime_ns),
                 "the retired Pi audit file changed before restoration")
+        if replay:
+            verify_retired_seal(state, name, archive.st_size, full.hexdigest(), may_create=True)
         verify_source()
         os.ftruncate(source.fileno(), length)
         os.fsync(source.fileno())
@@ -640,19 +646,55 @@ def verify_retired_archive(state, name, archive, source, source_size, length, di
     require(before.st_size > length and (source_size == length or before.st_size == source_size),
             "the existing retired Pi audit has the wrong length")
     prefix = hashlib.sha256()
+    full = hashlib.sha256()
+    prefix_left = length
     remaining = source_size
     while remaining:
         block = source.read(min(remaining, 1024 * 1024))
         require(bool(block) and block == archive.read(len(block)), "the existing retired Pi audit differs from the transcript")
-        prefix.update(block[:max(0, length - (source_size - remaining))])
+        boundary = min(len(block), prefix_left)
+        prefix.update(block[:boundary])
+        prefix_left -= boundary
+        full.update(block)
         remaining -= len(block)
     require(prefix.hexdigest() == digest, "the committed Pi transcript prefix digest changed")
+    remaining = before.st_size - source_size
+    while remaining:
+        block = archive.read(min(remaining, 1024 * 1024))
+        require(bool(block), "the existing retired Pi audit was truncated")
+        full.update(block)
+        remaining -= len(block)
     verify_named_file(state, name, archive, before)
     if alias is not None:
         os.unlink(alias, dir_fd=state)
     os.fsync(archive.fileno())
     os.fsync(state)
-    verify_named_file(state, name, archive, os.fstat(archive.fileno()))
+    verify_retired_seal(state, name, before.st_size, full.hexdigest(), may_create=source_size > length)
+    stable = os.fstat(archive.fileno())
+    require((stable.st_size, stable.st_mtime_ns) == (before.st_size, before.st_mtime_ns),
+            "the retired Pi audit changed before restoration")
+    verify_named_file(state, name, archive, stable)
+
+
+def verify_retired_seal(state, name, size, digest, *, may_create):
+    # After truncation the audited bytes are the sole copy of the retired tail.
+    # Seal the verified length and digest while the original still exists.
+    seal = name + ".sha256"
+    expected = f"{digest} {size}\n".encode()
+    try:
+        stream = open_stage(state, seal)
+    except FileNotFoundError:
+        require(may_create, "the retired Pi audit has no completion seal")
+        publish_private_bytes(state, seal, expected)
+        return
+    with stream:
+        before, alias = owned_stage(state, seal, stream)
+        require(stream.read(len(expected) + 1) == expected, "the retired Pi audit seal does not match")
+        verify_named_file(state, seal, stream, before)
+        if alias is not None:
+            os.unlink(alias, dir_fd=state)
+        os.fsync(stream.fileno())
+        os.fsync(state)
 
 
 def configure(control, spec):

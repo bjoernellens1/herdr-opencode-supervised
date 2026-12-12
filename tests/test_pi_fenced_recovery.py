@@ -1,5 +1,7 @@
+import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -7,7 +9,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -26,7 +28,7 @@ class NativeArchiveTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
-        work, package, state = (self.root / name for name in ("work", "package", "state"))
+        work, package, state = (self.root / name for name in ("work", "package", "4" * 32))
         for path in (work, package, state, state / "sessions"):
             path.mkdir(mode=0o700)
         self.spec = pi.PiWorkerSpec(work, state, package, "explorer", 131072, "medium", 8192, 100, shared=True)
@@ -41,6 +43,7 @@ class NativeArchiveTests(unittest.TestCase):
         with self.session.open("ab") as stream:
             stream.write(self.retired)
         self.audit = state / f"retired-{ACTION}.jsonl"
+        self.pending = state / pi.CONTINUATION_INTENT
 
     def restore(self):
         pi.archive_fenced_continuation(self.spec, SESSION, self.committed, ACTION)
@@ -100,6 +103,136 @@ class NativeArchiveTests(unittest.TestCase):
 
         with patch.object(pi.os, "fsync", side_effect=sync), self.assertRaisesRegex(OSError, "audit directory sync failed"):
             self.restore()
+        self.assertEqual(self.session.read_bytes(), self.seed + self.retired)
+
+    def intents(self):
+        core = "a" * 32
+        retired = {"version": 1, "project": "fixture", "action_id": "crashed", "generation": 2,
+                   "target": f"worktree:{core}:{hashlib.sha256(os.fsencode(self.spec.worktree)).hexdigest()}",
+                   "reference": f"{core}:t2", "payload_sha256": "b" * 64, "source_action_id": "seed",
+                   "session": SESSION, "job": self.spec.state_dir.name, "evidence": list(self.committed)}
+        current = dict(retired, action_id="fresh", generation=3, reference=f"{core}:t3")
+        self.pending.write_bytes(pi.continuation_bytes(retired))
+        self.pending.chmod(0o600)
+        return retired, current
+
+    def begin(self, current, proof, custody=None):
+        pi.begin_managed_continuation(self.spec, current, custody or {}, lambda _: ACTION, proof)
+
+    def test_exact_older_proof_restores_same_inode_and_persists_the_next_intent(self):
+        retired, current = self.intents()
+
+        def proof(old):
+            self.assertEqual(old, retired)
+            self.assertEqual(self.session.read_bytes(), self.seed + self.retired)
+            with self.assertRaisesRegex(RuntimeError, "another Pi turn"):
+                with pi.assignment(self.spec):
+                    self.fail("recovery released its assignment lock")
+
+        self.begin(current, proof)
+        self.assertEqual(pi.transcript_prefix(self.session), self.committed)
+        self.assertEqual(self.audit.read_bytes(), self.seed + self.retired)
+        self.assertEqual(self.pending.read_bytes(), pi.continuation_bytes(current))
+        self.assertEqual(stat.S_IMODE(self.pending.stat().st_mode), 0o600)
+        pi.end_managed_continuation(self.spec, current)
+        self.assertFalse(self.pending.exists())
+
+    def test_unavailable_proof_or_wrong_generation_preserves_the_pending_bytes(self):
+        retired, current = self.intents()
+        proof = Mock(side_effect=RuntimeError("controller unavailable"))
+        with self.assertRaisesRegex(RuntimeError, "controller unavailable"):
+            self.begin(current, proof)
+        self.assertEqual(self.pending.read_bytes(), pi.continuation_bytes(retired))
+        self.assertEqual(self.session.read_bytes(), self.seed + self.retired)
+        self.assertFalse(self.audit.exists())
+        proof.reset_mock()
+        with self.assertRaisesRegex(ValueError, "older fenced custody"):
+            self.begin(dict(current, generation=2), proof)
+        proof.assert_not_called()
+        self.assertEqual(self.session.read_bytes(), self.seed + self.retired)
+
+    def test_restarts_after_audit_publication_and_after_truncation(self):
+        retired, current = self.intents()
+        proof = Mock()
+        with patch.object(pi.os, "ftruncate", side_effect=OSError("interrupted before trim")):
+            with self.assertRaisesRegex(OSError, "before trim"):
+                self.begin(current, proof)
+        self.assertEqual(self.session.read_bytes(), self.seed + self.retired)
+        original_audit = self.audit.stat().st_ino
+        self.assertEqual(self.audit.read_bytes(), self.seed + self.retired)
+        self.assertEqual(self.pending.read_bytes(), pi.continuation_bytes(retired))
+        with patch.object(pi, "clear_continuation", side_effect=OSError("interrupted after trim")):
+            with self.assertRaisesRegex(OSError, "after trim"):
+                self.begin(current, proof)
+        self.assertEqual(pi.transcript_prefix(self.session), self.committed)
+        self.assertEqual(self.pending.read_bytes(), pi.continuation_bytes(retired))
+        self.begin(current, proof)
+        self.assertEqual(self.audit.stat().st_ino, original_audit)
+        self.assertEqual(self.audit.read_bytes(), self.seed + self.retired)
+        self.assertEqual(self.pending.read_bytes(), pi.continuation_bytes(current))
+        self.assertEqual(proof.call_count, 3)
+
+    def test_restarts_between_archive_link_and_temporary_name_removal(self):
+        _, current = self.intents()
+        self.audit.write_bytes(self.seed + self.retired)
+        self.audit.chmod(0o600)
+        alias = self.audit.with_name(f".{self.audit.name}.{'3' * 32}.tmp")
+        os.link(self.audit, alias)
+        self.begin(current, Mock())
+        self.assertFalse(alias.exists())
+        self.assertEqual(self.audit.stat().st_nlink, 1)
+        self.assertEqual(pi.transcript_prefix(self.session), self.committed)
+
+    def test_corrupt_archive_never_discards_uncommitted_or_previously_audited_data(self):
+        retired, current = self.intents()
+        corrupt = self.seed + self.retired.replace(b"retired", b"spoiled")
+        self.audit.write_bytes(corrupt)
+        self.audit.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "audit differs"):
+            self.begin(current, Mock())
+        self.assertEqual(self.session.read_bytes(), self.seed + self.retired)
+        self.assertEqual(self.audit.read_bytes(), corrupt)
+        self.audit.unlink()
+        with patch.object(pi, "clear_continuation", side_effect=OSError("interrupted after trim")):
+            with self.assertRaises(OSError):
+                self.begin(current, Mock())
+        self.audit.write_bytes(corrupt)
+        with self.assertRaisesRegex(ValueError, "audit seal does not match"):
+            self.begin(current, Mock())
+        self.assertEqual(pi.transcript_prefix(self.session), self.committed)
+        self.assertEqual(self.pending.read_bytes(), pi.continuation_bytes(retired))
+
+    def test_crash_before_append_can_recover_without_a_retired_transcript(self):
+        _, current = self.intents()
+        self.session.write_bytes(self.seed)
+        self.begin(current, Mock())
+        self.assertEqual(pi.transcript_prefix(self.session), self.committed)
+        self.assertFalse(self.audit.exists())
+        self.assertEqual(self.pending.read_bytes(), pi.continuation_bytes(current))
+
+    def test_committed_stale_intent_is_cleared_against_exact_source_without_trim(self):
+        retired, current = self.intents()
+        committed = pi.transcript_prefix(self.session)
+        current.update(source_action_id=retired["action_id"], evidence=list(committed))
+        custody = {key: retired[key] for key in ("generation", "reference")}
+        proof = Mock()
+        with self.assertRaisesRegex(ValueError, "does not match the committed source"):
+            self.begin(current, proof, dict(custody, reference=current["reference"]))
+        self.begin(current, proof, custody)
+        proof.assert_not_called()
+        self.assertEqual(pi.transcript_prefix(self.session), committed)
+        self.assertFalse(self.audit.exists())
+        self.assertEqual(self.pending.read_bytes(), pi.continuation_bytes(current))
+
+    def test_native_driver_denies_mismatched_pin_and_dirty_prefix_before_the_model(self):
+        retired, _ = self.intents()
+        with patch.object(pi, "check_leases"), patch.object(pi, "check_mounts"), patch.object(pi, "shared_route"), \
+                patch.object(pi, "package_cli"), patch.object(pi, "configure") as configure:
+            for pin in (None, "0" * 64, pi.continuation_digest(retired)):
+                with self.subTest(pin=pin), self.assertRaisesRegex(ValueError, "cannot append"):
+                    pi.run(self.spec, "Scripted input", io.StringIO(), io.StringIO(), session_id=SESSION,
+                           shared_registration=("fixture", "token"), managed_continuation=pin)
+            configure.assert_not_called()
         self.assertEqual(self.session.read_bytes(), self.seed + self.retired)
 
 

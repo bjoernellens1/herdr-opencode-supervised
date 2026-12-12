@@ -2978,7 +2978,7 @@ def prove_abandoned_pi(request, current, previous):
                 "prior_action_id": previous["action_id"], "prior_generation": previous["generation"],
                 "reference": previous["reference"], "worker_reference": current["reference"],
                 "payload_sha256": previous["payload_sha256"]}
-    if observed.get("recoverable") is not True or observed != expected:
+    if json.dumps(observed, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise RuntimeError("Scoped Pi recovery requires exact proof that the retired action did not publish")
 
 

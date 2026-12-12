@@ -160,9 +160,9 @@ def probe(hc, outside_netns):
                             "the HOS resource command did not return typed Linux counters")
             return counters
 
-        def display(counters=None):
+        def display(counters=None, *, core=destination_id, connected=True):
             commands = ([sys.executable, "-B", str(launcher), "status"], [str(scripts / "hos-dash")])
-            options = ["--remote-memory", "peer", destination_id]
+            options = ["--remote-memory", "peer", core] if core else []
             if counters is None:
                 status = "host memory unavailable"
             else:
@@ -171,9 +171,17 @@ def probe(hc, outside_netns):
             for command in commands:
                 result = sp.run([*command, *options], env=source, cwd=source["HOME"],
                                 capture_output=True, timeout=15, stdin=sp.DEVNULL, text=True)
-                prefix = f"remote: peer ({destination_id})"
-                lines = [line for line in result.stdout.splitlines() if line.startswith(prefix)]
-                fail_unless(result.returncode == 0 and len(lines) == 1 and lines[0].endswith(status),
+                lines = result.stdout.splitlines()
+                fail_unless(result.returncode == 0 and
+                            any(line.startswith(f"remote: {worker} resource-worker ") for line in lines) == connected,
+                            f"unexpected inventory for {worker}: "
+                            f"{[line for line in lines if line.startswith('remote:')]}")
+                if core:
+                    summary = [line for line in lines if line.startswith(f"remote: peer ({core})")]
+                    matches = len(summary) == 1 and summary[0].endswith(status)
+                else:
+                    matches = not any("host memory" in line for line in lines if line.startswith("remote:"))
+                fail_unless(matches,
                             "the human status or dashboard did not show the expected pinned memory state")
 
         attempts = []
@@ -188,11 +196,20 @@ def probe(hc, outside_netns):
             return row
 
         wait_for(lambda: peer_state()["state"] == "connected", "original resource route unavailable")
+        idle = r"import time; print('\033]7501;state=idle:app=resource-fixture\033\\', end='', flush=True); time.sleep(60)"
+        worker = native(source, "run", "--bg", "--on", "peer", "--no-parent", "--no-notify",
+                        "--name", "resource-worker", "--", sys.executable, "-c", idle)["address"]
+        fail_unless(re.fullmatch(r"peer/t[0-9a-z]+", worker), "resource fixture worker is outside the pinned peer")
+        wait_for(lambda: any(row.get("address") == worker and row.get("state") == "live"
+                             for row in call("terminal.list", {})["result"]["terminals"]),
+                 "the source inventory has not observed the native remote worker")
         fail_unless(fresh_sample(call, {**pin, "target": target + " wrong-route"}) is None and not attempts,
                     "matching peer name and core could bypass the approved transport pin")
         first, old_result = fresh_sample(call, pin)
         first_hos = product()
         display(first_hos)
+        display(core=replacement_id)
+        display(core=None)
         fail_unless(first["core"] == destination_id and len(attempts) == 1, "first sample was not attributed")
 
         cut = root / "partition-peer"
@@ -202,7 +219,7 @@ def probe(hc, outside_netns):
         fail_unless(fresh_sample(call, pin) is None and len(attempts) == 1,
                     "a partition reused a sample or dispatched a query")
         product(1)
-        display()
+        display(connected=False)
         cut.unlink()
         wait_for(lambda: peer_state()["state"] == "connected", "original core did not reconnect")
         second, _ = fresh_sample(call, pin)
@@ -235,10 +252,11 @@ def probe(hc, outside_netns):
         fail_unless(fresh_sample(call, pin) is None and attempts == [destination_id] * 2,
                     "the resource query accepted a replacement")
         product(1)
-        display()
+        display(connected=False)
         return {"herdr_version": native(source, "server", "status")["version"],
                 "linux_hos_cli_samples": 2, "linux_hos_cli_refused_disconnected_and_replaced_peer": True,
                 "linux_hos_status_and_dashboard": ["observed", "unavailable", "observed", "unavailable"],
+                "default_display_inventory_only": True, "failed_sample_preserved_connected_worker": True,
                 "accepted_samples": 2, "peer_pinned_by_core_id": True, "private_partition_unavailable": True,
                 "reattached_original_core": True, "replayed_response_refused": True,
                 "changed_core_refused": True, "transport_pin_mismatch_refused": True,

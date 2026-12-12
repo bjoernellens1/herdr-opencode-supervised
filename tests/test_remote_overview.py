@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import socket
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from threading import Thread
 from types import SimpleNamespace
@@ -207,6 +209,27 @@ class RemoteResourceSnapshot(unittest.TestCase):
             self.assertEqual(hos.main(), 0)
         sample.assert_called_once_with("peer", CORE)
         overview.assert_called_once_with(remote_memory=report)
+
+    def test_dashboard_only_passes_an_explicit_pin_to_status(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            calls = path / "calls.jsonl"
+            command = path / "hos"
+            command.write_text(f"#!{sys.executable}\n"
+                               "import json, sys\n"
+                               f"with open({str(calls)!r}, 'a') as log:\n"
+                               "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                               "print('remote: fixture')\n")
+            command.chmod(0o700)
+            for name in ("hc", "id"):
+                (path / name).symlink_to("/usr/bin/true")
+            explicit = ["--remote-memory", "peer", CORE]
+            for arguments in ([], [], explicit):
+                result = subprocess.run([SCRIPTS / "hos-dash", *arguments], env={"PATH": f"{root}:/usr/bin:/bin"},
+                                        capture_output=True, text=True, timeout=5, check=True)
+                self.assertIn("remote: fixture", result.stdout)
+            status_calls = [row for line in calls.read_text().splitlines() if (row := json.loads(line))[0] == "status"]
+        self.assertEqual(status_calls, [["status"], ["status"], ["status", *explicit]])
 
     def test_disconnected_replaced_or_ambiguous_registrations_do_not_dispatch(self):
         cases = ([registered_peer(state="unreachable")], [registered_peer(id="b" * 32)],

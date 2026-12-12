@@ -92,3 +92,25 @@ user-modified existing files are preserved (rerun `scripts/install.sh` to seed
 anything else). Rollback restores files, removes
 files that did not exist before, and verifies checksums. Backups live in
 `~/.local/state/hos/repair-backups/` (mode 700) and are never committed.
+
+## Opt-in Pi headless qualification
+
+The headless candidate takes an absolute npm prefix containing the pinned
+Pi 1.10.0 package and its lockfile. It uses the managed Q4/MTP text profile
+at 128K with one GPU slot. Select it explicitly on a disposable,
+revision-pinned linked worktree during qualification.
+
+```bash
+hos assign implementer --backend gpu --harness pi \
+  --pi-package /absolute/path/to/pinned/pi-installation \
+  --worktree /absolute/path/to/linked-worktree --task /absolute/path/to/task.txt \
+  --pi-writable-file src/example.py --name pi-qualification
+```
+
+The worktree is read-only by default. Each `--pi-writable-file` permits
+writes to one existing named file. Review, exploration, and triage remain
+read-only. `hos steer` resolves the assignment's owned native Pi session
+before stopping or resuming it. The candidate runs with a private home,
+restricted tools, and one local model route. Existing OpenCode assignments
+continue through their original harness. Production qualification is tracked
+in [PLAN.md](../PLAN.md#native-pi).

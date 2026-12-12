@@ -5,12 +5,14 @@ import contextlib
 import fcntl
 import hashlib
 import http.client
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
 import re
 import runpy
+import select
 import shutil
 import signal
 import socket
@@ -32,6 +34,7 @@ LOGS = HOME / ".local/state/hos/jobs"
 ASSIGNMENTS = HOME / ".local/state/hos/assignments"
 METRICS = HOME / ".local/state/hos/metrics.jsonl"
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor")
+WORKER_HARNESSES = ("opencode", "pi")
 LOCAL_SUPERVISOR_ROLE = "local-supervisor"
 HANDOVER_MCP_SERVER = "hos-handover"
 HANDOVER_MCP_ACTION = f"{HANDOVER_MCP_SERVER}_hos_handover"
@@ -971,22 +974,127 @@ def worktree_lock(stack, root):
     """One writer per worktree: a second worker/chat on the same directory is refused (Busy)."""
     return acquire(stack, ["wt-" + hashlib.sha1(str(root).encode()).hexdigest()[:16]])
 
+def pi_driver():
+    path = Path(__file__).resolve().with_name("hos_pi_worker.py")
+    if not path.is_file():
+        raise RuntimeError("The trusted HOS Pi worker driver is unavailable")
+    key = "hos_pi_worker"
+    loaded = sys.modules.get(key)
+    if loaded is not None and getattr(loaded, "__file__", None) == str(path):
+        return loaded
+    spec = importlib.util.spec_from_file_location(key, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(key, None)
+        raise
+    return module
+
+def worker_harness(args):
+    harness = getattr(args, "harness", "opencode")
+    if harness not in WORKER_HARNESSES:
+        raise ValueError(f"Unknown worker harness {harness!r}")
+    if harness == "opencode" and (getattr(args, "pi_package", None) is not None
+                                  or getattr(args, "pi_writable_file", None)):
+        raise ValueError("Pi package and writable files require --harness pi")
+    return harness
+
+def pi_worker_options(args, root):
+    if args.backend != "gpu" or getattr(args, "share", False) or share_mode():
+        raise ValueError("Pi workers require the exclusive GPU worker lane")
+    if getattr(args, "opencode", None) or getattr(args, "npu_profile", None):
+        raise ValueError("Pi workers do not accept OpenCode or NPU options")
+    saved = getattr(args, "pi_options", None)
+    package = saved["package_prefix"] if saved is not None else getattr(args, "pi_package", None)
+    if not package or not Path(package).is_absolute():
+        raise ValueError("Pi workers require an absolute --pi-package path")
+    package = Path(package).resolve(strict=True)
+    writable = saved["writable_files"] if saved is not None else getattr(args, "pi_writable_file", ()) or ()
+    if writable and args.role in {"explorer", "reviewer", "triage"}:
+        raise ValueError(f"The {args.role} role cannot request writable files")
+    for name in writable:
+        relative = Path(name)
+        target = root / relative
+        if (relative.is_absolute() or ".git" in relative.parts or ".." in relative.parts
+                or not target.is_file() or target.resolve() != target):
+            raise ValueError("Pi writable files must be named existing regular files in the worktree without symlinks")
+    if len(set(writable)) != len(writable):
+        raise ValueError("Pi writable files must be distinct")
+    settings = host_env()
+    context = gpu_context(settings)
+    if (gpu_quantization(settings) != "q4" or gpu_speculative(settings) != "mtp"
+            or context != 131072 or gpu_sessions(settings) != 1 or gpu_vision_projector(settings) is not None):
+        raise ValueError("Pi workers require the single-slot Q4/MTP 128K text profile")
+    effort, output = gpu_reasoning(args.role, getattr(args, "effort", None))
+    options = dict(package_prefix=str(package), context=context, effort=effort,
+                   output_limit=min(output, context), step_limit=gpu_step_limits(settings)[args.role],
+                   writable_files=list(writable))
+    if saved is not None and options != saved:
+        raise RuntimeError("The Pi assignment profile changed after launch")
+    return options
+
+def pi_job_spec(driver, root, role, job_id, options):
+    if not isinstance(job_id, str) or not re.fullmatch(r"[a-f0-9]{32}", job_id):
+        raise ValueError("Invalid private Pi assignment identity")
+    return driver.PiWorkerSpec(worktree=Path(root), state_dir=ASSIGNMENTS / ".pi" / job_id,
+                               package_prefix=Path(options["package_prefix"]), role=role,
+                               context=options["context"], effort=options["effort"],
+                               output_limit=options["output_limit"], step_limit=options["step_limit"],
+                               writable_files=tuple(Path(name) for name in options["writable_files"]))
+
+def prepare_pi_job(root, role, job_id, options):
+    driver = pi_driver()
+    spec = pi_job_spec(driver, root, role, job_id, options)
+    driver.package_cli(spec.package_prefix)
+    ASSIGNMENTS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    spec.state_dir.parent.mkdir(mode=0o700, exist_ok=True)
+    driver.private(spec.state_dir.parent, True, mode=0o700)
+    driver.validate(spec)
+    return spec
+
+def pi_worker_command(spec, resume, timeout, fds):
+    driver = Path(__file__).resolve().with_name("hos_pi_worker.py")
+    argv = [sys.executable, "-I", str(driver), "--worktree", str(spec.worktree), "--state-dir", str(spec.state_dir),
+            "--package-prefix", str(spec.package_prefix), "--role", spec.role, "--context", str(spec.context),
+            "--effort", spec.effort, "--output-limit", str(spec.output_limit), "--step-limit", str(spec.step_limit),
+            "--timeout", str(timeout)]
+    for fd in fds:
+        argv.extend(("--lease-fd", str(fd)))
+    for path in spec.writable_files:
+        argv.append(f"--writable-file={path}")
+    if resume:
+        argv.extend(("--session-id", resume))
+    return argv
+
 def worker(args, track=None, *, task_text=None, managed=None):
     """Run one worker turn holding the leases. `track(state, **fields)` reports progress to hos assign records.
-    args.log appends to an existing log; args.resume_session continues an OpenCode session."""
+    args.log appends to an existing log; args.resume_session continues the pinned harness session."""
     track = track or (lambda *_, **__: None)
     root = check_worktree(args.worktree)
     task = read_task(args.task) if task_text is None else task_text
     resume = getattr(args, "resume_session", None)
+    harness = worker_harness(args)
+    if harness == "pi":
+        if managed is not None:
+            raise ValueError("Scoped MCP workers require OpenCode")
+        pi_spec = prepare_pi_job(root, args.role, getattr(args, "pi_job_id", None) or uuid.uuid4().hex,
+                                 pi_worker_options(args, root))
     with contextlib.ExitStack() as locks:
-        worktree_lock(locks, root)
+        checkout_fds = worktree_lock(locks, root)
         if managed is not None:
             verify_managed_worker(managed, root)
             warm_managed_gpu()
         backend, fds = worker_locks(locks, args.backend, args.role)
         shared = not fds
-        cli = args.opencode or "opencode"
-        print("OpenCode:", require_opencode_v2(cli), flush=True)
+        if harness == "pi" and (backend != "gpu" or shared):
+            raise RuntimeError("Pi did not acquire the exclusive GPU worker lane")
+        if harness == "opencode":
+            cli = args.opencode or "opencode"
+            print("OpenCode:", require_opencode_v2(cli), flush=True)
+        else:
+            print("Pi: 1.10.0", flush=True)
         print(f"backend={backend} role={args.role}" + (" shared=1 (reusing the running server; no lease held)" if shared else ""), flush=True)
         profile = getattr(args, "npu_profile", None) or DEFAULT_NPU_PROFILE
         gate = None if shared else start_admission(locks)
@@ -1026,20 +1134,30 @@ def worker(args, track=None, *, task_text=None, managed=None):
                 env["HOS_SUPERVISOR_PROJECT"] = managed["project"]
                 for key in ("HOS_SUPERVISOR_ID", "HOS_SUPERVISOR_GEN", "HOS_SUPERVISOR_ACTIVATION_ID"):
                     env.pop(key, None)
-            effort_override = getattr(args, "effort", None)
-            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(
-                backend, args.role, f"hos-{backend}/{model_name}", gateway=shared, effort_override=effort_override))
+            if harness == "opencode":
+                effort_override = getattr(args, "effort", None)
+                env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(
+                    backend, args.role, f"hos-{backend}/{model_name}", gateway=shared, effort_override=effort_override))
             lead = ("Continue your previous session. The supervisor sends this update; it supersedes conflicting "
                     "earlier instructions. Return a short evidence report.\n\n" if resume else
                     "Execute the bounded task below; return a short evidence report. ")
             prompt = (lead +
                       "Do not launch GPU/NPU jobs or background processes (accelerators are hidden from your shell).\n\n" + task)
             with log.open("a" if getattr(args, "log", None) else "x") as out:
-                rc = run_child([cli,"run","--standalone","--model",f"hos-{backend}/{model_name}",
-                                "--agent","hos-"+args.role,"--format","json",
-                                *(["--session", resume] if resume else []), prompt],
-                               cwd=root, timeout=args.timeout, stdout=out, env=env, fds=fds,
-                               stdin=sp.DEVNULL)
+                if harness == "pi":
+                    # The Pi driver retains the real leases itself and keeps them outside its model sandbox.
+                    inherited = [*fds, *checkout_fds]
+                    with tempfile.TemporaryFile(mode="w+") as data:
+                        data.write(prompt)
+                        data.seek(0)
+                        rc = run_child(pi_worker_command(pi_spec, resume, args.timeout, inherited), cwd=root,
+                                       timeout=args.timeout + 10, stdout=out, env=env, fds=inherited, stdin=data)
+                else:
+                    rc = run_child([cli,"run","--standalone","--model",f"hos-{backend}/{model_name}",
+                                    "--agent","hos-"+args.role,"--format","json",
+                                    *(["--session", resume] if resume else []), prompt],
+                                   cwd=root, timeout=args.timeout, stdout=out, env=env, fds=fds,
+                                   stdin=sp.DEVNULL)
         finally:
             if not shared:
                 stop(backend)  # a shared worker leaves the owner's server running; the owner releases it
@@ -2605,6 +2723,13 @@ def record_path(name):
         raise ValueError("Assignment names use 1-32 of a-z 0-9 - _ (hc terminal names).")
     return ASSIGNMENTS / (name + ".json")
 
+@contextlib.contextmanager
+def assignment_operator(name, *, wait=False):
+    record_path(name)
+    with contextlib.ExitStack() as locks:
+        acquire(locks, ["assignment-" + name], wait=wait)
+        yield
+
 def load_record(name):
     try:
         return json.loads(record_path(name).read_text())
@@ -2618,8 +2743,10 @@ def save_record(rec):
     tmp.write_text(json.dumps(rec, indent=2))
     os.replace(tmp, path)
 
-def update_record(name, **fields):
+def update_record(name, *, expected_pi_turn=None, **fields):
     rec = load_record(name)
+    if expected_pi_turn is not None and rec.get("pi_turn") != expected_pi_turn:
+        raise RuntimeError("The Pi assignment turn was replaced")
     rec.update(fields)
     save_record(rec)
     return rec
@@ -2652,37 +2779,146 @@ def session_id(log):
         pass
     return None
 
+def assignment_harness(rec):
+    harness = rec.get("harness", "opencode")
+    if harness not in WORKER_HARNESSES or (harness != "pi" and ("pi_job_id" in rec or "pi_options" in rec)):
+        raise ValueError("Invalid assignment harness metadata")
+    return harness
+
+def assignment_session(rec, *, strict=True):
+    try:
+        if assignment_harness(rec) != "pi":
+            return session_id(rec["log"])
+        if rec["backend"] != "gpu" or rec.get("share"):
+            raise ValueError("Invalid Pi assignment backend")
+        driver = pi_driver()
+        spec = pi_job_spec(driver, rec["worktree"], rec["role"], rec["pi_job_id"], rec["pi_options"])
+        sid = driver.read_session_id(spec)
+        if rec.get("session") not in (None, sid):
+            raise RuntimeError("The Pi session no longer matches the assignment's pinned identity")
+        return sid
+    except (KeyError, OSError, ValueError, RuntimeError):
+        if strict:
+            raise
+        return rec.get("session")
+
+def pi_core():
+    info = managed_object(hc("server", "status", "--json").stdout).get("core")
+    core = info.get("id") if isinstance(info, dict) else None
+    if not isinstance(core, str) or not re.fullmatch(r"[a-f0-9]{32}", core):
+        raise RuntimeError("Pi assignment Herdr core identity is unavailable")
+    return core
+
+def pi_terminal(rec):
+    core = rec.get("pi_core")
+    turn = rec.get("pi_turn")
+    address = rec.get("pi_terminal")
+    if (not isinstance(core, str) or pi_core() != core
+            or not isinstance(turn, str) or not re.fullmatch(r"[a-f0-9]{32}", turn)
+            or not isinstance(address, str) or not re.fullmatch(r"t[0-9a-z]+", address)):
+        raise RuntimeError("Pi assignment has no exact terminal on this Herdr core")
+    rows = managed_object(hc("ls", "--all", "--json").stdout).get("terminals")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise RuntimeError("Pi assignment could not verify the native terminal inventory")
+    matches = [row for row in rows if row.get("address") == address or row.get("name") == rec["name"]]
+    if len(matches) > 1 or (matches and (matches[0].get("address"), matches[0].get("name")) != (address, rec["name"])):
+        raise RuntimeError("Pi assignment name or terminal address was reused")
+    if not matches:
+        if pi_core() != core or holder_alive(rec):
+            raise RuntimeError("Pi assignment terminal absence is ambiguous")
+        return None
+    row = managed_object(hc("get", address, "--json").stdout)
+    labels = row.get("labels")
+    argv = row.get("argv")
+    if (pi_core() != core or (row.get("address"), row.get("name"), row.get("cwd"))
+            != (address, rec["name"], rec["worktree"]) or not isinstance(labels, dict)
+            or labels.get("hos-pi-turn") != turn or not isinstance(argv, list) or argv[-2:] != ["--pi-turn", turn]
+            or (rec.get("pi_native_pid") is not None and row.get("pid") != rec["pi_native_pid"])
+            or row.get("state") not in {"live", "finished"}):
+        raise RuntimeError("Pi assignment terminal no longer matches its launch identity")
+    return row
+
+def retire_pi_terminal(rec):
+    row = pi_terminal(rec)
+    if row is None:
+        return
+    if row["state"] != "finished" or holder_alive(rec):
+        raise RuntimeError("Pi assignment terminal is still exiting")
+    hc("rm", rec["pi_terminal"])
+
 def launch(rec):
     """Start the lease-holding wrapper in a named hc terminal and return at once."""
     argv = [sys.executable, str(Path(__file__).resolve()), "_lease-hold", "--name", rec["name"]]
+    pi = assignment_harness(rec) == "pi"
+    native = []
+    if pi:
+        if pi_core() != rec["pi_core"]:
+            raise RuntimeError("Pi assignment Herdr core changed before launch")
+        argv.extend(("--pi-turn", rec["pi_turn"]))
+        native = ["--json", "--label", "hos-pi-turn=" + rec["pi_turn"]]
     update_record(rec["name"], launched=time.time())
-    hc("rm", rec["name"], check=False)  # a finished terminal of an earlier turn would block the name
+    if not pi:
+        hc("rm", rec["name"], check=False)  # a finished terminal of an earlier turn would block the name
     # Child of the calling Herdr terminal (when there is one) so it shows up under its supervisor in the agent tree;
     # it outlives that terminal, as the lease and model must be cleaned up by the worker itself.
     parent = os.environ.get("HC_TERMINAL_ID")
     ownership = ["--parent", parent, "--outlive-parent"] if parent else ["--no-parent"]
-    result = hc("run", "--bg", "--name", rec["name"], "--cwd", rec["worktree"], *ownership, "--no-notify",
+    result = hc("run", *native, "--bg", "--name", rec["name"], "--cwd", rec["worktree"], *ownership, "--no-notify",
                 "--label", "hos=assignment", "--", *argv, check=False)
     if result.returncode:
         update_record(rec["name"], state="failed", error="hc run failed: " + (result.stderr or result.stdout).strip())
         raise RuntimeError("hc run failed: " + (result.stderr or result.stdout).strip())
+    if pi:
+        address = managed_object(result.stdout).get("address")
+        if not isinstance(address, str) or not re.fullmatch(r"t[0-9a-z]+", address) or pi_core() != rec["pi_core"]:
+            raise RuntimeError("Pi assignment did not receive an exact native launch receipt")
+        candidate = dict(rec, pi_terminal=address, pi_native_pid=None)
+        terminal = pi_terminal(candidate)
+        pid = terminal.get("pid") if terminal and terminal["state"] == "live" else None
+        start = proc_start(pid) if type(pid) is int and pid > 0 else None
+        if not start:
+            raise RuntimeError("Pi assignment launch process is unavailable")
+        update_record(rec["name"], expected_pi_turn=rec["pi_turn"], pi_terminal=address,
+                      pi_native_pid=pid, pi_native_start=start)
 
 def assign(args):
     root = check_worktree(args.worktree)
     task = read_task(args.task)
+    harness = worker_harness(args)
+    pi_job_id = pi_options = None
+    if harness == "pi":
+        pi_options = pi_worker_options(args, root)
+        pi_job_id = uuid.uuid4().hex
+        prepare_pi_job(root, args.role, pi_job_id, pi_options)
     name = args.name or f"{args.role}-{uuid.uuid4().hex[:6]}"
+    with assignment_operator(name):
+        assign_launch(args, root, task, harness, name, pi_job_id, pi_options)
+
+def assign_launch(args, root, task, harness, name, pi_job_id=None, pi_options=None):
     path = record_path(name)
-    if path.exists() and effective_state(load_record(name)) in LIVE_STATES:
+    previous = load_record(name) if path.exists() else None
+    if previous is not None and effective_state(previous) in LIVE_STATES:
         raise ValueError(f"Assignment {name!r} is still running; hos cancel or steer it, or pick another name.")
+    if previous is not None and assignment_harness(previous) == "pi":
+        retire_pi_terminal(previous)
+    if harness == "pi":
+        core = pi_core()
+        rows = managed_object(hc("ls", "--all", "--json").stdout).get("terminals")
+        if (pi_core() != core or not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+                or any(row.get("name") == name for row in rows)):
+            raise RuntimeError("Pi assignment requires an unoccupied name on the pinned Herdr core")
     ASSIGNMENTS.mkdir(mode=0o700, parents=True, exist_ok=True)
     task_file = ASSIGNMENTS / (name + ".task.md")
     task_file.write_text(task)
     LOGS.mkdir(mode=0o700, parents=True, exist_ok=True)
     rec = {"name": name, "role": args.role, "backend": args.backend, "npu_profile": args.npu_profile,
            "worktree": str(root), "task_file": str(task_file), "timeout": args.timeout,
-           "opencode": args.opencode or shutil.which("opencode") or "opencode",
+           "harness": harness,
+           "opencode": (args.opencode or shutil.which("opencode") or "opencode") if harness == "opencode" else None,
            "log": str(LOGS / f"{name}-{uuid.uuid4().hex[:8]}.log"), "state": "starting",
            "created": time.time(), "steers": 0, "pid": None, "start": None, "session": None}
+    if harness == "pi":
+        rec.update(pi_options=pi_options, pi_job_id=pi_job_id, pi_core=core, pi_turn=uuid.uuid4().hex, pi_terminal=None)
     # Persist GPU reasoning effort override for session continuation
     effort_override = getattr(args, "effort", None)
     if effort_override is not None:
@@ -2695,30 +2931,49 @@ def assign(args):
 
 def lease_hold(args):
     """Terminal entry point: the lifetime of this process is the lifetime of the lease and the model."""
-    rec = update_record(args.name, pid=os.getpid(), start=proc_start(os.getpid()), state="starting", error=None)
+    with assignment_operator(args.name, wait=True):
+        rec = load_record(args.name)
+        harness = assignment_harness(rec)
+        turn = getattr(args, "pi_turn", None)
+        if harness == "pi" or turn is not None:
+            if harness != "pi" or not turn or turn != rec.get("pi_turn") or rec["state"] != "starting":
+                raise RuntimeError("This native Pi launch no longer owns the starting assignment turn")
+            terminal = pi_terminal(rec)
+            if (not terminal or (terminal.get("state"), terminal.get("pid")) != ("live", os.getpid())
+                    or (rec.get("pi_native_pid"), rec.get("pi_native_start")) != (os.getpid(), proc_start(os.getpid()))):
+                raise RuntimeError("The Pi lease holder is not the exact launched Herdr terminal")
+        rec = update_record(args.name, expected_pi_turn=turn, pid=os.getpid(), start=proc_start(os.getpid()),
+                            state="starting", error=None)
     ns = argparse.Namespace(worktree=rec["worktree"], task=rec["task_file"], backend=rec["backend"],
                             role=rec["role"], timeout=rec["timeout"], opencode=rec["opencode"],
                             npu_profile=rec["npu_profile"], log=rec["log"], resume_session=rec.get("resume_turn"),
-                            effort=rec.get("effort"), name=rec.get("name") or args.name)
+                            effort=rec.get("effort"), name=rec.get("name") or args.name,
+                            harness=harness, pi_options=rec.get("pi_options"),
+                            pi_job_id=rec.get("pi_job_id"))
     if rec.get("share"):
         os.environ["HOS_SHARE"] = "1"  # this assignment shares its backend with whoever holds the lease
+    def update(**fields):
+        update_record(args.name, expected_pi_turn=turn, **fields)
+
     def track(state, **fields):
-        update_record(args.name, state=state, **fields)
+        update(state=state, **fields)
     try:
         rc = worker(ns, track)
-        update_record(args.name, state="done" if rc == 0 else "failed", rc=rc, finished=time.time(),
-                      session=session_id(rec["log"]))
+        session = assignment_session(rec, strict=rc == 0)
+        if ns.harness == "pi" and rc == 0 and not session:
+            raise RuntimeError("Pi completed without a verified persisted session")
+        update(state="done" if rc == 0 else "failed", rc=rc, finished=time.time(), session=session)
         return rc
     except Busy as exc:
-        update_record(args.name, state="busy", error=str(exc), finished=time.time())
+        update(state="busy", error=str(exc), finished=time.time())
         print("BUSY: " + str(exc), file=sys.stderr)
         return 75
     except KeyboardInterrupt:
-        update_record(args.name, state="cancelled", finished=time.time(), session=session_id(rec["log"]))
+        update(state="cancelled", finished=time.time(), session=assignment_session(rec, strict=False))
         print("Cancelled; lease released and model stopped.", file=sys.stderr)
         return 130
     except BaseException as exc:
-        update_record(args.name, state="failed", error=str(exc), finished=time.time())
+        update(state="failed", error=str(exc), finished=time.time())
         raise
 
 def effective_state(rec):
@@ -2955,8 +3210,66 @@ def release_after_cancel(rec):
     except RuntimeError:
         return "shared workers active; model left alone"
 
+def pidfd_api():
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        return os.pidfd_open, signal.pidfd_send_signal
+    # Some Linux Python builds omit wrappers even when libc provides both calls.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        open_fd, send_signal = libc.pidfd_open, libc.pidfd_send_signal
+    except AttributeError as exc:
+        raise RuntimeError("Exact Pi cancellation requires Linux pidfd support") from exc
+    open_fd.argtypes = (ctypes.c_int, ctypes.c_uint)
+    send_signal.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint)
+
+    def checked(function, *args):
+        result = function(*args)
+        if result < 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+        return result
+
+    return (lambda pid: checked(open_fd, pid, 0), lambda fd, sig: checked(send_signal, fd, sig, None, 0))
+
+def stop_pi_holder(rec, grace):
+    row = pi_terminal(rec)
+    if row is None or row["state"] == "finished":
+        if holder_alive(rec):
+            raise RuntimeError("The Pi lease holder outlived its native terminal")
+        return
+    pid = row.get("pid")
+    start = proc_start(pid) if type(pid) is int and pid > 0 else None
+    if (not start or (rec.get("pi_native_pid"), rec.get("pi_native_start")) != (pid, start)
+            or (rec.get("pid") is not None and (rec["pid"], rec.get("start")) != (pid, start))):
+        raise RuntimeError("Pi assignment native process identity changed")
+    open_fd, send_signal = pidfd_api()
+    with contextlib.ExitStack() as cleanup:
+        descriptor = open_fd(pid)
+        cleanup.callback(os.close, descriptor)
+        current = pi_terminal(rec)
+        if not current or (current.get("state"), current.get("pid")) != ("live", pid) or proc_start(pid) != start:
+            raise RuntimeError("Pi assignment native process changed before cancellation")
+        poll = select.poll()
+        poll.register(descriptor, select.POLLIN)
+        for sig, timeout in ((signal.SIGHUP, grace), (signal.SIGTERM, 15), (signal.SIGKILL, 15)):
+            with contextlib.suppress(ProcessLookupError):
+                send_signal(descriptor, sig)
+            if poll.poll(round(timeout * 1000)):
+                break
+        else:
+            raise RuntimeError("The exact Pi lease holder did not exit")
+    deadline = time.monotonic() + 3
+    while (current := pi_terminal(rec)) and current["state"] == "live":
+        if time.monotonic() >= deadline:
+            raise RuntimeError("The Pi terminal did not confirm process exit")
+        time.sleep(0.05)
+
 def stop_holder(rec, grace=120):
     """Kill the terminal program (SIGHUP then escalate), then the process itself; wait until it is gone."""
+    if assignment_harness(rec) == "pi":
+        stop_pi_holder(rec, grace)
+        return
     hc("kill", rec["name"], check=False)
     deadline = time.monotonic() + grace
     while holder_alive(rec) and time.monotonic() < deadline:
@@ -2973,46 +3286,63 @@ def stop_holder(rec, grace=120):
         raise RuntimeError(f"worker process {rec['pid']} did not exit; lease may still be held")
 
 def cancel(args):
-    rec = load_record(args.name)
+    with assignment_operator(args.name):
+        cancel_assignment(load_record(args.name))
+
+def cancel_assignment(rec):
     if rec.get("interactive"):
         # Interactive agents hold no lease: closing the terminal is enough; the gateway unloads the model on its TTL.
         hc("kill", rec["name"], check=False)
-        update_record(args.name, state="cancelled", finished=time.time())
-        print(f"{args.name}: terminal closed (model unloads after the gateway warm TTL)")
+        update_record(rec["name"], state="cancelled", finished=time.time())
+        print(f"{rec['name']}: terminal closed (model unloads after the gateway warm TTL)")
         return
     live = rec["state"] in LIVE_STATES
     if live:
         stop_holder(rec)
+    elif assignment_harness(rec) == "pi":
+        pi_terminal(rec)
     note = release_after_cancel(rec) if live else "already finished"
-    update_record(args.name, state="cancelled" if live else rec["state"], finished=time.time(),
-                  session=session_id(rec["log"]))
-    print(f"{args.name}: cancelled ({note})")
+    update_record(rec["name"], state="cancelled" if live else rec["state"], finished=time.time(),
+                  session=assignment_session(rec, strict=False))
+    print(f"{rec['name']}: cancelled ({note})")
 
 def steer(args):
-    """OpenCode 2.x `run` has no way to inject a message into a running turn (its private --standalone
-    server is not addressable), so steering = stop the worker and resume the same session with the new text.
-    On a finished assignment this is a follow-up turn (persistent session: the lease is re-acquired)."""
+    """Stop a live headless turn and resume the exact session with one update."""
     text = read_text_arg(args.text)  # validate before stopping a live worker
-    rec = load_record(args.name)
+    with assignment_operator(args.name):
+        steer_assignment(load_record(args.name), text)
+
+def steer_assignment(rec, text):
+    name = rec["name"]
     if rec.get("interactive"):
         # Native steering: the text is typed into the live OpenCode session (hc defers it while a human is typing).
         hc("send", rec["name"], text)
-        update_record(args.name, steers=rec.get("steers", 0) + 1)
-        print(f"{args.name}: sent to the running session")
+        update_record(name, steers=rec.get("steers", 0) + 1)
+        print(f"{name}: sent to the running session")
         return
-    sid = rec.get("session") or session_id(rec["log"])
+    pi = assignment_harness(rec) == "pi"
+    if pi:
+        sid = assignment_session(rec)
+        if not sid:
+            raise RuntimeError("The Pi assignment has no verified persisted session yet")
+    else:
+        sid = rec.get("session") or assignment_session(rec)
     if not sid:
         raise RuntimeError("No OpenCode session id in the log yet; wait for the worker's first output.")
     if rec["state"] in LIVE_STATES:
         stop_holder(rec)
         release_after_cancel(rec)
+    native = {}
+    if pi:
+        retire_pi_terminal(rec)
+        native = dict(pi_turn=uuid.uuid4().hex, pi_terminal=None, pi_native_pid=None, pi_native_start=None)
     n = rec.get("steers", 0) + 1
-    text_file = ASSIGNMENTS / f"{args.name}.steer-{n}.md"
+    text_file = ASSIGNMENTS / f"{name}.steer-{n}.md"
     text_file.write_text(text)
-    rec = update_record(args.name, state="starting", session=sid, resume_turn=sid, task_file=str(text_file),
-                        steers=n, pid=None, start=None, finished=None, error=None)
+    rec = update_record(name, state="starting", session=sid, resume_turn=sid, task_file=str(text_file),
+                        steers=n, pid=None, start=None, finished=None, error=None, **native)
     launch(rec)
-    print(f"{args.name}: steered (session {sid}, update {n}); follow with hos logs {args.name} --follow")
+    print(f"{name}: steered (session {sid}, update {n}); follow with hos logs {name} --follow")
 
 def read_text_arg(text):
     if not text.strip() or len(text.encode()) > 24000:
@@ -3824,6 +4154,11 @@ def main():
     a.add_argument("--share", action="store_true",
                    help="share the accelerator with its current lease holder (HOS_SHARE=1) on every turn of this "
                         "assignment, so it runs alongside e.g. hos chat instead of failing BUSY")
+    for headless in (w, a):
+        headless.add_argument("--harness", choices=WORKER_HARNESSES, default="opencode")
+        headless.add_argument("--pi-package", help="absolute npm prefix for pinned Pi 1.10.0")
+        headless.add_argument("--pi-writable-file", action="append",
+                              help="existing file relative to the worktree that Pi may edit (repeatable)")
     g = subs.add_parser("agents", help="List assignments with their lease state"); g.add_argument("--json", action="store_true")
     lg = subs.add_parser("logs", help="Show an assignment's worker events"); lg.add_argument("name")
     lg.add_argument("--follow", "-f", action="store_true"); lg.add_argument("--raw", action="store_true")
@@ -3831,6 +4166,7 @@ def main():
     st.add_argument("name"); st.add_argument("text")
     ca = subs.add_parser("cancel", help="Stop an assignment, release its lease and unload its model"); ca.add_argument("name")
     lh = subs.add_parser("_lease-hold"); lh.add_argument("--name", required=True)
+    lh.add_argument("--pi-turn", help=argparse.SUPPRESS)
     mw = subs.add_parser("_managed-worker"); mw.add_argument("--request", required=True)
     v = subs.add_parser("validate", help="On-demand GPU/NPU contention re-check; reports, never gates")
     vs = v.add_subparsers(dest="what", required=True)

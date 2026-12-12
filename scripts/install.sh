@@ -12,12 +12,13 @@ mkdir -p "$lib" "$HOME/.local/bin" "$HOME/.config/hos" "$HOME/.config/systemd/us
 [[ ! -L "$lib/$strict_plugin" ]] || { echo "HOS strict plugin directory cannot be a symbolic link." >&2; exit 1; }
 [[ -d "$lib/$strict_plugin" ]] || install -d -m 700 "$lib/$strict_plugin"
 install -m 600 "opencode-plugins/$strict_plugin/index.js" "$lib/$strict_plugin/index.js"
+install -m 600 pi-extensions/hos-numbered-read.mjs "$lib/hos-numbered-read.mjs"
 install -m 755 scripts/hos scripts/hos-supervisor scripts/hos-activate scripts/hos-quota-hook \
   scripts/gpu-server scripts/npu-server scripts/hos-mirror scripts/hos-dash scripts/hos-gateway scripts/hos-mcp \
   scripts/hos-acp scripts/hos-transcript-follow scripts/hos-context scripts/hos-context-eval \
   scripts/hos-cloud-resume scripts/hos-cloud-session-hook scripts/hos-handover-capture scripts/hos-plan-attribution \
   scripts/hos-managed-chat scripts/hos-managed-chat-sandbox scripts/hos-managed-acp scripts/hos-managed-acp-parent.py \
-  scripts/hos_gpu_activity.py scripts/hos_xdna_activity.py scripts/hos_overlap_measure.py \
+  scripts/hos_pi_worker.py scripts/hos_gpu_activity.py scripts/hos_xdna_activity.py scripts/hos_overlap_measure.py \
   scripts/hos_rocp_session.py scripts/hos_rocp_unit.py scripts/hos_rocp_activity.py \
   scripts/hos_rocp_lifecycle.py scripts/hos_rocp_clock.py docs/bench/gufo-profiler-clock.py "$lib/"
 ln -sfn "$lib/hos" "$HOME/.local/bin/hos"

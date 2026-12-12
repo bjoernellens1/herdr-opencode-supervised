@@ -69,7 +69,7 @@ class InstallRoundTrip(unittest.TestCase):
                    "hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval "
                    "hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution "
                    "hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py "
-                   "hos_gpu_activity.py hos_xdna_activity.py hos_overlap_measure.py")
+                   "hos_pi_worker.py hos_gpu_activity.py hos_xdna_activity.py hos_overlap_measure.py")
         for n in scripts.split():
             (repo / "scripts" / n).write_text("#!/bin/sh\necho NEW\n")
         for source in PROFILER_SOURCES:
@@ -80,6 +80,9 @@ class InstallRoundTrip(unittest.TestCase):
         plugin = repo / "opencode-plugins/hos-strict-scoped-gpu"
         plugin.mkdir(parents=True)
         (plugin / "index.js").write_text("fixture plugin\n")
+        extension = repo / "pi-extensions/hos-numbered-read.mjs"
+        extension.parent.mkdir()
+        extension.write_text("// fixture Pi extension\n")
         (repo / "context" / "extensions.json").write_text('{"ext": "repo"}')
         (repo / "context" / "claude-mem.json").write_text('{"mem": "repo"}')
         (repo / "config" / "opencode.json").write_text('{"models": "release"}')
@@ -375,10 +378,15 @@ cat <<'STATUS'"""))
             self.assertTrue(os.access(lib / n, os.X_OK), n)
             self.assertTrue(os.path.islink(bindir / n), n)
             self.assertEqual(os.readlink(bindir / n), str(lib / n))
+        driver = repo / "scripts" / "hos_pi_worker.py"
+        self.assertEqual((lib / driver.name).read_bytes(), driver.read_bytes())
+        extension = repo / "pi-extensions/hos-numbered-read.mjs"
+        self.assertEqual((lib / extension.name).read_bytes(), extension.read_bytes())
         self.assertEqual((lib / "context" / "extensions.json").read_text(), '{"ext": "repo"}')
         self.assertEqual((lib / "context" / "claude-mem.json").read_text(), '{"mem": "repo"}')
         m = next((self.tmp / "state" / "repair-backups").iterdir()) / "manifest.txt"
         for rel in ("lib/hos-activate\t", "bin/hos-activate\t", "lib/hos-context\t", "lib/hos-context-eval\t",
+                    "lib/hos_pi_worker.py\t", "lib/hos-numbered-read.mjs\t",
                     "bin/hos-context\t", "bin/hos-context-eval\t",
                     "context/extensions.json\t", "context/claude-mem.json\t", "context/release-extensions.json\t"):
             self.assertIn(rel, m.read_text(), rel)

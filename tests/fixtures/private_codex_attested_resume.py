@@ -232,9 +232,10 @@ class Trial:
         path, = self.sessions.rglob(f"*{session}.jsonl")
         return session, path, path.stat().st_ino
 
-    def handback(self, session, server):
+    def claim_handback(self, session, server, *, quota=None):
         signal = ("signal", "--source", "codex")
-        exhausted = self.controller(*signal, "--kind", "quota_exhausted", "--dedupe", "fixture-exhaustion")
+        exhausted = (quota.exhaust(self) if quota else
+                     self.controller(*signal, "--kind", "quota_exhausted", "--dedupe", "fixture-exhaustion"))
         activation = self.controller(
             "activation-reserve", "--source", "codex", "--cloud-holder", CLOUD, "--generation", "1",
             "--local-holder", LOCAL, "--signal-id", str(exhausted["id"]), "--lanes",
@@ -246,8 +247,9 @@ class Trial:
         self.checkpoint["assignments"][0]["session"] = session
         sequence = self.save(LOCAL, 2, 1)
         self.controller("report", "--worker", "local-reviewer", "--id", REPORT, "--text", BODY)
-        recovery = self.controller(*signal, "--kind", "quota_recovered", "--dedupe", "fixture-recovery",
-                                   "--expect-exhausted", str(exhausted["id"]))
+        recovery = (quota.recover(self, exhausted) if quota else
+                    self.controller(*signal, "--kind", "quota_recovered", "--dedupe", "fixture-recovery",
+                                    "--expect-exhausted", str(exhausted["id"])))
         common = ("--attempt", activation["id"], "--generation", "2", "--checkpoint-sequence", str(sequence))
         self.controller("handback-stage", *common, "--holder", LOCAL, "--recovery-signal", str(recovery["id"]),
                         "--pending", "preserve", "--approve")
@@ -256,9 +258,13 @@ class Trial:
         if self.operator:
             self.refuse_operator(server, {"attempt": activation["id"], "checkpoint_sequence": sequence},
                                  error="hos-supervisor refused")
-        self.controller("handback-claim", *common, "--holder", CLOUD, "--approve")
+        claimed = self.controller("handback-claim", *common, "--holder", CLOUD, "--approve")
+        return claimed, activation["id"], sequence
+
+    def handback(self, session, server, *, quota=None):
+        _, activation, sequence = self.claim_handback(session, server, quota=quota)
         return self.controller("cloud-session-resume-check", "--holder", CLOUD, "--source", "codex", "--generation", "3",
-                               "--expect-sequence", str(sequence), "--attempt", activation["id"], "--approve")
+                               "--expect-sequence", str(sequence), "--attempt", activation, "--approve")
 
     def resume(self, server, selected, approved, *, fenced=False):
         session, rollout, inode = selected

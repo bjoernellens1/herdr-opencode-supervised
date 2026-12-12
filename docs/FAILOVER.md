@@ -226,8 +226,9 @@ turns and wrote no production ledger rows. The watcher SHA-256 was
 `1e39767d8362c8589918509662587e732e935dfd4d768727264d2afd1d65fa61`.
 The receipt SHA-256 was
 `38c8cbc4baf554462f10f1483f7963b421055bca3b511f52aa77dae68e56e375`.
-Natural provider transitions and authenticated model continuation using
-this recovery route remain open.
+The [linked authenticated continuation](#linked-authenticated-codex-handback)
+also verified recovery and explicit native resume in one private ledger.
+Natural provider transitions remain open.
 
 ### Watch for verified exhaustion
 
@@ -648,6 +649,48 @@ successful run verifies the original thread, the scoped handover and inbox
 calls, and the durable generation-3 acknowledgment. Quota signals, local
 takeover and report contents are synthetic. Use `--check-only` without the
 credential and acknowledgment options for a provider-free preflight.
+
+#### Linked authenticated Codex handback
+
+On 2026-12-12, Codex 0.177.3 and `gpt-6.2-sol` passed two approved native
+OpenAI turns in one private fixture. The first turn enrolled its native
+thread. Under synthetic generation-2 local ownership, an authenticated
+quota watcher recorded one recovery linked to the exact synthetic
+exhaustion for the same selected account. The local holder stayed active
+until an explicit stage and claim returned authority to Codex at
+generation 3. The second turn resumed the enrolled thread and original
+rollout, verified the checkpoint and inbox, and durably acknowledged
+exactly one pending report. The chosen login file matched its original
+bytes and the private launch directory was removed. The run made no
+production ledger changes. The redacted receipt SHA-256 was
+`8d45bc03603e50d4dc36908d8ab2d4b99f5b436b5a512c5535ac7f368902b017`.
+
+The provider-free preflight checks the restricted shell, the native
+account socket's refusal without credentials, and the same ledger and
+generation-3 claim with a scripted account response.
+
+```bash
+python3 -B tests/fixtures/private_codex_authenticated_handback.py \
+  --codex /absolute/path/to/codex --check-only --with-account-watcher
+```
+
+For the live run, provide the selected login and a separate JSON file
+containing the expected `userId` and `workspaceAccountId`. Both files
+require canonical paths and owner-only permissions. They are mounted
+read-only into a disposable profile. Neither is accessible to the agent
+shell.
+
+```bash
+python3 -B tests/fixtures/private_codex_authenticated_handback.py \
+  --codex /absolute/path/to/codex --with-account-watcher --approve-ack \
+  --auth-file /absolute/path/to/selected/auth.json \
+  --expected-scope-file /absolute/path/to/expected-scope.json \
+  --model gpt-6.2-sol
+```
+
+Exhaustion, local takeover and the report were synthetic. Natural provider
+transitions, automatic resume and a combined handback with an installed
+live GPU worker remain open.
 
 Run the matching test with a worker still active in a separate linked worktree.
 

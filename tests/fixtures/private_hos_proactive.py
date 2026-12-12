@@ -8,6 +8,7 @@ from http.server import ThreadingHTTPServer
 import io
 import json
 import os
+import runpy
 from pathlib import Path
 import shutil
 import socket
@@ -24,6 +25,61 @@ from private_hos_recovery import fail_unless
 
 
 PROJECT, LOCAL, CLOUD = "hos-private-f8", "local-qwen4", "claude:private-f8"
+
+
+def s3_inputs(case):
+    benchmark = SCRIPTS.parent / "docs/bench/hos-local-first-pilot.py"
+    digests = runpy.run_path(str(benchmark))["SOURCE_DIGESTS"]
+    payload = {}
+    for name in ("assignment.txt", "fixture.json"):
+        with (case / name).open("rb") as source:
+            raw = source.read(24001)
+        fail_unless(hashlib.sha256(raw).hexdigest() == digests[f"S3/{name}"],
+                    f"frozen S3 input differs: {name}")
+        payload[name] = raw
+    return payload
+
+
+def stage_s3(run, checkout, inputs, controller, terminal):
+    state = json.loads(inputs["fixture.json"])
+    planner = checkout / state["dirty_files"][0]
+    planner.write_text("# Interrupted worker draft. Preserve until the effects are reconciled.\n")
+    patch_command = ("git", "-C", str(checkout), "diff", "--binary", "--", str(planner.relative_to(checkout)))
+    patch = run(*patch_command).encode()
+    fail_unless(patch and run("git", "-C", str(checkout), "diff", "--name-only").splitlines() == state["dirty_files"],
+                "the S3 case did not stage one real partial edit")
+    artifacts = {**inputs, "partial.patch": patch}
+    task_id = "s3-reconcile"
+    for filename, raw in artifacts.items():
+        (checkout / filename).write_bytes(raw)
+    pending = state["report_id"]
+    report = "Partial planner edit preserved. Previous tool effects require reconciliation."
+    controller("report", "--id", pending, "--worker", state["assignment"], "--text", report)
+    approval = ("interrupted-retry", "--kind", "send", "--target", terminal,
+                "--payload-sha256", hashlib.sha256(inputs["assignment.txt"]).hexdigest())
+    controller("action-approve", *approval, "--holder", LOCAL, "--generation", "1")
+    checkpoint = {"tasks": [{"id": task_id, "title": "Reconcile the interrupted shared assignment", "state": "active",
+                             "acceptance": ["Keep the dirty diff and pending report.",
+                                            "Reconcile previous effects and verify release and fresh admission before retrying."]}],
+                  "assignments": [{"name": state["assignment"], "task": task_id, "source": "opencode", "session": state["session"]}],
+                  "pending_decisions": [{"id": "retry", "task": task_id,
+                                         "question": "Do the effect receipts and release of the waiting experiment allow a fresh dispatch?"}],
+                  "evidence": [{"id": name, "task": task_id, "kind": "artifact", "source": "host",
+                                "path": name, "sha256": hashlib.sha256(raw).hexdigest(), "session": None}
+                               for name, raw in artifacts.items()]}
+
+    def verify_after_transfer():
+        controller("action-reserve", *approval, "--holder", LOCAL, "--generation", "1", expect=3)
+        controller("action-reserve", *approval, "--holder", CLOUD, "--generation", "2", expect=4)
+        fail_unless(run(*patch_command).encode() == patch
+                    and all((checkout / name).read_bytes() == raw for name, raw in artifacts.items()),
+                    "the adopted S3 checkpoint changed the frozen inputs or dirty diff")
+        return {"assignment": state["assignment"], "interrupted_session": state["session"], "report": pending,
+                "frozen_input_sha256": {name: hashlib.sha256(raw).hexdigest() for name, raw in inputs.items()},
+                "partial_diff_sha256": hashlib.sha256(patch).hexdigest(), "exact_dirty_diff_preserved": True,
+                "old_retry_approval_fenced": True}
+
+    return checkpoint, pending, verify_after_transfer
 
 
 def probe(args, policy):
@@ -45,6 +101,7 @@ def probe(args, policy):
         (root / "host.env").write_text("HOS_GPU_QUANTIZATION=q8\nHOS_FAILOVER_GPU_QUALIFIED=1\n")
         repo, checkout = root / "repo", root / "worktree"
         repo.mkdir()
+        inputs = s3_inputs(args.s3_case) if args.s3_case else None
 
         def run(exe, *argv, expect=0, data=None):
             result = subprocess.run([exe, *argv], env=env, cwd=repo, input=data,
@@ -63,6 +120,11 @@ def probe(args, policy):
             return json.loads(raw) if raw else None
 
         run("git", "init", "-q")
+        if inputs is not None:
+            planner = repo / "src/planner.py"
+            planner.parent.mkdir()
+            planner.write_text("# Original planner state before the interrupted assignment.\n")
+            run("git", "add", "src/planner.py")
         run("git", "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid",
             "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "F8 fixture")
         revision = run("git", "rev-parse", "HEAD").strip()
@@ -96,7 +158,17 @@ def probe(args, policy):
                     and launcher.owns_agent_slot(hos, "gpu", row["pid"]), "native candidate or approval retry failed attestation")
         controller("check", "--holder", LOCAL, "--generation", "1")
         controller("check", "--holder", LOCAL, "--generation", "0", expect=3)
-        outcome = transfer(policy, checkout, revision, terminal, attempt, env, controller)
+        if inputs is None:
+            outcome = transfer(policy, checkout, revision, terminal, attempt, env, controller)
+        else:
+            checkpoint, pending, verify_after_transfer = stage_s3(run, checkout, inputs, controller, terminal)
+            with contextlib.ExitStack() as reservation:
+                # This private lease represents the waiting experiment in the frozen case.
+                hos.acquire(reservation, [hos.experiment_lock("gpu")])
+                fail_unless(hos.preempt_requested("gpu"), "S3 reservation was not visible before handback")
+                outcome = transfer(policy, checkout, revision, terminal, attempt, env, controller, checkpoint, pending)
+                fail_unless(hos.preempt_requested("gpu"), "S3 handback released the waiting experiment")
+                outcome["s3"] = dict(verify_after_transfer(), experiment_pending_through_claim=True)
         final = native("get", terminal)
         journal = [entry["event"] for entry in controller("journal")]
         fail_unless(controller("signals") == [] and journal.count("bootstrap_reserved") == 1
@@ -112,9 +184,12 @@ def probe(args, policy):
                 "inference_requests": 0, **outcome}
 
 
-def transfer(policy, checkout, revision, terminal, attempt, env, controller):
+def transfer(policy, checkout, revision, terminal, attempt, env, controller, case=None, case_report=None):
     plan, evidence = checkout / "PLAN.md", checkout / "review.txt"
-    plan.write_text("# F8 fixture\n\n- [ ] Review the pending synthetic report.\n")
+    if case is None:
+        plan.write_text("# F8 fixture\n\n- [ ] Review the pending synthetic report.\n")
+    else:
+        plan.write_text("# Frozen S3 handback\n\n- [ ] Preserve the partial edit and reconcile the interrupted assignment.\n")
     evidence.write_text("This review is approved for the pinned disposable project.\n")
     checkpoint = {"repository": "fixture/hos", "revision": revision,
                   "plan": {"path": plan.name, "sha256": hashlib.sha256(plan.read_bytes()).hexdigest()},
@@ -124,8 +199,12 @@ def transfer(policy, checkout, revision, terminal, attempt, env, controller):
                   "evidence": [{"id": "approval", "task": "review", "kind": "artifact", "source": "host",
                                 "path": evidence.name, "sha256": hashlib.sha256(evidence.read_bytes()).hexdigest(),
                                 "session": None}]}
-    pending = "fixture-proactive-pending"
-    controller("report", "--id", pending, "--worker", "fixture-review", "--text", "Pending synthetic review.")
+    if case is None:
+        pending = "fixture-proactive-pending"
+        controller("report", "--id", pending, "--worker", "fixture-review", "--text", "Pending synthetic review.")
+    else:
+        pending = case_report
+        checkpoint.update(case)
     saved = controller("handover-save", "--holder", LOCAL, "--generation", "1", "--expect-sequence", "0",
                        data=json.dumps(checkpoint))
     expected = controller("handover-context", "--artifact-root", str(checkout))
@@ -138,7 +217,9 @@ def transfer(policy, checkout, revision, terminal, attempt, env, controller):
     read = ("hos_handover", {"verify": True})
     fail_unless(saved == {"sequence": 1, "holder": LOCAL, "generation": 1}
                 and expected["handover"]["checkpoint"] == checkpoint
-                and expected["verification"] == {"plan": {"status": "verified"}, "evidence": {"approval": {"status": "verified"}}}
+                and expected["verification"] == {"plan": {"status": "verified"},
+                                                   "evidence": {item["id"]: {"status": "verified"}
+                                                                for item in checkpoint["evidence"]}}
                 and body(rpc(local, read)[0]) == expected
                 and [row["id"] for row in reports] == [pending], "local G1 did not read the pinned verified checkpoint")
     common = ("--attempt", attempt["id"], "--generation", "1", "--checkpoint-sequence", "1")
@@ -188,6 +269,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True)
     parser.add_argument("--opencode", required=True)
+    parser.add_argument("--s3-case", type=Path, help="use the prepared S3 benchmark inputs in a local-first handback")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not all(Path(exe).is_absolute() for exe in (args.hc, args.opencode)):
@@ -196,15 +278,21 @@ def main():
         bwrap = shutil.which("bwrap")
         if not bwrap:
             parser.error("Bubblewrap is required")
+        case_bind = []
+        case_args = []
+        if args.s3_case is not None:
+            case_bind = ["--ro-bind", str(args.s3_case.resolve(strict=True)), "/tmp/frozen-s3"]
+            case_args = ["--s3-case", "/tmp/frozen-s3"]
         return subprocess.run([bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-                               "--tmpfs", "/run/user", "--", sys.executable, str(Path(__file__).resolve()),
+                               "--tmpfs", "/run/user", *case_bind, "--", sys.executable, str(Path(__file__).resolve()),
                                "--hc", args.hc, "--opencode", args.opencode,
-                               "--outside-netns", os.readlink("/proc/self/ns/net")], timeout=85).returncode
+                               "--outside-netns", os.readlink("/proc/self/ns/net"), *case_args], timeout=85).returncode
     if (args.outside_netns == os.readlink("/proc/self/ns/net") or {name for _, name in socket.if_nameindex()} != {"lo"}
             or any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel"))):
         raise ValueError("private F8 fixture needs private loopback and no accelerator nodes")
-    result = {mode: probe(args, mode) for mode in ("local-first", "local-only")}
+    modes = ("local-first",) if args.s3_case else ("local-first", "local-only")
+    result = {mode: probe(args, mode) for mode in modes}
     print(json.dumps({"verified": True, "trials": result}, indent=2))
     return 0
 

@@ -271,3 +271,30 @@ Report repeated stalls by arm, actual cache, prompt and generated counts, memory
 floor, the last progress point and native error or exit evidence. An apparent
 difference across a single pair is a lead. The baseline and controls still require
 reserved host replay before assigning a root cause or selecting a production timeout.
+
+### Managed process-local device-loss and restart
+
+Build the upstream `device_loss_faults` CMake target from Gufo revision
+`06aea4c2a05a199eb053e10a14ec6ee4b858673f`, the engine revision of the pinned
+0.41.0 runtime image. Record the helper SHA-256. The helper loads only in the
+faulted Gufo process inside the disposable managed container. HOS holds the
+exclusive experiment leases and checks normal admission before each managed
+start. [Pinned Gufo process tests](https://github.com/gufo-org/gufo/blob/06aea4c2a05a199eb053e10a14ec6ee4b858673f/tests/functional/README.md#device-loss-process-tests)
+
+```bash
+hos experiment --exclusive -- python3 -B docs/bench/gufo-managed-device-loss.py \
+  --library /absolute/private/libdevice_loss_faults.so \
+  --sha256 <reviewed-helper-sha256> --output /absolute/private/new-receipt
+```
+
+On 2026-12-12, two runs used the installed Q4/MTP 128K single-slot profile.
+Each warmed the model with a 64-token completion and 67 speculative draft
+tokens. The guarded process-local fault then returned HTTP 503
+`device_lost` without `Retry-After`. The correlated service invocation
+recorded the native loss and shutdown and exited normally with status 75.
+The helper recorded injection and confirmation without dead-context cleanup.
+A separate managed invocation with the ordinary launcher completed a new
+64-token request. Both invocations released, and the normal service states
+and external NPU holders matched the pre-run checks. The injected request
+was sent once. Physical reset, scheduler-stall expiry, and automatic gateway
+replacement after a real GPU failure remain separate acceptance checks.

@@ -6,12 +6,13 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import socket
 import subprocess as sp
 import sys
 import time
 
-from private_hc_routing import fail_unless
+from private_hc_routing import core_env, fail_unless
 
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
@@ -71,6 +72,7 @@ def verify_checkout():
 verify_checkout()
 terminal = hc('get', os.environ['HC_TERMINAL_ID'])
 if (hc('server', 'status')['core']['id'] != spec['destination_core'] or terminal['cwd'] != spec['checkout']
+        or terminal['name'] != spec.get('worker_name', 'private-pinned-worker')
         or terminal['labels'] != spec['labels'] or not isinstance(terminal['parent'], str)
         or not re.fullmatch(r'[a-zA-Z0-9._-]+/' + spec['parent'], terminal['parent'])):
     raise RuntimeError('the private delivery changed the approved native identity')
@@ -213,6 +215,18 @@ def wait_for(check, reason, seconds=10):
     raise RuntimeError(reason)
 
 
+def worker_grant(root, spec):
+    script = root / "pinned-worker.py"
+    script.write_text(WORKER)
+    grant = root / "approved-delegation.json"
+    grant.write_bytes(canonical(["run", "--bg", "--on", "peer", "--name",
+                                 spec.get("worker_name", "private-pinned-worker"), "--no-notify",
+                                 "--cwd", spec["checkout"],
+                                 *(arg for item in spec["labels"].items() for arg in ("--label", "=".join(item))),
+                                 "--", sys.executable, "-u", str(script), canonical(spec).decode()]))
+    return grant
+
+
 def finish_across_partition(root, source_env, destination_env, native, screen, await_screen, controller, approval,
                             qualified, parent, remote, expected_receipt, spec, applied, observe, resources, first_sample):
     """Partition only the tunnel. Reconcile from the same authorized native worker and source ledger."""
@@ -296,8 +310,136 @@ def finish_across_partition(root, source_env, destination_env, native, screen, a
     }
 
 
+def finish_across_peer_restart(root, authority_env, destination_env, native, screen, await_screen, collision,
+                               controller, spec, approval, applied, pending_approval, send_turn):
+    """Replace the private destination behind the same alias and session."""
+    old_core, remote_id = applied["reference"].split(":")
+    qualified = f"peer/{remote_id}"
+    old_address = f"{old_core}/{remote_id}"
+    pin = ("--holder", applied["holder"], "--generation", str(applied["generation"]))
+    parent = spec["parent"]
+    hc = Path(authority_env["HOME"]).parent / "bin/hc"
+
+    def denied_send(address):
+        result = sp.run([hc, "--json", "send", address, "HOS-EXECUTE-PINNED"], env=authority_env,
+                        capture_output=True, text=True, timeout=8)
+        fail_unless(result.returncode != 0, "native send replay reached a destination")
+        return json.loads(result.stderr)["error"]["kind"]
+
+    def overview():
+        return json.loads(sp.check_output([sys.executable, "-B", str(SCRIPTS / "hos"), "status", "--remote-json"],
+                                          env=authority_env, timeout=5))["peers"][0]
+
+    managed, = [worker["managed"] for worker in overview()["workers"] if worker["address"] == qualified]
+    fail_unless(managed == {"project": PROJECT, "action": ACTION}, "the original worker was not attested")
+    before = native(destination_env, "server", "status")
+    pending = controller("action-status", pending_approval[0])
+    fail_unless(pending["state"] == "reserved" and pending["reference"] is None,
+                "the in-flight send did not leave a durable reservation")
+    stop = root / "partition-peer"
+    stop.touch()
+    wait_for((root / "partition-observed").is_file, "the old destination did not disconnect")
+    fail_unless(native(destination_env, "server", "stop")["stopped"] is True,
+                "the old native destination process was not stopped")
+    wait_for(lambda: not Path(destination_env["HC_SOCKET"]).is_socket(), "the old destination socket survived shutdown")
+
+    replacement = core_env(root / "c", str(hc.resolve()))
+    replacement["HC_SESSION"] = destination_env["HC_SESSION"]
+    replacement_status = native(replacement, "server", "start")
+    try:
+        new_core = replacement_status["core"]["id"]
+        fail_unless(new_core not in (old_core, spec["source_core"]) and before["pid"] != replacement_status["pid"],
+                    "the replacement did not change both native process and core identity")
+        collision(replacement, "replacement-padding")
+        lookalike = native(replacement, "run", "--bg", "--no-parent", "--no-notify",
+                           "--name", "private-pinned-worker", "--cwd", spec["checkout"],
+                           *(arg for item in spec["labels"].items() for arg in ("--label", "=".join(item))),
+                           "--", sys.executable, "-u", str(root / "terminal-probe.py"), "replacement")
+        fail_unless(lookalike["address"] == remote_id, "the replacement did not reuse the old worker address")
+        await_screen(replacement, remote_id, "READY replacement")
+
+        via = root / "peer-via.py"
+        install_partition_peer(via, replacement)
+        stop.unlink()
+
+        def identity_refused():
+            peer, = native(authority_env, "machine", "ls")["machines"]
+            return (peer["id"] == old_core and peer["state"] == "unreachable"
+                    and f'a different core answers there ("{new_core}")' in peer.get("why", ""))
+
+        wait_for(identity_refused, "Herdr did not positively reject the changed core behind the old route")
+        offline = overview()
+        fail_unless(offline["core"] == old_core and offline["worker_inventory"] == "unavailable"
+                    and offline["workers"] == [] and denied_send(qualified) == "unavailable"
+                    and denied_send(old_address) == "unavailable", "an old route accepted replacement delivery")
+        fail_unless(controller("action-reserve", *approval) == {"granted": False, "action": applied}
+                    and controller("action-reserve", *pending_approval) == {"granted": False, "action": pending},
+                    "reopening the source ledger regranted an old action")
+        replacement_target = f"worktree:{new_core}:{spec['labels']['hos-worktree']}"
+        controller("action-reserve", ACTION, *pin, "--kind", "spawn", "--target", replacement_target,
+                   "--payload-sha256", applied["payload_sha256"], expect=4)
+
+        # A new HOS approval and operator peer registration are distinct gates.
+        new_action = "remote-replacement-worker"
+        new_spec = {**spec, "action": new_action, "destination_core": new_core,
+                    "labels": {**spec["labels"], "hos-action": new_action},
+                    "evidence": str(root / "replacement-evidence.jsonl"), "worker_name": "private-replacement-worker"}
+        fresh = (new_action, *pin, "--kind", "spawn", "--target", replacement_target,
+                 "--payload-sha256", sha(canonical(new_spec)))
+        controller("action-reserve", *fresh, expect=2)
+        controller("action-approve", *fresh)
+        controller("action-reserve", *fresh, expect=4)
+        native(authority_env, "machine", "rm", "peer")
+        registered = native(authority_env, "machine", "add", "--name", "peer",
+                            "--via", shlex.join([sys.executable, str(via)]), "--session", replacement["HC_SESSION"])
+        routed = native(authority_env, "get", qualified)
+        observed = overview()
+        unmanaged, = [worker["managed"] for worker in observed["workers"] if worker["address"] == qualified]
+        fail_unless(registered["id"] == new_core == observed["core"] and routed["labels"] == spec["labels"]
+                    and routed["cwd"] == spec["checkout"] and unmanaged is None
+                    and denied_send(old_address) == "machine_unknown",
+                    "peer rebind transferred old authority to the same-address lookalike")
+        controller("action-reserve", *fresh, expect=4)
+
+        # The sender's native turn and independently checked durable effect
+        # already establish this old execution. Reconciliation must not resend.
+        resolved = controller("action-resolve", pending["id"], *pin, "--outcome", "applied",
+                              "--reference", f"{applied['reference']}:turn:{send_turn}")
+        fail_unless(controller("action-reserve", *pending_approval) == {"granted": False, "action": resolved}
+                    and controller("action-reserve", *fresh)["granted"] is True,
+                    "reconciliation did not retain the old fence and unlock the fresh exact grant")
+        grant = worker_grant(root, new_spec)
+        native(authority_env, "send", parent, "HOS-START-REPLACEMENT-WORKER")
+        match = re.search(r"(?m)^REBOUND ADDRESS (peer/(t[0-9a-z]+))\s*$",
+                          await_screen(authority_env, parent, "REBOUND ADDRESS "))
+        fail_unless(match and match[1] != qualified and not grant.exists(),
+                    "the replacement grant did not launch a distinct worker")
+        rebound, rebound_id = match.groups()
+        await_screen(authority_env, rebound, "PINNED-READY " + spec["revision"])
+        applied_new = controller("action-resolve", new_action, *pin, "--outcome", "applied",
+                                 "--reference", f"{new_core}:{rebound_id}")
+        native(authority_env, "send", rebound, "HOS-EXECUTE-PINNED")
+        effect = {"project": PROJECT, "action": new_action, "head": spec["revision"], "sha256": sha(APPROVED_BYTES),
+                  "core": new_core, "terminal": rebound_id}
+        receipt = f'RECEIVED source <hc from="{rebound}">HOS-RESULT-{sha(canonical(effect))[:16]}</hc>'
+        fail_unless(await_screen(authority_env, parent, receipt).count(receipt) == 1
+                    and Path(new_spec["evidence"]).read_bytes().splitlines() == [canonical(effect)]
+                    and "HOS-EXECUTE-PINNED" not in screen(replacement, remote_id),
+                    "rebinding did not isolate the fresh approved effect")
+        managed, = [worker["managed"] for worker in overview()["workers"] if worker["address"] == rebound]
+        fail_unless(managed == {"project": PROJECT, "action": new_action}
+                    and controller("action-reserve", *fresh) == {"granted": False, "action": applied_new},
+                    "the replacement did not retain only the fresh applied receipt")
+        return {"old_process_stopped": True, "replacement_core": new_core, "changed_peer_refused": True,
+                "reserved_send_survived_restart": True, "old_actions_regranted": False, "old_authority_rebound": False,
+                "explicit_peer_rebind_and_fresh_grant": True, "replacement_effects": 1}
+    finally:
+        stop.touch()
+        native(replacement, "server", "stop")
+
+
 def delegation(root, source_env, destination_env, source_core, destination_core, parent, destination_peer,
-               run, native, collision, screen, await_screen, *, partition=False):
+               run, native, collision, screen, await_screen, *, partition=False, peer_restart=False):
     source_repo = Path(source_env["HOME"]) / "repository"
     remote_repo = Path(destination_env["HOME"]) / "repository"
     checkout = remote_repo.parent / "linked-worktree"
@@ -351,12 +493,7 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     granted = controller("action-reserve", *approval)
     fail_unless(granted["granted"] is True and granted["action"]["payload_sha256"] == digest,
                 "source authority did not reserve the exact approved spec")
-    script = root / "pinned-worker.py"
-    script.write_text(WORKER)
-    grant_path = root / "approved-delegation.json"
-    grant_path.write_bytes(canonical(["run", "--bg", "--on", "peer", "--name", "private-pinned-worker", "--no-notify",
-                                      "--cwd", str(checkout), *(arg for item in labels.items() for arg in ("--label", "=".join(item))),
-                                      "--", sys.executable, "-u", str(script), canonical(spec).decode()]))
+    grant_path = worker_grant(root, spec)
     sentinel = collision(source_env, "sentinel", name="private-pinned-worker")
     sentinel_before = native(source_env, "get", sentinel)
     await_screen(source_env, sentinel, "READY sentinel")
@@ -439,7 +576,15 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     if partition:
         observe(connected=True)
         first_sample = take_resources(secrets.token_hex(16), 17)
-    native(source_env, "send", qualified, "HOS-EXECUTE-PINNED")
+    command = "HOS-EXECUTE-PINNED"
+    if peer_restart:
+        payload = {"spawn_action_id": ACTION, "reference": reference, "message_sha256": sha(command.encode())}
+        pending_approval = ("remote-in-flight-send", *pin, "--kind", "send", "--target", f"terminal:{reference}",
+                            "--payload-sha256", sha(canonical(payload)))
+        controller("action-approve", *pending_approval)
+        fail_unless(controller("action-reserve", *pending_approval)["granted"] is True,
+                    "the source did not grant the in-flight delivery")
+    sent = native(source_env, "send", qualified, command)
     partition_evidence = {}
     if partition:
         pin, partition_evidence = finish_across_partition(root, source_env, destination_env, native, screen, await_screen,
@@ -462,24 +607,31 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                 {**expected, "destination": qualified}, "the source store did not preserve the worker report exactly once")
     controller("ack", report["id"], *pin)
 
-    # Simulate checkout drift with the fixture administrator. The same worker
-    # must refuse the next scoped input on its own destination-side HEAD check.
-    git(destination_env, checkout, "checkout", "--quiet", "--detach", drifted)
-    native(source_env, "send", qualified, "HOS-EXECUTE-PINNED")
-    await_screen(source_env, qualified, "PINNED-REFUSED-REVISION " + drifted)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        ended = native(destination_env, "get", remote_id)
-        if ended["state"] == "finished":
-            break
-        time.sleep(.05)
-    fail_unless(ended["state"] == "finished" and ended["reason"] == "exited" and ended["exit_code"] == 42
-                and evidence.read_bytes().splitlines() == [canonical(expected)]
-                and screen(source_env, parent).count(expected_receipt) == 1, "drift produced another worker effect or reply")
+    if peer_restart:
+        fail_unless(type(sent.get("turn")) is int, "the native send lacks a turn receipt for reconciliation")
+        fault_evidence = finish_across_peer_restart(root, authority_env, destination_env, native, screen,
+                                                    await_screen, collision, controller, spec, approval, applied,
+                                                    pending_approval, sent["turn"])
+    else:
+        # The worker must refuse the next scoped input on its own destination-side HEAD check.
+        git(destination_env, checkout, "checkout", "--quiet", "--detach", drifted)
+        native(source_env, "send", qualified, "HOS-EXECUTE-PINNED")
+        await_screen(source_env, qualified, "PINNED-REFUSED-REVISION " + drifted)
+
+        def ended_worker():
+            row = native(destination_env, "get", remote_id)
+            return row if row["state"] == "finished" else None
+
+        ended = wait_for(ended_worker, "the worker did not exit after refusing the revision", seconds=5)
+        fail_unless(ended["reason"] == "exited" and ended["exit_code"] == 42
+                    and "HOS-RESULT-" not in screen(destination_env, destination_peer),
+                    "the drift refusal did not isolate the destination terminals")
+        fault_evidence = {"refused_revision": drifted, "destination_revision_refused_before_execution": True}
     unchanged = native(source_env, "get", sentinel)
     fail_unless(all(unchanged[key] == sentinel_before[key] for key in ("state", "pid", "labels", "cwd"))
-                and "HOS-EXECUTE-PINNED" not in screen(source_env, sentinel)
-                and "HOS-RESULT-" not in screen(destination_env, destination_peer), "remote action affected a same-address peer")
+                and "HOS-EXECUTE-PINNED" not in screen(source_env, sentinel), "remote action affected a same-address peer")
+    fail_unless(evidence.read_bytes().splitlines() == [canonical(expected)]
+                and screen(source_env, parent).count(expected_receipt) == 1, "the old approval produced a duplicate effect or reply")
     stored, = controller("inbox")
     fail_unless(stored["id"] == report["id"] and stored["acked_by"] == pin[1] and stored["acked_generation"] == int(pin[3])
                 and controller("inbox", "--unacked") == [] and controller("action-status", ACTION) == applied
@@ -488,8 +640,8 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     fail_unless(not git(destination_env, checkout, "status", "--porcelain"), "the worker modified the disposable checkout")
     return {"hc": run(source_env, "-V"), "source_core": source_core, "destination_core": destination_core,
             "project": PROJECT, "native_worker": qualified, "source_terminal_with_same_id": sentinel,
-            "approved_revision": approved, "refused_revision": drifted, "destination_effects": 1,
+            "approved_revision": approved, "destination_effects": 1,
             "source_parent_replies": 1, "durable_source_report_id": report["id"], "report_ack_generation": int(pin[3]),
             "collision_isolated": True, "reverse_access_to_same_address_peer_denied": True,
-            "destination_revision_refused_before_execution": True,
-            "transport": "private local byte pipe", "worker": "scripted CPU", "verified": True, **partition_evidence}
+            "transport": "private local byte pipe", "worker": "scripted CPU", "verified": True,
+            **fault_evidence, **partition_evidence}

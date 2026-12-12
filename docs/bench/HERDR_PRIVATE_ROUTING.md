@@ -73,6 +73,26 @@ reapproval of the already applied action were all refused. The fixture
 exercises a local native transport partition with a scripted worker. SSH,
 cross-machine host restart and production authority remain separate gates.
 
+## Destination core replacement fixture
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" --peer-restart
+```
+
+The fixture stops the destination Herdr 0.1.23 process and brings up a fresh
+core behind the same alias, session and byte pipe. Native reconnect reports a
+different core and refuses the old route. The source ledger retains the applied
+spawn, the acknowledged report and the send reservation. Exact retries receive
+no second delivery grant.
+
+The fixture operator registers the replacement under the old alias and verifies its core ID.
+A terminal on the new core with the old address, checkout and labels remains
+unmanaged. The source reconciles the old send against its native turn and
+recorded effect, then grants a separately approved spawn for the replacement
+core. The old action and the fresh action each produce one effect. This covers
+private process replacement with fresh native state. Host reboot, authenticated
+cross-machine transport and production remote mutation require live qualification.
+
 ## HOS peer overview
 
 `hos status` and `hos-dash` show the native connection state and up to 12

@@ -97,5 +97,26 @@ during overlap. A failed runtime or memory sample aborts both probe clients.
 On 2026-12-11, the managed admission check refused the staged pilot. The host
 reported 96.0 GiB available with no shared HOS reservations. The candidate
 requires a 90 GiB footprint plus a 16 GiB floor. No GPU service was started.
-The focused CPU tests passed the scripted transport and refusal cases. Actual
-near-limit overlap remains unmeasured.
+The focused CPU tests passed the scripted transport and refusal cases.
+
+### Measured two-slot text result
+
+On 2026-12-12, the host passed the existing 106 GiB admission check and
+ran the cold text pair on Gufo 0.41.0 at HOS source `9990318`.
+
+| Request | Counted and observed prompt tokens | Cached tokens | Exact marker | Duration |
+| --- | ---: | ---: | --- | ---: |
+| South | 408,933 | 0 | Yes | 382.36 s |
+| North | 411,877 | 0 | Yes | 390.56 s |
+
+Gufo reported both slots processing with 820,810 prompt tokens resident in
+active requests and up to 807,269 already prefilled while both were active.
+Each response generated ten tokens. Minimum available memory was 38.01 GiB
+against the configured 16 GiB floor. Both processing and pending counts
+returned to zero. The temporary service unloaded, the installed service
+configuration matched its pre-run state, and all HOS leases released.
+External NPU holders were the same before and after the pilot.
+
+This establishes cold text capacity for one bounded pair at the measured
+occupancy. Sustained native agent loops on both slots, two-slot vision and
+production profile selection remain separate acceptance gates.

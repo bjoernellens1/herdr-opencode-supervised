@@ -98,3 +98,24 @@ Missing trial receipts remain visible as unrecorded.
 python3 docs/bench/npu-qualification.py score --root "$run_dir/trials" \
   --observations "$run_dir/observations.json" > "$run_dir/report.json"
 ```
+
+## Managed workstation run, 2026-12-12
+
+The workstation completed all four role-specific trials in one reserved
+hardware window. Each profile kept the same native OpenCode session and
+managed FastFlowLM invocation for both turns. All four warm continuations
+recovered the exact key with zero tool calls. The matched native FastFlowLM
+requests showed positive prefix reuse in every warm turn.
+
+| Profile | Full acceptance | First wall | Warm wall | First-turn result |
+| --- | --- | ---: | ---: | --- |
+| Light | Fail | 15.544 s | 2.373 s | Exact scoped edit, prose in place of required JSON |
+| Balanced | Pass | 42.848 s | 2.119 s | Exact diagnosis and clean checkout |
+| Fast | Fail | 497.864 s | 8.732 s | Step limit, no required edit or final JSON |
+| Quality | Pass | 35.265 s | 10.061 s | Exact source references and clean checkout |
+
+All eight native turns exited successfully at the process level. The score
+also checks the requested output and diff, which is why the light and fast
+cases failed. Wall times reflect different role tasks. They do not measure
+a matched quantization or speed comparison. The raw transcripts and exact
+scorer results are retained privately.

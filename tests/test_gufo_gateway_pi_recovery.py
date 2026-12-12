@@ -59,3 +59,10 @@ class NativeStopTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "drained native scheduler failure"):
             self.backend.transition("/fixture/start")
         self.unit.ctl.assert_not_called()
+
+    def test_model_inventory_is_available_only_for_the_attested_profile(self):
+        self.assertEqual(self.backend.control("/v1/models"), {"data": [{"id": RUNNER["MODEL"]}]})
+        self.backend.identity.assert_called_once_with(profile=True)
+        self.backend.identity.side_effect = RuntimeError("model profile changed")
+        with self.assertRaisesRegex(RuntimeError, "model profile changed"):
+            self.backend.control("/v1/models")

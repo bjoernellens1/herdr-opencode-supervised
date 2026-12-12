@@ -301,6 +301,10 @@ class NativeBackend:
             self.identity()
             require(self.hos.gufo_probe("/ready")[0] == 200, "owned native Gufo readiness failed")
             return {"status": "ok"}
+        if path == "/v1/models":
+            # HOS readiness checks the model inventory before it registers Pi.
+            self.identity(profile=True)
+            return {"data": [{"id": MODEL}]}
         raise ValueError("unsupported native scheduler bridge read")
 
     def transition(self, path):

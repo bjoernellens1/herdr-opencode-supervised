@@ -358,3 +358,39 @@ Q4/MTP, Q8/MTP and Q8/DFlash2. Times per accepted task were 136.26 s,
 handover, physical GPU/NPU overlap, real GPU device-loss recovery, and
 hardware-backed Agent Chat still require qualification.
 [Measured productivity results](bench/Q8_TASKS.md)
+
+### Installed watcher and subsequent recovery checks, 2026-12-12
+
+The workstation runs `c91f238cf6ba433891e1de33758e0741f99e28e4`.
+All 31 installed runtime files and the configuration checksums matched the
+release verification. Both gateway routes were idle, both managed backends
+were unloaded, the leases released and `hos doctor` passed. The installed GPU
+profile is Q4/MTP at 128K with one slot. The native watcher is opt-in. The
+private activation replay used a scoped synthetic quota signal.
+[Watcher release](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/154)
+· [Release CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48934127903)
+
+The installer's saved-inventory verification passed for the rollback at
+`~/.local/state/hos/repair-backups/verified-watch.2J5Su9`. It contains
+59 regular files and seven symlinks. Its manifest SHA-256 is
+`9a71a1f7707f65231ea61622821dd9e46123a248ef24daa4db5abeeb8de172ab`.
+The installer restores the saved state with `hos-install rollback --backup`
+and the snapshot directory.
+
+The benchmark-only Q8/MTP 256K profile passed six sustained native OpenCode
+turns with two slots in 249.272 seconds and observed 43.50 GiB minimum
+available RAM. The two-slot 512K sustained profile was refused at 99.6 GiB
+available against 106 GiB required.
+[Sustained OpenCode results](bench/GUFO_SUSTAINED_TEXT.md)
+
+The real managed Gufo scheduler failure replay passed through the private
+HOS gateway under the four workstation leases. One held request failed,
+the reserved request received 503 without reaching upstream, and one fresh
+request triggered the clean replacement. The native holder-loss replay
+preserved durable custody and both owner fences. A separate Linux scope
+fixture verified that a detached child stayed in the anchored cgroup and
+could be retired by an exact-scope stop. Production launcher integration
+for this evidence, physical GPU resets and NPU overlap, and authenticated
+handover and productivity remain open.
+[Managed gateway recovery](bench/GUFO_STALL_REPLAY.md#gateway-owned-replacement-after-native-scheduler-loss)
+· [Native holder and Linux scope evidence](bench/HOS_HERDR_CORE_CRASH.md)

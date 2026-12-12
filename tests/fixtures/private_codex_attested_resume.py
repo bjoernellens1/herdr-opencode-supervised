@@ -39,6 +39,7 @@ def system_hooks():
 
 class ResumeResponses(FixtureResponses):
     def do_POST(self):
+        self.server.posts += 1
         if self.server.phase == "seed":
             return super().do_POST()
         try:
@@ -59,7 +60,10 @@ class ResumeResponses(FixtureResponses):
         require({tool["name"] for tool in namespace["tools"]} == {name for name, _ in TOOLS},
                 "unexpected managed tools in resumed Codex request")
         server, step = self.server, self.server.step
-        require(server.receipt.exists() == (not server.fenced), "private resume attestation has an unexpected presence")
+        if server.operator_scope is None:
+            require(server.receipt.exists() == (not server.fenced), "private resume attestation has an unexpected presence")
+        else:
+            self.operator_receipt(server)
         if step:
             previous, = [item["output"] for item in payload["input"] if item.get("type") == "function_call_output"
                          and item.get("call_id") == f"call_resume_{step}"]
@@ -87,6 +91,21 @@ class ResumeResponses(FixtureResponses):
         self.end_headers()
         self.wfile.write(data)
 
+    def operator_receipt(self, server):
+        (receipt,) = list(server.launch_temp.glob("hos-codex-resume-*/resume-attestation.json"))
+        directory, info = receipt.parent.lstat(), receipt.lstat()
+        require(stat.S_ISDIR(directory.st_mode) and stat.S_IMODE(directory.st_mode) == 0o700
+                and stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+                and directory.st_uid == info.st_uid == os.geteuid() and 0 < info.st_size <= 4096,
+                "operator resume receipt did not stay private")
+        raw = json.loads(receipt.read_bytes())
+        nonce = raw["nonce"]
+        require(isinstance(nonce, str) and len(nonce) == 32 and set(nonce) <= set("0123456789abcdef")
+                and raw == dict(server.operator_scope, nonce=nonce), "operator resumed a different approved scope")
+        observed = (receipt.parent, info.st_ino, nonce)
+        require(server.operator_observed in (None, observed), "operator resume receipt changed during the native turn")
+        server.operator_observed = observed
+
     def require_tool_result(self, previous, step):
         outputs = [previous] if isinstance(previous, str) else [item["text"] for item in previous if "text" in item]
         if self.server.fenced:
@@ -109,12 +128,15 @@ class ResumeResponses(FixtureResponses):
 
 
 class Trial:
-    def __init__(self):
+    def __init__(self, *, operator=False):
+        self.operator = operator
         self.repo = ROOT / "checkout"
         self.repo.mkdir()
         self.home = Path.home() / ".codex"
         self.sessions = self.home / "sessions"
         self.sessions.mkdir(parents=True)
+        self.launch_temp = ROOT / "operator-tmp"
+        self.launch_temp.mkdir(mode=0o700)
         self.env = {**os.environ, "HOS_SUPERVISOR_STATE_DIR": str(ROOT / "supervisor"),
                     "HOS_HANDOVER_ARTIFACT_ROOT": str(self.repo), "HOS_SUPERVISOR_AUTO_FAILOVER": "1",
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
@@ -175,7 +197,7 @@ class Trial:
         path, = self.sessions.rglob(f"*{session}.jsonl")
         return session, path, path.stat().st_ino
 
-    def handback(self, session):
+    def handback(self, session, server):
         signal = ("signal", "--source", "codex")
         exhausted = self.controller(*signal, "--kind", "quota_exhausted", "--dedupe", "fixture-exhaustion")
         activation = self.controller(
@@ -196,6 +218,9 @@ class Trial:
                         "--pending", "preserve", "--approve")
         self.controller("ack", REPORT, "--holder", CLOUD, "--generation", "3", expected=3)
         self.controller("handback-claim", *common, "--holder", CLOUD, expected=2)
+        if self.operator:
+            self.refuse_operator(server, {"attempt": activation["id"], "checkpoint_sequence": sequence},
+                                 error="hos-supervisor refused")
         self.controller("handback-claim", *common, "--holder", CLOUD, "--approve")
         return self.controller("cloud-session-resume-check", "--holder", CLOUD, "--source", "codex", "--generation", "3",
                                "--expect-sequence", str(sequence), "--attempt", activation["id"], "--approve")
@@ -217,7 +242,7 @@ class Trial:
         keys = ("HOS_HANDOVER_ARTIFACT_ROOT", "HOS_SUPERVISOR_STATE_DIR", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
                 *extra_env.keys())
         overrides = {"command": sys.executable, "args": ["-B", str(SCRIPTS / "hos-mcp")], "cwd": str(self.repo),
-                     "env_vars": keys, "tools.hos_ack.approval_mode": "approve"}
+                     "env_vars": keys, "enabled": True, "tools.hos_ack.approval_mode": "approve"}
         config = [item for key, value in overrides.items() for item in ("-c", f"mcp_servers.hos.{key}={json.dumps(value)}")]
         try:
             raw = self.command("/codex", "exec", "resume", "--json", *config, session, PROMPT, extra_env=extra_env)
@@ -238,8 +263,57 @@ class Trial:
                     and json.loads(server.receipt.read_bytes()) == dict(approved, nonce=nonce), "native receipt did not match approved scope")
         return nonce
 
+    def operator_args(self, approved, *, attempt=None):
+        return (sys.executable, "-B", str(SCRIPTS / "hos-cloud-resume"), "--codex", "/codex", "--project", PROJECT,
+                "--holder", CLOUD, "--generation", "3", "--expect-sequence", str(approved["checkpoint_sequence"]),
+                "--attempt", attempt or approved["attempt"], "--approve", "--artifact-root", str(self.repo),
+                "--model", CODEX_MODEL, "--prompt", PROMPT)
+
+    def refuse_operator(self, server, approved, *, error, **changes):
+        posts = server.posts
+        result = subprocess.run(self.operator_args(approved, **changes), cwd=self.repo,
+                                env=dict(self.env, TMPDIR=str(self.launch_temp)), text=True, capture_output=True, timeout=16)
+        require(result.returncode == 1 and not result.stdout and error in result.stderr and posts == server.posts
+                and not list(self.launch_temp.glob("hos-codex-resume-*"))
+                and [item["id"] for item in self.controller("inbox", "--unacked")] == [REPORT],
+                f"operator negative preflight did not preserve the provider and report: {result.stderr[:300]}")
+
+    def run_operator(self, server, selected, approved):
+        session, rollout, inode = selected
+        config = self.home / "config.toml"
+        original_config = config.read_bytes()
+        self.refuse_operator(server, approved, attempt=uuid.uuid4().hex, error="hos-supervisor refused")
+        with config.open("ab") as stream:
+            stream.write(b'\n[mcp_servers.unrelated]\ncommand = "/usr/bin/false"\n')
+        self.refuse_operator(server, approved, error="only the scoped HOS MCP server enabled")
+        config.write_bytes(original_config)
+        user_hooks = self.home / "hooks.json"
+        user_hooks.write_text(json.dumps({"hooks": {"SessionStart": system_hooks()["hooks"]["SessionStart"][1:]}}))
+        self.refuse_operator(server, approved, error="exactly one fixed on-disk HOS resume hook")
+        user_hooks.unlink()
+        server.operator_scope, server.launch_temp = approved, self.launch_temp
+        server.phase, server.step, server.error, server.fenced = "resume", 0, None, False
+        hook_before = Path("/etc/codex/hooks.json").read_bytes()
+        try:
+            raw = self.command(*self.operator_args(approved), extra_env={"TMPDIR": str(self.launch_temp)})
+        except RuntimeError as error:
+            if server.error:
+                raise RuntimeError(f"private provider rejected the operator turn: {server.error}") from error
+            raise
+        records = [json.loads(line) for line in raw.splitlines()]
+        require(server.error is None and server.step == 4 and rollout.stat().st_ino == inode and REPLY.encode() in rollout.read_bytes()
+                and any(row.get("thread_id") == session for row in records)
+                and any(row.get("item", {}).get("text") == REPLY for row in records), "operator did not finish the exact native turn")
+        require(server.operator_observed is not None, "no private operator attestation was observed")
+        directory, _, nonce = server.operator_observed
+        require(not directory.exists() and not list(self.launch_temp.glob("hos-codex-resume-*"))
+                and config.read_bytes() == original_config and Path("/etc/codex/hooks.json").read_bytes() == hook_before,
+                "Codex operator modified its profile, hook or launch cleanup")
+        return nonce
+
     def probe(self, server):
         server.phase, server.checkpoint = "seed", self.checkpoint
+        server.posts, server.operator_scope, server.operator_observed = 0, None, None
         (self.home / "config.toml").write_text(f'''
 model = "{CODEX_MODEL}"
 model_provider = "private_fixture"
@@ -256,6 +330,10 @@ wire_api = "responses"
 request_max_retries = 0
 stream_max_retries = 0
 ''')
+        if self.operator:
+            with (self.home / "config.toml").open("a") as stream:
+                stream.write('\n[mcp_servers.hos]\ncommand = "/usr/bin/false"\nenabled = false\n'
+                             '\n[mcp_servers.hos.tools.hos_ack]\napproval_mode = "approve"\n')
         self.controller("init", "--holder", CLOUD)
         self.save(CLOUD, 1, 0)
         enrolled = self.enroll()
@@ -268,24 +346,28 @@ stream_max_retries = 0
         other = self.seed()
         require(original[0] != other[0] and server.requests == 2 and self.enroll() == dict(enrolled, session=original[0], path_bound=True),
                 "the startup hook did not durably bind exactly one original native thread")
-        approved = self.handback(original[0])
+        approved = self.handback(original[0], server)
         require(approved["enrollment"] == enrolled["id"] and approved["session"] == original[0], "incorrect original enrollment selected")
         wrong_nonce = self.resume(server, other, approved, fenced=True)
-        right_nonce = self.resume(server, original, approved)
+        right_nonce = self.run_operator(server, original, approved) if self.operator else self.resume(server, original, approved)
         report, = self.controller("inbox")
         require((report["id"], report["acked_by"], report["acked_generation"]) == (REPORT, CLOUD, 3)
                 and self.controller("inbox", "--unacked") == [] and right_nonce != wrong_nonce and server.requests == 10
                 and self.controller("handover-read")["handover"]["checkpoint"] == self.checkpoint,
                 "Codex protected handback did not preserve the exact checkpoint and report acknowledgment")
+        operator_proof = ({"operator_cli": True, "stale_and_preclaim_launch_refused": True,
+                           "unrelated_server_and_duplicate_hook_refused": True, "profile_and_hook_unchanged": True,
+                           "private_launch_directory_cleaned": True} if self.operator else {})
         return {"codex": self.version, "original_native_startup_enrolled": True, "same_thread_and_rollout_resumed": True,
                 "existing_wrong_thread_fenced_from_all_three_tools": True, "independent_launch_nonces": True,
                 "resume_hook_wrote_private_receipt": True, "read_only_tools_and_explicit_ack_completed": True,
-                "ack_generation": 3, "checkpoint_unchanged": True, "loopback_requests": server.requests}
+                "ack_generation": 3, "checkpoint_unchanged": True, "loopback_requests": server.requests, **operator_proof}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex", required=True, type=Path)
+    parser.add_argument("--operator", action="store_true", help="exercise the normal operator resume launcher")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
@@ -293,7 +375,7 @@ def main():
                 and Path.home() == ROOT / "fixture-home" and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
                 "fixture requires private loopback, disposable profile, and no accelerator nodes")
         with provider(ResumeResponses) as server:
-            print(json.dumps(Trial().probe(server), indent=2))
+            print(json.dumps(Trial(operator=args.operator).probe(server), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap or not args.codex.is_absolute():
@@ -310,6 +392,8 @@ def main():
                 "--ro-bind", str(args.codex.resolve(strict=True)), "/codex", "--setenv", "LANG", "C.UTF-8",
                 "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(ROOT), "--", "/usr/bin/python3", "-B",
                 f"/hos/tests/fixtures/{Path(__file__).name}", "--codex", "/codex", "--outside-netns", os.readlink("/proc/self/ns/net")]
+        if args.operator:
+            argv.append("--operator")
         return subprocess.run(argv, timeout=100).returncode
 
 

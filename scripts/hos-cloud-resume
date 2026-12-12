@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open the approved native Claude session after an explicitly claimed HOS handback."""
+"""Open the approved native cloud session after an explicitly claimed HOS handback."""
 
 import argparse
 from contextlib import contextmanager
@@ -8,18 +8,24 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import secrets
+import select
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
+import tomllib
 
 
 HERE = Path(__file__).resolve().parent
 CLAUDE_VERSION = "2.1.345 (Claude Code)"
-RESUME_TOOLS = "mcp__hos__hos_handover,mcp__hos__hos_inbox,mcp__hos__hos_ack"
+CODEX_VERSION = "codex-cli 0.177.1"
+RESUME_NAMES = ("hos_handover", "hos_inbox", "hos_ack")
+RESUME_TOOLS = ",".join("mcp__hos__" + name for name in RESUME_NAMES)
 
 
 def canonical_directory(path):
@@ -39,13 +45,13 @@ def helper_json(program, arguments, env, *, cwd=None):
     return value
 
 
-def resume_preflight(args, env):
+def resume_preflight(args, env, provider="claude"):
     scope = ("--holder", args.holder, "--generation", str(args.generation), "--expect-sequence", str(args.expect_sequence))
     approved = helper_json("hos-supervisor", ("--project", args.project, "cloud-session-resume-check", *scope,
-                         "--source", "claude", "--attempt", args.attempt, "--approve"), env)
+                         "--source", provider, "--attempt", args.attempt, "--approve"), env)
     if (approved["project"], approved["holder"], approved["provider"], approved["generation"],
             approved["attempt"], approved["checkpoint_sequence"]) != (
-            args.project, args.holder, "claude", args.generation, args.attempt, args.expect_sequence):
+            args.project, args.holder, provider, args.generation, args.attempt, args.expect_sequence):
         raise ValueError("Supervisor returned a different approved handback")
     verified = helper_json("hos-supervisor", ("--project", args.project, "handover-context", *scope,
                                              "--artifact-root", env["HOS_HANDOVER_ARTIFACT_ROOT"]), env)
@@ -54,14 +60,15 @@ def resume_preflight(args, env):
     return approved
 
 
-def verified_claude(explicit):
-    path = explicit if explicit is not None else shutil.which("claude")
+def verified_client(explicit, provider):
+    path = explicit if explicit is not None else shutil.which(provider)
     if not path or not Path(path).is_absolute():
-        raise ValueError("An absolute path to the qualified Claude CLI is required")
+        raise ValueError(f"An absolute path to the qualified {provider} CLI is required")
     path = Path(path).resolve(strict=True)
     version = subprocess.run((path, "--version"), capture_output=True, text=True, timeout=5)
-    if version.returncode or version.stdout.strip() != CLAUDE_VERSION:
-        raise ValueError(f"This resume workflow requires Claude Code {CLAUDE_VERSION.split()[0]}")
+    expected = CODEX_VERSION if provider == "codex" else CLAUDE_VERSION
+    if version.returncode or version.stdout.strip() != expected:
+        raise ValueError(f"This resume workflow requires {expected}")
     return path
 
 
@@ -72,61 +79,210 @@ def private_json(path, value):
 
 
 @contextmanager
-def session_guard(state, session):
+def session_guard(state, session, provider="claude"):
     state_info = state.stat()
     if state_info.st_uid != os.getuid() or stat.S_IMODE(state_info.st_mode) != 0o700:
         raise ValueError("The supervisor state directory must be owned and mode 0700")
     key = hashlib.sha256(session.encode()).hexdigest()
-    path = state / f".claude-resume-{key}.lock"
+    path = state / f".{provider}-resume-{key}.lock"
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(path, flags, 0o600), "r+") as guard:
         info = os.fstat(guard.fileno())
         if (info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode)
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-            raise ValueError("The Claude resume lock is not a private regular file")
+            raise ValueError("The native resume lock is not a private regular file")
         try:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise RuntimeError("An approved launcher is already resuming this Claude session") from exc
+            raise RuntimeError("An approved launcher is already resuming this native session") from exc
         yield guard.fileno()
+
+
+def codex_inspect(executable, request, checkout, env):
+    """Use a fresh stdio native app server without opening a thread or sending a prompt."""
+    deadline = time.monotonic() + 10
+    pending = bytearray()
+    with subprocess.Popen((executable, "app-server", "--listen", "stdio://"), cwd=checkout, env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        def send(value):
+            process.stdin.write((json.dumps(value) + "\n").encode())
+            process.stdin.flush()
+
+        def answer(request_id):
+            while time.monotonic() < deadline:
+                if b"\n" in pending:
+                    line, _, tail = pending.partition(b"\n")
+                    pending[:] = tail
+                    value = json.loads(line)
+                    if value.get("id") == request_id:
+                        if "result" not in value:
+                            raise ValueError("Codex could not verify the configured hook")
+                        return value["result"]
+                    continue
+                ready, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
+                if not ready:
+                    break
+                chunk = os.read(process.stdout.fileno(), 8192)
+                if not chunk:
+                    break
+                pending.extend(chunk)
+                if len(pending) > 512 * 1024:
+                    raise ValueError("Codex hook inspection exceeded its output bound")
+            raise ValueError("Codex hook inspection did not return a bounded response")
+
+        try:
+            send({"id": 1, "method": "initialize", "params": {
+                "clientInfo": {"name": "hos-cloud-resume", "version": "1"}, "capabilities": {}}})
+            answer(1)
+            send({"method": "initialized"})
+            send(dict(request, id=2))
+            return answer(2)
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def file_pin(path, owner):
+    if not path.is_absolute() or path != path.resolve(strict=True):
+        raise ValueError("Codex hook source must be a canonical on-disk file")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022
+                or not 1 <= info.st_size <= 1024 * 1024):
+            raise ValueError("Codex hook source is not an owner-controlled regular file")
+        raw = stream.read(1024 * 1024 + 1)
+        after = os.fstat(fd)
+        if (len(raw) != info.st_size or (after.st_mtime_ns, after.st_ctime_ns) != (info.st_mtime_ns, info.st_ctime_ns)
+                or path.stat() != after):
+            raise ValueError("Codex hook source changed during inspection")
+        return (after.st_dev, after.st_ino, hashlib.sha256(raw).digest())
+
+
+def codex_expected_hook(checkout, env, manifest_path):
+    # Generate the expected definition for comparison. Never add it as a configuration layer.
+    settings = subprocess.run((sys.executable, "-I", "-B", str(HERE / "hos-cloud-session-hook"),
+                               "--resume-manifest", str(manifest_path), "--codex-resume-settings"), cwd=checkout,
+                              env=env, capture_output=True, timeout=5)
+    if settings.returncode or not 1 <= len(settings.stdout) <= 8192:
+        raise ValueError("HOS could not verify the Codex hook definition")
+    (matcher,) = tomllib.loads(settings.stdout.decode())["hooks"]["SessionStart"]
+    (expected,) = matcher["hooks"]
+    return expected
+
+
+def codex_hook_scope(executable, checkout, env, expected):
+    request = {"method": "hooks/list", "params": {"cwds": [str(checkout)]}}
+    (report,) = codex_inspect(executable, request, checkout, env)["data"]
+    if report["cwd"] != str(checkout) or report["errors"]:
+        raise ValueError("Codex did not inspect the approved checkout's hook configuration")
+    matching = [item for item in report["hooks"] if item.get("eventName") == "sessionStart"
+                and item.get("matcher") == "resume" and item.get("command") == expected["command"]]
+    if len(matching) != 1:
+        raise ValueError("Codex requires exactly one fixed on-disk HOS resume hook")
+    (item,) = matching
+    managed = item["source"] == "system" and item["trustStatus"] == "managed" and item["isManaged"] is True
+    trusted = item["source"] == "user" and item["trustStatus"] == "trusted" and item["isManaged"] is False
+    if (not (managed or trusted) or item["enabled"] is not True or item["handlerType"] != "command"
+            or item["timeoutSec"] != expected["timeout"] or item.get("async", False) is not False
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", item["currentHash"])):
+        raise ValueError("Codex resume hook needs prior native review and an enabled on-disk source")
+    source = Path(item["sourcePath"])
+    owner = 0 if managed and source.stat().st_uid == 0 else os.geteuid()
+    return (item["key"], item["currentHash"], source, file_pin(source, owner),
+            file_pin(HERE / "hos-cloud-session-hook", os.geteuid()))
+
+
+def codex_scope(executable, checkout, env, mcp):
+    config = [word for key, value in mcp.items() for word in ("-c", f"mcp_servers.hos.{key}={json.dumps(value)}")]
+    base = (executable, "mcp")
+
+    def inspect(*args):
+        result = subprocess.run((*base, *args, "--json", *config), cwd=checkout, env=env,
+                                capture_output=True, timeout=8)
+        if result.returncode or not 1 <= len(result.stdout) <= 512 * 1024:
+            raise ValueError("Codex could not verify its scoped MCP server configuration")
+        return json.loads(result.stdout)
+
+    servers = inspect("list")
+    if not isinstance(servers, list) or [item["name"] for item in servers if item["enabled"] is True] != ["hos"]:
+        raise ValueError("The Codex profile must have only the scoped HOS MCP server enabled")
+    scoped = inspect("get", "hos")
+    transport = scoped["transport"]
+    if (scoped["enabled"] is not True or scoped["enabled_tools"] != list(RESUME_NAMES)
+            or transport["type"] != "stdio" or transport.get("env")
+            or any(transport[key] != mcp[key] for key in ("command", "args", "cwd", "env_vars"))):
+        raise ValueError("Codex did not resolve the exact scoped MCP command and environment")
+    return config
+
+
+def codex_command(args, executable, approved, checkout, env, mcp_env, manifest_path):
+    env = dict(env, **mcp_env, HOS_CODEX_RESUME_MANIFEST=str(manifest_path))
+    mcp = {"command": sys.executable, "args": ["-I", "-B", str(HERE / "hos-mcp")], "cwd": str(checkout),
+           "env_vars": list(mcp_env), "enabled_tools": list(RESUME_NAMES), "enabled": True}
+    expected_hook = codex_expected_hook(checkout, env, manifest_path)
+    hook_scope = codex_hook_scope(executable, checkout, env, expected_hook)
+    config = codex_scope(executable, checkout, env, mcp)
+    if codex_hook_scope(executable, checkout, env, expected_hook) != hook_scope:
+        raise ValueError("Codex hook scope changed before the approved resume")
+    command = [executable, "resume", "--no-daemon", "--cd", str(checkout)] if args.prompt is None else [
+        executable, "exec", "resume", "--json"]
+    command.extend(config)
+    if args.model is not None:
+        command.append(f"--model={args.model}")
+    command.extend(("--", approved["session"]))
+    if args.prompt is not None:
+        command.append(args.prompt)
+    return command, env, expected_hook, hook_scope
+
+
+def claude_command(args, executable, approved, checkout, env, mcp_env, manifest_path):
+    settings = helper_json("hos-cloud-session-hook", ("--resume-manifest", str(manifest_path),
+                           "--claude-resume-settings"), env, cwd=checkout)
+    mcp_path = manifest_path.with_name("mcp.json")
+    private_json(mcp_path, {"mcpServers": {"hos": {"command": sys.executable,
+                 "args": ["-I", "-B", str(HERE / "hos-mcp")], "env": mcp_env}}})
+    command = [executable, "--resume", approved["session"], "--settings", json.dumps(settings),
+               "--setting-sources", "", "--strict-mcp-config", "--mcp-config", mcp_path,
+               "--tools", "", "--allowedTools", RESUME_TOOLS]
+    if args.model is not None:
+        command.append(f"--model={args.model}")
+    if args.prompt is not None:
+        command.extend(("--print", "--output-format", "json", "--", args.prompt))
+    return command
 
 
 def launch(args, approved, executable, env, guard_fd):
     checkout = canonical_directory(Path(approved["worktree"]))
-    state = env["HOS_SUPERVISOR_STATE_DIR"]
-    with tempfile.TemporaryDirectory(prefix="hos-claude-resume-") as temp:
+    provider, state = approved["provider"], env["HOS_SUPERVISOR_STATE_DIR"]
+    hook = runpy.run_path(str(HERE / "hos-cloud-session-hook"))
+    with tempfile.TemporaryDirectory(prefix=f"hos-{provider}-resume-") as temp:
         directory = Path(temp).resolve(strict=True)
         nonce = secrets.token_hex(16)
         manifest_path = directory / "manifest.json"
         manifest = {key: value for key, value in approved.items() if key != "original_generation"}
         private_json(manifest_path, dict(manifest, nonce=nonce, state_dir=state))
-        settings = helper_json("hos-cloud-session-hook", ("--resume-manifest", str(manifest_path),
-                               "--claude-resume-settings"), env, cwd=checkout)
         mcp_env = {"HOS_SUPERVISOR_PROJECT": approved["project"], "HOS_SUPERVISOR_ID": approved["holder"],
                    "HOS_SUPERVISOR_GEN": str(approved["generation"]), "HOS_SUPERVISOR_STATE_DIR": state,
                    "HOS_HANDOVER_ARTIFACT_ROOT": env["HOS_HANDOVER_ARTIFACT_ROOT"], "HOS_MCP_LOCAL_SUPERVISOR": "0",
                    "HOS_MCP_CLOUD_RESUME_MANIFEST": str(manifest_path), "HOS_MCP_CLOUD_RESUME_NONCE": nonce}
-        mcp_path = directory / "mcp.json"
-        private_json(mcp_path, {"mcpServers": {"hos": {"command": sys.executable,
-                     "args": ["-I", "-B", str(HERE / "hos-mcp")], "env": mcp_env}}})
-        command = [executable, "--resume", approved["session"], "--settings", json.dumps(settings),
-                   "--setting-sources", "", "--strict-mcp-config", "--mcp-config", mcp_path,
-                   "--tools", "", "--allowedTools", RESUME_TOOLS]
-        if args.model is not None:
-            command.append(f"--model={args.model}")
-        if args.prompt is not None:
-            command.extend(("--print", "--output-format", "json", "--", args.prompt))
+        if provider == "codex":
+            command, env, expected_hook, hook_scope = codex_command(args, executable, approved, checkout, env,
+                                                                   mcp_env, manifest_path)
+        else:
+            command = claude_command(args, executable, approved, checkout, env, mcp_env, manifest_path)
         result = subprocess.run(command, cwd=checkout, env=env, pass_fds=(guard_fd,))
         if result.returncode:
             return result.returncode if result.returncode > 0 else 128 - result.returncode
-        hook = runpy.run_path(str(HERE / "hos-cloud-session-hook"))
-        with hook["load_resume_manifest"](manifest_path) as (_, directory_fd, _):
+        if provider == "codex" and codex_hook_scope(executable, checkout, env, expected_hook) != hook_scope:
+            raise ValueError("Codex hook scope changed during the approved resume")
+        with hook["load_resume_manifest"](manifest_path, provider=provider) as (_, directory_fd, _):
             try:
                 raw, _ = hook["read_owner_file"](directory_fd, hook["RESUME_ARTIFACT"], hook["EVENT_BYTES"])
             except FileNotFoundError as exc:
-                raise RuntimeError("Claude exited without a launch attestation") from exc
+                raise RuntimeError(f"{provider.title()} exited without a launch attestation") from exc
             if hook["json_object"](raw) != dict(approved, nonce=nonce):
-                raise RuntimeError("Claude exited without the exact launch attestation")
+                raise RuntimeError(f"{provider.title()} exited without the exact launch attestation")
     return 0
 
 
@@ -139,23 +295,26 @@ def main(argv=None):
     parser.add_argument("--expect-sequence", required=True, type=int)
     parser.add_argument("--artifact-root", required=True, type=Path)
     parser.add_argument("--approve", required=True, action="store_true", help="approve this exact native resume launch")
-    parser.add_argument("--claude", type=Path, help="absolute qualified Claude CLI path")
-    parser.add_argument("--model", help="choose a Claude model in the operator's configured profile")
-    parser.add_argument("--prompt", help="submit one prompt and return native Claude JSON")
+    engines = parser.add_mutually_exclusive_group()
+    engines.add_argument("--claude", type=Path, help="absolute qualified Claude CLI path (default engine)")
+    engines.add_argument("--codex", type=Path, help="absolute qualified Codex CLI path")
+    parser.add_argument("--model", help="choose a model in the operator's configured profile")
+    parser.add_argument("--prompt", help="submit one prompt and return the native client's JSON output")
     args = parser.parse_args(argv)
+    provider = "codex" if args.codex is not None else "claude"
     try:
         env = dict(os.environ)
         configured = env.get("HOS_SUPERVISOR_STATE_DIR", str(Path.home() / ".local/state/hos/supervisor"))
         state = canonical_directory(Path(configured))
         env["HOS_SUPERVISOR_STATE_DIR"] = str(state)
         env["HOS_HANDOVER_ARTIFACT_ROOT"] = str(canonical_directory(args.artifact_root))
-        approved = resume_preflight(args, env)
-        with session_guard(state, approved["session"]) as guard_fd:
-            return launch(args, approved, verified_claude(args.claude), env, guard_fd)
+        approved = resume_preflight(args, env, provider)
+        with session_guard(state, approved["session"], provider) as guard_fd:
+            return launch(args, approved, verified_client(getattr(args, provider), provider), env, guard_fd)
     except KeyboardInterrupt:
         return 130
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"HOS Claude resume: {exc}", file=sys.stderr)
+        print(f"HOS {provider.title()} resume: {exc}", file=sys.stderr)
         return 1
 
 

@@ -42,6 +42,59 @@ class ResumeLauncherTests(unittest.TestCase):
                 with self.subTest(record_receipt=record_receipt):
                     self.check_launch(guard_fd, record_receipt)
 
+    def test_codex_uses_exact_session_and_preserves_native_approval_and_hook_configuration(self):
+        build = LAUNCH["codex_command"]
+        env = {"CODEX_HOME": str(self.state)}
+        scope = {"HOS_MCP_CLOUD_RESUME_NONCE": "a" * 32}
+        manifest = self.state / "manifest.json"
+        config = ["-c", 'mcp_servers.hos.enabled=true']
+        inspect = {"codex_expected_hook": lambda *args: "expected",
+                   "codex_hook_scope": lambda *args: "sealed", "codex_scope": lambda *args: config}
+        for prompt in (None, "--literal prompt"):
+            with self.subTest(prompt=prompt), patch.dict(build.__globals__, inspect):
+                command, selected_env, expected, hook = build(SimpleNamespace(model=None, prompt=prompt), Path("/codex"),
+                                                               self.approved, self.state, env, scope, manifest)
+                if prompt is None:
+                    self.assertEqual(command[1:5], ["resume", "--no-daemon", "--cd", str(self.state)])
+                    self.assertEqual(command[5:], [*config, "--", self.approved["session"]])
+                else:
+                    self.assertEqual(command[1:4], ["exec", "resume", "--json"])
+                    self.assertEqual(command[4:], [*config, "--", self.approved["session"], prompt])
+                self.assertEqual(selected_env, dict(env, **scope, HOS_CODEX_RESUME_MANIFEST=str(manifest)))
+                self.assertEqual((expected, hook), ("expected", "sealed"))
+
+    def test_codex_hook_has_to_stay_trusted_and_come_from_an_on_disk_source(self):
+        scope = LAUNCH["codex_hook_scope"]
+        source = self.state / "hooks.json"
+        source.write_text("{}")
+        expected = {"command": "fixed-command", "timeout": 3}
+        native = {"key": "hook", "currentHash": "sha256:" + "a" * 64, "sourcePath": str(source),
+                  "eventName": "sessionStart", "matcher": "resume", "command": "fixed-command",
+                  "handlerType": "command", "timeoutSec": 3, "enabled": True, "source": "user",
+                  "trustStatus": "trusted", "isManaged": False}
+
+        def verify(configured):
+            result = {"data": [{"cwd": str(self.state), "errors": [], "hooks": configured}]}
+            with patch.dict(scope.__globals__, codex_inspect=lambda *args: result):
+                return scope(Path("/codex"), self.state, self.env, expected)
+
+        self.assertEqual(verify([native])[2], source)
+        for changed in ({"trustStatus": "untrusted"}, {"trustStatus": "modified"}, {"source": "sessionFlags"},
+                        {"enabled": False}, {"timeoutSec": 4}, {"async": True}):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "prior native review"):
+                verify([{**native, **changed}])
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            verify([native, native])
+
+    def test_codex_hook_scope_drift_after_mcp_check_stops_launch(self):
+        build = LAUNCH["codex_command"]
+        scopes = iter(("original", "changed"))
+        checks = {"codex_expected_hook": lambda *args: "expected", "codex_hook_scope": lambda *args: next(scopes),
+                  "codex_scope": lambda *args: []}
+        with patch.dict(build.__globals__, checks), self.assertRaisesRegex(ValueError, "scope changed"):
+            build(SimpleNamespace(model=None, prompt=None), Path("/codex"), self.approved, self.state,
+                  self.env, {}, self.state / "manifest.json")
+
     def check_launch(self, guard_fd, record_receipt):
         launch = LAUNCH["launch"]
         captured = {}

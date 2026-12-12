@@ -470,6 +470,23 @@ and nonce plus the approved project, holder, generation and state directory.
 The checkpoint and inbox tools advertise read-only behavior. Review and approve
 acknowledgment separately as a write.
 
+After the fixed hook is installed and reviewed in the enrolled Codex profile,
+the operator can launch the exact claimed thread directly.
+
+```bash
+HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-cloud-resume --codex "$(command -v codex)" \
+  --project my-project --approve --attempt "$activation_id" --holder codex:main \
+  --generation 3 --expect-sequence 4 --artifact-root "$HOS_HANDOVER_ARTIFACT_ROOT"
+```
+
+The launcher checks the fixed hook through Codex's native `hooks/list` in the
+approved checkout. It requires one trusted on-disk hook and one scoped HOS MCP
+server. Use the same `CODEX_HOME` that owns the enrolled thread. Interactive
+launch opens `codex resume` on that exact thread. `--prompt` runs one turn via
+`codex exec resume --json`. The launcher preserves the profile's approval
+policy and per-tool approval. Headless acknowledgment requires the operator's
+existing approval configuration to allow that write.
+
 ```bash
 python3 -B tests/fixtures/private_codex_attested_resume.py \
   --codex /absolute/path/to/codex
@@ -480,6 +497,10 @@ scripted provider. A different existing thread reaches the provider and all
 three HOS tools refuse it. The approved thread keeps its original rollout,
 receives a nonce-bound attestation, verifies the checkpoint and pending report,
 and acknowledges that exact report after the separately scoped tool approval.
+Run with `--operator` to test the normal headless launch against the private
+scripted provider. It verifies early refusals for a stale attempt, preclaim,
+duplicate hook and unrelated MCP server, then checks the exact turn, unchanged
+approval and hook configuration, and cleanup.
 
 Run the matching test with a worker still active in a separate linked worktree.
 

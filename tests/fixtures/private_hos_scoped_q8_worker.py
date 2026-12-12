@@ -75,19 +75,19 @@ def verify_worker_export(snapshot, sid, worktree, task, head, marker):
     return visible
 
 
-def worker_report(controller, name, generation, action, reference, marker, visible):
+def worker_report(controller, name, generation, action, reference, marker, visible, *, project=PROJECT):
     receipt = {"origin": "fixture-verifier", "worker": name, "action_id": action, "native_reference": reference,
                "visible_marker_sha256": seal(marker.encode()), "visible_report_sha256": seal(visible.encode())}
     text = json_bytes(receipt).decode()
     producer = f"verified-native:{reference}"
-    report_id = seal(json_bytes(["hos-report-v1", PROJECT, ["producer", producer], text]))[:32]
+    report_id = seal(json_bytes(["hos-report-v1", project, ["producer", producer], text]))[:32]
     command = ("report", "--worker", "fixture-verifier", "--producer", producer, "--text", text)
     fail_unless(controller(*command) == {"id": report_id, "duplicate": False}
                 and controller(*command) == {"id": report_id, "duplicate": True},
                 "the verified worker report did not commit and replay idempotently")
     unacked = controller("inbox", "--unacked")
     fail_unless(len(unacked) == 1 and all(unacked[0].get(key) == value for key, value in
-                {"id": report_id, "project": PROJECT, "worker": "fixture-verifier", "body": text,
+                {"id": report_id, "project": project, "worker": "fixture-verifier", "body": text,
                  "generation": generation, "acked_by": None}.items()),
                 "the exact verified worker report is not pending under the active generation")
     return unacked[0]

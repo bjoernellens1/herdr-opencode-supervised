@@ -232,7 +232,7 @@ class Trial:
         path, = self.sessions.rglob(f"*{session}.jsonl")
         return session, path, path.stat().st_ino
 
-    def claim_handback(self, session, server, *, quota=None):
+    def claim_handback(self, session, server, *, quota=None, worker=None):
         signal = ("signal", "--source", "codex")
         exhausted = (quota.exhaust(self) if quota else
                      self.controller(*signal, "--kind", "quota_exhausted", "--dedupe", "fixture-exhaustion"))
@@ -241,19 +241,25 @@ class Trial:
             "--local-holder", LOCAL, "--signal-id", str(exhausted["id"]), "--lanes",
             '{"gpu":{"state":"ready","qualified":true,"profile":"q8"}}',
         )["attempt"]
-        receipt = {key: activation[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
-        self.controller("activation-finalize", "--receipt",
-                        json.dumps(dict(receipt, outcome="ready", terminal="fixture-local-terminal")))
+        if worker is None:
+            receipt = {key: activation[key] for key in
+                       ("id", "project", "generation", "local_holder", "backend", "profile")}
+            self.controller("activation-finalize", "--receipt",
+                            json.dumps(dict(receipt, outcome="ready", terminal="fixture-local-terminal")))
+            report_id = REPORT
+        else:
+            report_id = worker(self, activation)
         self.checkpoint["assignments"][0]["session"] = session
         sequence = self.save(LOCAL, 2, 1)
-        self.controller("report", "--worker", "local-reviewer", "--id", REPORT, "--text", BODY)
+        if worker is None:
+            self.controller("report", "--worker", "local-reviewer", "--id", report_id, "--text", BODY)
         recovery = (quota.recover(self, exhausted) if quota else
                     self.controller(*signal, "--kind", "quota_recovered", "--dedupe", "fixture-recovery",
                                     "--expect-exhausted", str(exhausted["id"])))
         common = ("--attempt", activation["id"], "--generation", "2", "--checkpoint-sequence", str(sequence))
         self.controller("handback-stage", *common, "--holder", LOCAL, "--recovery-signal", str(recovery["id"]),
                         "--pending", "preserve", "--approve")
-        self.controller("ack", REPORT, "--holder", CLOUD, "--generation", "3", expected=3)
+        self.controller("ack", report_id, "--holder", CLOUD, "--generation", "3", expected=3)
         self.controller("handback-claim", *common, "--holder", CLOUD, expected=2)
         if self.operator:
             self.refuse_operator(server, {"attempt": activation["id"], "checkpoint_sequence": sequence},
@@ -261,8 +267,8 @@ class Trial:
         claimed = self.controller("handback-claim", *common, "--holder", CLOUD, "--approve")
         return claimed, activation["id"], sequence
 
-    def handback(self, session, server, *, quota=None):
-        _, activation, sequence = self.claim_handback(session, server, quota=quota)
+    def handback(self, session, server, *, quota=None, worker=None):
+        _, activation, sequence = self.claim_handback(session, server, quota=quota, worker=worker)
         return self.controller("cloud-session-resume-check", "--holder", CLOUD, "--source", "codex", "--generation", "3",
                                "--expect-sequence", str(sequence), "--attempt", activation, "--approve")
 

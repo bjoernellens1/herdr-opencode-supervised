@@ -81,7 +81,7 @@ class WorkerGateway(StaticGateway):
                         require(any(visible for visible, _ in frames) and any(finished for _, finished in frames)
                                 and data.rstrip().endswith(b"data: [DONE]"), "incomplete live stream")
             else:
-                data = scripted_stream(MODEL, {"content": (START_REPLY, state.code)[index]}, "stop")
+                data = scripted_stream(MODEL, {"content": (state.first_reply, state.code)[index]}, "stop")
             self.respond(data)
             with state.lock:
                 state.replies[index] = True
@@ -105,11 +105,14 @@ class WorkerTrial:
         self.start = (f"The handback code is {self.code}. Remember it for a later message. "
                       f"For this first reply only, write exactly: {START_REPLY}")
 
-    def setup(self, root, _checkout, env, gateway, _controller):
+    def configure_gateway(self, gateway, *, first_reply=START_REPLY):
         self.gateway = gateway
         gateway.start, gateway.code, gateway.live = self.start, self.code, self.args.live
+        gateway.first_reply = first_reply
         gateway.allowed, gateway.session = 0, None
         gateway.lock, gateway.replies, gateway.errors = threading.Lock(), [], []
+
+    def configuration(self):
         config = fixture_config(18090)
         provider = config["providers"]["fixture"]
         provider["name"] = "Private handback fixture"
@@ -119,9 +122,13 @@ class WorkerTrial:
             "Remember the supplied code in this conversation. Reply with the exact requested value "
             "and omit all formatting and punctuation beyond that value."
         )
+        return config
+
+    def setup(self, root, _checkout, env, gateway, _controller):
+        self.configure_gateway(gateway)
         worker = root / "opencode-worker"
         worker.write_text("#!/bin/sh\n"
-                          f"export OPENCODE_CONFIG_CONTENT={shlex.quote(json.dumps(config))}\n"
+                          f"export OPENCODE_CONFIG_CONTENT={shlex.quote(json.dumps(self.configuration()))}\n"
                           f"exec {shlex.quote(self.args.opencode)} --standalone --prompt \"$1\"\n")
         worker.chmod(0o700)
         templates = Path(env["XDG_CONFIG_HOME"]) / "herdr-core/templates"

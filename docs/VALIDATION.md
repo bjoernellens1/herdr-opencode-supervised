@@ -360,7 +360,7 @@ hardware-backed Agent Chat still require qualification.
 
 ### Installed watcher and subsequent recovery checks, 2026-12-12
 
-The workstation runs `c91f238cf6ba433891e1de33758e0741f99e28e4`.
+The prior workstation release was `c91f238cf6ba433891e1de33758e0741f99e28e4`.
 All 31 installed runtime files and the configuration checksums matched the
 release verification. Both gateway routes were idle, both managed backends
 were unloaded, the leases released and `hos doctor` passed. The installed GPU
@@ -389,8 +389,31 @@ the reserved request received 503 without reaching upstream, and one fresh
 request triggered the clean replacement. The native holder-loss replay
 preserved durable custody and both owner fences. A separate Linux scope
 fixture verified that a detached child stayed in the anchored cgroup and
-could be retired by an exact-scope stop. Production launcher integration
-for this evidence, physical GPU resets and NPU overlap, and authenticated
-handover and productivity remain open.
+could be retired by an exact-scope stop. Live validation of the deployed path,
+physical GPU resets and NPU overlap, and authenticated handover and
+productivity remain open.
 [Managed gateway recovery](bench/GUFO_STALL_REPLAY.md#gateway-owned-replacement-after-native-scheduler-loss)
 · [Native holder and Linux scope evidence](bench/HOS_HERDR_CORE_CRASH.md)
+
+### Reviewed model-default and recovery rollout, 2026-12-12
+
+The workstation activated `b75d5a842a9ee97ddf8e4ae3dcda7ab20b60301e` from a clean checkout after the
+installer's offline suite. All 41 fixed package files matched the reviewed
+tree, including the 30 runtime scripts. Before/after configuration digests
+and the running gateway invocation matched. Both gateway routes returned
+status 200. Both accelerator backends were unloaded, all HOS leases were
+free, and `hos doctor` passed. The installed GPU profile is Q4/MTP at 128K
+with one slot. [Model decision](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/168)
+· [Cloud enrollment](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/169)
+· [Release inventory](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/170)
+
+The sealed rollback has 66 entries and manifest SHA-256
+`c902789e400e58ce243d14bf3f8a64321fa1b4479ecf5cd62dde648b32ee2aef`. The private receipt and rollback
+are under `~/.local/state/hos/release-verification/reviewed-rollout.70dhZe`.
+
+The exact-scope cancellation helper verified its pinned kernel outcome on a
+disposable systemd scope. It observed removal after terminating the sole
+owned process and verified the original inode and manager state. Herdr
+candidate lookup was substituted in that check. End-to-end recovery with a
+live managed worker and authenticated cloud continuation remain open.
+[Scoped recovery](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/171)

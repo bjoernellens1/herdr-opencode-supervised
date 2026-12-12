@@ -328,3 +328,33 @@ runs verified the GPU and NPU routes and cleanup. All three used scripted
 upstreams. Hardware-backed Agent Chat, authenticated cloud continuation and
 productivity, GPU device-loss recovery, and physical NPU coexistence remain
 open.
+
+### Managed profiling and native observer qualification, 2026-12-12
+
+The workstation activated `a49da4a` with Q4/MTP at 128K and one slot.
+All 31 installed runtime files and five configuration checksums matched the
+release verification. The sealed rollback snapshot saved 53 regular files and
+seven symlinks and recorded six prior absences. Restore it with
+`./scripts/hos-install rollback --backup <snapshot-directory>`. Both gateway status
+routes reported idle, both managed services unloaded, and `hos doctor`
+passed. [Managed profiler rollout](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/136) · [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48924275343)
+
+The installed ROCprofiler path recorded 52,545 GPU dispatches. Of those,
+45,468 fell wholly inside a successful 128-token Gufo request after accounting
+for the measured clock uncertainty. The runner removed the exact owned
+container, restored the effective systemd definition, and released both
+leases. The installed paired command refused three external NPU holders before
+draining any managed service. [GPU activity evidence](bench/GUFO_GPU_ACTIVITY.md)
+
+The private native observer fixtures linked Codex's shell-read observation
+and OpenCode's Read observation and summary to their exact native sessions
+and project. The upstream observer received no Authorization header.
+The Claude Code pause, foreground deferral and same-name isolation checks
+also passed. [Observer fixture rollout](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/137)
+
+The matched local model comparison accepted 10 of 12 tasks on each of
+Q4/MTP, Q8/MTP and Q8/DFlash2. Times per accepted task were 136.26 s,
+205.73 s and 234.51 s respectively. Authenticated cloud productivity and
+handover, physical GPU/NPU overlap, real GPU device-loss recovery, and
+hardware-backed Agent Chat still require qualification.
+[Measured productivity results](bench/Q8_TASKS.md)

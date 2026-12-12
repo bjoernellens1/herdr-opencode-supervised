@@ -254,3 +254,27 @@ The queue was empty before the test and after both turns. The managed backends
 unloaded, the original profile digest matched, and the leases released. This
 result qualifies the bounded one-slot high-occupancy workload. Two-slot
 vision and production selection still require their own gates.
+
+## Two-slot 256K working-context repeat
+
+On 2026-12-12, two independent runs used source `807fb3b`, installed
+OpenCode 2.5.1 and the managed Q8/MTP vision profile. Each of the two slots
+had a 262,144-token context and the verified BF16 projector. Both persistent
+and RAM checkpoints were off. The reasoning budget was 1,024 tokens with a
+2,048-token total generation cap. The profile required 98 GiB available
+including the 16 GiB safety floor.
+
+| Run | Counted and observed recall prompt tokens | Exact responses | Peak processing slots | Wall time | Minimum available RAM |
+| --- | --- | --- | --- | --- | --- |
+| First | 101,664 and 101,669 | 4/4 | 2 | 90.07 s | 48.61 GiB |
+| Repeat | 101,658 and 101,663 | 4/4 | 2 | 89.78 s | 49.26 GiB |
+
+Each run used two distinct native OpenCode sessions. Each session acknowledged
+two reference images, then recovered the visual receipt and latency and its
+own buried archive marker without attaching new images. Each turn reached
+Gufo once. The processing and queue counters returned to zero, the temporary
+service override was removed, and both HOS accelerator reservations were
+released.
+These runs qualify the repeated 256K two-slot workload at the measured
+prompt sizes. Near-limit two-slot 512K and production profile selection
+remain open.

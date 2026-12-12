@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS supervisor_actions(
     project TEXT NOT NULL, id TEXT NOT NULL, holder TEXT NOT NULL, generation INTEGER NOT NULL,
     kind TEXT NOT NULL, target TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
     state TEXT NOT NULL, reference TEXT, created REAL NOT NULL, updated REAL NOT NULL,
+    checkpoint_sequence INTEGER CHECK (checkpoint_sequence > 0),
     PRIMARY KEY(project, id), CHECK (state IN ('approved','reserved','uncertain','applied','absent')));
 CREATE UNIQUE INDEX IF NOT EXISTS supervisor_one_pending_action ON supervisor_actions(project)
     WHERE state IN ('reserved','uncertain');
@@ -194,6 +195,13 @@ def connect(project, *, readonly=False):
     db.execute("PRAGMA busy_timeout=30000")
     if not readonly:
         db.executescript(SCHEMA)
+        checkpoint_column = "SELECT 1 FROM pragma_table_info('supervisor_actions') WHERE name='checkpoint_sequence'"
+        if db.execute(checkpoint_column).fetchone() is None:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute(checkpoint_column).fetchone() is None:
+                    db.execute("ALTER TABLE supervisor_actions ADD COLUMN checkpoint_sequence INTEGER "
+                               "CHECK (checkpoint_sequence > 0)")
         try:
             path.chmod(0o600)
         except OSError:
@@ -1454,6 +1462,9 @@ def handover_scope(project):
 
 
 def store_handover(db, args, sequence, checkpoint, encoded):
+    pending = pending_action(db, args.project)
+    if pending is not None and pending["checkpoint_sequence"] is not None:
+        raise Conflict(f"checkpoint sequence is pinned by unresolved action {pending['id']!r}")
     db.execute(
         "INSERT INTO handovers(project, sequence, holder, generation, updated, checkpoint) VALUES (?,?,?,?,?,?) "
         "ON CONFLICT(project) DO UPDATE SET sequence=excluded.sequence, holder=excluded.holder, "
@@ -2517,6 +2528,13 @@ def action_row(db, project, action_id):
     return db.execute("SELECT * FROM supervisor_actions WHERE project=? AND id=?", (project, action_id)).fetchone()
 
 
+def action_receipt(row):
+    result = dict(row)
+    if result["checkpoint_sequence"] is None:
+        del result["checkpoint_sequence"]
+    return result
+
+
 def require_action_holder(db, args):
     if not IDENTITY.fullmatch(args.holder) or not 1 <= args.generation <= 2**63 - 1:
         raise Usage("action requires a valid holder and positive generation")
@@ -2527,6 +2545,8 @@ def require_action_holder(db, args):
 def action_authorization(args, reserve):
     """Record operator consent, or issue the sole delivery grant for a matching approval."""
     action_scope(args)
+    scope = checkpoint_scope_args(args) if reserve and args.expect_sequence is not None else None
+    sequence = scope[2] if scope is not None else None
     if not IDENTITY.fullmatch(args.target) or not re.fullmatch(r"[a-f0-9]{64}", args.payload_sha256):
         raise Usage("action requires a named target and lowercase SHA-256 payload digest")
     identity = {"holder": args.holder, "generation": args.generation, "kind": args.kind,
@@ -2534,7 +2554,10 @@ def action_authorization(args, reserve):
     granted = False
     with connect(args.project) as db:
         db.execute("BEGIN IMMEDIATE")
-        require_action_holder(db, args)
+        if scope is None:
+            require_action_holder(db, args)
+        else:
+            require_checkpoint_scope(db, args.project, scope)
         row = action_row(db, args.project, args.id)
         if row is not None and any(row[key] != value for key, value in identity.items()):
             raise Conflict("action ID is already bound to another owner generation, target or payload")
@@ -2543,10 +2566,12 @@ def action_authorization(args, reserve):
                 raise NotFound("action requires a matching approval")
             if row["state"] == "approved":
                 require_no_pending_action(db, args.project)
-                db.execute("UPDATE supervisor_actions SET state='reserved', updated=? WHERE project=? AND id=?",
-                           (time.time(), args.project, args.id))
+                db.execute("UPDATE supervisor_actions SET state='reserved', updated=?, checkpoint_sequence=? "
+                           "WHERE project=? AND id=?", (time.time(), sequence, args.project, args.id))
                 journal(db, args.project, "action_reserved", {"id": args.id, "generation": args.generation})
                 granted = True
+            elif sequence is not None and row["checkpoint_sequence"] != sequence:
+                raise Conflict("action receipt is not bound to the approved checkpoint sequence")
         elif row is None:
             now = time.time()
             db.execute("INSERT INTO supervisor_actions "
@@ -2554,7 +2579,7 @@ def action_authorization(args, reserve):
                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?)",
                        (args.project, args.id, *identity.values(), now, now))
             journal(db, args.project, "action_approved", {"id": args.id, "generation": args.generation})
-        result = dict(action_row(db, args.project, args.id))
+        result = action_receipt(action_row(db, args.project, args.id))
     # The caller may act only after receiving this grant from a committed transaction.
     print(json.dumps({"granted": granted, "action": result} if reserve else result))
     return EXIT_OK
@@ -2566,7 +2591,7 @@ def cmd_action_status(args):
         row = pending_action(db, args.project) if args.id is None else action_row(db, args.project, args.id)
         if row is None and args.id is not None:
             raise NotFound("no such action in this project")
-    print(json.dumps(dict(row) if row is not None else None))
+    print(json.dumps(action_receipt(row) if row is not None else None))
     return EXIT_OK
 
 
@@ -2590,7 +2615,7 @@ def cmd_action_resolve(args):
                        (state, args.reference, time.time(), args.project, args.id))
             journal(db, args.project, "action_" + state, {"id": args.id, "generation": args.generation})
             row = action_row(db, args.project, args.id)
-    print(json.dumps(dict(row)))
+    print(json.dumps(action_receipt(row)))
     return EXIT_OK
 
 
@@ -2803,6 +2828,8 @@ def main(argv=None):
             s.add_argument("--kind", required=True, choices=ACTION_KINDS)
             s.add_argument("--target", required=True)
             s.add_argument("--payload-sha256", required=True)
+            if command == "action-reserve":
+                s.add_argument("--expect-sequence", type=int, help="require the exact current handover checkpoint")
     s = sub.add_parser("action-status", help="inspect a named or the pending managed action")
     s.add_argument("id", nargs="?")
     args = p.parse_args(argv)

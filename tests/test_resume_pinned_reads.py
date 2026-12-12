@@ -40,10 +40,14 @@ class ResumePinnedReads(SupBase):
     def pins(self, generation=1, sequence=1):
         return ("--holder", self.holder, "--generation", str(generation), "--expect-sequence", str(sequence))
 
-    def save(self, previous):
+    def save(self, previous, *, expect=0):
         command = (sys.executable, str(SUP), "--project", self.project, "handover-save", *self.pins(sequence=previous))
         result = subprocess.run(command, input=json.dumps(self.checkpoint), text=True, capture_output=True,
-                                env=self.env, check=True, timeout=10)
+                                env=self.env, timeout=10)
+        self.assertEqual(result.returncode, expect, result.stderr)
+        if expect:
+            self.assertFalse(result.stdout)
+            return result.stderr
         self.assertEqual(json.loads(result.stdout)["sequence"], previous + 1)
 
     def report(self):
@@ -95,6 +99,68 @@ class ResumePinnedReads(SupBase):
         self.assertIsNone(self.call("handover-read")["owner"])
         self.assertEqual(self.call("inbox")[0]["body"], "original report")
         self.assertEqual(self.call("ack", report_id, *holder, *generation), {"id": report_id, "acked": True})
+
+    def test_action_reservation_checks_scope_before_grant_and_replay(self):
+        self.call("init", "--holder", self.holder)
+        action = "scoped-spawn"
+        owner_pin = ("--holder", self.holder, "--generation", "1")
+        approval = (action, "--kind", "spawn", "--target", "worker", "--payload-sha256", "a" * 64)
+        approved = self.call("action-approve", *approval, *owner_pin)
+        reserve = ("action-reserve", *approval, *owner_pin)
+        sequence_one = (*reserve, "--expect-sequence", "1")
+        for invalid in ("0", "-1", str(2**63)):
+            with self.subTest(sequence=invalid):
+                self.assertIn("positive", self.call(*reserve, "--expect-sequence", invalid, expect=2))
+        self.assertIn("checkpoint sequence", self.call(*sequence_one, expect=4))
+        self.assertEqual(self.call("action-status", action), approved)
+
+        self.save(0)
+        self.assertIn("FENCED", self.call("action-reserve", *approval, *self.pins(generation=2), expect=3))
+        granted = self.call(*sequence_one)
+        held = granted["action"]
+        self.assertTrue(granted["granted"])
+        self.assertEqual(held["state"], "reserved")
+        self.assertEqual(held["checkpoint_sequence"], 1)
+        self.assertEqual(self.call(*sequence_one), {"granted": False, "action": held})
+        self.assertEqual(self.call("handover-read", *self.pins())["handover"]["sequence"], 1)
+
+        self.assertIn("pinned by unresolved action", self.save(1, expect=4))
+        self.assertEqual(self.call("action-status", action), held)
+        uncertain = self.call("action-resolve", action, *owner_pin, "--outcome", "unknown")
+        self.assertEqual((uncertain["state"], uncertain["checkpoint_sequence"]), ("uncertain", 1))
+        self.assertIn("pinned by unresolved action", self.save(1, expect=4))
+        self.assertEqual(self.call(*sequence_one), {"granted": False, "action": uncertain})
+
+        absent = self.call("action-resolve", action, *owner_pin, "--outcome", "absent")
+        self.assertEqual((absent["state"], absent["checkpoint_sequence"]), ("absent", 1))
+        self.save(1)
+        self.assertIn("checkpoint sequence", self.call("handover-read", *self.pins(), expect=4))
+        self.assertIn("checkpoint sequence", self.call(*sequence_one, expect=4))
+        self.assertIn("not bound", self.call(*reserve, "--expect-sequence", "2", expect=4))
+        self.assertEqual(self.call(*reserve), {"granted": False, "action": absent})
+        self.assertEqual(self.call("handover-read", *self.pins(sequence=2))["handover"]["sequence"], 2)
+
+        applied = "applied-spawn"
+        self.call("action-approve", applied, *approval[1:], *owner_pin)
+        self.assertTrue(self.call("action-reserve", applied, *approval[1:], *self.pins(sequence=2))["granted"])
+        receipt = self.call("action-resolve", applied, *owner_pin, "--outcome", "applied", "--reference", "worker-result")
+        self.assertEqual((receipt["state"], receipt["checkpoint_sequence"]), ("applied", 2))
+        self.save(2)
+
+    def test_action_checkpoint_migration_preserves_unbound_receipts(self):
+        self.initialize()
+        action = ("legacy-spawn", "--kind", "spawn", "--target", "worker", "--payload-sha256", "a" * 64)
+        owner_pin = self.pins()[:-2]
+        self.call("action-approve", *action, *owner_pin)
+        grant = self.call("action-reserve", *action, *owner_pin)
+        self.assertTrue(grant["granted"])
+        self.assertNotIn("checkpoint_sequence", grant["action"])
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db:
+            db.execute("ALTER TABLE supervisor_actions DROP COLUMN checkpoint_sequence")
+        self.save(1)  # Migration leaves the pre-existing reserved action unbound.
+        self.assertEqual(self.call("action-status", action[0]), grant["action"])
+        self.assertIn("not bound", self.call("action-reserve", *action, *self.pins(sequence=2), expect=4))
+        self.assertEqual(self.call("action-reserve", *action, *owner_pin), {"granted": False, "action": grant["action"]})
 
     def test_pinned_payload_shares_the_snapshot_with_owner_and_checkpoint_check(self):
         controller = runpy.run_path(str(SUP))

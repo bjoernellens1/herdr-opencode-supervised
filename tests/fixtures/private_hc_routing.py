@@ -165,9 +165,15 @@ def probe(args):
         # with the other scratch environment and leave its transport bytes alone.
         via = root / "peer-via.py"
         partition = args.partition or args.partial_edits
-        if partition or args.peer_restart or args.stop_reconnect:
+        ssh_transport = None
+        if args.private_linux_ssh:
+            from private_hc_linux_ssh import PrivateLinuxSSH
+            ssh_transport = PrivateLinuxSSH(root / "ssh")
+            stack.callback(ssh_transport.stop)
+            ssh_transport.start("original")
+        if partition or args.peer_restart or args.stop_reconnect or ssh_transport is not None:
             from private_hc_delegation import install_partition_peer
-            install_partition_peer(via, destination_env)
+            install_partition_peer(via, destination_env, ssh=ssh_transport.command if ssh_transport is not None else None)
         else:
             via.write_text("import os, sys\n" + f"os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {destination_env!r})\n")
         via_command = shlex.join([sys.executable, str(via)])
@@ -202,14 +208,15 @@ def probe(args):
         fail_unless(denied.returncode != 0 and "may only reach the terminals here that started its own" in denied.stderr,
                     "the destination could reach the source without a native parent grant")
 
-        if args.delegation or partition or args.peer_restart or args.stop_reconnect or args.source_restart or args.spawn_receipt_loss:
+        if (args.delegation or partition or args.peer_restart or args.stop_reconnect or args.source_restart
+                or args.spawn_receipt_loss or ssh_transport is not None):
             from private_hc_delegation import delegation
             return delegation(root, source_env, destination_env, source_core, destination_core, left, right,
                               run, native, collision, screen, await_screen, partition=partition,
                               peer_restart=args.peer_restart, stop_reconnect=args.stop_reconnect,
                               installed_runtime=args.installed_hos, partial_edits=args.partial_edits,
                               source_restart=args.source_restart, spawn_receipt_loss=args.spawn_receipt_loss,
-                              operator_reconcile=args.operator_reconcile)
+                              operator_reconcile=args.operator_reconcile, ssh_transport=ssh_transport)
 
         native(source_env, "send", left, "HOS-START-CHILD")
         launched = await_screen(source_env, left, "CHILD ADDRESS ")
@@ -257,6 +264,8 @@ def main():
     fault.add_argument("--source-restart", action="store_true", help="reconcile a pending Stop after replacing the source core")
     fault.add_argument("--stop-reconnect", action="store_true", help="reconcile a scoped native Stop across private pipe loss")
     fault.add_argument("--spawn-receipt-loss", action="store_true", help="recover a committed native spawn without its reply")
+    fault.add_argument("--private-linux-ssh", action="store_true",
+                       help="verify pinned native delegation across private Linux SSH host-key replacement")
     parser.add_argument("--operator-reconcile", action="store_true", help="use the HOS operator command for spawn recovery")
     parser.add_argument("--installed-hos", type=Path, help="directory containing the installed HOS scripts to verify")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
@@ -274,6 +283,8 @@ def main():
         argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                 "--clearenv", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
                 "--tmpfs", "/run"]
+        if args.private_linux_ssh:
+            argv += ["--dir", "/run/sshd"]
         if args.installed_hos is not None:
             argv += ["--dir", str(PRIVATE_RUNTIME)]
             for name in INSTALLED_RUNTIME:
@@ -300,6 +311,8 @@ def main():
             argv.append("--stop-reconnect")
         if args.spawn_receipt_loss:
             argv.append("--spawn-receipt-loss")
+        if args.private_linux_ssh:
+            argv.append("--private-linux-ssh")
         if args.operator_reconcile:
             argv.append("--operator-reconcile")
         if args.installed_hos is not None:

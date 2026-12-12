@@ -693,7 +693,7 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
 def delegation(root, source_env, destination_env, source_core, destination_core, parent, destination_peer,
                run, native, collision, screen, await_screen, *, partition=False, peer_restart=False,
                stop_reconnect=False, installed_runtime=None, partial_edits=False, source_restart=False,
-               spawn_receipt_loss=False, operator_reconcile=False):
+               spawn_receipt_loss=False, operator_reconcile=False, ssh_transport=None):
     fail_unless(not partial_edits or partition and installed_runtime is None,
                 "partial edits require the isolated source partition fixture")
     scripts = SCRIPTS
@@ -971,6 +971,11 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                                                     pending_approval, sent["turn"])
     elif stop_reconnect:
         fault_evidence = stop_across_reconnect(root, authority_env, destination_env, native, controller, pin, applied, remote)
+    elif ssh_transport is not None:
+        fault_evidence = ssh_transport.verify_key_replacement(
+            root, source_env, native, qualified, destination_core, remote)
+        fail_unless(git(destination_env, checkout, "rev-parse", "--verify", "HEAD") == approved,
+                    "the approved checkout changed during strict SSH route restoration")
     elif partial_edits:
         verify_partial_checkout(spec, destination_env)
         fault_evidence = {"approved_partial_file": TASK_PATH, "approved_partial_sha256": expected["partial_sha256"],
@@ -1031,5 +1036,6 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
             "approved_revision": approved, "destination_effects": 1,
             "source_parent_replies": 1, "durable_source_report_id": report["id"], "report_ack_generation": int(pin[3]),
             "collision_isolated": True, "reverse_access_to_same_address_peer_denied": True,
-            "transport": "private local byte pipe", "worker": "scripted CPU", "verified": True,
+            "transport": "private loopback OpenSSH" if ssh_transport is not None else "private local byte pipe",
+            "worker": "scripted CPU", "verified": True,
             **fault_evidence, **partition_evidence, **installed_evidence}

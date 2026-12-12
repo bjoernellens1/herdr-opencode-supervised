@@ -40,10 +40,10 @@ REPLY, REFUSED = "Native Codex continuation completed.", "The private HOS tools 
 TOOLS = (("hos_handover", {"verify": True}), ("hos_inbox", {"unacked": True}), ("hos_ack", {"id": REPORT}))
 
 
-def system_hooks():
+def system_hooks(directory="/hos/scripts"):
     start = []
     for matcher, flag in (("startup", "--codex-manifest-env"), ("resume", "--codex-resume-manifest-env")):
-        command = shlex.join(("/usr/bin/python3", "-I", "-B", "/hos/scripts/hos-cloud-session-hook", flag))
+        command = shlex.join(("/usr/bin/python3", "-I", "-B", f"{directory}/hos-cloud-session-hook", flag))
         start.append({"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": 3}]})
     return {"hooks": {"SessionStart": start}}
 
@@ -427,7 +427,7 @@ class Trial:
             raise RuntimeError("Codex operator post-exit observations require review")
         return nonce
 
-    def probe(self, server):
+    def prepare_handback(self, server):
         server.phase, server.checkpoint = "seed", self.checkpoint
         server.posts, server.operator_scope, server.operator_observed = 0, None, None
         server.allow_title, server.title_requests = self.interactive, 0
@@ -465,6 +465,10 @@ stream_max_retries = 0
                 "the startup hook did not durably bind exactly one original native thread")
         approved = self.handback(original[0], server)
         require(approved["enrollment"] == enrolled["id"] and approved["session"] == original[0], "incorrect original enrollment selected")
+        return original, other, approved
+
+    def probe(self, server):
+        original, other, approved = self.prepare_handback(server)
         wrong_nonce = self.resume(server, other, approved, fenced=True)
         right_nonce = self.run_operator(server, original, approved) if self.operator else self.resume(server, original, approved)
         report, = self.controller("inbox")
@@ -491,12 +495,20 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--operator", action="store_true", help="exercise the headless operator resume launcher")
     modes.add_argument("--operator-interactive", action="store_true", help="exercise the operator launcher through a native PTY")
+    modes.add_argument("--operator-pi", action="store_true", help="verify one approved Pi dispatch through native Codex")
+    parser.add_argument("--hc", type=Path, help="absolute native Herdr CLI path for --operator-pi")
+    parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi package prefix for --operator-pi")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and Path.home() == ROOT / "fixture-home" and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
                 "fixture requires private loopback, disposable profile, and no accelerator nodes")
+        if args.operator_pi:
+            from private_codex_resume_pi import run
+
+            print(json.dumps(run(), indent=2))
+            return 0
         with provider(ResumeResponses) as server:
             print(json.dumps(Trial(operator=args.operator, interactive=args.operator_interactive).probe(server), indent=2))
         return 0
@@ -506,7 +518,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hos-native-codex-resume-") as temp:
         passwd, hooks = Path(temp, "passwd"), Path(temp, "hooks.json")
         passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}::/scratch/fixture-home:/bin/sh\n")
-        hooks.write_text(json.dumps(system_hooks()))
+        hooks.write_text(json.dumps(system_hooks("/candidate/lib" if args.operator_pi else "/hos/scripts")))
         argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                 "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", str(ROOT),
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
@@ -519,6 +531,14 @@ def main():
             argv.append("--operator")
         if args.operator_interactive:
             argv.append("--operator-interactive")
+        if args.operator_pi:
+            if not all(path is not None and path.is_absolute() for path in (args.hc, args.pi_prefix)):
+                parser.error("--operator-pi requires absolute --hc and --pi-prefix paths")
+            from private_codex_resume_pi import mounts
+
+            split = argv.index("--")
+            argv[split:split] = mounts(SCRIPTS, args.hc, args.pi_prefix)
+            argv.append("--operator-pi")
         return subprocess.run(argv, timeout=100).returncode
 
 

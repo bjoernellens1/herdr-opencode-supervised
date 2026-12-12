@@ -1,5 +1,6 @@
 """Per-call attestation of the explicitly resumed Claude MCP connection."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -132,3 +133,73 @@ class CloudResumeTools(unittest.TestCase):
             self.assertEqual(self.mcp.active_tools(), {})
         with self.assertRaises(KeyError):
             self.call("hos_spawn", {})
+
+    def pi_scope(self):
+        worktree, package = self.root / "worker", self.root / "pi"
+        worktree.mkdir()
+        package.mkdir()
+        info = worktree.stat()
+        delegation = {"nonce": self.nonce, "action_id": "pi-assignment", "worktree": str(worktree),
+                      "package": str(package), "expected_head": self.revision,
+                      "worktree_identity": [info.st_dev, info.st_ino]}
+        sidecar = self.root / "pi-delegation.json"
+        self.write(sidecar, delegation)
+        self.pi_env = {"HOS_MCP_CLOUD_RESUME_PI": "1",
+                       "HOS_MCP_CLOUD_RESUME_PI_SHA256": hashlib.sha256(sidecar.read_bytes()).hexdigest()}
+        args = {"action_id": delegation["action_id"], "role": "explorer", "name": "resumed-pi",
+                "task": "Review the private fixture.", "expected_head": self.revision, "harness": "pi"}
+        return delegation, args
+
+    def test_resume_pi_tool_uses_exact_launch_scope_and_native_attestation(self):
+        delegation, args = self.pi_scope()
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(self.handover))
+        with patch.dict(os.environ, self.pi_env), \
+                patch.object(self.mcp, "supervisor", return_value=result) as supervisor, \
+                patch.object(self.mcp, "hc") as hc:
+            tools = {item["name"]: item for item in self.mcp.handle({"id": 1, "method": "tools/list"})["tools"]}
+            self.assertEqual(set(tools), {"hos_handover", "hos_inbox", "hos_ack", "hos_spawn"})
+            self.assertEqual(tools["hos_spawn"]["inputSchema"]["properties"]["harness"]["enum"], ["pi"])
+            self.assertTrue(self.call("hos_spawn", args)["isError"])
+            supervisor.assert_not_called()
+            self.write(self.receipt_path, self.receipt)
+            for overrides in ({"action_id": "other"}, {"harness": "opencode"}, {"native_report": True},
+                              {"expected_head": "c" * 40}):
+                reply = self.call("hos_spawn", {**args, **overrides})
+                self.assertTrue(reply["isError"], reply)
+                self.assertIn("does not match the approved launch", reply["content"][0]["text"])
+            self.write(self.root / "pi-delegation.json", {**delegation, "nonce": "0" * 32})
+            self.assertTrue(self.call("hos_spawn", args)["isError"])
+            hc.assert_not_called()
+            self.assertTrue(all(call.args[2] == "handover-context" for call in supervisor.call_args_list))
+
+    def test_resume_pi_scope_change_after_sequence_bound_reserve_resolves_absent(self):
+        delegation, args = self.pi_scope()
+        self.write(self.receipt_path, self.receipt)
+        core = "b" * 32
+        outcome = []
+
+        def action(project, command, action_id, *parameters):
+            self.assertEqual((project, action_id), ("fixture", args["action_id"]))
+            if command == "action-resolve":
+                outcome.append(parameters[-1])
+                return {"state": "absent"}
+            self.assertEqual(command, "action-reserve")
+            self.assertEqual(parameters[parameters.index("--expect-sequence") + 1], "4")
+            self.write(self.root / "pi-delegation.json", {**delegation, "action_id": "other"})
+            return {"granted": True, "action": {
+                "id": action_id, "project": project, "holder": self.receipt["holder"], "generation": 3,
+                "kind": "spawn", "state": "reserved", "target": parameters[parameters.index("--target") + 1],
+                "payload_sha256": parameters[-1], "checkpoint_sequence": 4,
+            }}
+
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(self.handover))
+        with patch.dict(os.environ, self.pi_env), \
+                patch.object(self.mcp, "supervisor", return_value=result), \
+                patch.object(self.mcp, "scoped_worktree", return_value=(delegation["worktree"], "/git/common")) as tree, \
+                patch.object(self.mcp, "native_core", return_value=core), \
+                patch.object(self.mcp, "project_action", side_effect=action), patch.object(self.mcp, "hc") as hc:
+            reply = self.call("hos_spawn", args)
+            self.assertTrue(reply["isError"], reply)
+            self.assertEqual(outcome, ["absent"])
+            tree.assert_called_with(Path(self.checkout), self.revision, configured=delegation["worktree"])
+            hc.assert_not_called()

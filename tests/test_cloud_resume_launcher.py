@@ -1,5 +1,8 @@
 """Bound the approved native resume launch and exercise its session lease."""
 
+from contextlib import redirect_stderr
+import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
@@ -68,6 +71,59 @@ class ResumeLauncherTests(unittest.TestCase):
         del checkpoint["branch"]
         self.assertEqual(check(), approved)
 
+    def test_pi_flags_are_jointly_required_before_any_launch_work(self):
+        main = LAUNCH["main"]
+        common = ("--project", "fixture", "--holder", "codex:private", "--generation", "3",
+                  "--attempt", "a" * 32, "--expect-sequence", "4", "--approve", "--artifact-root", str(self.state))
+        switches = (("--pi-action", "chosen"), ("--pi-worktree", str(self.state)), ("--pi-package", str(self.state)))
+        for omitted in range(len(switches)):
+            partial = tuple(value for i, pair in enumerate(switches) if i != omitted for value in pair)
+            with self.subTest(omitted=omitted), redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as result:
+                    main([*common, *partial])
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn("must be supplied together", stderr.getvalue())
+
+    def test_pi_checkout_pin_is_the_exact_current_registered_linked_checkout(self):
+        def git(root, *args):
+            return subprocess.check_output(
+                ["git", "-C", str(root), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                text=True, stderr=subprocess.PIPE, timeout=5).strip()
+
+        checkout, worker, package, foreign, fake = (self.state / name for name in
+                                                    ("approved", "worker", "pi-package", "foreign", "unregistered"))
+        for path in (checkout, package, foreign, fake):
+            path.mkdir()
+        for path in (checkout, foreign):
+            git(path, "init", "--quiet")
+            git(path, "commit", "--allow-empty", "--message=fixture", "--quiet")
+        git(checkout, "worktree", "add", "--detach", "--quiet", str(worker))
+        git(worker, "commit", "--allow-empty", "--message=different-worker-head", "--quiet")
+        head = git(worker, "rev-parse", "HEAD")
+        (fake / ".git").write_bytes((worker / ".git").read_bytes())
+        approved = dict(self.approved, worktree=str(checkout), revision=git(checkout, "rev-parse", "HEAD"))
+        self.assertNotEqual(head, approved["revision"])
+        pin = LAUNCH["pin_pi_delegation"]
+        identity = worker.stat()
+        self.assertEqual(pin(approved, "chosen:pi-1", worker, package),
+                         {"action_id": "chosen:pi-1", "worktree": str(worker), "package": str(package),
+                          "expected_head": head, "worktree_identity": [identity.st_dev, identity.st_ino]})
+
+        worker_link, package_link = self.state / "worker-link", self.state / "package-link"
+        worker_link.symlink_to(worker)
+        package_link.symlink_to(package)
+        nested = worker / "package"
+        nested.mkdir()
+        foreign_worker = self.state / "foreign-worker"
+        git(foreign, "worktree", "add", "--detach", "--quiet", str(foreign_worker))
+        for bad_action, bad_worker, bad_package in (
+                ("bad action", worker, package), ("chosen", checkout, package), ("chosen", fake, package),
+                ("chosen", worker_link, package), ("chosen", foreign_worker, package),
+                ("chosen", worker, package_link), ("chosen", worker, nested), ("chosen", worker, self.state)):
+            with self.subTest(action=bad_action, worktree=bad_worker, package=bad_package):
+                with self.assertRaises(ValueError):
+                    pin(approved, bad_action, bad_worker, bad_package)
+
     def test_only_one_launcher_holds_the_same_native_session(self):
         guard = LAUNCH["session_guard"]
         session = self.approved["session"]
@@ -81,9 +137,12 @@ class ResumeLauncherTests(unittest.TestCase):
 
     def test_launch_passes_exact_scope_and_inherits_the_session_lock(self):
         with LAUNCH["session_guard"](self.state, self.approved["session"]) as guard_fd:
-            for record_receipt in (True, False):
-                with self.subTest(record_receipt=record_receipt):
-                    self.check_launch(guard_fd, record_receipt)
+            pi = {"action_id": "chosen:pi-1", "worktree": "/private/linked", "package": "/private/pi",
+                  "expected_head": "b" * 40, "worktree_identity": [10, 20]}
+            for scope in (None, pi):
+                for record_receipt in (True, False):
+                    with self.subTest(pi=bool(scope), record_receipt=record_receipt):
+                        self.check_launch(guard_fd, record_receipt, scope)
 
     def test_codex_uses_exact_session_and_preserves_native_approval_and_hook_configuration(self):
         build = LAUNCH["codex_command"]
@@ -105,6 +164,54 @@ class ResumeLauncherTests(unittest.TestCase):
                     self.assertEqual(command[4:], [*config, "--", self.approved["session"], prompt])
                 self.assertEqual(selected_env, dict(env, **scope, HOS_CODEX_RESUME_MANIFEST=str(manifest)))
                 self.assertEqual((expected, hook), ("expected", "sealed"))
+
+    def test_codex_pi_pins_are_mcp_only_and_resolved_tools_and_env_must_match(self):
+        build, scope = LAUNCH["codex_command"], LAUNCH["codex_scope"]
+        expected_names = ["hos_handover", "hos_inbox", "hos_ack", "hos_spawn"]
+        digest_key = "HOS_MCP_CLOUD_RESUME_PI_SHA256"
+        pins = {"HOS_MCP_CLOUD_RESUME_PI": "1", digest_key: "b" * 64}
+        manifest = self.state / "manifest.json"
+        mcp_env = {"HOS_MCP_CLOUD_RESUME_NONCE": "a" * 32, **pins}
+        observed = {}
+
+        def expected_scope(executable, checkout, env, mcp):
+            observed.update(mcp)
+            self.assertEqual(mcp["enabled_tools"], expected_names)
+            self.assertEqual(mcp["env"], pins)
+            self.assertEqual(mcp["env_vars"], ["HOS_MCP_CLOUD_RESUME_NONCE"])
+            self.assertFalse(pins.keys() & env.keys())
+            return []
+
+        hooks = {"codex_expected_hook": lambda *args: "expected",
+                 "codex_hook_scope": lambda *args: "sealed", "codex_scope": expected_scope}
+        with patch.dict(build.__globals__, hooks):
+            build(SimpleNamespace(model=None, prompt=None), Path("/codex"), self.approved,
+                  self.state, self.env, mcp_env, manifest)
+        transport = {"type": "stdio", **{key: observed[key] for key in ("command", "args", "cwd", "env_vars")}}
+        live = {"enabled": True, "enabled_tools": expected_names, "transport": dict(transport, env=pins)}
+
+        def inspect(resolved, config):
+            stdout = [SimpleNamespace(returncode=0, stdout=json.dumps(value).encode())
+                      for value in ([{"name": "hos", "enabled": True}], resolved)]
+            with patch.object(scope.__globals__["subprocess"], "run", side_effect=stdout):
+                return scope(Path("/codex"), self.state, self.env, config)
+
+        config = inspect(live, observed)
+        self.assertIn('mcp_servers.hos.env.HOS_MCP_CLOUD_RESUME_PI="1"', config)
+        self.assertIn(f"mcp_servers.hos.env.{digest_key}={json.dumps(pins[digest_key])}", config)
+        for invalid in (dict(live, enabled_tools=expected_names[:-1]),
+                        dict(live, transport=dict(transport, env={})),
+                        dict(live, transport=dict(transport, env=dict(pins, **{digest_key: "c" * 64}))),
+                        dict(live, transport=dict(transport, env=dict(pins, HOS_HC="/unexpected")))):
+            with self.assertRaisesRegex(ValueError, "exact scoped"):
+                inspect(invalid, observed)
+
+        default = dict(observed, enabled_tools=expected_names[:-1])
+        del default["env"]
+        default_live = dict(live, enabled_tools=expected_names[:-1], transport=transport)
+        self.assertFalse(any("mcp_servers.hos.env." in arg for arg in inspect(default_live, default)))
+        with self.assertRaisesRegex(ValueError, "exact scoped"):
+            inspect(dict(default_live, transport=dict(transport, env=pins)), default)
 
     def test_codex_hook_has_to_stay_trusted_and_come_from_an_on_disk_source(self):
         scope = LAUNCH["codex_hook_scope"]
@@ -138,7 +245,7 @@ class ResumeLauncherTests(unittest.TestCase):
             build(SimpleNamespace(model=None, prompt=None), Path("/codex"), self.approved, self.state,
                   self.env, {}, self.state / "manifest.json")
 
-    def check_launch(self, guard_fd, record_receipt):
+    def check_launch(self, guard_fd, record_receipt, pi):
         launch = LAUNCH["launch"]
         captured = {}
         args = SimpleNamespace(model="fixture-model", prompt="fixture prompt")
@@ -149,6 +256,10 @@ class ResumeLauncherTests(unittest.TestCase):
             self.assertEqual(pass_fds, (guard_fd,))
             self.assertEqual(command[command.index("--resume") + 1], self.approved["session"])
             self.assertEqual(command[command.index("--tools") + 1], "")
+            allowed = ["mcp__hos__hos_handover", "mcp__hos__hos_inbox", "mcp__hos__hos_ack"]
+            if pi is not None:
+                allowed.append("mcp__hos__hos_spawn")
+            self.assertEqual(command[command.index("--allowedTools") + 1].split(","), allowed)
             self.assertIn("--strict-mcp-config", command)
             self.assertEqual(command[-2:], ["--", args.prompt])
             mcp_path = command[command.index("--mcp-config") + 1]
@@ -159,8 +270,22 @@ class ResumeLauncherTests(unittest.TestCase):
             manifest = Path(pins["HOS_MCP_CLOUD_RESUME_MANIFEST"])
             launch_data = json.loads(manifest.read_bytes())
             self.assertEqual(launch_data["nonce"], pins["HOS_MCP_CLOUD_RESUME_NONCE"])
+            expected = dict(self.approved, nonce=launch_data["nonce"], state_dir=str(self.state))
+            del expected["original_generation"]
+            self.assertEqual(launch_data, expected)
             self.assertEqual((stat.S_IMODE(manifest.stat().st_mode), stat.S_IMODE(mcp_path.parent.stat().st_mode)),
                              (0o600, 0o700))
+            sidecar = manifest.with_name("pi-delegation.json")
+            if pi is None:
+                self.assertNotIn("HOS_MCP_CLOUD_RESUME_PI", pins)
+                self.assertNotIn("HOS_MCP_CLOUD_RESUME_PI_SHA256", pins)
+                self.assertFalse(sidecar.exists())
+            else:
+                self.assertEqual(pins["HOS_MCP_CLOUD_RESUME_PI"], "1")
+                self.assertEqual(stat.S_IMODE(sidecar.stat().st_mode), 0o600)
+                raw = sidecar.read_bytes()
+                self.assertEqual(json.loads(raw), dict(pi, nonce=launch_data["nonce"]))
+                self.assertEqual(pins["HOS_MCP_CLOUD_RESUME_PI_SHA256"], hashlib.sha256(raw).hexdigest())
             if record_receipt:
                 LAUNCH["private_json"](manifest.with_name("resume-attestation.json"),
                                        dict(self.approved, nonce=launch_data["nonce"]))
@@ -168,9 +293,11 @@ class ResumeLauncherTests(unittest.TestCase):
 
         with patch.dict(launch.__globals__, helper_json=lambda *_args, **_kwargs: {"hooks": {}}), \
                 patch.object(launch.__globals__["subprocess"], "run", side_effect=native):
+            # Neither ambient key can opt in or replace the digest of the bytes the launcher wrote.
+            env = dict(self.env, HOS_MCP_CLOUD_RESUME_PI="1", HOS_MCP_CLOUD_RESUME_PI_SHA256="f" * 64)
             if record_receipt:
-                self.assertEqual(launch(args, self.approved, Path("/claude"), self.env, guard_fd), 0)
+                self.assertEqual(launch(args, self.approved, Path("/claude"), env, guard_fd, pi=pi), 0)
             else:
                 with self.assertRaisesRegex(RuntimeError, "without a launch attestation"):
-                    launch(args, self.approved, Path("/claude"), self.env, guard_fd)
+                    launch(args, self.approved, Path("/claude"), env, guard_fd, pi=pi)
         self.assertFalse(captured["directory"].exists())

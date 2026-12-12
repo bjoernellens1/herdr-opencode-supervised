@@ -12,7 +12,8 @@ consequential tool refuses with a FENCED message until hos_claim succeeds). If H
 unset the server is UNMANAGED: nothing is fenced and no supervisor call is made.
 Explicit managed projects use approved, worktree-scoped spawn reservations. The legacy implicit/default
 project retains its check-only interface. Explicit cloud resume mode verifies a private launch attestation
-before each checkpoint, inbox, or acknowledgment call."""
+before each checkpoint, inbox, acknowledgment, or separately enabled Pi spawn call."""
+import contextlib
 import hashlib
 import json
 import os
@@ -33,6 +34,8 @@ SCOPED_NPU_OPENCODE = "HOS_MCP_NATIVE_NPU_OPENCODE"
 LOCAL_GPU_NPU_OPENCODE = "HOS_MCP_LOCAL_GPU_NATIVE_NPU_OPENCODE"
 RESUME_MANIFEST_ENV = "HOS_MCP_CLOUD_RESUME_MANIFEST"
 RESUME_NONCE_ENV = "HOS_MCP_CLOUD_RESUME_NONCE"
+RESUME_PI_ENV = "HOS_MCP_CLOUD_RESUME_PI"
+RESUME_PI_DIGEST_ENV = "HOS_MCP_CLOUD_RESUME_PI_SHA256"
 RESUME_TOOLS = ("hos_handover", "hos_inbox", "hos_ack")
 RESUME_READS = {"hos_handover", "hos_inbox"}
 READ_ONLY_ANNOTATIONS = {"readOnlyHint": True, "idempotentHint": True, "destructiveHint": False, "openWorldHint": False}
@@ -179,8 +182,8 @@ def git_head_branch(root):
     return result.stdout.strip()
 
 
-def scoped_worktree(project_root, expected_head):
-    configured = Path(os.environ.get("HOS_MCP_DELEGATION_WORKTREE", ""))
+def scoped_worktree(project_root, expected_head, *, configured=None):
+    configured = Path(os.environ.get("HOS_MCP_DELEGATION_WORKTREE", "") if configured is None else configured)
     if not configured.is_absolute() or not project_root.is_absolute():
         raise ValueError("scope requires an absolute project checkout and a configured worker worktree")
     worktree = configured.resolve(strict=True)
@@ -293,12 +296,17 @@ def t_local_rebind(args):
     return json.dumps(result)
 
 
-def t_scoped_spawn(a):
+def t_scoped_spawn(a, *, resumed=None):
     """Submit one approved native spawn and bind its address to the action ledger."""
-    require_current()
-    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
-    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
-    if not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder) or GEN is None:
+    if resumed is None:
+        require_current()
+        project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+        holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+        generation = GEN
+    else:
+        receipt, delegation = resumed
+        project, holder, generation = (receipt[key] for key in ("project", "holder", "generation"))
+    if not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder) or generation is None:
         raise RuntimeError("FENCED: managed spawn requires an explicit project and holder generation")
     required = {"action_id", "role", "name", "task", "expected_head"}
     optional = {"harness", "writable_files", "resume_action_id", "session_id", "native_report"}
@@ -312,9 +320,19 @@ def t_scoped_spawn(a):
             not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", expected)):
         raise ValueError("invalid managed spawn arguments")
     expected = expected.lower()
-    project_root, parent, activation = scoped_parent(project, holder, GEN)
-    pi = scoped_pi_inputs(a, activation)
-    checkout = scoped_worktree(project_root, expected)
+    if resumed is None:
+        project_root, parent, activation = scoped_parent(project, holder, generation)
+        pi = scoped_pi_inputs(a, activation)
+        checkout = scoped_worktree(project_root, expected)
+        checkpoint_pin = ()
+    else:
+        project_root, parent, activation = Path(receipt["worktree"]), None, None
+        if (a.get("harness") != "pi" or "native_report" in a or action_id != delegation["action_id"]
+                or expected != delegation["expected_head"]):
+            raise RuntimeError("FENCED: resumed Pi request does not match the approved launch")
+        checkout = resumed_pi_checkout(project_root, delegation)
+        pi = scoped_pi_inputs(a, None, package=delegation["package"])
+        checkpoint_pin = ("--expect-sequence", str(receipt["checkpoint_sequence"]))
     cwd, common_dir = checkout
     core = native_core()
     worktree_identity = hashlib.sha256(os.fsencode(cwd)).hexdigest()
@@ -343,7 +361,7 @@ def t_scoped_spawn(a):
             if activation.get("profile") != "q8":
                 raise RuntimeError("managed GPU dispatch requires the active qualified Q8 lane")
             payload["mode"] = "shared-gpu-q8"
-        request = dict(payload, project=project, holder=holder, generation=GEN, core=core,
+        request = dict(payload, project=project, holder=holder, generation=generation, core=core,
                        action_id=action_id, parent=parent or "", activation_id=activation["id"] if activation else "")
         encoded = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
         if len(encoded.encode()) > 120000:
@@ -359,12 +377,14 @@ def t_scoped_spawn(a):
         argv = ["/usr/bin/env", *inherited, sys.executable, str(Path(__file__).resolve().with_name("hos")),
                 "_managed-worker", "--request=" + encoded]
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    pin = ("--holder", holder, "--generation", str(GEN))
-    reservation = project_action(project, "action-reserve", action_id, *pin,
+    pin = ("--holder", holder, "--generation", str(generation))
+    reservation = project_action(project, "action-reserve", action_id, *pin, *checkpoint_pin,
                                  "--kind", "spawn", "--target", target, "--payload-sha256", digest)
     row = reservation.get("action")
-    identity = {"id": action_id, "project": project, "holder": holder, "generation": GEN, "kind": "spawn",
+    identity = {"id": action_id, "project": project, "holder": holder, "generation": generation, "kind": "spawn",
                 "target": target, "payload_sha256": digest}
+    if resumed is not None:
+        identity["checkpoint_sequence"] = receipt["checkpoint_sequence"]
     if not isinstance(row, dict) or any(row.get(k) != v for k, v in identity.items()):
         raise RuntimeError("invalid managed spawn reservation; inspect action-status")
     if reservation.get("granted") is not True:
@@ -373,9 +393,16 @@ def t_scoped_spawn(a):
         raise RuntimeError("invalid managed spawn grant; inspect action-status")
 
     try:
-        if (native_core() != core or scoped_parent(project, holder, GEN) != (project_root, parent, activation) or
-                scoped_worktree(project_root, expected) != checkout or
-                (local_report_parent is not None and local_npu_parent_pin(activation, parent) != local_report_parent)):
+        if resumed is None:
+            scope_changed = (scoped_parent(project, holder, generation) != (project_root, parent, activation)
+                             or scoped_worktree(project_root, expected) != checkout
+                             or (local_report_parent is not None
+                                 and local_npu_parent_pin(activation, parent) != local_report_parent))
+        else:
+            verify_resume_handover(receipt)
+            scope_changed = (require_resume_attestation() != receipt or resume_pi_scope(receipt) != delegation
+                             or resumed_pi_checkout(project_root, delegation) != checkout)
+        if native_core() != core or scope_changed:
             raise RuntimeError("scope changed after reservation")
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
         project_action(project, "action-resolve", action_id, *pin, "--outcome", "absent")
@@ -406,7 +433,7 @@ def t_scoped_spawn(a):
                                      "--outcome", "applied", "--reference", f"{core}:{address}"))
 
 
-def scoped_pi_inputs(args, activation):
+def scoped_pi_inputs(args, activation, *, package=None):
     harness = args.get("harness", "opencode")
     if harness == "opencode":
         if {"writable_files", "resume_action_id", "session_id"} & args.keys():
@@ -416,7 +443,7 @@ def scoped_pi_inputs(args, activation):
         raise ValueError("Unknown managed worker harness")
     if activation and activation.get("backend") != "npu":
         raise RuntimeError("Scoped Pi requires an independent Q4 gateway lane; this local activation owns the GPU")
-    package = Path(os.environ.get(SCOPED_PI_PACKAGE, ""))
+    package = Path(os.environ.get(SCOPED_PI_PACKAGE, "") if package is None else package)
     if not package.is_absolute() or package != package.resolve(strict=True) or not package.is_dir():
         raise ValueError(f"Scoped Pi requires an operator-configured absolute {SCOPED_PI_PACKAGE}")
     files = args.get("writable_files", [])
@@ -674,6 +701,11 @@ def resume_mode():
     return RESUME_MANIFEST_ENV in os.environ or RESUME_NONCE_ENV in os.environ
 
 
+def resume_pi_enabled():
+    return (os.environ.get(RESUME_PI_ENV) == "1"
+            and re.fullmatch(r"[a-f0-9]{64}", os.environ.get(RESUME_PI_DIGEST_ENV, "")) is not None)
+
+
 def resume_environment():
     project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
     holder = os.environ.get("HOS_SUPERVISOR_ID", "")
@@ -691,7 +723,7 @@ def resume_environment():
                   "nonce": nonce}
 
 
-def private_resume_json(directory, name):
+def private_resume_json(directory, name, *, sha256=None):
     def unique(pairs):
         result = dict(pairs)
         if len(result) != len(pairs):
@@ -709,10 +741,26 @@ def private_resume_json(directory, name):
         named = os.stat(name, dir_fd=directory, follow_symlinks=False)
         if len(raw) != info.st_size or after != named or after.st_mtime_ns != info.st_mtime_ns or after.st_ctime_ns != info.st_ctime_ns:
             raise ValueError("Private resume file changed")
+        if sha256 is not None and hashlib.sha256(raw).hexdigest() != sha256:
+            raise ValueError("Private resume file differs from its launch digest")
     result = json.loads(raw, object_pairs_hook=unique)
     if not isinstance(result, dict):
         raise ValueError("Invalid private resume object")
     return result
+
+
+@contextlib.contextmanager
+def private_resume_directory(path):
+    if path.parent.resolve(strict=True) != path.parent:
+        raise ValueError("Resume directory contains a symbolic link")
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("Resume directory is not private")
+        yield directory
+    finally:
+        os.close(directory)
 
 
 def require_resume_attestation():
@@ -721,17 +769,9 @@ def require_resume_attestation():
     try:
         path, scope = resume_environment()
         provider = scope["provider"].title()
-        if path.parent.resolve(strict=True) != path.parent:
-            raise ValueError("Resume directory contains a symbolic link")
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            info = os.fstat(directory)
-            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                raise ValueError("Resume directory is not private")
+        with private_resume_directory(path) as directory:
             manifest = private_resume_json(directory, path.name)
             receipt = private_resume_json(directory, "resume-attestation.json")
-        finally:
-            os.close(directory)
         if (set(manifest) != RESUME_FIELDS | {"state_dir"}
                 or set(receipt) != RESUME_FIELDS | {"original_generation"}
                 or any(manifest[key] != value for key, value in scope.items())
@@ -755,18 +795,73 @@ def require_resume_attestation():
     return receipt
 
 
+def resume_pi_scope(receipt):
+    try:
+        if not resume_pi_enabled():
+            raise ValueError("Pi delegation is disabled")
+        path, scope = resume_environment()
+        with private_resume_directory(path) as directory:
+            delegation = private_resume_json(directory, "pi-delegation.json", sha256=os.environ[RESUME_PI_DIGEST_ENV])
+        if (delegation.keys() != {"nonce", "action_id", "worktree", "package", "expected_head", "worktree_identity"}
+                or delegation["nonce"] != scope["nonce"] or delegation["nonce"] != receipt["nonce"]
+                or not IDENTITY.fullmatch(delegation["action_id"])
+                or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", delegation["expected_head"])
+                or not isinstance(delegation["worktree_identity"], list) or len(delegation["worktree_identity"]) != 2
+                or not all(type(value) is int and value >= 0 for value in delegation["worktree_identity"])):
+            raise ValueError("Invalid Pi delegation fields")
+        root = Path(receipt["worktree"])
+        worktree, package = (Path(delegation[key]) for key in ("worktree", "package"))
+        for value in (worktree, package):
+            if not value.is_absolute() or value != value.resolve(strict=True) or not value.is_dir():
+                raise ValueError("Pi delegation requires canonical directories")
+        if any(package.is_relative_to(checkout) or checkout.is_relative_to(package) for checkout in (root, worktree)):
+            raise ValueError("Pi package and worktrees must be separate")
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise RuntimeError("FENCED: resumed Pi delegation lacks a valid private launch scope") from exc
+    return delegation
+
+
+def resumed_pi_checkout(root, delegation):
+    checkout = scoped_worktree(root, delegation["expected_head"], configured=delegation["worktree"])
+    worktree = Path(checkout[0])
+    info = worktree.stat()
+    if (checkout[0] != delegation["worktree"] or (worktree / ".git").is_symlink()
+            or [info.st_dev, info.st_ino] != delegation["worktree_identity"]):
+        raise RuntimeError("FENCED: the resumed Pi worker checkout changed")
+    return checkout
+
+
+def resume_checkpoint_pin(receipt):
+    return ("--holder", receipt["holder"], "--generation", str(receipt["generation"]),
+            "--expect-sequence", str(receipt["checkpoint_sequence"]))
+
+
+def verify_resume_handover(receipt):
+    worktree = Path(receipt["worktree"])
+    branch = git_head_branch(worktree)
+    result = supervisor("--project", receipt["project"], "handover-context", *resume_checkpoint_pin(receipt))
+    if result.returncode:
+        raise RuntimeError(f"FENCED: {receipt['provider'].title()} resume ownership or approved checkpoint check failed")
+    branch_bound = require_verified_handover(json_object(result.stdout), receipt["project"], receipt["holder"],
+                                             receipt["generation"], receipt["revision"], branch)
+    if branch_bound and (require_resume_attestation() != receipt or git_head_branch(worktree) != branch):
+        raise RuntimeError("FENCED: the resumed checkout changed during handover verification")
+    return result.stdout.strip()
+
+
 def call_resume_tool(name, arguments):
     receipt = require_resume_attestation()
-    scope = ("--holder", receipt["holder"], "--generation", str(receipt["generation"]),
-             "--expect-sequence", str(receipt["checkpoint_sequence"]))
+    scope = resume_checkpoint_pin(receipt)
     if not isinstance(arguments, dict):
         raise ValueError("Expected an object for the resumed tool")
     if name == "hos_handover":
         if set(arguments) != {"verify"} or arguments["verify"] is not True:
             raise ValueError("Resumed handover requires verify=true")
-        worktree = Path(receipt["worktree"])
-        branch = git_head_branch(worktree)
-        command = ("handover-context", *scope)
+        return verify_resume_handover(receipt)
+    if name == "hos_spawn":
+        delegation = resume_pi_scope(receipt)
+        verify_resume_handover(receipt)
+        return t_scoped_spawn(arguments, resumed=(receipt, delegation))
     elif name == "hos_inbox":
         if arguments.keys() - {"unacked"} or type(arguments.get("unacked", False)) is not bool:
             raise ValueError("Resumed inbox accepts only an unacked boolean")
@@ -779,12 +874,6 @@ def call_resume_tool(name, arguments):
     result = supervisor("--project", receipt["project"], *command)
     if result.returncode:
         raise RuntimeError(f"FENCED: {receipt['provider'].title()} resume ownership or approved checkpoint check failed")
-    if name == "hos_handover":
-        branch_bound = require_verified_handover(json_object(result.stdout), receipt["project"], receipt["holder"],
-                                                 receipt["generation"], receipt["revision"], branch)
-        if branch_bound and (require_resume_attestation() != receipt
-                             or git_head_branch(worktree) != branch):
-            raise RuntimeError("FENCED: the resumed checkout changed during handover verification")
     return result.stdout.strip()
 
 
@@ -859,6 +948,10 @@ def active_tools():
         tools = {name: SCOPED_TOOLS[name] for name in RESUME_TOOLS}
         tools["hos_handover"] = (f"Read the verified checkpoint approved for this resumed {scope['provider'].title()} launch.",
                                  {"verify": {"type": "boolean", "enum": [True]}}, ["verify"], t_handover)
+        if resume_pi_enabled():
+            properties = {**SCOPED_SPAWN_FIELDS, **SCOPED_PI_FIELDS, "harness": {"type": "string", "enum": ["pi"]}}
+            tools["hos_spawn"] = ("Start the one approved Pi worker for this resumed launch.",
+                                  properties, [*SCOPED_SPAWN_FIELDS, "harness"], t_scoped_spawn)
         return tools
     if os.environ.get("HOS_MCP_HANDOVER_ONLY") == "1":
         project = os.environ.get("HOS_SUPERVISOR_PROJECT", "default")

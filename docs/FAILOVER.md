@@ -614,6 +614,32 @@ launch opens `codex resume` on that exact thread. `--prompt` runs one turn via
 policy and per-tool approval. Headless acknowledgment requires the operator's
 existing approval configuration to allow that write.
 
+For a separately approved Pi worker, add `--pi-action ID`,
+`--pi-worktree PATH`, and `--pi-package PATH` to either native resume command.
+
+Approve the exact Pi payload and target with the managed action ledger first.
+The [Pi delegation contract](bench/PI_OPENCODE.md#supervisor-approved-pi-delegation)
+defines the payload for a new worker or an exact continuation. The worker
+checkout must be a distinct registered linked worktree of the enrolled
+repository. The launcher records its full Git HEAD and directory identity
+in a private, nonce-bound scope for the selected action.
+
+The opted-in client adds `hos_spawn` to its resume tools. It submits
+`harness: "pi"`, the selected action ID, and the worker's full HEAD.
+The adapter verifies the native resume attestation, the approved checkpoint,
+and the Pi launch scope before requesting the only delivery grant. The
+worker uses the configured shared Q4 gateway through its usual registered
+Pi path. Client approvals still apply.
+
+The private native Codex replay exercises this path with
+`tests/fixtures/private_codex_attested_resume.py --operator-pi` and the
+pinned `--codex`, `--hc`, and `--pi-prefix` paths. It verifies one native
+Pi spawn and its durable session report. The default launcher omits the
+spawn tool, and the wrong thread and wrong action are fenced. The Claude
+replay with `--operator-pi-refusal` and `--claude` verifies that the opted-in
+client rejects a mismatched action without using the intended approval.
+Both replays use scripted providers and a private runtime.
+
 ```bash
 python3 -B tests/fixtures/private_codex_attested_resume.py \
   --codex /absolute/path/to/codex
@@ -833,6 +859,11 @@ an effect is pending, manual transfer, handback and staged local activation cann
 ownership. Other projects have independent reservations. An unexposed grant after a process
 failure can still require reconciliation. Direct `hc` and CLI operations outside the managed
 adapter remain outside this guarantee.
+
+A resumed Pi spawn reserves with `--expect-sequence` to pin the approved
+checkpoint in the same transaction. The controller holds that checkpoint
+while the action is reserved or uncertain. Reconciliation to applied or
+absent allows checkpoint updates again.
 
 ### Offline recovery acceptance
 

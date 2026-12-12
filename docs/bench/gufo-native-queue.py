@@ -254,9 +254,10 @@ def native_sampler(hos, invocation, speculative="dflash2", context=CONTEXT, *, h
             or hos["gpu_context"](settings) != context or hos["gpu_speculative"](settings) != speculative
             or hos["gpu_vision"](settings)):
         raise ValueError(f"queue probe requires the managed Q8 {context // 1024}K two-slot {speculative} text profile")
-    if high_occupancy and (context != HIGH_CONTEXT or speculative != "mtp" or hos["gpu_cache_ram_gib"](settings) != 0
+    if high_occupancy and (context not in (CONTEXT, HIGH_CONTEXT) or speculative != "mtp"
+                           or hos["gpu_cache_ram_gib"](settings) != 0
                            or hos["gpu_cache_disk_gib"](settings) != 0 or hos["gpu_cache_ram_reserve_gib"](settings)):
-        raise ValueError("high-occupancy pilot requires 512K MTP with RAM and SSD checkpoints disabled")
+        raise ValueError("occupancy sampling requires 256K or 512K MTP with RAM and SSD checkpoints disabled")
     fixture = runpy.run_path(str(ROOT / "scripts/hos-bench-compaction"))
     fixture["verify_managed_speculation"](invocation, speculative)
     status, body = hos["gufo_probe"]("/props")

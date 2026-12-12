@@ -8,6 +8,14 @@ Each turn starts a fresh OpenCode process and resumes the same private session
 from disk after the first turn. OpenCode uses a private configuration, with
 reasoning and tools disabled for this controlled recall workload.
 
+The first 256K live attempt used label-specific repeated archive records at
+140,433–140,436 tokens. Both slots processed and the host retained 42.85 GiB
+available, but one first-turn completion hit the 64-token cap while the other
+stopped after two tokens. That attempt failed the pinned checkpoint gate. The
+current fixture uses the same delimited archive padding in both sessions and
+distinct buried markers, with a working depth just over 100K. It retains the
+same exact-stop, no-cache and independent-history checks.
+
 ## Managed live run
 
 Reuse the [Q8 two-slot cold-pair profile](GUFO_TOKEN_COUNT.md#two-slot-high-occupancy-pilot)
@@ -37,6 +45,11 @@ available before launch. The wrapper owns the private service override and
 should verify its owned invocation, unload and profile restoration during
 cleanup. Use the same external memory monitor as the cold-pair run.
 
+For the same working-context workload at 256K, set `HOS_GPU_CONTEXT=262144`
+and pass `--context 262144` to the probe. The model and slot estimate is
+74 GiB at 256K, so the 16 GiB floor requires at least 90 GiB available before
+launch. HOS can require more based on site settings and reservations.
+
 Once the owned candidate is ready, run inside that wrapper and keep the JSON
 with the source revision, memory log, admission and service cleanup receipts.
 The command inherits the wrapper's absolute `HOS_HOST_ENV`.
@@ -62,6 +75,25 @@ This qualification measures sustained working-context recall with native
 OpenCode and the reserved Gufo model. The [cold capacity](GUFO_TOKEN_COUNT.md#measured-two-slot-text-result),
 production gateway sharing, compaction, reasoning-enabled task acceptance and
 SSD prefix-reuse gates have their own workloads and receipts.
+
+### Measured 256K result
+
+On 2026-12-12 the balanced fixture passed all six turns on managed Q8/MTP
+with 262,144 tokens per slot. Native token counts and terminal usage matched
+on all turns at 104,443–104,550 input tokens. Both sessions returned all
+expected replies with normal stops and zero cache reuse. Every pair overlapped,
+then drained to zero processing slots and queued requests. The final pair
+reached 209,099 active prompt tokens across both slots.
+
+The fixture took 249.272 seconds and observed 43.50 GiB minimum available RAM.
+An independent 247-sample host monitor observed 43.60 GiB minimum against the
+16 GiB floor. The original host profile, GPU/NPU service states and all four
+leases were verified after cleanup. The sustained 512K test remains open.
+
+The private run receipt is `sustained-text.json` in
+`q8-mtp-256k-sustained-text.cfiqmqlz/native-queue.KVv4Hk/` under the HOS
+benchmark state directory. Its SHA-256 is
+`f80019280d491df51d442303a2acd30a8015fc0e8c8651263e7cbdfe72489173`.
 
 ## Private scripted control
 

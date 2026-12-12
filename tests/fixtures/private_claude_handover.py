@@ -132,14 +132,18 @@ class FixtureResumeMessages(FixtureMessages):
         require(all(marker in wire for marker in (ASSISTANT_TEXT, RESUME_TEXT)), "native resume omitted prior session")
         tools = [("hos_handover", {"verify": True}), ("hos_inbox", {"unacked": True}),
                  ("hos_ack", {"id": RESUME_REPORT})]
-        scoped_pi = self.server.operator_approved is not None and self.server.pi_refusal is not None
+        scoped_pi = self.server.operator_approved is not None and self.server.pi_spawn is not None
         if scoped_pi:
-            tools.append(("hos_spawn", self.server.pi_refusal))
+            tools.append(("hos_spawn", self.server.pi_spawn))
+            if self.server.pi_trial is not None:
+                tools.extend((("hos_inbox", {"unacked": True}), ("hos_ack", None)))
         step = self.server.step
         fenced = self.server.expect_fenced
         artifact = self.server.resume_artifact
         if self.server.operator_approved is not None:
             artifact = self.operator_attestation()
+            if self.server.pi_trial is not None:
+                self.server.pi_trial.check_scope(artifact.parent, self.server.operator_observed[2])
         if artifact is not None:
             require(artifact.exists() == (not fenced), "native resume hook published the wrong launch receipt state")
             advertised = {tool["name"] for tool in payload["tools"] if tool["name"].startswith("mcp__hos__")}
@@ -153,10 +157,11 @@ class FixtureResumeMessages(FixtureMessages):
             content = result["content"]
             outputs = ([content.strip()] if isinstance(content, str)
                        else [block["text"].strip() for block in content if block.get("type") == "text"])
-            if fenced or (scoped_pi and step == 4):
-                # Claude appends its own token accounting to an MCP error on the wire.
-                output = re.sub(r"\s*<system-reminder>\s*<total_tokens>\d+ tokens left</total_tokens>"
-                                r"\s*</system-reminder>\s*$", "", outputs[0]) if len(outputs) == 1 else ""
+            # Claude can append its own token accounting to an MCP result on the wire.
+            outputs = [re.sub(r"\s*<system-reminder>\s*<total_tokens>\d+ tokens left</total_tokens>"
+                              r"\s*</system-reminder>\s*$", "", text) for text in outputs]
+            if fenced or (scoped_pi and step == 4 and self.server.pi_trial is None):
+                output = outputs[0] if len(outputs) == 1 else ""
                 expected_error = ("FENCED: Claude resume lacks a valid attestation for this launch" if fenced
                                   else "FENCED: resumed Pi request does not match the approved launch")
                 require(result.get("is_error") and output == expected_error,
@@ -174,10 +179,20 @@ class FixtureResumeMessages(FixtureMessages):
                     report, = evidence
                     require(report["id"] == RESUME_REPORT and report["body"] == RESUME_BODY
                             and report["generation"] == 2, "native resume received a different report")
-                else:
+                elif step == 3:
                     require(evidence == {"id": RESUME_REPORT, "acked": True}, "native resume did not acknowledge")
+                elif step == 4:
+                    self.server.pi_trial.check_spawn(evidence)
+                    self.server.pi_proof, self.server.pi_report = self.server.pi_trial.finish(RESUME_REPORT)
+                elif step == 5:
+                    require(evidence == [self.server.pi_report], "Claude received a different Pi worker report")
+                else:
+                    require(evidence == {"id": self.server.pi_report["id"], "acked": True},
+                            "Claude did not acknowledge the exact Pi worker report")
         if step < len(tools):
             tool, arguments = tools[step]
+            if arguments is None:
+                arguments = {"id": self.server.pi_report["id"]}
             name, = [row["name"] for row in payload["tools"] if row["name"] == f"mcp__hos__{tool}"]
             block = {"type": "tool_use", "id": f"toolu_fixture_{step + 1}", "name": name, "input": {}}
             delta = {"type": "input_json_delta", "partial_json": json.dumps(arguments)}
@@ -440,27 +455,29 @@ def probe(outside_netns):
             "changed_checkpoint_revision_rejected": True, "scripted_loopback_responses": provider.requests}
 
 
-def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_refusal=False):
+def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_refusal=False, pi_dispatch=False):
     require_private_runtime(outside_netns)
-    operator = operator or pi_refusal
+    operator = operator or pi_refusal or pi_dispatch
     attested = attested or operator
     home, repo = Path.home(), Path("/scratch/resume-checkout")
     home.mkdir()
     repo.mkdir()
     project, cloud, local = "native-claude-handback", "claude:private-resume", "fixture-local"
+    scripts = Path("/candidate/lib") if pi_dispatch else SCRIPTS
     env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
            "HOS_SUPERVISOR_STATE_DIR": "/scratch/supervisor", "HOS_SUPERVISOR_AUTO_FAILOVER": "1",
            "HOS_SUPERVISOR_PROJECT": project, "HOS_HANDOVER_ARTIFACT_ROOT": str(repo)}
 
     def run(*argv, data=None, expected=0, command_env=env):
-        result = subprocess.run(argv, text=True, capture_output=True, input=data, timeout=18, cwd=repo, env=command_env)
+        result = subprocess.run(argv, text=True, capture_output=True, input=data, timeout=35 if pi_dispatch else 18,
+                                cwd=repo, env=command_env)
         require(result.returncode == expected,
                 f"private command expected exit {expected}, got {result.returncode}: "
                 f"{(result.stderr or result.stdout)[:400]}")
         return result.stdout.strip()
 
     def supervisor(*args, data=None, expected=0):
-        raw = run(sys.executable, "-B", str(SCRIPTS / "hos-supervisor"), "--project", project,
+        raw = run(sys.executable, "-B", str(scripts / "hos-supervisor"), "--project", project,
                   *args, data=data, expected=expected)
         return json.loads(raw) if raw else None
 
@@ -476,10 +493,14 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
     git("commit", "-qm", "approved resume checkout")
     revision = git("rev-parse", "HEAD")
     pi_flags = ()
-    if pi_refusal:
+    if pi_dispatch or pi_refusal:
         pi_action, pi_worker, pi_package = "fixture-approved-pi", Path("/scratch/pi-worker"), Path("/scratch/pi-package")
-        # The wrong action must be rejected before the adapter resolves a core or opens a Pi package.
-        pi_package.mkdir(mode=0o700)
+        if pi_dispatch:
+            from private_claude_pi_dispatch import PACKAGE, TASK as PI_TASK, PiDispatch
+            pi_package = PACKAGE
+        else:
+            # The wrong action is rejected before the adapter resolves a core or opens a Pi package.
+            pi_package.mkdir(mode=0o700)
         git("worktree", "add", "--detach", str(pi_worker), revision)
         pi_flags = ("--pi-action", pi_action, "--pi-worktree", str(pi_worker), "--pi-package", str(pi_package))
     session = str(uuid.uuid4())
@@ -503,7 +524,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
 
     def launch_settings(manifest, *, resume=False):
         kind = ("--resume-manifest", "--claude-resume-settings") if resume else ("--manifest", "--claude-settings")
-        return ("--settings", run(sys.executable, "-I", "-B", str(SCRIPTS / "hos-cloud-session-hook"), kind[0],
+        return ("--settings", run(sys.executable, "-I", "-B", str(scripts / "hos-cloud-session-hook"), kind[0],
                                   str(manifest), kind[1]))
 
     def original_enrollment():
@@ -512,7 +533,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
                           "--repo", str(repo), "--worktree", str(repo), "--provider-root", str(provider_root), "--approve")
 
     def operator_command(*, attempt=None, artifact_root=repo):
-        return (sys.executable, "-B", str(SCRIPTS / "hos-cloud-resume"), "--project", project, "--holder", cloud,
+        return (sys.executable, "-B", str(scripts / "hos-cloud-resume"), "--project", project, "--holder", cloud,
                 "--generation", "3", "--attempt", attempt or activation["id"], "--expect-sequence",
                 str(saved["sequence"]), "--artifact-root", str(artifact_root), "--approve", "--claude", "/claude",
                 "--model", MODEL, "--prompt", RESUME_TEXT, *pi_flags)
@@ -548,14 +569,14 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         provider.phase, provider.requests, provider.step, provider.error = "initial", 0, 0, None
         provider.expect_fenced, provider.resume_artifact = False, None
         provider.posts, provider.operator_approved, provider.operator_observed = 0, None, None
-        provider.pi_refusal = None
+        provider.pi_spawn, provider.pi_trial = None, None
         thread = threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
         thread.start()
         stack.callback(thread.join, 2)
         stack.callback(provider.shutdown)
         claude_env = {**env, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{provider.server_port}",
                       "ANTHROPIC_API_KEY": "synthetic-private-fixture-key", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                      "CLAUDE_CODE_MAX_RETRIES": "0", "API_TIMEOUT_MS": "5000"}
+                      "CLAUDE_CODE_MAX_RETRIES": "0", "API_TIMEOUT_MS": "16000" if pi_dispatch else "5000"}
         if operator:
             launch_root = Path("/scratch/launcher-tmp")
             launch_root.mkdir(mode=0o700)
@@ -609,18 +630,25 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         claimed = supervisor("handback-claim", *common, "--holder", cloud, "--approve")
         require(claimed["owner"]["holder"] == cloud and claimed["owner"]["generation"] == 3,
                 "claim did not create the intended cloud generation")
-        if pi_refusal:
+        if pi_dispatch or pi_refusal:
             spawn = {"action_id": pi_action, "harness": "pi", "role": "explorer", "name": "fixture-pi-explorer",
-                     "task": "Return a synthetic result only.", "expected_head": revision}
+                     "task": PI_TASK if pi_dispatch else "Return a synthetic result only.", "expected_head": revision}
+            core = "a" * 32
+            if pi_dispatch:
+                provider.pi_trial = stack.enter_context(PiDispatch(run, supervisor, git, project, pi_worker, spawn,
+                                                                  saved["sequence"]).serve())
+                core = provider.pi_trial.core
             common_dir = git("rev-parse", "--path-format=absolute", "--git-common-dir")
             payload = {key: spawn[key] for key in ("role", "name", "task", "expected_head")}
             payload.update(cwd=str(pi_worker), git_common_dir=common_dir, mode="shared-gpu-q4-pi",
                            pi={"package": str(pi_package), "writable_files": [], "resume_action_id": None, "session_id": None})
             digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-            target = f"worktree:{'a' * 32}:{hashlib.sha256(os.fsencode(pi_worker)).hexdigest()}"
+            target = f"worktree:{core}:{hashlib.sha256(os.fsencode(pi_worker)).hexdigest()}"
             approved_pi = supervisor("action-approve", pi_action, "--holder", cloud, "--generation", "3",
                                      "--kind", "spawn", "--target", target, "--payload-sha256", digest)
-            provider.pi_refusal = dict(spawn, action_id="fixture-wrong-pi")
+            provider.pi_spawn = spawn if pi_dispatch else dict(spawn, action_id="fixture-wrong-pi")
+            if pi_dispatch:
+                provider.pi_trial.approval = approved_pi
 
         provider.phase = "resume"
         allowed = ("--allowedTools", "mcp__hos__hos_handover,mcp__hos__hos_inbox,mcp__hos__hos_ack")
@@ -651,7 +679,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
                 scoped_env.update(HOS_MCP_CLOUD_RESUME_MANIFEST=str(manifest), HOS_MCP_CLOUD_RESUME_NONCE=nonce)
                 settings = launch_settings(manifest, resume=True)
             mcp = json.dumps({"mcpServers": {"hos": {
-                "command": sys.executable, "args": ["-B", str(SCRIPTS / "hos-mcp")], "env": scoped_env,
+                "command": sys.executable, "args": ["-B", str(scripts / "hos-mcp")], "env": scoped_env,
             }}})
             return (*claude, "--mcp-config", mcp, *settings, *allowed, "--resume"), nonce
 
@@ -670,7 +698,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
                     raise RuntimeError(f"private provider rejected native continuation: {provider.error}") from exc
                 raise
             expected_reply = RESUME_FENCED_REPLY if fenced else RESUME_REPLY
-            expected_steps = 5 if pi_refusal and not fenced else 4
+            expected_steps = 4 if fenced else 7 if pi_dispatch else 5 if pi_refusal else 4
             require(provider.error is None and provider.step == expected_steps and result.get("result") == expected_reply
                     and result.get("session_id") == actual_session, "native resume did not complete the exact scripted turn")
             return nonce
@@ -689,8 +717,9 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         if operator:
             require(provider.operator_observed is not None, "provider did not observe the operator launch attestation")
             directory, _, nonce = provider.operator_observed
+            expected_posts = 13 if pi_dispatch else 11 if pi_refusal else 10
             require(nonce != wrong_nonce and not directory.exists() and not list(launch_root.glob("hos-claude-resume-*"))
-                    and provider.requests == provider.posts == (11 if pi_refusal else 10),
+                    and provider.requests == provider.posts == expected_posts,
                     "operator launch reused a nonce, left a private directory or made extra requests")
         elif attested:
             artifact = provider.resume_artifact
@@ -699,15 +728,18 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
                     "native hook did not write the owner-only attestation for the independent approved nonce")
         require(transcript.stat().st_ino == original_inode and RESUME_REPLY.encode() in transcript.read_bytes(),
                 "native Claude did not append the final reply to the original session")
-    report, = supervisor("inbox")
-    require(report["id"] == RESUME_REPORT and report["acked_by"] == cloud and report["acked_generation"] == 3
-            and supervisor("inbox", "--unacked") == [], "native acknowledgement did not persist under claimed ownership")
+    pi_proof = provider.pi_proof if pi_dispatch else {}
+    report_ids = {RESUME_REPORT, pi_proof["pi_report"]} if pi_dispatch else {RESUME_REPORT}
+    reports = supervisor("inbox")
+    require(len(reports) == len(report_ids) and {item["id"] for item in reports} == report_ids
+            and all(item["acked_by"] == cloud and item["acked_generation"] == 3 for item in reports)
+            and supervisor("inbox", "--unacked") == [], "native acknowledgements did not persist under claimed ownership")
     require(supervisor("handover-read")["handover"]["checkpoint"] == checkpoint,
             "native turn changed the approved checkpoint")
     if pi_refusal:
         require(supervisor("action-status", pi_action) == approved_pi and supervisor("action-status") is None,
                 "mismatched action changed the exact Pi approval or granted a delivery")
-        supervisor("action-status", provider.pi_refusal["action_id"], expected=2)
+        supervisor("action-status", provider.pi_spawn["action_id"], expected=2)
     proof = ({"original_native_startup_enrollment_bound": True, "native_resume_attestation_published": True,
               "existing_wrong_session_fenced_from_all_three_tools": True, "independent_launch_nonces": True,
               "wrong_session_reached_scripted_provider": True, "only_three_managed_tools_advertised": True} if attested
@@ -720,6 +752,9 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         proof.pop("only_three_managed_tools_advertised")
         proof.update(opt_in_pi_spawn_advertised=True, mismatched_native_pi_action_refused=True,
                      exact_pi_approval_unchanged=True, pi_workers_launched=0)
+    if pi_dispatch:
+        proof.pop("only_three_managed_tools_advertised")
+        proof.update(opt_in_pi_spawn_advertised=True, native_pi_report_read_and_acknowledged=True, **pi_proof)
     return {"claude": version, "same_native_session": True, "verified_checkpoint_consumed": True,
             "unapproved_claim_and_preclaim_ack_refused": True, **proof,
             "report_acknowledged_generation": 3,
@@ -735,15 +770,19 @@ def main():
     mode.add_argument("--attested-handback-resume", action="store_true", help="verify the native resume hook and scoped MCP fence")
     mode.add_argument("--operator-handback-resume", action="store_true", help="verify the operator launcher after claimed handback")
     mode.add_argument("--operator-pi-refusal", action="store_true", help="exercise the native scoped Pi tool and refuse a wrong action")
+    mode.add_argument("--operator-pi-dispatch", action="store_true", help="dispatch one native Pi worker after Claude resume")
+    parser.add_argument("--hc", type=Path, help="absolute installed Herdr Core executable")
+    parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi package prefix")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.claude.is_absolute():
         parser.error("use an absolute local Claude Code 2.1.345 binary path")
     if args.outside_netns:
-        if args.attested_handback_resume or args.operator_handback_resume or args.operator_pi_refusal:
+        if args.attested_handback_resume or args.operator_handback_resume or args.operator_pi_refusal or args.operator_pi_dispatch:
             print(json.dumps(probe_handback_resume(args.outside_netns, attested=args.attested_handback_resume,
                                                    operator=args.operator_handback_resume,
-                                                   pi_refusal=args.operator_pi_refusal), indent=2))
+                                                   pi_refusal=args.operator_pi_refusal,
+                                                   pi_dispatch=args.operator_pi_dispatch), indent=2))
             return 0
         run = probe_handback_resume if args.handback_resume else probe_quota if args.quota_transition else probe
         print(json.dumps(run(args.outside_netns), indent=2))
@@ -772,7 +811,15 @@ def main():
             argv.append("--operator-handback-resume")
         if args.operator_pi_refusal:
             argv.append("--operator-pi-refusal")
-        return subprocess.run(argv, timeout=55).returncode
+        if args.operator_pi_dispatch:
+            if not all(path is not None and path.is_absolute() for path in (args.hc, args.pi_prefix)):
+                parser.error("--operator-pi-dispatch requires absolute --hc and --pi-prefix paths")
+            from private_codex_resume_pi import mounts
+
+            split = argv.index("--")
+            argv[split:split] = mounts(SCRIPTS, args.hc, args.pi_prefix)
+            argv.append("--operator-pi-dispatch")
+        return subprocess.run(argv, timeout=75 if args.operator_pi_dispatch else 55).returncode
 
 
 if __name__ == "__main__":

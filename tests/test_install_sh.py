@@ -44,6 +44,8 @@ class InstallShTest(unittest.TestCase):
                      "hos-cloud-session-hook", "hos-handover-capture", "hos-plan-attribution"):
             self.assertTrue((home / LIB / name).is_file(), name)
         self.assertTrue(os.access(home / LIB / "hos", os.X_OK))
+        driver = ROOT / "scripts/hos_pi_worker.py"
+        self.assertEqual((home / LIB / driver.name).read_bytes(), driver.read_bytes())
         profiler_sources = [ROOT / "scripts" / f"hos_rocp_{name}.py"
                             for name in ("session", "unit", "activity", "lifecycle", "clock")]
         profiler_sources.append(ROOT / "docs/bench/gufo-profiler-clock.py")

@@ -67,9 +67,10 @@ def native(*argv):
 
 
 class Worker:
-    def __init__(self, host, hos, checkout, *, physical=False):
+    def __init__(self, host, hos, checkout, *, physical=False, close_delimited_loss=False):
         self.host, self.hos, self.checkout = host, hos, checkout
         self.physical = physical
+        self.close_delimited_loss = close_delimited_loss
         self.old = hos.pi_shared_owner()
         self.fresh = None
         self.core = native("server", "status", "--json")["core"]["id"]
@@ -138,9 +139,14 @@ class Worker:
         handler.send_header("Content-Type", "text/event-stream")
         handler.end_headers()
         if step == 1:
-            error = {"error": {"message": "Fixture scheduler stopped making progress", "type": "server_error",
-                                "code": "device_lost"}}
-            handler.wfile.write(f"data: {json.dumps(error)}\n\n".encode())
+            if self.close_delimited_loss:
+                # The model can produce a stop reason before emitting its terminal SSE event.
+                handler.emit("Uncommitted draft.", "stop")
+                handler.close_connection = True
+            else:
+                error = {"error": {"message": "Fixture scheduler stopped making progress", "type": "server_error",
+                                    "code": "device_lost"}}
+                handler.wfile.write(f"data: {json.dumps(error)}\n\n".encode())
             handler.wfile.flush()
             self.host.stop_gpu()
             return
@@ -197,7 +203,7 @@ class Worker:
                 "same_gateway_lease": True, "replayed_failed_turn": False}
 
 
-def capsule(outside_netns, *, physical=False):
+def capsule(outside_netns, *, physical=False, close_delimited_loss=False):
     require(outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "private CPU-only namespace was not established")
@@ -234,12 +240,13 @@ def capsule(outside_netns, *, physical=False):
                             "private Q4 gateway did not acquire its lease")
             native("server", "start", "--json")
             try:
-                host.native_scope = Worker(host, hos, checkout, physical=physical)
+                host.native_scope = Worker(host, hos, checkout, physical=physical,
+                                           close_delimited_loss=close_delimited_loss)
                 receipt = host.native_scope.exercise(lane, task)
             finally:
                 native("server", "stop", "--json")
         require(host.gpu is None and not any(host.held(lease) for lease in host.lease_names), "private leases survived cleanup")
-        return {**receipt, "private_cleanup_verified": True}
+        return {**receipt, "private_cleanup_verified": True, "close_delimited_loss": close_delimited_loss}
 
 
 class NativeBackend:
@@ -485,14 +492,20 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--replay", action="store_true", help="private provider-free CPU replay")
     mode.add_argument("--live", action="store_true", help="native bounded Gufo scheduler run under exclusive experiment leases")
+    parser.add_argument("--close-delimited-loss", action="store_true",
+                        help="use an interrupted close-delimited stream in the private CPU replay")
     parser.add_argument("--hc", type=Path)
     parser.add_argument("--pi-prefix", type=Path)
     parser.add_argument("--output", type=Path, help="new private directory for the live receipt")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--native-child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.close_delimited_loss and not args.replay:
+        parser.error("--close-delimited-loss requires --replay")
     if args.outside_netns:
-        print(json.dumps(capsule(args.outside_netns, physical=args.native_child), indent=2))
+        require(not (args.native_child and args.close_delimited_loss), "close-delimited loss is a scripted CPU case")
+        print(json.dumps(capsule(args.outside_netns, physical=args.native_child,
+                                 close_delimited_loss=args.close_delimited_loss), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap or not (args.replay or args.live) or not all(path is not None and path.is_absolute() for path in (args.hc, args.pi_prefix)):
@@ -513,6 +526,8 @@ def main():
         argv.extend(("--ro-bind", str(source), target))
     argv.extend(("--", "/usr/bin/python3", "-B", f"/hos/docs/bench/{Path(__file__).name}",
                  "--outside-netns", os.readlink("/proc/self/ns/net")))
+    if args.close_delimited_loss:
+        argv.extend(("--replay", "--close-delimited-loss"))
     if args.live:
         def interrupt(_signum, _frame):
             raise KeyboardInterrupt

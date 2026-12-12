@@ -540,6 +540,64 @@ class SSEProgress:
             self.prefill_tokens = processed - cache
             self.prompt_time_ms = elapsed
 
+class PiSSEStream:
+    """Keep terminal Gufo events private until the exact [DONE] event arrives."""
+
+    MAX_EVENT = 1 << 20
+    EVENT_END = re.compile(rb"\r?\n\r?\n")
+
+    def __init__(self):
+        self.pending = bytearray()
+        self.finish = bytearray()
+        self.completed = False
+
+    def feed(self, chunk):
+        search = max(0, len(self.pending) - 3)
+        self.pending.extend(chunk)
+        start = 0
+        output = bytearray()
+        while delimiter := self.EVENT_END.search(self.pending, search):
+            end = delimiter.end()
+            if end - start > self.MAX_EVENT:
+                raise http.client.HTTPException("oversized Pi SSE event")
+            self.forward(self.pending[start:end], output)
+            start = search = end
+        if start:
+            del self.pending[:start]
+        if len(self.pending) > self.MAX_EVENT:
+            raise http.client.HTTPException("oversized Pi SSE event")
+        return output
+
+    def forward(self, event, output):
+        lines = (line.removeprefix(b"\xef\xbb\xbf") for line in event.splitlines())
+        payload = b"\n".join(line[5:].removeprefix(b" ") for line in lines
+                            if line.startswith(b"data:")).strip()
+        if payload == b"[DONE]":
+            output.extend(self.finish)
+            self.finish.clear()
+            output.extend(event)
+            self.completed = True
+            return
+        if payload:
+            try:
+                frame = json.loads(payload)
+            except (ValueError, RecursionError) as exc:
+                raise http.client.HTTPException("invalid Pi SSE event") from exc
+            if not isinstance(frame, dict):
+                raise http.client.HTTPException("invalid Pi SSE event")
+            choices = frame.get("choices")
+            terminal = isinstance(choices, list) and any(
+                isinstance(choice, dict) and choice.get("finish_reason") is not None for choice in choices)
+        else:
+            terminal = False
+        if not self.completed and (terminal or self.finish):
+            if len(self.finish) + len(event) > self.MAX_EVENT:
+                raise http.client.HTTPException("oversized Pi SSE finish")
+            self.finish.extend(event)
+        else:
+            output.extend(event)
+
+
 class _WatchdogAborted(Exception):
     """Internal: the request watchdog cut this request's own upstream connection."""
 
@@ -846,6 +904,8 @@ class Handler(BaseHTTPRequestHandler):
             if res.status == 200 and prompt_progress_requested and route in PROMPT_PROGRESS_ROUTES:
                 prompt_route = route
             parser = SSEProgress(prompt_route=prompt_route) if watchdog is not None and streaming and config else None
+            pi_stream = (PiSSEStream() if streaming and res.status == 200 and (pi_registration is not None or pi_chat)
+                         else None)
             while chunk := res.read1(8192):
                 if parser is not None:
                     prior_prefill = parser.prefill_tokens
@@ -853,6 +913,10 @@ class Handler(BaseHTTPRequestHandler):
                         watchdog.mark()
                     elif parser.prefill_tokens > prior_prefill:
                         watchdog.mark_prefill()
+                if pi_stream is not None:
+                    chunk = pi_stream.feed(chunk)
+                    if not chunk:
+                        continue
                 tail += chunk
                 del tail[:-262144]
                 self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
@@ -867,6 +931,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if phase is not None:
                     raise _WatchdogAborted(phase)
+            if pi_stream is not None and not pi_stream.completed:
+                # EOF can end a close-delimited upstream response after the model
+                # dies. Leave the downstream chunked response incomplete in that case.
+                self.close_connection = True
+                return
             self.wfile.write(b"0\r\n\r\n")
             conn.close()
             if data:

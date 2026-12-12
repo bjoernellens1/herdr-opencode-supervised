@@ -41,6 +41,7 @@ class ModelFixture(BaseHTTPRequestHandler):
             self.server.receipts.append(prompt)
             self.server.request_headers[prompt] = dict(self.headers.items())
         script.received.set()
+        chunked = True
         try:
             while True:
                 command = script.steps.get(timeout=5)
@@ -59,11 +60,18 @@ class ModelFixture(BaseHTTPRequestHandler):
                     self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
                     continue
+                if command == "close-delimited-headers":
+                    chunked = False
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    continue
                 if command == "finish":
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
                     return
-                self.wfile.write(b"%x\r\n" % len(command) + command + b"\r\n")
+                self.wfile.write(b"%x\r\n" % len(command) + command + b"\r\n" if chunked else command)
                 self.wfile.flush()
         except (OSError, queue.Empty):
             self.close_connection = True
@@ -269,6 +277,53 @@ class SharedLifecycle(unittest.TestCase):
                 self.assertIn(b"registration is absent or stale", stale.read())
             self.assertEqual(fixture.service_actions, baseline)
             self.assertEqual(fixture.receipts, [])
+
+    def test_scoped_pi_close_delimited_stream_requires_complete_done_event(self):
+        with self.fixture(watchdog_enabled=False) as (fixture, stack):
+            headers = self.register_pi(fixture, stack)
+            baseline = fixture.service_actions.copy()
+            slow = fixture.scripts["slow"]
+            terminal = b'\xef\xbb\xbfdata: {"choices":[\ndata: {"finish_reason":"stop"}]}\n\n'
+            slow.feed("close-delimited-headers", event({"content": "partial turn"}))
+            with fixture.request(stack, "slow", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as interrupted:
+                self.assertEqual(interrupted.status, 200)
+                self.assertEqual(interrupted.read(len(event({"content": "partial turn"}))), event({"content": "partial turn"}))
+                slow.feed(terminal, b"data: [DONE]\n", "drop")
+                with self.assertRaises(http.client.IncompleteRead) as failure:
+                    interrupted.read()
+                self.assertNotIn(b"finish_reason", failure.exception.partial)
+            self.wait_for(lambda: fixture.lane.status()["active"] == 0, "interrupted Pi stream did not drain")
+            self.assertTrue(fixture.lane.held)
+            self.assertFalse(fixture.hos.METRICS.exists())
+            self.assertEqual(fixture.receipts, [PROMPTS["slow"]])
+
+            survivor = fixture.scripts["survivor"]
+            survivor.feed("close-delimited-headers", event({"content": "new turn"}), terminal,
+                          b"data: [DO", b"NE]\r\n", b"\r\n", "drop")
+            with fixture.request(stack, "survivor", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as completed:
+                self.assertEqual(completed.status, 200)
+                data = completed.read()
+                self.assertIn(terminal, data)
+                self.assertIn(b"[DONE]", data)
+            self.wait_for(lambda: fixture.lane.status()["active"] == 0, "completed Pi stream did not drain")
+            self.assertEqual(fixture.service_actions, baseline)
+            self.assertEqual(fixture.receipts, [PROMPTS["slow"], PROMPTS["survivor"]])
+
+    def test_scoped_pi_completion_filter_bounds_unclassified_and_terminal_events(self):
+        stream = gw.PiSSEStream()
+        stream.MAX_EVENT = 128
+        with self.assertRaisesRegex(http.client.HTTPException, "oversized Pi SSE event"):
+            stream.feed(b"data: " + b"x" * 128)
+
+        stream = gw.PiSSEStream()
+        with self.assertRaisesRegex(http.client.HTTPException, "invalid Pi SSE event"):
+            stream.feed(b"data: []\n\n")
+
+        stream = gw.PiSSEStream()
+        stream.MAX_EVENT = 128
+        self.assertEqual(stream.feed(b'data: {"choices":[{"finish_reason":"stop"}]}\n\n'), b"")
+        with self.assertRaisesRegex(http.client.HTTPException, "oversized Pi SSE finish"):
+            stream.feed(b": " + b"a" * 90 + b"\n\n")
 
     def test_scoped_pi_admitted_stream_drains_before_queued_experiment_without_next_request(self):
         with self.fixture() as (fixture, stack), contextlib.ExitStack() as experiment:

@@ -203,6 +203,32 @@ class RecoveryInjection(SupBase):
         self.assertEqual(self.call("inbox")[0]["acked_generation"], 1)
         self.assertEqual(self.call("inbox", "--unacked"), [])
 
+    def test_ack_journal_write_failure_preserves_durable_report(self):
+        report = self.call("report", "--worker", "reviewer", "--text", "Awaiting acknowledgement.")["id"]
+        original, = self.call("inbox", "--unacked")
+        ack = ("ack", report, *self.pin)
+
+        with contextlib.closing(sqlite3.connect(self.state / "supervisor.db")) as db:
+            db.execute("""
+                CREATE TRIGGER reject_fixture_ack BEFORE INSERT ON journal
+                WHEN NEW.event = 'ack'
+                BEGIN SELECT RAISE(ABORT, 'fixture ack journal write failed'); END
+            """)
+            failure = self.sup("--project", self.project, *ack, expect=1)
+            self.assertEqual(failure.stdout, "")
+            self.assertIn("fixture ack journal write failed", failure.stderr)
+            self.assertEqual(self.call("inbox", "--unacked"), [original])
+            self.assertEqual(self.journal_events("ack"), [])
+            db.execute("DROP TRIGGER reject_fixture_ack")
+
+        self.assertEqual(self.call(*ack), {"id": report, "acked": True})
+        self.assertEqual(self.call(*ack), {"id": report, "already_acked": True})
+        saved, = self.call("inbox")
+        self.assertIsNotNone(saved["acked_at"])
+        self.assertEqual(saved, dict(original, acked_by=self.holder, acked_generation=1, acked_at=saved["acked_at"]))
+        self.assertEqual(self.call("inbox", "--unacked"), [])
+        self.assertEqual(self.journal_events("ack"), [{"id": report, "by": self.holder, "generation": 1}])
+
     def test_sqlite_writer_contention_refuses_uncommitted_grant_and_ack(self):
         report = self.call("report", "--worker", "reviewer", "--text", "Ready for acknowledgement.")["id"]
         with contextlib.closing(sqlite3.connect(self.state / "supervisor.db", timeout=1)) as writer:

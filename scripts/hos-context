@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Thin setup/checking helpers for upstream context tools. No database or scheduler."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import selectors
 import shutil
@@ -290,7 +292,8 @@ def memex_scope(source, worktree, revision):
     return source_info, worktree_info, path_identity(common.stat())
 
 
-def memex_search(binary, index, source, query, limit):
+@contextmanager
+def memex_reader(binary, index):
     bwrap = shutil.which("bwrap", path=os.defpath)
     if not bwrap:
         raise ValueError("Memex lookup requires Bubblewrap")
@@ -315,23 +318,30 @@ def memex_search(binary, index, source, query, limit):
                 raise ValueError("Memex binary differs from the HOS pin")
             if binary_identity(os.fstat(fd)) != binary_identity(info):
                 raise ValueError("Memex binary changed during verification")
-            argv = (bwrap, "--unshare-net", "--unshare-pid", "--die-with-parent", "--clearenv",
-                    "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-                    "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-                    "--ro-bind", f"/proc/self/fd/{index_fd}", "/index", "--ro-bind", f"/proc/self/fd/{fd}", "/memex",
-                    "--setenv", "HOME", "/tmp", "--setenv", "PATH", os.defpath, "--chdir", "/tmp", "/memex", "search",
-                    "--root", "/index", "--cwd", str(source), "--machine", "local", "--mode", "lexical",
-                    "--content", "conversations", "--non-interactive", "--no-update-check", "--limit", str(limit),
-                    "--fields", ",".join(MEMEX_FIELDS), "--format", "jsonl", "--", query)
-            output = bounded_command(argv, env={"PATH": os.defpath}, limit=MEMEX_MAX_OUTPUT, timeout=12,
-                                     pass_fds=(index_fd, fd))
+            prefix = (bwrap, "--unshare-net", "--unshare-pid", "--die-with-parent", "--clearenv",
+                      "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                      "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                      "--ro-bind", f"/proc/self/fd/{index_fd}", "/index", "--ro-bind", f"/proc/self/fd/{fd}", "/memex",
+                      "--setenv", "HOME", "/tmp", "--setenv", "PATH", os.defpath, "--chdir", "/tmp", "/memex")
+
+            def read(*args):
+                return bounded_command((*prefix, *args), env={"PATH": os.defpath}, limit=MEMEX_MAX_OUTPUT,
+                                       timeout=12, pass_fds=(index_fd, fd))
+
+            yield read
             if binary_identity(os.fstat(fd)) != binary_identity(info):
                 raise ValueError("Memex binary changed during lookup")
         if path_identity(index.stat()) != path_identity(index_info):
             raise ValueError("Memex index root changed during lookup")
-        return output
     finally:
         os.close(index_fd)
+
+
+def memex_search(binary, index, source, query, limit):
+    with memex_reader(binary, index) as read:
+        return read("search", "--root", "/index", "--cwd", str(source), "--machine", "local", "--mode", "lexical",
+                    "--content", "conversations", "--non-interactive", "--no-update-check", "--limit", str(limit),
+                    "--fields", ",".join(MEMEX_FIELDS), "--format", "jsonl", "--", query)
 
 
 def memex_find(args):
@@ -360,6 +370,131 @@ def memex_find(args):
         return 1
 
 
+def memex_export_anchor(store, args, checkout, artifacts, directory):
+    scope = store["checkpoint_scope_args"](args)
+    review = store["handover_read"](args.project, scope=scope)
+    handover = review["handover"]
+    checkpoint = handover["checkpoint"]
+    revision = checkpoint["revision"]
+    _, head = store["cloud_git"](checkout)
+    branch = checkpoint.get("branch")
+    if head != revision or (branch is not None and store["cloud_git_branch"](checkout) != branch):
+        raise ValueError("checkout no longer matches the approved checkpoint")
+    if not any(row["id"] == args.task and row["state"] == "active" for row in checkpoint["tasks"]):
+        raise ValueError("memory export requires an approved active task")
+    ref = next((row for row in checkpoint["evidence"] if row["id"] == args.transcript_evidence), None)
+    if (ref is None or (ref["kind"], ref["source"], ref["task"]) != ("transcript", "codex", args.task)
+            or ref["path"] != f"codex-{ref['sha256']}.jsonl"):
+        raise ValueError("memory export requires the task's attached native Codex capture")
+    state, projection = store["artifact_bytes"](artifacts, ref["path"], directory)
+    if state != "present" or hashlib.sha256(projection).hexdigest() != ref["sha256"]:
+        raise ValueError("native capture artifact changed")
+    header = store["handover_json"](projection.splitlines()[0])
+    source_digest = header["source_sha256"]
+    verification = store["artifact_check"](artifacts, ref, args.project, checkpoint, source_sha256=source_digest,
+                                           root_identity=directory)
+    if verification["status"] != "verified":
+        raise ValueError("native capture artifact does not verify")
+    return review["owner"], handover, ref, source_digest, verification["assistant_events"]
+
+
+def verify_memex_record(dream, response, args, checkout, transcript, session):
+    if (dream["id"] != args.dream_id or dream["generation"] != args.dream_generation
+            or dream["status"] != "active" or dream["evidence"] != "supported"):
+        raise ValueError("selected dream does not match the approved generation and status")
+    # One selected record proves the whole export only for a single-citation dream.
+    citation, = dream["citations"]
+    record = response["record"]
+    expected = {"source": "codex", "session_id": session, "source_path": str(transcript),
+                "project": checkout.name, "role": "assistant"}
+    citation_fields = {key: value for key, value in expected.items() if key != "project"}
+    if (dream.get("project") != checkout.name or citation["kind"] != "record" or citation["state"] != "resolved"
+            or citation["rid"] != args.record_id or citation["rid_version"] != "rid1"
+            or citation["machine"] != "local" or response["machine"] != "local"
+            or response["record_id"] != args.record_id or response["content"]["truncated"] is not False
+            or any(citation.get(key) != value for key, value in citation_fields.items())
+            or any(record.get(key) != value for key, value in expected.items())
+            or (record.get("ts"), record.get("event_id")) != (citation["ts"], citation.get("event_id"))):
+        raise ValueError("dream citation does not match the independently read local record")
+    normalized = " ".join(record["text"].split()).encode()
+    if not normalized or len(normalized) > 8192 or hashlib.sha256(normalized).hexdigest() != citation["text_sha256"]:
+        raise ValueError("cited record text does not match the pinned Memex hash")
+    return record
+
+
+def codex_contains_record(raw, record, parse):
+    matches = 0
+    for line in raw.splitlines()[1:]:
+        if not line.strip():
+            continue
+        row = parse(line)
+        payload = row.get("payload")
+        if (row.get("type") != "response_item" or not isinstance(payload, dict)
+                or (payload.get("type"), payload.get("role"), payload.get("id"))
+                != ("message", "assistant", record.get("event_id"))):
+            continue
+        content = payload.get("content")
+        if isinstance(content, list):
+            content = "\n".join(part["text"] for part in content if isinstance(part, dict)
+                                and isinstance(part.get("text"), str))
+        matches += isinstance(content, str) and content.strip() == record["text"]
+    return matches == 1
+
+
+def memex_export(args):
+    capture = runpy.run_path(str(HERE / "hos-handover-capture"))
+    store = capture["STORE"]
+    try:
+        checkout, index, binary, artifacts, transcript = map(
+            canonical_absolute, (args.checkout, args.index_root, args.memex, args.artifact_root, args.native_transcript))
+        if (not re.fullmatch(r"drm_[a-f0-9]{16}", args.dream_id)
+                or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{4}", args.dream_generation)
+                or not re.fullmatch(r"rid1_[a-f0-9]{64}", args.record_id)):
+            raise ValueError("complete pinned Memex dream, generation and record IDs are required")
+        directory = store["cloud_directory"](artifacts)
+        info = artifacts.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("memory export requires a private artifact directory")
+        if artifacts.is_relative_to(index) or index.is_relative_to(artifacts):
+            raise ValueError("the private evidence directory and Memex index must be separate")
+        anchor = memex_export_anchor(store, args, checkout, artifacts, directory)
+        _, handover, ref, source_digest, assistant_events = anchor
+        checkpoint = handover["checkpoint"]
+        session = ref["session"]
+        with memex_reader(binary, index) as read:
+            flags = ("--root", "/index", "--non-interactive", "--no-update-check", "--format", "json")
+            raw_dream = read("dream", "show", args.dream_id, "--generation", args.dream_generation, *flags)
+            raw_record = read("show", "--record-id", args.record_id, "--machine", "local", "--max-chars", "8192", *flags)
+        dream, response = map(store["handover_json"], (raw_dream, raw_record))
+        record = verify_memex_record(dream, response, args, checkout, transcript, session)
+        native_root = transcript.parents[3]
+        native = capture["codex_log"](native_root, transcript, session, checkout, checkpoint["revision"],
+                                     store["cloud_directory"](native_root))
+        if (hashlib.sha256(native).hexdigest() != source_digest
+                or capture["codex_metadata"](native, checkout) != assistant_events
+                or not codex_contains_record(native, record, store["handover_json"])):
+            raise ValueError("cited record does not match the exact captured native rollout")
+        if memex_export_anchor(store, args, checkout, artifacts, directory) != anchor:
+            raise ValueError("approved export scope changed during verification")
+
+        payload = {"project": args.project, "repository": checkpoint["repository"],
+                   "revision": checkpoint["revision"], "source": "memex", "task": args.task,
+                   "provenance": {"dream_sha256": hashlib.sha256(raw_dream).hexdigest(),
+                                  "record_sha256": hashlib.sha256(raw_record).hexdigest(),
+                                  "transcript_evidence": ref["id"], "transcript_sha256": source_digest}}
+        data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        digest = hashlib.sha256(data).hexdigest()
+        name = f"memex-{digest}.json"
+        capture["put_artifact"](artifacts, name, data, directory)
+        print(json.dumps({"id": f"memex-{digest[:24]}", "task": args.task, "source": "memex",
+                          "path": name, "sha256": digest, "checkpoint_sequence": args.expect_sequence}))
+        return 0
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError, RuntimeError, subprocess.SubprocessError,
+            store["Fenced"], store["Conflict"], store["Usage"], store["NotFound"]):
+        print("FAILED: scoped Memex export refused or unavailable", file=sys.stderr)
+        return 1
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -384,6 +519,24 @@ def main():
     f.add_argument("--memex", required=True, help="canonical absolute executable matching the HOS Memex pin")
     f.add_argument("--query", required=True, help="bounded lexical search phrase")
     f.add_argument("--limit", type=int, default=5, help=f"maximum hits (1–{MEMEX_MAX_LIMIT})")
+    export = subs.add_parser(
+        "memex-export", help="prepare reviewed Memex evidence from one exact local citation",
+        epilog="Review the returned digest and use the separate handover-memory-attach command to attach it.",
+    )
+    for flag, description in (
+        ("project", "explicit HOS project"), ("holder", "current active owner"), ("task", "approved active task"),
+        ("checkout", "exact Git checkout recorded by the Codex rollout"),
+        ("artifact-root", "private evidence directory holding the attached capture"),
+        ("index-root", "explicit private Memex index to read"), ("memex", "absolute pinned Memex executable"),
+        ("dream-id", "complete reviewed dream ID"), ("dream-generation", "complete immutable dream generation"),
+        ("record-id", "complete independently selected native record ID"),
+        ("native-transcript", "exact canonical path of the captured Codex rollout"),
+        ("transcript-evidence", "attached HOS Codex transcript evidence ID"),
+    ):
+        export.add_argument("--" + flag, required=True, help=description)
+    export.add_argument("--generation", type=int, required=True)
+    export.add_argument("--expect-sequence", type=int, required=True)
+    export.add_argument("--approve", action="store_true", required=True, help="approve this index and exact citation")
     args = parser.parse_args()
     try:
         if args.cmd == "plan": return plan(args)
@@ -392,6 +545,7 @@ def main():
         if args.cmd == "observer": return observer(args)
         if args.cmd == "wire-graft": return wire_graft(args)
         if args.cmd == "memex-find": return memex_find(args)
+        if args.cmd == "memex-export": return memex_export(args)
     except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
         print("FAILED:", exc, file=sys.stderr)
         return 1

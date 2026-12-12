@@ -1,0 +1,117 @@
+{
+  "runtime": {
+    "configuration": "default0_8B",
+    "generator": "Qwen35MLKVGenerator",
+    "nominal_context_tokens": 2048,
+    "repository": "https://github.com/anubis770/coreml-llm",
+    "revision": "930f45aa63490a0bf49e59fd1558254ec1d07cb7"
+  },
+  "model": {
+    "bytes": 1261991992,
+    "count": 13,
+    "files": [
+      {
+        "git_blob_sha1": "f6823e049c53fbfcbb2f2ea07f1ce3687284688a",
+        "lfs_sha256": "a056cae81009bb18841aab7167790cb969e00e56fe2f29c5e4aaaf6723eae35a",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/chunk_a.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+        "size_bytes": 205360
+      },
+      {
+        "git_blob_sha1": "18497810c04163dde1f7ebb7fe821014fe65283a",
+        "lfs_sha256": "9eb275a882a565eb9b1f270f380d6b9f7e60e51f813c515ffab6a7c94f2ce415",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/chunk_a.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+        "size_bytes": 126178560
+      },
+      {
+        "git_blob_sha1": "b384e6041cc1a32f0cbff4529608a072f123a3b8",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/chunk_a.mlpackage/Manifest.json",
+        "size_bytes": 617
+      },
+      {
+        "git_blob_sha1": "7aeea6babd71cd3505069f615c70af60114023fd",
+        "lfs_sha256": "71f14a02694c1350201b6e4ec715358e763c62ce3f5b6919228a29aec1065d72",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/chunk_b.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+        "size_bytes": 213237
+      },
+      {
+        "git_blob_sha1": "892619d52e06aa7fe18dd0be708d20e93a775819",
+        "lfs_sha256": "fd3bb35fb307cc30379d9f3756b9f501b9aaeae0d568c80efae6c5035d2d6d31",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/chunk_b.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+        "size_bytes": 122974784
+      },
+      {
+        "git_blob_sha1": "9b5365ca87238a4bb2fb183bd451ea2888181431",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/chunk_b.mlpackage/Manifest.json",
+        "size_bytes": 617
+      },
+      {
+        "git_blob_sha1": "793f6feecb9046a85a420b1718544bc25905ac22",
+        "lfs_sha256": "1dab5eb1b29920e6f5946e05d00d14d9dc771061862999ed61d1d31ec42fe07d",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/chunk_c.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+        "size_bytes": 205430
+      },
+      {
+        "git_blob_sha1": "f8186d63a1ecbf38b9eb27b2a14d8863addbc52b",
+        "lfs_sha256": "fb6d202a14511a3c430c9e2f87ff8de21ca7529aebc8b44d1f75eb5be01cd974",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/chunk_c.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+        "size_bytes": 126178560
+      },
+      {
+        "git_blob_sha1": "258cb930894e803e5b085965da419a39c63f1aeb",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/chunk_c.mlpackage/Manifest.json",
+        "size_bytes": 617
+      },
+      {
+        "git_blob_sha1": "a23de64e3d9a6a35a75d56ac8339674d687acf12",
+        "lfs_sha256": "98b58e1d378713a23d8d5dc86ec07af491689134c4fe4b0e058bfd776b1d3689",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/chunk_d.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+        "size_bytes": 217017
+      },
+      {
+        "git_blob_sha1": "b82fc78c7605e33187eb1cf8768196ca366ebb3f",
+        "lfs_sha256": "498ce84015afdbbd01758756d9eefec5dc65f01a87a56df414f447f12db66887",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/chunk_d.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+        "size_bytes": 377257216
+      },
+      {
+        "git_blob_sha1": "ef71938df73407ce144be70829fcebda1d9094b4",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/chunk_d.mlpackage/Manifest.json",
+        "size_bytes": 617
+      },
+      {
+        "git_blob_sha1": "85f9fc2dd6ded382a2cace6db5dc31cbeb6ff062",
+        "lfs_sha256": "24375b3c4ceac14cb5a66efa63545eae9ca0f37a6b57ea7a713797784249771b",
+        "path": "qwen3_5_0_8b_decode_chunks_mlkv/embed_weight.bin",
+        "size_bytes": 508559360
+      }
+    ],
+    "license": "Apache-2.0",
+    "repository": "mlboydaisuke/qwen3.5-0.8B-CoreML",
+    "revision": "82700f499b705c64c594c42deff684ec0321bcce"
+  },
+  "tokenizer": {
+    "bytes": 12827598,
+    "count": 3,
+    "files": [
+      {
+        "git_blob_sha1": "715f0448b9d38103211f0ad88bbb4d6e4f4be8c9",
+        "path": "config.json",
+        "size_bytes": 2907
+      },
+      {
+        "git_blob_sha1": "a73a846725794819aa6e1c9e97d8dc9671c2006d",
+        "lfs_sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+        "path": "tokenizer.json",
+        "size_bytes": 12807982
+      },
+      {
+        "git_blob_sha1": "fae3ce993e07c092ad024dde45e592379fde91bb",
+        "path": "tokenizer_config.json",
+        "size_bytes": 16709
+      }
+    ],
+    "license": "Apache-2.0",
+    "repository": "Qwen/Qwen3.5-0.8B",
+    "revision": "2fc06364715b967f1860aea9cf38778875588b17"
+  }
+}

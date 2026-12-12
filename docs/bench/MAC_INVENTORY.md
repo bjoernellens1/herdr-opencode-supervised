@@ -168,6 +168,76 @@ memory pressure and swap. Stop the owned run at the existing warning guard.
 The read-only review selected and pinned the candidate. Model loading,
 placement and task acceptance remain pending.
 
+#### Guarded fallback smoke
+
+Run the pressure-only check on the Mac before preparing any transfer:
+
+```sh
+python3 docs/bench/mac-mlkv-smoke.py preflight
+```
+
+Exit 75 means the native guard denied admission. Prepare artifacts only
+after a successful check and operator approval. [The file manifest](mac-mlkv-pins.json)
+lists the exact repository revision and relative path for every model and
+tokenizer file. Place the two trees in separate private directories. Each
+Hugging Face path is obtained from the corresponding immutable revision's
+`resolve/<revision>/<path>` endpoint. The fixture has no downloader.
+
+Build [the Swift fixture](mac-mlkv-smoke.swift) as `hos-mlkv-smoke` in a
+private copy of the exact CoreMLLLM source. Ensure its existing
+`Package.resolved` and cached dependencies match the pinned source. The
+reviewed checkout resolves Swift Transformers 1.3.0 at
+`b38443e44d93eca770f2eb68e2a4d0fa100f9aa2`. Copy the Swift source into
+`Sources/HOSMLKVSmoke/main.swift`. Add this product and target to the
+respective `Package.swift` arrays:
+
+```swift
+.executable(name: "hos-mlkv-smoke", targets: ["HOSMLKVSmoke"]),
+```
+
+```swift
+.executableTarget(
+    name: "HOSMLKVSmoke",
+    dependencies: ["CoreMLLLM", .product(name: "Tokenizers", package: "swift-transformers")],
+    swiftSettings: [.swiftLanguageMode(.v5)]
+),
+```
+
+Build that single product using the private offline cache. Set
+`private_package` to the canonical path of the copy before running this
+command. Stop if the pressure guard fails or dependencies cannot resolve
+from the verified cache.
+
+```sh
+python3 docs/bench/mac-mlkv-smoke.py preflight &&
+/usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' \
+  /usr/bin/xcrun swift build --package-path "$private_package" \
+  --only-use-versions-from-resolved-file --jobs 2 -c release --product hos-mlkv-smoke
+```
+
+With other accelerator benchmarks idle, use the executable just built and
+an unused evidence directory with an existing parent. Set `model_dir`,
+`tokenizer_dir` and `evidence_dir` to the selected private directories.
+
+```sh
+python3 docs/bench/mac-mlkv-smoke.py run \
+  --model-dir "$model_dir" --tokenizer-dir "$tokenizer_dir" \
+  --runner "$private_package/.build/release/hos-mlkv-smoke" \
+  --evidence-dir "$evidence_dir"
+```
+
+The guard checks pressure before reading the inputs and while copying
+them into its private scratch directory. The isolated child checks the four
+freshly compiled packages, loads the private tree, and runs an offline
+prompt with a decoy value and a 16-token limit. The child has network
+access and Documents reads denied. During compilation, loading and
+prediction the controller stops and reaps the owned child if pressure
+leaves normal or the 120-second deadline expires. It then removes its
+scratch directory. Use `receipt.json` and `runner.log` for the scoped
+answer and timing evidence. Associate any separate ANE measurements with
+the recorded PID during generation. The launcher leaves ANE placement
+unverified.
+
 ## Next acceptance gates
 
 Prepare matched synthetic tasks and independent checks using the existing

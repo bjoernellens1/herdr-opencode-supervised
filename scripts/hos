@@ -3002,17 +3002,21 @@ def chat_request(backend, model, prompt, max_tokens=128, timeout=300):
 
 class LoadDriver(threading.Thread):
     """Sustained load: fixed prompts (with a counter nonce, so no prefix-cache hits) in a loop until stopped."""
-    def __init__(self, backend, model):
+    def __init__(self, backend, model, *, track_requests=False):
         super().__init__(daemon=True)
         self.backend, self.model = backend, model
         self.halt = threading.Event()
         self.tokens, self.seconds, self.requests, self.errors = 0, 0.0, 0, []
+        self.request_spans = [] if track_requests else None
 
     def run(self):
         n = 0
         while not self.halt.is_set():
             try:
+                started = time.monotonic()
                 tokens, secs = chat_request(self.backend, self.model, f"[{n}] {LOAD_PROMPTS[n % len(LOAD_PROMPTS)]}")
+                if self.request_spans is not None and tokens > 0:
+                    self.request_spans.append((started, time.monotonic()))
                 self.tokens += tokens; self.seconds += secs; self.requests += 1
             except Exception as exc:  # recorded and judged by the thresholds; the load must not die silently
                 self.errors.append(repr(exc))
@@ -3040,6 +3044,19 @@ def merge_load(drivers):
     tokens, secs = sum(d.tokens for d in drivers), sum(d.seconds for d in drivers)
     return {"tokens": tokens, "seconds": secs, "requests": sum(d.requests for d in drivers),
             "tps": tokens / secs if secs else None, "errors": [e for d in drivers for e in d.errors]}
+
+def longest_request_overlap(first, second):
+    """Longest intersection between two ordered lists of successful request intervals."""
+    first_spans, second_spans = iter(first), iter(second)
+    left, right = next(first_spans, None), next(second_spans, None)
+    longest = 0.0
+    while left is not None and right is not None:
+        longest = max(longest, min(left[1], right[1]) - max(left[0], right[0]))
+        if left[1] < right[1]:
+            left = next(first_spans, None)
+        else:
+            right = next(second_spans, None)
+    return longest
 
 class MemSampler(threading.Thread):
     def __init__(self, interval=1.0):
@@ -3095,10 +3112,14 @@ def evaluate_worker_overlap(report, th):
     rounds = report.get("rounds", [])
     checks = [check("completed rounds", len(rounds), th["pairs"],
                     len(rounds) >= th["pairs"] and report.get("status") == "completed")]
+    overlapping = sum(0 < (r.get("request_overlap_s") or 0) < math.inf for r in rounds)
+    checks.append(check("rounds with overlapping requests", overlapping, len(rounds),
+                        bool(rounds) and overlapping == len(rounds)))
     for side in ("gpu", "npu"):
-        drops = [-pct_change(r[side + "_both"], r[side + "_alone"]) for r in rounds
-                 if r.get(side + "_alone") and r.get(side + "_both")]
-        med = statistics.median(drops) if drops else None
+        alone, both = side + "_alone", side + "_both"
+        drops = [-pct_change(r[both], r[alone]) for r in rounds
+                 if all(0 < (r.get(key) or 0) < math.inf for key in (alone, both))]
+        med = statistics.median(drops) if rounds and len(drops) == len(rounds) else None
         checks.append(check(f"median {side.upper()} tokens/s drop when both run", med, th["max_drop"],
                             med is not None and med <= th["max_drop"], "%"))
     errors = [e for r in rounds for e in r.get("errors", [])]
@@ -3257,20 +3278,26 @@ def validate_worker_overlap(args):
                 gpu_alone = drive("gpu", gpu_model, args.load_seconds)
                 start("npu", npu_model)
                 chat_request("npu", npu_model, "warm up")
-                both = {"gpu": LoadDriver("gpu", gpu_model), "npu": LoadDriver("npu", npu_model)}
-                for d in both.values():
-                    d.start()
+                both = {"gpu": LoadDriver("gpu", gpu_model, track_requests=True),
+                        "npu": LoadDriver("npu", npu_model, track_requests=True)}
                 try:
+                    for d in both.values():
+                        d.start()
                     both["gpu"].halt.wait(args.load_seconds)
                 finally:
                     for d in both.values():
-                        d.finish()
+                        d.halt.set()
+                    for d in both.values():
+                        if d.ident is not None:
+                            d.finish()
                 stop("gpu")
                 npu_alone = drive("npu", npu_model, args.load_seconds)
                 stop("npu")
                 drivers = [gpu_alone, npu_alone, *both.values()]
+                overlap_s = longest_request_overlap(both["gpu"].request_spans, both["npu"].request_spans)
                 report["rounds"].append({"round": i + 1, "gpu_alone": gpu_alone.tps, "npu_alone": npu_alone.tps,
                                          "gpu_both": both["gpu"].tps, "npu_both": both["npu"].tps,
+                                         "request_overlap_s": overlap_s,
                                          "errors": [e for d in drivers for e in d.errors]})
             report["status"] = "completed"
     except BaseException as exc:

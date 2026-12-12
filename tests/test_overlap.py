@@ -179,7 +179,8 @@ class Evaluation(unittest.TestCase):
 
     def worker_report(self, gpu=(100, 90), npu=(20, 18), **over):
         report = {"status": "completed", "kernel_log_available": True, "kernel_errors": [], "mem": {"min_gib": 40.0},
-                  "rounds": [{"gpu_alone": gpu[0], "gpu_both": gpu[1], "npu_alone": npu[0], "npu_both": npu[1], "errors": []}] * 3}
+                  "rounds": [{"gpu_alone": gpu[0], "gpu_both": gpu[1], "npu_alone": npu[0], "npu_both": npu[1],
+                              "request_overlap_s": 1.0, "errors": []} for _ in range(3)]}
         report.update(over)
         return report
 
@@ -189,6 +190,18 @@ class Evaluation(unittest.TestCase):
         self.assertFalse(self.passed(hos.evaluate_worker_overlap(self.worker_report(npu=(20, 16)), self.TH)))
         self.assertFalse(self.passed(hos.evaluate_worker_overlap(self.worker_report(kernel_errors=["x"]), self.TH)))
         self.assertFalse(self.passed(hos.evaluate_worker_overlap(self.worker_report(mem={"min_gib": 1.0}), self.TH)))
+
+    def test_worker_overlap_requires_evidence_in_every_round(self):
+        for key in ("gpu_alone", "gpu_both", "npu_alone", "npu_both", "request_overlap_s"):
+            for value in (0, None):
+                with self.subTest(key=key, value=value):
+                    report = self.worker_report()
+                    report["rounds"][1][key] = value
+                    self.assertFalse(self.passed(hos.evaluate_worker_overlap(report, self.TH)))
+
+    def test_request_overlap_requires_a_positive_intersection(self):
+        self.assertEqual(hos.longest_request_overlap([(0, 2), (4, 7)], [(2, 4), (7, 8)]), 0)
+        self.assertEqual(hos.longest_request_overlap([(0, 2), (4, 7)], [(1, 5), (5, 8)]), 2)
 
     def test_parsers(self):
         self.assertEqual(hos.parse_workload_time("a\nElapsed: 12.5 s\nTotal time = 13.25 s\n", hos.DEFAULT_TIME_RE), 13.25)
@@ -283,9 +296,27 @@ class Validation(Base):
     def test_worker_overlap_pass_and_cleanup(self):
         args = argparse.Namespace(pairs=2, npu_profile="light", out=str(self.root / "w"), mem_floor_gib=None,
                                   load_seconds=0.05, max_tps_drop=15.0, what="worker-overlap")
-        with patch.object(hos, "require_local_gpu_model"), patch("sys.stdout", new_callable=io.StringIO) as out:
+        pair = threading.Barrier(2)
+        reservations = []
+
+        def request(backend, model, prompt):
+            if prompt.startswith("[0]") and self.events[-1] == "ctl-start-hos-npu.service":
+                names = ("gpu", "npu", hos.experiment_lock("gpu"), hos.experiment_lock("npu"))
+                reservations.append(tuple(hos.lease_status(name) for name in names))
+                pair.wait(timeout=1)
+            return 100, 5.0
+
+        with patch.object(hos, "require_local_gpu_model"), patch.object(hos, "chat_request", side_effect=request), \
+             patch("sys.stdout", new_callable=io.StringIO) as out:
             self.assertEqual(hos.validate(args), 0)
         self.assertNotIn("touch ", out.getvalue())
+        report = json.loads(next((self.root / "w").glob("*.json")).read_text())
+        self.assertTrue(report["within_reference"])
+        self.assertEqual(len(report["rounds"]), 2)
+        self.assertTrue(all(r["request_overlap_s"] > 0 for r in report["rounds"]))
+        self.assertEqual(reservations, [("held",) * 4] * 4)
+        for name in ("gpu", "npu", hos.experiment_lock("gpu"), hos.experiment_lock("npu")):
+            self.assertEqual(hos.lease_status(name), "free")
         self.assertEqual(self.events[-2:], ["stop-npu", "stop-gpu"])
         self.assertIn("ctl-start-hos-gpu.service", self.events)
 

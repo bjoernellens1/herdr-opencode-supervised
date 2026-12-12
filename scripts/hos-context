@@ -493,6 +493,7 @@ def memex_export(args):
         anchor = transcript_export_anchor(store, args, checkout, artifacts, directory)
         _, handover, ref, source_digest, assistant_events = anchor
         checkpoint = handover["checkpoint"]
+        branch = checkpoint.get("branch")
         source, session = ref["source"], ref["session"]
         with memex_reader(binary, index) as read:
             flags = ("--root", "/index", "--non-interactive", "--no-update-check", "--format", "json")
@@ -512,7 +513,7 @@ def memex_export(args):
             count = capture["claude_metadata"](native, session, checkout)
             contains_record = claude_contains_record
         if (hashlib.sha256(native).hexdigest() != source_digest or count != assistant_events
-                or not contains_record(native, record, store["handover_json"], branch=checkpoint.get("branch"))):
+                or not contains_record(native, record, store["handover_json"], branch=branch)):
             raise ValueError("cited record does not match the exact captured native transcript")
         if transcript_export_anchor(store, args, checkout, artifacts, directory) != anchor:
             raise ValueError("approved export scope changed during verification")
@@ -522,6 +523,8 @@ def memex_export(args):
                    "provenance": {"dream_sha256": hashlib.sha256(raw_dream).hexdigest(),
                                   "record_sha256": hashlib.sha256(raw_record).hexdigest(),
                                   "transcript_evidence": ref["id"], "transcript_sha256": source_digest}}
+        if branch is not None:
+            payload["branch"] = branch
         data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
         digest = hashlib.sha256(data).hexdigest()
         name = f"memex-{digest}.json"

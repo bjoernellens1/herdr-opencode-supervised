@@ -332,9 +332,13 @@ class NativeHandoverCapture(unittest.TestCase):
         pin = ("--holder", "codex", "--generation", "1")
         artifacts = ("--artifact-root", str(self.artifacts))
 
-        def save(sequence, *refs):
-            self.supervisor("handover-save", *pin, "--expect-sequence", str(sequence),
-                            data=dict(checkpoint, evidence=list(refs)))
+        def save(sequence, *refs, branch=None):
+            payload = dict(checkpoint, evidence=list(refs))
+            checkout = ()
+            if branch is not None:
+                payload["branch"] = branch
+                checkout = ("--checkout", str(self.repo))
+            self.supervisor("handover-save", *pin, "--expect-sequence", str(sequence), *checkout, data=payload)
 
         def exported(source, fields):
             raw = json.dumps({"project": PROJECT, "repository": "team/hos", "revision": revision,
@@ -379,6 +383,32 @@ class NativeHandoverCapture(unittest.TestCase):
         self.assertEqual(verified[replacement["id"]]["status"], "verified")
         self.assertTrue(all(verified[ref["id"]] == {"status": "stale"} for ref in exported_refs))
         self.assertIn("stale", attach(exported_refs[0], 5, expect=4))
+
+        approved = self.git("symbolic-ref", "HEAD").strip()
+        legacy = exported_refs[0]
+        save(5, original, legacy, branch=approved)
+        verified = self.supervisor("handover-context", *artifacts)["verification"]["evidence"]
+        self.assertEqual(verified[legacy["id"]], {"status": "stale"})
+        self.assertIn("stale", attach(legacy, 6, expect=4))
+        provenance = {"dream_sha256": "a" * 64, "record_sha256": "a" * 64,
+                      "transcript_evidence": original["id"], "transcript_sha256": original_digest}
+        bound = exported("memex", {"provenance": provenance, "branch": approved})
+        malformed = exported("memex", {"provenance": provenance, "branch": None})
+        self.assertIn("conflicting", attach(malformed, 6, expect=4))
+        self.assertTrue(attach(bound, 6)["added"])
+        verified = self.supervisor("handover-context", *artifacts)["verification"]["evidence"]
+        self.assertEqual(verified[bound["id"]], {"status": "verified"})
+
+        self.git("switch", "-q", "-c", "same-head-alias")
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), revision)
+        alias = self.git("symbolic-ref", "HEAD").strip()
+        save(7, original, legacy, bound, branch=alias)
+        checked = self.supervisor("handover-context", *artifacts)
+        self.assertEqual(checked["handover"]["checkpoint"]["branch"], alias)
+        self.assertEqual(checked["verification"]["evidence"][original["id"]]["status"], "verified")
+        self.assertEqual(checked["verification"]["evidence"][bound["id"]], {"status": "stale"})
+        self.assertIn("stale", attach(bound, 8, expect=4))
+        self.assertEqual(self.supervisor("handover-read")["handover"]["sequence"], 8)
 
     def test_codex_refuses_changed_revision_or_native_scope(self):
         sessions, events = self.codex_source()

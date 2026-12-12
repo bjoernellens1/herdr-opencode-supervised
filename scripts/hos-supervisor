@@ -2637,7 +2637,13 @@ def memory_export_binding(root, ref, payload, project, checkpoint, root_identity
             or capture["id"] != f"{native_source}-{capture['sha256'][:24]}"
             or capture["path"] != f"{native_source}-{capture['sha256']}.jsonl"):
         return "conflicting"
-    if source == "claude-mem" and (native_source == "claude" or "branch" in payload):
+    if source == "memex":
+        branch = payload.get("branch")
+        if "branch" in payload and not handover_branch(branch):
+            return "conflicting"
+        if branch != checkpoint.get("branch"):
+            return "stale"
+    elif source == "claude-mem" and (native_source == "claude" or "branch" in payload):
         branch = payload.get("branch")
         if not handover_branch(branch):
             return "conflicting"

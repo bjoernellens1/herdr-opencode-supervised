@@ -24,9 +24,11 @@ SCRIPTS=(hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server ho
          hos_pi_worker.py hos_gpu_activity.py hos_xdna_activity.py hos_overlap_measure.py
          hos_rocp_session.py hos_rocp_unit.py hos_rocp_activity.py hos_rocp_lifecycle.py hos_rocp_clock.py)
 PROFILER_WITNESS=gufo-profiler-clock.py
+PI_NUMBERED_READ=hos-numbered-read.mjs
 PRESERVED_COMMANDS=(hos-quota-hook hos-cloud-resume hos-managed-chat)
 STRICT_PLUGIN=hos-strict-scoped-gpu
 REQUIRED_RELEASE_FILES=("${SCRIPTS[@]/#/scripts/}" "docs/bench/$PROFILER_WITNESS"
+  "pi-extensions/$PI_NUMBERED_READ"
   "opencode-plugins/$STRICT_PLUGIN/index.js" scripts/opencode-wrapper.sh
   config/opencode.json context/extensions.json context/claude-mem.json)
 
@@ -147,6 +149,7 @@ targets() {
   local s u t
   for s in "${SCRIPTS[@]}"; do printf 'lib/%s\t%s\n' "$s" "$LIB_DIR/$s"; done
   printf 'lib/%s\t%s\n' "$PROFILER_WITNESS" "$LIB_DIR/$PROFILER_WITNESS"
+  printf 'lib/%s\t%s\n' "$PI_NUMBERED_READ" "$LIB_DIR/$PI_NUMBERED_READ"
   printf 'lib/%s.js\t%s\n' "$STRICT_PLUGIN" "$LIB_DIR/$STRICT_PLUGIN/index.js"
   printf 'bin/hos\t%s\n' "$BIN_DIR/hos"
   printf 'bin/hos-activate\t%s\n' "$BIN_DIR/hos-activate"
@@ -430,6 +433,7 @@ do_activate() {
   mkdir -p "$LIB_DIR" "$BIN_DIR" "$SYSTEMD_DIR" "$CONFIG_DIR"
   for s in "${SCRIPTS[@]}"; do install -m 755 "$release/scripts/$s" "$LIB_DIR/$s"; done
   install -m 755 "$release/docs/bench/$PROFILER_WITNESS" "$LIB_DIR/$PROFILER_WITNESS"
+  install -m 600 "$release/pi-extensions/$PI_NUMBERED_READ" "$LIB_DIR/$PI_NUMBERED_READ"
   [[ -d "$LIB_DIR/$STRICT_PLUGIN" ]] || install -d -m 700 "$LIB_DIR/$STRICT_PLUGIN"
   install -m 600 "$release/opencode-plugins/$STRICT_PLUGIN/index.js" "$LIB_DIR/$STRICT_PLUGIN/index.js"
   ln -sfn "$LIB_DIR/hos" "$BIN_DIR/hos"

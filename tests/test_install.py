@@ -80,6 +80,9 @@ class InstallRoundTrip(unittest.TestCase):
         plugin = repo / "opencode-plugins/hos-strict-scoped-gpu"
         plugin.mkdir(parents=True)
         (plugin / "index.js").write_text("fixture plugin\n")
+        extension = repo / "pi-extensions/hos-numbered-read.mjs"
+        extension.parent.mkdir()
+        extension.write_text("// fixture Pi extension\n")
         (repo / "context" / "extensions.json").write_text('{"ext": "repo"}')
         (repo / "context" / "claude-mem.json").write_text('{"mem": "repo"}')
         (repo / "config" / "opencode.json").write_text('{"models": "release"}')
@@ -377,11 +380,13 @@ cat <<'STATUS'"""))
             self.assertEqual(os.readlink(bindir / n), str(lib / n))
         driver = repo / "scripts" / "hos_pi_worker.py"
         self.assertEqual((lib / driver.name).read_bytes(), driver.read_bytes())
+        extension = repo / "pi-extensions/hos-numbered-read.mjs"
+        self.assertEqual((lib / extension.name).read_bytes(), extension.read_bytes())
         self.assertEqual((lib / "context" / "extensions.json").read_text(), '{"ext": "repo"}')
         self.assertEqual((lib / "context" / "claude-mem.json").read_text(), '{"mem": "repo"}')
         m = next((self.tmp / "state" / "repair-backups").iterdir()) / "manifest.txt"
         for rel in ("lib/hos-activate\t", "bin/hos-activate\t", "lib/hos-context\t", "lib/hos-context-eval\t",
-                    "lib/hos_pi_worker.py\t",
+                    "lib/hos_pi_worker.py\t", "lib/hos-numbered-read.mjs\t",
                     "bin/hos-context\t", "bin/hos-context-eval\t",
                     "context/extensions.json\t", "context/claude-mem.json\t", "context/release-extensions.json\t"):
             self.assertIn(rel, m.read_text(), rel)

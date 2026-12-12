@@ -125,7 +125,8 @@ def run_case(hos, invocation, name, payload, floor):
     before = metric_sample(hos, invocation)
     with watch_memory(hos, floor) as readings:
         started = time.monotonic()
-        status, reply = VISION["post"](payload, timeout=30)
+        body = {**payload, "cache_prompt": False, "cache_persist": False}
+        status, reply = VISION["post"](body, timeout=30)
         elapsed = time.monotonic() - started
     after = metric_sample(hos, invocation)
     score = VISION["score_response"](name, reply)

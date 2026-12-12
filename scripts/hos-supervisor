@@ -112,8 +112,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS supervisor_one_pending_action ON supervisor_ac
 CREATE TABLE IF NOT EXISTS pi_action_custody(
     project TEXT NOT NULL, action_id TEXT NOT NULL, report_id TEXT NOT NULL UNIQUE,
     native TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(project, action_id));
+CREATE TABLE IF NOT EXISTS native_report_sources(
+    project TEXT NOT NULL, report_id TEXT NOT NULL, action_id TEXT NOT NULL,
+    reference TEXT NOT NULL, holder TEXT NOT NULL, generation INTEGER NOT NULL,
+    target TEXT NOT NULL, payload_sha256 TEXT NOT NULL, digest TEXT NOT NULL,
+    PRIMARY KEY(project, report_id));
 """
 
+NATIVE_REPORT_SOURCE_FIELDS = ("project", "report_id", "action_id", "reference", "holder", "generation",
+                               "target", "payload_sha256")
 SIGNAL_KINDS = ("quota_exhausted", "quota_recovered", "api_error")
 QUOTA_KINDS = ("quota_exhausted", "quota_recovered")
 DEFAULT_QUOTA_MAX_AGE = 21600.0
@@ -311,6 +318,10 @@ def cmd_report(args):
     custody = parse_pi_custody(args.pi_custody) if args.pi_custody is not None else None
     if custody is not None and not args.spawn:
         raise Usage("Pi custody requires a fenced managed spawn report")
+    if args.native_provenance:
+        action_scope(args)
+        if not args.spawn:
+            raise Usage("native provenance requires a fenced managed spawn report")
     db = connect(args.project)
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -335,7 +346,12 @@ def cmd_report(args):
             digest = pi_custody_digest(args.project, args.spawn, rid, args.reference, action["target"],
                                        action["payload_sha256"], args.worker, generation, args.text, encoded)
             publication = (args.project, args.spawn, rid, encoded, digest)
-        existing = db.execute("SELECT body FROM reports WHERE id=? AND project=?",
+        native_source = None
+        if args.native_provenance:
+            source = (args.project, rid, args.spawn, args.reference, args.holder, generation,
+                      action["target"], action["payload_sha256"])
+            native_source = (*source, native_report_source_digest(source, args.worker, args.text))
+        existing = db.execute("SELECT body, worker, generation FROM reports WHERE id=? AND project=?",
                               (rid, args.project)).fetchone()
         if existing:
             if existing["body"] != args.text:
@@ -345,6 +361,14 @@ def cmd_report(args):
                                       publication[:2]).fetchone()
                 if previous is None or tuple(previous) != publication:
                     raise Conflict("report ID does not have the same committed Pi custody")
+            if native_source is not None:
+                previous = db.execute(
+                    "SELECT project,report_id,action_id,reference,holder,generation,target,payload_sha256,digest "
+                    "FROM native_report_sources WHERE project=? AND report_id=?", (args.project, rid),
+                ).fetchone()
+                if (previous is None or tuple(previous) != native_source
+                        or (existing["worker"], existing["generation"]) != (args.worker, generation)):
+                    raise Conflict("report ID does not have the same committed native provenance")
             db.rollback()
             print(json.dumps({"id": rid, "duplicate": True}))
             return EXIT_OK
@@ -352,6 +376,10 @@ def cmd_report(args):
                    (rid, args.project, args.worker, args.text, time.time(), generation))
         if publication is not None:
             db.execute("INSERT INTO pi_action_custody VALUES (?,?,?,?,?)", publication)
+        if native_source is not None:
+            db.execute("INSERT INTO native_report_sources "
+                       "(project,report_id,action_id,reference,holder,generation,target,payload_sha256,digest) "
+                       "VALUES (?,?,?,?,?,?,?,?,?)", native_source)
         journal(db, args.project, "report", {"id": rid, "worker": args.worker, "generation": generation})
         db.commit()
         print(json.dumps({"id": rid, "duplicate": False}))
@@ -380,6 +408,35 @@ def parse_pi_custody(raw):
 def pi_custody_digest(project, action, report, reference, target, payload, worker, generation, body, native):
     data = ["hos-pi-custody-v1", project, action, report, reference, target, payload, worker, generation, body, native]
     return hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
+
+
+def native_report_source_digest(source, worker, body):
+    data = ["hos-native-report-source-v1", *source, worker, body]
+    return hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
+
+
+def cmd_native_report_source(args):
+    action_scope(args)
+    with closing(connect(args.project, readonly=True)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_report_sources'").fetchone() is None:
+            raise NotFound("report has no committed native provenance")
+        row = db.execute(
+            "SELECT n.*,r.worker,r.body FROM native_report_sources n "
+            "JOIN reports r ON r.project=n.project AND r.id=n.report_id AND r.generation=n.generation "
+            "JOIN supervisor_actions a ON a.project=n.project AND a.id=n.action_id AND a.kind='spawn' "
+            "AND a.state='applied' AND a.reference=n.reference AND a.holder=n.holder AND a.generation=n.generation "
+            "AND a.target=n.target AND a.payload_sha256=n.payload_sha256 WHERE n.project=? AND n.report_id=?",
+            (args.project, args.id),
+        ).fetchone()
+    if row is None:
+        raise NotFound("report has no committed native provenance")
+    source = tuple(row[key] for key in NATIVE_REPORT_SOURCE_FIELDS)
+    if row["digest"] != native_report_source_digest(source, row["worker"], row["body"]):
+        raise Conflict("native provenance does not match the committed report and spawn")
+    result = dict(zip(NATIVE_REPORT_SOURCE_FIELDS, source))
+    result.update(worker=row["worker"], report_sha256=hashlib.sha256(row["body"].encode()).hexdigest())
+    print(json.dumps(result))
+    return EXIT_OK
 
 
 def cmd_pi_custody(args):
@@ -2508,12 +2565,16 @@ def main(argv=None):
     s.add_argument("--reference", help="exact managed native worker reference")
     s.add_argument("--holder", help="expected active holder")
     s.add_argument("--generation", type=int, help="expected active generation")
-    s.add_argument("--pi-custody", help="native Pi evidence to commit with the fenced report")
+    provenance = s.add_mutually_exclusive_group()
+    provenance.add_argument("--pi-custody", help="native Pi evidence to commit with the fenced report")
+    provenance.add_argument("--native-provenance", action="store_true", help="persist the fenced native spawn identity")
     identity = s.add_mutually_exclusive_group()
     identity.add_argument("--id", help="explicit identity for a report or its retries")
     identity.add_argument("--producer", help="stable identity when the worker display name can change")
     s = sub.add_parser("pi-custody", help="read the joined committed report and exact native Pi custody")
     s.add_argument("id", help="applied managed spawn action ID")
+    s = sub.add_parser("native-report-source", help="read the applied native spawn bound to a committed report")
+    s.add_argument("id", help="report ID")
     s = sub.add_parser("inbox", help="list the project's reports, oldest first")
     s.add_argument("--unacked", action="store_true")
     add_checkpoint_scope(s)
@@ -2700,7 +2761,7 @@ def main(argv=None):
     args.project_explicit = project is not None
     args.project = project or "default"
     handlers = {"init": cmd_init, "owner": cmd_owner, "policy": cmd_policy, "report": cmd_report,
-                "pi-custody": cmd_pi_custody, "inbox": cmd_inbox,
+                "pi-custody": cmd_pi_custody, "native-report-source": cmd_native_report_source, "inbox": cmd_inbox,
                 "ack": cmd_ack, "check": cmd_check, "transfer": cmd_transfer, "handback": cmd_handback,
                 "claim": cmd_claim, "journal": cmd_journal, "signal": cmd_signal, "signals": cmd_signals,
                 "quota-status": cmd_quota_status, "activation-plan": cmd_activation_plan,

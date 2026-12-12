@@ -154,8 +154,10 @@ unrelated snapshots leave the quota state alone.
 
 On the watcher, rolling notifications can report exhaustion or suggest a recovery check for an
 active episode. A recovery check sends one correlated `account/rateLimits/read` at a time, with
-a five-second deadline and up to two distinct window observations per exhaustion signal on the
-connection. A newer notification can supersede an outstanding read. Recovery requires a complete
+a five-second deadline and up to two reads per exhaustion signal on the connection. A newer
+notification can supersede an outstanding read. A failed recovery write emits a redacted
+diagnostic. If another notification repeats that window, the watcher can use its remaining
+read to verify recovery again. Recovery requires a complete
 response that covers the episode's windows, honors the reset times reported by the notifications,
 and explicitly sets `ordinaryUsageAllowed: true`. The store compares the exhaustion ID again
 when writing recovery. [Codex 0.177.3 account protocol](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server-protocol/src/protocol/v2/account.rs)

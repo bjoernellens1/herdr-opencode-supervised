@@ -310,6 +310,19 @@ def cmd_report(args):
     try:
         row = owner_row(db, args.project)
         generation = row["generation"] if row else 0
+        if any(value is not None for value in (args.spawn, args.reference, args.holder, args.generation)):
+            if (not args.id or not isinstance(args.spawn, str) or not IDENTITY.fullmatch(args.spawn)
+                    or not isinstance(args.reference, str) or not re.fullmatch(r"[a-f0-9]{32}:t[0-9a-z]+", args.reference)
+                    or not isinstance(args.holder, str) or not IDENTITY.fullmatch(args.holder)
+                    or args.generation is None or args.generation < 1):
+                raise Usage("managed worker report requires an ID and exact spawn, reference, holder and generation")
+            if require_current(db, args.project, args.holder, args.generation) is None:
+                raise Fenced("FENCED: managed worker report has no current project owner")
+            action = action_row(db, args.project, args.spawn)
+            if (action is None or (action["kind"], action["state"], action["reference"],
+                                   action["holder"], action["generation"])
+                    != ("spawn", "applied", args.reference, args.holder, args.generation)):
+                raise Fenced("FENCED: managed worker report has no matching applied spawn")
         existing = db.execute("SELECT body FROM reports WHERE id=? AND project=?",
                               (rid, args.project)).fetchone()
         if existing:
@@ -2361,6 +2374,10 @@ def main(argv=None):
     s = sub.add_parser("report", help="store a durable report (dedupes by id)")
     s.add_argument("--worker", required=True)
     s.add_argument("--text", required=True)
+    s.add_argument("--spawn", help="fence a managed worker report to this applied spawn")
+    s.add_argument("--reference", help="exact managed native worker reference")
+    s.add_argument("--holder", help="expected active holder")
+    s.add_argument("--generation", type=int, help="expected active generation")
     identity = s.add_mutually_exclusive_group()
     identity.add_argument("--id", help="explicit identity for a report or its retries")
     identity.add_argument("--producer", help="stable identity when the worker display name can change")

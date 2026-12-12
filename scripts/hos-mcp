@@ -40,6 +40,7 @@ RESUME_NPU_ENV = "HOS_MCP_CLOUD_RESUME_NPU"
 RESUME_NPU_DIGEST_ENV = "HOS_MCP_CLOUD_RESUME_NPU_SHA256"
 RESUME_TOOLS = ("hos_handover", "hos_inbox", "hos_ack")
 RESUME_READS = {"hos_handover", "hos_inbox"}
+RESUME_ACK_UNCERTAIN = "Acknowledgment outcome is unknown. Retry hos_ack with the same report ID."
 READ_ONLY_ANNOTATIONS = {"readOnlyHint": True, "idempotentHint": True, "destructiveHint": False, "openWorldHint": False}
 RESUME_FIELDS = {"project", "holder", "provider", "generation", "attempt", "checkpoint_sequence",
                  "nonce", "session", "enrollment", "worktree", "revision"}
@@ -909,8 +910,15 @@ def call_resume_tool(name, arguments):
         if set(arguments) != {"id"} or not isinstance(report_id, str) or not 1 <= len(report_id) <= 512:
             raise ValueError("Resumed acknowledgment requires one report ID")
         command = ("ack", *scope, "--", report_id)
-    result = supervisor("--project", receipt["project"], *command)
+    try:
+        result = supervisor("--project", receipt["project"], *command)
+    except (OSError, sp.SubprocessError) as exc:
+        if name == "hos_ack":
+            raise RuntimeError(RESUME_ACK_UNCERTAIN) from exc
+        raise
     if result.returncode:
+        if name == "hos_ack" and result.returncode not in (2, 3, 4):
+            raise RuntimeError(RESUME_ACK_UNCERTAIN)
         raise RuntimeError(f"FENCED: {receipt['provider'].title()} resume ownership or approved checkpoint check failed")
     return result.stdout.strip()
 

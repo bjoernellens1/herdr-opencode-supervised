@@ -181,6 +181,22 @@ class CloudResumeTools(unittest.TestCase):
         with self.assertRaises(KeyError):
             self.call("hos_spawn", {})
 
+    def test_resumed_ack_distinguishes_lost_outcome_from_definite_rejection(self):
+        self.write(self.receipt_path, self.receipt)
+        uncertain = "Acknowledgment outcome is unknown. Retry hos_ack with the same report ID."
+        fenced = "FENCED: Claude resume ownership or approved checkpoint check failed"
+        cases = ((-9, uncertain), (1, uncertain), (3, fenced), (4, fenced))
+        for status, expected in cases:
+            with self.subTest(status=status), patch.object(self.mcp, "supervisor", return_value=SimpleNamespace(
+                    returncode=status, stdout="", stderr="private controller diagnostic")):
+                result = self.call("hos_ack", {"id": "pending"})
+                self.assertTrue(result["isError"])
+                self.assertEqual(result["content"][0]["text"], expected)
+        with patch.object(self.mcp, "supervisor", side_effect=subprocess.TimeoutExpired("private command", 1)):
+            result = self.call("hos_ack", {"id": "pending"})
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["content"][0]["text"], uncertain)
+
     def pi_scope(self):
         worktree, package = self.root / "worker", self.root / "pi"
         worktree.mkdir()

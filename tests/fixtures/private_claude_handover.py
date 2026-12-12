@@ -137,6 +137,9 @@ class FixtureResumeMessages(FixtureMessages):
             tools.append(("hos_spawn", self.server.worker_spawn))
             if self.server.worker_trial is not None:
                 tools.extend((("hos_inbox", {"unacked": True}), ("hos_ack", None)))
+        retry_ack = scoped_worker and self.server.lose_ack_reply
+        if retry_ack:
+            tools.append(("hos_ack", None))
         step = self.server.step
         fenced = self.server.expect_fenced
         artifact = self.server.resume_artifact
@@ -173,6 +176,11 @@ class FixtureResumeMessages(FixtureMessages):
                                   else "FENCED: resumed Pi request does not match the approved launch")
                 require(result.get("is_error") and output == expected_error,
                         f"native refusal differed for {tools[step - 1][0]}")
+            elif retry_ack and step == 6:
+                require(result.get("is_error") and outputs == [
+                    "Acknowledgment outcome is unknown. Retry hos_ack with the same report ID."
+                ], "lost acknowledgment reply was not marked uncertain")
+                self.server.committed_ack = self.server.observe_ack(self.server.worker_report)
             else:
                 require(not result.get("is_error"), "native resume tool failed")
                 payloads = [text for text in outputs if text.startswith(("{", "["))]
@@ -194,8 +202,12 @@ class FixtureResumeMessages(FixtureMessages):
                 elif step == 5:
                     require(evidence == [self.server.worker_report], "Claude received a different worker report")
                 else:
-                    require(evidence == {"id": self.server.worker_report["id"], "acked": True},
+                    status = "already_acked" if retry_ack else "acked"
+                    require(evidence == {"id": self.server.worker_report["id"], status: True},
                             "Claude did not acknowledge the exact worker report")
+                    if retry_ack:
+                        require(self.server.observe_ack(self.server.worker_report) == self.server.committed_ack,
+                                "acknowledgment replay changed the original worker receipt")
         if step < len(tools):
             tool, arguments = tools[step]
             if arguments is None:
@@ -543,8 +555,7 @@ def probe(outside_netns):
 
 
 def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_refusal=False, pi_dispatch=False,
-                          physical_pi=False,
-                          npu_dispatch=False, npu_dispatch_type=None):
+                          physical_pi=False, npu_dispatch=False, npu_dispatch_type=None, lose_ack_reply=False):
     require_private_runtime(outside_netns)
     native_dispatch = pi_dispatch or npu_dispatch
     operator = operator or pi_refusal or native_dispatch
@@ -575,6 +586,21 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         raw = run(sys.executable, "-B", str(scripts / "hos-supervisor"), "--project", project,
                   *args, data=data, expected=expected)
         return json.loads(raw) if raw else None
+
+    def observe_ack(report):
+        from private_claude_worker_ack_reply_cut import MARKER
+
+        report_id = report["id"]
+        require(json.loads(MARKER.read_bytes()) == {"id": report_id, "acked": True},
+                "the private controller did not drop the exact worker acknowledgment reply")
+        acknowledged, = [item for item in supervisor("inbox") if item["id"] == report_id]
+        entries = [item for item in supervisor("journal") if item["event"] == "ack"
+                   and json.loads(item["detail"])["id"] == report_id]
+        require(acknowledged == dict(report, acked_by=cloud, acked_generation=3, acked_at=acknowledged["acked_at"])
+                and acknowledged["acked_at"] is not None and len(entries) == 1
+                and json.loads(entries[0]["detail"]) == {"id": report_id, "by": cloud, "generation": 3},
+                "the committed report or its acknowledgment journal record changed")
+        return acknowledged, entries[0]
 
     def git(*args):
         return run("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args)
@@ -669,6 +695,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         provider.expect_fenced, provider.resume_artifact = False, None
         provider.posts, provider.operator_approved, provider.operator_observed = 0, None, None
         provider.worker_spawn, provider.worker_trial = None, None
+        provider.lose_ack_reply, provider.observe_ack = lose_ack_reply, observe_ack
         thread = threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
         thread.start()
         stack.callback(thread.join, 2)
@@ -802,7 +829,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
                     raise RuntimeError(f"private provider rejected native continuation: {provider.error}") from exc
                 raise
             expected_reply = RESUME_FENCED_REPLY if fenced else RESUME_REPLY
-            expected_steps = 4 if fenced else 7 if native_dispatch else 5 if pi_refusal else 4
+            expected_steps = 4 if fenced else (7 + lose_ack_reply) if native_dispatch else 5 if pi_refusal else 4
             require(provider.error is None and provider.step == expected_steps and result.get("result") == expected_reply
                     and result.get("session_id") == actual_session, "native resume did not complete the exact scripted turn")
             return nonce
@@ -821,7 +848,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         if operator:
             require(provider.operator_observed is not None, "provider did not observe the operator launch attestation")
             directory, _, nonce = provider.operator_observed
-            expected_posts = 13 if native_dispatch else 11 if pi_refusal else 10
+            expected_posts = (13 + lose_ack_reply) if native_dispatch else 11 if pi_refusal else 10
             require(nonce != wrong_nonce and not directory.exists() and not list(launch_root.glob("hos-claude-resume-*"))
                     and provider.requests == provider.posts == expected_posts,
                     "operator launch reused a nonce, left a private directory or made extra requests")
@@ -862,6 +889,8 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
     if npu_dispatch:
         proof.pop("only_three_managed_tools_advertised")
         proof.update(opt_in_npu_spawn_advertised=True, native_npu_report_read_and_acknowledged=True, **worker_proof)
+    if lose_ack_reply:
+        proof.update(committed_ack_reply_lost=True, native_ack_retry_preserved_one_journal_entry=True)
     return {"claude": version, "same_native_session": True, "verified_checkpoint_consumed": True,
             "unapproved_claim_and_preclaim_ack_refused": True, **proof,
             "report_acknowledged_generation": 3,
@@ -884,12 +913,15 @@ def main():
     parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi package prefix")
     parser.add_argument("--live-q4", action="store_true", help="use one physical Pi request under hos experiment --exclusive")
     parser.add_argument("--opencode", type=Path, help="absolute native OpenCode 2.5.1 executable")
+    parser.add_argument("--lose-ack-reply", action="store_true", help="drop the first committed native NPU worker acknowledgment reply")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.claude.is_absolute():
         parser.error("use an absolute local Claude Code 2.1.345 binary path")
     if args.live_q4 and not args.operator_pi_dispatch:
         parser.error("--live-q4 requires --operator-pi-dispatch")
+    if args.lose_ack_reply and not args.operator_npu_dispatch:
+        parser.error("--lose-ack-reply requires --operator-npu-dispatch")
     if args.outside_netns:
         if args.quota_handback:
             print(json.dumps(probe_quota(args.outside_netns, handback=True), indent=2))
@@ -901,7 +933,8 @@ def main():
                                                    pi_refusal=args.operator_pi_refusal,
                                                    pi_dispatch=args.operator_pi_dispatch,
                                                    physical_pi=args.live_q4,
-                                                   npu_dispatch=args.operator_npu_dispatch), indent=2))
+                                                   npu_dispatch=args.operator_npu_dispatch,
+                                                   lose_ack_reply=args.lose_ack_reply), indent=2))
             return 0
         run = probe_handback_resume if args.handback_resume else probe_quota if args.quota_transition else probe
         print(json.dumps(run(args.outside_netns), indent=2))
@@ -953,6 +986,12 @@ def main():
             argv[split:split] = ["--ro-bind", str(args.hc.resolve(strict=True)), "/hc",
                                 "--ro-bind", str(args.opencode.resolve(strict=True)), "/opencode"]
             argv.append("--operator-npu-dispatch")
+        if args.lose_ack_reply:
+            split = argv.index("--")
+            shim = SCRIPTS.parent / "tests/fixtures/private_claude_worker_ack_reply_cut.py"
+            argv[split:split] = ["--ro-bind", str(SCRIPTS), "/fixture-authority", "--ro-bind", str(shim),
+                                "/hos/scripts/hos-supervisor"]
+            argv.append("--lose-ack-reply")
         return subprocess.run(argv, timeout=90 if args.operator_npu_dispatch else 75 if args.operator_pi_dispatch else 55).returncode
 
 

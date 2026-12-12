@@ -186,6 +186,20 @@ The source reconciles one applied event and retains the acknowledged report
 and same-address source terminal. This exercises the operator-led ledger
 and native Stop over a private byte pipe.
 
+### Stop receipt after source core replacement
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc /absolute/path/to/hc --source-restart
+```
+
+Two disposable Herdr 0.1.23 cores ran on one Linux host. The fixture
+delivered the approved Stop, then stopped the source core while the
+receipt stayed reserved. A different source core explicitly registered
+the original destination and verified the same terminal tombstone.
+Reconciliation used the original SQLite ledger, preserved the prior
+spawn and acknowledged report, and recorded one applied Stop. Repeating
+the operation kept one native delivery and one journaled resolution.
+
 ## Authenticated Linux-to-Mac Stop
 
 On December 12, 2026, two disposable Herdr 0.1.23 cores used the verified

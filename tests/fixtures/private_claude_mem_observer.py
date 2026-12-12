@@ -3,8 +3,10 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 import hashlib
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -20,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 from threading import Thread
+from types import SimpleNamespace
 import time
 from urllib.request import build_opener, ProxyHandler
 
@@ -162,7 +165,7 @@ class ScriptedOpenCode(BaseHTTPRequestHandler):
         self.wfile.write(output)
 
 
-def fixture_gateway(provider_port):
+def fixture_gateway(provider_port, *, warm_events=None):
     gateway = runpy.run_path(str(SCRIPTS / "hos-gateway"))
     hos = gateway["load_hos"]()
     hos.PORTS = {"npu": provider_port, "gpu": 1}
@@ -181,8 +184,18 @@ def fixture_gateway(provider_port):
         admitted.append(model)
         return False
 
-    lane.begin = proxy_scripted
-    lane.end = lambda _: None
+    if warm_events is None:
+        lane.begin = proxy_scripted
+        lane.end = lambda _: None
+    else:
+        def scripted_start(profile):
+            require(profile == lane.observer_profile, "observer tried to load an unexpected profile")
+            warm_events.append(("start", "npu"))
+            proxy_scripted(hos.NPU_PROFILES[profile])
+
+        lane._start_model = scripted_start
+        hos.stop = lambda backend: warm_events.append(("stop", backend))
+        hos.host_env = lambda: {"HOS_EXPERIMENT_DRAIN_SECS": "3"}
     handler = type("FixtureObserverGateway", (gateway["Handler"],),
                    {"lane": lane, "log_message": lambda *_: None})
     return hos, admitted, serve(handler, GATEWAY_PORT)
@@ -445,6 +458,110 @@ def pending_restart_probe(hos, admitted, provider, alpha, settings, env, version
             "committed_tool_uses": committed["committed"]}
 
 
+
+def observer_request(port, status):
+    body = json.dumps({"model": MODEL, "messages": [{"role": "user", "content": MARKER}]})
+    with closing(HTTPConnection("127.0.0.1", port, timeout=3)) as connection:
+        connection.request("POST", "/observer/v1/chat/completions", body, {"Content-Type": "application/json"})
+        with connection.getresponse() as response:
+            require(response.status == status and response.getheader("Retry-After") == ("60" if status == 503 else None),
+                    "private observer control returned unexpected status or retry guidance")
+            return response.read()
+
+
+def warm_exclusive_probe(alpha, settings, env, version):
+    data = ROOT / "claude-mem-warm-exclusive"
+    data.mkdir()
+    (data / "settings.json").write_text(json.dumps(settings))
+    env = dict(env, CLAUDE_MEM_DATA_DIR=str(data))
+    invoke([sys.executable, "-B", str(SCRIPTS / "hos-context"), "observer", "resume"])
+    lifecycle = []
+    ready, release = ROOT / "warm-exclusive.ready", ROOT / "warm-exclusive.release"
+    # The harmless foreground child must inherit the actual HOS locks before giving the fixture its receipt.
+    command = [sys.executable, "-B", "-c", """
+import runpy, sys, time
+from pathlib import Path
+check = runpy.run_path(sys.argv[1])["require_exclusive_experiment_fds"]
+check.__globals__["STATE"] = Path(sys.argv[2])
+check("Private observer warm reservation")
+Path(sys.argv[3]).touch()
+end = time.monotonic() + 8
+while not Path(sys.argv[4]).exists() and time.monotonic() < end:
+    time.sleep(.025)
+raise SystemExit(0 if Path(sys.argv[4]).exists() else 1)
+""", str(SCRIPTS / "hos"), str(ROOT / "hos-state"), str(ready), str(release)]
+
+    with serve(ScriptedProvider) as provider, ExitStack() as stack:
+        provider.requests = []
+        hos, admitted, server = fixture_gateway(provider.server_port, warm_events=lifecycle)
+        npu = stack.enter_context(server)
+        lane = npu.RequestHandlerClass.lane
+        gpu = stack.enter_context(serve(type("IdleGpuGateway", (npu.RequestHandlerClass,),
+                                             {"lane": type(lane)(hos, "gpu")})))
+        hos.GATEWAY_PORTS = {"gpu": gpu.server_port, "npu": npu.server_port}
+        metric_start = len(observer_metrics(hos))
+
+        def statuses():
+            return [row["status"] for row in observer_metrics(hos)[metric_start:]
+                    if (row["source"], row["backend"]) == ("observer", "npu")]
+
+        locks = ["gpu", "npu", "experiment-gpu", "experiment-npu"]
+        session = "alpha-warm-exclusive"
+        with native_worker(env, version), ThreadPoolExecutor(max_workers=1) as pool:
+            require(b"FIXTURE-R42" in observer_request(npu.server_port, 200), "warm control lost the exact marker")
+            wait_for(lambda: lane.held and not lane.active and hos.lease_status("agent-npu") == "free",
+                     "first observer request did not leave an idle warm lane")
+            require(lifecycle == [("stop", "npu"), ("start", "npu")] and statuses() == [200],
+                    "warm control did not load exactly one private NPU model")
+            experiment = pool.submit(hos.experiment, SimpleNamespace(command=command, exclusive=True))
+            try:
+                wait_for(lambda: all(hos.preempt_requested(backend) for backend in ("gpu", "npu")),
+                         "exclusive experiment did not reserve both lanes")
+                require(lane.held and not ready.exists() and not experiment.done(),
+                        "exclusive experiment skipped the gateway's warm lease")
+                observe(session, alpha, env)
+                wait_for(lambda: 503 in statuses(), "native observer did not defer on warm reservation")
+                pending = native_observer_counts(session, env)
+                require(pending["pending"] == sum(pending.values()) == 1 and not observations(data)
+                        and provider.requests == [(MODEL, True, False)] and admitted == [MODEL]
+                        and hos.lease_status("agent-npu") == "free",
+                        "native warm refusal forwarded, loaded or lost the original tool use")
+                require(lane.held and lane.reap() and not lane.held and lane.clock() - lane.last < lane.ttl,
+                        "warm model was not unloaded before TTL by the reservation")
+                wait_for(ready.is_file, "exclusive child did not attest its inherited locks")
+                require(all(hos.lease_status(name) == "held" for name in locks), "exclusive child lost a lease")
+                observer_request(npu.server_port, 503)
+                require(provider.requests == [(MODEL, True, False)] and admitted == [MODEL]
+                        and lifecycle.count(("start", "npu")) == 1,
+                        "active exclusive lease admitted an observer request")
+            finally:
+                release.touch()
+                if lane.held:
+                    lane.reap()
+            require(experiment.result(timeout=5) == 0, "private exclusive experiment failed")
+            rows = wait_for(lambda: observations(data), "native observer did not retry after exclusive release", seconds=14)
+            wait_for(lambda: statuses().count(200) == 2 and hos.lease_status("agent-npu") == "free",
+                     "native recovery did not release its observer slot")
+            committed = native_observer_counts(session, env)
+            observed_statuses = statuses()
+            require(len(observed_statuses) >= 4 and observed_statuses[0] == observed_statuses[-1] == 200
+                    and set(observed_statuses[1:-1]) == {503}
+                    and provider.requests == [(MODEL, True, False)] * 2 and admitted == [MODEL, MODEL]
+                    and len(rows) == committed["committed"] == sum(committed.values()) == 1
+                    and rows[0][1:3] == (TITLE, "fixture/alpha") and MARKER in rows[0][3]
+                    and str(BUILD_LOG) in rows[0][4], "native retry did not commit the original tool use exactly once")
+            # Unload the recovered private model and attest all resource cleanup without waiting for its TTL.
+            with ExitStack() as cleanup:
+                hos.acquire(cleanup, [hos.experiment_lock("npu")])
+                require(lane.reap() and not lane.held, "recovered warm lane did not unload")
+            require(all(hos.lease_status(name) == "free" for name in [*locks, "admission", "model-start", "agent-npu"]),
+                    "observer or exclusive experiment retained a private lease")
+    return {"warm_gateway_lease_reaped_before_ttl": True, "exclusive_child_verified_leases": True,
+            "gateway_statuses": observed_statuses, "native_pending_while_reserved": pending["pending"],
+            "native_committed_after_release": committed["committed"],
+            "provider_calls_while_reserved": 0, "provider_calls_after_release": 1, "leases_released": True}
+
+
 def session_summaries(data):
     with closing(sqlite3.connect(f"{(data / 'claude-mem.db').as_uri()}?mode=ro", uri=True)) as db:
         return db.execute("""
@@ -529,7 +646,7 @@ def opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version):
             "session_summaries": 1, "scripted_turn_requests": len(turn.requests), "scripted_observer_requests": 2}
 
 
-def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_opencode_hook):
+def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_opencode_hook, check_warm_exclusive=False):
     require(outside_netns != os.readlink("/proc/self/ns/net")
             and {name for _, name in socket.if_nameindex()} == {"lo"}
             and Path.home() == ROOT / "home"
@@ -627,6 +744,8 @@ def probe(outside_netns, version, check_mcp_scope, check_pending_restart, check_
                 scope["pending_restart"] = pending_restart_probe(hos, admitted, provider, alpha, settings, env, version)
             if check_opencode_hook:
                 scope["opencode_hook"] = opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version)
+    if check_warm_exclusive:
+        scope["warm_exclusive"] = warm_exclusive_probe(alpha, settings, env, version)
     print(json.dumps({"version": version, "runtime": runtime, "native_o1": True, "same_name_context_isolation": True,
                       "foreground_slot_deferral_and_recovery": True,
                       "gateway_pause_survived_worker_restart": True, "scripted_provider_requests": len(provider.requests),
@@ -665,11 +784,14 @@ def main():
                         help="verify the native stop/start outcome and explicit recovery after the five-minute gap threshold")
     parser.add_argument("--check-opencode-hook", action="store_true",
                         help="verify native OpenCode V2 Read observation intake")
+    parser.add_argument("--check-warm-exclusive", action="store_true",
+                        help="verify native warm preemption, exclusive withholding and retry after release")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--version", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
-        probe(args.outside_netns, args.version, args.check_mcp_scope, args.check_pending_restart, args.check_opencode_hook)
+        probe(args.outside_netns, args.version, args.check_mcp_scope, args.check_pending_restart,
+              args.check_opencode_hook, args.check_warm_exclusive)
         return 0
     if args.archive is None or any(path is None or not path.is_absolute() for path in (args.bun, args.node)):
         parser.error("provide the archive and absolute paths to Bun and Node")
@@ -710,8 +832,11 @@ def main():
             argv.append("--check-pending-restart")
         if args.check_opencode_hook:
             argv.append("--check-opencode-hook")
+        if args.check_warm_exclusive:
+            argv.append("--check-warm-exclusive")
         return subprocess.run(argv, timeout=(370 if args.check_pending_restart else 50)
-                              + (20 if args.check_opencode_hook else 0)).returncode
+                              + (20 if args.check_opencode_hook else 0)
+                              + (35 if args.check_warm_exclusive else 0)).returncode
 
 
 if __name__ == "__main__":

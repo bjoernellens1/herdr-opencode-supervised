@@ -437,6 +437,32 @@ with a scripted provider. The CLI imported 44 input and 7 output tokens from the
 second root turn, including 2 cached input tokens. It excluded the first turn's
 43 tokens. Both completions had `clientTurnId: null`.
 
+### Reconcile saved campaign captures
+
+Keep one directory per capture attempt under a private capture root. Save
+`capture.json`, `native.jsonl`, the exact submitted `prompt.txt` and the raw
+final `result` in each directory. Include `rollout.jsonl` for warm turns. The
+collector reads these files offline and writes one atomic JSON report.
+
+```bash
+python3 context/eval/collect_codex_campaign.py \
+  --campaign /private/path/manifest.json --campaign-sha256 "$recorded_manifest_sha256" \
+  --captures /private/path/captures --output /private/path/intake.json
+```
+
+Rerun the same command after saving additional receipts. The report lists
+imported run rows, unresolved slots and every attempt's status. Identical
+copies of an imported attempt count once. Distinct captures for a slot and
+reuse of a run ID or native turn across slots require reconciliation. Keep raw
+attempts for review, including incomplete and invalid records. If a reviewed
+attempt is excluded from intake, retain it with its disposition in the campaign's
+private evidence record.
+
+Supply `--acceptance /private/path/acceptance.jsonl` to request strict scoring
+against independent grades. Scoring requires complete coverage and matching
+result and rubric digests. A failed score still writes the coverage report and
+returns a nonzero exit status.
+
 ### Rehearse the matched Codex campaign
 
 Run the scripted campaign with Linux Bubblewrap, Python 3.12 or newer, the

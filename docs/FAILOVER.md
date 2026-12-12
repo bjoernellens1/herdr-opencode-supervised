@@ -932,6 +932,20 @@ of an acknowledgement commit, and contention against a real SQLite writer. A rep
 acknowledgement records receipt even when the action prompted by that report has no native
 effect yet. Duplicate report and acknowledgement retries preserve their original records.
 
+Run the private OpenCode 2.5.1 worker replay with a scripted loopback provider
+to test native report reply loss.
+
+```bash
+python3 -B tests/fixtures/private_hos_native_worker_reports.py --lose-report-reply \
+  --hc /absolute/path/to/hc --opencode /absolute/path/to/native/opencode
+```
+
+The fixture kills the private controller after SQLite commits the report and
+provenance and before it emits success. OpenCode receives the exact receipt via
+native readback. A retry preserves one report, one provenance record and one
+journal entry, all bound to the approved action and terminal. The fixture also
+refuses foreign and retired workers and observes zero stale upstream requests.
+
 For native spawn recovery, run the disposable Herdr fixture with the installed
 `hc` executable. It kills the MCP adapter after a verified native spawn but before
 receipt commit. Ownership remains interlocked until the exact terminal receipt is

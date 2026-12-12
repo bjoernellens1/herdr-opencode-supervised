@@ -2,18 +2,20 @@
 """Exercise a native OpenCode shell report from a private Herdr terminal, without inference."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import subprocess as sp
 import tempfile
 import threading
 
 from native_opencode_readiness import fixture_env
+from private_hos_native_report_reply_cut import LOST_REPLY, READBACK, REAL_CONTROLLER
 from private_hos_continuation import scripted_stream
 from private_hos_handback import body, rpc
 from private_hos_running_worker_handback import json_bytes, sha, wait_for
@@ -26,6 +28,7 @@ PROJECT, HOLDER = "fixture-worker-reports", "codex:fixture-reports"
 PROMPT = "Publish the synthetic scoped worker result through the permitted hos report shell command."
 MESSAGE, RETRY = "Approved synthetic NPU explorer report", "fixture-retry"
 MODEL = "qwen3.5:4b"
+AUTHORITY = ROOT / "authority"
 
 
 def require(condition, message):
@@ -99,6 +102,34 @@ class ScriptedGateway(BaseHTTPRequestHandler):
         return {"native_shell_receipts": 2, "foreign_and_stale_refused": True, "stale_upstream_posts": 0}
 
 
+class LostReplyGateway(ScriptedGateway):
+    def report_turn(self, request):
+        first_receipt = self.server.turn == 1
+        response = super().report_turn(request)
+        if first_receipt:
+            dropped = json.loads(LOST_REPLY.read_bytes())
+            readback = json.loads(READBACK.read_bytes())
+            require(dropped == {"id": self.server.report_id, "duplicate": False}
+                    and readback["report_id"] == self.server.report_id,
+                    "the first native shell receipt did not recover the committed controller response")
+        return response
+
+    @staticmethod
+    def evidence(gateway, terminal, transcript):
+        evidence = ScriptedGateway.evidence(gateway, terminal, transcript)
+        readback = json.loads(READBACK.read_bytes())
+        with closing(sqlite3.connect(f"file:{AUTHORITY / 'supervisor.db'}?mode=ro", uri=True)) as db:
+            reports = db.execute("SELECT id FROM reports WHERE project=?", (PROJECT,)).fetchall()
+            sources = db.execute("SELECT report_id FROM native_report_sources WHERE project=?", (PROJECT,)).fetchall()
+            journal = db.execute("SELECT detail FROM journal WHERE project=? AND event='report'", (PROJECT,)).fetchall()
+        require(reports == sources == [(gateway.report_id,)] and len(journal) == 1
+                and json.loads(journal[0][0]) == {"id": gateway.report_id, "worker": readback["worker"], "generation": 1}
+                and readback == gateway.controller("native-report-source", gateway.report_id),
+                "the native retry changed report provenance or wrote a second journal entry")
+        return {**evidence, "committed_controller_reply_lost": True, "native_readback_recovered_receipt": True,
+                "report_journal_entries": 1}
+
+
 def capsule(outside_netns, handler=ScriptedGateway):
     require(os.readlink("/proc/self/ns/net") != outside_netns
             and {name for _, name in socket.if_nameindex()} == {"lo"}
@@ -106,7 +137,7 @@ def capsule(outside_netns, handler=ScriptedGateway):
     with ExitStack() as stack:
         env = fixture_env(ROOT, 18091)
         repo, worker = ROOT / "repo", ROOT / "worker"
-        env.update(HOS_HC="/hc", HOS_MCP_NATIVE_NPU_OPENCODE="/opencode", HOS_SUPERVISOR_STATE_DIR=str(ROOT / "authority"),
+        env.update(HOS_HC="/hc", HOS_MCP_NATIVE_NPU_OPENCODE="/opencode", HOS_SUPERVISOR_STATE_DIR=str(AUTHORITY),
                    HOS_MCP_PROJECT_ROOT=str(repo), HOS_MCP_DELEGATION_WORKTREE=str(worker), HOS_SUPERVISOR_PROJECT=PROJECT,
                    HOS_SUPERVISOR_ID=HOLDER, HOS_SUPERVISOR_GEN="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
         repo.mkdir()
@@ -188,15 +219,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", type=Path)
     parser.add_argument("--opencode", type=Path)
+    parser.add_argument("--lose-report-reply", action="store_true", help="kill the controller after the first native report commit")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.outside_netns:
-        print(json.dumps(capsule(args.outside_netns)))
+        print(json.dumps(capsule(args.outside_netns, LostReplyGateway if args.lose_report_reply else ScriptedGateway)))
         return
     require(args.hc and args.hc.is_absolute() and args.opencode and args.opencode.is_absolute(),
             "supply absolute native Herdr and OpenCode executables")
     with tempfile.TemporaryDirectory(prefix="hos-worker-report-cpu-") as temporary:
         argv = capsule_command(args.hc, args.opencode, temporary, Path(__file__).name)
+        if args.lose_report_reply:
+            boundary = argv.index("--")
+            argv[boundary:boundary] = ["--ro-bind", str(SCRIPTS), str(REAL_CONTROLLER.parent), "--ro-bind",
+                                       str(HERE / "private_hos_native_report_reply_cut.py"), "/hos/scripts/hos-supervisor"]
+            argv.append("--lose-report-reply")
         sp.run(argv, check=True, timeout=70)
 
 

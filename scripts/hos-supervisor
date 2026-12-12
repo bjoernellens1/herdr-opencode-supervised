@@ -525,6 +525,39 @@ def quota_state(rows, now, max_age, source=None):
             "signal_id": newest["id"], "since": newest["ts"]}
 
 
+def recovery_exhaustion(db, project, source, now):
+    current = db.execute(
+        "SELECT s.id, s.kind, s.ts, p.holder, p.generation FROM signals s "
+        "LEFT JOIN quota_owner_pins p ON p.signal_id=s.id "
+        "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) "
+        "ORDER BY s.ts DESC, s.id DESC LIMIT 1",
+        (project, source, *QUOTA_KINDS),
+    ).fetchone()
+    if current is None or current["kind"] != "quota_exhausted" or current["ts"] is None:
+        return None
+    if now - current["ts"] < DEFAULT_QUOTA_MAX_AGE:
+        return current
+
+    # Freshness still gates activation. An already-active local takeover can
+    # keep its original cloud episode across a long provider reset.
+    pin = (current["holder"], current["generation"])
+    if not pin[0]:
+        return None
+    activation = db.execute(
+        "SELECT a.signal_id, a.created FROM activations a "
+        "JOIN owner o ON o.project=a.project AND o.holder=a.local_holder "
+        "AND o.generation=a.generation AND o.state='active' "
+        "JOIN quota_owner_pins p ON p.signal_id=a.signal_id "
+        "AND p.holder=a.cloud_holder AND p.generation=a.cloud_generation "
+        "WHERE a.project=? AND a.source=? AND a.cloud_holder=? AND a.cloud_generation=? "
+        "AND a.state='active' AND a.created>=?",
+        (project, source, *pin, current["ts"]),
+    ).fetchone()
+    if activation and quota_episode(db, project, source, activation["created"], pin) == activation["signal_id"]:
+        return current
+    return None
+
+
 def cmd_signal(args):
     if args.kind not in SIGNAL_KINDS:
         raise Usage(f"--kind must be one of {', '.join(SIGNAL_KINDS)} (got {args.kind!r})")
@@ -566,16 +599,8 @@ def cmd_signal(args):
             print(json.dumps({"stale": True}))
             return EXIT_OK
         if expected is not None:
-            current = db.execute(
-                "SELECT s.id, s.kind, p.holder, p.generation FROM signals s "
-                "LEFT JOIN quota_owner_pins p ON p.signal_id=s.id "
-                "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) AND s.ts>? "
-                "ORDER BY s.ts DESC, s.id DESC LIMIT 1",
-                (args.project, args.source, *QUOTA_KINDS, time.time() - DEFAULT_QUOTA_MAX_AGE),
-            ).fetchone()
-            current_pin = (current["holder"], current["generation"]) if current else None
-            if (current is None or current["kind"] != "quota_exhausted" or current["id"] != expected
-                    or current_pin != pin):
+            current = recovery_exhaustion(db, args.project, args.source, time.time())
+            if current is None or current["id"] != expected or (current["holder"], current["generation"]) != pin:
                 db.rollback()
                 print(json.dumps({"stale": True}))
                 return EXIT_OK
@@ -679,7 +704,12 @@ def cmd_quota_status(args):
     rows = [dict(r) for r in db.execute(
         "SELECT * FROM signals WHERE project=? AND source=? AND kind IN (?,?)",
         (args.project, args.source, QUOTA_KINDS[0], QUOTA_KINDS[1]))]
-    status = quota_state(rows, time.time(), args.max_age, source=args.source)
+    now = time.time()
+    status = quota_state(rows, now, args.max_age, source=args.source)
+    if args.for_recovery and status["status"] == "unknown":
+        current = recovery_exhaustion(db, args.project, args.source, now)
+        if current is not None:
+            status.update(status="exhausted", signal_id=current["id"], since=current["ts"])
     if args.include_signal:
         row = next((row for row in rows if row["id"] == status["signal_id"]), None)
         status["detail"] = json.loads(row["detail"]) if row else None
@@ -2180,6 +2210,8 @@ def main(argv=None):
     s = sub.add_parser("quota-status", help="deterministic quota state for a source from its signals")
     s.add_argument("--source", required=True)
     s.add_argument("--max-age", dest="max_age", type=float, default=DEFAULT_QUOTA_MAX_AGE)
+    s.add_argument("--for-recovery", action="store_true",
+                   help="include an older pinned exhaustion covered by the active local takeover")
     s.add_argument("--include-signal", action="store_true", help="include detail for the current quota signal")
     s.add_argument("--include-owner", action="store_true", help="include the active quota feed's project owner")
     for command, purpose in (

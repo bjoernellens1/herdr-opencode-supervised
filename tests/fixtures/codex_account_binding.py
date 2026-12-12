@@ -2,14 +2,17 @@
 """Check a trusted local app-server connection against an independently supplied account scope."""
 
 import argparse
+from collections import deque
 import json
 import os
 from pathlib import Path
 import runpy
+import select
 import socket
 import stat
 import struct
 import time
+from types import SimpleNamespace
 
 
 HOOK = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "hos-quota-hook"))
@@ -44,37 +47,51 @@ class Connection:
     def __init__(self, sock, deadline):
         self.socket = sock
         self.deadline = deadline
-        self.buffer = bytearray()
+        self.messages = deque()
+        self.transport = HOOK["CodexSocket"](SimpleNamespace(stdin=self, stdout=self), strict_messages=True)
 
-    def set_remaining_timeout(self):
+    def remaining(self):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise ProbeError("timed_out")
-        self.socket.settimeout(remaining)
+        return remaining
+
+    def select(self, timeout):
+        return select.select([self.socket], [], [], min(timeout, self.remaining()))[0]
+
+    def write(self, payload):
+        self.socket.settimeout(self.remaining())
+        self.socket.sendall(payload)
+
+    def flush(self):
+        pass  # The socket is unbuffered.
+
+    def read1(self, size):
+        self.socket.settimeout(self.remaining())
+        return self.socket.recv(size)
+
+    def upgrade(self):
+        try:
+            self.transport.connect(self)
+            self.messages.extend(self.transport.feed(b""))
+        except EOFError:
+            raise ProbeError("connection_closed") from None
+        except ValueError:
+            raise ProbeError("invalid_frame") from None
 
     def send(self, message):
-        self.set_remaining_timeout()
-        self.socket.sendall(json.dumps(message).encode() + b"\n")
+        self.transport.send(message)
 
     def read_frame(self):
-        limit = HOOK["MAX_INPUT"]
-        while True:
-            end = self.buffer.find(b"\n")
-            if end >= 0:
-                if end > limit:
-                    raise ProbeError("invalid_frame")
-                message = HOOK["json_object"](self.buffer[:end])
-                del self.buffer[:end + 1]
-                if message is None:
-                    raise ProbeError("invalid_frame")
-                return message
-            if len(self.buffer) > limit:
-                raise ProbeError("invalid_frame")
-            self.set_remaining_timeout()
-            chunk = self.socket.recv(8192)
-            if not chunk:
+        while not self.messages:
+            chunk = self.read1(8192)
+            if not chunk or self.transport.closed:
                 raise ProbeError("connection_closed")
-            self.buffer.extend(chunk)
+            try:
+                self.messages.extend(self.transport.feed(chunk))
+            except ValueError:
+                raise ProbeError("invalid_frame") from None
+        return self.messages.popleft()
 
     def request(self, request_id, method, params):
         self.send({"id": request_id, "method": method, "params": params})
@@ -120,11 +137,12 @@ def probe(path, expected_scope, check_quota):
     deadline = time.monotonic() + DEADLINE_SECONDS
     with socket.socket(socket.AF_UNIX) as sock:
         connection = Connection(sock, deadline)
-        connection.set_remaining_timeout()
+        sock.settimeout(connection.remaining())
         sock.connect(str(path))
         peer = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
         if struct.unpack("3i", peer)[1] != os.geteuid():
             raise ProbeError("socket_untrusted")
+        connection.upgrade()
         connection.request(0, "initialize", {
             "clientInfo": {"name": "hos_codex_account_probe", "version": "1"},
             "capabilities": {"experimentalApi": True},

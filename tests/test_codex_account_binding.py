@@ -1,6 +1,8 @@
 """Verify the standalone account probe with a scripted private app-server socket."""
 
+import base64
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -38,15 +40,55 @@ def quota(account=WORKSPACE, allowed=True):
 
 class ScriptedAppServer(socketserver.StreamRequestHandler):
     def handle(self):
+        self.request.settimeout(6)
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            while raw := self.rfile.readline():
-                request = json.loads(raw)
+            self.upgrade()
+            while (request := self.read_message()) is not None:
                 self.server.received.append(request)
                 if request == {"method": "initialized"}:
                     continue
                 for frame in self.server.responses.get(request.get("id"), []):
-                    data = frame if isinstance(frame, bytes) else json.dumps(frame).encode() + b"\n"
-                    self.wfile.write(data)
+                    self.send_message(frame if isinstance(frame, bytes) else json.dumps(frame).encode())
+
+    def upgrade(self):
+        assert self.rfile.readline(512) == b"GET /rpc HTTP/1.1\r\n"
+        headers = {}
+        while (line := self.rfile.readline(512)) != b"\r\n":
+            name, colon, value = line.partition(b":")
+            assert colon
+            headers[name.lower()] = value.strip()
+        key = headers[b"sec-websocket-key"]
+        accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+                                              usedforsecurity=False).digest())
+        if self.server.invalid_upgrade:
+            accept = b"unrelated-private-nonce"
+        self.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+                         b"Upgrade: websocket\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+
+    def read_message(self):
+        head = self.rfile.read(2)
+        if not head:
+            return None
+        first, length = head
+        assert first == 0x81 and length & 0x80
+        length &= 0x7f
+        if length == 126:
+            length = int.from_bytes(self.rfile.read(2), "big")
+        elif length == 127:
+            length = int.from_bytes(self.rfile.read(8), "big")
+        assert length < 4096
+        mask = self.rfile.read(4)
+        return json.loads(bytes(byte ^ mask[index % 4] for index, byte in enumerate(self.rfile.read(length))))
+
+    def send_message(self, body):
+        size = len(body)
+        if size < 126:
+            header = bytes((0x81, size))
+        elif size <= 65535:
+            header = b"\x81\x7e" + size.to_bytes(2, "big")
+        else:
+            header = b"\x81\x7f" + size.to_bytes(8, "big")
+        self.wfile.write(header + body)
 
 
 class AccountProbe(unittest.TestCase):
@@ -60,11 +102,12 @@ class AccountProbe(unittest.TestCase):
         self.scope.chmod(0o600)
 
     @contextlib.contextmanager
-    def server(self, responses):
+    def server(self, responses, *, invalid_upgrade=False):
         try:
             with socketserver.UnixStreamServer(str(self.socket), ScriptedAppServer) as server:
                 server.responses = {0: [reply(0, {})], **responses}
                 server.received = []
+                server.invalid_upgrade = invalid_upgrade
                 thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
                 thread.start()
                 try:
@@ -147,7 +190,14 @@ class AccountProbe(unittest.TestCase):
     def test_unsupported_method_and_oversized_frame_are_sanitized(self):
         with self.server({1: [{"id": 1, "error": {"code": -32601, "message": RPC_ERROR}}]}):
             self.run_probe(status="unverified", reason="rpc_unavailable")
-        with self.server({1: [b"x" * (256 * 1024 + 1) + b"\n"]}):
+        with self.server({1: [b"x" * (256 * 1024 + 1)]}):
+            self.run_probe(status="unverified", reason="invalid_frame")
+
+    def test_bad_upgrade_and_non_json_frames_fail_closed(self):
+        with self.server({}, invalid_upgrade=True) as received:
+            self.run_probe(status="unverified", reason="invalid_frame")
+            self.assertEqual(received, [])
+        with self.server({1: [b"private malformed message", reply(1, active_session())]}):
             self.run_probe(status="unverified", reason="invalid_frame")
 
     def test_requires_private_scope_and_direct_socket(self):

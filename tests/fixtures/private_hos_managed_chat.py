@@ -369,9 +369,10 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_pac
             controller("action-approve", action["id"], "--holder", HOLDER, "--generation", "1",
                        "--kind", action["kind"], "--target", action["target"], "--payload-sha256", action["payload_sha256"])
 
+        panel_continue = None
         if drive is not None:
-            execution = drive(stack=stack, env=env, checkout=checkout, worker=worker, invocation=invocation,
-                              request=request, approve=approve, gateway=gateway)
+            execution, panel_continue = drive(stack=stack, env=env, checkout=checkout, worker=worker, invocation=invocation,
+                                              request=request, approve=approve, gateway=gateway)
         else:
             send = request("prepare", invocation=invocation, kind="send", text=gateway.prompt)
             execution = send["execution"]
@@ -401,15 +402,20 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_pac
         require((terminal["pid"], terminal["state"]) == (original_terminal["pid"], "live"),
                 "the selected native terminal did not survive Stop")
         if pi_package:
-            continued = request("prepare", invocation=invocation, kind="send", text=PI_FOLLOWUP)
-            approve(continued["handle"])
-            request("execute", invocation=invocation, handle=continued["handle"])
+            if panel_continue is None:
+                continued = request("prepare", invocation=invocation, kind="send", text=PI_FOLLOWUP)
+                approve(continued["handle"])
+                request("execute", invocation=invocation, handle=continued["handle"])
+            else:
+                continued = panel_continue(PI_FOLLOWUP)
             result = until(lambda: (row if (row := request("status", invocation=invocation))["state"] == "finished" else None),
                            "the explicitly approved Pi continuation did not finish")
             require(result["execution"] == continued["execution"] and result["stop_reason"] == "end_turn"
                     and result["output"].strip() == PI_CONTINUED
                     and gateway.requests == [("primary", primary[0]), ("continuation", primary[0])],
                     f"The Pi continuation did not reuse the approved native session: {result!r}, {gateway.requests!r}")
+            require(binding.read_text() == primary[0] + "\n" and native("get", address)["pid"] == original_terminal["pid"],
+                    "Pi continuation replaced the native session binding or terminal")
         native("kill", address)
         until(lambda: not endpoint.parent.exists(), "closing the real Herdr terminal left the private socket or worker state")
         evidence = {}

@@ -180,6 +180,29 @@ python3 -B tests/fixtures/private_hos_managed_chat_panel.py \
   --display-tools /absolute/path/to/display/usr --output-dir /new/absolute/receipt
 ```
 
+### Private Pi panel replay
+
+Run the same private Herdr window with the pinned Pi 1.10.0 package and a
+scripted Q4/MTP provider through the real HOS gateway. `--mod` points to
+`mods/agent-chat` in the pinned upstream tree.
+
+```bash
+python3 -B tests/fixtures/private_hos_managed_chat_panel.py \
+  --herdr-app /absolute/path/to/herdr-app --hc /absolute/path/to/hc \
+  --pi-package /absolute/path/to/pi-package --mod "$upstream_mod" \
+  --display-tools /absolute/path/to/display/usr --output-dir /new/absolute/receipt
+```
+
+On 2026-12-12, the private Herdr app 0.1.21 and core 0.1.23 passed Send,
+Stop, and a fresh Send as a continuation. Each action required a separate
+operator approval and delivery click. Stop disconnected the selected stream
+and drained the gateway. The continuation used a new execution with the same
+native Pi UUID and terminal PID, and returned the expected scripted reply.
+The OpenCode 2.5.1 panel control also passed Send and Stop. The fixture saves
+`panel-receipts.json`, `verification.json`, and private screenshots. This was
+a CPU replay with software rendering, a private display, loopback-only
+networking, and no accelerator nodes.
+
 ### Managed Gufo hardware test
 
 The private panel can use the installed Q4/MTP 128K single-slot Gufo

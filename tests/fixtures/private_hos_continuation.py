@@ -218,7 +218,7 @@ class Trial:
                         and controller("handover-context", "--artifact-root", str(self.checkout)) == expected,
                         "moving HEAD changed the checkpoint or its byte-verification results")
             failure = rpc(pinned, call)[0]
-            fail_unless(failure["isError"] and "could not be verified in the activated checkout" in
+            fail_unless(failure["isError"] and "could not be verified in the approved checkout" in
                         failure["content"][0]["text"] and self.gateway.marker not in json.dumps(failure),
                         "an unrelated HEAD could disclose the approved checkpoint")
         finally:

@@ -155,12 +155,24 @@ def project_action(project, command, *args):
     return json_object(result.stdout)
 
 
-def git_value(root, *args):
+def git_result(root, *args):
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    result = sp.run(["git", "-C", str(root), "rev-parse", *args], env=env,
-                    capture_output=True, text=True, timeout=5)
+    return sp.run(["git", "-C", str(root), *args], env=env, capture_output=True, text=True, timeout=5)
+
+
+def git_value(root, *args):
+    result = git_result(root, "rev-parse", *args)
     if result.returncode:
         raise ValueError("configured worktree is not a usable Git checkout")
+    return result.stdout.strip()
+
+
+def git_head_branch(root):
+    result = git_result(root, "symbolic-ref", "--quiet", "--no-recurse", "HEAD")
+    if result.returncode == 1:
+        return None  # detached HEAD
+    if result.returncode:
+        raise ValueError("configured worktree has no verifiable Git branch")
     return result.stdout.strip()
 
 
@@ -518,7 +530,7 @@ def native_handover_root(project, holder):
     return root
 
 
-def require_verified_handover(receipt, project, holder, generation, revision):
+def require_verified_handover(receipt, project, holder, generation, revision, branch):
     owner, handover = receipt.get("owner") or {}, receipt.get("handover") or {}
     if (receipt.get("project") != project or (owner.get("holder"), owner.get("generation"), owner.get("state"))
             != (holder, generation, "active")):
@@ -531,10 +543,13 @@ def require_verified_handover(receipt, project, holder, generation, revision):
     verification = receipt.get("verification") or {}
     evidence = verification.get("evidence") or {}
     references = checkpoint.get("evidence", [])
+    if "branch" in checkpoint and (branch is None or checkpoint["branch"] != branch):
+        raise RuntimeError("Checkpoint branch does not match the approved checkout")
     if (checkpoint.get("revision") != revision or verification.get("plan") != {"status": "verified"}
             or set(evidence) != {ref["id"] for ref in references}
             or any(evidence[ref["id"]].get("status") != "verified" for ref in references if ref.get("kind") != "memory")):
         raise RuntimeError("Checkpoint revision, plan or evidence could not be verified in the approved checkout")
+    return "branch" in checkpoint
 
 
 def t_local_handover(args):
@@ -548,11 +563,13 @@ def t_local_handover(args):
     require_current()
     root = native_handover_root(project, holder)
     revision = git_value(root, "--verify", "HEAD")
+    branch = git_head_branch(root)
     result = supervisor("handover-context", "--artifact-root", str(root))
     if result.returncode:
         raise RuntimeError("Verified local handover is unavailable")
-    require_verified_handover(json_object(result.stdout), project, holder, GEN, revision)
-    if native_handover_root(project, holder) != root or git_value(root, "--verify", "HEAD") != revision:
+    branch_bound = require_verified_handover(json_object(result.stdout), project, holder, GEN, revision, branch)
+    if (native_handover_root(project, holder) != root or git_value(root, "--verify", "HEAD") != revision
+            or (branch_bound and git_head_branch(root) != branch)):
         raise RuntimeError("FENCED: the native checkout changed during handover verification")
     require_current()
     return result.stdout.strip()
@@ -668,6 +685,8 @@ def call_resume_tool(name, arguments):
     if name == "hos_handover":
         if set(arguments) != {"verify"} or arguments["verify"] is not True:
             raise ValueError("Resumed handover requires verify=true")
+        worktree = Path(receipt["worktree"])
+        branch = git_head_branch(worktree)
         command = ("handover-context", *scope)
     elif name == "hos_inbox":
         if arguments.keys() - {"unacked"} or type(arguments.get("unacked", False)) is not bool:
@@ -682,8 +701,11 @@ def call_resume_tool(name, arguments):
     if result.returncode:
         raise RuntimeError(f"FENCED: {receipt['provider'].title()} resume ownership or approved checkpoint check failed")
     if name == "hos_handover":
-        require_verified_handover(json_object(result.stdout), receipt["project"], receipt["holder"],
-                                  receipt["generation"], receipt["revision"])
+        branch_bound = require_verified_handover(json_object(result.stdout), receipt["project"], receipt["holder"],
+                                                 receipt["generation"], receipt["revision"], branch)
+        if branch_bound and (require_resume_attestation() != receipt
+                             or git_head_branch(worktree) != branch):
+            raise RuntimeError("FENCED: the resumed checkout changed during handover verification")
     return result.stdout.strip()
 
 

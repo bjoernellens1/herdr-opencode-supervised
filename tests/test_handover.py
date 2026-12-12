@@ -31,11 +31,13 @@ class DurableHandover(SupBase):
     def call(self, *args, **kwargs):
         return self.sup_json("--project", self.project, *args, **kwargs)
 
-    def save(self, payload=None, *, holder="codex", generation=1, sequence=0, expect=0, project=None):
+    def save(self, payload=None, *, holder="codex", generation=1, sequence=0, expect=0, project=None, checkout=None):
         raw = json.dumps(self.snapshot if payload is None else payload) if not isinstance(payload, str) else payload
         args = [sys.executable, str(SUP), "--project", project or self.project,
                 "handover-save", "--holder", holder, "--generation", str(generation),
                 "--expect-sequence", str(sequence)]
+        if checkout is not None:
+            args.extend(("--checkout", str(checkout)))
         result = subprocess.run(args, input=raw, text=True, capture_output=True, env=self.env, timeout=30)
         self.assertEqual(result.returncode, expect, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
@@ -56,6 +58,34 @@ class DurableHandover(SupBase):
 
     def context(self):
         return self.call("handover-context", "--artifact-root", str(self.root))
+
+    def test_branch_checkpoint_requires_exact_named_git_checkout(self):
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(self.root), *args], env=self.env, text=True, timeout=5).strip()
+
+        git("init", "--initial-branch=approved", "--quiet")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "--message=fixture", "--quiet")
+        revision = git("rev-parse", "HEAD")
+        payload = dict(self.snapshot, branch="refs/heads/approved", revision=revision)
+        self.assertIn("requires --checkout", self.save(payload, expect=2))
+        for ref in (None, "approved", "refs/tags/approved", "refs/heads/a..b"):
+            with self.subTest(ref=ref):
+                self.assertIn("full Git refs/heads", self.save(dict(payload, branch=ref), expect=2))
+        self.assertIn("must match", self.save(dict(payload, revision="a" * 40), checkout=self.root, expect=4))
+        git("switch", "--quiet", "-c", "same-head-alias")
+        self.assertEqual(git("rev-parse", "HEAD"), revision)
+        self.assertIn("must match", self.save(payload, checkout=self.root, expect=4))
+        git("switch", "--quiet", "--detach", revision)
+        self.assertIn("must match", self.save(payload, checkout=self.root, expect=4))
+        git("symbolic-ref", "refs/heads/indirect", "refs/heads/approved")
+        git("symbolic-ref", "HEAD", "refs/heads/indirect")
+        self.assertEqual(git("rev-parse", "HEAD"), revision)
+        self.assertIn("must match", self.save(payload, checkout=self.root, expect=4))
+        git("symbolic-ref", "HEAD", "refs/heads/approved")
+        self.assertEqual(self.save(payload, checkout=self.root)["sequence"], 1)
+        self.assertEqual(self.context()["handover"]["checkpoint"], payload)
 
     def test_explicit_project_fenced_writes_and_cross_generation_read(self):
         self.sup("handover-read", expect=2)

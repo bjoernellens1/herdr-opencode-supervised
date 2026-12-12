@@ -13,8 +13,9 @@ import sys
 from unittest.mock import patch
 
 import private_cloud_session_lifecycle as codex_source
-from private_hos_activation import CLOUD, SCRIPTS, probe
+from private_hos_activation import CLOUD, LOCAL, PROJECT, SCRIPTS, probe
 from private_hos_continuation import ContinuationGateway, Trial
+from private_hos_handback import body, rpc
 from private_hos_recovery import fail_unless
 
 
@@ -120,6 +121,7 @@ class BranchTrial(Trial):
             plan.write_text(f"# {source['goal']}\n\n- [~] {source['remaining']} {{#{source['task']}}}\n")
             (checkout / "approval.txt").write_bytes(source_text.encode())
             checkpoint = self.checkpoint
+            checkpoint["branch"] = "refs/heads/" + source["branch"]
             checkpoint["plan"]["sha256"] = digest(plan.read_bytes())
             active, = [item for item in checkpoint["tasks"] if item["state"] == "active"]
             active.update(title=source["goal"], acceptance=[source["remaining"], source["branch"]])
@@ -127,7 +129,7 @@ class BranchTrial(Trial):
             checkpoint["evidence"][0]["sha256"] = gateway.source_evidence
             fail_unless(checkpoint["revision"] == source["head"] and source["state"] == "incomplete",
                         "approved checkpoint did not keep the original incomplete branch state")
-            return controller(command, *args, data=json.dumps(checkpoint))
+            return controller(command, *args, "--checkout", str(checkout), data=json.dumps(checkpoint))
 
         super().setup(root, checkout, env, gateway, save_source)
 
@@ -136,6 +138,21 @@ class BranchTrial(Trial):
         fail_unless(terminal["cwd"] == str(self.checkout) and git(self.checkout, env, "branch", "--show-current") == BRANCH
                     and git(self.checkout, env, "rev-parse", "HEAD") == self.checkpoint["revision"],
                     "native receiver is outside the saved branch and HEAD")
+        pinned = {**env, "HOS_SUPERVISOR_PROJECT": PROJECT, "HOS_SUPERVISOR_ID": LOCAL,
+                  "HOS_SUPERVISOR_GEN": str(attempt["generation"]), "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"],
+                  "HC_TERMINAL_ID": attempt["terminal"], "HOS_MCP_LOCAL_SUPERVISOR": "1", "HOS_MCP_HANDOVER_ONLY": "1"}
+        call = ("hos_handover", {"verify": True})
+        expected = body(rpc(pinned, call)[0])
+        git(self.checkout, env, "switch", "-q", "-c", "fixture/same-head-alias")
+        try:
+            fail_unless(git(self.checkout, env, "rev-parse", "HEAD") == self.checkpoint["revision"],
+                        "alias must retain the approved HEAD")
+            refused = rpc(pinned, call)[0]
+            fail_unless(refused["isError"] and "branch does not match" in refused["content"][0]["text"]
+                        and GOAL not in json.dumps(refused), "same-HEAD branch disclosed the checkpoint")
+        finally:
+            git(self.checkout, env, "switch", "-q", BRANCH)
+        fail_unless(body(rpc(pinned, call)[0]) == expected, "restoring the branch did not restore the exact checkpoint")
         result = super().continue_once(root, worker, env, native, controller, attempt)
         screen = native("read", attempt["terminal"], "--json", "--lines", "0")["text"]
         saved = controller("handover-read")["handover"]
@@ -147,7 +164,8 @@ class BranchTrial(Trial):
         return {**result, "gate": "H1", "source_codex": self.codex_version, "source_session": self.gateway.source_session,
                 "source_transcript_sha256": self.source_log_sha, "branch": BRANCH, "goal": GOAL, "remaining_task": TASK,
                 "remaining_check": REMAINING, "remaining_state": "active", "evidence_sha256": self.gateway.source_evidence,
-                "first_request_contained_no_pasted_checkpoint": True, "native_branch_and_head_verified": True}
+                "first_request_contained_no_pasted_checkpoint": True, "native_branch_and_head_verified": True,
+                "same_head_alias_refused_and_approved_branch_restored": True}
 
 
 def main():

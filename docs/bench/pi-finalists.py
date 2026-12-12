@@ -339,11 +339,17 @@ def measured_usage(records):
 def run_trial(args, library, trial, quant, task, role, prompt):
     metadata = prepare(library, trial, task, role, prompt)
     executable = pi_command(args.pi_package)
+    features = []
+    if args.numbered_read_extension is not None:
+        extension = args.numbered_read_extension.read_bytes()
+        (trial / "control/hos-numbered-read.mjs").write_bytes(extension)
+        features = ["--extension", "/control/hos-numbered-read.mjs"]
+        metadata["numbered_read_sha256"] = hashlib.sha256(extension).hexdigest()
     cli = [*executable, "--mode", "json", "--provider", "hos", "--model", MODEL,
            "--thinking", metadata["effort"], "--append-system-prompt", "/control/role.txt",
            "--session-dir", "/state/sessions", "--tools", ",".join(metadata["tools"]),
            "--offline", "--no-approve", "--no-extensions", "--no-skills", "--no-mcp",
-           "--no-context-files", "--no-prompt-templates", "--no-themes", "--", PREFIX + prompt]
+           "--no-context-files", "--no-prompt-templates", "--no-themes", *features, "--", PREFIX + prompt]
     with tempfile.TemporaryDirectory(prefix="hos-pi-provider-") as directory:
         socket = Path(directory) / "provider.sock"
         with provider(socket, metadata) as records, (trial / "native.jsonl").open("xb") as log, \
@@ -485,10 +491,15 @@ def main():
     mode.add_argument("--score-repairs", action="store_true")
     parser.add_argument("--frozen", type=Path, default=FROZEN)
     parser.add_argument("--pi-package", type=Path, required=True)
+    parser.add_argument("--numbered-read-extension", type=Path,
+                        help="absolute path to the reviewed HOS extension for a separate remediation trial")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--tasks", type=lambda value: value.split(","))
     args = parser.parse_args()
     args.frozen, args.pi_package = (value.resolve(strict=True) for value in (args.frozen, args.pi_package))
+    extension = args.numbered_read_extension
+    if extension is not None and (not extension.is_absolute() or extension.resolve() != extension or not extension.is_file()):
+        parser.error("--numbered-read-extension requires an absolute regular file")
     library = fixture_lib(args.frozen)
     if args.check_only:
         preflight(args, library)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thin setup/checking helpers for upstream context tools. No database or scheduler."""
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -11,6 +11,7 @@ import runpy
 import secrets
 import selectors
 import shutil
+import sqlite3
 import stat
 import statistics
 import subprocess
@@ -30,6 +31,8 @@ BINARIES = ("hc", "herdr-app", "hos", "claude", "codex", "opencode", "node",
 MEMEX_FIELDS = ("machine", "role", "source", "source_path", "session_id", "record_id", "text")
 MEMEX_MAX_OUTPUT = 128 * 1024
 MEMEX_MAX_LIMIT = 12
+CLAUDE_MEM_SNAPSHOT_BYTES = 64 * 1024 * 1024
+CLAUDE_MEM_RECORD_BYTES = 16 * 1024
 
 def load_json(path, missing=False):
     if path.is_symlink():
@@ -370,7 +373,7 @@ def memex_find(args):
         return 1
 
 
-def memex_export_anchor(store, args, checkout, artifacts, directory):
+def transcript_export_anchor(store, args, checkout, artifacts, directory):
     scope = store["checkpoint_scope_args"](args)
     review = store["handover_read"](args.project, scope=scope)
     handover = review["handover"]
@@ -457,7 +460,7 @@ def memex_export(args):
             raise ValueError("memory export requires a private artifact directory")
         if artifacts.is_relative_to(index) or index.is_relative_to(artifacts):
             raise ValueError("the private evidence directory and Memex index must be separate")
-        anchor = memex_export_anchor(store, args, checkout, artifacts, directory)
+        anchor = transcript_export_anchor(store, args, checkout, artifacts, directory)
         _, handover, ref, source_digest, assistant_events = anchor
         checkpoint = handover["checkpoint"]
         session = ref["session"]
@@ -474,7 +477,7 @@ def memex_export(args):
                 or capture["codex_metadata"](native, checkout) != assistant_events
                 or not codex_contains_record(native, record, store["handover_json"])):
             raise ValueError("cited record does not match the exact captured native rollout")
-        if memex_export_anchor(store, args, checkout, artifacts, directory) != anchor:
+        if transcript_export_anchor(store, args, checkout, artifacts, directory) != anchor:
             raise ValueError("approved export scope changed during verification")
 
         payload = {"project": args.project, "repository": checkpoint["repository"],
@@ -492,6 +495,152 @@ def memex_export(args):
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError, RuntimeError, subprocess.SubprocessError,
             store["Fenced"], store["Conflict"], store["Usage"], store["NotFound"]):
         print("FAILED: scoped Memex export refused or unavailable", file=sys.stderr)
+        return 1
+
+
+def claude_mem_snapshot(store, path, digest):
+    root = path.parent
+    identity = store["cloud_directory"](root)
+    directory = store["open_bound_directory"](root, identity)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("the snapshot directory must be owner-only")
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077
+                    or not 100 <= info.st_size <= CLAUDE_MEM_SNAPSHOT_BYTES):
+                raise ValueError("the snapshot must be an owner-only bounded regular file")
+            raw = stream.read(CLAUDE_MEM_SNAPSHOT_BYTES + 1)
+    finally:
+        os.close(directory)
+    if (len(raw) != info.st_size or hashlib.sha256(raw).hexdigest() != digest
+            or not raw.startswith(b"SQLite format 3\0") or raw[18:20] != b"\x01\x01"):
+        raise ValueError("the snapshot is not the approved self-contained SQLite export")
+    return raw
+
+
+def claude_mem_observation(snapshot, observation_id, session, project, checkout):
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.deserialize(snapshot)
+        db.execute("PRAGMA trusted_schema = OFF")
+        db.execute("PRAGMA query_only = ON")
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * CLAUDE_MEM_RECORD_BYTES)
+        deadline = time.monotonic() + 2
+        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        db.row_factory = sqlite3.Row
+        names = ("observations", "sdk_sessions", "tool_uses")
+        tables = {row["name"]: row["type"] for row in db.execute("PRAGMA table_list") if row["name"] in names}
+        if tables != dict.fromkeys(names, "table"):
+            raise ValueError("unexpected Claude-Mem snapshot tables")
+        observed, = db.execute("""
+            SELECT o.project AS observation_project, s.project AS session_project,
+                   s.platform_source AS session_platform, s.content_session_id AS session_id,
+                   u.project, u.platform_source, u.content_session_id, u.cwd, u.tool_name,
+                   u.tool_use_id, u.tool_input, u.tool_response
+            FROM observations o
+            JOIN sdk_sessions s ON s.memory_session_id = o.memory_session_id
+            JOIN tool_uses u ON u.observation_id = o.id AND u.memory_session_id = o.memory_session_id
+            WHERE o.id = ?
+            LIMIT 2
+        """, (observation_id,)).fetchall()
+    scope = {
+        "observation_project": project, "session_project": project, "session_platform": "codex",
+        "session_id": session, "project": project, "platform_source": "codex", "content_session_id": session,
+        "cwd": str(checkout), "tool_name": "Bash",
+    }
+    if any(observed[key] != value for key, value in scope.items()):
+        raise ValueError("the observation does not match the approved Codex scope")
+    for key in ("tool_use_id", "tool_input", "tool_response"):
+        if (not isinstance(observed[key], str) or not observed[key]
+                or len(observed[key].encode()) > CLAUDE_MEM_RECORD_BYTES):
+            raise ValueError("invalid bounded observation evidence")
+    return dict(observed)
+
+
+def verify_observed_codex_tool(native, observed, parse):
+    calls, outputs = [], []
+    for line in native.splitlines():
+        if not line.strip():
+            continue
+        row = parse(line)
+        item = row.get("payload")
+        if row.get("type") != "response_item" or not isinstance(item, dict):
+            continue
+        if item.get("call_id") != observed["tool_use_id"]:
+            continue
+        if item.get("type") == "function_call":
+            calls.append(item)
+        if item.get("type") == "function_call_output":
+            outputs.append(item["output"])
+    call, = calls
+    result, = outputs
+    arguments = parse(call["arguments"])
+    command = arguments.get("cmd")
+    if (call.get("name") != "exec_command" or arguments.get("login") is not False
+            or arguments.keys() != {"cmd", "login"} or not isinstance(command, str) or not command
+            or parse(observed["tool_input"]) != {"command": command} or not isinstance(result, str)):
+        raise ValueError("the tool input does not match the supported native shell call")
+    metadata = re.match(
+        r"Chunk ID: [a-f0-9]{6}\nWall time: [0-9]+\.[0-9]+ seconds\nProcess exited with code 0\n"
+        r"Original token count: [0-9]+\nOutput:\n", result,
+    )
+    if not metadata or parse(observed["tool_response"]) != result[metadata.end():]:
+        raise ValueError("the tool response does not match the exact native shell output")
+
+
+def claude_mem_export(args):
+    capture = runpy.run_path(str(HERE / "hos-handover-capture"))
+    store = capture["STORE"]
+    try:
+        checkout, database, artifacts, transcript = map(
+            canonical_absolute, (args.checkout, args.snapshot, args.artifact_root, args.native_transcript))
+        if (not re.fullmatch(r"[a-f0-9]{64}", args.snapshot_sha256)
+                or not 1 <= args.observation_id <= 2**63 - 1
+                or not args.observer_project.isprintable() or not 1 <= len(args.observer_project.encode()) <= 512
+                or database.parent.is_relative_to(artifacts) or artifacts.is_relative_to(database.parent)):
+            raise ValueError("invalid bounded observation or snapshot selection")
+        directory = store["cloud_directory"](artifacts)
+        info = artifacts.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("memory export requires a private artifact directory")
+        anchor = transcript_export_anchor(store, args, checkout, artifacts, directory)
+        _, handover, ref, source_digest, assistant_events = anchor
+        checkpoint = handover["checkpoint"]
+        session = ref["session"]
+        branch = checkpoint.get("branch")
+        if not branch:
+            raise ValueError("the observation export requires a branch-bound checkpoint")
+        native_root = transcript.parents[3]
+        native = capture["codex_log"](native_root, transcript, session, checkout, checkpoint["revision"],
+                                     store["cloud_directory"](native_root))
+        if (hashlib.sha256(native).hexdigest() != source_digest
+                or capture["codex_metadata"](native, checkout) != assistant_events
+                or "refs/heads/" + store["handover_json"](native.splitlines()[0])["payload"]["git"]["branch"] != branch):
+            raise ValueError("the native rollout no longer matches the approved transcript")
+        snapshot = claude_mem_snapshot(store, database, args.snapshot_sha256)
+        observed = claude_mem_observation(snapshot, args.observation_id, session, args.observer_project, checkout)
+        verify_observed_codex_tool(native, observed, store["handover_json"])
+        if transcript_export_anchor(store, args, checkout, artifacts, directory) != anchor:
+            raise ValueError("approved export scope changed during verification")
+
+        binding = json.dumps([args.observation_id, observed], sort_keys=True, separators=(",", ":")).encode()
+        payload = {"project": args.project, "repository": checkpoint["repository"],
+                   "revision": checkpoint["revision"], "source": "claude-mem", "task": args.task,
+                   "provenance": {"snapshot_sha256": args.snapshot_sha256,
+                                  "observation_binding_sha256": hashlib.sha256(binding).hexdigest(),
+                                  "transcript_evidence": ref["id"], "transcript_sha256": source_digest}}
+        data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        digest = hashlib.sha256(data).hexdigest()
+        name = f"claude-mem-{digest}.json"
+        capture["put_artifact"](artifacts, name, data, directory)
+        print(json.dumps({"id": f"claude-mem-{digest[:24]}", "task": args.task, "source": "claude-mem",
+                          "path": name, "sha256": digest, "checkpoint_sequence": args.expect_sequence}))
+        return 0
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError, RuntimeError, sqlite3.Error,
+            subprocess.SubprocessError, store["Fenced"], store["Conflict"], store["Usage"], store["NotFound"]):
+        print("FAILED: scoped Claude-Mem export refused or unavailable", file=sys.stderr)
         return 1
 
 
@@ -523,20 +672,33 @@ def main():
         "memex-export", help="prepare reviewed Memex evidence from one exact local citation",
         epilog="Review the returned digest and use the separate handover-memory-attach command to attach it.",
     )
-    for flag, description in (
+    observer_export = subs.add_parser(
+        "claude-mem-export", help="prepare digest-only evidence for one observation of a native Codex tool call",
+        epilog="Review the returned digest and use the separate handover-memory-attach command to attach it.",
+    )
+    shared_export_args = (
         ("project", "explicit HOS project"), ("holder", "current active owner"), ("task", "approved active task"),
         ("checkout", "exact Git checkout recorded by the Codex rollout"),
         ("artifact-root", "private evidence directory holding the attached capture"),
+        ("native-transcript", "exact canonical path of the captured Codex rollout"),
+        ("transcript-evidence", "attached HOS Codex transcript evidence ID"),
+    )
+    for subcommand in (export, observer_export):
+        for flag, description in shared_export_args:
+            subcommand.add_argument("--" + flag, required=True, help=description)
+        subcommand.add_argument("--generation", type=int, required=True)
+        subcommand.add_argument("--expect-sequence", type=int, required=True)
+        subcommand.add_argument("--approve", action="store_true", required=True, help="approve this exact export")
+    for flag, description in (
         ("index-root", "explicit private Memex index to read"), ("memex", "absolute pinned Memex executable"),
         ("dream-id", "complete reviewed dream ID"), ("dream-generation", "complete immutable dream generation"),
         ("record-id", "complete independently selected native record ID"),
-        ("native-transcript", "exact canonical path of the captured Codex rollout"),
-        ("transcript-evidence", "attached HOS Codex transcript evidence ID"),
     ):
         export.add_argument("--" + flag, required=True, help=description)
-    export.add_argument("--generation", type=int, required=True)
-    export.add_argument("--expect-sequence", type=int, required=True)
-    export.add_argument("--approve", action="store_true", required=True, help="approve this index and exact citation")
+    observer_export.add_argument("--snapshot", required=True, help="private standalone Claude-Mem v17.3.5 SQLite snapshot")
+    observer_export.add_argument("--snapshot-sha256", required=True, help="approved snapshot SHA-256")
+    observer_export.add_argument("--observer-project", required=True, help="exact Claude-Mem project label")
+    observer_export.add_argument("--observation-id", type=int, required=True, help="one reviewed native observation ID")
     args = parser.parse_args()
     try:
         if args.cmd == "plan": return plan(args)
@@ -546,6 +708,7 @@ def main():
         if args.cmd == "wire-graft": return wire_graft(args)
         if args.cmd == "memex-find": return memex_find(args)
         if args.cmd == "memex-export": return memex_export(args)
+        if args.cmd == "claude-mem-export": return claude_mem_export(args)
     except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
         print("FAILED:", exc, file=sys.stderr)
         return 1

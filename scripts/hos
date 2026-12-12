@@ -2492,11 +2492,13 @@ def warm_managed_gpu():
     if preempt_requested("gpu"):
         raise Busy("gpu reserved for an experiment")
     ensure_gateway("gpu")
-    if not managed_gpu_status()["held"]:
-        if lease_status("gpu") != "free" or port_open("gpu"):
-            raise Busy("gpu model ownership cannot be attributed to the managed gateway")
-        # The gateway warms its own lease through ordinary admission, even
-        # while the local supervisor occupies agent-gpu.
+    held = managed_gpu_status()["held"]
+    listening = port_open("gpu")
+    if not held and (lease_status("gpu") != "free" or listening):
+        raise Busy("gpu model ownership cannot be attributed to the managed gateway")
+    if not listening:
+        # The gateway handles both cold admission and replacement of its own
+        # exited model, even while the local supervisor occupies agent-gpu.
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", GATEWAY_PORTS["gpu"], timeout=310)) as conn:
             conn.request("GET", "/ready")
             response = conn.getresponse()

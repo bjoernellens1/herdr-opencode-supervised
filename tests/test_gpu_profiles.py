@@ -221,16 +221,30 @@ class VisionProfile(unittest.TestCase):
             "GUFO_MMPROJ_REL": "qwen4-vision/mmproj-BF16.gguf",
         }
 
-    def test_projector_admission_is_opt_in_and_reserves_memory_per_slot(self):
-        for slots in ("1", "2"):
-            env = dict(self.env, HOS_GPU_SESSIONS=slots, GUFO_SPECULATIVE="dflash2")
-            text = hos.footprint_gib("gpu", dict(env, HOS_GPU_VISION="0"))
-            self.assertEqual(hos.footprint_gib("gpu", env), text + int(slots) * hos.GPU_VISION_GIB_PER_SLOT)
-            with patch.object(hos, "mem_available_gib", return_value=text + hos.DEFAULT_MEM_FLOOR_GIB):
-                with self.assertRaises(RuntimeError):
-                    hos.check_memory("gpu", env)
+    def test_projector_admission_is_opt_in_and_reserves_a_minimum(self):
+        for slots, allowance in (("1", 8.0), ("2", 8.0), ("3", 12.0)):
+            with self.subTest(slots=slots):
+                env = dict(self.env, HOS_GPU_CONTEXT="262144", HOS_GPU_SESSIONS=slots,
+                           GUFO_SPECULATIVE="dflash2")
+                text = hos.footprint_gib("gpu", dict(env, HOS_GPU_VISION="0"))
+                self.assertEqual(hos.footprint_gib("gpu", env), text + allowance)
         self.assertIsNone(hos.gpu_vision_projector(dict(self.env, HOS_GPU_VISION="0",
                                                       GUFO_MMPROJ_REL="missing")))
+
+    def test_one_slot_512k_projector_admission_boundary(self):
+        env = dict(self.env, HOS_GPU_CONTEXT="524288", HOS_GPU_SESSIONS="1",
+                   HOS_GPU_CACHE_RAM_GIB="0", HOS_MEM_FLOOR_GIB="16", GUFO_SPECULATIVE="mtp")
+        text = dict(env, HOS_GPU_VISION="0")
+        self.assertEqual(hos.footprint_gib("gpu", text), 74.0)
+        self.assertEqual(hos.footprint_gib("gpu", env), 82.0)
+        with patch.object(hos, "shared_registry", return_value=[]):
+            with patch.object(hos, "mem_available_gib", return_value=94.0):
+                hos.check_memory("gpu", text)
+            with patch.object(hos, "mem_available_gib", return_value=97.99):
+                with self.assertRaisesRegex(RuntimeError, "footprint 82.0 GiB"):
+                    hos.check_memory("gpu", env)
+            with patch.object(hos, "mem_available_gib", return_value=98.0):
+                hos.check_memory("gpu", env)
 
     def test_invalid_profiles_are_refused(self):
         external = self.root.parent / "mmproj-BF16.gguf"

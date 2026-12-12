@@ -1,6 +1,7 @@
 """CPU-only launch fixtures with the actual SQLite activation controller."""
 import contextlib
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -134,16 +135,151 @@ class NativeActivation(SupBase):
         self.lock_held = False
         fcntl.flock(self.fd, fcntl.LOCK_UN)
 
-    def command(self, *argv, status=0):
+    def command(self, *argv, status=0, wait=0):
         with patch.dict(os.environ, self.env, clear=True), patch.object(launcher, "hc", self.native), \
                 patch.object(launcher, "load_hos", return_value=self.hos), contextlib.redirect_stdout(io.StringIO()) as out, \
                 contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(launcher.main(["--project", self.project, *argv, "--wait", "0"]), status, err.getvalue())
+            self.assertEqual(launcher.main(["--project", self.project, *argv, "--wait", str(wait)]), status, err.getvalue())
         return err.getvalue() if status else json.loads(out.getvalue())
 
     def start(self, *, status=0):
         return self.command("launch", "--source", "codex", "--cloud-holder", "codex:main", "--generation", "1",
                             "--local-holder", "local-supervisor", "--worktree", str(self.root), status=status)
+
+    def watch(self, *, status=0, timeout=6, wait=0, after_sleep=None, intercept=None):
+        controller = launcher.controller
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+            if after_sleep:
+                after_sleep()
+
+        def verified_controller(project, command, *args):
+            if command in {"activation-plan", "activation-reserve"}:
+                self.assertEqual(args.count("--verified-feed"), 1)
+                # This launcher fixture verifies the flag and exercises the real reservation transaction.
+                # The verified feed itself has independent controller and native acceptance coverage.
+                args = tuple(arg for arg in args if arg != "--verified-feed")
+            if intercept:
+                return intercept(controller, project, command, *args)
+            return controller(project, command, *args)
+
+        self.hos.git = lambda _root, *_args, **options: self.bootstrap_revision
+        with patch.object(launcher, "controller", side_effect=verified_controller), \
+                patch.object(launcher, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)):
+            return self.command("watch", "--source", "codex", "--cloud-holder", "codex:main", "--generation", "1",
+                                "--local-holder", "local-supervisor", "--worktree", str(self.root), "--revision", "a" * 40,
+                                "--watch-timeout", str(timeout), "--poll-interval", "1", status=status, wait=wait)
+
+    def test_watch_waits_for_evidence_and_lane_then_launches_one_private_candidate(self):
+        self.env[launcher.DELEGATION_SCOPE] = str(self.root / "unapproved-worker")
+        self.env["HC_TERMINAL_ID"] = "t4"
+        self.blocked = True
+        self.app = "hos"
+        polls, reservations, sleeps = [], [], []
+        lock = self.state / "launches" / (hashlib.sha256(self.project.encode()).hexdigest() + ".lock")
+
+        def intercept(controller, project, command, *args):
+            if command == "activation-plan":
+                polls.append(command)
+                if len(polls) <= 2:
+                    return {"status": "idle", "reason": ("no_current_exhaustion", "unverified_quota_feed")[len(polls) - 1]}
+            if command == "activation-reserve":
+                reservations.append(args)
+            return controller(project, command, *args)
+
+        def wake():
+            with launcher.launch_lock(lock) as acquired:
+                self.assertTrue(acquired, "watch must release its project lock while it sleeps")
+            sleeps.append(self.call("owner")["state"])
+            if len(sleeps) == 3:
+                self.blocked = False
+            if self.candidate is not None:
+                self.candidate["status"]["app"] = "opencode"
+
+        attempt = self.watch(after_sleep=wake, intercept=intercept, wait=2)
+        self.assertEqual(attempt["state"], "active")
+        self.assertEqual(sleeps, ["active", "active", "active", "activation_pending"])
+        self.assertEqual(len(reservations), 1)
+        launch, = (call for call in self.calls if call[0] == "run")
+        self.assertIn("--no-parent", launch)
+        intent = json.loads(self.intent_path(attempt).read_text())
+        self.assertTrue(intent["verified_feed"])
+        self.assertEqual((intent["core"], intent["revision"]), (self.core, "a" * 40))
+        self.assertEqual(intent["argv"][1:3], ["-u", launcher.DELEGATION_SCOPE])
+        self.assertEqual(self.watch(), {"status": "idle", "reason": "owner_changed"})
+
+    def test_watch_timeout_retains_queued_status_and_leaves_cloud_active(self):
+        self.blocked = True
+        decision = self.watch(timeout=2)
+        self.assertEqual((decision["status"], decision["watch_timed_out"]), ("queued", True))
+        self.assertIn("signal_id", decision)
+        self.assertIsNone(self.call("activation-status"))
+        self.assertEqual(self.call("owner")["generation"], 1)
+        self.assertFalse(any(call[0] == "run" for call in self.calls))
+
+    def test_watch_stops_when_owner_rotates_or_policy_is_revoked(self):
+        self.blocked = True
+        for reason in ("policy_changed", "owner_changed"):
+            with self.subTest(reason=reason):
+                def wake():
+                    if reason == "policy_changed":
+                        os.environ["HOS_SUPERVISOR_POLICY"] = "local-first"
+                    else:
+                        self.call("transfer", "--from", "codex:main", "--to", "codex:other")
+                self.assertEqual(self.watch(after_sleep=wake), {"status": "idle", "reason": reason})
+        self.assertIsNone(self.call("activation-status"))
+        self.assertFalse(any(call[0] == "run" for call in self.calls))
+
+    def test_watch_requires_auto_failover_and_approved_head_before_polling(self):
+        self.env["HOS_SUPERVISOR_POLICY"] = "local-first"
+        with self.assertRaises(SystemExit) as exc:
+            self.watch()
+        self.assertEqual(exc.exception.code, 2)
+        self.env["HOS_SUPERVISOR_POLICY"] = "auto-failover"
+        self.bootstrap_revision = "b" * 40
+        self.assertIn("operator-approved full Git HEAD", self.watch(status=1))
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(self.call("activation-status"))
+
+    def test_watch_rechecks_head_after_reserve_and_rolls_back_only_verified_absence(self):
+        def intercept(controller, project, command, *args):
+            result = controller(project, command, *args)
+            if command == "activation-reserve":
+                self.bootstrap_revision = "b" * 40
+            return result
+
+        attempt = self.watch(intercept=intercept)
+        self.assertEqual(attempt["state"], "rolled_back")
+        self.assertEqual(json.loads(self.intent_path(attempt).read_text())["phase"], "prepared")
+        self.assertEqual(self.call("owner")["generation"], 3)
+        self.assertFalse(any(call[0] == "run" for call in self.calls))
+
+    def test_watch_refuses_a_replaced_core_before_reserve(self):
+        self.blocked = True
+
+        def wake():
+            self.core = "different-native-core"
+            self.blocked = False
+
+        self.assertIn("Herdr server changed", self.watch(status=1, after_sleep=wake))
+        self.assertIsNone(self.call("activation-status"))
+        self.assertFalse(any(call[0] == "run" for call in self.calls))
+
+    def test_watch_preserves_lost_reserve_without_automatic_retry(self):
+        def intercept(controller, project, command, *args):
+            result = controller(project, command, *args)
+            if command == "activation-reserve":
+                raise RuntimeError("lost reserve reply")
+            return result
+
+        self.assertIn("lost reserve reply", self.watch(status=1, intercept=intercept))
+        attempt = self.call("activation-status")
+        self.assertEqual(attempt["state"], "reserved")
+        self.assertEqual(json.loads(self.intent_path(attempt).read_text())["phase"], "prepared")
+        self.assertEqual(self.watch(), {"status": "idle", "reason": "owner_changed"})
+        self.assertFalse(any(call[0] == "run" for call in self.calls))
 
     def worker_checkout(self, repository):
         def git(*args):

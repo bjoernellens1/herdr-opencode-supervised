@@ -89,11 +89,12 @@ class ScriptedProvider(BaseHTTPRequestHandler):
         title, marker, path = ((BETA_TITLE, BETA_MARKER, BETA_LOG) if BETA_MARKER.encode() in payload
                                else (TITLE, MARKER, BUILD_LOG))
         self.server.requests.append((body.get("model"), marker.encode() in payload, "Authorization" in self.headers))
-        summary = hasattr(self.server, "opencode_kinds") and b"ONLY accepted root tag is <summary>" in payload
-        if hasattr(self.server, "opencode_kinds"):
-            self.server.opencode_kinds.append("summary" if summary else "observation")
+        summary_text = getattr(self.server, "summary_text", None)
+        summary = summary_text is not None and b"ONLY accepted root tag is <summary>" in payload
+        if summary_text is not None:
+            self.server.request_kinds.append("summary" if summary else "observation")
         if summary:
-            text = f"<summary><completed>{OPENCODE_SUMMARY}</completed></summary>"
+            text = f"<summary><completed>{summary_text}</completed></summary>"
         else:
             text = (f"<observation><type>discovery</type><title>{title}</title>"
                     f"<subtitle>Exact evidence from build.log</subtitle><facts><fact>{marker}</fact></facts>"
@@ -444,6 +445,14 @@ def pending_restart_probe(hos, admitted, provider, alpha, settings, env, version
             "committed_tool_uses": committed["committed"]}
 
 
+def session_summaries(data):
+    with closing(sqlite3.connect(f"{(data / 'claude-mem.db').as_uri()}?mode=ro", uri=True)) as db:
+        return db.execute("""
+            SELECT s.content_session_id, s.platform_source, s.project, summary.completed
+            FROM session_summaries summary JOIN sdk_sessions s ON summary.memory_session_id = s.memory_session_id
+        """).fetchall()
+
+
 def opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version):
     require(invoke(["/runtime/opencode", "--version"]).strip() == "opencode v2.5.1",
             "OpenCode hook fixture requires OpenCode V2.5.1")
@@ -467,7 +476,7 @@ def opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version):
     invoke([sys.executable, "-B", str(SCRIPTS / "hos-context"), "observer", "resume"])
     request_start, admission_start = len(provider.requests), len(admitted)
     metric_start = len(observer_metrics(hos))
-    provider.opencode_kinds = []
+    provider.request_kinds, provider.summary_text = [], OPENCODE_SUMMARY
     with native_worker(env, version), serve(ScriptedOpenCode) as turn:
         turn.requests, turn.error = [], None
         base = json.loads(Path("/fixture/opencode.json").read_text())
@@ -500,14 +509,7 @@ def opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version):
         record = json.dumps(worker_json(f"/api/observation/{record_id}"))
         require(MARKER in record and str(BUILD_LOG) in record, "native worker lookup lost OpenCode evidence")
 
-        def summarize():
-            with closing(sqlite3.connect(f"{(data / 'claude-mem.db').as_uri()}?mode=ro", uri=True)) as db:
-                return db.execute("""
-                    SELECT s.content_session_id, s.platform_source, s.project, summary.completed
-                    FROM session_summaries summary JOIN sdk_sessions s ON summary.memory_session_id = s.memory_session_id
-                """).fetchall()
-
-        summary = wait_for(summarize, "OpenCode V2 observer did not commit the session summary")
+        summary = wait_for(lambda: session_summaries(data), "OpenCode V2 observer did not commit the session summary")
         require(summary == [(session, "opencode", "fixture/alpha", OPENCODE_SUMMARY)],
                 "OpenCode summary does not match the same native session")
         with closing(sqlite3.connect(f"{(data / 'claude-mem.db').as_uri()}?mode=ro", uri=True)) as db:
@@ -518,7 +520,7 @@ def opencode_hook_probe(hos, admitted, provider, alpha, settings, env, version):
             """, (record_id,)).fetchall()
         require(source == [(session, "opencode", "fixture/alpha")],
                 "OpenCode observation does not match the native session and source")
-        require(observations(data) == rows and provider.opencode_kinds == ["observation", "summary"]
+        require(observations(data) == rows and provider.request_kinds == ["observation", "summary"]
                 and provider.requests[request_start:] == [(MODEL, True, False)] * 2
                 and admitted[admission_start:] == [MODEL, MODEL]
                 and [row["status"] for row in observer_metrics(hos)[metric_start:]] == [200, 200],

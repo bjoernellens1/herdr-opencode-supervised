@@ -176,3 +176,23 @@ receipt, including the destination core, terminal, checkout and approved
 payload. The sample must carry its observation time and answer a fresh
 challenge after reconnect. The installed read-only overview displays
 `resources unavailable` until it can verify these conditions.
+
+## Authenticated physical route
+
+On 2026-12-12, a private Linux Herdr core connected to a private MacBook
+Pro Herdr core over ordinary OpenSSH on Tailscale. The workstation
+verified the existing Mac SSH host key before it registered the route
+in the disposable Linux core. Both independent cores used 0.1.23.
+
+The two private terminals had the same native address and name. The
+qualified lookup returned the Mac terminal PID and labels. Send delivered
+one unique marker there, and native Read returned it. The Linux terminal
+retained only its own marker. A real PTY Attach rendered the Mac marker
+and detached normally. A subsequent native lookup confirmed that the
+exact Mac terminal was still live. The run stopped both owned cores, and
+the private SSH control socket closed. The user's existing Herdr sessions
+and persistent peer inventory were preserved.
+
+This verifies the authenticated terminal route on the two physical hosts.
+Managed worker spawn, Stop reconciliation after transport loss, and
+resource authority across the physical hosts remain separate gates.

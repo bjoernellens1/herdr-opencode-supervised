@@ -15,11 +15,17 @@ re-served with 264K tokens cached from disk: TTFT 58 s vs 136 s cold, answer cor
 
 At this point, 512K agent-loop quality, compaction behaviour and NPU overlap still needed measurement.
 
-## Agent-loop comparison and default
-Identical implementation task (see `docs/VALIDATION.md`): 128K finished in 337 s, 512K in 514 s, both accepted on the first
-attempt with the working context under ~35K tokens. A first 512K attempt stalled (`docs/bench/stall-f3a-gufo.log`). Default
-stays **131072**; 512K (`HOS_GPU_CONTEXT=524288`, RAM cache 12, optional disk cache) is for tasks that need >100K working
-context. Do not run 512K unattended without the worker timeout; stall root cause is open.
+## Production context decision, 2026-12-12
+
+| Profile | Decision | Evidence |
+| --- | --- | --- |
+| Q4/MTP, 128K, one slot | Standard for everyday GPU work | An accepted Q4 implementation run took 337 s at 128K and 514 s at 512K. Both used less than about 35K working tokens. An earlier 512K attempt stalled. [Validation](VALIDATION.md) |
+| Q8/MTP, 256K, one slot | Opt-in for Q8 work and larger contexts | The matched 256K single-slot finalist comparison recorded 10/12 accepts for each quantization. Q8/MTP took 205.73 s per accept and Q4/MTP took 136.26 s. The separate Q8 256K concurrency fixture passed all six turns. [Matched tasks](bench/Q8_TASKS.md) · [Sustained text](bench/GUFO_SUSTAINED_TEXT.md) |
+| Q8/MTP, 512K, one slot | Reserved experiment for work that needs the extra context | The two-cycle verbatim-ledger control passed at 444,406 and 451,257 native prompt tokens, with 41.92 GiB available at the lowest sample. Earlier variants missed recall, source, or exact checkpoint formatting gates. [Verbatim ledger control](#verbatim-ledger-control) |
+
+The passing 512K run completed with the 300-second native watchdog enabled
+and retained RAM and SSD checkpoints disabled. Watchdog activation and
+managed recovery have separate evidence. [Watchdog and recovery evidence](bench/GUFO_STALL_REPLAY.md)
 
 ## OpenCode V2 compaction retention
 
@@ -270,4 +276,5 @@ RAM and SSD checkpoints were disabled. The native stall watchdog remained at
 floor over about 13 minutes. The original host and candidate profile digests
 matched, the private drop-in was removed, both managed backends unloaded, and
 all leases released. This qualifies the one-slot 512K verbatim-ledger workload.
-The two-slot near-limit benchmark still needs sufficient admitted memory.
+Current concurrency qualification uses 256K.
+[Historical 512K two-slot cold text results](bench/GUFO_TOKEN_COUNT.md#measured-two-slot-text-result)

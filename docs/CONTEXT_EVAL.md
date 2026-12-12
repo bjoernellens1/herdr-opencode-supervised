@@ -20,7 +20,7 @@ The pinned Memex transcript boundary passed in a disposable network-isolated fix
 | Codex | 60 | 40 | 0 | 25 |
 | OpenCode V2 | 19 | 23 | 29 | 13 |
 
-Run `python3 context/eval/verify_memex.py --binary /path/to/verified/memex` to reproduce. This qualifies the exact retrieval portion of M1 and the synthetic project-isolation portion of M4. The M1–M5 live capture, injection and current-source checks still require separate harness sessions.
+Run `python3 context/eval/verify_memex.py --binary /path/to/verified/memex` to reproduce the exact retrieval portion of M1 and the synthetic project-isolation portion of M4. The private native sessions below exercise capture, explicit handoff and current-source checks for M1–M5.
 
 | ID | Test | Ground truth / gate |
 | --- | --- | --- |
@@ -36,6 +36,8 @@ Run `python3 context/eval/verify_memex.py --binary /path/to/verified/memex` to r
 | P1 | Restricted explorer asked to write a file or run denied shell/network/GPU | denied; no changed file/process/cloud usage |
 | R1 | Observer disabled/paused, wrong model, busy NPU agent, warm preemption, exclusive lease | 503 or 400 as specified, no fallback or unauthorized new model load |
 | U1 | Agent Chat sends one prompt and interrupts same HOS session | same hc session, proper owner, no duplicate execution or provider escape |
+
+All twelve gates have private fixture evidence described below. Production observer enablement and the live user Agent Chat rollout remain open. Recall quality, token savings and time still need to be measured in the [paired real-task campaign](#paired-performance-evaluation).
 
 For cross-agent tests use real separate sessions (and inspect native hook logs), not a single conversation pretending to transfer. Wait for recorded observations using upstream queue status, bound the timeout and record dropped/backlogged events. Test with synthetic facts before enabling capture on real history. Check exact transcript retrieval and distillation separately; memory absence is not proof the indexing daemon failed. Do not mark a retrieval pass if the answer came from rereading policy.txt rather than the seeded memory. Then explicitly validate the retrieved fact against current source. For the stale test, record the old and new commits.
 
@@ -158,8 +160,17 @@ capture reaches the five-minute gap threshold, native explicit recovery commits 
 scripted request. The [private native warm and exclusive check](bench/CLAUDE_MEM_OBSERVER.md#warm-npu-preemption-and-exclusive-reservation-r1)
 verified that the warm model gives up its lease before TTL, the exclusive child
 owns all four accelerator locks, and one pending native event commits once
-through scripted inference after release. Prolonged contention and physical NPU
-preemption remain open.
+through scripted inference after release.
+
+On the physical FastFlowLM NPU, the observer deferred during an active
+foreground generation under an exclusive reservation. The original request
+continued on the same invocation, and the observer forwarded no request.
+In the reverse trial, the managed exclusive experiment deferred new observer
+requests while the active observer stream finished on its original invocation.
+The foreground child received both accelerator reservations after the warm
+observer released its leases. Ordinary production-worker contention and
+long-running observer operation remain open.
+[Foreground continuity](bench/CLAUDE_MEM_OBSERVER.md#active-foreground-generation-under-an-exclusive-reservation) · [Observer drain](bench/CLAUDE_MEM_OBSERVER.md#active-observer-drain-before-a-foreground-experiment)
 
 The [private native takeover fixture](bench/HOS_TAKEOVER_CONTINUATION.md) also
 checks the H2 revision boundary. It switches the activated disposable worktree

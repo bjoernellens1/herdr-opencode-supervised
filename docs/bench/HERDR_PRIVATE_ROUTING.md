@@ -367,20 +367,21 @@ display could miss a fast reconnect. Worker-specific telemetry still needs
 the exact applied worker receipt. The installed overview continues to
 display resources as unavailable.
 
-### Explicit operator Mac memory read
+### Explicit operator memory read
 
-To sample an already connected Mac peer, name the approved alias and its full
+To sample an already connected Linux or Mac peer, name the approved alias and its full
 native core ID. The operator verifies the registered transport and pins the SSH
-host key before approving the peer.
+host key for an SSH route before approving the peer.
 
 ```bash
 hos status --remote-resources macbook "$approved_core_id"
 ```
 
 The command uses the existing local Herdr socket and checks the connected
-registration before and after one bounded native request. It runs a fixed
-macOS memory reporter, matches a fresh nonce and returns the sample timestamp,
-unified memory in bytes and the system-wide memory free percentage. An absent,
+registration before and after one bounded native request. A fixed reporter
+matches a fresh nonce and returns the sample timestamp and total memory in bytes.
+Linux reports available memory in bytes from `MemAvailable`. macOS reports its
+system-wide memory free percentage. An absent,
 disconnected or changed peer returns `resources: null` and exit status 1.
 Ordinary `hos status`, `hos status --remote-json` and `hos-dash` keep using the
 native inventory. The one-shot result is never cached.
@@ -394,6 +395,12 @@ control socket closed, and Mac scratch was removed. Herdr 0.1.23 exposes
 connection state without a line generation. A fresh result covers the
 bounded request and the surrounding checks. Continuous dashboard freshness
 and worker-specific measurements remain separate gates.
+
+On Linux, two disposable Herdr 0.1.23 cores on one physical host exercised
+the exact `hos status --remote-resources` command. It returned two fresh
+samples from the pinned destination across a private transport cut and
+refused the disconnected and replacement cores. The transport fixture
+also rejected a stale nonce and a mismatched registered transport.
 
 ## Authenticated physical route
 

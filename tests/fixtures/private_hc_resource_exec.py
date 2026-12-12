@@ -136,6 +136,28 @@ def probe(hc, outside_netns):
         fail_unless(all(peer.get(key) == value for key, value in pin.items()),
                     "native registration differs from the exact approved route")
 
+        launcher = Path(__file__).resolve().parents[2] / "scripts" / "hos"
+
+        def product(expected=0):
+            command = [sys.executable, "-B", str(launcher), "status", "--remote-resources", "peer", destination_id]
+            result = sp.run(command, env=source, cwd=source["HOME"], capture_output=True, timeout=8, stdin=sp.DEVNULL)
+            fail_unless(result.returncode == expected and not result.stderr,
+                        "the exact private HOS resource command did not return the expected status")
+            row = json.loads(result.stdout)
+            fail_unless((row["source"], row["peer"], row["core"], row["resource_state"]) ==
+                        ("herdr", "peer", destination_id, "unavailable" if expected else "observed"),
+                        "the HOS resource response did not bind the exact peer and core")
+            counters = row["resources"]
+            if expected:
+                fail_unless(counters is None, "the failed HOS resource query exposed a sample")
+            else:
+                fields = {"observed_unix_ms", "total_memory_bytes", "available_memory_bytes"}
+                fail_unless(counters.keys() == fields and all(type(value) is int for value in counters.values())
+                            and 0 <= counters["available_memory_bytes"] <= counters["total_memory_bytes"]
+                            and counters["total_memory_bytes"] > 0 and counters["observed_unix_ms"] > 0,
+                            "the HOS resource command did not return typed Linux counters")
+            return counters
+
         attempts = []
 
         def call(method, params, deadline=None):
@@ -151,6 +173,7 @@ def probe(hc, outside_netns):
         fail_unless(fresh_sample(call, {**pin, "target": target + " wrong-route"}) is None and not attempts,
                     "matching peer name and core could bypass the approved transport pin")
         first, old_result = fresh_sample(call, pin)
+        first_hos = product()
         fail_unless(first["core"] == destination_id and len(attempts) == 1, "first sample was not attributed")
 
         cut = root / "partition-peer"
@@ -159,9 +182,14 @@ def probe(hc, outside_netns):
         wait_for(lambda: peer_state()["state"] != "connected", "private transport remained connected")
         fail_unless(fresh_sample(call, pin) is None and len(attempts) == 1,
                     "a partition reused a sample or dispatched a query")
+        product(1)
         cut.unlink()
         wait_for(lambda: peer_state()["state"] == "connected", "original core did not reconnect")
         second, _ = fresh_sample(call, pin)
+        second_hos = product()
+        fail_unless(second_hos["total_memory_bytes"] == first_hos["total_memory_bytes"]
+                    and second_hos["observed_unix_ms"] > first_hos["observed_unix_ms"],
+                    "the HOS command did not obtain a new memory sample from the same reconnected core")
         try:
             decode_sample(old_result, second["nonce"], destination_id)
         except RuntimeError:
@@ -185,7 +213,9 @@ def probe(hc, outside_netns):
         wait_for(refused_replacement, "native transport did not reject the changed destination core")
         fail_unless(fresh_sample(call, pin) is None and attempts == [destination_id] * 2,
                     "the resource query accepted a replacement")
+        product(1)
         return {"herdr_version": native(source, "server", "status")["version"],
+                "linux_hos_cli_samples": 2, "linux_hos_cli_refused_disconnected_and_replaced_peer": True,
                 "accepted_samples": 2, "peer_pinned_by_core_id": True, "private_partition_unavailable": True,
                 "reattached_original_core": True, "replayed_response_refused": True,
                 "changed_core_refused": True, "transport_pin_mismatch_refused": True,

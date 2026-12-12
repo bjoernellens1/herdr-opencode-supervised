@@ -3633,25 +3633,39 @@ def herdr_status_snapshot():
     return None
 
 
-DARWIN_MEMORY_REPORTER = """
+REMOTE_MEMORY_REPORTER = r"""
 import json
 import re
 import subprocess
 import sys
 import time
 
-if sys.platform != 'darwin':
-    sys.exit(2)
-
 def read(*argv):
     return subprocess.check_output(argv, timeout=1.5, stdin=subprocess.DEVNULL,
                                    env={'LC_ALL': 'C'}, text=True)
 
-total = int(read('/usr/sbin/sysctl', '-n', 'hw.memsize').strip())
-pressure = read('/usr/bin/memory_pressure', '-Q')
-percentage, = re.findall(r'^System-wide memory free percentage: ([0-9]+)%$', pressure, re.M)
-print(json.dumps({'version': 1, 'nonce': sys.argv[1], 'observed_unix_ms': time.time_ns() // 1_000_000,
-                  'total_memory_bytes': total, 'system_memory_free_percent': int(percentage)}))
+if sys.platform == 'darwin':
+    total = int(read('/usr/sbin/sysctl', '-n', 'hw.memsize').strip())
+    pressure = read('/usr/bin/memory_pressure', '-Q')
+    percentage, = re.findall(r'^System-wide memory free percentage: ([0-9]+)%$', pressure, re.M)
+    counters = {'total_memory_bytes': total, 'system_memory_free_percent': int(percentage)}
+elif sys.platform == 'linux':
+    with open('/proc/meminfo', 'rb') as stream:
+        raw = stream.read(65537)
+    pairs = re.findall(rb'^(MemTotal|MemAvailable):([^\n]*)$', raw, re.M)
+    if len(raw) > 65536 or len(pairs) != 2 or {name for name, _ in pairs} != {b'MemTotal', b'MemAvailable'}:
+        sys.exit(2)
+    values = {}
+    for name, raw_value in pairs:
+        match = re.fullmatch(rb'[ \t]+([0-9]{1,14})[ \t]+kB', raw_value)
+        if not match:
+            sys.exit(2)
+        values[name] = int(match[1]) * 1024
+    counters = {'total_memory_bytes': values[b'MemTotal'], 'available_memory_bytes': values[b'MemAvailable']}
+else:
+    sys.exit(2)
+
+print(json.dumps({'version': 1, 'nonce': sys.argv[1], 'observed_unix_ms': time.time_ns() // 1_000_000, **counters}))
 """
 
 
@@ -3688,12 +3702,15 @@ def remote_memory_values(result, nonce):
     if not isinstance(pairs, tuple) or len(pairs) != 5:
         return None
     sample = dict(pairs)
-    fields = ("observed_unix_ms", "total_memory_bytes", "system_memory_free_percent")
+    linux = "available_memory_bytes" in sample
+    measure = "available_memory_bytes" if linux else "system_memory_free_percent"
+    fields = ("observed_unix_ms", "total_memory_bytes", measure)
     if (sample.keys() != {"version", "nonce", *fields} or type(sample["version"]) is not int
             or sample["version"] != 1 or sample["nonce"] != nonce
             or not all(type(sample[key]) is int for key in fields)
-            or sample["observed_unix_ms"] <= 0 or not 0 < sample["total_memory_bytes"] <= 1 << 50
-            or not 0 <= sample["system_memory_free_percent"] <= 100):
+            or sample["observed_unix_ms"] <= 0 or not 0 < sample["total_memory_bytes"] <= 1 << 50):
+        return None
+    if not 0 <= sample[measure] <= (sample["total_memory_bytes"] if linux else 100):
         return None
     return {key: sample[key] for key in fields}
 
@@ -3725,7 +3742,7 @@ def remote_resource_snapshot(alias, core):
             if route is None:
                 return report
             nonce = uuid.uuid4().hex
-            request = {"on": core, "argv": ["/usr/bin/python3", "-I", "-S", "-c", DARWIN_MEMORY_REPORTER, nonce], "timeout": 4}
+            request = {"on": core, "argv": ["/usr/bin/python3", "-I", "-S", "-c", REMOTE_MEMORY_REPORTER, nonce], "timeout": 4}
             native = herdr_status_call(connection, "machine.exec", request, deadline, request_id=2, maximum=16384)
             values = remote_memory_values(native, nonce)
             if values is None:
@@ -4810,7 +4827,7 @@ def main():
     remote_status = status.add_mutually_exclusive_group()
     remote_status.add_argument("--remote-json", action="store_true", help="show the read-only Herdr peer and worker overview")
     remote_status.add_argument("--remote-resources", nargs=2, metavar=("PEER", "CORE_ID"),
-                               help="sample macOS host memory once on this trusted, already-connected Herdr peer")
+                               help="sample Linux or macOS host memory once on this trusted, already-connected Herdr peer")
     w = subs.add_parser("worktree")
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
     gp = subs.add_parser("gpu-profile", help="Show GPU context, queue limit, steps, cache and memory admission")

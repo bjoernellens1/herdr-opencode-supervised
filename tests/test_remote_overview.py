@@ -14,7 +14,7 @@ import tempfile
 from threading import Thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -108,9 +108,10 @@ def registered_peer(**overrides):
     return {**machine(), "via": True, "session": "private-mac", **overrides}
 
 
-def native_sample(nonce, **overrides):
+def native_sample(nonce, *, linux=False, **overrides):
+    measure = {"available_memory_bytes": 20 << 30} if linux else {"system_memory_free_percent": 51}
     fields = {"version": 1, "nonce": nonce, "observed_unix_ms": 1234,
-              "total_memory_bytes": 24 << 30, "system_memory_free_percent": 51, **overrides}
+              "total_memory_bytes": 24 << 30, **measure, **overrides}
     return {"code": 0, "signal": None, "timed_out": False, "truncated": False, "stderr": "",
             "stdout": base64.b64encode(json.dumps(fields).encode()).decode()}
 
@@ -154,7 +155,7 @@ class RemoteResourceSnapshot(unittest.TestCase):
             payload = row["params"]
             argv = payload["argv"]
             self.assertEqual(payload, {"on": CORE, "argv": argv, "timeout": 4})
-            self.assertEqual(argv[:-1], ["/usr/bin/python3", "-I", "-S", "-c", hos.DARWIN_MEMORY_REPORTER])
+            self.assertEqual(argv[:-1], ["/usr/bin/python3", "-I", "-S", "-c", hos.REMOTE_MEMORY_REPORTER])
             self.assertRegex(argv[-1], r"^[a-f0-9]{32}$")
             return {"result": native_sample(argv[-1])}
 
@@ -164,6 +165,19 @@ class RemoteResourceSnapshot(unittest.TestCase):
         self.assertEqual(actual, {"source": "herdr", "peer": "peer", "core": CORE, "resource_state": "observed",
                                  "resources": {"observed_unix_ms": 1234, "total_memory_bytes": 24 << 30,
                                                "system_memory_free_percent": 51}})
+
+    def test_explicit_linux_read_returns_available_bytes(self):
+        def respond(row, position):
+            if position != 2:
+                return {"result": {"machines": [registered_peer(session="private-linux")]}}
+            self.assertEqual(row["params"]["on"], CORE)
+            return {"result": native_sample(row["params"]["argv"][-1], linux=True)}
+
+        with self.private_rpc(respond) as requests:
+            actual = hos.remote_resource_snapshot("peer", CORE)
+        self.assertEqual([row["method"] for row in requests], ["machine.list", "machine.exec", "machine.list"])
+        self.assertEqual(actual["resources"], {"observed_unix_ms": 1234, "total_memory_bytes": 24 << 30,
+                                               "available_memory_bytes": 20 << 30})
 
     def test_read_only_overview_still_uses_only_terminal_list(self):
         with self.private_rpc(lambda *_: {"result": {"machines": [registered_peer()], "terminals": []}}) as requests:
@@ -197,7 +211,11 @@ class RemoteResourceSnapshot(unittest.TestCase):
         spoofed_array = {**native_sample("fixed"), "stdout": base64.b64encode(
             b'[["version",1],["nonce","fixed"],["observed_unix_ms",1234],'
             b'["total_memory_bytes",1],["system_memory_free_percent",51]]').decode()}
-        for output in (stale, boolean, spoofed_array, {**native_sample("fixed"), "timed_out": True}):
+        invalid_linux = (native_sample("stale", linux=True), native_sample("fixed", linux=True, available_memory_bytes=-1),
+                         native_sample("fixed", linux=True, available_memory_bytes=25 << 30),
+                         native_sample("fixed", linux=True, available_memory_bytes=True),
+                         native_sample("fixed", linux=True, system_memory_free_percent=51))
+        for output in (stale, boolean, spoofed_array, {**native_sample("fixed"), "timed_out": True}, *invalid_linux):
             def respond(_row, position):
                 return {"result": output if position == 2 else {"machines": [registered_peer()]}}
 
@@ -250,11 +268,37 @@ class RemoteResourceSnapshot(unittest.TestCase):
         with patch.object(hos.sys, "platform", "darwin"), patch.object(hos.sys, "argv", ["-c", "nonce"]), \
                 patch.object(hos.sp, "check_output", side_effect=["25769803776\n", "System-wide memory free percentage: 51%\n"]) as read, \
                 redirect_stdout(output):
-            exec(hos.DARWIN_MEMORY_REPORTER, {})
+            exec(hos.REMOTE_MEMORY_REPORTER, {})
         self.assertEqual([call.args[0] for call in read.call_args_list], [
             ("/usr/sbin/sysctl", "-n", "hw.memsize"), ("/usr/bin/memory_pressure", "-Q"),
         ])
         self.assertEqual(json.loads(output.getvalue())["system_memory_free_percent"], 51)
+
+    def test_linux_reporter_reads_only_fixed_bounded_meminfo(self):
+        available = b"MemAvailable:  2048 kB\n"
+        total = b"MemTotal:  4096 kB\n"
+        output = io.StringIO()
+        with patch.object(hos.sys, "platform", "linux"), patch.object(hos.sys, "argv", ["-c", "nonce"]), \
+                patch("builtins.open", mock_open(read_data=total + b"MemFree: 1 kB\n" + available)) as read, \
+                patch.object(hos.sp, "check_output", side_effect=AssertionError("Linux reporter must not run a command")), \
+                redirect_stdout(output):
+            exec(hos.REMOTE_MEMORY_REPORTER, {})
+        read.assert_called_once_with("/proc/meminfo", "rb")
+        read.return_value.read.assert_called_once_with(65537)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["available_memory_bytes"], 2048 << 10)
+        self.assertEqual(result["total_memory_bytes"], 4096 << 10)
+        self.assertEqual(result["nonce"], "nonce")
+
+        invalid = (total, total + available + available, total + b"MemAvailable: 2048 MB\n",
+                   total + available + b"MemAvailable: unexpected\n", b"a" * 65537)
+        for raw in invalid:
+            with self.subTest(raw_length=len(raw)), patch.object(hos.sys, "platform", "linux"), \
+                    patch("builtins.open", mock_open(read_data=raw)), redirect_stdout(io.StringIO()) as refused:
+                with self.assertRaises(SystemExit) as failure:
+                    exec(hos.REMOTE_MEMORY_REPORTER, {})
+                self.assertEqual(failure.exception.code, 2)
+                self.assertFalse(refused.getvalue())
 
 
 if __name__ == "__main__":

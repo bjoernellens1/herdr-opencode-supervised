@@ -569,7 +569,8 @@ class PiSSEStream:
         return output
 
     def forward(self, event, output):
-        payload = b"\n".join(line[5:].removeprefix(b" ") for line in event.splitlines()
+        lines = (line.removeprefix(b"\xef\xbb\xbf") for line in event.splitlines())
+        payload = b"\n".join(line[5:].removeprefix(b" ") for line in lines
                             if line.startswith(b"data:")).strip()
         if payload == b"[DONE]":
             output.extend(self.finish)

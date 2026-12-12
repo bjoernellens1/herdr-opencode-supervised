@@ -418,6 +418,25 @@ fresh backend. One explicit steer recalled the original key on the same
 session. The original invocation received two requests and the replacement
 received one. The private assignments and leases released.
 
+The private close-delimited replay sends a stop reason, then closes the
+upstream response before the terminal SSE event. A normal HTTP EOF alone
+used to let the partial turn succeed. The gateway now withholds Pi finish
+frames until it receives the complete `[DONE]` event. Pi reports the
+interrupted turn as failed, preserves the committed transcript and recalls
+the seed on one explicit continuation of the same UUID. The replacement
+receives only the new request.
+
+```bash
+python3 -B docs/bench/gufo-gateway-pi-recovery.py --replay --close-delimited-loss \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
+The candidate gateway also completed one registered Pi request on an owned
+physical Q4/MTP 128K single-slot Gufo invocation with 75.341 GiB minimum
+available memory. The native slot, queue and accelerator leases released.
+The installed shared-gateway fault and physical GPU reset remain separate
+open gates.
+
 ```bash
 hos experiment --exclusive -- python3 -B docs/bench/gufo-gateway-pi-recovery.py \
   --live --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package \

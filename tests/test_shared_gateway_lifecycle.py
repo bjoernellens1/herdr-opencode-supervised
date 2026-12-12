@@ -283,7 +283,7 @@ class SharedLifecycle(unittest.TestCase):
             headers = self.register_pi(fixture, stack)
             baseline = fixture.service_actions.copy()
             slow = fixture.scripts["slow"]
-            terminal = b'data: {"choices":[\ndata: {"finish_reason":"stop"}]}\n\n'
+            terminal = b'\xef\xbb\xbfdata: {"choices":[\ndata: {"finish_reason":"stop"}]}\n\n'
             slow.feed("close-delimited-headers", event({"content": "partial turn"}))
             with fixture.request(stack, "slow", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as interrupted:
                 self.assertEqual(interrupted.status, 200)

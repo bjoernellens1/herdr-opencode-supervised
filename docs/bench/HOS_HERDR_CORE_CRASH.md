@@ -125,3 +125,24 @@ scope. A separate Bubblewrap invocation exposed only that scope's verified
 generation 3. Replay retained the same activation, one launch, and the two
 original reports. An unrelated fixture process survived. The candidate was a
 local marker process and made zero model requests.
+
+### Crash after the scope exit receipt
+
+```sh
+python3 -B tests/fixtures/private_hos_core_crash_recovery.py \
+  --hc "$HOME/.local/bin/hc" --scoped-holder-loss --exit-receipt-crash \
+  --installed-launcher "$HOME/.local/lib/herdr-opencode-supervised/hos-activate"
+```
+
+This arm runs the installed scoped cancellation path in the same private
+fixture. It kills only the reconciliation process after the launcher
+persists the exact scope exit receipt and before it calls the ownership
+controller. The trial checks that the original scope has unloaded and
+neither old generation can resume work or transfer ownership. It then
+restarts plain installed reconciliation with read-only cgroup access.
+The expected result is one rollback to generation 3 using the unchanged
+receipt, checkpoint and reports. The original terminal tombstone and
+unrelated control process must remain intact.
+
+If a reconciler dies before publishing exact exit proof, a missing cgroup
+path alone still leaves the activation pending.

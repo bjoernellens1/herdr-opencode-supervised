@@ -148,7 +148,7 @@ def seal_checkpoint(checkout, revision, ctl):
     ctl("ack", "fixture-acknowledged", *pin)
 
 
-def probe(hc, outside_netns, outside_pidns, *, holder_loss=False, scoped_root=None):
+def probe(hc, outside_netns, outside_pidns, *, holder_loss=False, scoped_root=None, exit_receipt_crash=False):
     scoped = scoped_root is not None
     fail_unless(outside_netns != os.readlink("/proc/self/ns/net")
                 and (outside_pidns == os.readlink("/proc/self/ns/pid")) == scoped
@@ -325,7 +325,8 @@ def probe(hc, outside_netns, outside_pidns, *, holder_loss=False, scoped_root=No
                     wait_for(lambda: not live_start(worker_pid), "orphaned candidate did not exit after its private release")
                     fail_unless(not any(map(lock_held, locks)), "the original worker did not release its exact locks")
                     return scoped_outcome(root, intent, path, historical, before, native, ctl, custody, pending,
-                                          context_before, reports_before, marker_data, control, reconcile, run)
+                                          context_before, reports_before, marker_data, control, reconcile, run,
+                                          exit_receipt_crash=exit_receipt_crash)
                 finally:
                     if control.poll() is None:
                         control.terminate()
@@ -415,26 +416,50 @@ def probe(hc, outside_netns, outside_pidns, *, holder_loss=False, scoped_root=No
 
 
 def scoped_outcome(root, intent, path, last, before, native, ctl, custody, pending,
-                   context_before, reports_before, marker, control, reconcile, run):
+                   context_before, reports_before, marker, control, reconcile, run, *, exit_receipt_crash):
     witness = json.loads(path.with_suffix(".scope.json").read_bytes())
     witness_before = path.with_suffix(".scope.json").read_bytes()
     descendant = marker["descendant"]
     group = witness["cgroup"]
+    location = Path("/sys/fs/cgroup") / group.lstrip("/")
+    proof = path.with_suffix(".scope-exit.json")
     fail_unless(witness["terminal"] == last["address"] and witness["pid"] == last["pid"]
                 and witness["core"] == before["core"]["id"] and last["reason"] == "holder_lost"
                 and live_start(descendant) == marker["descendant_start"]
-                and Path("/proc", str(descendant), "cgroup").read_text().splitlines() == ["0::" + group],
+                and Path("/proc", str(descendant), "cgroup").read_text().splitlines() == ["0::" + group]
+                and not proof.exists(),
                 "the private descendant no longer belongs to the exact enrolled scope")
     request = root / "cancel.json"
     temporary = request.with_suffix(".tmp")
     temporary.write_text(json.dumps({"attempt": path.stem}))
     temporary.rename(request)
     receipt = root / "cancel-result.json"
-    rolled_back = wait_for(lambda: json.loads(receipt.read_bytes()) if receipt.is_file() else None,
-                           "private scoped cancellation did not return", seconds=15)
+    outcome = wait_for(lambda: json.loads(receipt.read_bytes()) if receipt.is_file() else None,
+                       "private scoped cancellation did not return", seconds=15)
+    proof_before = proof.read_bytes()
+    proof_sha = hashlib.sha256(proof_before).hexdigest()
+    if exit_receipt_crash:
+        fail_unless(outcome == {"fault": "after_scope_exit_before_finalize", "scope_exit_sha256": proof_sha},
+                    "the crashed reconciler did not bind the exact durable proof")
+        wait_for(lambda: not live_start(descendant) and not location.exists(),
+                 "the exact private scope still exists after the crash")
+        owner = ctl("owner")
+        events = [row["event"] for row in ctl("journal", "--tail", "100")]
+        fail_unless((owner["holder"], owner["generation"], owner["state"], owner["pending_holder"])
+                    == (CLOUD, 2, "activation_pending", LOCAL)
+                    and not {"activation_active", "activation_rolled_back"}.intersection(events)
+                    and custody() == (context_before, reports_before),
+                    "the reconciler crash granted authority or changed reports before replay")
+        ctl("check", "--holder", CLOUD, "--generation", "1", expect=3)
+        ctl("check", "--holder", LOCAL, "--generation", "2", expect=3)
+        ctl("transfer", "--to", "codex:successor", expect=4)
+        # Replay inside the original fixture with read-only cgroup access.
+        rolled_back = json.loads(run(*reconcile))
+    else:
+        rolled_back = outcome
     fail_unless(rolled_back["state"] == "rolled_back" and json.loads(run(*reconcile)) == rolled_back,
                 "installed scope witness did not produce one stable rollback")
-    exit_proof = json.loads(path.with_suffix(".scope-exit.json").read_bytes())
+    exit_proof = json.loads(proof_before)
     owner = ctl("owner")
     new_pin = ("--holder", CLOUD, "--generation", "3", "--expect-sequence", "1")
     ctl("check", "--holder", CLOUD, "--generation", "3")
@@ -443,18 +468,27 @@ def scoped_outcome(root, intent, path, last, before, native, ctl, custody, pendi
     events = [row["event"] for row in ctl("journal", "--tail", "100")]
     launches = native("ls", "--all", "--label", f"hos-activation={path.stem}")["terminals"]
     fail_unless((owner["holder"], owner["generation"], owner["state"]) == (CLOUD, 3, "active")
-                and not live_start(descendant) and not (Path("/sys/fs/cgroup") / group.lstrip("/")).exists()
+                and not live_start(descendant) and not location.exists()
                 and control.poll() is None
                 and native("get", last["address"]) == last and len(launches) == 1
+                and native("server", "status")["core"]["id"] == before["core"]["id"]
                 and events.count("activation_reserved") == events.count("activation_rolled_back") == 1
                 and custody() == (context_before, reports_before) and ctl("inbox", "--unacked", *new_pin) == [pending]
                 and json.loads(path.read_bytes()) == intent and path.with_suffix(".scope.json").read_bytes() == witness_before
+                and proof.read_bytes() == proof_before
                 and exit_proof["observation"] in {"anchored_recursive_population_zero", "anchored_cgroup_removed_after_kill"},
                 "scope cleanup changed native identity, report custody, or activation cardinality")
-    return {"native_terminal_finish_reason": "holder_lost", "exact_scope_observation": exit_proof["observation"],
-            "rollback_generation": owner["generation"], "native_launches": len(launches),
-            "reports_preserved": len(reports_before), "unrelated_process_preserved": True,
-            "installed_cli": str(INSTALLED_ACTIVATION), "model_requests": 0}
+    result = {"native_terminal_finish_reason": "holder_lost", "exact_scope_observation": exit_proof["observation"],
+              "rollback_generation": owner["generation"], "native_launches": len(launches),
+              "reports_preserved": len(reports_before), "unrelated_process_preserved": True,
+              "installed_cli": str(INSTALLED_ACTIVATION), "model_requests": 0}
+    if exit_receipt_crash:
+        result.update(
+            activation_stayed_fenced_until_replay=True, reconciler_killed_before_controller=True,
+            scope_exit_sha256=proof_sha, replay_without_write_access=True,
+            installed_cli_sha256=hashlib.sha256(INSTALLED_ACTIVATION.read_bytes()).hexdigest(),
+        )
+    return result
 
 
 def scoped_cancel_mount(root, attempt):
@@ -483,7 +517,42 @@ def scoped_cancel_mount(root, attempt):
     return str(location / "cgroup.kill")
 
 
-def run_scoped(bwrap, base, temporary, launcher):
+def crash_before_finalize(attempt):
+    wrapper = """
+import hashlib
+import json
+import os
+import runpy
+import signal
+import sys
+
+installed, attempt = sys.argv[1:3]
+main = runpy.run_path(installed)["main"]
+api = main.__globals__
+
+def crash(current, outcome, address=None):
+    if current["id"] != attempt or outcome != "absent" or address is not None:
+        raise RuntimeError("unexpected finalization at the private crash boundary")
+    intent = api["launch_dir"]() / (attempt + ".json")
+    receipt = api["scope_exit_path"](intent)
+    proof = api["scoped_json"](receipt)
+    witness = api["scoped_json"](api["scope_witness_path"](intent))
+    witness_sha = hashlib.sha256(api["scope_json"](witness).encode()).hexdigest()
+    if proof["witness_sha256"] != witness_sha or proof["observation"] not in (
+        api["SCOPE_EXIT_EMPTY"], api["SCOPE_EXIT_REMOVED"],
+    ):
+        raise RuntimeError("scope exit receipt does not bind the private launch witness")
+    print(json.dumps({"fault": "after_scope_exit_before_finalize",
+                      "scope_exit_sha256": hashlib.sha256(receipt.read_bytes()).hexdigest()}), flush=True)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+api["finalize"] = crash
+sys.exit(main(sys.argv[3:]))
+"""
+    return ["-c", wrapper, str(INSTALLED_ACTIVATION), attempt]
+
+
+def run_scoped(bwrap, base, temporary, launcher, *, exit_receipt_crash):
     root = Path(temporary) / "fixture"
     root.mkdir(mode=0o700)
     runtime = Path("/run/user") / str(os.getuid())
@@ -496,6 +565,8 @@ def run_scoped(bwrap, base, temporary, launcher):
     inner = [fixture, "--hc", "/hc", "--outside-netns", os.readlink("/proc/self/ns/net"),
              "--outside-pidns", os.readlink("/proc/self/ns/pid"),
              "--scoped-holder-loss", "--scoped-root", str(root)]
+    if exit_receipt_crash:
+        inner.append("--exit-receipt-crash")
     with subprocess.Popen([bwrap, *base, "--", "/usr/bin/python3", "-B", *inner]) as run:
         try:
             request = root / "cancel.json"
@@ -516,11 +587,15 @@ def run_scoped(bwrap, base, temporary, launcher):
             env.update({f"XDG_{key}": str(native / key.lower()) for key in
                         ("CONFIG_HOME", "STATE_HOME", "DATA_HOME", "CACHE_HOME", "RUNTIME_DIR")})
             flags = [value for key, entry in env.items() for value in ("--setenv", key, entry)]
+            executable = crash_before_finalize(attempt) if exit_receipt_crash else [str(INSTALLED_ACTIVATION)]
             canceled = subprocess.run([bwrap, *base, "--bind", kill, kill, *flags, "--", "/usr/bin/python3", "-B",
-                                       str(INSTALLED_ACTIVATION), "--project", PROJECT, "reconcile", "--attempt",
+                                       *executable, "--project", PROJECT, "reconcile", "--attempt",
                                        attempt, "--cancel-scope", "--wait", "4"],
                                       capture_output=True, timeout=9)
-            fail_unless(canceled.returncode == 0, canceled.stderr.decode(errors="replace")[:400])
+            expected = (-signal.SIGKILL, 128 + signal.SIGKILL) if exit_receipt_crash else (0,)
+            fail_unless(canceled.returncode in expected,
+                        f"unexpected scoped reconciler exit {canceled.returncode}: "
+                        + canceled.stderr.decode(errors="replace")[:400])
             result = root / "cancel-result.tmp"
             result.write_bytes(canceled.stdout)
             result.rename(root / "cancel-result.json")
@@ -536,6 +611,8 @@ def main():
     parser.add_argument("--hc", required=True, type=Path)
     parser.add_argument("--holder-loss", action="store_true", help="kill the original native terminal holder instead of the core")
     parser.add_argument("--scoped-holder-loss", action="store_true", help="reconcile the original disposable Linux scope")
+    parser.add_argument("--exit-receipt-crash", action="store_true",
+                        help="kill the scoped reconciler after recording exit and before changing ownership")
     parser.add_argument("--installed-launcher", type=Path)
     parser.add_argument("--scoped-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
@@ -543,6 +620,8 @@ def main():
     args = parser.parse_args()
     if not args.hc.is_absolute():
         parser.error("use an absolute path to the installed Herdr-core executable")
+    if args.exit_receipt_crash and not args.scoped_holder_loss:
+        parser.error("--exit-receipt-crash requires --scoped-holder-loss")
     if args.outside_netns or args.outside_pidns:
         if not (args.outside_netns and args.outside_pidns):
             parser.error("the fixture must verify both private namespaces")
@@ -550,7 +629,7 @@ def main():
             parser.error("the scoped fixture requires private shared scratch")
         print(json.dumps(probe(str(args.hc), args.outside_netns, args.outside_pidns,
                                holder_loss=args.holder_loss or args.scoped_holder_loss,
-                               scoped_root=args.scoped_root), indent=2))
+                               scoped_root=args.scoped_root, exit_receipt_crash=args.exit_receipt_crash), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap:
@@ -572,7 +651,7 @@ def main():
             launcher = launcher.resolve(strict=True)
             if launcher.name != "hos-activate" or not launcher.with_name("hos").is_file():
                 parser.error("use the installed hos-activate binary and its matching runtime directory")
-            return run_scoped(bwrap, base, temporary, launcher)
+            return run_scoped(bwrap, base, temporary, launcher, exit_receipt_crash=args.exit_receipt_crash)
         command = [bwrap, "--unshare-pid", *base, "--", "/usr/bin/python3", "-B", str(fixture),
                    "--hc", "/hc", "--outside-netns", os.readlink("/proc/self/ns/net"),
                    "--outside-pidns", os.readlink("/proc/self/ns/pid")]

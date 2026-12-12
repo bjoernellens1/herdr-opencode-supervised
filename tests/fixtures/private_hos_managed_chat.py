@@ -158,7 +158,7 @@ class LiveUpstream(BaseHTTPRequestHandler):
             messages = payload["messages"]
             users = [row["content"] for row in messages if row["role"] == "user"]
             system = " ".join(str(row["content"]) for row in messages if row["role"] == "system").lower()
-            pi_chat = self.server.pi_chat
+            pi_chat = getattr(self.server, "pi_chat", False)
             session = self.headers.get("x-session-id" if pi_chat else "x-opencode-session-id")
             prompt = self.server.prompt
             primary = len(users) == 1 and is_prompt(users[0], prompt) and "title generator" not in system

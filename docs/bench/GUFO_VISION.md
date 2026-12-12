@@ -301,3 +301,28 @@ service override was removed, and both HOS accelerator reservations were
 released.
 These runs qualify the repeated 256K two-slot workload at the measured
 prompt sizes. Production profile selection remains open.
+
+### Measured 256K one-slot projector overhead
+
+Two reserved Q8/MTP batches on 2026-12-12 compared text-only prompts across
+off/on/off managed loads. Both used Gufo 0.41.0 (06aea4c). Each batch matched
+four text pairs by seed and native token counts, confirmed zero prompt reuse,
+and passed a three-field mixed-image request with vision enabled.
+
+| Batch | Median text wall, off / on | Median native TTFT, off / on | Additional pressure at ready | Lowest available RAM with vision |
+| --- | ---: | ---: | ---: | ---: |
+| First | 0.375 / 0.363 s | 0.296 / 0.288 s | 7.45 GiB | 54.25 GiB |
+| Repeat | 0.361 / 0.362 s | 0.287 / 0.287 s | 4.44 GiB | 54.14 GiB |
+
+Additional pressure is the change in system-wide `MemAvailable` from before
+startup to readiness for the vision load, less the mean change in the two
+surrounding text-only loads. This includes host-wide memory variation. The
+vision load reached readiness in 11.10 and 11.13 seconds. The adjoining
+text-only loads took 8.80–9.14 seconds. The two mixed requests took 3.21 and
+3.18 seconds.
+
+Both sampled startup differences exceeded the 4 GiB planning increment.
+Keep projector use opt-in while qualifying representative production media
+loads and settling the admission allowance. The short controls showed no
+reproducible text latency increase. Both batches restored the original
+profile and backend states and released the managed GPU and NPU leases.

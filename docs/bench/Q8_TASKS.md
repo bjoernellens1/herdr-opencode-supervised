@@ -75,6 +75,25 @@ retry without sufficient evidence. `S3` proposed resuming a shared GPU job while
 the queued experiment's preemption flag still blocked admission. The combined
 12-task Q8/MTP score spans two campaigns, with the original 36 verdicts preserved.
 
+## Q4/DFlash2 finalist supplement
+
+The December 12 supplement ran the six missing Q4/DFlash2 cases in one
+reserved GPU load using the original source revision, prompts, role policies,
+requested seed 309 and Gufo image. OpenCode V2.5.1 ran at 256K and one slot.
+I1, R1, R2 and E2 passed. E3 excluded causes the log left open. S3 proposed
+shared dispatch before proving the experiment reservation had cleared.
+
+| Q4/DFlash2 sample | Accepted | Total wall | Wall per accept |
+| --- | ---: | ---: | ---: |
+| Historical diagnostic subset | 6/6 | 672.21 s | 112.04 s |
+| Six remaining cases | 4/6 | 868.32 s | 217.08 s |
+| Combined finalist set | 10/12 | 1540.53 s | 154.05 s |
+
+All four full finalist arms accepted the same ten cases. Q4/DFlash2 used
+13.1% more wall time per accepted task than Q4/MTP. The combined figures span
+two campaigns and retain the original independent grades. The comparison
+supports keeping Q4/MTP as the installed default.
+
 ## Matched E3/S3 follow-up
 
 The December 12 follow-up uses four new synthetic cases based on the two

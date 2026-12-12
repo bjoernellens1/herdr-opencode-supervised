@@ -129,6 +129,11 @@ def scoped_trial(gateway, root, worker, env, native, controller, attempt):
                 "target": target, "payload_sha256": digest, "report_sha256": sha(MESSAGE.encode())}
     require(stored["id"] == gateway.report_id and stored["body"] == MESSAGE
             and all(source.get(key) == value for key, value in expected.items()), "exact worker-authored report is missing")
+    default_inbox = sp.check_output([sys.executable, str(SCRIPTS / "hos-supervisor"), "--project", "default", "inbox"],
+                                    env=env, text=True, timeout=5)
+    checkout_status = sp.check_output(["git", "-C", str(worker), "status", "--porcelain"], env=env, text=True, timeout=5)
+    require(json.loads(default_inbox) == [] and checkout_status == "" and not list(Path("/tmp").glob("hos-native-worker-*")),
+            "report escaped project scope or left private worker state")
     return {"gpu_parent_unchanged": True, "independent_npu_lease_and_ancestry": True, "agent_npu_released": True,
             "native_shell_receipts": 2, "durable_reports": 1, "stale_upstream_posts": 0, "spawn": granted["reference"],
             "report_id": gateway.report_id, "originating_generation": generation}

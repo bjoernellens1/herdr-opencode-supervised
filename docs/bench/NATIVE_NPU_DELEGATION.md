@@ -87,3 +87,32 @@ stand-in and the test used a private gateway and ledger.
 
 The verification receipt SHA-256 is
 `9332b12be7d3ecc7220d975bbf743f302933fc37cc2f380ffb50c44d3c29dfec`.
+
+## Delegation from a local GPU supervisor
+
+Set `HOS_MCP_LOCAL_GPU_NATIVE_NPU_OPENCODE` in the HOS host profile to the
+canonical native OpenCode 2.5.1 executable outside both worktrees. This opt-in
+requires an active qualified Q8 GPU supervisor, an approved linked worker
+worktree, and the regular scoped tool schema. The strict GPU schema and this
+option are mutually exclusive.
+
+Approve the same explorer payload as above with one additional `local_parent`
+object. Its `activation_id`, `terminal`, `pid`, and `start` identify the active
+Herdr supervisor and the exact Linux process. Use a numeric PID and the
+process's start ticks from field 22 of `/proc/PID/stat` as a decimal string.
+The adapter recomputes this pin before dispatch. The child checks the applied
+spawn, current generation, checkout, core, ancestry, and live parent before
+inference and reporting.
+
+```bash
+/usr/bin/python3 -B tests/fixtures/private_hos_local_gpu_npu_native_replay.py \
+  --hc "$HOME/.local/bin/hc" --opencode /absolute/path/to/native/opencode
+```
+
+In the private CPU replay, the original OpenCode supervisor retained its GPU
+agent lease while the approved native child owned the separate NPU agent
+lease. Two native shell calls returned the same durable generation-2 report.
+After transfer, the retired worker's next report was refused and zero stale
+requests reached the scripted NPU backend. The NPU agent lease was released.
+This replay used no GPU requests. Physical inference with a model-backed local
+supervisor remains an acceptance gate.

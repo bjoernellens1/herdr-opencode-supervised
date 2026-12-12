@@ -76,6 +76,25 @@ OpenCode and the reserved Gufo model. The [cold capacity](GUFO_TOKEN_COUNT.md#me
 production gateway sharing, compaction, reasoning-enabled task acceptance and
 SSD prefix-reuse gates have their own workloads and receipts.
 
+### Measured 256K result
+
+On 2026-12-12 the balanced fixture passed all six turns on managed Q8/MTP
+with 262,144 tokens per slot. Native token counts and terminal usage matched
+on all turns at 104,443–104,550 input tokens. Both sessions returned all
+expected replies with normal stops and zero cache reuse. Every pair overlapped,
+then drained to zero processing slots and queued requests. The final pair
+reached 209,099 active prompt tokens across both slots.
+
+The fixture took 249.272 seconds and observed 43.50 GiB minimum available RAM.
+An independent 247-sample host monitor observed 43.60 GiB minimum against the
+16 GiB floor. The original host profile, GPU/NPU service states and all four
+leases were verified after cleanup. The sustained 512K test remains open.
+
+The private run receipt is `sustained-text.json` in
+`q8-mtp-256k-sustained-text.cfiqmqlz/native-queue.KVv4Hk/` under the HOS
+benchmark state directory. Its SHA-256 is
+`f80019280d491df51d442303a2acd30a8015fc0e8c8651263e7cbdfe72489173`.
+
 ## Private scripted control
 
 Supply the real OpenCode executable inside the isolated network namespace.

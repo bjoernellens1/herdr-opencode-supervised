@@ -97,6 +97,14 @@ class PiACP:
                 and (data["model"]["provider"], data["model"]["id"]) == (self.provider, self.model)
                 and (requested is None or (sid, Path(data["sessionFile"])) == (requested, entries[0])),
                 "Pi selected a different native session or provider")
+        binding = self.profile / "native-session"
+        if requested is None:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            with os.fdopen(os.open(binding, flags, 0o600), "w") as stream:
+                stream.write(sid + "\n")
+        else:
+            with os.fdopen(os.open(binding, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+                require(stream.read(38) == sid + "\n", "Pi ACP session binding changed")
         self.session = sid
         return {"sessionId": sid, "configOptions": [
             {"id": "model", "currentValue": self.model_alias}, {"id": "mode", "currentValue": self.role}]}

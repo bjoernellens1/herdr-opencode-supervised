@@ -33,6 +33,8 @@ LIVE_NPU_PROMPT = ("Draft a Markdown setup checklist for a generic Python CLI. S
                    "Write forty numbered entries, each with a command and two sentences explaining the command. "
                    "This is a chat draft for review and needs no tools.")
 REPLY = "Private native gateway partial reply."
+PI_FOLLOWUP = "Continue in the same private session."
+PI_CONTINUED = "Private Pi session continued."
 MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
 PORTS = {"gpu": 18090, "npu": 18091}
 MAX_BODY = 8 * 1024 * 1024
@@ -60,13 +62,17 @@ class ScriptedUpstream(BaseHTTPRequestHandler):
         messages = payload["messages"]
         users = [row["content"] for row in messages if row["role"] == "user"]
         system = " ".join(str(row["content"]) for row in messages if row["role"] == "system").lower()
-        session = self.headers.get("x-opencode-session-id")
+        session = self.headers.get("x-opencode-session-id") or self.headers.get("x-session-id")
         primary = len(users) == 1 and is_prompt(users[0], PROMPT) and "title generator" not in system
+        continuation = (self.server.pi_chat and len(users) == 2 and is_prompt(users[0], PROMPT)
+                        and is_prompt(users[1], PI_FOLLOWUP))
         if payload.get("model") != self.server.model or not users or PROMPT not in json.dumps(users):
             self.server.unexpected.append(self.path)
             return self.send_error(400)
-        self.server.requests.append(("primary" if primary else "title", session))
-        data = scripted_stream(self.server.model, {"content": REPLY if primary else "Private managed Chat"}, "stop")
+        kind = "primary" if primary else "continuation" if continuation else "title"
+        self.server.requests.append((kind, session))
+        response = REPLY if primary else PI_CONTINUED if continuation else "Private managed Chat"
+        data = scripted_stream(self.server.model, {"content": response}, "stop")
         if primary:
             data = data.split(b"\n\n", 1)[0] + b"\n\n"
         self.send_response(200)
@@ -241,7 +247,7 @@ def until(observe, description, timeout=24):
     raise RuntimeError(description)
 
 
-def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None):
+def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_package=None):
     live = unix_upstream is not None
     with ExitStack() as stack:
         root = ROOT / "operator"
@@ -249,6 +255,7 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None):
         upstream = LiveUpstream if live else ScriptedUpstream
         gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), upstream))
         gateway.model = MODELS[backend]
+        gateway.pi_chat = pi_package is not None
         gateway.prompt = {"gpu": LIVE_PROMPT, "npu": LIVE_NPU_PROMPT}[backend] if live else PROMPT
         gateway.unix_upstream = unix_upstream
         gateway.request_lock = threading.Lock()
@@ -277,7 +284,7 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None):
         env.update(HOS_HC=str(hc), HOS_SUPERVISOR_STATE_DIR=str(root / "ledger"),
                    HOS_SUPERVISOR_PROJECT=PROJECT, HOS_SUPERVISOR_ID=HOLDER, HOS_SUPERVISOR_GEN="1",
                    HOS_SUPERVISOR_AUTO_FAILOVER="1", HOS_HOST_ENV=str(root / "host.env"))
-        (root / "host.env").write_text("HOS_GPU_QUANTIZATION=q4\n")
+        (root / "host.env").write_text("HOS_GPU_QUANTIZATION=q4\nGUFO_SPECULATIVE=mtp\n")
 
         def run(*argv, timeout=9):
             return sp.run(argv, cwd=checkout, env=env, text=True, capture_output=True, timeout=timeout)
@@ -301,13 +308,14 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None):
         native("server", "start")
         stack.callback(native, "server", "stop")
         core = native("server", "status")["core"]["id"]
+        runtime = ("--harness", "pi", "--pi-package", str(pi_package)) if pi_package else ("--opencode", str(opencode))
         launched = json.loads(successful(str(hc), "run", "--bg", "--json", "--name", "private-chat-route",
                                           "--no-parent", "--cwd", str(checkout), "--label", f"hos-project={PROJECT}",
                                           "--label", "hos-managed-acp=1", "--",
                                           sys.executable, "-B", str(SCRIPTS / "hos"), "agent", "--managed-chat",
                                           "--backend", backend, "--role", "light-editor", "--name", "private-chat-route",
                                           *(("--npu-profile", "light") if backend == "npu" else ()),
-                                          "--opencode", str(opencode), str(checkout)))
+                                          *runtime, str(checkout)))
         address = launched["address"]
         worker = f"{core}:{address}"
         endpoint = Path(f"/run/user/{os.getuid()}/hos-chat") / worker / "chat.sock"
@@ -365,11 +373,24 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None):
         terminal = native("get", address)
         primary = [session for kind, session in gateway.requests if kind == "primary"]
         require(len(primary) == 1 and primary[0], "the gateway did not receive exactly one attributed primary request")
+        if pi_package:
+            binding = endpoint.parent / "worker/pi-acp/native-session"
+            require(binding.read_text() == primary[0] + "\n", "Gateway request did not carry the owned Pi session")
         require(not gateway.unexpected, f"the gateway rejected a fixture request or stream: {gateway.unexpected!r}")
         require(final["execution"] == execution and final["stop_reason"] == "cancelled",
                 f"the selected execution did not report cancellation (state={final['state']}, reason={final['stop_reason']})")
         require((terminal["pid"], terminal["state"]) == (original_terminal["pid"], "live"),
                 "the selected native terminal did not survive Stop")
+        if pi_package:
+            continued = request("prepare", invocation=invocation, kind="send", text=PI_FOLLOWUP)
+            approve(continued["handle"])
+            request("execute", invocation=invocation, handle=continued["handle"])
+            result = until(lambda: (row if (row := request("status", invocation=invocation))["state"] == "finished" else None),
+                           "the explicitly approved Pi continuation did not finish")
+            require(result["execution"] == continued["execution"] and result["stop_reason"] == "end_turn"
+                    and result["output"].strip() == PI_CONTINUED
+                    and gateway.requests == [("primary", primary[0]), ("continuation", primary[0])],
+                    f"The Pi continuation did not reuse the approved native session: {result!r}, {gateway.requests!r}")
         native("kill", address)
         until(lambda: not endpoint.parent.exists(), "closing the real Herdr terminal left the private socket or worker state")
         evidence = {}
@@ -388,34 +409,40 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None):
                 "native_session": primary[0],
                 "runtime": (f"private gateway with managed {upstream_name} upstream" if live
                             else f"private scripted {backend} route"),
+                **({"same_pi_session_continued": True} if pi_package else {}),
                 **evidence}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True, type=Path)
-    parser.add_argument("--opencode", required=True, type=Path)
+    runtimes = parser.add_mutually_exclusive_group(required=True)
+    runtimes.add_argument("--opencode", type=Path)
+    runtimes.add_argument("--pi-package", type=Path)
     parser.add_argument("--backend", choices=PORTS, default="gpu")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    runtime = args.pi_package or args.opencode
+    if args.pi_package and args.backend != "gpu":
+        parser.error("The Pi Chat fixture uses the GPU route")
     if args.outside_netns:
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
                 "fixture requires private loopback and no accelerator nodes")
-        print(json.dumps(probe(args.hc, args.opencode, backend=args.backend), indent=2))
+        print(json.dumps(probe(args.hc, args.opencode, backend=args.backend, pi_package=args.pi_package), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
-    if not bwrap or not args.hc.is_absolute() or not args.opencode.is_absolute():
-        parser.error("Bubblewrap and absolute native binary paths are required")
+    if not bwrap or not args.hc.is_absolute() or not runtime.is_absolute():
+        parser.error("Bubblewrap and absolute native runtime paths are required")
     argv = [bwrap, "--unshare-pid", "--unshare-net", "--unshare-ipc", "--die-with-parent", "--new-session",
             "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", str(ROOT),
             "--tmpfs", "/run", "--perms", "0700", "--dir", f"/run/user/{os.getuid()}",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--ro-bind", str(SCRIPTS.parent), "/hos",
-            "--ro-bind", str(args.hc.resolve(strict=True)), "/hc", "--ro-bind", str(args.opencode.resolve(strict=True)), "/opencode",
+            "--ro-bind", str(args.hc.resolve(strict=True)), "/hc", "--ro-bind", str(runtime.resolve(strict=True)), "/runtime",
             "--setenv", "LANG", "C.UTF-8", "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(ROOT),
             "--", "/usr/bin/python3", "-B", f"/hos/tests/fixtures/{Path(__file__).name}",
-            "--hc", "/hc", "--opencode", "/opencode", "--backend", args.backend,
+            "--hc", "/hc", "--pi-package" if args.pi_package else "--opencode", "/runtime", "--backend", args.backend,
             "--outside-netns", os.readlink("/proc/self/ns/net")]
     return sp.run(argv, timeout=110).returncode
 

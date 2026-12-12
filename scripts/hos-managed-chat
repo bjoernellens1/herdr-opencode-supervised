@@ -42,7 +42,8 @@ ACTIVE = {"starting", "running", "stopping", "draining"}
 ACTION_STATES = {"approved", "reserved", "applied", "absent", "uncertain"}
 DEFAULT_RUNTIME = Path(f"/run/user/{os.geteuid()}/hos-chat")
 BROKER_ENV = {"LANG", "LC_ALL", "HOME", "OPENCODE_CONFIG_CONTENT", "HOS_MANAGED_CHAT_OPENCODE",
-              "HOS_MANAGED_CHAT_WORKTREE", "HOS_MANAGED_CHAT_BACKEND", "HOS_MANAGED_CHAT_STATE"}
+              "HOS_MANAGED_CHAT_WORKTREE", "HOS_MANAGED_CHAT_BACKEND", "HOS_MANAGED_CHAT_STATE",
+              "HOS_MANAGED_CHAT_PI_PACKAGE"}
 
 
 class Refused(RuntimeError):
@@ -345,7 +346,8 @@ def serve(args):
     native_socket = os.environ.get("HC_SOCKET", "")
     require_separate_workspace(args.worktree, sys.executable, args.hc, native_socket, args.runtime_dir,
                                *supervisor_authority_paths(os.environ),
-                               os.environ["HOS_MANAGED_CHAT_OPENCODE"], SCRIPTS,
+                               os.environ["HOS_MANAGED_CHAT_PI_PACKAGE" if args.harness == "pi" else "HOS_MANAGED_CHAT_OPENCODE"],
+                               SCRIPTS,
                                *(SCRIPTS / name for name in ("hos-managed-chat", "hos-managed-chat-sandbox",
                                   "hos-managed-acp", "hos-managed-acp-parent.py", "hos-supervisor")))
     trusted_env = operator_environment(os.environ)
@@ -397,15 +399,18 @@ def serve(args):
         broker_env = {key: value for key, value in os.environ.items() if key in BROKER_ENV}
         broker_env["PATH"] = "/usr/bin:/bin"
         broker_env["HOS_MANAGED_CHAT_STATE"] = str(state)
+        broker_env["HOS_MANAGED_CHAT_HARNESS"] = args.harness
         process = sp.Popen((sys.executable, "-I", "-B", SCRIPTS / "hos-managed-acp", "--opencode", sandbox,
                             "--worktree", args.worktree, "--expect-head", args.expect_head, "--worker", args.worker,
-                            "--model", args.model, "--agent", args.agent, "--timeout", str(args.timeout)),
+                            "--model", args.model, "--agent", args.agent, "--harness", args.harness,
+                            "--timeout", str(args.timeout)),
                            cwd=args.worktree, env=broker_env, stdin=sp.PIPE, stdout=sp.PIPE)
         pipe = BrokerPipe(process)
         stack.callback(pipe.close)
         managed = ManagedActions(project=args.project, holder=args.holder, generation=args.generation, worker=args.worker,
                                  worktree=args.worktree, revision=args.expect_head, model=args.model, agent=args.agent,
-                                 native=native, controller=controller, broker_call=pipe.call, broker_finished=pipe.wait_finished)
+                                 native=native, controller=controller, broker_call=pipe.call, broker_finished=pipe.wait_finished,
+                                 harness=args.harness)
         pipe.scope = {"worker": managed.worker, "session": managed.session, "invocation": managed.invocation}
         server = stack.enter_context(OwnerServer(str(endpoint), Request))
         stack.callback(endpoint.unlink, missing_ok=True)
@@ -456,6 +461,7 @@ def main():
     for key in ("generation", "terminal-pid"):
         server.add_argument("--" + key, type=int, required=True)
     server.add_argument("--timeout", type=int, default=1800)
+    server.add_argument("--harness", choices=("opencode", "pi"), default="opencode")
     request.add_argument("--json", help="a JSON object in argv when the host cannot pass stdin")
     args = parser.parse_args()
     try:

@@ -1851,7 +1851,7 @@ def managed_chat_config(backend, model, role, overlay):
     return config
 
 
-def managed_chat_launch(root, backend, model, role, cli, overlay):
+def managed_chat_launch(root, backend, model, role, cli, overlay, *, harness="opencode"):
     """Pin the current operator and the native terminal before starting a managed child."""
     project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
     holder = os.environ.get("HOS_SUPERVISOR_ID", "")
@@ -1872,6 +1872,11 @@ def managed_chat_launch(root, backend, model, role, cli, overlay):
     rules["require_separate_workspace"](root, sys.executable, service, here / "hos-supervisor",
                                         here / "hos-managed-chat-sandbox", here / "hos-managed-acp",
                                         *rules["supervisor_authority_paths"](os.environ))
+    if harness == "pi":
+        adapter = here / "hos-pi-acp"
+        if not adapter.is_file() or not os.access(adapter, os.X_OK):
+            raise RuntimeError("The trusted Pi managed Chat adapter is unavailable")
+        rules["require_separate_workspace"](root, adapter, cli)
     trusted_env = rules["operator_environment"](os.environ)
 
     def trusted_git(*args):
@@ -1921,12 +1926,12 @@ def managed_chat_launch(root, backend, model, role, cli, overlay):
         raise RuntimeError("Managed Agent Chat requires the exact live labeled Herdr terminal")
     env["OPENCODE_CONFIG_CONTENT"] = json.dumps(managed_chat_config(backend, model, role, overlay))
     env["HOS_MANAGED_CHAT_BACKEND"] = backend
-    env["HOS_MANAGED_CHAT_OPENCODE"] = str(cli)
+    env["HOS_MANAGED_CHAT_PI_PACKAGE" if harness == "pi" else "HOS_MANAGED_CHAT_OPENCODE"] = str(cli)
     env["HOS_MANAGED_CHAT_WORKTREE"] = str(root)
     return [sys.executable, "-I", "-B", str(service), "serve", "--project", project, "--holder", holder,
             "--generation", generation, "--worker", f"{core}:{address}", "--terminal-pid", str(pid),
             "--terminal-start", start, "--worktree", str(root), "--expect-head", revision,
-            "--model", model, "--agent", "hos-" + role, "--hc", str(hc_path)], env
+            "--model", model, "--agent", "hos-" + role, "--harness", harness, "--hc", str(hc_path)], env
 
 
 def verify_managed_chat_gateway(backend):
@@ -1949,6 +1954,16 @@ def agent(args):
         backend = "npu" if role in NPU_ROLES else "gpu"
     local_supervisor = role == LOCAL_SUPERVISOR_ROLE
     managed_chat = getattr(args, "managed_chat", False)
+    harness = worker_harness(args)
+    pi_package = getattr(args, "pi_package", None)
+    if harness == "pi":
+        if not (managed_chat and backend == "gpu" and role == "light-editor" and pi_package
+                and not (args.opencode or args.npu_profile or getattr(args, "effort", None))):
+            raise ValueError("Pi Agent Chat requires --managed-chat --backend gpu --role light-editor and --pi-package")
+        settings = host_env()
+        if (gpu_quantization(settings), gpu_speculative(settings), gpu_context(settings),
+                gpu_sessions(settings), gpu_vision(settings)) != ("q4", "mtp", 131072, 1, False):
+            raise ValueError("Pi Agent Chat requires the Q4/MTP 128K single-slot text profile")
     if managed_chat and local_supervisor:
         raise ValueError("Managed Agent Chat requires a local worker role")
     if backend == "npu" and role not in NPU_ROLES and not local_supervisor:
@@ -1991,7 +2006,12 @@ def agent(args):
                 raise ValueError("Strict scoped tools require auditable OpenCode CLI settings on disk")
             add_strict_scoped_plugin(overlay)
     cli = args.opencode or "opencode"
-    if managed_chat:
+    if harness == "pi":
+        cli = Path(pi_package)
+        if not cli.is_absolute() or cli.resolve(strict=True) != cli or cli.is_relative_to(root):
+            raise ValueError("Managed Pi requires a canonical absolute npm prefix outside the worktree")
+        pi_driver().package_cli(cli)
+    elif managed_chat:
         path = Path(cli)
         if not path.is_absolute():
             raise ValueError("Managed Agent Chat requires --opencode with an absolute native binary path")
@@ -2002,10 +2022,10 @@ def agent(args):
         with cli.open("rb") as stream:
             if stream.read(4) != b"\x7fELF":
                 raise ValueError("Managed Agent Chat requires the native Linux OpenCode binary")
-        if getattr(args, "exit_after_idle", None):
-            raise ValueError("Close the managed Agent Chat terminal explicitly")
-    version = require_opencode_v2(cli)
-    if managed_chat and version != "opencode v2.5.1":
+    if managed_chat and getattr(args, "exit_after_idle", None):
+        raise ValueError("Close the managed Agent Chat terminal explicitly")
+    version = "Pi 1.10.0" if harness == "pi" else require_opencode_v2(cli)
+    if managed_chat and harness == "opencode" and version != "opencode v2.5.1":
         raise ValueError("Managed Agent Chat requires OpenCode 2.5.1")
     if strict_scoped:
         version_match = re.search(r"(?<![\w.])v?2\.(\d+)\.(\d+)(?![\w.])", version)
@@ -2039,7 +2059,7 @@ def agent(args):
                                                                overlay["mcp"]["servers"][SCOPED_MCP_SERVER])
         command = [cli, "--standalone", str(root)]
         if managed_chat:
-            command, env = managed_chat_launch(root, backend, model, role, cli, overlay)
+            command, env = managed_chat_launch(root, backend, model, role, cli, overlay, harness=harness)
         ensure_gateway(backend)
         if managed_chat:
             verify_managed_chat_gateway(backend)
@@ -4370,6 +4390,8 @@ def main():
     ag.add_argument("--name"); ag.add_argument("--npu-profile", choices=sorted(NPU_PROFILES)); ag.add_argument("--opencode")
     ag.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")
     ag.add_argument("--managed-chat", action="store_true", help="Run the approval-scoped Agent Chat worker in its Herdr terminal")
+    ag.add_argument("--harness", choices=WORKER_HARNESSES, default="opencode")
+    ag.add_argument("--pi-package", help="absolute npm prefix for pinned Pi 1.10.0 managed Chat")
     ag.add_argument("--exit-after-idle", type=int, metavar="SECONDS",
                     help="close the agent and its terminal after this long idle following real work (0 = never; env HOS_AGENT_IDLE_EXIT)")
     rp = subs.add_parser("report", help="Worker: send a short message to the agent that started you")

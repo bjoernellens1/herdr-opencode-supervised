@@ -46,6 +46,9 @@ class InstallShTest(unittest.TestCase):
         self.assertTrue(os.access(home / LIB / "hos", os.X_OK))
         driver = ROOT / "scripts/hos_pi_worker.py"
         self.assertEqual((home / LIB / driver.name).read_bytes(), driver.read_bytes())
+        adapter = ROOT / "scripts/hos-pi-acp"
+        self.assertEqual((home / LIB / adapter.name).read_bytes(), adapter.read_bytes())
+        self.assertTrue(os.access(home / LIB / adapter.name, os.X_OK))
         extension = ROOT / "pi-extensions/hos-numbered-read.mjs"
         self.assertEqual((home / LIB / extension.name).read_bytes(), extension.read_bytes())
         profiler_sources = [ROOT / "scripts" / f"hos_rocp_{name}.py"

@@ -68,7 +68,7 @@ class InstallRoundTrip(unittest.TestCase):
         scripts = ("hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash "
                    "hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval "
                    "hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution "
-                   "hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py "
+                   "hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py hos-pi-acp "
                    "hos_pi_worker.py hos_gpu_activity.py hos_xdna_activity.py hos_overlap_measure.py")
         for n in scripts.split():
             (repo / "scripts" / n).write_text("#!/bin/sh\necho NEW\n")
@@ -380,6 +380,9 @@ cat <<'STATUS'"""))
             self.assertEqual(os.readlink(bindir / n), str(lib / n))
         driver = repo / "scripts" / "hos_pi_worker.py"
         self.assertEqual((lib / driver.name).read_bytes(), driver.read_bytes())
+        adapter = repo / "scripts" / "hos-pi-acp"
+        self.assertEqual((lib / adapter.name).read_bytes(), adapter.read_bytes())
+        self.assertTrue(os.access(lib / adapter.name, os.X_OK))
         extension = repo / "pi-extensions/hos-numbered-read.mjs"
         self.assertEqual((lib / extension.name).read_bytes(), extension.read_bytes())
         self.assertEqual((lib / "context" / "extensions.json").read_text(), '{"ext": "repo"}')

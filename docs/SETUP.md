@@ -127,3 +127,24 @@ separate 33.65-second Q4 replay of the frozen task. The response located the
 required record persistence, Herdr launch, lease acquisition, and terminal
 outcome anchors. The original 24-trial scores remain in the
 [matched Pi report](bench/PI_OPENCODE.md).
+
+## Opt-in Pi Agent Chat
+
+Inside an approved, labeled managed Herdr terminal, select the Pi
+candidate with the existing managed Chat entry point.
+
+```bash
+hos agent --managed-chat --harness pi --backend gpu --role light-editor \
+  --pi-package /absolute/path/to/pinned/pi-installation /absolute/path/to/worktree
+```
+
+The candidate uses one 128K Q4/MTP slot. It accepts text and mounts the
+checkout read-only with tools disabled. Send and Stop use the existing
+project and execution approvals. A separately approved Send after Stop
+resumes the same Pi session. The private CPU qualification uses a
+scripted provider with the real GPU gateway and Herdr lifecycle.
+
+```bash
+python3 -B tests/fixtures/private_hos_managed_chat.py \
+  --hc /absolute/path/to/hc --pi-package /absolute/path/to/pinned/pi-installation
+```

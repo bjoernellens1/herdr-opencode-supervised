@@ -188,3 +188,15 @@ executed the exact shell report call, and produced one provenance-bound
 report. Claude read and acknowledged that report via MCP under generation
 3 with checkpoint sequence 2. The replay used 13 Claude loopback requests
 and two OpenCode tool-loop requests. Both worker leases released.
+
+```bash
+python3 -B tests/fixtures/private_codex_attested_resume.py --operator-npu \
+  --codex /absolute/path/to/codex --hc /absolute/path/to/hc \
+  --opencode /absolute/path/to/native/opencode
+```
+
+Codex 0.177.3 independently resumed its original attested thread and
+dispatched the approved worker. The worker made two scripted OpenCode
+requests and published one exact durable report. Codex acknowledged that
+report under generation 3 while the unrelated report remained pending.
+The checkpoint sequence stayed at 2 and the private worker leases released.

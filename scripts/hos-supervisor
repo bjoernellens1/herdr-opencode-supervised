@@ -866,7 +866,7 @@ def quota_state(rows, now, max_age, source=None):
 
 def recovery_exhaustion(db, project, source, now, *, require_authority=False):
     current = db.execute(
-        "SELECT s.id, s.kind, s.ts, p.holder, p.generation, q.scope FROM signals s "
+        "SELECT s.id, s.kind, s.ts, s.detail, p.holder, p.generation, p.natural_key, q.scope FROM signals s "
         "LEFT JOIN quota_owner_pins p ON p.signal_id=s.id "
         "LEFT JOIN quota_account_evidence q ON q.signal_id=s.id "
         "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) "
@@ -906,6 +906,20 @@ def recovery_exhaustion(db, project, source, now, *, require_authority=False):
         if signal_id == activation["signal_id"]:
             return current
     return None
+
+
+def claude_recovery_matches_session(detail, *exhaustions):
+    try:
+        recovered = handover_json(detail)
+        originals = [handover_json(exhausted) for exhausted in exhaustions]
+    except (TypeError, ValueError, RecursionError):
+        return False
+    if (not isinstance(recovered, dict) or set(recovered) != {"session_id"}
+            or not handover_match(recovered["session_id"], IDENTITY)):
+        return False
+    return all(isinstance(original, dict) and set(original) == {"error", "session_id"}
+               and original["error"] in ("rate_limit", "billing_error")
+               and original["session_id"] == recovered["session_id"] for original in originals)
 
 
 def cmd_signal(args):
@@ -958,7 +972,9 @@ def cmd_signal(args):
             current = recovery_exhaustion(db, args.project, args.source, time.time(),
                                           require_authority=account_scope is not None)
             if (current is None or current["id"] != expected or (current["holder"], current["generation"]) != pin
-                    or current["scope"] != account_scope):
+                    or current["scope"] != account_scope
+                    or (args.source == "claude" and is_verified_feed_row(current, args.source, pin)
+                        and not claude_recovery_matches_session(detail, current["detail"]))):
                 db.rollback()
                 print(json.dumps({"stale": True}))
                 return EXIT_OK
@@ -2121,7 +2137,8 @@ def require_handback_checkpoint(db, args, local_holder):
 
 def require_handback_recovery(db, activation, signal_id, now):
     row = db.execute(
-        "SELECT s.id, s.kind, s.ts, e.id AS exhausted_id, e.ts AS exhausted_at, "
+        "SELECT s.id, s.kind, s.ts, s.detail AS recovered_detail, e.id AS exhausted_id, e.ts AS exhausted_at, "
+        "e.detail AS exhausted_detail, f.attempt_id AS verified_feed, issued.detail AS issued_detail, "
         "original.holder AS original_holder, original.generation AS original_generation, "
         "observed.holder AS observed_holder, observed.generation AS observed_generation, "
         "original_account.scope AS original_scope, observed_account.scope AS observed_scope, "
@@ -2134,8 +2151,12 @@ def require_handback_recovery(db, activation, signal_id, now):
         "LEFT JOIN quota_account_evidence original_account ON original_account.signal_id=? "
         "LEFT JOIN quota_account_evidence observed_account ON observed_account.signal_id=e.id "
         "LEFT JOIN quota_account_evidence recovery_account ON recovery_account.signal_id=s.id "
+        "LEFT JOIN verified_activation_feeds f ON f.attempt_id=? "
+        "LEFT JOIN signals issued ON issued.id=f.observation_id AND issued.project=s.project AND issued.source=s.source "
+        "AND issued.kind='quota_exhausted' "
         "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) ORDER BY s.ts DESC, s.id DESC LIMIT 1",
-        (activation["signal_id"], activation["signal_id"], activation["project"], activation["source"], *QUOTA_KINDS),
+        (activation["signal_id"], activation["signal_id"], activation["id"], activation["project"],
+         activation["source"], *QUOTA_KINDS),
     ).fetchone()
     if (row is None or row["id"] != signal_id or row["kind"] != "quota_recovered"
             or type(row["ts"]) not in (int, float) or type(row["exhausted_at"]) not in (int, float)
@@ -2145,7 +2166,9 @@ def require_handback_recovery(db, activation, signal_id, now):
             or (row["original_holder"] is not None and (row["observed_holder"], row["observed_generation"]) !=
                 (row["original_holder"], row["original_generation"]))
             or (row["original_scope"] is not None and
-                (row["observed_scope"], row["recovery_scope"]) != (row["original_scope"], row["original_scope"]))):
+                (row["observed_scope"], row["recovery_scope"]) != (row["original_scope"], row["original_scope"]))
+            or (activation["source"] == "claude" and row["verified_feed"] is not None
+                and not claude_recovery_matches_session(row["recovered_detail"], row["exhausted_detail"], row["issued_detail"]))):
         raise Conflict("original cloud source has no matching fresh recovery linked to its exhaustion")
 
 

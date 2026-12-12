@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one attested Codex-to-OpenCode report turn through a reserved FastFlowLM model or a Unix replay."""
+"""Run one attested cloud resume-to-OpenCode report turn against FastFlowLM or a Unix replay."""
 
 import argparse
 import json
@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 
+from private_claude_handover import probe_handback_resume
 from private_claude_npu_dispatch import NpuDispatch, NpuGateway
 from private_codex_attested_resume import ROOT, system_hooks
 from private_codex_resume_npu import native_runtime_mounts, run
@@ -43,19 +44,25 @@ class PhysicalDispatch(NpuDispatch):
 
 def command(args, temporary):
     directory = Path(temporary)
-    passwd, hooks = directory / "passwd", directory / "hooks.json"
+    passwd = directory / "passwd"
     home = ROOT / "fixture-home"
     passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}::{home}:/bin/sh\n")
-    hooks.write_text(json.dumps(system_hooks()))
     argv = capsule_command(args.hc, args.opencode, temporary, Path(__file__).name, passwd=passwd, home=home)
     boundary = argv.index("--")
+    if args.claude:
+        return [*argv[:boundary], "--ro-bind", str(args.claude.resolve(strict=True)), "/claude",
+                *argv[boundary:], "--claude", "/claude"]
+    hooks = directory / "hooks.json"
+    hooks.write_text(json.dumps(system_hooks()))
     return [*argv[:boundary], *native_runtime_mounts(), "--ro-bind", str(hooks), "/etc/codex/hooks.json",
             "--ro-bind", str(args.codex.resolve(strict=True)), "/codex", *argv[boundary:]]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codex", type=Path)
+    cloud = parser.add_mutually_exclusive_group()
+    cloud.add_argument("--codex", type=Path)
+    cloud.add_argument("--claude", type=Path)
     parser.add_argument("--hc", type=Path)
     parser.add_argument("--opencode", type=Path)
     parser.add_argument("--output", type=Path)
@@ -68,17 +75,19 @@ def main():
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and Path.home() == ROOT / "fixture-home" and RELAY.is_socket()
                 and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
-                "physical Codex replay requires private loopback, disposable profile, one relay socket, and no devices")
+                "physical cloud replay requires private loopback, disposable profile, one relay socket, and no devices")
         try:
-            print(json.dumps(run(PhysicalDispatch)))
+            result = (probe_handback_resume(args.outside_netns, npu_dispatch=True, npu_dispatch_type=PhysicalDispatch)
+                      if args.claude else run(PhysicalDispatch))
+            print(json.dumps(result))
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            print(f"private Codex NPU fixture: {error}", file=sys.stderr)
+            print(f"private cloud NPU fixture: {error}", file=sys.stderr)
             return 1
         return 0
-    require(all(path and path.is_absolute() for path in (args.codex, args.hc, args.opencode, args.output)),
-            "supply absolute native Codex, Herdr, OpenCode, and new private receipt paths")
+    require(all(path and path.is_absolute() for path in (args.codex or args.claude, args.hc, args.opencode, args.output)),
+            "supply an absolute native Codex or Claude path and absolute Herdr, OpenCode, and new private receipt paths")
     require(not args.output.exists(), "receipt path already exists")
-    with tempfile.TemporaryDirectory(prefix="hos-codex-physical-npu-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="hos-cloud-physical-npu-") as temporary:
         argv = command(args, temporary)
         if args.live:
             handlers = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGHUP, signal.SIGTERM)}
@@ -91,6 +100,7 @@ def main():
         else:
             result = replay([*argv, "--replay"])
             result["request_source"] = "scripted Unix provider"
+    result["supervisor_harness"] = "claude" if args.claude else "codex"
     with os.fdopen(os.open(args.output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
         json.dump(result, stream, indent=2)
         stream.write("\n")

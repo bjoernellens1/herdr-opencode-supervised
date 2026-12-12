@@ -142,6 +142,16 @@ class Semantics(unittest.TestCase):
             path.write_text(before)
         self.assertEqual(before, after, "run scripts/gen-opencode-config.py and commit config/opencode.json")
 
+    def test_native_worker_response_and_bounded_edit_guidance(self):
+        for role in ("light-editor", "documenter"):
+            with self.subTest(role=role):
+                system = CONFIG["agents"]["hos-" + role]["system"]
+                self.assertIn("Follow the caller's machine-readable output contract exactly when specified.", system)
+                self.assertIn("Otherwise end with DONE/BLOCKED/PARTIAL", system)
+                self.assertIn("Use the native edit tool to change files.", system)
+                self.assertIn("Verify the scoped diff and finish.", system)
+                self.assertIn("Skip unrelated searches and skills.", system)
+
     def test_npu_context_matches_server(self):
         import importlib.machinery, importlib.util
         loader = importlib.machinery.SourceFileLoader("hos_ctx", str(ROOT / "scripts/hos"))

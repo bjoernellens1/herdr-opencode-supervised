@@ -467,6 +467,13 @@ managed local and resumed cloud handover tools check that binding again when
 reading the checkpoint. Omit the branch and checkout option for a revision-only
 checkpoint, including a detached checkout. Existing checkpoint JSON remains valid.
 
+For a revision-only checkpoint, the resumed cloud tool verifies the native
+launch receipt and HEAD again after evidence verification. A Git regression
+changed HEAD during that read and confirmed the tool withheld the checkpoint.
+A branch alias at the approved HEAD remained valid. Private Codex 0.177.3 and
+Claude Code 2.1.345 resumes still consumed their approved checkpoints and
+acknowledged their reports with scripted providers.
+
 The private H1 branch replay starts with an unfinished task from Codex 0.177.1 or
 Claude Code 2.1.345. The receiver uses Herdr 0.1.23 and OpenCode 2.5.1 to read
 the exact session, branch, revision, remaining check, and evidence digest through

@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
+from contextlib import chdir
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -35,6 +37,8 @@ class CloudResumeTools(unittest.TestCase):
         manifest = {key: value for key, value in self.receipt.items() if key != "original_generation"}
         self.write(self.manifest_path, dict(manifest, state_dir=self.env["HOS_SUPERVISOR_STATE_DIR"]))
         self.mcp = load("hos-mcp")
+        self.native_git_value = self.mcp.git_value
+        self.native_git_branch = self.mcp.git_head_branch
         env_patch = patch.dict(os.environ, self.env, clear=True)
         env_patch.start()
         self.addCleanup(env_patch.stop)
@@ -69,6 +73,49 @@ class CloudResumeTools(unittest.TestCase):
             self.assertTrue(self.call("hos_handover", {"verify": True})["isError"])
             self.branch.side_effect = [branch, branch]
             self.assertFalse(self.call("hos_handover", {"verify": True}).get("isError", False))
+
+    def test_revision_only_handover_rechecks_real_head_after_controller_read(self):
+        checkout = self.root / "repository"
+        checkout.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(checkout), "-c", "user.name=HOS fixture", "-c",
+                 "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                 "-c", "core.hooksPath=/dev/null", *args], text=True, timeout=5).strip()
+
+        git("init", "--quiet", "--initial-branch=approved")
+        git("commit", "--quiet", "--allow-empty", "-m", "Approved checkout")
+        approved = git("rev-parse", "HEAD")
+        git("commit", "--quiet", "--allow-empty", "-m", "Unapproved later revision")
+        changed = git("rev-parse", "HEAD")
+        git("switch", "--quiet", "--detach", approved)
+        git("branch", "alias", approved)
+        receipt = dict(self.receipt, worktree=str(checkout), revision=approved)
+        manifest = {key: value for key, value in receipt.items() if key != "original_generation"}
+        self.write(self.manifest_path, dict(manifest, state_dir=self.env["HOS_SUPERVISOR_STATE_DIR"]))
+        self.write(self.receipt_path, receipt)
+        checkpoint = self.handover["handover"]["checkpoint"]
+        checkpoint.update(revision=approved, pending_decisions=[{"question": "private checkpoint marker"}])
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(self.handover))
+
+        def move_checkout(*_):
+            git("switch", "--quiet", "--detach", changed)
+            return result
+
+        with chdir(checkout), patch.object(self.mcp, "git_value", side_effect=self.native_git_value), \
+                patch.object(self.mcp, "git_head_branch", side_effect=self.native_git_branch), \
+                patch.object(self.mcp, "supervisor", side_effect=move_checkout) as controller:
+            reply = self.call("hos_handover", {"verify": True})
+            self.assertTrue(reply["isError"], reply)
+            self.assertNotIn("private checkpoint marker", reply["content"][0]["text"])
+            self.assertEqual(git("rev-parse", "HEAD"), changed)
+            git("switch", "--quiet", "alias")
+            controller.side_effect = None
+            controller.return_value = result
+            allowed = self.call("hos_handover", {"verify": True})
+            self.assertFalse(allowed["isError"], allowed)
+            self.assertEqual(json.loads(allowed["content"][0]["text"]), self.handover)
 
     def test_receipt_is_required_each_time_on_the_same_mcp_instance(self):
         tools = self.mcp.handle({"id": 1, "method": "tools/list"})["tools"]

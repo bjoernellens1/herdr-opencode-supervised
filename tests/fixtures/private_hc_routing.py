@@ -155,7 +155,8 @@ def probe(args):
         # The installed hc generates the destination shell line. Run it verbatim
         # with the other scratch environment and leave its transport bytes alone.
         via = root / "peer-via.py"
-        if args.partition or args.peer_restart or args.stop_reconnect:
+        partition = args.partition or args.partial_edits
+        if partition or args.peer_restart or args.stop_reconnect:
             from private_hc_delegation import install_partition_peer
             install_partition_peer(via, destination_env)
         else:
@@ -192,12 +193,12 @@ def probe(args):
         fail_unless(denied.returncode != 0 and "may only reach the terminals here that started its own" in denied.stderr,
                     "the destination could reach the source without a native parent grant")
 
-        if args.delegation or args.partition or args.peer_restart or args.stop_reconnect:
+        if args.delegation or partition or args.peer_restart or args.stop_reconnect:
             from private_hc_delegation import delegation
             return delegation(root, source_env, destination_env, source_core, destination_core, left, right,
-                              run, native, collision, screen, await_screen, partition=args.partition,
+                              run, native, collision, screen, await_screen, partition=partition,
                               peer_restart=args.peer_restart, stop_reconnect=args.stop_reconnect,
-                              installed_runtime=args.installed_hos)
+                              installed_runtime=args.installed_hos, partial_edits=args.partial_edits)
 
         native(source_env, "send", left, "HOS-START-CHILD")
         launched = await_screen(source_env, left, "CHILD ADDRESS ")
@@ -240,6 +241,7 @@ def main():
     parser.add_argument("--delegation", action="store_true", help="exercise one revision-pinned disposable remote worker")
     fault = parser.add_mutually_exclusive_group()
     fault.add_argument("--partition", action="store_true", help="disconnect the private pipe during approved delegation")
+    fault.add_argument("--partial-edits", action="store_true", help="preserve one approved partial edit across a private cut")
     fault.add_argument("--peer-restart", action="store_true", help="replace the destination core behind the private pipe")
     fault.add_argument("--stop-reconnect", action="store_true", help="reconcile a scoped native Stop across private pipe loss")
     parser.add_argument("--installed-hos", type=Path, help="directory containing the installed HOS scripts to verify")
@@ -272,6 +274,8 @@ def main():
             argv.append("--delegation")
         if args.partition:
             argv.append("--partition")
+        if args.partial_edits:
+            argv.append("--partial-edits")
         if args.peer_restart:
             argv.append("--peer-restart")
         if args.stop_reconnect:

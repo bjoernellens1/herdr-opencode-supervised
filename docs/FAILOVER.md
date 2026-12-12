@@ -605,6 +605,31 @@ native Ctrl-C and removed the private receipt directory. Codex recorded its
 first-run `tui.screen_reader_detection_done` preference. The rest of the
 profile's parsed settings and managed hook bytes matched the original.
 
+The authenticated preflight passed with codex-cli 0.177.3 and `gpt-6.2-sol`
+on 2026-12-12. The normal launcher resumed the original thread and rollout
+through the OpenAI provider. The scoped handover and inbox tools succeeded,
+the exact pending report was acknowledged durably at generation 3, and the
+private launch directory was cleaned. The controller's quota and local
+takeover events were synthetic. Genuine provider exhaustion and recovery
+remain open.
+
+To verify the authenticated Codex continuation, pass an explicitly selected
+Codex credential file and approve the acknowledgment of the synthetic report.
+
+```bash
+python3 -B tests/fixtures/private_codex_authenticated_handback.py \
+  --codex /absolute/path/to/codex --auth-file /absolute/path/to/selected/auth.json \
+  --model gpt-6.2-sol --approve-ack
+```
+
+The fixture mounts that file read-only into a fresh profile and excludes
+existing profiles and native transcripts. It checks the shell's restricted
+filesystem and network before it makes the two native cloud turns. A
+successful run verifies the original thread, the scoped handover and inbox
+calls, and the durable generation-3 acknowledgment. Quota signals, local
+takeover and report contents are synthetic. Use `--check-only` without the
+credential and acknowledgment options for a provider-free preflight.
+
 Run the matching test with a worker still active in a separate linked worktree.
 
 ```bash

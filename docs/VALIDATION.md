@@ -81,7 +81,15 @@ Use the verified Gufo 0.41.0 runtime configuration with these two images already
 - Runtime `ghcr.io/gufo-org/toolboxes/gufo-runtime@sha256:d7dd91fb093320dd655deaf8bf8a6c58ae38e383aaf5272c774ccf6a6a0a15c3`
 - Companion `ghcr.io/gufo-org/toolboxes/gufo-dev@sha256:1e28365e3d4ad9b763670f7fb7206aeb8fc05d0efe47f53355b1ba7c13a3e777`
 
-The profiler source calibrates GPU trace timestamps against the host monotonic clock using independent synchronized HIP witnesses. It checks for attributed GPU dispatches in the GPU-only control, then requires a complete uncertainty-expanded GPU dispatch and advancing XDNA command completions in the same bracket of at most one second, inside successful requests on both lanes. The validator uses a private trace directory and checks the exact owned Gufo container's exit and cleanup. The report retains the clock bounds and qualifying overlap evidence. Keep the raw traces with the private validation report. Physical two-device verification of this path still needs a reserved hardware window.
+The profiler source calibrates GPU trace timestamps against the host monotonic clock using independent synchronized HIP witnesses. It checks for attributed GPU dispatches in the GPU-only control, then requires a complete uncertainty-expanded GPU dispatch and advancing XDNA command completions in the same bracket of at most one second, inside successful requests on both lanes. The validator uses a private trace directory and checks the exact owned Gufo container's exit and cleanup. The report retains the clock bounds and qualifying overlap evidence. Keep the raw traces with the private validation report. The physical workstation check on 2026-12-12 used one 20-second round per
+phase with Q4/MTP at 128K and one GPU slot, plus the balanced NPU profile.
+The calibrated ROCprofiler trace and XDNA results met the same-window gate
+in 44 sample brackets. Successful requests overlapped for 1.78 seconds.
+GPU tokens/s dropped 1.01% and NPU tokens/s dropped 13.33%, both within the
+15% reference. Minimum available memory was 58.29 GiB against the 16 GiB
+floor. No request or kernel errors were reported. Both managed backends
+stopped and reserved resources were released. This qualifies the measured
+profile pair. [Managed NPU role trials](bench/NPU_QUALIFICATION.md)
 
 The report also requires verified final shutdown of both managed services. After verifying the NPU is stopped, the runner restores the previous selector's contents and file mode, or removes the temporary selector if the file was absent. It holds both accelerator reservations during rollback and leaves an externally changed selector in place. The report records cleanup errors by backend and preserves the original error if the run was already interrupted or failed. The physical mode exits nonzero if any reference check fails.
 

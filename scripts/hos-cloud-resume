@@ -26,6 +26,8 @@ CLAUDE_VERSION = "2.1.345 (Claude Code)"
 CODEX_VERSIONS = ("codex-cli 0.177.1", "codex-cli 0.177.3")
 RESUME_NAMES = ("hos_handover", "hos_inbox", "hos_ack")
 PI_RESUME_ENV = "HOS_MCP_CLOUD_RESUME_PI"
+PI_RESUME_SHA256 = "HOS_MCP_CLOUD_RESUME_PI_SHA256"
+PI_MCP_ONLY = (PI_RESUME_ENV, PI_RESUME_SHA256)
 
 
 def canonical_directory(path):
@@ -115,9 +117,11 @@ def verified_client(explicit, provider):
 
 
 def private_json(path, value):
+    raw = json.dumps(value).encode("utf-8")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(value, stream)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(raw)
+    return raw
 
 
 @contextmanager
@@ -265,12 +269,12 @@ def resume_names(mcp_env):
 
 
 def codex_command(args, executable, approved, checkout, env, mcp_env, manifest_path):
-    forwarded = {key: value for key, value in mcp_env.items() if key != PI_RESUME_ENV}
+    forwarded = {key: value for key, value in mcp_env.items() if key not in PI_MCP_ONLY}
     env = dict(env, **forwarded, HOS_CODEX_RESUME_MANIFEST=str(manifest_path))
     mcp = {"command": sys.executable, "args": ["-I", "-B", str(HERE / "hos-mcp")], "cwd": str(checkout),
            "env_vars": list(forwarded), "enabled_tools": list(resume_names(mcp_env)), "enabled": True}
     if mcp_env.get(PI_RESUME_ENV) == "1":
-        mcp["env"] = {PI_RESUME_ENV: "1"}
+        mcp["env"] = {key: mcp_env[key] for key in PI_MCP_ONLY}
     expected_hook = codex_expected_hook(checkout, env, manifest_path)
     hook_scope = codex_hook_scope(executable, checkout, env, expected_hook)
     config = codex_scope(executable, checkout, env, mcp)
@@ -306,7 +310,7 @@ def claude_command(args, executable, approved, checkout, env, mcp_env, manifest_
 def launch(args, approved, executable, env, guard_fd, *, pi=None):
     checkout = canonical_directory(Path(approved["worktree"]))
     provider, state = approved["provider"], env["HOS_SUPERVISOR_STATE_DIR"]
-    env = {key: value for key, value in env.items() if key != PI_RESUME_ENV}
+    env = {key: value for key, value in env.items() if key not in PI_MCP_ONLY}
     hook = runpy.run_path(str(HERE / "hos-cloud-session-hook"))
     with tempfile.TemporaryDirectory(prefix=f"hos-{provider}-resume-") as temp:
         directory = Path(temp).resolve(strict=True)
@@ -319,8 +323,8 @@ def launch(args, approved, executable, env, guard_fd, *, pi=None):
                    "HOS_HANDOVER_ARTIFACT_ROOT": env["HOS_HANDOVER_ARTIFACT_ROOT"], "HOS_MCP_LOCAL_SUPERVISOR": "0",
                    "HOS_MCP_CLOUD_RESUME_MANIFEST": str(manifest_path), "HOS_MCP_CLOUD_RESUME_NONCE": nonce}
         if pi is not None:
-            private_json(manifest_path.with_name("pi-delegation.json"), dict(pi, nonce=nonce))
-            mcp_env[PI_RESUME_ENV] = "1"
+            raw = private_json(manifest_path.with_name("pi-delegation.json"), dict(pi, nonce=nonce))
+            mcp_env.update({PI_RESUME_ENV: "1", PI_RESUME_SHA256: hashlib.sha256(raw).hexdigest()})
         if provider == "codex":
             command, env, expected_hook, hook_scope = codex_command(args, executable, approved, checkout, env,
                                                                    mcp_env, manifest_path)
@@ -364,7 +368,7 @@ def main(argv=None):
         parser.error("--pi-action, --pi-worktree and --pi-package must be supplied together")
     provider = "codex" if args.codex is not None else "claude"
     try:
-        env = {key: value for key, value in os.environ.items() if key != PI_RESUME_ENV}
+        env = {key: value for key, value in os.environ.items() if key not in PI_MCP_ONLY}
         configured = env.get("HOS_SUPERVISOR_STATE_DIR", str(Path.home() / ".local/state/hos/supervisor"))
         state = canonical_directory(Path(configured))
         env["HOS_SUPERVISOR_STATE_DIR"] = str(state)

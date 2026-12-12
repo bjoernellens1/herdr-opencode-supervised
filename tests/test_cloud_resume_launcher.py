@@ -1,6 +1,7 @@
 """Bound the approved native resume launch and exercise its session lease."""
 
 from contextlib import redirect_stderr
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -164,20 +165,21 @@ class ResumeLauncherTests(unittest.TestCase):
                 self.assertEqual(selected_env, dict(env, **scope, HOS_CODEX_RESUME_MANIFEST=str(manifest)))
                 self.assertEqual((expected, hook), ("expected", "sealed"))
 
-    def test_codex_pi_marker_is_mcp_only_and_resolved_tools_and_env_must_match(self):
+    def test_codex_pi_pins_are_mcp_only_and_resolved_tools_and_env_must_match(self):
         build, scope = LAUNCH["codex_command"], LAUNCH["codex_scope"]
         expected_names = ["hos_handover", "hos_inbox", "hos_ack", "hos_spawn"]
-        marker = {"HOS_MCP_CLOUD_RESUME_PI": "1"}
+        digest_key = "HOS_MCP_CLOUD_RESUME_PI_SHA256"
+        pins = {"HOS_MCP_CLOUD_RESUME_PI": "1", digest_key: "b" * 64}
         manifest = self.state / "manifest.json"
-        mcp_env = {"HOS_MCP_CLOUD_RESUME_NONCE": "a" * 32, **marker}
+        mcp_env = {"HOS_MCP_CLOUD_RESUME_NONCE": "a" * 32, **pins}
         observed = {}
 
         def expected_scope(executable, checkout, env, mcp):
             observed.update(mcp)
             self.assertEqual(mcp["enabled_tools"], expected_names)
-            self.assertEqual(mcp["env"], marker)
+            self.assertEqual(mcp["env"], pins)
             self.assertEqual(mcp["env_vars"], ["HOS_MCP_CLOUD_RESUME_NONCE"])
-            self.assertNotIn("HOS_MCP_CLOUD_RESUME_PI", env)
+            self.assertFalse(pins.keys() & env.keys())
             return []
 
         hooks = {"codex_expected_hook": lambda *args: "expected",
@@ -186,20 +188,30 @@ class ResumeLauncherTests(unittest.TestCase):
             build(SimpleNamespace(model=None, prompt=None), Path("/codex"), self.approved,
                   self.state, self.env, mcp_env, manifest)
         transport = {"type": "stdio", **{key: observed[key] for key in ("command", "args", "cwd", "env_vars")}}
-        live = {"enabled": True, "enabled_tools": expected_names, "transport": dict(transport, env=marker)}
+        live = {"enabled": True, "enabled_tools": expected_names, "transport": dict(transport, env=pins)}
 
-        def inspect(resolved):
+        def inspect(resolved, config):
             stdout = [SimpleNamespace(returncode=0, stdout=json.dumps(value).encode())
                       for value in ([{"name": "hos", "enabled": True}], resolved)]
             with patch.object(scope.__globals__["subprocess"], "run", side_effect=stdout):
-                return scope(Path("/codex"), self.state, self.env, observed)
+                return scope(Path("/codex"), self.state, self.env, config)
 
-        self.assertIn('mcp_servers.hos.env.HOS_MCP_CLOUD_RESUME_PI="1"', inspect(live))
+        config = inspect(live, observed)
+        self.assertIn('mcp_servers.hos.env.HOS_MCP_CLOUD_RESUME_PI="1"', config)
+        self.assertIn(f"mcp_servers.hos.env.{digest_key}={json.dumps(pins[digest_key])}", config)
         for invalid in (dict(live, enabled_tools=expected_names[:-1]),
                         dict(live, transport=dict(transport, env={})),
-                        dict(live, transport=dict(transport, env=dict(marker, HOS_HC="/unexpected")))):
+                        dict(live, transport=dict(transport, env=dict(pins, **{digest_key: "c" * 64}))),
+                        dict(live, transport=dict(transport, env=dict(pins, HOS_HC="/unexpected")))):
             with self.assertRaisesRegex(ValueError, "exact scoped"):
-                inspect(invalid)
+                inspect(invalid, observed)
+
+        default = dict(observed, enabled_tools=expected_names[:-1])
+        del default["env"]
+        default_live = dict(live, enabled_tools=expected_names[:-1], transport=transport)
+        self.assertFalse(any("mcp_servers.hos.env." in arg for arg in inspect(default_live, default)))
+        with self.assertRaisesRegex(ValueError, "exact scoped"):
+            inspect(dict(default_live, transport=dict(transport, env=pins)), default)
 
     def test_codex_hook_has_to_stay_trusted_and_come_from_an_on_disk_source(self):
         scope = LAUNCH["codex_hook_scope"]
@@ -266,11 +278,14 @@ class ResumeLauncherTests(unittest.TestCase):
             sidecar = manifest.with_name("pi-delegation.json")
             if pi is None:
                 self.assertNotIn("HOS_MCP_CLOUD_RESUME_PI", pins)
+                self.assertNotIn("HOS_MCP_CLOUD_RESUME_PI_SHA256", pins)
                 self.assertFalse(sidecar.exists())
             else:
                 self.assertEqual(pins["HOS_MCP_CLOUD_RESUME_PI"], "1")
                 self.assertEqual(stat.S_IMODE(sidecar.stat().st_mode), 0o600)
-                self.assertEqual(json.loads(sidecar.read_bytes()), dict(pi, nonce=launch_data["nonce"]))
+                raw = sidecar.read_bytes()
+                self.assertEqual(json.loads(raw), dict(pi, nonce=launch_data["nonce"]))
+                self.assertEqual(pins["HOS_MCP_CLOUD_RESUME_PI_SHA256"], hashlib.sha256(raw).hexdigest())
             if record_receipt:
                 LAUNCH["private_json"](manifest.with_name("resume-attestation.json"),
                                        dict(self.approved, nonce=launch_data["nonce"]))
@@ -278,7 +293,8 @@ class ResumeLauncherTests(unittest.TestCase):
 
         with patch.dict(launch.__globals__, helper_json=lambda *_args, **_kwargs: {"hooks": {}}), \
                 patch.object(launch.__globals__["subprocess"], "run", side_effect=native):
-            env = dict(self.env, HOS_MCP_CLOUD_RESUME_PI="1")  # ambient opt-in must have no effect
+            # Neither ambient key can opt in or replace the digest of the bytes the launcher wrote.
+            env = dict(self.env, HOS_MCP_CLOUD_RESUME_PI="1", HOS_MCP_CLOUD_RESUME_PI_SHA256="f" * 64)
             if record_receipt:
                 self.assertEqual(launch(args, self.approved, Path("/claude"), env, guard_fd, pi=pi), 0)
             else:

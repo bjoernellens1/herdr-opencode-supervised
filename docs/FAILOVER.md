@@ -460,6 +460,21 @@ source with `quota-status --include-signal`. Its latest quota signal must be a f
 recorded through `--expect-exhausted` after the local activation. This binds recovery to the
 original project's cloud quota feed and a specific exhausted observation.
 
+The private Claude quota handback replay uses interactive Claude Code 2.1.345,
+a scripted loopback provider, and a stand-in local terminal receipt. A native
+`StopFailure` hook records the scripted 429 and supplies the verified feed for
+generation-2 takeover. A successful turn in the same live Claude session
+records a linked `Stop` recovery. The controller refuses staging with the
+exhaustion signal, keeps the local owner active until staging, and refuses a
+local dispatch while handback is pending. The explicit generation-3 claim
+preserves the branch-qualified checkpoint and exact pending report. The run
+used five loopback requests.
+
+```bash
+python3 -B tests/fixtures/private_claude_handover.py --quota-handback \
+  --claude /absolute/path/to/claude
+```
+
 When continuation requires a named Git branch, include its full ref in the checkpoint
 as `"branch": "refs/heads/topic"` and pass `--checkout /absolute/worktree` to
 `handover-save`. The checkout must match the saved branch and full commit. The

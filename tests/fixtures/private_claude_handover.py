@@ -279,7 +279,75 @@ def await_terminal(fd, *markers, settle=0):
     raise RuntimeError(f"private Claude terminal did not show {markers!r}")
 
 
-def probe_quota(outside_netns):
+def quota_handback_checkpoint(checkout, env, session):
+    (checkout / "PLAN.md").write_text("# Fixture\n\n- [~] Preserve the pending review {#quota-handback}\n")
+
+    def git(*args):
+        return subprocess.check_output(("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                        *args), cwd=checkout, env=env, text=True, timeout=5).strip()
+
+    git("init", "-q", "--initial-branch=fixture")
+    git("add", "PLAN.md")
+    git("commit", "-qm", "fixture checkpoint")
+    revision = git("rev-parse", "HEAD")
+    return {"repository": "fixture/hos", "revision": revision, "branch": "refs/heads/fixture",
+            "plan": {"path": "PLAN.md", "sha256": hashlib.sha256((checkout / "PLAN.md").read_bytes()).hexdigest()},
+            "tasks": [{"id": "quota-handback", "title": "Preserve the pending review", "state": "active",
+                       "acceptance": ["Keep the exact pending review after the approved cloud claim."]}],
+            "assignments": [{"name": "reviewer", "task": "quota-handback", "source": "claude", "session": session}],
+            "pending_decisions": [], "evidence": []}
+
+
+def prepare_quota_handback(supervisor, checkout, cloud, checkpoint, exhaustion):
+    local = "fixture-quota-local"
+    reservation = supervisor("activation-reserve", "--source", "claude", "--cloud-holder", cloud,
+                             "--local-holder", local, "--generation", "1", "--verified-feed", "--signal-id",
+                             str(exhaustion), "--lanes", '{"gpu":{"state":"ready","qualified":true,"profile":"q8"}}')
+    require(reservation["status"] == "reserved" and reservation["attempt"]["signal_id"] == exhaustion,
+            "the exact native Claude exhaustion did not grant verified activation")
+    attempt = reservation["attempt"]
+    receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+    result = supervisor("activation-finalize", "--receipt", json.dumps(dict(receipt, outcome="ready",
+                                                                          terminal="fixture-quota-local-terminal")))
+    require(result["state"] == "active" and result["generation"] == 2, "private local takeover did not become active")
+    local_pin = ("--holder", local, "--generation", "2")
+    saved = supervisor("handover-save", *local_pin, "--expect-sequence", "0", "--checkout", str(checkout),
+                       data=json.dumps(checkpoint))
+    supervisor("report", "--worker", "reviewer", "--id", RESUME_REPORT, "--text", RESUME_BODY)
+    pending, = supervisor("inbox", "--unacked")
+    require(pending["id"] == RESUME_REPORT and pending["body"] == RESUME_BODY and pending["generation"] == 2,
+            "private local takeover did not store its exact report")
+
+    common = ("--attempt", attempt["id"], "--generation", "2", "--checkpoint-sequence", str(saved["sequence"]))
+    stage = ("handback-stage", *common, "--holder", local, "--pending", "preserve", "--approve", "--recovery-signal")
+    supervisor(*stage, str(exhaustion), expected=4, diagnostic="no matching fresh recovery")
+    action = ("quota-handback-spawn", *local_pin, "--kind", "spawn", "--target", "t9", "--payload-sha256", "a" * 64)
+    approved = supervisor("action-approve", *action)
+
+    def handback(recovery):
+        require(supervisor("check", *local_pin)["ok"] is True, "native recovery changed local ownership before review")
+        supervisor("handback-claim", *common, "--holder", cloud, "--approve", expected=3)
+        staged = supervisor(*stage, str(recovery))
+        require(staged["owner"]["state"] == "managed_handback_pending" and staged["owner"]["pending_holder"] == cloud,
+                "the exact recovery did not stage handback to the original Claude holder")
+        supervisor("action-reserve", *action, expected=3)
+        require(supervisor("action-status", action[0]) == approved, "pending handback changed the local launch approval")
+        claimed = supervisor("handback-claim", *common, "--holder", cloud, "--approve")
+        require(claimed["owner"]["holder"] == cloud and claimed["owner"]["generation"] == 3,
+                "explicit handback did not grant the original Claude holder generation 3")
+        current = ("--holder", cloud, "--generation", "3", "--expect-sequence", str(saved["sequence"]))
+        after = supervisor("handover-context", *current)
+        require(after["handover"]["checkpoint"] == checkpoint and after["verification"]["plan"]["status"] == "verified"
+                and supervisor("inbox", *current, "--unacked") == [pending],
+                "approved handback changed the checkpoint or pending report")
+        return {"verified_feed_activation_generation": 2, "local_supervisor": "fixture launch receipt",
+                "handback_requires_native_recovery": True, "staged_local_dispatch_refused": True,
+                "approved_handback_generation": 3, "pending_report_preserved": True}
+
+    return handback
+
+
+def probe_quota(outside_netns, *, handback=False):
     require_private_runtime(outside_netns)
     root = Path("/scratch")
     require(Path.home() == root / "fixture-home", "quota fixture requires a disposable Claude profile")
@@ -295,10 +363,17 @@ def probe_quota(outside_netns):
            "ANTHROPIC_API_KEY": "synthetic-private-fixture-key", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
            "CLAUDE_CODE_MAX_RETRIES": "0", "API_TIMEOUT_MS": "5000"}
 
-    def supervisor(*args):
-        output = subprocess.check_output((sys.executable, "-I", "-B", str(SCRIPTS / "hos-supervisor"), *args),
-                                         cwd=cwd, env=env, text=True, timeout=5)
-        return json.loads(output)
+    if handback:
+        env.update(HOS_SUPERVISOR_AUTO_FAILOVER="1", HOS_HANDOVER_ARTIFACT_ROOT=str(cwd),
+                   GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        checkpoint = quota_handback_checkpoint(cwd, env, session)
+
+    def supervisor(*args, data=None, expected=0, diagnostic=None):
+        command = (sys.executable, "-I", "-B", str(SCRIPTS / "hos-supervisor"), *args)
+        result = subprocess.run(command, cwd=cwd, env=env, input=data, capture_output=True, text=True, timeout=5)
+        require(result.returncode == expected and (diagnostic is None or diagnostic in result.stderr),
+                f"private controller {args[0]} returned {result.returncode} instead of {expected}: {result.stderr[:400]}")
+        return json.loads(result.stdout) if result.stdout else None
 
     def await_quota(fd, status):
         deadline = time.monotonic() + 6
@@ -318,6 +393,7 @@ def probe_quota(outside_netns):
     require(all(hooks[event][0]["hooks"][0]["command"] == "hos-quota-hook claude --pinned"
                 for event in ("StopFailure", "Stop")), "fixture needs the bundled pinned quota overlay")
 
+    handback_proof = {}
     with contextlib.ExitStack() as stack:
         server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), FixtureQuotaMessages))
         server.reject, server.requests = True, 0
@@ -350,6 +426,8 @@ def probe_quota(outside_netns):
                     and 1 <= rejected_requests <= 8
                     and exhausted.get("detail") == {"error": "rate_limit", "session_id": session},
                     "native StopFailure did not record the exact pinned session")
+            if handback:
+                finish_handback = prepare_quota_handback(supervisor, cwd, holder, checkpoint, exhausted["signal_id"])
             server.reject = False
             os.write(fd, USER_TEXT.encode())
             time.sleep(.25)
@@ -360,13 +438,15 @@ def probe_quota(outside_netns):
                     and recovered.get("detail") == {"session_id": session}
                     and 1 <= server.requests - rejected_requests <= 8,
                     "native recovery did not link the one exhausted episode")
+            if handback:
+                handback_proof = finish_handback(recovered["signal_id"])
         finally:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
             os.close(fd)
     return {"claude": version, "native_stop_failure": "rate_limit", "native_stop_recovery": True,
-            "same_pinned_session": True, "linked_exhaustion": True, "loopback_requests": server.requests}
+            "same_pinned_session": True, "linked_exhaustion": True, "loopback_requests": server.requests, **handback_proof}
 
 
 def probe(outside_netns):
@@ -791,6 +871,7 @@ def main():
     parser.add_argument("--claude", required=True, type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--quota-transition", action="store_true", help="exercise the bundled Claude quota hooks")
+    mode.add_argument("--quota-handback", action="store_true", help="use native Claude quota signals to exercise managed handback")
     mode.add_argument("--handback-resume", action="store_true", help="resume the original native session after handback")
     mode.add_argument("--attested-handback-resume", action="store_true", help="verify the native resume hook and scoped MCP fence")
     mode.add_argument("--operator-handback-resume", action="store_true", help="verify the operator launcher after claimed handback")
@@ -805,6 +886,9 @@ def main():
     if not args.claude.is_absolute():
         parser.error("use an absolute local Claude Code 2.1.345 binary path")
     if args.outside_netns:
+        if args.quota_handback:
+            print(json.dumps(probe_quota(args.outside_netns, handback=True), indent=2))
+            return 0
         if (args.attested_handback_resume or args.operator_handback_resume or args.operator_pi_refusal
                 or args.operator_pi_dispatch or args.operator_npu_dispatch):
             print(json.dumps(probe_handback_resume(args.outside_netns, attested=args.attested_handback_resume,
@@ -832,6 +916,8 @@ def main():
                 "--outside-netns", os.readlink("/proc/self/ns/net")]
         if args.quota_transition:
             argv.append("--quota-transition")
+        if args.quota_handback:
+            argv.append("--quota-handback")
         if args.handback_resume:
             argv.append("--handback-resume")
         if args.attested_handback_resume:

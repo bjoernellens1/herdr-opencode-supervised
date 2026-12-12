@@ -81,8 +81,8 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
-def run(*argv, cwd=None, check=True, env=None, data=None):
-    result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=12, env=env, input=data)
+def run(*argv, cwd=None, check=True, env=None, data=None, timeout=12):
+    result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env, input=data)
     if check and result.returncode:
         raise RuntimeError(f"{Path(argv[0]).name} {argv[1:3]} failed: {result.stderr.strip()[-1000:]}")
     return result
@@ -202,6 +202,8 @@ class GufoFixture(BaseHTTPRequestHandler):
             if fixture.shared:
                 require(not fixture.held("agent-gpu") and self.headers.get("X-HOS-Shared-Registration") is None
                         and self.headers.get("X-HOS-Shared-Worker") is None, "Shared worker borrowed or leaked authority")
+            if fixture.native_scope:
+                return fixture.native_scope.pi_reply(self, body, sid)
             require(not fixture.held("npu") and not fixture.held("agent-npu"), "GPU launch acquired an unrelated NPU lease")
             if fixture.cancel_recovery:
                 return self.cancel_turn(fixture, body["messages"], sid)
@@ -455,6 +457,7 @@ class HostFixture:
         self.cancel_recovery = cancel_recovery
         self.effort = "none"
         self.capture_authority = None
+        self.native_scope = None
         self.gpu = None
         self.unit_process = self.container_process = None
         self.invocation = self.container_id = ""
@@ -929,7 +932,7 @@ def check_pi_handover(repo, record, transcript, scratch):
             and reference["session"] == record["session"]
             and json.loads(raw.splitlines()[0])["source_sha256"] == digest
             and ANSWER.encode() not in raw and transcript.read_bytes() == native,
-            "Pi projection did not preserve the exact scope or omitted metadata boundary")
+            "Pi projection scope or content differs from the native assignment")
     env = dict(os.environ, HOS_SUPERVISOR_STATE_DIR=str(scratch / "handover-store"),
                HOS_SUPERVISOR_POLICY="auto-failover", HOS_SUPERVISOR_AUTO_FAILOVER="1")
     checkpoint = {
@@ -954,7 +957,7 @@ def check_pi_handover(repo, record, transcript, scratch):
 
 
 def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False, cancel_recovery=False,
-          handover_capture=False):
+          handover_capture=False, native_scoped=False):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
@@ -1016,6 +1019,17 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                     require(status == 503 and b"registration is absent or stale" in reply,
                             "An unknown registration was admitted by the warm physical route")
             run(HC, "server", "start", "--json")
+            if native_scoped:
+                from private_hos_pi_native_supervisor import trial
+
+                try:
+                    result = trial(hos, host, repo, checkout)
+                finally:
+                    run(HC, "server", "stop", "--json")
+                parent_lease = "wt-" + hashlib.sha1(os.fsencode(scratch / "parent")).hexdigest()[:16]
+                wait_for(lambda: not (host.held("agent-npu") or host.held(parent_lease)),
+                         "private native supervisor leases survived teardown", timeout=5)
+                return {**result, "supervisor_leases_released": True}
             if scoped:
                 try:
                     return scoped_trial(hos, host, repo, checkout)
@@ -1159,6 +1173,8 @@ def main():
     modes.add_argument("--operator-default", action="store_true", help="exercise implicit Pi selection and policy rollback")
     modes.add_argument("--scoped", action="store_true", help="exercise supervisor-approved shared Pi delegation")
     modes.add_argument("--live-shared", action="store_true", help="exercise one shared Pi turn on exclusively leased physical Gufo")
+    modes.add_argument("--native-scoped", action="store_true", help="verify delegation from a native NPU supervisor on CPU")
+    parser.add_argument("--opencode", type=Path, help="absolute OpenCode 2.5.1 binary for --native-scoped")
     parser.add_argument("--parent-recovery", action="store_true", help="verify a private shared Pi worker outlives its native parent")
     parser.add_argument("--cancel-recovery", action="store_true", help="cancel a live standalone default Pi turn and resume its session")
     parser.add_argument("--handover-capture", action="store_true", help="verify the completed Pi session as handover evidence")
@@ -1171,10 +1187,10 @@ def main():
     if args.handover_capture and (not args.operator_default or args.cancel_recovery):
         parser.error("--handover-capture requires the normal --operator-default two-turn replay")
     if args.outside_netns:
-        print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared,
+        print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared or args.native_scoped,
                                args.operator_default, args.scoped, physical=args.live_shared,
                                parent_recovery=args.parent_recovery, cancel_recovery=args.cancel_recovery,
-                               handover_capture=args.handover_capture), indent=2))
+                               handover_capture=args.handover_capture, native_scoped=args.native_scoped), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -1194,17 +1210,30 @@ def main():
     if args.scoped:
         files[REAL_SUPERVISOR] = files[SUPERVISOR]
         files[SUPERVISOR] = self
+    if args.native_scoped:
+        if not args.opencode or not args.opencode.is_absolute():
+            parser.error("--native-scoped requires an absolute --opencode")
+        files.update({"/fixture/opencode": args.opencode.resolve(strict=True),
+                      "/candidate/lib/hos-activate": repo / "scripts/hos-activate",
+                      "/fixture/private_hos_pi_native_supervisor.py": self.with_name("private_hos_pi_native_supervisor.py")})
+        for name in ("native_opencode_readiness", "private_hos_continuation", "private_hos_activation",
+                     "private_hos_handback", "private_hos_recovery"):
+            files[f"/support/tests/fixtures/{name}.py"] = self.with_name(f"{name}.py")
     command = [bwrap, "--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session",
                "--clearenv", "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local", "--symlink", "usr/bin", "/bin",
                "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
                "--tmpfs", "/tmp", "--chdir", "/tmp", "--setenv", "LANG", "C.UTF-8", "--setenv", "PATH", "/usr/bin:/bin"]
     for target, source in files.items():
         command.extend(("--ro-bind", str(source), target))
+    if args.native_scoped:
+        command.extend(("--setenv", "PYTHONPATH", "/support/tests/fixtures"))
     command += ["--", "/usr/bin/python3", "-B", SELF, "--outside-netns", os.readlink("/proc/self/ns/net")]
     if args.shared:
         command.append("--shared")
     if args.scoped:
         command.append("--scoped")
+    if args.native_scoped:
+        command.append("--native-scoped")
     if args.operator_default:
         command.append("--operator-default")
     if args.handover_capture:

@@ -261,8 +261,8 @@ each have separate qualification checks.
 [Matched trials](bench/Q8_TASKS.md) · [512K fixture](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/107)
 
 Remaining release evidence includes authenticated cloud continuation and paired
-productivity, real GPU device-loss recovery, physical NPU coexistence and stop
-from the Agent Chat panel bound to the exact managed execution.
+productivity, real GPU device-loss recovery and physical NPU coexistence.
+The subsequent Agent Chat rollout records the exact managed Stop test below.
 
 The host activated `285e1f0` after main CI and its offline checks passed.
 The installer sealed a 51-entry rollback snapshot. All 18 installed scripts
@@ -275,3 +275,29 @@ generation 3. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervis
 The default Codex binary advanced to 0.177.3 during this rollout. Both
 0.177.1 and 0.177.3 passed the exact private headless launcher fixture,
 including the wrong-thread, hook and MCP refusal checks and receipt cleanup.
+
+### Managed Agent Chat rollout, 2026-12-12
+
+PR #124 merged at `aea1f0564ea192b7aa0750b2635ff0f6c9b19b5a` with the
+same source tree as the tested head `d86f246`. Main CI passed on the merge
+commit. The host activated it with all 22 runtime scripts, the packaged
+managed config, and installed agent and client help verified. Configuration
+digests matched, `hos doctor` passed, both gateway routes were healthy, and
+both managed backends were unloaded. The GPU default remains Q4/MTP at 128K
+with one slot. [PR #124](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/124) · [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/48911451435)
+
+The production rollback snapshot was verified in place. Its sealed inventory
+contains 45 regular files and six symlinks, with six prior absences recorded.
+An isolated installer fixture verified restoration and removal of files
+introduced by activation. The deployed opt-in Agent Chat asset passed its
+pinned loader check. Layout and keybinding digests matched, and the live
+window reported an empty error list.
+
+The private native panel test started `hos agent`, bound approval and Stop to
+the exact native terminal and execution, and dispatched one request after
+approval. Stop disconnected the request, the actual HOS gateway drained, and
+the private runtime was removed after terminal exit. Separate native terminal
+runs verified the GPU and NPU routes and cleanup. All three used scripted
+upstreams. Hardware-backed Agent Chat, authenticated cloud continuation and
+productivity, GPU device-loss recovery, and physical NPU coexistence remain
+open.

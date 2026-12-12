@@ -34,6 +34,8 @@ def require(condition, message):
 
 
 class ScriptedGateway(BaseHTTPRequestHandler):
+    prompt = PROMPT
+
     def log_message(self, *_):
         pass
 
@@ -44,11 +46,12 @@ class ScriptedGateway(BaseHTTPRequestHandler):
             require(self.path == "/v1/chat/completions" and 0 < length < 512 * 1024
                     and self.headers.get("Authorization") is None, "unexpected private report model route")
             data = json.loads(self.rfile.read(length))
-            require(data["model"] == MODEL and PROMPT in json.dumps(data["messages"]), "unexpected provider scope")
+            require(data["model"] == MODEL and json.dumps(self.prompt)[1:-1] in json.dumps(data["messages"]),
+                    "unexpected provider scope")
             if not any(row["function"]["name"] == "shell" for row in data.get("tools", [])):
                 reply = scripted_stream(MODEL, {"content": "Private report fixture"}, "stop")
             else:
-                reply = self.report_turn(data["messages"])
+                reply = self.report_turn(data)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(reply)))
@@ -58,10 +61,10 @@ class ScriptedGateway(BaseHTTPRequestHandler):
             state.errors.append(str(error))
             self.send_error(400)
 
-    def report_turn(self, messages):
+    def report_turn(self, request):
         state = self.server
         turn = state.turn
-        outputs = [json.dumps(row["content"]) for row in messages if row["role"] == "tool"]
+        outputs = [json.dumps(row["content"]) for row in request["messages"] if row["role"] == "tool"]
         require(turn < 3, "generation-stale request reached the provider")
         require(len(outputs) == turn, "unexpected tool sequence")
         if turn == 0:
@@ -87,8 +90,16 @@ class ScriptedGateway(BaseHTTPRequestHandler):
                                 "function": {"name": "shell", "arguments": json.dumps(arguments)}}]}
         return scripted_stream(MODEL, delta, "tool_calls")
 
+    @staticmethod
+    def evidence(gateway, terminal, transcript):
+        require(terminal.get("reason") == "exited" and gateway.turn == 3
+                and "The scoped report was not confirmed" in transcript
+                and "Scoped worker authority unavailable" in transcript,
+                f"retired worker's tool or upstream refusal was missing: {transcript[-2800:]}")
+        return {"native_shell_receipts": 2, "foreign_and_stale_refused": True, "stale_upstream_posts": 0}
 
-def capsule(outside_netns):
+
+def capsule(outside_netns, handler=ScriptedGateway):
     require(os.readlink("/proc/self/ns/net") != outside_netns
             and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not Path("/dev/accel").exists(), "fixture needs private loopback and no accelerator")
@@ -118,7 +129,7 @@ def capsule(outside_netns):
         head = run("git", "rev-parse", "HEAD")
         run("git", "worktree", "add", "-q", "--detach", str(worker), head)
         controller("init", "--holder", HOLDER)
-        gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 18091), ScriptedGateway))
+        gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 18091), handler))
         gateway.controller, gateway.turn, gateway.errors = controller, 0, []
         thread = threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": .03})
         thread.start()
@@ -128,7 +139,7 @@ def capsule(outside_netns):
         stack.callback(native, "server", "stop", "--json")
         core = native("server", "status", "--json")["core"]["id"]
         action, name = "native-report-action", "native-report-worker"
-        spawn = {"role": "explorer", "name": name, "task": PROMPT, "expected_head": head}
+        spawn = {"role": "explorer", "name": name, "task": handler.prompt, "expected_head": head}
         target = "worktree:" + core + ":" + sha(os.fsencode(worker))
         payload = dict(spawn, cwd=str(worker), git_common_dir=str(repo / ".git"), mode="native-npu-report",
                        opencode="/opencode", profile="light")
@@ -146,10 +157,7 @@ def capsule(outside_netns):
 
         terminal = wait_for(finished, "scoped OpenCode worker did not finish", seconds=40)
         transcript = run("/hc", "read", "--lines", "140", address)
-        require(terminal.get("reason") == "exited" and gateway.turn == 3
-                and "The scoped report was not confirmed" in transcript
-                and "Scoped worker authority unavailable" in transcript,
-                f"retired worker's tool or upstream refusal was missing: {transcript[-2800:]}")
+        evidence = handler.evidence(gateway, terminal, transcript)
         (stored,) = controller("inbox")
         source = controller("native-report-source", gateway.report_id)
         default = run("/usr/bin/python3", "-B", str(SCRIPTS / "hos-supervisor"), "--project", "default", "inbox")
@@ -159,9 +167,21 @@ def capsule(outside_netns):
                 "the approved report did not match the worker's native tool receipt")
         require(run("git", "-C", str(worker), "status", "--porcelain") == ""
                 and not list(Path("/tmp").glob("hos-native-worker-*")), "worker left private runtime or checkout changes")
-    return {"native_shell_receipts": 2, "durable_reports": 1, "foreign_and_stale_refused": True,
-            "stale_upstream_posts": 0,
+    return {**evidence, "durable_reports": 1,
             "approved_spawn_reference": applied["reference"], "report_id": gateway.report_id}
+
+
+def capsule_command(hc, opencode, temporary, fixture):
+    return ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-net",
+            "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64", "--ro-bind", "/etc/passwd", "/etc/passwd",
+            "--bind", temporary, str(ROOT), "--ro-bind", str(SCRIPTS), "/hos/scripts",
+            "--ro-bind", str(SCRIPTS.parent / "config"), "/hos/config", "--ro-bind", str(HERE), "/hos/tests/fixtures",
+            "--ro-bind", str(hc.resolve(strict=True)), "/hc", "--ro-bind", str(opencode.resolve(strict=True)),
+            "/opencode", "--setenv", "HOME", "/tmp", "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(ROOT), "--",
+            "/usr/bin/python3", "-B", f"/hos/tests/fixtures/{fixture}",
+            "--outside-netns", os.readlink("/proc/self/ns/net")]
 
 
 def main():
@@ -176,16 +196,7 @@ def main():
     require(args.hc and args.hc.is_absolute() and args.opencode and args.opencode.is_absolute(),
             "supply absolute native Herdr and OpenCode executables")
     with tempfile.TemporaryDirectory(prefix="hos-worker-report-cpu-") as temporary:
-        argv = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-net",
-                "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-                "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-                "--symlink", "usr/lib64", "/lib64", "--ro-bind", "/etc/passwd", "/etc/passwd",
-                "--bind", temporary, str(ROOT), "--ro-bind", str(SCRIPTS), "/hos/scripts",
-                "--ro-bind", str(SCRIPTS.parent / "config"), "/hos/config", "--ro-bind", str(HERE), "/hos/tests/fixtures",
-                "--ro-bind", str(args.hc.resolve(strict=True)), "/hc", "--ro-bind", str(args.opencode.resolve(strict=True)),
-                "/opencode", "--setenv", "HOME", "/tmp", "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(ROOT), "--",
-                "/usr/bin/python3", "-B", f"/hos/tests/fixtures/{Path(__file__).name}",
-                "--outside-netns", os.readlink("/proc/self/ns/net")]
+        argv = capsule_command(args.hc, args.opencode, temporary, Path(__file__).name)
         sp.run(argv, check=True, timeout=70)
 
 

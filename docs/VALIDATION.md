@@ -614,3 +614,20 @@ tests verified rollback after a failed journal write, recovery from one
 later fresh hint, and the total read limit. Eleven action-ledger tests
 verified native report provenance, retry behavior, and legacy compatibility.
 These scoped checks used disposable processes and scripted inference.
+
+### Installed opt-in native worker reports, 2026-12-12
+
+The workstation activated `e22006034faad56e5fdd4696b61ecc6839fc338e`.
+Thirteen runtime files matched the reviewed release. The Pi standalone
+default, both configuration files, and the active gateway invocation
+verified. The sealed rollback snapshot is
+`~/.local/state/hos/repair-backups/20261212-190424-3712145`. Its inventory
+SHA-256 is `cfaf32e5aa7f3a9dc351c0a3c3c9adb7f6f18d9f890c167d141e59b70df57537`.
+
+The installed report route returned one durable receipt for two scripted
+native shell calls and refused fresh model requests after retirement.
+A separate leased physical NPU trial used the exact installed bytes and one
+FastFlowLM request. Native OpenCode executed the model's approved tool call
+and returned the durable report receipt for the applied spawn. The NPU
+selector, service, and leases all verified after teardown. The supervisor
+was a private stand-in. [Native NPU delegation evidence](bench/NATIVE_NPU_DELEGATION.md#one-request-physical-trial)

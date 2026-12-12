@@ -280,6 +280,16 @@ class ManagedStallReplay(unittest.TestCase):
                     wait("0" * 32, envfile)
                 self.assertEqual(environ.call_count, reads)
 
+    def test_startup_retries_unreadable_process_environment_on_the_same_epoch(self):
+        wait = REPLAY["startup_invocation"]
+        envfile = self.root / "arm.env"
+        epoch = {"InvocationID": "a" * 32, "ActiveState": "active", "MainPID": "123"}
+        expected = os.fsencode(f"HOS_HOST_ENV={envfile}") + b"\0"
+        with patch.dict(wait.__globals__, {"service": lambda **_: epoch}), \
+             patch.object(Path, "read_bytes", side_effect=[PermissionError(), expected]) as environ:
+            self.assertEqual(wait("0" * 32, envfile), epoch["InvocationID"])
+        self.assertEqual(environ.call_count, 2)
+
     def test_controls_wait_for_corroborated_baseline(self):
         for recurrence in (False, True):
             with self.subTest(recurrence=recurrence):

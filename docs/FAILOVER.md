@@ -605,6 +605,14 @@ native Ctrl-C and removed the private receipt directory. Codex recorded its
 first-run `tui.screen_reader_detection_done` preference. The rest of the
 profile's parsed settings and managed hook bytes matched the original.
 
+The authenticated preflight passed with codex-cli 0.177.3 and `gpt-6.2-sol`
+on 2026-12-12. The normal launcher resumed the original thread and rollout
+through the OpenAI provider. The scoped handover and inbox tools succeeded,
+the exact pending report was acknowledged durably at generation 3, and the
+private launch directory was cleaned. The controller's quota and local
+takeover events were synthetic. Genuine provider exhaustion and recovery
+remain open.
+
 To verify the authenticated Codex continuation, pass an explicitly selected
 Codex credential file and approve the acknowledgment of the synthetic report.
 

@@ -631,6 +631,15 @@ and the Pi launch scope before requesting the only delivery grant. The
 worker uses the configured shared Q4 gateway through its usual registered
 Pi path. Client approvals still apply.
 
+The private native Codex replay exercises this path with
+`tests/fixtures/private_codex_attested_resume.py --operator-pi` and the
+pinned `--codex`, `--hc`, and `--pi-prefix` paths. It verifies one native
+Pi spawn and its durable session report. The default launcher omits the
+spawn tool, and the wrong thread and wrong action are fenced. The Claude
+replay with `--operator-pi-refusal` and `--claude` verifies that the opted-in
+client rejects a mismatched action without using the intended approval.
+Both replays use scripted providers and a private runtime.
+
 ```bash
 python3 -B tests/fixtures/private_codex_attested_resume.py \
   --codex /absolute/path/to/codex

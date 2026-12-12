@@ -731,6 +731,22 @@ The worker acquires its own NPU and worktree leases and records its report
 through the native scoped client. The resumed supervisor can then read and
 acknowledge that report.
 
+Run the private replay with pinned Codex 0.177.3 and OpenCode 2.5.1 to check
+worker completion after the supervisor exits. Both providers use scripted
+loopback. The first launcher exits with the request held, and the same Herdr
+terminal and its leases survive attestation cleanup. The worker commits one
+provenance-bound report before the second launch. A new attestation for the
+original Codex thread recovers the exact spawn receipt and acknowledges that
+report at generation 3 with zero additional worker provider requests. The
+checkpoint and a separate pending report are preserved. The worker leases
+are released and the private core stops.
+
+```bash
+/usr/bin/python3 -B tests/fixtures/private_codex_attested_resume.py --operator-npu-restart \
+  --codex "$HOME/.codex/packages/standalone/releases/0.177.3-x86_64-unknown-linux-musl/bin/codex" \
+  --hc "$HOME/.local/bin/hc" --opencode "$HOME/.npm-global/bin/opencode"
+```
+
 The private Codex 0.177.3 and Claude Code 2.1.345 resumes each used a scripted
 loopback supervisor provider under `hos experiment --exclusive`. Each original
 session dispatched one approved native OpenCode 2.5.1 explorer from checkpoint 2

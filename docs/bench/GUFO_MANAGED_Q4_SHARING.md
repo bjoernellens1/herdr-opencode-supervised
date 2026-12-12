@@ -160,6 +160,16 @@ new Gufo invocation, and exited normally.
 
 ## Gateway-owned process loss with a native Pi worker
 
+The offline preflight compares the six packaged runtime and policy assets
+with the reviewed checkout. A private native Herdr terminal checks the linked
+checkout lock, resolves the shared Pi worker options, verifies Pi 1.10.0,
+and allocates a native Pi UUID. It runs without a gateway or model.
+
+```bash
+/usr/bin/python3 -B docs/bench/gufo-managed-worker-preflight.py \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pi-installation
+```
+
 Use an explicitly approved normal managed benchmark window with the
 installed Q4/MTP 128K single-slot text profile already selected. The
 installed gateway must be running and cold, with no accelerator

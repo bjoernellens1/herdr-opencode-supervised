@@ -94,8 +94,13 @@ def owned_paths(environ):
             if Path(directory) == checkout and ".git" in folders:
                 folders.remove(".git")
             for name in files:
-                if stat.S_ISSOCK((Path(directory) / name).lstat().st_mode):
+                entry = (Path(directory) / name).lstat()
+                if stat.S_ISSOCK(entry.st_mode):
                     raise ValueError("worker mount may not include a host Unix socket")
+                # The link count does not identify where the other names live.
+                # Conservatively refuse all multiply linked regular files in either writable mount.
+                if stat.S_ISREG(entry.st_mode) and entry.st_nlink > 1:
+                    raise ValueError("worker mount may not include a multiply linked regular file")
     return checkout, state, executable
 
 

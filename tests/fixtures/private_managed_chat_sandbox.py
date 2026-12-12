@@ -132,9 +132,18 @@ print('verified')
                     rejected = subprocess.run([HELPER, "acp"], cwd=checkout, env=env, text=True, capture_output=True, timeout=12)
                     if rejected.returncode != 1 or "host Unix socket" not in rejected.stderr:
                         raise RuntimeError("sandbox accepted an existing socket in a writable mount")
+                socket_path.unlink()
+                sentinel_file = root / "unmounted-sentinel"
+                sentinel_file.write_text("harmless fixture contents")
+                for writable_root in (checkout, state):
+                    alias = writable_root / "linked-sentinel"
+                    os.link(sentinel_file, alias)
+                    rejected = subprocess.run([HELPER, "acp"], cwd=checkout, env=env, text=True, capture_output=True, timeout=12)
+                    if rejected.returncode != 1 or "multiply linked regular file" not in rejected.stderr:
+                        raise RuntimeError("sandbox accepted a hard-link alias in a writable mount")
+                    alias.unlink()
                 assert gateway.requests == [("POST", "/v1/chat/completions", "test-local"), ("GET", "/v1/models", None)] * 2
                 assert (state / "saved").read_text() == "turn\nturn\n" and (checkout / "edited").is_file()
-                socket_path.unlink()
                 verify_broker_death(checkout, env, worker)
             finally:
                 gateway.shutdown()
@@ -142,7 +151,7 @@ print('verified')
     print(json.dumps({"gateway_requests": 4, "worker_edit_persisted": True, "private_worker_data_persisted": True,
                       "controller_path_and_socket_hidden": True, "non_model_gateway_routes_refused": True,
                       "other_loopback_listener_unreachable": True, "sandbox_restarts_verified": 2,
-                      "broker_death_stopped_worker": True}))
+                      "broker_death_stopped_worker": True, "hard_link_alias_refused_in_both_mounts": True}))
 
 
 def verify_broker_death(checkout, env, worker):

@@ -627,7 +627,7 @@ def check_stale_owner(hos, host, checkout):
         hos.shared_unregister(name, token=token)
 
 
-def scoped_trial(hos, host, repo, checkout):
+def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False):
     project, cloud, local = "native-pi-fixture", "codex:pi-fixture", "local-supervisor"
     host.effort = "medium"
     host.capture_authority = lambda: hos.shared_registry()[0]["pi"]["authority"]
@@ -639,8 +639,8 @@ def scoped_trial(hos, host, repo, checkout):
                HOS_MCP_DELEGATION_WORKTREE=str(checkout), HOS_MCP_PI_PACKAGE="/package", HOS_SUPERVISOR_PROJECT=project)
     cloud_env = dict(env, HOS_SUPERVISOR_ID=cloud, HOS_SUPERVISOR_GEN="1")
 
-    def controller(*args, check=True):
-        result = run(sys.executable, "-B", SUPERVISOR, "--project", project, *args, check=check, env=env)
+    def controller(*args, check=True, data=None):
+        result = run(sys.executable, "-B", SUPERVISOR, "--project", project, *args, check=check, env=env, data=data)
         return json.loads(result.stdout) if check else result
 
     def arguments(action, name, task, **options):
@@ -757,6 +757,13 @@ def scoped_trial(hos, host, repo, checkout):
                      HOS_SUPERVISOR_ACTIVATION_ID=attempt["id"], HC_TERMINAL_ID=parent["address"])
 
     follow = arguments("pi-continuation", "scope-pi-cont", UPDATE, resume_action_id=seed["action_id"], session_id=sid)
+    if inflight_handback:
+        from private_hos_pi_inflight_handback import trial
+
+        return trial(hos=hos, host=host, repo=repo, checkout=checkout, controller=controller, authorize=authorize,
+                     arguments=arguments, finished=finished, cloud_env=cloud_env, local_env=local_env,
+                     attempt=attempt, parent=parent, seed=seed, follow=follow, report=first_report,
+                     custody=receipt, transcript=transcript, original=original)
     authorize(follow, local_env)
     require("FENCED" in spawn(follow, cloud_env, expect_error=True), "Old cloud generation retained Pi dispatch authority")
     require(controller("report", "--worker", seed["name"], "--text", "unexpected", "--id", "stale-report",
@@ -957,7 +964,7 @@ def check_pi_handover(repo, record, transcript, scratch):
 
 
 def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False, cancel_recovery=False,
-          handover_capture=False, native_scoped=False):
+          handover_capture=False, native_scoped=False, inflight_handback=False):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
@@ -1032,7 +1039,7 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                 return {**result, "supervisor_leases_released": True}
             if scoped:
                 try:
-                    return scoped_trial(hos, host, repo, checkout)
+                    return scoped_trial(hos, host, repo, checkout, inflight_handback=inflight_handback)
                 finally:
                     run(HC, "server", "stop", "--json")
             try:
@@ -1178,6 +1185,7 @@ def main():
     parser.add_argument("--parent-recovery", action="store_true", help="verify a private shared Pi worker outlives its native parent")
     parser.add_argument("--cancel-recovery", action="store_true", help="cancel a live standalone default Pi turn and resume its session")
     parser.add_argument("--handover-capture", action="store_true", help="verify the completed Pi session as handover evidence")
+    parser.add_argument("--inflight-handback", action="store_true", help="diagnose scoped Pi custody across active handback")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_recovery and not (args.shared or args.live_shared):
@@ -1186,11 +1194,14 @@ def main():
         parser.error("--cancel-recovery requires --operator-default")
     if args.handover_capture and (not args.operator_default or args.cancel_recovery):
         parser.error("--handover-capture requires the normal --operator-default two-turn replay")
+    if args.inflight_handback and not args.scoped:
+        parser.error("--inflight-handback requires --scoped")
     if args.outside_netns:
         print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared or args.native_scoped,
                                args.operator_default, args.scoped, physical=args.live_shared,
                                parent_recovery=args.parent_recovery, cancel_recovery=args.cancel_recovery,
-                               handover_capture=args.handover_capture, native_scoped=args.native_scoped), indent=2))
+                               handover_capture=args.handover_capture, native_scoped=args.native_scoped,
+                               inflight_handback=args.inflight_handback), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -1210,6 +1221,9 @@ def main():
     if args.scoped:
         files[REAL_SUPERVISOR] = files[SUPERVISOR]
         files[SUPERVISOR] = self
+    if args.inflight_handback:
+        path = self.with_name("private_hos_pi_inflight_handback.py")
+        files[f"/fixture/{path.name}"] = path
     if args.native_scoped:
         if not args.opencode or not args.opencode.is_absolute():
             parser.error("--native-scoped requires an absolute --opencode")
@@ -1232,6 +1246,8 @@ def main():
         command.append("--shared")
     if args.scoped:
         command.append("--scoped")
+    if args.inflight_handback:
+        command.append("--inflight-handback")
     if args.native_scoped:
         command.append("--native-scoped")
     if args.operator_default:

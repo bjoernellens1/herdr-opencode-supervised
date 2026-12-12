@@ -269,3 +269,28 @@ role, package, and file scope. The current action remains subject to
 normal approval, generation fencing and gateway admission. The controller
 commits the report and its native transcript evidence in one transaction
 and verifies that pair before a continuation can use it.
+
+### A retired in-flight continuation
+
+A managed continuation can finish after handback changes its owner.
+When the controller explicitly fences the worker before publication, or
+rejects the first report request with a definitive fence, HOS verifies the
+committed prefix under the worktree and Pi assignment locks. It saves the
+full retired transcript to an owner-only `retired-<action-digest>.jsonl`
+audit file outside `sessions/` before restoring the prefix on the same
+inode. An uncertain publication outcome keeps the transcript intact.
+
+```bash
+python3 -B tests/fixtures/private_hos_pi_launcher.py --scoped --inflight-handback \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
+In the private native replay, the handback retired a Pi worker whose
+second request was already admitted. The replacement MCP adapter verified
+the current checkpoint. The retired worker saved its complete 9,391-byte
+transcript and restored the committed 8,370-byte prefix. The successor
+continued the same UUID on the third scripted request and published one
+durable report. Its model input contained the committed conversation and
+the new prompt. The retired report stayed absent, and the fixture released
+its private registrations and leases. Worker death before restoration,
+uncertain publication, and checkout edits have separate recovery requirements.

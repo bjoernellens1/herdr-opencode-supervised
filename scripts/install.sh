@@ -17,7 +17,7 @@ install -m 755 scripts/hos scripts/hos-supervisor scripts/hos-activate scripts/h
   scripts/hos-acp scripts/hos-transcript-follow scripts/hos-context scripts/hos-context-eval \
   scripts/hos-cloud-resume scripts/hos-cloud-session-hook scripts/hos-handover-capture scripts/hos-plan-attribution \
   scripts/hos-managed-chat scripts/hos-managed-chat-sandbox scripts/hos-managed-acp scripts/hos-managed-acp-parent.py \
-  scripts/hos_gpu_activity.py scripts/hos_xdna_activity.py scripts/hos_overlap_measure.py \
+  scripts/hos_pi_worker.py scripts/hos_gpu_activity.py scripts/hos_xdna_activity.py scripts/hos_overlap_measure.py \
   scripts/hos_rocp_session.py scripts/hos_rocp_unit.py scripts/hos_rocp_activity.py \
   scripts/hos_rocp_lifecycle.py scripts/hos_rocp_clock.py docs/bench/gufo-profiler-clock.py "$lib/"
 ln -sfn "$lib/hos" "$HOME/.local/bin/hos"

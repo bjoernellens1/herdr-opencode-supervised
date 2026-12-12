@@ -12,4 +12,20 @@ Minimum sampled available host memory was 63.71 GiB for the managed service, 64.
 
 The profiled control used the official Gufo 0.41.0 developer image, pinned to `ghcr.io/gufo-org/toolboxes/gufo-dev@sha256:1e28365e3d4ad9b763670f7fb7206aeb8fc05d0efe47f53355b1ba7c13a3e777`. Its Gufo engine revision and executable path matched the production image. Run a profiler repeat under `hos experiment` with Podman `--init`, a network-isolated container, only the GPU devices, read-only model weights, a private trace directory and a writable private mount at `/home/gufo`. Use `rocprofv3 --kernel-trace --output-format csv` and send HTTP requests through container loopback. A read-only native home caused earlier trace flush attempts to fail when ROCprofiler tried to create `/home/gufo/.rocprofv3`. [Gufo companion image](https://github.com/gufo-org/toolboxes/pkgs/container/toolboxes%2Fgufo-dev/1724341494?tag=0.41.0) · [ROCprofiler kernel traces](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.1.0/how-to/using-rocprofv3.html#kernel-trace)
 
-The existing physical validator uses DRM counters and would refuse this Gufo workload at the GPU-only control. The kernel trace establishes GPU dispatch for the isolated process. In a separate device-free container using the same image, 32 SDK timestamp calls fell within their surrounding monotonic reads, with a maximum bracket of 17.4 µs. Both containers shared the host time namespace. The CPU check qualifies the SDK timestamp call against the process clock. The relation between the CSV kernel timestamps and the request clock still needs independent validation. A qualified two-device run requires a verified GPU timing source, a dedicated NPU window, and attributed progress from both devices in the same bounded interval.
+The existing physical validator uses DRM counters and would refuse this Gufo workload at the GPU-only control. In a separate device-free container using the same image, 32 SDK timestamp calls fell within their surrounding monotonic reads, with a maximum bracket of 17.4 µs.
+
+## Calibrated GPU-only replay
+
+A follow-up campaign held one GPU-only HOS reservation across a HIP clock witness, two isolated Gufo inference requests and a second clock witness. Each calibration launched one warmup and 12 timed HIP kernels, synchronized each launch, and read back its expected result. The application and all three profiling invocations shared the host time namespace.
+
+| Measurement | Result |
+| --- | --- |
+| Before Gufo | CSV-to-host clock offset bounded to −8,966 through 3,036 ns |
+| After Gufo | CSV-to-host clock offset bounded to −8,825 through 3,127 ns |
+| Gufo trace | 46,087 positive-duration GPU dispatches for AMD `0000:c4:00.0`, `renderD128` |
+| Dispatches contained after expanding by clock uncertainty | 20,770 and 19,935 across the two successful 128-token requests |
+| Cleanup | Gufo flushed on SIGTERM, exited 143 and was removed. The managed NPU stayed inactive. |
+
+Use `gufo-profiler-clock.py capture` inside the pinned, device-isolated ROCprofiler container for each clock witness. Keep the two witness receipts under `before/` and `after/`, with `capture.json` and the private `trace/` output in each. Record the host time namespace at `host-time-namespace` and preserve the Gufo run directory with `trace-result.json` and its own private trace. Use `ROCPROF_AGENT_INDEX=relative` on all profiler invocations. The `replay` subcommand takes the expected trace directory component, namespace PID, PCI address, render minor and pre-launch realtime bound from the launcher. It verifies the requested GPU in the CSV and expands the dispatch intervals by the combined calibration bounds.
+
+Offline replay can also score previously recorded XDNA samples. The optional JSON input contains `request_spans_s` and `samples`. Each sample has monotonic `started` and `ended` times in seconds and a `contexts` list of `[pid, context_id, completions, errors]` entries. Replay checks evidence content. A live launcher must attest the managed process and container identities, sampling ownership, trace flush, and final cleanup. The existing managed physical validator still needs that integration and a dedicated dual-device test window.

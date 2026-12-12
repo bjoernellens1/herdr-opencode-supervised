@@ -2374,6 +2374,39 @@ def transcript_capture_binding(raw, ref, project, checkpoint, source_sha256=None
     return None
 
 
+def memory_export_binding(root, ref, payload, project, checkpoint, root_identity):
+    """Check that reviewed exports still cite their exact attached Codex capture."""
+    source = ref["source"]
+    source_fields = {
+        "memex": {"dream_sha256", "record_sha256"},
+        "claude-mem": {"snapshot_sha256", "observation_binding_sha256"},
+    }.get(source)
+    if source_fields is None:
+        return "verified"
+    anchor_fields = {"transcript_evidence", "transcript_sha256"}
+    fields = source_fields | anchor_fields
+    provenance = payload.get("provenance")
+    name = ref["path"].rsplit("/", 1)[-1]
+    generated = re.fullmatch(source + r"-[0-9a-f]{64}\.json", name)
+    if not generated and not (isinstance(provenance, dict) and anchor_fields.intersection(provenance)):
+        return "verified"
+    if (not isinstance(provenance, dict) or provenance.keys() != fields
+            or not handover_match(provenance["transcript_evidence"], IDENTITY)
+            or not all(handover_match(provenance[field], HANDOVER_DIGEST) for field in fields - {"transcript_evidence"})):
+        return "conflicting"
+
+    capture = next((entry for entry in checkpoint["evidence"]
+                    if entry["id"] == provenance["transcript_evidence"]), None)
+    if capture is None:
+        return "stale"
+    if ((capture["kind"], capture["source"], capture["task"]) != ("transcript", "codex", ref["task"])
+            or capture["id"] != f"codex-{capture['sha256'][:24]}"
+            or capture["path"] != f"codex-{capture['sha256']}.jsonl"):
+        return "conflicting"
+    return artifact_check(root, capture, project, checkpoint, source_sha256=provenance["transcript_sha256"],
+                          root_identity=root_identity)["status"]
+
+
 def artifact_check(root, ref, project, checkpoint, *, source_sha256=None, root_identity=None):
     state, raw = artifact_bytes(root, ref["path"], root_identity)
     if raw is None:
@@ -2400,6 +2433,7 @@ def artifact_check(root, ref, project, checkpoint, *, source_sha256=None, root_i
                 return {"status": "conflicting"}
             if revision != checkpoint["revision"]:
                 return {"status": "stale"}
+            return {"status": memory_export_binding(root, ref, payload, project, checkpoint, root_identity)}
     except (ValueError, RecursionError):
         return {"status": "conflicting"}
     return {"status": "verified"}

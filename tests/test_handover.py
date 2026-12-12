@@ -142,7 +142,8 @@ class DurableHandover(SupBase):
         self.save(checkpoint, checkout=self.root)
         self.call("report", "--id", "r1", "--worker", "reviewer", "--text", "private worker evidence")
         envelope = dict(project=self.project, repository=checkpoint["repository"], revision=revision,
-                        source="memex", task="test-hos", native_export="DO-NOT-DISCLOSE")
+                        source="memex", task="test-hos", native_export="DO-NOT-DISCLOSE",
+                        provenance={"record_sha256": "a" * 64})
         original = self.store("memex.json", json.dumps(envelope))
         before = self.context()
 

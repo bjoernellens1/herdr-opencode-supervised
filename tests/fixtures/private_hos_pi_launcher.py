@@ -627,7 +627,8 @@ def check_stale_owner(hos, host, checkout):
         hos.shared_unregister(name, token=token)
 
 
-def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight_worker_death=False):
+def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight_worker_death=False,
+                 same_owner_worker_death=False):
     project, cloud, local = "native-pi-fixture", "codex:pi-fixture", "local-supervisor"
     host.effort = "medium"
     host.capture_authority = lambda: hos.shared_registry()[0]["pi"]["authority"]
@@ -741,6 +742,13 @@ def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight
     original = transcript.read_bytes()
     require(first_report["generation"] == 1 and sid in first_report["body"]
             and receipt["reference"] == first["reference"], "First durable report did not bind the exact native session")
+
+    if same_owner_worker_death:
+        from private_hos_pi_inflight_handback import same_owner_trial
+
+        return same_owner_trial(hos=hos, host=host, checkout=checkout, controller=controller, authorize=authorize,
+                                arguments=arguments, finished=finished, owner_env=cloud_env, seed=seed,
+                                report=first_report, custody=receipt, transcript=transcript, original=original)
 
     exhaustion = controller("signal", "--source", "codex", "--kind", "quota_exhausted")
     lane = json.dumps({"npu": {"state": "ready", "profile": "light", "qualified": True}})
@@ -964,7 +972,8 @@ def check_pi_handover(repo, record, transcript, scratch):
 
 
 def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False, cancel_recovery=False,
-          handover_capture=False, native_scoped=False, inflight_handback=False, inflight_worker_death=False):
+          handover_capture=False, native_scoped=False, inflight_handback=False, inflight_worker_death=False,
+          same_owner_worker_death=False):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
@@ -1040,7 +1049,8 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
             if scoped:
                 try:
                     return scoped_trial(hos, host, repo, checkout, inflight_handback=inflight_handback,
-                                        inflight_worker_death=inflight_worker_death)
+                                        inflight_worker_death=inflight_worker_death,
+                                        same_owner_worker_death=same_owner_worker_death)
                 finally:
                     run(HC, "server", "stop", "--json")
             try:
@@ -1188,6 +1198,7 @@ def main():
     parser.add_argument("--handover-capture", action="store_true", help="verify the completed Pi session as handover evidence")
     parser.add_argument("--inflight-handback", action="store_true", help="diagnose scoped Pi custody across active handback")
     parser.add_argument("--inflight-worker-death", action="store_true", help="kill the retired private worker after its native append")
+    parser.add_argument("--same-owner-worker-death", action="store_true", help="recover an interrupted native Pi turn without handback")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_recovery and not (args.shared or args.live_shared):
@@ -1200,13 +1211,16 @@ def main():
         parser.error("--inflight-handback requires --scoped")
     if args.inflight_worker_death and not args.inflight_handback:
         parser.error("--inflight-worker-death requires --inflight-handback")
+    if args.same_owner_worker_death and (not args.scoped or args.inflight_handback):
+        parser.error("--same-owner-worker-death requires --scoped and excludes --inflight-handback")
     if args.outside_netns:
         print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared or args.native_scoped,
                                args.operator_default, args.scoped, physical=args.live_shared,
                                parent_recovery=args.parent_recovery, cancel_recovery=args.cancel_recovery,
                                handover_capture=args.handover_capture, native_scoped=args.native_scoped,
                                inflight_handback=args.inflight_handback,
-                               inflight_worker_death=args.inflight_worker_death), indent=2))
+                               inflight_worker_death=args.inflight_worker_death,
+                               same_owner_worker_death=args.same_owner_worker_death), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -1226,7 +1240,7 @@ def main():
     if args.scoped:
         files[REAL_SUPERVISOR] = files[SUPERVISOR]
         files[SUPERVISOR] = self
-    if args.inflight_handback:
+    if args.inflight_handback or args.same_owner_worker_death:
         path = self.with_name("private_hos_pi_inflight_handback.py")
         files[f"/fixture/{path.name}"] = path
     if args.native_scoped:
@@ -1255,6 +1269,8 @@ def main():
         command.append("--inflight-handback")
     if args.inflight_worker_death:
         command.append("--inflight-worker-death")
+    if args.same_owner_worker_death:
+        command.append("--same-owner-worker-death")
     if args.native_scoped:
         command.append("--native-scoped")
     if args.operator_default:

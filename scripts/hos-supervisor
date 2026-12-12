@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS activations(
     local_holder TEXT NOT NULL, generation INTEGER NOT NULL,
     backend TEXT NOT NULL, profile TEXT NOT NULL, state TEXT NOT NULL, terminal TEXT, reason TEXT,
     created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(project, signal_id));
+CREATE TABLE IF NOT EXISTS verified_activation_feeds(
+    attempt_id TEXT PRIMARY KEY, observation_id INTEGER NOT NULL, account_scope TEXT);
 CREATE TABLE IF NOT EXISTS local_bootstraps(
     id TEXT PRIMARY KEY, project TEXT NOT NULL, request_id TEXT NOT NULL,
     previous_holder TEXT, previous_generation INTEGER NOT NULL,
@@ -113,6 +115,10 @@ SIGNAL_KINDS = ("quota_exhausted", "quota_recovered", "api_error")
 QUOTA_KINDS = ("quota_exhausted", "quota_recovered")
 DEFAULT_QUOTA_MAX_AGE = 21600.0
 UNMANAGED_QUOTA_PIN = ("", 0)
+CODEX_QUOTA_REACHED_TYPES = (
+    "rate_limit_reached", "workspace_owner_credits_depleted", "workspace_member_credits_depleted",
+    "workspace_owner_usage_limit_reached", "workspace_member_usage_limit_reached",
+)
 ACTIVATION_PROFILES = {"gpu": {"q8"}, "npu": {"light", "balanced", "fast", "quality"}}
 ACTIVATION_PENDING = ("reserved", "needs_reconciliation")
 SUPERVISION_POLICIES = {
@@ -552,18 +558,22 @@ def recovery_exhaustion(db, project, source, now, *, require_authority=False):
         return None
     scope = current["scope"] if require_authority else None
     activation = db.execute(
-        "SELECT a.signal_id, a.created FROM activations a "
+        "SELECT a.signal_id, a.created, f.attempt_id AS verified FROM activations a "
         "JOIN owner o ON o.project=a.project AND o.holder=a.local_holder "
         "AND o.generation=a.generation AND o.state='active' "
         "JOIN quota_owner_pins p ON p.signal_id=a.signal_id "
         "AND p.holder=a.cloud_holder AND p.generation=a.cloud_generation "
         "LEFT JOIN quota_account_evidence q ON q.signal_id=a.signal_id "
+        "LEFT JOIN verified_activation_feeds f ON f.attempt_id=a.id "
         "WHERE a.project=? AND a.source=? AND a.cloud_holder=? AND a.cloud_generation=? "
         "AND a.state='active' AND a.created>=? AND (? IS NULL OR q.scope=?)",
         (project, source, *pin, current["ts"], scope, scope),
     ).fetchone()
-    if activation and quota_episode(db, project, source, activation["created"], pin) == activation["signal_id"]:
-        return current
+    if activation:
+        signal_id = quota_episode(db, project, source, activation["created"], pin,
+                                  verified_feed=activation["verified"] is not None)
+        if signal_id == activation["signal_id"]:
+            return current
     return None
 
 
@@ -802,14 +812,15 @@ def choose_activation_lane(lanes):
     return None, "compatible_lanes_unavailable" if compatible else "no_compatible_lane"
 
 
-def quota_episode(db, project, source, now, owner_pin):
+def quota_episode(db, project, source, now, owner_pin, *, verified_feed=False):
     """Return one stable ID for consecutive reports of the same exhaustion."""
     episode = None
     episode_pin = None
     episode_scope = None
     latest = now
     for row in db.execute(
-        "SELECT s.id, s.kind, s.ts, p.holder, p.generation, a.id AS attempted, q.scope FROM signals s "
+        "SELECT s.id, s.kind, s.ts, s.detail, p.holder, p.generation, p.natural_key, a.id AS attempted, q.scope "
+        "FROM signals s "
         "LEFT JOIN quota_owner_pins p ON p.signal_id=s.id "
         "LEFT JOIN quota_account_evidence q ON q.signal_id=s.id "
         "LEFT JOIN activations a ON a.project=s.project AND a.signal_id=s.id "
@@ -822,6 +833,8 @@ def quota_episode(db, project, source, now, owner_pin):
         if row["kind"] == "quota_recovered" or latest - row["ts"] >= DEFAULT_QUOTA_MAX_AGE:
             break
         if episode is None and pin not in ((None, None), owner_pin):
+            break
+        if verified_feed and not is_verified_feed_row(row, source, pin):
             break
         if episode is not None and row["scope"] != episode_scope:
             break
@@ -839,6 +852,65 @@ def quota_episode(db, project, source, now, owner_pin):
         episode_scope = row["scope"]
         latest = row["ts"]
     return episode
+
+
+def activation_feed_row(db, project, source, now, signal_id=None):
+    return db.execute(
+        "SELECT s.id, s.kind, s.ts, s.detail, p.holder, p.generation, p.natural_key, q.scope FROM signals s "
+        "LEFT JOIN quota_owner_pins p ON p.signal_id=s.id "
+        "LEFT JOIN quota_account_evidence q ON q.signal_id=s.id "
+        "WHERE s.project=? AND s.source=? AND s.kind IN (?,?) AND s.ts<=? AND (? IS NULL OR s.id=?) "
+        "ORDER BY s.ts DESC, s.id DESC LIMIT 1",
+        (project, source, *QUOTA_KINDS, now, signal_id, signal_id),
+    ).fetchone()
+
+
+def is_verified_feed_row(row, source, pin):
+    if row is None or row["kind"] != "quota_exhausted" or not pin[0] or (row["holder"], row["generation"]) != pin:
+        return False
+    try:
+        detail = json.loads(row["detail"])
+    except (TypeError, ValueError, RecursionError):
+        return False
+    if not isinstance(detail, dict):
+        return False
+    if source == "claude":
+        session = detail.get("session_id")
+        error = detail.get("error")
+        return (detail.keys() == {"error", "session_id"} and isinstance(session, str) and IDENTITY.fullmatch(session)
+                and error in ("rate_limit", "billing_error") and row["natural_key"] == f"{session}|{error}")
+
+    scope = row["scope"]
+    if not isinstance(scope, str) or not HANDOVER_DIGEST.fullmatch(scope):
+        return False
+    if detail.keys() != {"windows", "exhausted", "reached"}:
+        return False
+    windows, exhausted, reached = detail["windows"], detail["exhausted"], detail["reached"]
+    if (not isinstance(windows, dict) or not windows or not windows.keys() <= {"primary", "secondary"}
+            or not isinstance(exhausted, list) or not all(isinstance(key, str) and key in windows for key in exhausted)
+            or exhausted != sorted(set(exhausted))
+            or not all(isinstance(window, dict) and window.keys() == {"resetsAt", "windowDurationMins"}
+                       and all(type(value) is int and 0 < value < 2**53 for value in window.values())
+                       for window in windows.values())
+            or (reached is not None and reached not in CODEX_QUOTA_REACHED_TYPES)
+            or (not exhausted and reached is None)):
+        return False
+    key = dict(detail, account_scope=scope)
+    signature = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
+    reset = min((windows[key]["resetsAt"] for key in exhausted), default="reached")
+    return row["natural_key"] == f"{reset}|{signature}"
+
+
+def verified_activation_feed(db, project, source, now, pin, signal_id):
+    newest = activation_feed_row(db, project, source, now)
+    if newest is None or newest["kind"] != "quota_exhausted" or now - newest["ts"] >= DEFAULT_QUOTA_MAX_AGE:
+        return None, "no_current_exhaustion"
+    if signal_id is None or not is_verified_feed_row(newest, source, pin):
+        return None, "unverified_quota_feed"
+    anchor = newest if newest["id"] == signal_id else activation_feed_row(db, project, source, now, signal_id)
+    if not is_verified_feed_row(anchor, source, pin) or anchor["scope"] != newest["scope"]:
+        return None, "unverified_quota_feed"
+    return newest, None
 
 
 def activation_attempt(row):
@@ -888,8 +960,14 @@ def activation_decision(db, args, lane, unavailable_reason, now, expected_signal
         return {"status": "idle", "reason": "activation_pending"}
     if (owner["state"], owner["holder"], owner["generation"]) != ("active", args.cloud_holder, args.generation):
         return {"status": "idle", "reason": "owner_changed"}
-    signal_id = quota_episode(db, args.project, args.source, now, (args.cloud_holder, args.generation))
-    if signal_id is None:
+    pin = (args.cloud_holder, args.generation)
+    signal_id = quota_episode(db, args.project, args.source, now, pin, verified_feed=args.verified_feed)
+    feed = None
+    if args.verified_feed:
+        feed, reason = verified_activation_feed(db, args.project, args.source, now, pin, signal_id)
+        if reason is not None:
+            return {"status": "idle", "reason": reason}
+    elif signal_id is None:
         return {"status": "idle", "reason": "no_current_exhaustion"}
     if expected_signal_id is not None and signal_id != expected_signal_id:
         return {"status": "idle", "reason": "quota_signal_changed"}
@@ -901,7 +979,10 @@ def activation_decision(db, args, lane, unavailable_reason, now, expected_signal
         return {"status": "queued", "reason": "action_reconciliation_required", "signal_id": signal_id}
     if lane is None:
         return {"status": "queued", "reason": unavailable_reason, "signal_id": signal_id}
-    return {"status": "ready", "signal_id": signal_id, **lane}
+    ready = {"status": "ready", "signal_id": signal_id, **lane}
+    if feed is not None:
+        ready["observed_signal_id"] = feed["id"]
+    return ready
 
 
 def cmd_activation_plan(args):
@@ -924,7 +1005,11 @@ def cmd_activation_reserve(args):
         prior = db.execute("SELECT * FROM activations WHERE project=? AND signal_id=?",
                            (args.project, args.signal_id)).fetchone()
         if prior is not None:
-            decision = {"status": "already_attempted", "attempt": activation_attempt(prior)}
+            if args.verified_feed and db.execute("SELECT 1 FROM verified_activation_feeds WHERE attempt_id=?",
+                                                 (prior["id"],)).fetchone() is None:
+                decision = {"status": "idle", "reason": "unverified_quota_feed"}
+            else:
+                decision = {"status": "already_attempted", "attempt": activation_attempt(prior)}
         else:
             now = time.time()
             decision = activation_decision(db, args, lane, reason, now, args.signal_id)
@@ -938,10 +1023,16 @@ def cmd_activation_reserve(args):
                     (attempt_id, args.project, args.signal_id, args.source, args.cloud_holder, args.generation,
                      args.local_holder, generation, lane["backend"], lane["profile"], now, now),
                 )
+                if args.verified_feed:
+                    observation = activation_feed_row(db, args.project, args.source, now, decision["observed_signal_id"])
+                    db.execute("INSERT INTO verified_activation_feeds VALUES (?,?,?)",
+                               (attempt_id, observation["id"], observation["scope"]))
                 db.execute("UPDATE owner SET generation=?, state='activation_pending', pending_holder=?, updated=? "
                            "WHERE project=?", (generation, args.local_holder, now, args.project))
-                journal(db, args.project, "activation_reserved",
-                        {"id": attempt_id, "signal_id": args.signal_id, "generation": generation, **lane})
+                reservation = {"id": attempt_id, "signal_id": args.signal_id, "generation": generation, **lane}
+                if args.verified_feed:
+                    reservation["observed_signal_id"] = decision["observed_signal_id"]
+                journal(db, args.project, "activation_reserved", reservation)
                 attempt = db.execute("SELECT * FROM activations WHERE id=?", (attempt_id,)).fetchone()
                 decision = {"status": "reserved", "attempt": activation_attempt(attempt)}
     print(json.dumps(decision))
@@ -1052,10 +1143,16 @@ def activate_outcome(db, attempt, table, outcome, terminal, now):
     if outcome == "unknown":
         reason = "launch_outcome_unknown"
     elif outcome == "ready" and not bootstrap:
-        signal_id = quota_episode(db, project, attempt["source"], now,
-                                  (attempt["cloud_holder"], attempt["cloud_generation"]))
+        pin = (attempt["cloud_holder"], attempt["cloud_generation"])
+        binding = db.execute("SELECT observation_id, account_scope FROM verified_activation_feeds WHERE attempt_id=?",
+                             (attempt["id"],)).fetchone()
+        signal_id = quota_episode(db, project, attempt["source"], now, pin, verified_feed=binding is not None)
         if signal_id != attempt["signal_id"]:
             reason = "quota_signal_changed"
+        elif binding is not None:
+            observed, _ = verified_activation_feed(db, project, attempt["source"], now, pin, signal_id)
+            if observed is None or (observed["id"], observed["scope"]) != tuple(binding):
+                reason = "quota_signal_changed"
 
     if reason is not None:
         state = "needs_reconciliation"
@@ -2274,6 +2371,8 @@ def main(argv=None):
         ("activation-reserve", "reserve one staged activation for a current exhaustion"),
     ):
         s = sub.add_parser(command, help=purpose)
+        s.add_argument("--verified-feed", action="store_true",
+                       help="require verified quota evidence from the exact pinned cloud owner")
         s.add_argument("--source", choices=("claude", "codex"), required=True)
         s.add_argument("--cloud-holder", required=True)
         s.add_argument("--local-holder", required=True)

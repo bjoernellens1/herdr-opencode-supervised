@@ -29,6 +29,9 @@ HOLDER = "codex:operator"
 PROMPT = "Private managed Chat production route probe."
 LIVE_PROMPT = ("Draft a generic Python CLI setup checklist in Markdown. Start with the checklist itself. "
                "Include ten entries, with a command and two sentences for each. This is a chat draft for review.")
+LIVE_NPU_PROMPT = ("Draft a Markdown setup checklist for a generic Python CLI. Start immediately at item 1. "
+                   "Write forty numbered entries, each with a command and two sentences explaining the command. "
+                   "This is a chat draft for review and needs no tools.")
 REPLY = "Private native gateway partial reply."
 MODELS = {"gpu": "hos-qwen4", "npu": "qwen3.5:4b"}
 PORTS = {"gpu": 18090, "npu": 18091}
@@ -162,7 +165,7 @@ class LiveUpstream(BaseHTTPRequestHandler):
         if primary:
             return self.forward(body, primary=True)
         # OpenCode wraps the same prompt for a background title. Keep this
-        # ancillary reply local so only the exact benchmark turn uses Gufo.
+        # ancillary reply local so only the exact benchmark turn uses the model.
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -240,14 +243,13 @@ def until(observe, description, timeout=24):
 
 def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None):
     live = unix_upstream is not None
-    require(not live or backend == "gpu", "the live upstream fixture requires the GPU route")
     with ExitStack() as stack:
         root = ROOT / "operator"
         root.mkdir(mode=0o700)
         upstream = LiveUpstream if live else ScriptedUpstream
         gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), upstream))
         gateway.model = MODELS[backend]
-        gateway.prompt = LIVE_PROMPT if live else PROMPT
+        gateway.prompt = {"gpu": LIVE_PROMPT, "npu": LIVE_NPU_PROMPT}[backend] if live else PROMPT
         gateway.unix_upstream = unix_upstream
         gateway.request_lock = threading.Lock()
         gateway.primary_started_ns = gateway.primary_disconnected_ns = None
@@ -374,16 +376,18 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None):
         if live:
             require(gateway.primary_started_ns is not None and gateway.primary_disconnected_ns is not None
                     and gateway.primary_started_ns < gateway.primary_disconnected_ns,
-                    "the approved Stop did not interrupt a real partial Gufo response")
+                    "the approved Stop did not interrupt a real partial model response")
             evidence = {"primary_started_ns": gateway.primary_started_ns,
                         "primary_disconnected_ns": gateway.primary_disconnected_ns,
                         "title_requests": sum(kind == "title" for kind, _ in gateway.requests)}
+        upstream_name = {"gpu": "Gufo", "npu": "FastFlowLM"}[backend]
         return {"actual_hos_agent_entrypoint": True, "approval_before_gateway_dispatch": True,
                 "actual_hos_gateway_drained": True, "managed_panel_used": drive is not None,
                 "matched_native_terminal_and_execution": True, "native_stop_disconnected_gateway": True,
                 "private_runtime_removed_after_terminal_exit": True, "primary_requests": len(primary),
                 "native_session": primary[0],
-                "runtime": "private gateway with managed Gufo upstream" if live else f"private scripted {backend} route",
+                "runtime": (f"private gateway with managed {upstream_name} upstream" if live
+                            else f"private scripted {backend} route"),
                 **evidence}
 
 

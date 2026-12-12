@@ -209,4 +209,29 @@ Gufo 0.41.0. Gufo recorded 162 and 211 generated tokens before disconnect
 and cancellation. Minimum host available memory was 74.24 and 75.36 GiB
 against the 16 GiB floor. The host service states and external NPU holders
 matched before and after each benchmark. This covers the private Q4 GPU route.
-Live user deployment and physical NPU Stop remain separate checks.
+Live user panel deployment remains open.
+
+
+### Managed FastFlowLM hardware test
+
+Run the same private panel against the installed physical NPU under an
+exclusive HOS experiment reservation. The fixture pins the light profile,
+`qwen3.5:4b`, and forwards only the approved primary draft request to
+FastFlowLM. The auxiliary OpenCode title is generated locally by the fixture.
+
+```bash
+hos experiment --exclusive -- python3 -B tests/fixtures/private_hos_managed_chat_panel.py \
+  --live-npu --herdr-app /absolute/path/to/herdr-app --hc /absolute/path/to/hc \
+  --opencode "$opencode_binary" --mod "$upstream_mod" \
+  --display-tools /absolute/path/to/display/usr --output-dir /new/absolute/receipt
+```
+
+On 2026-12-12, the approved native Stop closed the selected stream in the
+same Herdr terminal, OpenCode session and execution. Stream disconnect
+followed Stop delivery by 0.378 seconds. The owned FastFlowLM invocation
+recorded 129 attributed XDNA command completions during the partial stream.
+Its counters stayed stable from one to five seconds after disconnect. The
+minimum available host memory was 93.93 GiB against a 16 GiB floor. The
+owned backend unloaded, its selector was restored, and the experiment
+released its leases. The hardware receipt and time-stamped activity samples
+are saved in the selected output directory.

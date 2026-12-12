@@ -237,9 +237,11 @@ Send. Stop drained the exact stream.
 The private panel exercised the same sequence twice on real Q4/MTP Gufo
 0.41.0 at 128K with one slot.
 Both runs retained the same terminal, OpenCode session and Gufo instance
-through cancellation and left the slot and queue empty. Live user panel
-deployment and physical NPU Stop remain open.
-[Hardware evidence](bench/AGENT_CHAT_U1.md#managed-gufo-hardware-test)
+through cancellation and left the slot and queue empty. The private panel
+also passed on the physical FastFlowLM NPU using Qwen3.5 4B. Approved Stop
+closed the exact stream, the owned XDNA counters became quiet and the
+backend released its leases. Live user panel deployment remains open.
+[Gufo evidence](bench/AGENT_CHAT_U1.md#managed-gufo-hardware-test) · [FastFlowLM evidence](bench/AGENT_CHAT_U1.md#managed-fastflowlm-hardware-test)
 
 ## Paired performance evaluation
 

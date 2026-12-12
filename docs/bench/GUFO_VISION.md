@@ -378,6 +378,12 @@ and both leases released.
 The workstation activated `59c648f` with a sealed rollback snapshot,
 passed the offline suite, and retained its primary Q4/MTP text profile.
 The installed preview verified both Q8 projector selection and the
-explicit text setting. The three-screenshot result covers native Gufo.
-The earlier OpenCode runs cover file forwarding and multi-turn
-mixed-context recall for the qualified profile.
+explicit text setting.
+
+A separate reserved run used OpenCode 2.5.1 with the vision flag omitted.
+The private relay verified the exact three fresh 1080p PNG attachments
+and forwarded one request to Gufo. OpenCode displayed the same visible
+reply as the native stream, scoring 6/6. Gufo used 6,656 prompt and 342
+completion tokens. Native first output was at 6.96 s and the OpenCode
+client completed in 11.45 s. Minimum available RAM was 58.58 GiB.
+The owned invocation and reservations released.

@@ -84,6 +84,22 @@ class ResumeLauncherTests(unittest.TestCase):
                 self.assertEqual(result.exception.code, 2)
                 self.assertIn("must be supplied together", stderr.getvalue())
 
+    def test_native_npu_requires_complete_and_exclusive_operator_flags(self):
+        main = LAUNCH["main"]
+        common = ("--project", "fixture", "--holder", "claude:private", "--generation", "3",
+                  "--attempt", "a" * 32, "--expect-sequence", "4", "--approve", "--artifact-root", str(self.state))
+        pi = ("--pi-action", "other", "--pi-worktree", str(self.state), "--pi-package", str(self.state))
+        npu = (("--npu-action", "chosen"), ("--npu-worktree", str(self.state)), ("--npu-opencode", "/opencode"))
+        for omitted in range(len(npu) + 1):
+            flags = tuple(value for i, pair in enumerate(npu) if i != omitted for value in pair)
+            mixed = omitted == len(npu)
+            with self.subTest(omitted=omitted), redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as result:
+                    main([*common, *flags, *(pi if mixed else ())])
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn("each resume can enable one worker route" if mixed else "must be supplied together",
+                              stderr.getvalue())
+
     def test_pi_checkout_pin_is_the_exact_current_registered_linked_checkout(self):
         def git(root, *args):
             return subprocess.check_output(
@@ -165,11 +181,17 @@ class ResumeLauncherTests(unittest.TestCase):
                 self.assertEqual(selected_env, dict(env, **scope, HOS_CODEX_RESUME_MANIFEST=str(manifest)))
                 self.assertEqual((expected, hook), ("expected", "sealed"))
 
-    def test_codex_pi_pins_are_mcp_only_and_resolved_tools_and_env_must_match(self):
+    def test_codex_worker_pins_are_mcp_only_and_resolved_tools_and_env_must_match(self):
+        for route in ("PI", "NPU"):
+            with self.subTest(route=route):
+                self.check_codex_worker_pins(route)
+
+    def check_codex_worker_pins(self, route):
         build, scope = LAUNCH["codex_command"], LAUNCH["codex_scope"]
         expected_names = ["hos_handover", "hos_inbox", "hos_ack", "hos_spawn"]
-        digest_key = "HOS_MCP_CLOUD_RESUME_PI_SHA256"
-        pins = {"HOS_MCP_CLOUD_RESUME_PI": "1", digest_key: "b" * 64}
+        enable_key = f"HOS_MCP_CLOUD_RESUME_{route}"
+        digest_key = f"{enable_key}_SHA256"
+        pins = {enable_key: "1", digest_key: "b" * 64}
         manifest = self.state / "manifest.json"
         mcp_env = {"HOS_MCP_CLOUD_RESUME_NONCE": "a" * 32, **pins}
         observed = {}
@@ -197,7 +219,7 @@ class ResumeLauncherTests(unittest.TestCase):
                 return scope(Path("/codex"), self.state, self.env, config)
 
         config = inspect(live, observed)
-        self.assertIn('mcp_servers.hos.env.HOS_MCP_CLOUD_RESUME_PI="1"', config)
+        self.assertIn(f'mcp_servers.hos.env.{enable_key}="1"', config)
         self.assertIn(f"mcp_servers.hos.env.{digest_key}={json.dumps(pins[digest_key])}", config)
         for invalid in (dict(live, enabled_tools=expected_names[:-1]),
                         dict(live, transport=dict(transport, env={})),

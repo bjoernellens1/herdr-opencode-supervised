@@ -203,3 +203,77 @@ class CloudResumeTools(unittest.TestCase):
             self.assertEqual(outcome, ["absent"])
             tree.assert_called_with(Path(self.checkout), self.revision, configured=delegation["worktree"])
             hc.assert_not_called()
+
+    def npu_scope(self):
+        worktree, executable = self.root / "worker", self.root / "opencode"
+        worktree.mkdir()
+        executable.write_bytes(b"\x7fELF synthetic test header")
+        executable.chmod(0o700)
+        info = worktree.stat()
+        delegation = {"nonce": self.nonce, "action_id": "npu-assignment", "worktree": str(worktree),
+                      "opencode": str(executable), "expected_head": self.revision,
+                      "worktree_identity": [info.st_dev, info.st_ino], "opencode_identity":
+                      self.mcp.resume_npu_executable_identity(executable, Path(self.checkout), worktree)}
+        sidecar = self.root / "npu-delegation.json"
+        self.write(sidecar, delegation)
+        env = {"HOS_MCP_CLOUD_RESUME_NPU": "1",
+               "HOS_MCP_CLOUD_RESUME_NPU_SHA256": hashlib.sha256(sidecar.read_bytes()).hexdigest()}
+        args = {"action_id": delegation["action_id"], "role": "explorer", "name": "resumed-npu",
+                "task": "Review the private fixture.", "expected_head": self.revision, "native_report": True}
+        return env, delegation, args
+
+    def test_resumed_npu_offer_and_refusals_never_fall_back_to_other_launch_modes(self):
+        env, _, args = self.npu_scope()
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(self.handover))
+        with patch.dict(os.environ, env), patch.object(self.mcp, "supervisor", return_value=result) as supervisor, \
+                patch.object(self.mcp, "hc") as hc:
+            tools = {item["name"]: item for item in self.mcp.handle({"id": 1, "method": "tools/list"})["tools"]}
+            self.assertEqual(set(tools), {"hos_handover", "hos_inbox", "hos_ack", "hos_spawn"})
+            schema = tools["hos_spawn"]["inputSchema"]
+            self.assertEqual(set(schema["properties"]), set(schema["required"]))
+            self.assertEqual(set(schema["required"]), set(args))
+            self.assertTrue(self.call("hos_spawn", args)["isError"])
+            supervisor.assert_not_called()
+            self.write(self.receipt_path, self.receipt)
+            for overrides in ({"action_id": "other"}, {"role": "reviewer"}, {"harness": "pi"},
+                              {"native_report": False}, {"expected_head": "c" * 40}):
+                with self.subTest(overrides=overrides):
+                    reply = self.call("hos_spawn", {**args, **overrides})
+                    self.assertTrue(reply["isError"], reply)
+                    self.assertIn("does not match the approved launch", reply["content"][0]["text"])
+            with patch.dict(os.environ, {"HOS_MCP_CLOUD_RESUME_PI": "1", "HOS_MCP_CLOUD_RESUME_PI_SHA256": "0" * 64}):
+                self.assertNotIn("hos_spawn", self.mcp.active_tools())
+            hc.assert_not_called()
+            self.assertTrue(all(call.args[2] == "handover-context" for call in supervisor.call_args_list))
+
+    def test_resumed_npu_binary_replace_after_reserve_resolves_absent(self):
+        env, delegation, args = self.npu_scope()
+        self.write(self.receipt_path, self.receipt)
+        outcome = []
+
+        def action(project, command, action_id, *parameters):
+            self.assertEqual((project, action_id), ("fixture", args["action_id"]))
+            if command == "action-resolve":
+                outcome.append(parameters[-1])
+                return {"state": "absent"}
+            self.assertEqual(command, "action-reserve")
+            self.assertEqual(parameters[parameters.index("--expect-sequence") + 1], "4")
+            replacement = self.root / "replacement"
+            replacement.write_bytes(b"\x7fELF different fixture")
+            replacement.chmod(0o700)
+            os.replace(replacement, delegation["opencode"])
+            return {"granted": True, "action": {
+                "id": action_id, "project": project, "holder": self.receipt["holder"], "generation": 3,
+                "kind": "spawn", "state": "reserved", "target": parameters[parameters.index("--target") + 1],
+                "payload_sha256": parameters[-1], "checkpoint_sequence": 4,
+            }}
+
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(self.handover))
+        with patch.dict(os.environ, env), patch.object(self.mcp, "supervisor", return_value=result), \
+                patch.object(self.mcp, "scoped_worktree", return_value=(delegation["worktree"], "/git/common")), \
+                patch.object(self.mcp, "native_core", return_value="b" * 32), \
+                patch.object(self.mcp, "project_action", side_effect=action), patch.object(self.mcp, "hc") as hc:
+            reply = self.call("hos_spawn", args)
+            self.assertTrue(reply["isError"], reply)
+            self.assertEqual(outcome, ["absent"])
+            hc.assert_not_called()

@@ -36,6 +36,8 @@ RESUME_MANIFEST_ENV = "HOS_MCP_CLOUD_RESUME_MANIFEST"
 RESUME_NONCE_ENV = "HOS_MCP_CLOUD_RESUME_NONCE"
 RESUME_PI_ENV = "HOS_MCP_CLOUD_RESUME_PI"
 RESUME_PI_DIGEST_ENV = "HOS_MCP_CLOUD_RESUME_PI_SHA256"
+RESUME_NPU_ENV = "HOS_MCP_CLOUD_RESUME_NPU"
+RESUME_NPU_DIGEST_ENV = "HOS_MCP_CLOUD_RESUME_NPU_SHA256"
 RESUME_TOOLS = ("hos_handover", "hos_inbox", "hos_ack")
 RESUME_READS = {"hos_handover", "hos_inbox"}
 READ_ONLY_ANNOTATIONS = {"readOnlyHint": True, "idempotentHint": True, "destructiveHint": False, "openWorldHint": False}
@@ -304,7 +306,7 @@ def t_scoped_spawn(a, *, resumed=None):
         holder = os.environ.get("HOS_SUPERVISOR_ID", "")
         generation = GEN
     else:
-        receipt, delegation = resumed
+        receipt, mode, delegation = resumed
         project, holder, generation = (receipt[key] for key in ("project", "holder", "generation"))
     if not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder) or generation is None:
         raise RuntimeError("FENCED: managed spawn requires an explicit project and holder generation")
@@ -327,11 +329,14 @@ def t_scoped_spawn(a, *, resumed=None):
         checkpoint_pin = ()
     else:
         project_root, parent, activation = Path(receipt["worktree"]), None, None
-        if (a.get("harness") != "pi" or "native_report" in a or action_id != delegation["action_id"]
-                or expected != delegation["expected_head"]):
-            raise RuntimeError("FENCED: resumed Pi request does not match the approved launch")
-        checkout = resumed_pi_checkout(project_root, delegation)
-        pi = scoped_pi_inputs(a, None, package=delegation["package"])
+        if mode == "Pi":
+            matches_mode = a.get("harness") == "pi" and "native_report" not in a
+        else:
+            matches_mode = a.keys() == required | {"native_report"} and a["native_report"] is True and role == "explorer"
+        if not matches_mode or action_id != delegation["action_id"] or expected != delegation["expected_head"]:
+            raise RuntimeError(f"FENCED: resumed {mode} request does not match the approved launch")
+        checkout = resumed_worker_checkout(project_root, delegation, mode)
+        pi = scoped_pi_inputs(a, None, package=delegation["package"]) if mode == "Pi" else None
         checkpoint_pin = ("--expect-sequence", str(receipt["checkpoint_sequence"]))
     cwd, common_dir = checkout
     core = native_core()
@@ -344,7 +349,7 @@ def t_scoped_spawn(a, *, resumed=None):
     native_report = "native_report" in a
     local_report_parent = None
     if native_report:
-        candidate = Path(scoped_npu_opencode() or "")
+        candidate = Path(delegation["opencode"] if resumed else scoped_npu_opencode() or "")
         if (a["native_report"] is not True or role != "explorer" or pi is not None
                 or not candidate.is_absolute() or candidate.resolve(strict=True) != candidate
                 or not candidate.is_file() or candidate.is_relative_to(Path(cwd))
@@ -400,8 +405,8 @@ def t_scoped_spawn(a, *, resumed=None):
                                  and local_npu_parent_pin(activation, parent) != local_report_parent))
         else:
             verify_resume_handover(receipt)
-            scope_changed = (require_resume_attestation() != receipt or resume_pi_scope(receipt) != delegation
-                             or resumed_pi_checkout(project_root, delegation) != checkout)
+            scope_changed = (require_resume_attestation() != receipt or resume_delegation_scope(receipt, mode) != delegation
+                             or resumed_worker_checkout(project_root, delegation, mode) != checkout)
         if native_core() != core or scope_changed:
             raise RuntimeError("scope changed after reservation")
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
@@ -424,7 +429,7 @@ def t_scoped_spawn(a, *, resumed=None):
             raise RuntimeError("native spawn receipt does not match the approved worker")
         if (managed_share or pi is not None or native_report) and observed.get("argv") != argv:
             raise RuntimeError("native spawn command does not match the approved managed worker")
-        if local_report_parent is not None and observed.get("parent") != parent:
+        if native_report and (local_report_parent is not None or resumed is not None) and observed.get("parent") != parent:
             raise RuntimeError("native NPU worker does not have the approved supervisor parent")
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
         project_action(project, "action-resolve", action_id, *pin, "--outcome", "unknown")
@@ -701,9 +706,16 @@ def resume_mode():
     return RESUME_MANIFEST_ENV in os.environ or RESUME_NONCE_ENV in os.environ
 
 
-def resume_pi_enabled():
-    return (os.environ.get(RESUME_PI_ENV) == "1"
-            and re.fullmatch(r"[a-f0-9]{64}", os.environ.get(RESUME_PI_DIGEST_ENV, "")) is not None)
+RESUME_DELEGATION = {"Pi": (RESUME_PI_ENV, RESUME_PI_DIGEST_ENV), "NPU": (RESUME_NPU_ENV, RESUME_NPU_DIGEST_ENV)}
+
+
+def resume_delegation_mode():
+    selected = [mode for mode, keys in RESUME_DELEGATION.items() if any(key in os.environ for key in keys)]
+    if len(selected) == 1:
+        mode, = selected
+        enabled, digest = RESUME_DELEGATION[mode]
+        if os.environ.get(enabled) == "1" and re.fullmatch(r"[a-f0-9]{64}", os.environ.get(digest, "")):
+            return mode
 
 
 def resume_environment():
@@ -795,39 +807,62 @@ def require_resume_attestation():
     return receipt
 
 
-def resume_pi_scope(receipt):
+def resume_npu_executable_identity(executable, *checkouts):
+    if (not executable.is_absolute() or executable != executable.resolve(strict=True)
+            or any(executable.is_relative_to(path) for path in checkouts)):
+        raise ValueError("NPU delegation requires a canonical native OpenCode binary outside both Git checkouts")
+    descriptor = os.open(executable, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111 or stream.read(4) != b"\x7fELF":
+            raise ValueError("NPU delegation requires an executable native OpenCode binary")
+        identity = [getattr(info, field) for field in fields]
+        named = executable.stat(follow_symlinks=False)
+        if [getattr(named, field) for field in fields] != identity:
+            raise ValueError("The approved OpenCode binary changed while opening it")
+    return identity
+
+
+def resume_delegation_scope(receipt, mode):
     try:
-        if not resume_pi_enabled():
-            raise ValueError("Pi delegation is disabled")
+        if resume_delegation_mode() != mode:
+            raise ValueError("Worker delegation is disabled")
         path, scope = resume_environment()
+        _, digest = RESUME_DELEGATION[mode]
         with private_resume_directory(path) as directory:
-            delegation = private_resume_json(directory, "pi-delegation.json", sha256=os.environ[RESUME_PI_DIGEST_ENV])
-        if (delegation.keys() != {"nonce", "action_id", "worktree", "package", "expected_head", "worktree_identity"}
+            delegation = private_resume_json(directory, f"{mode.lower()}-delegation.json", sha256=os.environ[digest])
+        extras = {"package"} if mode == "Pi" else {"opencode", "opencode_identity"}
+        if (delegation.keys() != {"nonce", "action_id", "worktree", "expected_head", "worktree_identity"} | extras
                 or delegation["nonce"] != scope["nonce"] or delegation["nonce"] != receipt["nonce"]
                 or not IDENTITY.fullmatch(delegation["action_id"])
                 or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", delegation["expected_head"])
                 or not isinstance(delegation["worktree_identity"], list) or len(delegation["worktree_identity"]) != 2
                 or not all(type(value) is int and value >= 0 for value in delegation["worktree_identity"])):
-            raise ValueError("Invalid Pi delegation fields")
-        root = Path(receipt["worktree"])
-        worktree, package = (Path(delegation[key]) for key in ("worktree", "package"))
-        for value in (worktree, package):
-            if not value.is_absolute() or value != value.resolve(strict=True) or not value.is_dir():
-                raise ValueError("Pi delegation requires canonical directories")
-        if any(package.is_relative_to(checkout) or checkout.is_relative_to(package) for checkout in (root, worktree)):
-            raise ValueError("Pi package and worktrees must be separate")
+            raise ValueError("Invalid worker delegation fields")
+        root, worktree = Path(receipt["worktree"]), Path(delegation["worktree"])
+        if not worktree.is_absolute() or worktree != worktree.resolve(strict=True) or not worktree.is_dir():
+            raise ValueError("Worker delegation requires a canonical worktree")
+        if mode == "Pi":
+            package = Path(delegation["package"])
+            if not package.is_absolute() or package != package.resolve(strict=True) or not package.is_dir():
+                raise ValueError("Pi delegation requires a canonical package directory")
+            if any(package.is_relative_to(checkout) or checkout.is_relative_to(package) for checkout in (root, worktree)):
+                raise ValueError("Pi package and worktrees must be separate")
+        elif delegation["opencode_identity"] != resume_npu_executable_identity(Path(delegation["opencode"]), root, worktree):
+            raise ValueError("The approved OpenCode binary changed")
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
-        raise RuntimeError("FENCED: resumed Pi delegation lacks a valid private launch scope") from exc
+        raise RuntimeError(f"FENCED: resumed {mode} delegation lacks a valid private launch scope") from exc
     return delegation
 
 
-def resumed_pi_checkout(root, delegation):
+def resumed_worker_checkout(root, delegation, mode):
     checkout = scoped_worktree(root, delegation["expected_head"], configured=delegation["worktree"])
     worktree = Path(checkout[0])
     info = worktree.stat()
     if (checkout[0] != delegation["worktree"] or (worktree / ".git").is_symlink()
             or [info.st_dev, info.st_ino] != delegation["worktree_identity"]):
-        raise RuntimeError("FENCED: the resumed Pi worker checkout changed")
+        raise RuntimeError(f"FENCED: the resumed {mode} worker checkout changed")
     return checkout
 
 
@@ -859,9 +894,12 @@ def call_resume_tool(name, arguments):
             raise ValueError("Resumed handover requires verify=true")
         return verify_resume_handover(receipt)
     if name == "hos_spawn":
-        delegation = resume_pi_scope(receipt)
+        mode = resume_delegation_mode()
+        if mode is None:
+            raise RuntimeError("FENCED: resumed worker delegation is unavailable")
+        delegation = resume_delegation_scope(receipt, mode)
         verify_resume_handover(receipt)
-        return t_scoped_spawn(arguments, resumed=(receipt, delegation))
+        return t_scoped_spawn(arguments, resumed=(receipt, mode, delegation))
     elif name == "hos_inbox":
         if arguments.keys() - {"unacked"} or type(arguments.get("unacked", False)) is not bool:
             raise ValueError("Resumed inbox accepts only an unacked boolean")
@@ -948,10 +986,16 @@ def active_tools():
         tools = {name: SCOPED_TOOLS[name] for name in RESUME_TOOLS}
         tools["hos_handover"] = (f"Read the verified checkpoint approved for this resumed {scope['provider'].title()} launch.",
                                  {"verify": {"type": "boolean", "enum": [True]}}, ["verify"], t_handover)
-        if resume_pi_enabled():
+        mode = resume_delegation_mode()
+        if mode == "Pi":
             properties = {**SCOPED_SPAWN_FIELDS, **SCOPED_PI_FIELDS, "harness": {"type": "string", "enum": ["pi"]}}
             tools["hos_spawn"] = ("Start the one approved Pi worker for this resumed launch.",
                                   properties, [*SCOPED_SPAWN_FIELDS, "harness"], t_scoped_spawn)
+        elif mode == "NPU":
+            properties = {**SCOPED_SPAWN_FIELDS, "role": {"type": "string", "enum": ["explorer"]},
+                          "native_report": {"type": "boolean", "enum": [True]}}
+            tools["hos_spawn"] = ("Start the one approved native NPU explorer for this resumed launch.",
+                                  properties, list(properties), t_scoped_spawn)
         return tools
     if os.environ.get("HOS_MCP_HANDOVER_ONLY") == "1":
         project = os.environ.get("HOS_SUPERVISOR_PROJECT", "default")

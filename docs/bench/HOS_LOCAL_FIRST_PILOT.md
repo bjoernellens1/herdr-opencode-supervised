@@ -38,6 +38,50 @@ assignment, and verify the selected local profile can acquire its HOS lease.
 Establish those prerequisites before timing. This pilot uses managed launch paths
 with an operator supervising the four benchmark arms. [Cloud enrollment and handback](../FAILOVER.md) · [Local bootstrap](../SUPERVISION.md#proactive-local-bootstrap)
 
+### E1 native capture
+
+The E1 helpers preserve native answers and receipts for blind scoring. Both
+use a detached linked checkout at the manifest revision. The sparse checkout
+uses the patterns `/*`, `!/PLAN.md`, and `!/docs/bench/` to keep historical
+planning and benchmark material outside both arms. Leave the rubric and
+previous answers in a separate reviewer directory.
+
+The cloud helper prepares its own shallow copy of the frozen public source.
+For the local arm, use a linked checkout in a disposable copy so sparse
+checkout settings belong to that copy. The local helper expects the ordinary
+installed gateway to be cold and already set to the approved Q8/MTP 256K
+one-slot text profile. Profile selection and restoration are separate
+operator steps.
+
+```bash
+python3 -B tests/fixtures/private_hos_e1_cloud.py --check-only --codex "$pinned_codex"
+python3 -B docs/bench/hos-local-first-e1.py --check-only \
+  --worktree "$local_checkout" --assignment "$pilot/E1/assignment.txt"
+```
+
+In the separately approved measured window, run the cloud arm first. Give it
+the explicit read-only identity file for the approved account. The local arm
+requires the selected profile hash, installed HOS directory, pinned native
+executables, and a fresh approval ID. Both output directories are private
+and outside the measured checkouts.
+
+```bash
+python3 -B tests/fixtures/private_hos_e1_cloud.py --live --approve-live \
+  --codex "$pinned_codex" --auth-file "$approved_auth_file" --output "$cloud_capture"
+python3 -B docs/bench/hos-local-first-e1.py --approved-managed-window \
+  --worktree "$local_checkout" --assignment "$pilot/E1/assignment.txt" \
+  --installed "$installed_hos" --profile "$profile" --profile-sha256 "$profile_sha256" \
+  --hc "$pinned_hc" --opencode "$pinned_opencode" --output "$local_capture" \
+  --request-id "$approved_request_id"
+```
+
+Check the source revision, prompt and index digests across both receipts and
+confirm both checkouts match their staged baselines. Create opaque review
+IDs for the visible answers, record their hashes, and hide the arm names and
+receipts from the reviewer. Record the independent verdicts against the
+frozen rubric before unblinding timing, model and token counts. The
+provider-free and scripted controls qualify the tooling only.
+
 ## Run and score
 
 Use `cloud-only` for the cloud-first arm with the enrolled cloud supervisor at

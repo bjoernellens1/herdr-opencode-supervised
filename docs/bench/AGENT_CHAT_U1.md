@@ -89,6 +89,21 @@ OpenCode session stayed live. The run recorded three broker dispatches and
 two scripted provider requests. The receipt and screenshots show the exact
 tested sequence.
 
+### Verify the installed view
+
+The private managed panel fixture also accepts `--installed-lib` and
+`--installed-mod` with the canonical HOS library and Agent Chat paths.
+Supply the reviewed upstream mod with `--mod`. This mode verifies the
+installed command targets and runtime bytes, compares the adapted mod
+with the reviewed builder, and copies the installed mod into a disposable
+app home. It uses a private display and scripted loopback inference.
+
+On 2026-12-13, the installed OpenCode 2.5.1 view passed approved Send and
+Stop. The installed Pi 1.10.0 view also passed a separately approved
+continuation on the same native UUID and terminal. Both private windows
+verified exact execution identity, request drain and runtime cleanup.
+The focused user window remains a separate qualification step.
+
 ## Opt in to a managed terminal
 
 The Linux managed mode uses Herdr core 0.1.23, OpenCode 2.5.1, Bubblewrap

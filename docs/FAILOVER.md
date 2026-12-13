@@ -1018,6 +1018,15 @@ of an acknowledgement commit, and contention against a real SQLite writer. A rep
 acknowledgement records receipt even when the action prompted by that report has no native
 effect yet. Duplicate report and acknowledgement retries preserve their original records.
 
+If the checkpoint writer exits before returning a save receipt, read the
+checkpoint using the current holder, generation and expected sequence. Check
+the exact checkpoint fields and artifact digests before treating the save as
+applied. A private SQLite fixture kills the writer after journal insertion
+and before commit, then after commit and before the reply. The first case
+keeps the previous sequence. The second keeps the new sequence and one
+save entry. Retrying the old sequence returns a conflict. After ownership
+transfers, the successor can read the same checkpoint and pending report.
+
 The scoped Q8 OpenCode worker waits for the applied native dispatch receipt
 before warming Gufo or registering with the shared gateway. A CPU check
 places the receipt in an uncertain state and confirms zero gateway

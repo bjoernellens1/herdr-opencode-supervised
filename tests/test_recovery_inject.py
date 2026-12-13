@@ -66,8 +66,8 @@ class RecoveryInjection(SupBase):
         return [sys.executable, "-u", str(CHILD), mode, self.root, *args]
 
     @contextlib.contextmanager
-    def parked_child(self, mode, *args):
-        with subprocess.Popen(self.argv(mode, *args), env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    def parked_child(self, mode, *args, stdin=subprocess.PIPE):
+        with subprocess.Popen(self.argv(mode, *args), env=self.env, stdin=stdin, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as process:
             try:
                 with selectors.DefaultSelector() as selector:
@@ -228,6 +228,67 @@ class RecoveryInjection(SupBase):
         self.assertEqual(saved, dict(original, acked_by=self.holder, acked_generation=1, acked_at=saved["acked_at"]))
         self.assertEqual(self.call("inbox", "--unacked"), [])
         self.assertEqual(self.journal_events("ack"), [{"id": report, "by": self.holder, "generation": 1}])
+
+    def test_checkpoint_save_process_loss_preserves_exact_commit_boundary_and_report(self):
+        plan = b"- [~] Preserve the approved handover {#recovery}\n"
+        (self.root / "PLAN.md").write_bytes(plan)
+        checkpoint = {
+            "repository": "team/hos", "revision": "a" * 40,
+            "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(plan).hexdigest()},
+            "tasks": [{"id": "recovery", "title": "Handover", "state": "active", "acceptance": ["Verify custody."]}],
+            "assignments": [{"name": "reviewer", "task": "recovery", "source": "codex", "session": "review-1"}],
+            "pending_decisions": [], "evidence": [],
+        }
+        updated = dict(checkpoint, pending_decisions=[
+            {"id": "next", "task": "recovery", "question": "Approve the next scoped check?"},
+        ])
+        report_id = self.call("report", "--worker", "reviewer", "--text", "Keep this pending report.")["id"]
+        inbox = self.call("inbox", "--unacked")
+        payload = self.root / "checkpoint.json"
+        save = ("--project", self.project, "handover-save", *self.pin, "--expect-sequence")
+
+        def write(payload_data, sequence):
+            return subprocess.run(self.argv("controller", *save, str(sequence)), env=self.env,
+                                  input=json.dumps(payload_data), text=True, capture_output=True, timeout=10)
+
+        def read(sequence, pin=self.pin):
+            return self.call("handover-context", *pin, "--expect-sequence", str(sequence),
+                             "--artifact-root", str(self.root))
+
+        initial = write(checkpoint, 0)
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        payload.write_text(json.dumps(updated))
+        with payload.open("rb") as source, self.parked_child(
+                "before-checkpoint-commit", *save, "1", stdin=source) as (writer, proposed):
+            self.assertEqual(proposed["sequence"], 2)
+            self.assertEqual(read(1)["handover"]["checkpoint"], checkpoint)
+            self.call("handover-read", *self.pin, "--expect-sequence", "2", expect=4)
+            self.crash(writer)
+        self.assertEqual([row["sequence"] for row in self.journal_events("handover_saved")], [1])
+        self.assertEqual(self.call("inbox", "--unacked"), inbox)
+
+        with payload.open("rb") as source, self.parked_child(
+                "after-commit", *save, "1", stdin=source) as (writer, receipt):
+            self.assertEqual(receipt, {"sequence": 2, "holder": self.holder, "generation": 1})
+            self.crash(writer)
+        committed = read(2)
+        self.assertEqual(committed["handover"]["checkpoint"], updated)
+        self.assertEqual(committed["verification"]["plan"], {"status": "verified"})
+        self.assertEqual(committed["reports"][0]["id"], report_id)
+        retry = write(updated, 1)
+        self.assertEqual(retry.returncode, 4)
+        self.assertIn("checkpoint changed", retry.stderr)
+        self.assertEqual(read(2), committed)
+        self.assertEqual([row["sequence"] for row in self.journal_events("handover_saved")], [1, 2])
+
+        self.call("transfer", "--to", self.next_holder)
+        successor = ("--holder", self.next_holder, "--generation", "2")
+        self.call("handover-read", *self.pin, "--expect-sequence", "2", expect=3)
+        fresh = read(2, successor)
+        self.assertEqual(fresh["handover"], committed["handover"])
+        self.assertEqual(fresh["reports"], committed["reports"])
+        self.assertEqual(self.call("inbox", "--unacked"), inbox)
+        self.assertEqual(self.effects(), [])
 
     def test_sqlite_writer_contention_refuses_uncommitted_grant_and_ack(self):
         report = self.call("report", "--worker", "reviewer", "--text", "Ready for acknowledgement.")["id"]

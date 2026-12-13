@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -85,9 +86,16 @@ def dispatch(root, phase, action_id):
 
 def controller(phase, argv):
     sup = load("hos-supervisor")
+
+    def wait_for_crash(value):
+        # handover-save consumes stdin to EOF before reaching this boundary.
+        print(json.dumps({"boundary": phase, "value": value}), flush=True)
+        signal.pause()
+        raise RuntimeError("recovery fixture resumed unexpectedly")
+
     if phase == "after-commit":
         def capture(value, *_, **_kwargs):
-            pause(phase, json.loads(value))
+            wait_for_crash(json.loads(value))
         sup.print = capture
     elif phase == "before-ack-commit":
         journal = sup.journal
@@ -96,6 +104,14 @@ def controller(phase, argv):
             journal(db, project, event, detail)
             if event == "ack":
                 pause(phase, detail)
+        sup.journal = journal_with_pause
+    elif phase == "before-checkpoint-commit":
+        journal = sup.journal
+
+        def journal_with_pause(db, project, event, detail):
+            journal(db, project, event, detail)
+            if event == "handover_saved":
+                wait_for_crash(detail)
         sup.journal = journal_with_pause
     elif phase == "busy":
         connect = sup.connect

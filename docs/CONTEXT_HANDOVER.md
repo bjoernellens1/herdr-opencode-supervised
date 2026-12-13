@@ -440,6 +440,13 @@ stale or conflicting according to their evidence, with the original context inta
 An unrelated logical project returns no checkpoint or reports. Raw transcript and memory
 prose stay out of the verified context.
 
+For an activated local supervisor, the MCP handler rechecks the owner,
+generation and checkpoint sequence after verifying the artifact and native
+checkout. If the owner saves a newer checkpoint during that verification,
+the handler refuses the earlier result. A private Git and SQLite test
+advanced the sequence under the same holder and generation and verified
+that a fresh read returns the new checkpoint.
+
 The fixture exercises durable ownership and evidence retrieval with private synthetic
 records. Live OpenCode capture and continuation, Claude and Codex session selection,
 and optional memory export wiring remain separate qualification steps.

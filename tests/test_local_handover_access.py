@@ -1,11 +1,14 @@
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -77,22 +80,26 @@ class LocalHandoverAccess(unittest.TestCase):
                 "approval": {"status": "verified"}, "native": {"status": "verified"}, "memory": {"status": "missing"},
             }}
             receipt = {"project": PROJECT, "owner": {"holder": HOLDER, "generation": 2, "state": "active"},
-                       "handover": {"project": PROJECT, "checkpoint": checkpoint}, "verification": verified}
+                       "handover": {"project": PROJECT, "sequence": 3, "checkpoint": checkpoint}, "verification": verified}
             with patch.object(mcp, "native_handover_root", return_value=root) as native, \
                     patch.object(mcp, "git_value", return_value=REVISION), patch.object(mcp, "git_head_branch", return_value=None), \
                     patch.object(mcp, "require_current") as fence, \
                     patch.object(mcp, "supervisor", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(receipt))) as supervisor:
                 self.assertEqual(json.loads(mcp.t_local_handover({"verify": True})), receipt)
-                supervisor.assert_called_once_with("handover-context", "--artifact-root", str(root))
+                self.assertEqual(supervisor.call_args_list, [
+                    call("handover-context", "--artifact-root", str(root)),
+                    call("--project", PROJECT, "handover-read", "--holder", HOLDER, "--generation", "2",
+                         "--expect-sequence", "3"),
+                ])
                 self.assertEqual(native.call_count, 2)
-                self.assertEqual(fence.call_count, 2)
+                fence.assert_called_once_with()
                 for argument in ({}, {"verify": False}, {"verify": True, "artifact_root": "/other"}):
                     with self.assertRaisesRegex(ValueError, "requires verify=true"):
                         mcp.t_local_handover(argument)
-                fence.side_effect = [None, RuntimeError("FENCED: owner changed")]
-                with self.assertRaisesRegex(RuntimeError, "FENCED: owner changed"):
+                supervisor.side_effect = [supervisor.return_value, SimpleNamespace(returncode=3)]
+                with self.assertRaisesRegex(RuntimeError, "FENCED: the local handover owner"):
                     mcp.t_local_handover({"verify": True})
-                fence.side_effect = None
+                supervisor.side_effect = None
                 for section, replacement in (("verification", {"plan": {"status": "conflicting"}}),
                                               ("handover", {**receipt["handover"], "checkpoint": {"revision": "b" * 40}})):
                     bad = {**receipt, section: replacement}
@@ -116,7 +123,7 @@ class LocalHandoverAccess(unittest.TestCase):
         branch = "refs/heads/approved"
         alias = "refs/heads/same-head-alias"
         receipt = {"project": PROJECT, "owner": {"holder": HOLDER, "generation": 2, "state": "active"},
-                   "handover": {"project": PROJECT, "checkpoint": {"revision": REVISION, "branch": branch}},
+                   "handover": {"project": PROJECT, "sequence": 1, "checkpoint": {"revision": REVISION, "branch": branch}},
                    "verification": {"plan": {"status": "verified"}, "evidence": {}}}
         with tempfile.TemporaryDirectory() as temp, patch.dict(mcp.os.environ, ENV, clear=True), \
                 patch.object(mcp, "native_handover_root", return_value=Path(temp)), \
@@ -133,3 +140,72 @@ class LocalHandoverAccess(unittest.TestCase):
                 mcp.t_local_handover({"verify": True})
             git.side_effect = [branch, branch]
             self.assertEqual(json.loads(mcp.t_local_handover({"verify": True})), receipt)
+
+    def test_native_lookup_withholds_verified_checkpoint_if_current_holder_replaces_it(self):
+        mcp = load("hos-mcp")
+        mcp.GEN = 1
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "checkout"
+            root.mkdir()
+            env = {**ENV, "PATH": os.defpath, "HOS_SUPERVISOR_STATE_DIR": str(Path(temp) / "ledger"),
+                   "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+            plan = b"# Verified handover fixture\n"
+            (root / "PLAN.md").write_bytes(plan)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", root, "-c", "user.name=HOS Fixture",
+                                                "-c", "user.email=fixture@example.invalid", *args],
+                                               env=env, text=True, timeout=5).strip()
+
+            git("init", "-q", "--initial-branch=approved")
+            git("add", "PLAN.md")
+            git("commit", "-qm", "approved source")
+            checkpoint = {"repository": "fixture/hos", "revision": git("rev-parse", "HEAD"),
+                          "branch": "refs/heads/approved", "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(plan).hexdigest()},
+                          "tasks": [{"id": "proof", "title": "Original decision", "state": "active",
+                                     "acceptance": ["Verify the recorded task."]}],
+                          "assignments": [], "pending_decisions": [], "evidence": []}
+            controller = mcp.supervisor
+
+            def ctl(*args, data=None):
+                result = subprocess.run([ROOT / "scripts" / "hos-supervisor", "--project", PROJECT, *args], env=env,
+                                        input=json.dumps(data) if data is not None else None, capture_output=True,
+                                        text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout)
+
+            def save(sequence):
+                return ctl("handover-save", "--holder", HOLDER, "--generation", "1",
+                           "--expect-sequence", str(sequence), "--checkout", str(root), data=checkpoint)
+
+            ctl("init", "--holder", HOLDER)
+            self.assertEqual(save(0)["sequence"], 1)
+            activation = {"launch_name": "fixture-terminal", "generation": 1}
+            native = {"name": "fixture-terminal", "keep": False, "cwd": str(root), "argv": ["hos", "agent", str(root)]}
+
+            def substitute_after_verification(*args):
+                result = controller(*args)
+                if args[0] == "handover-context":
+                    self.assertEqual(json.loads(result.stdout)["verification"]["plan"], {"status": "verified"})
+                    checkpoint["tasks"][0]["title"] = "Replacement decision"
+                    self.assertEqual(save(1)["sequence"], 2)
+                return result
+
+            with (patch.dict(os.environ, env, clear=True),
+                  patch.object(mcp, "local_native_activation", return_value=(activation, native))):
+                with patch.object(mcp, "supervisor", side_effect=substitute_after_verification):
+                    with self.assertRaisesRegex(RuntimeError, "approved checkpoint changed"):
+                        mcp.t_local_handover({"verify": True})
+                current = json.loads(mcp.t_local_handover({"verify": True}))
+                self.assertEqual(current["handover"]["sequence"], 2)
+                self.assertEqual(current["handover"]["checkpoint"], checkpoint)
+
+                def transfer_after_verification(*args):
+                    result = controller(*args)
+                    if args[0] == "handover-context":
+                        ctl("transfer", "--to", "local-next")
+                    return result
+
+                with patch.object(mcp, "supervisor", side_effect=transfer_after_verification):
+                    with self.assertRaisesRegex(RuntimeError, "local handover owner"):
+                        mcp.t_local_handover({"verify": True})

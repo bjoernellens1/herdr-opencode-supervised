@@ -276,6 +276,30 @@ invocation stayed the same, the GPU server unloaded, and both
 accelerator leases were free. The physical GPU reset and native HIP
 loss gates remain open.
 
+## Gateway-owned process loss with a native OpenCode worker
+
+Use the approved ordinary managed window with the installed Q4/MTP 128K
+single-slot text profile already selected. Start with a cold gateway lane
+and no competing accelerator work. The probe holds the ordinary GPU
+agent-slot lock and lets the installed gateway acquire its own GPU lease.
+An active experiment reservation would refuse shared-worker admission.
+
+```bash
+/usr/bin/python3 -B docs/bench/gufo-managed-q4-sharing.py \
+  --approved-managed-window --process-loss-opencode \
+  --hc /absolute/path/to/hc --opencode /absolute/path/to/native/opencode
+```
+
+The OpenCode executable must work under the fixture's private home. On
+workstations with the HOS OpenCode wrapper, pass the underlying pinned
+OpenCode binary. The probe seeds a synthetic key in an isolated native
+session, then cuts the exact Gufo process while the same worker's next
+turn holds the registered native slot. The interrupted turn must settle
+as failed and preserve the committed seed. Only after the old invocation
+drains does the probe request the replacement and steer the same native
+session. The journal check accounts for all inference requests on both
+invocations and the probe waits for ordinary idle unload and lease release.
+
 ```bash
 python3 -B -m unittest discover -s tests -p test_managed_q4_sharing_probe.py -v
 python3 -B -m unittest discover -s tests -p test_gufo_managed_worker_restart.py -v

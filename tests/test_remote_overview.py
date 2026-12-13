@@ -329,12 +329,99 @@ class RemoteResourceSnapshot(unittest.TestCase):
                 (path / name).symlink_to("/usr/bin/true")
             explicit = ["--remote-memory", "peer", CORE]
             with_pin = [*explicit, "--remote-route-pin", str(path / "approved.json")]
-            for arguments in ([], [], explicit, with_pin):
+            worker = ["--remote-worker-memory", "private-project", "spawn-approved", "--remote-spawn-pin",
+                      str(path / "worker.json"), "--scope-fingerprint", "e" * 64]
+            for arguments in ([], [], explicit, with_pin, worker):
                 result = subprocess.run([SCRIPTS / "hos-dash", *arguments], env={"PATH": f"{root}:/usr/bin:/bin"},
                                         capture_output=True, text=True, timeout=5, check=True)
                 self.assertIn("remote: fixture", result.stdout)
             status_calls = [row for line in calls.read_text().splitlines() if (row := json.loads(line))[0] == "status"]
-        self.assertEqual(status_calls, [["status"], ["status"], ["status", *explicit], ["status", *with_pin]])
+        self.assertEqual(status_calls, [["status"], ["status"], ["status", *explicit],
+                                        ["status", *with_pin], ["status", *worker]])
+
+    def test_worker_scope_only_queries_exact_applied_spawn_and_current_terminal(self):
+        source, token, binding = "c" * 32, "b" * 32, "e" * 64
+        route = registered_peer()
+        launcher = "/home/operator/.local/lib/herdr-opencode-supervised/hos-remote-scope"
+        argv = [launcher, "launch", "--token", token, "--", "/private/task", "private-arguments"]
+        pin = {"source_core": source, "peer": "peer", "core": CORE, "parent": "t1", "cwd": WORKTREE,
+               "route": [route["target"], route["via"], route["session"]], "name": "worker", "argv": argv}
+        live = {**terminal("peer/t2"), "argv": argv, "parent": "t1", "pid": 42, "created_ms": 123}
+        approved = (f"worktree:{CORE}:{WORKTREE_SHA}", f"{CORE}:t2", "d" * 64)
+        snapshot = {"machines": [route], "terminals": [live]}
+        for mode, fingerprint, oracle in (
+                ("enroll", None, True), ("sample", binding, True), ("bad-binding", binding, False),
+                ("changed-route", binding, False), ("changed-pid", binding, False),
+                ("stale-action", binding, False), ("wrong-digest", binding, False),
+                ("ambiguous-worker", binding, False), ("unscoped", binding, False)):
+            actual_pin = {**pin, "argv": ["/private/unscoped"]} if mode == "unscoped" else pin
+            invoked = []
+
+            def respond(row, position):
+                methods = ("server.status", "terminal.list", "machine.exec", "terminal.list")
+                self.assertEqual(row["method"], methods[position - 1])
+                if position == 1:
+                    return {"result": {"core": {"id": source}}}
+                if position == 2:
+                    self.assertEqual(row["params"], {"all": True})
+                    duplicate = {**snapshot, "terminals": [live, {**live, "state": "finished"}]}
+                    return {"result": duplicate if mode == "ambiguous-worker" else snapshot}
+                if position == 3:
+                    invoked.append(row)
+                    command = row["params"]["argv"]
+                    nonce = command[command.index("--nonce") + 1]
+                    self.assertRegex(nonce, r"^[a-f0-9]{32}$")
+                    expected = [launcher, "sample", "--token", token, "--terminal", "t2", "--core", CORE,
+                                "--pid", "42", "--nonce", nonce]
+                    self.assertEqual(command, expected + (["--scope-fingerprint", fingerprint] if fingerprint else []))
+                    self.assertEqual(row["params"]["on"], CORE)
+                    values = {"version": 1, "nonce": nonce, "token": token, "terminal": "t2", "observed_unix_ms": 777,
+                              "scope_fingerprint": "f" * 64 if mode == "bad-binding" else binding,
+                              "memory_current_bytes": 12 << 20 if fingerprint else None}
+                    return {"result": {"code": 0, "signal": None, "timed_out": False, "truncated": False, "stderr": "",
+                                        "stdout": base64.b64encode(json.dumps(values).encode()).decode()}}
+                if mode == "changed-route":
+                    return {"result": {**snapshot, "machines": [{**route, "target": "different"}]}}
+                if mode == "changed-pid":
+                    return {"result": {**snapshot, "terminals": [{**live, "pid": 43}]}}
+                return {"result": snapshot}
+
+            changed = (*approved[:2], "f" * 64)
+            before = None if mode == "wrong-digest" else approved
+            after = changed if mode == "stale-action" else approved
+            if mode in {"wrong-digest", "unscoped"}:
+                with self.subTest(mode), patch.object(hos, "applied_remote_worker_action", return_value=before), \
+                        patch.object(hos, "herdr_status_socket", side_effect=AssertionError("unapproved scope queried Herdr")):
+                    actual = hos.remote_worker_memory_snapshot("private-project", "spawn-approved", actual_pin, "d" * 64, fingerprint)
+                self.assertIsNone(actual["scope_fingerprint"])
+                self.assertIsNone(actual["memory_current_bytes"])
+                continue
+            with self.subTest(mode), self.private_rpc(respond) as requests, \
+                    patch.object(hos, "applied_remote_worker_action", side_effect=[before, after]):
+                actual = hos.remote_worker_memory_snapshot("private-project", "spawn-approved", actual_pin, "d" * 64, fingerprint)
+            self.assertEqual(len(invoked), int(mode != "ambiguous-worker"))
+            self.assertEqual(actual["scope_fingerprint"], binding if oracle else None)
+            self.assertEqual(actual["memory_current_bytes"], 12 << 20 if oracle and fingerprint else None)
+            if oracle:
+                self.assertEqual(actual["inventory"], snapshot)
+                self.assertEqual(len(requests), 4)
+
+    def test_worker_scope_memory_only_renders_on_the_verified_live_worker_row(self):
+        snapshot = {"machines": [registered_peer()], "terminals": [terminal("peer/t2"), terminal("peer/t3")]}
+        with tempfile.TemporaryDirectory() as root, patch.dict(hos.os.environ, {"HOS_SUPERVISOR_STATE_DIR": root}):
+            with closing(sqlite3.connect(Path(root) / "supervisor.db")) as db, db:
+                db.execute("CREATE TABLE supervisor_actions(project, id, kind, state, target, reference)")
+                db.execute("INSERT INTO supervisor_actions VALUES(?,?,?,?,?,?)", (
+                    "private-project", "spawn-approved", "spawn", "applied", f"worktree:{CORE}:{WORKTREE_SHA}", f"{CORE}:t2"))
+            verified = {"peer": "peer", "core": CORE, "project": "private-project", "action": "spawn-approved",
+                        "address": "peer/t2", "memory_current_bytes": 12 << 20, "inventory": snapshot}
+            with patch.object(hos, "herdr_status_snapshot", side_effect=AssertionError("replaced display source")):
+                lines = "\n".join(hos.remote_status_lines(remote_worker_memory=verified))
+                unavailable = "\n".join(hos.remote_status_lines(remote_worker_memory={**verified, "memory_current_bytes": None}))
+        self.assertIn("remote: peer/t2 worker (live, idle, HOS project private-project, worker scope memory 12.0 MiB)", lines)
+        self.assertEqual(lines.count("worker scope memory "), 1)
+        self.assertIn("worker scope memory unavailable", unavailable)
+        self.assertNotIn("/private/", lines)
 
     def test_remote_spawn_observation_requires_an_exact_unique_native_launch(self):
         source_core = "c" * 32

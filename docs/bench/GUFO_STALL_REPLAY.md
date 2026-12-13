@@ -541,3 +541,31 @@ original invocation and one on the replacement. Both services unloaded
 and all leases released. This benchmark used a private gateway. See the
 [installed process-loss result](GUFO_MANAGED_Q4_SHARING.md#installed-opencode-process-loss-result)
 for the ordinary gateway qualification.
+
+### Registered OpenCode continuation after process-local HIP loss
+
+```bash
+hos experiment --exclusive -- /usr/bin/python3 -B docs/bench/gufo-gateway-pi-recovery.py \
+  --live --hc /absolute/path/to/hc --opencode /absolute/path/to/opencode \
+  --hip-loss-library /absolute/private/libdevice_loss_faults.so \
+  --hip-loss-sha256 <reviewed-helper-sha256> --output /absolute/private/new-receipt
+```
+
+On 2026-12-14, the reserved Gufo 0.41.0 Q4/MTP 128K single-slot trial
+confirmed process-local HIP loss during a native OpenCode 2.5.1 turn.
+The original Gufo invocation reported `stream_error` and exited 75. It
+returned HTTP 200 with a complete chunked SSE response containing the
+`device_lost` event and `[DONE]`. The private bridge preserved the observed
+HTTP framing and error body. The replay matched the three request body
+digests at gateway ingress and native Gufo forwarding.
+
+OpenCode attempted one retry. The gateway refused it before Gufo could
+receive it and kept the original lease. A reservation blocked replacement
+until release. One explicit steer recalled the committed seed in the same
+native OpenCode session on a fresh invocation. Native logs contained two
+requests in the original invocation and one in the replacement. Both
+services and all leases released.
+
+The private receipt SHA-256 is
+`a7a785eba79f2c90472bfca4c26dd6cc9cd37d654e8bbe438efa695576f9e80a`.
+The physical PCI reset and ordinary installed gateway gate remain open.

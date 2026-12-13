@@ -163,9 +163,11 @@ def worker_scope(hc, profile, runtime, *, opencode_config=None):
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 
         if opencode_config is not None:
-            config_dir = home / ".config/opencode"
+            config_home = home / ".config/hos/opencode-v2"
+            config_dir = config_home / "opencode"
             config_dir.mkdir(parents=True, mode=0o700)
             (config_dir / "opencode.json").write_text(json.dumps(opencode_config))
+            env["XDG_CONFIG_HOME"] = str(config_home)
             for feature in ("AUTOUPDATE", "MODELS_FETCH", "FREE_MODELS", "PROJECT_CONFIG", "CLAUDE_CODE"):
                 env[f"OPENCODE_DISABLE_{feature}"] = "1"
 

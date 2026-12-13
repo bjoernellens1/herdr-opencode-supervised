@@ -1234,7 +1234,8 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                     session = first["session"]
                     return {"verified": True, "pi": "1.10.0", "session": session, "shared_gateway": True,
                             "native_assignment_and_answer": True, "unknown_and_missing_registrations_refused": True,
-                            "shared_worker_did_not_take_agent_lease": True, "registration_released": True}
+                            "shared_worker_did_not_take_agent_lease": True, "registration_released": True,
+                            "operator_default_selected": operator_default}
                 if operator_default:
                     require(first["pi_options"]["package_prefix"] == "/package",
                             "Omitted harness did not persist the operator-pinned Pi package")
@@ -1372,10 +1373,10 @@ def main():
     parser.add_argument("--hc", type=Path)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--shared", action="store_true", help="exercise the real candidate shared gateway handler")
-    modes.add_argument("--operator-default", action="store_true", help="exercise implicit Pi selection and policy rollback")
     modes.add_argument("--scoped", action="store_true", help="exercise supervisor-approved shared Pi delegation")
     modes.add_argument("--live-shared", action="store_true", help="exercise one shared Pi turn on exclusively leased physical Gufo")
     modes.add_argument("--native-scoped", action="store_true", help="verify delegation from a native NPU supervisor on CPU")
+    parser.add_argument("--operator-default", action="store_true", help="exercise implicit Pi selection in standalone or live shared mode")
     parser.add_argument("--opencode", type=Path, help="absolute OpenCode 2.5.1 binary for --native-scoped")
     parser.add_argument("--parent-recovery", action="store_true", help="verify a private shared Pi worker outlives its native parent")
     parser.add_argument("--cancel-recovery", action="store_true", help="cancel a live standalone default Pi turn and resume its session")
@@ -1390,6 +1391,10 @@ def main():
     parser.add_argument("--installed-pin", type=json.loads, help=argparse.SUPPRESS)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.operator_default and (args.shared or args.scoped or args.native_scoped or (
+        args.live_shared and (args.cancel_recovery or args.handover_capture or args.parent_recovery)
+    )):
+        parser.error("--operator-default supports the standalone replay or one --live-shared turn")
     if args.parent_recovery and not (args.shared or args.live_shared):
         parser.error("--parent-recovery requires --shared or --live-shared")
     if args.cancel_recovery and not args.operator_default:

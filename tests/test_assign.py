@@ -520,41 +520,79 @@ class PiHeadless(Base):
 
     def test_operator_default_selects_pi_for_both_public_entry_points(self):
         settings = self.q4 | {"HOS_GPU_WORKER_HARNESS": "pi", "HOS_PI_PACKAGE": str(self.package)}
-        for command in ("assign", "worker"):
+        owner = {"lease": "a" * 32, "unit": ["b" * 32, 10, "1", "/unit"],
+                 "gufo": ["c" * 64, 11, "2", "/container"]}
+        for command, shared in (("assign", False), ("assign", True), ("worker", False), ("worker", True)):
             role = ["explorer"] if command == "assign" else ["--role", "explorer"]
             argv = ["hos", command, *role, "--worktree", str(self.worktree), "--task", str(self.task)]
+            if shared:
+                argv.append("--share")
             with (
-                self.subTest(command=command),
+                self.subTest(command=command, shared=shared),
+                patch.dict(os.environ, {"HOS_SHARE": "0"}),
                 patch.object(sys, "argv", argv),
                 patch.object(signal, "signal"),
                 patch.object(hos, command) as launch,
                 patch.object(hos, "host_env", return_value=settings),
+                patch.object(hos.http.client, "HTTPConnection") as connect,
             ):
+                response = connect.return_value.getresponse.return_value
+                response.status = 200
+                response.read.return_value = json.dumps(owner).encode()
                 hos.main()
                 args, = launch.call_args.args
                 self.assertEqual((args.backend, args.harness), ("gpu", "pi"))
-                self.assertEqual(hos.pi_worker_options(args, self.worktree)["package_prefix"], str(self.package))
+                options = hos.pi_worker_options(args, self.worktree)
+                self.assertEqual(options["package_prefix"], str(self.package))
+                self.assertEqual(options.get("shared", False), shared)
+                if shared:
+                    connect.return_value.request.assert_called_once_with("GET", hos.PI_SHARED_OWNER)
+                else:
+                    connect.assert_not_called()
+
+    def test_operator_default_leaves_unavailable_shared_owner_to_opencode(self):
+        for status, body in ((503, b"{}"), (404, b"{}"), (200, b"{}"), (200, b"not JSON")):
+            with self.subTest(status=status, body=body), patch.object(hos.http.client, "HTTPConnection") as connect:
+                response = connect.return_value.getresponse.return_value
+                response.status = status
+                response.read.return_value = body
+                self.assertEqual(self.select_default(share=True).harness, "opencode")
+                connect.return_value.request.assert_called_once_with("GET", hos.PI_SHARED_OWNER)
+        for error in (ConnectionRefusedError, hos.http.client.RemoteDisconnected):
+            with (
+                self.subTest(error=error),
+                patch.object(hos.http.client.HTTPConnection, "request", side_effect=error),
+            ):
+                self.assertEqual(self.select_default(share=True).harness, "opencode")
 
     def test_operator_default_preserves_legacy_and_explicit_selections(self):
         ineligible = ({"backend": "auto"}, {"backend": "npu"},
                       {"opencode": "/usr/bin/opencode"}, {"npu_profile": "light"},
-                      {"role": "implementer"}, {"share": True}, {"harness": "opencode"})
+                      {"role": "implementer"}, {"harness": "opencode"})
         for changes in ineligible:
-            with self.subTest(changes=changes):
-                args = self.select_default(**changes)
+            with self.subTest(changes=changes), patch.object(hos, "pi_shared_owner") as owner:
+                args = self.select_default(share=True, **changes)
                 self.assertEqual((args.harness, args.pi_package), ("opencode", None))
                 self.assertEqual(args.backend, changes.get("backend") or "gpu")
+                owner.assert_not_called()
         for share in ("all", "gpu", "npu"):
             with self.subTest(inherited_share=share), patch.dict(os.environ, {"HOS_SHARE": share}):
                 self.assertEqual(self.select_default().harness, "opencode")
         for settings in ({"HOS_GPU_WORKER_HARNESS": "opencode"}, {"HOS_GPU_QUANTIZATION": "q8"},
                          {"GUFO_SPECULATIVE": "dflash2"}, {"HOS_GPU_CONTEXT": "262144"}, {"HOS_GPU_SESSIONS": "2"},
                          {"GUFO_MODEL_REL": "other.gguf"}, {"GUFO_MODEL_REL": "../" + self.q4_model}):
-            with self.subTest(settings=settings):
+            with self.subTest(settings=settings), patch.object(hos, "pi_shared_owner") as owner:
                 self.assertEqual(self.select_default(settings).harness, "opencode")
+                self.assertEqual(self.select_default(settings, share=True).harness, "opencode")
+                owner.assert_not_called()
         explicit = self.select_default({"HOS_GPU_WORKER_HARNESS": "opencode"},
                                        harness="pi", pi_package=str(self.package))
         self.assertEqual((explicit.backend, explicit.harness, explicit.pi_package), ("gpu", "pi", str(self.package)))
+        with patch.object(hos, "pi_shared_owner") as owner:
+            shared = self.select_default({"HOS_GPU_WORKER_HARNESS": "opencode"}, share=True,
+                                         harness="pi", pi_package=str(self.package))
+            self.assertEqual(shared.harness, "pi")
+            owner.assert_not_called()
 
     def test_operator_default_preserves_pi_write_scope(self):
         with patch.object(hos, "host_env", return_value=self.q4 | {"HOS_PI_PACKAGE": str(self.package)}):
@@ -566,6 +604,21 @@ class PiHeadless(Base):
         record = hos.load_record("pi1")
         self.assertEqual(record["harness"], "pi")
         self.assertEqual(record["pi_options"]["writable_files"], ["editable.txt"])
+
+    def test_operator_default_keeps_shared_writer_on_approved_files(self):
+        with (
+            patch.object(hos, "host_env", return_value=self.q4 | {"HOS_PI_PACKAGE": str(self.package)}),
+            patch.object(hos, "pi_shared_owner"),
+        ):
+            args = self.select_default(role="implementer", share=True, pi_writable_file=["editable.txt"])
+            self.out(hos.assign, args)
+        record = hos.load_record("pi1")
+        self.assertEqual((record["harness"], record["share"], record["pi_options"]["writable_files"]),
+                         ("pi", True, ["editable.txt"]))
+        with patch.object(hos, "pi_shared_owner", side_effect=RuntimeError("no owned lane")):
+            args = self.select_default(role="implementer", share=True, pi_writable_file=["editable.txt"])
+            with self.assertRaisesRegex(ValueError, "writable files require --harness pi"):
+                self.out(hos.assign, args)
 
     def test_explicit_pi_uses_configured_prefix_only_when_omitted(self):
         override = self.root / "override-package"

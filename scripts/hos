@@ -1192,16 +1192,26 @@ def select_new_worker_harness(args):
     if args.harness is not None:
         return
     args.harness = "opencode"
-    if (args.backend != "gpu" or args.share
-            or args.opencode is not None or args.npu_profile is not None
+    if (args.backend != "gpu" or args.opencode is not None or args.npu_profile is not None
             or (args.role not in PI_READ_ONLY_ROLES and not args.pi_writable_file)):
         return
     settings = host_env()
     policy = settings.get("HOS_GPU_WORKER_HARNESS", os.environ.get("HOS_GPU_WORKER_HARNESS", "opencode"))
-    if policy not in WORKER_HARNESSES:
+    if policy not in WORKER_HARNESSES and not args.share:
         raise ValueError("HOS_GPU_WORKER_HARNESS must be opencode or pi")
-    if policy == "pi" and not share_mode() and pi_q4_text_model(settings) is not None:
-        args.harness = "pi"
+    if policy != "pi":
+        return
+    if args.share:
+        try:
+            if pi_q4_text_model(settings) is None:
+                return
+            # This observer refuses a cold or externally owned lane without starting Gufo.
+            pi_shared_owner()
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+            return
+    elif share_mode() or pi_q4_text_model(settings) is None:
+        return
+    args.harness = "pi"
 
 
 def pi_worker_options(args, root):
@@ -5837,7 +5847,9 @@ def main():
                         "assignment, so it runs alongside e.g. hos chat instead of failing BUSY")
     for headless in (w, a):
         headless.add_argument("--harness", choices=WORKER_HARNESSES,
-                              help="override the local harness policy for this new job")
+                              help="override the harness policy for this new job. The Pi policy prefers Pi on eligible "
+                                   "Q4/MTP 128K single-slot text jobs. With --share, an already-owned gateway lane "
+                                   "is required for implicit Pi selection. Cold or externally owned lanes select OpenCode")
         headless.add_argument("--pi-package", help="absolute npm prefix for pinned Pi 1.10.0")
         headless.add_argument("--pi-writable-file", action="append",
                               help="existing file relative to the worktree that Pi may edit (repeatable)")

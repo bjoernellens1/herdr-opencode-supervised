@@ -176,16 +176,21 @@ def measure_pending_cancel(sample, port, nonce, *, transition_timeout=8, verify_
             "minimum_available_gib": round(min_memory, 3)}
 
 
-def release(sample, gpu_epoch, assert_off, gateway_epoch, initial_gateway, owned_invocation, timeout):
+def release(sample, gpu_epoch, assert_off, gateway_epoch, initial_gateway, owned_invocation, timeout, *, idle_check=None):
     deadline = time.monotonic() + timeout
+    stayed_idle = True
     while time.monotonic() < deadline:
         require(gateway_epoch() == initial_gateway, "managed gateway instance changed before cleanup")
+        if idle_check is not None and not idle_check():
+            stayed_idle = False
         try:
             row = sample()
         except (OSError, http.client.HTTPException):
             # The normal stop path can hold the gateway lock while unloading the service.
             time.sleep(0.5)
             continue
+        if idle_check is not None and (row["active"] != 0 or not idle_check()):
+            stayed_idle = False
         state = gpu_epoch()
         if owned_invocation is None and row["held"] and state[0] == "active":
             owned_invocation = state[1]
@@ -194,6 +199,8 @@ def release(sample, gpu_epoch, assert_off, gateway_epoch, initial_gateway, owned
         if not row["held"] and row["active"] == 0 and state[0] in {"inactive", "failed"}:
             assert_off()
             require(state[0] == "inactive", "GPU lease released but Gufo finished in failed state")
+            require(stayed_idle and (idle_check is None or idle_check()),
+                    "competing traffic, registration or reservation during healthy Pi cleanup")
             return
         time.sleep(0.5)
     raise RuntimeError("could not verify normal GPU idle unload before the cleanup deadline")
@@ -333,6 +340,7 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
         nonce = uuid.uuid4().hex[:8].upper()
         name = f"{quantization}-sharing-probe-{nonce.lower()}"
         invocation = None
+        healthy_pair_complete = False
 
         def verify_gateway():
             require(gateway_epoch() == initial_gateway and selected_profile() == (profile, home, override)
@@ -412,13 +420,24 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                     else:
                         result = measure_pair(sample, lambda marker: marker_request(gateway_port, marker), nonce)
             require(not hos["shared_active"]("gpu"), "shared worker registration remains after the probe")
+            healthy_pair_complete = bool(shared_pi)
         finally:
             # Release the registration before waiting. The gateway owns the model and unloads through its normal TTL.
             def assert_released():
                 hos["assert_off"]("gpu")
                 require(hos["lease_status"]("gpu") == "free", "GPU lease did not release")
 
-            release(status, gpu_epoch, assert_released, gateway_epoch, initial_gateway, invocation, ttl + 55)
+            def unreserved_idle():
+                return not hos["preempt_requested"]("gpu") and not hos["shared_active"]("gpu")
+
+            # A failed exercise can still have an owned request draining; only grade a completed healthy pair.
+            idle_check = unreserved_idle if healthy_pair_complete else None
+            release(status, gpu_epoch, assert_released, gateway_epoch, initial_gateway, invocation, ttl + 55,
+                    idle_check=idle_check)
+        if shared_pi:
+            require(preflight["RESTART"]["request_ids"](invocation, 2) == result["request_ids"],
+                    "healthy Pi request identities changed before idle unload")
+            result["request_ids_verified_after_unload"] = True
     require(hashlib.sha256(profile.read_bytes()).hexdigest() == config_hash, "profile changed during the trial")
     if native_pi:
         require(preflight["verify_assets"](installed) == installed_assets, "installed Pi assets changed during the trial")

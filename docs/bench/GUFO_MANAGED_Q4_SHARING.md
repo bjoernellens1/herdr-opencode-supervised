@@ -191,7 +191,10 @@ and recall it on the next turn in the same Pi UUID and transcript. The
 original gateway lease, Gufo invocation, and container must remain the
 same. The probe checks for exactly two journal request IDs, a drained queue,
 released worker registration and checkout lock, and the normal gateway
-idle unload. It performs no Gufo process interruption or configuration change.
+idle unload. It samples for competing work and reservations during cleanup,
+then checks that the original request IDs still account for the entire
+Gufo invocation after unload. It performs no Gufo process interruption or
+configuration change.
 
 Private installed-layout scripted and private physical Gufo runs already
 covered the shared worker route in disposable runtimes. This arm covers the

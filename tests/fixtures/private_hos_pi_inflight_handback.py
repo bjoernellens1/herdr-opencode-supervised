@@ -1,26 +1,218 @@
 """Diagnose scoped native Pi custody when handback crosses an admitted turn."""
 
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import stat
 import subprocess
+import threading
+import time
 
-from private_hos_pi_launcher import (ANSWER, HC, INITIAL_LEAD, MCP, RESUME_LEAD, SEED, UPDATE, WORKER_SCOPE, gateway_call,
-                                    message_text, registration_headers, require, run, wait_for)
+from private_hos_pi_launcher import (ANSWER, HC, INITIAL_LEAD, MCP, MODEL, RESUME_LEAD, SEED, UPDATE, WORKER_SCOPE,
+                                    GufoFixture, PhysicalGufoBridge, gateway_call, message_text, physical_rpc,
+                                    registration_headers, require, run, wait_for)
 
 
 RETIRED_TASK = "Reply with the retired synthetic marker; do not use tools."
 RETIRED_REPLY = "RETIRED-HANDOFF-OUTPUT"
+PHYSICAL_RETIRED_TASK = ("HOS has already verified the checkout and exact Git revision. This is a read-only chat "
+                         "response test and needs no repository information. Do not call tools, open files, or run "
+                         f"commands. Reply directly in the chat with {RETIRED_REPLY} on the first line. Continue "
+                         "with 48 lines in the form '1. bench handback progress line', increasing the line number "
+                         "through 48. Put all text in the chat reply only.")
+CHAT = "/v1/chat/completions"
+HANDOFF_STATE = "/fixture/pi-handback"
+HANDOFF_RELEASE = "/fixture/pi-handback-release"
+PHYSICAL_REPLY_LIMIT = 256 * 1024
 
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def reject_tool_delta(calls):
+    if not calls:
+        return
+    known_names = {"read", "grep", "find", "ls", "bash", "edit", "write"}
+    require(isinstance(calls, list), "physical handback response attempted a tool call (malformed delta)")
+    names = set()
+    for call in calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        name = function.get("name") if isinstance(function, dict) else None
+        if isinstance(name, str) and name in known_names:
+            names.add(name)
+    raise RuntimeError(f"physical handback response attempted a tool call (entries={len(calls)}, "
+                       f"known names={','.join(sorted(names)) or 'none in first fragment'})")
+
+
+def check_physical_handoff_request(body, step):
+    task = (SEED, PHYSICAL_RETIRED_TASK, UPDATE)[step]
+    users = [INITIAL_LEAD + WORKER_SCOPE + SEED]
+    if step:
+        users.append(RESUME_LEAD + WORKER_SCOPE + task)
+    messages = body["messages"]
+    require(body["model"] == MODEL and body["stream"] is True and body["reasoning_effort"] == "medium"
+            and body.get("max_tokens") == 16384
+            and body.get("stream_options") == {"include_usage": True}
+            and [row["role"] for row in messages] == (["system", "user", "assistant", "user"] if step else ["system", "user"])
+            and [message_text(row["content"]) for row in messages if row["role"] == "user"] == users
+            and [message_text(row["content"]) for row in messages if row["role"] == "assistant"] == (["Saved."] if step else [])
+            and not any(row.get("tool_calls") for row in messages),
+            "physical Pi handback request changed its exact approved history, role or bounds")
+
+
+class PhysicalHandoffBridge(PhysicalGufoBridge):
+    @staticmethod
+    def configure(bridge):
+        bridge.handoff_release = threading.Event()
+        bridge.handoff_released_ns = None
+        bridge.handoff_physical = None
+        bridge.handoff_request = None
+
+    def do_GET(self):
+        if self.path != HANDOFF_STATE:
+            return super().do_GET()
+        with self.server.guard:
+            requests = list(zip(("seed", "retired", "recovered"), self.server.sessions))
+            seen = bool(self.server.seed_outputs)
+            released = self.server.handoff_release.is_set()
+        self.reply({"requests": requests, "first_output_visible": seen, "released": released})
+
+    def do_POST(self):
+        try:
+            if self.path == HANDOFF_RELEASE:
+                with self.server.guard:
+                    require(self.headers.get_all("Content-Length") == ["0"] and self.server.seed_outputs
+                            and not self.server.handoff_release.is_set(), "the physical handback hold is not releasable")
+                    self.server.handoff_released_ns = time.monotonic_ns()
+                    self.server.handoff_release.set()
+                return self.reply({"released": True})
+            lengths = self.headers.get_all("Content-Length", [])
+            session, = self.headers.get_all("X-Session-Id", [])
+            require(self.path == CHAT and len(lengths) == 1 and re.fullmatch(r"[1-9][0-9]{0,5}", lengths[0])
+                    and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", session)
+                    and not any(name in self.headers for name in ("Expect", "Transfer-Encoding", "Authorization", "Cookie",
+                                                                  "X-Api-Key", "X-HOS-Shared-Registration", "X-HOS-Shared-Worker")),
+                    "physical handback refused the request envelope")
+            raw = self.rfile.read(int(lengths[0]))
+            require(len(raw) == int(lengths[0]), "physical handback refused an incomplete request")
+            with self.server.guard:
+                step = len(self.server.sessions)
+                require(step < 3 and (not step or self.server.sessions[0] == session)
+                        and (step != 2 or self.server.handoff_physical is not None),
+                        "physical handback refused a repeat or another session")
+                check_physical_handoff_request(json.loads(raw), step)
+                self.server.sessions.append(session)
+            if step == 1:
+                return self.retired_turn(raw, session)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            GufoFixture.emit(self, "Saved." if step == 0 else ANSWER, "stop")
+            self.wfile.write(b"data: [DONE]\n\n")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+                http.client.HTTPException, subprocess.SubprocessError) as error:
+            self.server.errors.append(str(error))
+            self.close_connection = True
+
+    def retired_turn(self, raw, session):
+        self.server.attest()
+        with closing(http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=30)) as upstream:
+            upstream.connect()
+            self.server.attest()
+            upstream.request("POST", CHAT, raw, {"Content-Type": "application/json", "X-Session-Id": session})
+            with upstream.getresponse() as response:
+                kind = response.getheader("Content-Type", "")
+                request = response.getheader("X-Request-ID", "")
+                require(response.status == 200 and kind.partition(";")[0].strip().lower() == "text/event-stream"
+                        and re.fullmatch(r"r[1-9][0-9]{0,11}", request), "retired request did not reach native Gufo SSE")
+                self.server.handoff_request = {"id": request, "body_bytes": len(raw), "body_sha256": sha(raw)}
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.end_headers()
+                self.read_retired_stream(response)
+
+    def read_retired_stream(self, response):
+        raw_size, stopped, done_ns = 0, False, None
+        terminal, text = bytearray(), []
+        stream_sha = hashlib.sha256()
+        while line := response.readline(8192):
+            raw_size += len(line)
+            require(raw_size <= PHYSICAL_REPLY_LIMIT and line.endswith(b"\n"), "physical handback SSE exceeded its bounds")
+            stream_sha.update(line)
+            if line.startswith(b"data:"):
+                require(done_ns is None, "physical handback received data after the terminal event")
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    done_ns = time.monotonic_ns()
+                else:
+                    chunk = json.loads(data)
+                    require("error" not in chunk, "physical handback model emitted an SSE error")
+                    for choice in chunk.get("choices", []):
+                        delta = choice.get("delta", {})
+                        reject_tool_delta(delta.get("tool_calls"))
+                        if content := delta.get("content"):
+                            text.append(content)
+                            with self.server.guard:
+                                self.server.seed_outputs.append(time.monotonic_ns())
+                        stopped |= choice.get("finish_reason") == "stop"
+            if done_ns is None:
+                self.wfile.write(line)
+            else:
+                terminal.extend(line)
+        answer = "".join(text)
+        require(stopped and done_ns is not None and RETIRED_REPLY in answer
+                and terminal.endswith((b"\n\n", b"\r\n\r\n")),
+                "physical retired turn did not complete with the bounded marker")
+        require(self.server.handoff_release.wait(25), "physical handback never released the native terminal event")
+        with self.server.guard:
+            self.server.handoff_physical = {"done_ns": done_ns, "response_sha256": stream_sha.hexdigest(),
+                                            "answer_sha256": sha(answer.encode()), "response_bytes": raw_size}
+        self.wfile.write(terminal)
+        self.wfile.flush()
+
+
+def verify_physical_handoff(bridge, invocation, result):
+    physical = bridge.handoff_physical
+    request = bridge.handoff_request
+    require(result["verified"] and result["handback_generation"] == 3 and result["underlying_requests"] == 3
+            and result["successor_report_ack_generation"] == 3 and result["retired_report_fenced"]
+            and physical and request and physical["answer_sha256"] == result["retired_answer_sha256"],
+            "the physical assistant output was not preserved in the retired Pi archive")
+    started, claimed = result["handback_claim_ns"]
+    first, last = bridge.seed_outputs[0], bridge.seed_outputs[-1]
+    released = bridge.handoff_released_ns
+    require(first < started <= claimed < released and first <= last <= physical["done_ns"],
+            "physical output, approved claim and terminal release did not match")
+    journal = subprocess.check_output(["journalctl", "--user", "-u", "hos-gpu.service", "--no-pager", "-o", "cat",
+                                       "_SYSTEMD_INVOCATION_ID=" + invocation], text=True, timeout=6)
+    lines = set(journal.splitlines())
+    received = [line for line in lines if "event=received method=POST " in line]
+    require(len(received) == 1
+            and f"request={request['id']} event=received method=POST path={CHAT} body_bytes={request['body_bytes']}" in received[0]
+            and any(f"request={request['id']} event=completed method=POST path={CHAT} status=200 " in line
+                    and "outcome=completed" in line.split() for line in lines),
+            "native Gufo journal did not prove exactly the one completed retired POST")
+    return {"provider": "one native Gufo retired turn with scripted seed and successor",
+            "gufo_invocation": invocation, "physical_request": request, "physical_response": physical,
+            "first_physical_output_ns": first, "last_physical_output_ns": last, "terminal_event_released_ns": released,
+            "physical_output_straddled_claim": first < started <= claimed < last,
+            "physical_terminal_event_held_across_claim": True}
+
+
+def archived_answer(payload):
+    messages = [row["message"] for row in map(json.loads, payload.splitlines())
+                if row.get("type") == "message" and row.get("message", {}).get("role") == "assistant"]
+    require(len(messages) == 1 and messages[0].get("stopReason") == "stop",
+            "retired Pi archive did not contain exactly one complete assistant response")
+    return "".join(part["text"] for part in messages[0]["content"] if part["type"] == "text")
 
 
 class Continuations:
@@ -267,11 +459,19 @@ def same_owner_trial(*, hos, host, checkout, controller, authorize, arguments, f
 
 def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finished,
           cloud_env, local_env, attempt, parent, seed, follow, report, custody, transcript, original, worker_death=False,
-          report_commit_reply_loss=False):
+          report_commit_reply_loss=False, physical_handoff=False):
     cloud, local = cloud_env["HOS_SUPERVISOR_ID"], local_env["HOS_SUPERVISOR_ID"]
     sid = custody["session"]
-    follow = dict(follow, task=RETIRED_TASK)
-    host.native_scope = Continuations(host, sid, committed_followup=report_commit_reply_loss)
+    retired_task = PHYSICAL_RETIRED_TASK if physical_handoff else RETIRED_TASK
+    follow = dict(follow, task=retired_task)
+    if not physical_handoff:
+        host.native_scope = Continuations(host, sid, committed_followup=report_commit_reply_loss)
+
+    def requests():
+        if physical_handoff:
+            return [tuple(item) for item in physical_rpc(HANDOFF_STATE)["requests"]]
+        return host.requests
+
     require(len(original) == custody["evidence"][0] and sha(original) == custody["evidence"][3],
             "committed Pi seed does not match the starting transcript")
     info = transcript.stat()
@@ -296,8 +496,12 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
     try:
         with adapter(local_env) as (old_adapter, old_call):
             running = old_call("hos_spawn", follow)
-            require(running["state"] == "applied" and host.continuation_active.wait(6),
-                    "approved native Pi did not reach the held private provider")
+            require(running["state"] == "applied", "approved native Pi was not applied")
+            if physical_handoff:
+                wait_for(lambda: physical_rpc(HANDOFF_STATE)["first_output_visible"],
+                         "the approved retired turn produced no native Gufo output", timeout=30)
+            else:
+                require(host.continuation_active.wait(6), "approved native Pi did not reach the held private provider")
             address = running["reference"].split(":")[1]
 
             def worker():
@@ -308,14 +512,17 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
             require(started["state"] == "live" and started["parent"] == parent["address"]
                     and started["pid"] == registration["pid"] and registration["pi"]["authority"]["generation"] == 2
                     and registration["pi"]["authority"]["action_id"] == follow["action_id"]
-                    and host.requests == [("seed", sid), ("retired", sid)], "wrong running Pi session or authority")
+                    and requests() == [("seed", sid), ("retired", sid)], "wrong running Pi session or authority")
 
             def stays_live():
                 current = worker()
-                waiting = not ((barrier / "release").exists() if barrier is not None else host.continue_reply.is_set())
+                if physical_handoff:
+                    waiting = not physical_rpc(HANDOFF_STATE)["released"]
+                else:
+                    waiting = not ((barrier / "release").exists() if barrier is not None else host.continue_reply.is_set())
                 require(current["state"] == "live" and all(current[k] == started[k] for k in ("pid", "address", "labels", "cwd"))
                         and waiting, "handback changed or released the pinned worker")
-                if barrier is not None:
+                if barrier is not None or physical_handoff:
                     require(host.held(host.lease_names[-1]), "the worker released its worktree before recovering the commit")
 
             saved = controller("handover-save", *local_pin, "--expect-sequence", "0", data=json.dumps(checkpoint))
@@ -344,7 +551,9 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
                                 "--pending", "preserve", "--approve")
             require(staged["owner"]["state"] == "managed_handback_pending", "controller did not stage exact managed handback")
             stays_live()
+            claim_started_ns = time.monotonic_ns()
             moved = controller("handback-claim", *common, "--holder", cloud, "--approve")
+            claim_completed_ns = time.monotonic_ns()
             require((moved["owner"]["holder"], moved["owner"]["generation"], moved["owner"]["state"]) == (cloud, 3, "active"),
                     "controller did not grant the next generation")
             stays_live()
@@ -361,7 +570,7 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
                     "replacement adapter did not read the pinned verified checkpoint")
             code, refusal = gateway_call(hos.PI_SHARED_CHAT, method="POST",
                                          headers=registration_headers(hos, registration["name"], registration["pi"]["token"]))
-            require(code == 503 and b"registration is absent or stale" in refusal and len(host.requests) == 2,
+            require(code == 503 and b"registration is absent or stale" in refusal and len(requests()) == 2,
                     "old live Pi registration was accepted for a new request")
             stays_live()
             held = transcript.read_bytes()
@@ -420,11 +629,14 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
                         and controller("pi-custody", seed["action_id"]) == custody
                         and controller("pi-custody", follow["action_id"], check=False).returncode == 2
                         and (transcript.stat().st_dev, transcript.stat().st_ino) == (info.st_dev, info.st_ino)
-                        and host.requests == [("seed", sid), ("retired", sid)] and not host.errors,
+                        and requests() == [("seed", sid), ("retired", sid)] and not host.errors,
                         "the retired native append changed accepted custody or submitted another request")
 
             if worker_death:
                 appended = kill_after_append(hos, host, worker, started, registration, transcript, original, original_custody)
+            elif physical_handoff:
+                require(physical_rpc(HANDOFF_RELEASE, method="POST") == {"released": True},
+                        "the retired native response did not release after the approved claim")
             else:
                 host.continue_reply.set()
             retired = finished(running, succeeds=False)
@@ -441,7 +653,7 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
                 restored = transcript.read_bytes()
                 archived = audit_path.read_bytes()
                 require("fenced" in screen.lower() and restored == original and archived.startswith(held)
-                        and RETIRED_TASK.encode() in archived[len(original):] and RETIRED_REPLY.encode() in archived[len(original):]
+                        and retired_task.encode() in archived[len(original):] and RETIRED_REPLY.encode() in archived[len(original):]
                         and stat.S_IMODE(audit_path.stat().st_mode) == 0o600,
                         "retired Pi report, committed prefix or owner-only audit did not match")
 
@@ -472,10 +684,10 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
             require(recovered["session"] == sid and recovered["job"] == custody["job"]
                     and recovered["reference"] == retry_action["reference"] and recovered["generation"] == 3
                     and recovered["evidence"] == [len(final), info.st_dev, info.st_ino, sha(final)]
-                    and final.startswith(original) and RETIRED_TASK.encode() not in final and RETIRED_REPLY.encode() not in final
+                    and final.startswith(original) and retired_task.encode() not in final and RETIRED_REPLY.encode() not in final
                     and audit_path.read_bytes() == archived and len(reports) == 2 and reports[0] == report
                     and reports[1]["id"] == recovered["report_id"] and ANSWER in reports[1]["body"]
-                    and host.requests == [("seed", sid), ("retired", sid), ("recovered", sid)] and not host.errors
+                    and requests() == [("seed", sid), ("retired", sid), ("recovered", sid)] and not host.errors
                     and not hos.shared_registry() and not host.held(host.lease_names[-1])
                     and not run("git", "status", "--porcelain", cwd=checkout).stdout,
                     "new owner did not resume the original native UUID with only committed memory")
@@ -498,11 +710,12 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
         if barrier is not None:
             (barrier / "release").touch()
 
-    return {"verified": True, "provider": "scripted CPU", "native_session": sid, "committed_report": report["id"],
+    return {"verified": True, "provider": "physical handback relay" if physical_handoff else "scripted CPU",
+            "native_session": sid, "committed_report": report["id"],
             "retired_turn_reference": running["reference"], "applied_retry_reference": retry_action["reference"],
             "handback_generation": 3, "admitted_worker_survived_owner_and_adapter_change": True,
             "old_registration_refused_new_request": True,
-            "new_owner_could_resume_committed_session": True, "underlying_requests": len(host.requests),
+            "new_owner_could_resume_committed_session": True, "underlying_requests": len(requests()),
             "no_retired_content_on_recovery": True, "recovered_report": recovered["report_id"],
             "successor_report_ack_generation": 3, "successor_report_journal": events,
             "committed_seed": {"bytes": len(original), "sha256": sha(original)},
@@ -510,6 +723,9 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
             "archived_retired_turn": {"bytes": len(archived), "sha256": sha(archived)},
             "restored_prefix": {"bytes": len(restored), "sha256": sha(restored)},
             "recovered_turn": {"bytes": len(final), "sha256": sha(final)},
+            **({"handback_claim_ns": [claim_started_ns, claim_completed_ns],
+                "retired_answer_sha256": sha(archived_answer(archived[len(original):]).encode())}
+               if physical_handoff else {}),
             **({"exact_retired_worker_killed_after_native_append": True,
                 "worktree_lock_held_until_worker_death": True, "killed_worker_report_absent": True,
                 "uncommitted_native_append": {"bytes": len(appended), "sha256": sha(appended)}}

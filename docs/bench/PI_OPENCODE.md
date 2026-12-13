@@ -400,6 +400,30 @@ python3 -B tests/fixtures/private_hos_pi_launcher.py --scoped --inflight-handbac
   --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
 ```
 
+### Physical Gufo output during a Pi handback
+
+```bash
+hos experiment --exclusive -- /usr/bin/python3 -B tests/fixtures/private_hos_pi_launcher.py \
+  --scoped --inflight-handback --live-handback \
+  --installed-lib "$HOME/.local/lib/herdr-opencode-supervised" \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
+On 2026-12-14, the reserved Q4/MTP run used seven verified installed HOS
+assets and one physical Gufo request for the retiring Pi turn. The seed and
+successor used scripted responses. Native Gufo emitted content before the
+generation-3 claim and for 2.46 seconds after it. The bridge held the terminal
+event across the claim. The actual assistant output matched the archive digest.
+Pi restored the committed prefix on its original session inode and the
+successor published and acknowledged one report. The retired report stayed
+fenced, the gateway kept its owner, and all leases released.
+
+The first physical attempt stopped when the model attempted a tool call during
+the text-only turn. The successful run used the read-only Explorer role and
+an explicit marker prompt. Minimum available RAM was 70.58 GiB. The accepted
+private receipt SHA-256 is
+`c3fbf479ea41bc24498578833587b3dcc893daf22fc5ee4ff697eed22c80596b`.
+
 ### A committed report whose reply is lost during handback
 
 The private native replay held the original worker after SQLite committed

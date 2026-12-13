@@ -567,10 +567,12 @@ hos status --remote-memory peer "$approved_core_id" --remote-route-pin "$pin_fil
 hos-dash --remote-memory peer "$approved_core_id" --remote-route-pin "$pin_file"
 ```
 
-A source core or route mismatch is refused before requesting remote
-memory. The pinned human overview renders the post-sample inventory
-from the same authenticated source connection. The resource JSON keeps
-its existing fields.
+The source checks the approved route before and after the memory
+request. Herdr's `machine.exec` addresses a core and exposes no route
+generation. A route change to the same core that is restored entirely
+between those two checks cannot be detected. The pinned human overview
+uses the post-sample inventory from the same authenticated source
+connection. The resource JSON keeps its existing fields.
 
 ```bash
 python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" --private-linux-ssh

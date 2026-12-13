@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import sqlite3
@@ -205,6 +206,27 @@ class RemoteResourceSnapshot(unittest.TestCase):
         with patch.object(hos, "herdr_status_socket", side_effect=AssertionError("mismatched pin accessed the socket")):
             with self.assertRaisesRegex(ValueError, "do not match the approved route pin"):
                 hos.remote_resource_snapshot("other", CORE, route_pin=pin)
+
+    def test_remote_route_pin_refuses_a_fifo_without_waiting(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            fifo = path / "pin.fifo"
+            os.mkfifo(fifo)
+            result = subprocess.run(
+                [sys.executable, "-B", SCRIPTS / "hos", "status", "--remote-resources", "peer", CORE,
+                 "--remote-route-pin", fifo],
+                env={"PATH": "/usr/bin:/bin", "HC_SOCKET": str(path / "missing.sock")},
+                text=True, capture_output=True, timeout=3)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("remote route pin requires a regular file", result.stderr)
+
+            pin = {"source_core": "c" * 32, "peer": "peer", "core": CORE, "route": ["route", True, None]}
+            regular = path / "pin.json"
+            regular.write_text(json.dumps(pin))
+            link = path / "pin-link"
+            link.symlink_to(regular)
+            self.assertEqual(hos.read_remote_route_pin(link), pin)
 
     def test_human_pinned_sample_renders_the_same_authenticated_inventory(self):
         source = "c" * 32

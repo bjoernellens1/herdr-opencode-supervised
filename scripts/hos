@@ -3869,7 +3869,10 @@ def connected_resource_route(snapshot, alias, core):
 
 
 def read_remote_route_pin(path, *, extra_fields=frozenset()):
-    with path.open("rb") as stream:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("remote route pin requires a regular file")
         raw = stream.read(32769)
     if len(raw) > 32768:
         raise ValueError("remote route pin exceeds 32 KiB")

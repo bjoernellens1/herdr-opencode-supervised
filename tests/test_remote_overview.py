@@ -316,7 +316,14 @@ class RemoteResourceSnapshot(unittest.TestCase):
                "route": (route["target"], route["via"], route["session"]), "parent": "t1",
                "cwd": WORKTREE, "name": "worker", "argv": ["private-command"]}
         observed = {**terminal("peer/t1"), "parent": "t1", "pid": 42}
+        exited = {**observed, "state": "finished", "reason": "exited", "exit_code": 42}
         cases = (([route], [observed], source_core, True),
+                 ([route], [exited], source_core, True),
+                 ([route], [{**exited, "pid": None}], source_core, False),
+                 ([route], [{**exited, "exit_code": None}], source_core, False),
+                 ([route], [{**exited, "exit_code": True}], source_core, False),
+                 ([route], [{**exited, "reason": "killed"}], source_core, False),
+                 ([route], [exited, observed], source_core, False),
                  ([route, registered_peer(name="other", id="d" * 32)],
                   [observed, {**observed, "address": "other/t1"}, {**observed, "address": "t1"}], source_core, True),
                  ([route], [observed], "d" * 32, False),
@@ -333,6 +340,7 @@ class RemoteResourceSnapshot(unittest.TestCase):
                     self.assertEqual(row["method"], "server.status")
                     return {"result": {"core": {"id": self_core}}}
                 self.assertEqual(row["method"], "terminal.list")
+                self.assertEqual(row["params"], {"all": True})
                 return {"result": {"machines": machines, "terminals": terminals}}
 
             with self.subTest(machines=machines, terminals=terminals, source=self_core), self.private_rpc(respond):

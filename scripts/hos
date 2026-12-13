@@ -4129,6 +4129,100 @@ def remote_spawn_terminal(snapshot, pin, project, action, worktree, parent):
     return terminal
 
 
+def remote_spawn_preflight(connection, deadline, pin, project, action):
+    if herdr_source_core(connection, deadline) != pin["source_core"]:
+        raise RuntimeError("remote dispatch requires the original Herdr source core")
+    snapshot = herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=2)
+    if connected_resource_route(snapshot, pin["peer"], pin["core"]) != tuple(pin["route"]):
+        raise RuntimeError("the approved remote dispatch route is unavailable or changed")
+    rows = snapshot.get("terminals")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise RuntimeError("remote dispatch inventory is unavailable")
+    parents = [row for row in rows if row.get("address") == pin["parent"]]
+    if (len(parents) != 1 or parents[0].get("state") != "live"
+            or type(parents[0].get("pid")) is not int or parents[0]["pid"] <= 0):
+        raise RuntimeError("remote dispatch requires the pinned live source parent")
+    for row in rows:
+        labels, address = row.get("labels"), row.get("address")
+        if (isinstance(labels, dict) and (labels.get("hos-project"), labels.get("hos-action")) == (project, action)
+                and isinstance(address, str) and re.fullmatch(rf"{re.escape(pin['peer'])}/t[0-9a-z]+", address)):
+            raise RuntimeError("remote dispatch already has a native terminal for this action")
+
+
+def dispatch_remote_spawn(args):
+    pin, digest = read_remote_spawn_pin(args.pin_file)
+    request = {"project": args.project}
+    holder = ("--holder", args.holder, "--generation", str(args.generation))
+    owner = managed_controller(request, "check", *holder)
+    if (owner.get("managed") is not True or owner.get("ok") is not True
+            or (owner.get("holder"), owner.get("generation"), owner.get("state"))
+            != (args.holder, args.generation, "active")):
+        raise RuntimeError("remote dispatch requires its active project holder")
+    worktree = hashlib.sha256(os.fsencode(pin["cwd"])).hexdigest()
+    target = f"worktree:{pin['core']}:{worktree}"
+    exact = {"project": args.project, "id": args.action_id, "holder": args.holder, "generation": args.generation,
+             "kind": "spawn", "target": target, "payload_sha256": digest}
+
+    def approved_state(row):
+        if not isinstance(row, dict) or any(row.get(key) != value for key, value in exact.items()):
+            raise RuntimeError("remote dispatch pin does not match the approved recorded action")
+        reference = row.get("reference")
+        if (row.get("state") == "applied" and isinstance(reference, str)
+                and re.fullmatch(rf"{pin['core']}:t[0-9a-z]+", reference)):
+            return "applied"
+        if row.get("state") in {"approved", "reserved"} and reference is None:
+            return row["state"]
+        raise RuntimeError("remote dispatch requires an unused approval or an exact applied receipt")
+
+    action = managed_controller(request, "action-status", args.action_id)
+    state = approved_state(action)
+    if state == "applied":
+        print(json.dumps(action))
+        return
+    if state != "approved":
+        raise RuntimeError("remote dispatch is pending; reconcile the approved action before a new launch")
+    with authenticated_herdr_connection(6) as (connection, deadline):
+        remote_spawn_preflight(connection, deadline, pin, args.project, args.action_id)
+    reservation = managed_controller(request, "action-reserve", args.action_id, *holder,
+                                     "--kind", "spawn", "--target", target, "--payload-sha256", digest)
+    row = reservation.get("action")
+    state = approved_state(row)
+    if reservation.get("granted") is False and state == "applied":
+        print(json.dumps(row))
+        return
+    if reservation.get("granted") is not True or state != "reserved":
+        raise RuntimeError("remote dispatch has no unique grant; inspect the approved action")
+
+    labels = {"hos-project": args.project, "hos-action": args.action_id, "hos-worktree": worktree}
+    # Herdr forwards the source caller as the qualified parent. A bare explicit parent is resolved at the destination.
+    params = {"on": pin["core"], "caller": pin["parent"], "cwd": pin["cwd"], "name": pin["name"],
+              "argv": pin["argv"], "labels": labels, "no_notify": True}
+    submitted = False
+    try:
+        with authenticated_herdr_connection(10) as (connection, deadline):
+            remote_spawn_preflight(connection, deadline, pin, args.project, args.action_id)
+            submitted = True
+            native = herdr_status_call(connection, "terminal.run", params, deadline, request_id=3)
+        address = native.get("address") if native else None
+        if not isinstance(address, str) or not re.fullmatch(rf"{re.escape(pin['peer'])}/t[0-9a-z]+", address):
+            raise RuntimeError("remote dispatch returned no exact native address")
+        reference = f"{pin['core']}:{address.split('/', 1)[1]}"
+        if observed_remote_spawn(pin, args.project, args.action_id, worktree) != reference:
+            raise RuntimeError("remote dispatch response differs from the native inventory")
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError, RecursionError) as exc:
+        outcome = "unknown" if submitted else "absent"
+        managed_controller(request, "action-resolve", args.action_id, *holder, "--outcome", outcome)
+        if submitted:
+            raise RuntimeError("remote dispatch outcome is uncertain; reconcile the original approval") from exc
+        raise RuntimeError("remote dispatch stopped before delivery; review the route before approving again") from exc
+
+    receipt = managed_controller(request, "action-resolve", args.action_id, *holder,
+                                 "--outcome", "applied", "--reference", reference)
+    if any(receipt.get(key) != value for key, value in {**exact, "state": "applied", "reference": reference}.items()):
+        raise RuntimeError("remote dispatch did not return the exact applied action; inspect its receipt")
+    print(json.dumps(receipt))
+
+
 def reconcile_remote_spawn(args):
     pin, digest = read_remote_spawn_pin(args.pin_file)
     replacement = args.replacement_source_core
@@ -5670,6 +5764,12 @@ def main():
                         help="require the original approved remote spawn pin for a worker memory probe")
     status.add_argument("--scope-fingerprint", metavar="HEX",
                         help="require the fingerprint retained from the enrolled worker scope")
+    dispatch = subs.add_parser("dispatch-remote-spawn", help="submit one approved launch to a pinned Herdr peer")
+    dispatch.add_argument("project")
+    dispatch.add_argument("action_id")
+    dispatch.add_argument("--holder", required=True)
+    dispatch.add_argument("--generation", type=int, required=True)
+    dispatch.add_argument("--pin-file", type=Path, required=True)
     reconcile = subs.add_parser("reconcile-remote-spawn", help="settle an approved pending spawn from exact Herdr inventory")
     reconcile.add_argument("project")
     reconcile.add_argument("action_id")
@@ -5842,6 +5942,7 @@ def main():
             doctor(remote_dashboard=True)
         elif args.cmd == "status" and args.remote_memory:
             doctor(remote_memory=remote_resource_snapshot(*args.remote_memory, include_route=True, **remote_sample_options))
+        elif args.cmd == "dispatch-remote-spawn": dispatch_remote_spawn(args)
         elif args.cmd == "reconcile-remote-spawn": reconcile_remote_spawn(args)
         elif args.cmd == "reconcile-remote-stop": reconcile_remote_stop(args)
         elif args.cmd in {"doctor","status"}: doctor()

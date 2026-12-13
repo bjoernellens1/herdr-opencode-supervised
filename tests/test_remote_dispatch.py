@@ -134,7 +134,7 @@ class RemoteDispatch(unittest.TestCase):
         result = self.invoke()
         self.assertEqual(result, dict(self.approval, state="applied", reference=REFERENCE))
         self.assertEqual(self.invoke(), result)
-        self.assertEqual(self.run_params, [{"on": DESTINATION, "parent": "t1", "name": self.pin["name"], "cwd": CHECKOUT,
+        self.assertEqual(self.run_params, [{"on": DESTINATION, "caller": "t1", "name": self.pin["name"], "cwd": CHECKOUT,
                                             "argv": self.pin["argv"], "labels": LABELS, "no_notify": True}])
         self.assertEqual(self.outcomes(), ["applied"])
         reserve = next(i for i, event in enumerate(self.events) if event[0] == "action-reserve")

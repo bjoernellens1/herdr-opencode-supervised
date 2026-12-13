@@ -214,20 +214,39 @@ class SharedRegistry(ShareBase):
     def test_failed_opencode_attempt_cannot_change_same_name_replacement(self):
         args = argparse.Namespace(name="worker", log=None)
         old, fresh = "a" * 32, "b" * 32
+        gateway, replacement = "c" * 32, "d" * 32
         with (patch.object(hos, "require_shared_owner"), patch.object(hos, "ensure_gateway"),
               patch.object(hos, "mem_available_gib", return_value=64.0)):
             name = hos.shared_attach("gpu", args, "worker", opencode_token=old)
-            self.assertFalse(hos.shared_opencode_attempt(name, old))
-            self.assertTrue(hos.shared_opencode_attempt(name, old, mark_failed=True))
-            self.assertTrue(hos.shared_opencode_attempt(name, old))
+            self.assertFalse(hos.shared_opencode_attempt(name, old, gateway_epoch=gateway))
+            self.assertIsNone(hos.shared_registry()[0]["opencode"]["gateway_epoch"])
+            self.assertFalse(hos.shared_opencode_attempt(name, old, gateway_epoch=gateway, bind_gateway=True))
+            self.assertTrue(hos.shared_opencode_attempt(name, old, gateway_epoch=replacement, bind_gateway=True))
+            self.assertFalse(hos.shared_opencode_attempt(name, old, gateway_epoch=gateway))
+            self.assertEqual(hos.shared_registry()[0]["opencode"]["gateway_epoch"], gateway)
+            self.assertTrue(hos.shared_opencode_attempt(name, old, gateway_epoch=gateway, mark_failed=True))
+            self.assertTrue(hos.shared_opencode_attempt(name, old, gateway_epoch=gateway))
 
             hos.shared_unregister(name, opencode_token=old)
             self.assertEqual(hos.shared_attach("gpu", args, "worker", opencode_token=fresh), name)
             with self.assertRaisesRegex(RuntimeError, "no longer live"):
-                hos.shared_opencode_attempt(name, old)
-            self.assertFalse(hos.shared_opencode_attempt(name, old, mark_failed=True))
+                hos.shared_opencode_attempt(name, old, gateway_epoch=replacement)
+            self.assertFalse(hos.shared_opencode_attempt(name, old, gateway_epoch=gateway, mark_failed=True))
             hos.shared_unregister(name, opencode_token=old)
-            self.assertFalse(hos.shared_opencode_attempt(name, fresh))
+            self.assertFalse(hos.shared_opencode_attempt(name, fresh, gateway_epoch=replacement, bind_gateway=True))
+            self.assertEqual(hos.shared_registry()[0]["opencode"]["gateway_epoch"], replacement)
+
+    def test_legacy_opencode_attempt_cannot_bind_to_a_replacement_gateway(self):
+        args = argparse.Namespace(name="legacy-worker", log=None)
+        token, gateway = "a" * 32, "b" * 32
+        with (patch.object(hos, "require_shared_owner"), patch.object(hos, "ensure_gateway"),
+              patch.object(hos, "mem_available_gib", return_value=64.0)):
+            name = hos.shared_attach("gpu", args, "worker", opencode_token=token)
+        record = hos.shared_registry()[0]
+        del record["opencode"]["gateway_epoch"]
+        hos.write_shared_registration(record)
+        self.assertTrue(hos.shared_opencode_attempt(name, token, gateway_epoch=gateway, bind_gateway=True))
+        self.assertEqual(hos.shared_registry()[0]["opencode"], record["opencode"])
 
     def test_attach_memory_admission_and_session_knob(self):
         args = argparse.Namespace(name="w1", log=None)

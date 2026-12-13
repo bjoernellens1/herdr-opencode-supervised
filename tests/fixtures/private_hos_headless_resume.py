@@ -14,8 +14,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -67,6 +69,9 @@ class ScriptedGateway(BaseHTTPRequestHandler):
         users = [json.dumps(row["content"]) for row in body["messages"] if row["role"] == "user"]
         history = [(text.count(FIRST), text.count(FOLLOWUP)) for text in users]
         initial = model == PRIMARY and history == [(1, 0)]
+        if model == PRIMARY and self.server.attempt_registration is not None:
+            registration = json.loads(self.server.attempt_registration.read_bytes())
+            self.server.primary_attempts.append(registration["opencode"])
         if model == SMALL:
             self.server.titles.append(session)
             answer = "Private headless assignment"
@@ -108,6 +113,37 @@ def gateway_status():
             if response.status == 200:
                 return json.loads(response.read(4096))
     return {}
+
+
+def process_stat(pid):
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+
+
+@contextlib.contextmanager
+def pause_native_opencode(worker, registration, executable):
+    """Keep the registered worker live while controlling which request the replacement receives."""
+    parent = worker["pid"]
+    fail_unless(type(parent) is int and parent > 1 and parent == registration["pid"]
+                and process_stat(parent)[19] == registration["start"], "the registered private worker process changed")
+    children = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
+    fail_unless(len(children) == 1, "the pinned private worker did not have one native OpenCode child")
+    child, = map(int, children)
+    process = Path(f"/proc/{child}")
+    descriptor = os.pidfd_open(child)
+    stopped = False
+    try:
+        fail_unless(int(process_stat(child)[1]) == parent and process_stat(parent)[19] == registration["start"]
+                    and (process / "exe").samefile(executable) and (process / "cwd").samefile(worker["cwd"]),
+                    "the private worker child was not the pinned OpenCode process and checkout")
+        signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
+        stopped = True
+        wait_for(lambda: process_stat(child)[0] == "T", "the private OpenCode child did not pause", 3)
+        yield child
+    finally:
+        if stopped:
+            with contextlib.suppress(ProcessLookupError):
+                signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+        os.close(descriptor)
 
 
 def installed_command(library):
@@ -158,6 +194,7 @@ def probe(args):
             or {name for _, name in socket.if_nameindex()} != {"lo"}
             or any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel"))):
         raise RuntimeError("Private loopback and no accelerator devices are required")
+    gateway_restart = args.gateway_restart or args.gateway_restart_before_cancel
     with tempfile.TemporaryDirectory(prefix="hos-headless-") as temporary, contextlib.ExitStack() as stack:
         root = Path(temporary)
         gateway_command = (sys.executable, "-B", ROOT / "scripts/hos-gateway")
@@ -171,7 +208,7 @@ def probe(args):
             installed = {"installed_assets_sha256": verify_installed_assets(args.installed_lib),
                          "installed_hos_command": str(worker_command[0]),
                          "installed_gateway_command": str(gateway_command[0])}
-        ports = (18080,) if args.gateway_restart else (18080, 18090)
+        ports = (18080,) if gateway_restart else (18080, 18090)
         for port in ports:
             provider = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", port), ScriptedGateway))
             thread = threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": .02})
@@ -179,6 +216,8 @@ def probe(args):
             stack.callback(thread.join, 2)
             stack.callback(provider.shutdown)
         provider.primary, provider.titles = [], []
+        provider.attempt_registration = None
+        provider.primary_attempts = []
         provider.initial_disconnected = threading.Event()
         env = fixture_env(root, 18090)
         env.pop("OPENCODE_CONFIG_CONTENT")
@@ -199,9 +238,12 @@ def probe(args):
         env["PATH"] = str(shim) + ":" + env["PATH"]
         runtime = Path(env["XDG_RUNTIME_DIR"]) / "hos"
         runtime.mkdir(mode=0o700)
+        registration_path = runtime / f"shared-{NAME}.json"
+        if args.gateway_restart_before_cancel:
+            provider.attempt_registration = registration_path
         fake_owner = stack.enter_context((runtime / "gpu.lock").open("w"))
         fcntl.flock(fake_owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.gateway_restart:
+        if gateway_restart:
             gateway, stop_gateway = start_gateway(stack, env, gateway_command)
 
         config = json.loads(config_source.read_bytes())
@@ -262,41 +304,64 @@ def probe(args):
         session = wait_for(initial_session, "OpenCode did not persist its in-flight session before cancellation", 12)
         worker = native("get", NAME, "--json")
         fail_unless(worker["state"] == "live" and worker["parent"] == parent and worker["cwd"] == str(checkout)
-                    and (runtime / f"shared-{NAME}.json").is_file(),
+                    and registration_path.is_file(),
                     "headless worker was not a live child of the disposable parent")
         native("kill", parent, "--json")
         after = native("get", NAME, "--json")
         fail_unless(native("get", parent, "--json")["state"] == "finished" and after["state"] == "live"
                     and (worker["address"], worker["pid"]) == (after["address"], after["pid"]),
                     "original headless terminal did not survive native parent loss")
-        if args.gateway_restart:
+        replacement = None
+        stale_attempt = {}
+        if gateway_restart:
             status = gateway_status()
             fail_unless(status.get("held") is False and status.get("passthrough_active") == 1,
                         "the private gateway did not have the original shared request in flight")
-            stop_gateway()
-            fail_unless(gateway.poll() is not None and not gateway_status() and provider.initial_disconnected.wait(4),
+            if args.gateway_restart_before_cancel:
+                registration = json.loads(registration_path.read_bytes())
+                fail_unless(registration["name"] == NAME and registration["opencode"]["failed"] is False
+                            and re.fullmatch(r"[a-f0-9]{32}", registration["opencode"].get("gateway_epoch") or "")
+                            and provider.primary == [("initial", session)],
+                            "the first private gateway did not bind the admitted worker")
+                with pause_native_opencode(worker, registration, args.opencode) as child:
+                    gateway.kill()
+                    fail_unless(gateway.wait(timeout=3) == -signal.SIGKILL and not gateway_status()
+                                and provider.initial_disconnected.wait(4),
+                                "the private gateway crash did not interrupt the owned upstream request")
+                    replacement, _ = start_gateway(stack, env, gateway_command)
+                    live = native("get", worker["address"], "--json")
+                    fail_unless(replacement.pid != gateway.pid and live["state"] == "live"
+                                and live["pid"] == worker["pid"] and live["cwd"] == worker["cwd"]
+                                and process_stat(child)[0] == "T" and json.loads(registration_path.read_bytes()) == registration,
+                                "the original native worker or its live registration changed during gateway replacement")
+                    stale_attempt = {"gateway_restarted_before_cancel": True, "old_gateway_pid": gateway.pid,
+                                     "replacement_gateway_pid": replacement.pid, "old_native_worker_live_at_replacement": True}
+            else:
+                stop_gateway()
+                fail_unless(not gateway_status(), "the stopped private gateway still answered")
+            fail_unless(gateway.poll() is not None and provider.initial_disconnected.wait(4),
                         "gateway process loss did not disconnect the original upstream request")
-        # Retire the existing worker before restoring the route. OpenCode can
-        # otherwise retry the interrupted call when the replacement starts.
+        # Retire the interrupted worker before the explicit continuation.
         hos("cancel", NAME)
         stopped = record()
-        allowed_states = {"cancelled", "failed"} if args.gateway_restart else {"cancelled"}
+        allowed_states = {"cancelled", "failed"} if gateway_restart else {"cancelled"}
         fail_unless(stopped["state"] in allowed_states and stopped["session"] == session
                     and native("get", NAME, "--json")["state"] == "finished"
                     and provider.initial_disconnected.wait(4) and not list(runtime.glob("shared-*.json")),
                     "operator cancel did not retire the original worker and preserve its session")
         recovery = {"cancelled_in_flight": True}
-        if args.gateway_restart:
+        if gateway_restart:
             old_events = [json.loads(line) for line in Path(stopped["log"]).read_text().splitlines() if line.startswith("{")]
             fail_unless(not any(event["type"] == "step_finish" and event["part"].get("reason") == "stop" for event in old_events),
                         "the interrupted native turn unexpectedly completed")
             metrics = Path(env["HOME"]) / ".local/state/hos/metrics.jsonl"
             metric_offset = metrics.stat().st_size if metrics.exists() else 0
             initial_titles = len(provider.titles)
-            replacement, _ = start_gateway(stack, env, gateway_command)
+            if replacement is None:
+                replacement, _ = start_gateway(stack, env, gateway_command)
             fail_unless(gateway.pid != replacement.pid, "gateway recovery did not start a new process")
             recovery = {"gateway_process_restarted": True, "initial_model_turn_interrupted": True,
-                        "operator_retired_interrupted_worker": True}
+                        "operator_retired_interrupted_worker": True, **stale_attempt}
         hos("steer", NAME, FOLLOWUP)
 
         def completed():
@@ -329,7 +394,7 @@ def probe(args):
         worktree_lock = "wt-" + hashlib.sha1(os.fsencode(checkout)).hexdigest()[:16] + ".lock"
         with (runtime / worktree_lock).open("r+") as lease:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.gateway_restart:
+        if gateway_restart:
             receipts = [json.loads(line) for line in metrics.read_bytes()[metric_offset:].splitlines()]
             session_digest = hashlib.sha256(sid.encode()).hexdigest()
             status = gateway_status()
@@ -340,6 +405,16 @@ def probe(args):
                         and status.get("held") is False and status.get("passthrough_active") == 0,
                         "replacement gateway did not record one successful receipt for the original session")
             recovery["replacement_gateway_receipts"] = len(receipts)
+        if args.gateway_restart_before_cancel:
+            old, fresh = provider.primary_attempts
+            old_epoch, fresh_epoch = old.get("gateway_epoch"), fresh.get("gateway_epoch")
+            fail_unless(old == registration["opencode"] and not fresh["failed"] and old["token"] != fresh["token"]
+                        and all(isinstance(epoch, str) and re.fullmatch(r"[a-f0-9]{32}", epoch)
+                                for epoch in (old_epoch, fresh_epoch)) and old_epoch != fresh_epoch,
+                        "the replacement did not admit exactly one newly bound attempt on a different gateway epoch")
+            recovery.update(old_gateway_epoch=old_epoch, replacement_gateway_epoch=fresh_epoch,
+                            fresh_attempt_token_changed=True, old_attempt_upstream_replays=0,
+                            replacement_primary_requests=1)
         return {"verified": True, "parent_loss": True, **recovery, **installed, "persisted_session_reused": True,
                 "same_assignment_and_worktree": True, "transcript_revision_preserved": True,
                 "native_user_turns": len(users), "primary_requests": len(provider.primary), "exact_followup_receipts": len(answers),
@@ -351,12 +426,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True)
     parser.add_argument("--opencode", required=True)
-    parser.add_argument("--gateway-restart", action="store_true", help="interrupt an in-flight turn by replacing the private HOS gateway")
+    gateway_mode = parser.add_mutually_exclusive_group()
+    gateway_mode.add_argument("--gateway-restart", action="store_true", help="interrupt an in-flight turn by replacing the private HOS gateway")
+    gateway_mode.add_argument("--gateway-restart-before-cancel", action="store_true",
+                              help="restart the private gateway before cancellation and fence the exact live attempt")
     parser.add_argument("--installed-lib", type=Path, help="verify the canonical installed runtime in a private gateway replay")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.installed_lib and (not args.installed_lib.is_absolute() or not args.gateway_restart):
-        parser.error("--installed-lib requires an absolute library and --gateway-restart")
+    if args.installed_lib and (not args.installed_lib.is_absolute() or not (args.gateway_restart or args.gateway_restart_before_cancel)):
+        parser.error("--installed-lib requires an absolute library and a gateway restart mode")
     if not all(Path(exe).is_absolute() for exe in (args.hc, args.opencode)):
         parser.error("use absolute installed executable paths")
     if args.outside_netns is None:
@@ -378,11 +456,14 @@ def main(argv=None):
                         f"/hos/tests/fixtures/{Path(__file__).name}", "--hc", "/hc", "--opencode", "/opencode",
                         "--installed-lib", str(args.installed_lib), *namespace]
         else:
+            python = "/usr/bin/python3" if args.gateway_restart_before_cancel else sys.executable
             command += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-                        "--tmpfs", "/tmp", "--tmpfs", "/run/user", "--", sys.executable, str(Path(__file__).resolve()),
+                        "--tmpfs", "/tmp", "--tmpfs", "/run/user", "--", python, str(Path(__file__).resolve()),
                         "--hc", args.hc, "--opencode", args.opencode, *namespace]
         if args.gateway_restart:
             command.append("--gateway-restart")
+        if args.gateway_restart_before_cancel:
+            command.append("--gateway-restart-before-cancel")
         return subprocess.run(command, timeout=60, check=False).returncode
     print(json.dumps(probe(args), indent=2))
     return 0

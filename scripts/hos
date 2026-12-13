@@ -435,30 +435,42 @@ def shared_attach(backend, args, model, *, pi_pin=None, opencode_token=None):
         if pi_pin is not None:
             rec["pi"] = pi_pin
         if opencode_token is not None:
-            rec["opencode"] = {"token": opencode_token, "failed": False}
+            rec["opencode"] = {"token": opencode_token, "failed": False, "gateway_epoch": None}
         write_shared_registration(rec)
     return identity
 
-def shared_opencode_attempt(name, token, *, mark_failed=False):
+def shared_opencode_attempt(name, token, *, gateway_epoch, bind_gateway=False, mark_failed=False):
     """Check or retire the exact registered shared GPU OpenCode worker attempt."""
     if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,120}", name)
-            or not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)):
+            or not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)
+            or not isinstance(gateway_epoch, str) or not re.fullmatch(r"[a-f0-9]{32}", gateway_epoch)):
         raise ValueError("Invalid shared OpenCode attempt identity")
     with contextlib.ExitStack() as stack:
         acquire(stack, ["shared-registry"], wait=True)
         record = next((rec for rec in _shared_registry() if rec["name"] == name), None)
         pin = record.get("opencode") if record is not None else None
         if record is not None and "opencode" in record and (
-                not isinstance(pin, dict) or pin.keys() != {"token", "failed"} or type(pin["failed"]) is not bool
+                not isinstance(pin, dict) or pin.keys() not in ({"token", "failed"}, {"token", "failed", "gateway_epoch"})
+                or type(pin["failed"]) is not bool
                 or not isinstance(pin["token"], str) or not re.fullmatch(r"[a-f0-9]{32}", pin["token"])
+                or (pin.get("gateway_epoch") is not None and (not isinstance(pin["gateway_epoch"], str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", pin["gateway_epoch"])))
                 or "pi" in record or record["backend"] != "gpu" or record.get("model") != "worker"):
             raise RuntimeError("Malformed shared OpenCode GPU attempt")
         if pin is None or pin["token"] != token or proc_start(record["pid"], live=True) != record["start"]:
             if mark_failed:
                 return False  # The worker may have retired while the gateway drained its request.
             raise RuntimeError("The exact shared OpenCode GPU attempt is no longer live")
-        if mark_failed and not pin["failed"]:
+        # A legacy token cannot prove it was never submitted by an earlier gateway.
+        if "gateway_epoch" not in pin or pin["gateway_epoch"] not in (None, gateway_epoch):
+            return True
+        if pin["failed"]:
+            return True
+        if mark_failed and pin["gateway_epoch"] == gateway_epoch:
             pin["failed"] = True
+            write_shared_registration(record)
+        elif bind_gateway and pin["gateway_epoch"] is None:
+            pin["gateway_epoch"] = gateway_epoch
             write_shared_registration(record)
         return pin["failed"]
 

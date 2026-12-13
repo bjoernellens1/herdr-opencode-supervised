@@ -61,6 +61,7 @@ class Lane:
         self.active = 0
         self.passthrough_active = 0  # in-flight requests proxied to another owner's server (shared mode)
         self.pi_epoch = None       # An individual gateway-owned GPU lease, separate from a Gufo invocation.
+        self.opencode_epoch = uuid.uuid4().hex  # The gateway lifetime, including passthrough requests.
         self.failed_opencode_attempts = set()  # In-flight markers and markers whose registry write failed.
         self.last = clock()
         self.observer_profile = None  # disabled unless explicitly enabled by the operator
@@ -915,20 +916,25 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         return self.reply(status, {"error": {"message": message}}, [("Connection", "close")])
 
+    def opencode_attempt_error(self, attempt, *, bind_gateway=False):
+        lane = self.lane
+        try:
+            failed = lane.hos.shared_opencode_attempt(*attempt, gateway_epoch=lane.opencode_epoch,
+                                                      bind_gateway=bind_gateway)
+            with lane.mutex:
+                failed |= attempt in lane.failed_opencode_attempts
+        except (OSError, ValueError, RuntimeError) as exc:
+            return {"error": {"code": "opencode_attempt_unavailable", "message": str(exc)}}
+        if failed:
+            return {"error": {"code": "opencode_attempt_failed",
+                              "message": "The OpenCode worker attempt ended after model loss or gateway replacement. "
+                                         "Continue with hos steer."}}
+        return None
+
     def proxy(self, data, target=None, source="agent", *, pi_registration=None, pi_chat=False, opencode_attempt=None):
         lane = self.lane
-        if opencode_attempt is not None:
-            try:
-                failed_attempt = lane.hos.shared_opencode_attempt(*opencode_attempt)
-                with lane.mutex:
-                    failed_attempt |= opencode_attempt in lane.failed_opencode_attempts
-            except (OSError, ValueError, RuntimeError) as exc:
-                return self.reply(503, {"error": {"code": "opencode_attempt_unavailable", "message": str(exc)}},
-                                  [("X-Should-Retry", "false")])
-            if failed_attempt:
-                return self.reply(503, {"error": {"code": "opencode_attempt_failed",
-                                                 "message": "The OpenCode worker attempt ended after model loss. Continue with hos steer."}},
-                                  [("X-Should-Retry", "false")])
+        if opencode_attempt is not None and (error := self.opencode_attempt_error(opencode_attempt)):
+            return self.reply(503, error, [("X-Should-Retry", "false")])
         model_id = None
         prompt_progress_requested = False
         if data:
@@ -969,7 +975,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 lane.failed_opencode_attempts.add(opencode_attempt)
             try:
-                lane.hos.shared_opencode_attempt(*opencode_attempt, mark_failed=True)
+                lane.hos.shared_opencode_attempt(*opencode_attempt, gateway_epoch=lane.opencode_epoch, mark_failed=True)
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"hos-gateway: could not persist OpenCode failure ({type(exc).__name__})", file=sys.stderr)
             else:
@@ -1014,6 +1020,9 @@ class Handler(BaseHTTPRequestHandler):
                        *(name.lower() for name in (*PI_SHARED_HEADERS, *OPENCODE_ATTEMPT_HEADERS))}
             headers = {k: v for k, v in self.headers.items()
                        if k.lower() not in dropped}
+            # Bind the registration before upload so abrupt gateway loss cannot reopen it.
+            if opencode_attempt is not None and (error := self.opencode_attempt_error(opencode_attempt, bind_gateway=True)):
+                return self.reply(503, error, [("X-Should-Retry", "false")])
             conn.request(self.command, target or self.path, body=data, headers=headers)
             request_sent = True
             reading_upstream = True

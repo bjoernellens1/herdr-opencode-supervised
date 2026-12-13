@@ -211,6 +211,14 @@ def recover_send(root, worker, env, native, controller, attempt, *, before_deliv
 
     verify_delivery()
     applied_ref = f"{reference}:turn:{turn}"
+    unrelated = f"{core}:{attempt['terminal']}:turn:{turn}"
+    fail_unless(unrelated != applied_ref, "the worker unexpectedly shares the supervisor terminal")
+    journal = controller("journal")
+    controller("action-resolve", SEND, *local_pin, "--outcome", "applied", "--reference", unrelated, expect=2)
+    fail_unless(controller("action-status", SEND) == pending and controller("journal") == journal
+                and body(rpc(adapted, request)[0]) == pending,
+                "the other terminal receipt changed the reserved Send or granted redelivery")
+    controller(*stage, expect=4)
     applied = controller("action-resolve", SEND, *local_pin, "--outcome", "applied", "--reference", applied_ref)
     fail_unless(applied["state"] == "applied" and applied["reference"] == applied_ref and controller("action-status") is None
                 and body(rpc(adapted, request)[0]) == {**applied, "delivery": {"submitted": True, "turn": turn}},
@@ -227,7 +235,7 @@ def recover_send(root, worker, env, native, controller, attempt, *, before_deliv
     return {"dispatches": 1, "worker_deliveries": 1, "adapter_killed_before_reply": True,
             "state_after_restart": pending["state"], "managed_handback_blocked_while_pending": True,
             "durable_state": applied["state"], "durable_reference": applied_ref, "claim_generation": owner["generation"],
-            "stale_generation_fenced": True, "same_worker_survived": True}
+            "stale_generation_fenced": True, "same_worker_survived": True, "other_terminal_receipt_refused": True}
 
 
 def main():

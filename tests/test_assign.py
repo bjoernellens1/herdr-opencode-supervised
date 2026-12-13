@@ -22,6 +22,7 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 hos = importlib.util.module_from_spec(spec)
 loader.exec_module(hos)
 REAL_HC = hos.hc
+REAL_GIT = hos.git
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -154,7 +155,12 @@ class LeaseHold(Base):
             seen["argv"] = argv
             Path(kw["stdout"].name).write_text('{"type":"text","sessionID":"ses_1","part":{"text":"hi"}}\n')
             return 0
-        with patch.object(hos, "git", side_effect=lambda _, *args, **kw: revision if args[-1] == "HEAD" else str(self.worktree)), \
+        def git(_, *args, **kwargs):
+            if args[0] == "symbolic-ref":
+                return "refs/heads/worker"
+            return revision if args[-1] == "HEAD" else str(self.worktree)
+
+        with patch.object(hos, "git", side_effect=git), \
              patch.object(hos, "require_opencode_v2", return_value="2.5.0"), patch.object(hos, "require_local_gpu_model"), \
              patch.object(hos, "stop"), patch.object(hos, "assert_off"), patch.object(hos, "ctl"), \
              patch.object(hos, "ready"), patch.object(hos, "run_child", side_effect=run), \
@@ -166,6 +172,7 @@ class LeaseHold(Base):
         rec = hos.load_record("w1")
         self.assertEqual((rec["state"], rec["rc"], rec["session"], rec["pid"]), ("done", 0, "ses_1", os.getpid()))
         self.assertEqual(rec["transcript_revision"], revision)
+        self.assertEqual(rec["transcript_branch"], "refs/heads/worker")
         self.assertEqual((hos.lease_status("gpu"), hos.lease_status("npu")), ("free", "free"))
 
     def test_busy_cancel_and_failure_states(self):
@@ -202,6 +209,32 @@ class LeaseHold(Base):
         self.assertIn("new", out.getvalue())
         self.assertNotIn("old line", out.getvalue())
         self.assertIsNone(hos.load_record("w1")["transcript_revision"])
+
+    def test_same_revision_branch_change_invalidates_transcript_evidence(self):
+        (self.worktree / ".git").unlink()
+
+        def git(*args):
+            return REAL_GIT(self.worktree, "-c", "user.name=HOS fixture",
+                            "-c", "user.email=fixture@example.invalid", *args, clean_env=True)
+
+        git("init", "-q", "--initial-branch=approved")
+        git("commit", "-qm", "Fixture", "--allow-empty")
+        revision = git("rev-parse", "HEAD")
+
+        def run(ns, track):
+            track("running")
+            Path(ns.log).write_text('{"type":"text","sessionID":"ses_1","part":{"text":"hi"}}\n')
+            self.assertEqual(hos.load_record("w1")["transcript_branch"], "refs/heads/approved")
+            git("switch", "-q", "-c", "alias")
+            return 0
+
+        with patch.object(hos, "git", new=REAL_GIT), patch.object(hos, "worker", side_effect=run):
+            self.assertEqual(self.run_hold(), 0)
+        record = hos.load_record("w1")
+        self.assertEqual(git("rev-parse", "HEAD"), revision)
+        self.assertEqual(record["session"], "ses_1")
+        self.assertIsNone(record["transcript_revision"])
+        self.assertIsNone(record["transcript_branch"])
 
 class EffortPersistence(Base):
     """An explicit --effort override is persisted by assign and must reach the worker on every turn."""

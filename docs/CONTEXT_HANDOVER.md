@@ -145,11 +145,14 @@ assignment metadata. The helper does not search for an interactive session whose
 no native log.
 
 The private, content-addressed file records session and task identity, the source-byte hash
-and assistant-event markers. New assignments record the Git revision when the worker
-enters its native turn with the worktree lock held. Capture verifies that revision against
-the checkout. A continuation across revisions keeps its session but clears the shared
-log's revision binding. Handover marks a revision-bound capture `stale` when the approved
-checkpoint advances. Older or mixed-revision logs still export session metadata, with
+and assistant-event markers. New assignments record the Git revision and named branch
+when the worker enters its native turn with the worktree lock held. Capture checks those
+anchors against the current checkout. A change observed across turn boundaries clears the
+shared log's checkout binding while preserving the session. The branch in the projection
+identifies the worker's checkout. The supervisor checkpoint may name a different branch at
+the same revision. Handover verifies the exact approved artifact, session and revision, and
+marks it `stale` when the approved revision differs. Detached and older captures retain the
+revision check. Logs without a verified revision still export session metadata with
 revision verification `unavailable`.
 
 Assistant prose, user messages, tool arguments and absolute log paths stay out of the

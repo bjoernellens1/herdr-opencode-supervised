@@ -279,6 +279,13 @@ process, Herdr core, HOS worker commands and OpenCode session storage are real.
 This verifies operator session continuation across gateway process loss. The
 existing approved handback fixture tests managed effects and report fencing.
 
+On 2026-12-13, the same private replay passed using the verified installed
+HOS commands and packaged OpenCode configuration. Pass `--installed-lib`
+with the canonical installed library to exercise that path. The replacement
+gateway recorded one receipt matched to the original native OpenCode
+session. The replay retired the interrupted worker before replacement and
+used one explicit steer. It used scripted inference.
+
 The live continuation check needs a separately approved managed-sharing
 window. An active `hos experiment` reservation blocks shared admission in
 both the launcher and gateway. In an approved sharing window, reuse the

@@ -184,6 +184,15 @@ def recover(root, worker, env, native, controller, attempt, *, before_delivery=F
     native_exit = verify_exit()
     # subprocess.run has reaped the killed adapter. The returned native exit
     # and core identity are the operator's proof before resolving the action.
+    unrelated = f"{core}:{attempt['terminal']}"
+    fail_unless(unrelated != reference, "the worker unexpectedly shares the supervisor terminal")
+    journal = controller("journal")
+    controller("action-resolve", action, *pin, "--outcome", "applied", "--reference", unrelated, expect=2)
+    retry = invoke()
+    fail_unless(controller("action-status", action) == before and controller("journal") == journal
+                and not retry["isError"] and json.loads(retry["content"][0]["text"]) == before,
+                "the other terminal receipt changed the reserved Stop or granted redelivery")
+    controller("transfer", "--to", "codex:recovered", expect=4)
     controller("action-resolve", action, *pin, "--outcome", "applied", "--reference", reference)
     after = controller("action-status", action)
     retry = invoke()
@@ -202,7 +211,8 @@ def recover(root, worker, env, native, controller, attempt, *, before_delivery=F
     return {"dispatches": len(dispatches), "native_worker_exit": native_exit["reason"], "crashed_before_mcp_reply": True,
             "state_after_restart": before["state"], "ownership_blocked_while_pending": True,
             "durable_state": after["state"], "durable_reference": after["reference"],
-            "new_generation": new_owner["generation"], "stale_generation_fenced": True, "supervisor_survived": True}
+            "new_generation": new_owner["generation"], "stale_generation_fenced": True, "supervisor_survived": True,
+            "other_terminal_receipt_refused": True}
 
 
 def main():

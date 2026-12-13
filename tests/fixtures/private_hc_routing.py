@@ -216,7 +216,8 @@ def probe(args):
                               peer_restart=args.peer_restart, stop_reconnect=args.stop_reconnect,
                               installed_runtime=args.installed_hos, partial_edits=args.partial_edits,
                               source_restart=args.source_restart, spawn_receipt_loss=args.spawn_receipt_loss,
-                              operator_reconcile=args.operator_reconcile, ssh_transport=ssh_transport)
+                              operator_reconcile=args.operator_reconcile, ssh_transport=ssh_transport,
+                              finish_before_reconcile=args.finish_before_reconcile)
 
         native(source_env, "send", left, "HOS-START-CHILD")
         launched = await_screen(source_env, left, "CHILD ADDRESS ")
@@ -267,6 +268,8 @@ def main():
     fault.add_argument("--private-linux-ssh", action="store_true",
                        help="verify pinned native delegation across private Linux SSH host-key replacement")
     parser.add_argument("--operator-reconcile", action="store_true", help="use the HOS operator command for spawn recovery")
+    parser.add_argument("--finish-before-reconcile", action="store_true",
+                        help="let the approved remote worker exit naturally before recovery")
     parser.add_argument("--installed-hos", type=Path, help="directory containing the installed HOS scripts to verify")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -276,6 +279,8 @@ def main():
         parser.error("--installed-hos requires --partition and an absolute directory")
     if args.operator_reconcile and not args.spawn_receipt_loss:
         parser.error("--operator-reconcile requires --spawn-receipt-loss")
+    if args.finish_before_reconcile and not args.operator_reconcile:
+        parser.error("--finish-before-reconcile requires --operator-reconcile")
     if args.outside_netns is None:
         bwrap = shutil.which("bwrap")
         if not bwrap:
@@ -315,6 +320,8 @@ def main():
             argv.append("--private-linux-ssh")
         if args.operator_reconcile:
             argv.append("--operator-reconcile")
+        if args.finish_before_reconcile:
+            argv.append("--finish-before-reconcile")
         if args.installed_hos is not None:
             argv += ["--installed-hos", str(PRIVATE_RUNTIME)]
         return subprocess.run(argv, timeout=50).returncode

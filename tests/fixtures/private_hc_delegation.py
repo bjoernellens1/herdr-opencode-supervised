@@ -143,7 +143,8 @@ def callback(evidence):
         os.fsync(log.fileno())
     print('PINNED-CALLBACK-DONE', flush=True)
 
-for line in sys.stdin:
+commands = ["HOS-EXECUTE-PINNED"] if spec.get("finish_on_start") else sys.stdin
+for line in commands:
     command = line.rstrip('\r\n')
     probe = re.fullmatch(r'HOS-SAMPLE-RESOURCES ([a-f0-9]{32})', command) if partition else None
     if probe:
@@ -181,6 +182,8 @@ for line in sys.stdin:
         os.fsync(stream.fileno())
     pending = evidence
     callback(evidence)
+if spec.get("finish_on_start"):
+    sys.exit(0)
 raise RuntimeError('the private worker lost input before the drift check')
 '''
 
@@ -693,7 +696,7 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
 def delegation(root, source_env, destination_env, source_core, destination_core, parent, destination_peer,
                run, native, collision, screen, await_screen, *, partition=False, peer_restart=False,
                stop_reconnect=False, installed_runtime=None, partial_edits=False, source_restart=False,
-               spawn_receipt_loss=False, operator_reconcile=False, ssh_transport=None):
+               spawn_receipt_loss=False, operator_reconcile=False, ssh_transport=None, finish_before_reconcile=False):
     fail_unless(not partial_edits or partition and installed_runtime is None,
                 "partial edits require the isolated source partition fixture")
     scripts = SCRIPTS
@@ -754,6 +757,9 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     spec = {"project": PROJECT, "action": ACTION, "labels": labels, "source_core": source_core, "parent": parent,
             "destination_core": destination_core, "checkout": str(checkout), "git_common_dir": remote_common,
             "origin": ORIGIN, "lineage": approved, "revision": approved, "task": TASK_PATH, "evidence": str(evidence)}
+    if finish_before_reconcile:
+        spec["finish_on_start"] = True
+    expected_state = "finished" if finish_before_reconcile else "live"
     if partition:
         spec["partition"] = {key: str(remote_repo.parent / f"partition-{key}") for key in ("started", "finish", "callbacks")}
     if partial_edits:
@@ -803,11 +809,12 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
 
         def find_spawn():
             # The raw inventory preserves the native core ID.
-            inventory = resource_rpc(source_env["HC_SOCKET"], "terminal.list", {})["result"]
+            options = {"all": True} if finish_before_reconcile else {}
+            inventory = resource_rpc(source_env["HC_SOCKET"], "terminal.list", options)["result"]
             peers = [row for row in inventory["machines"] if row["name"] == "peer"]
             if len(peers) != 1 or (peers[0]["id"], peers[0]["state"]) != (destination_core, "connected"):
                 return None
-            matches = [row for row in inventory["terminals"] if row.get("state") == "live"
+            matches = [row for row in inventory["terminals"] if row.get("state") == expected_state
                        and re.fullmatch(r"peer/t[0-9a-z]+", row.get("address", ""))
                        and (row.get("parent"), row.get("cwd"), row.get("labels"), row.get("argv"))
                        == (parent, str(checkout), labels, argv)]
@@ -822,6 +829,18 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                         and product_reconcile(pin_path, "2", expected=1) is None
                         and controller("action-status", ACTION) == pending and pending["state"] == "uncertain",
                         "wrong pin or stale generation changed the unresolved action")
+            if finish_before_reconcile:
+                # The destination inventory independently confirms exit before source-side reconciliation.
+                def exited_worker():
+                    worker = native(destination_env, "get", sentinel)
+                    fail_unless(worker["labels"] == labels, "the native tombstone probe reached a different worker")
+                    if worker.get("state") != "finished":
+                        return False
+                    fail_unless((worker.get("reason"), worker.get("exit_code")) == ("exited", 0),
+                                "the worker did not naturally finish: " + screen(destination_env, worker["address"])[-500:])
+                    return True
+
+                wait_for(exited_worker, "the native worker did not naturally exit before recovery")
             product_receipt = product_reconcile(pin_path)
             resolved_core, resolved_terminal = product_receipt["reference"].split(":")
             fail_unless(resolved_core == destination_core, "production reconciliation selected the wrong core")
@@ -840,11 +859,12 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
     remote, routed = native(destination_env, "get", remote_id), native(source_env, "get", qualified)
     fail_unless(routed["address"] == qualified and routed["parent"] == parent and remote["address"] == remote_id
                 and remote["name"] == sentinel_before["name"] and remote["pid"] != sentinel_before["pid"]
-                and remote["cwd"] == str(checkout) and remote["labels"] == labels and remote["state"] == "live"
+                and remote["cwd"] == str(checkout) and remote["labels"] == labels and remote["state"] == expected_state
                 and all(remote[key] == routed[key] for key in ("pid", "cwd", "labels", "argv")),
                 "machine-qualified route did not resolve the approved remote worker")
     await_screen(source_env, qualified, "PINNED-READY " + approved)
-    fail_unless(not evidence.exists(), "workload executed before the scoped steering request")
+    fail_unless(evidence.exists() == finish_before_reconcile,
+                "remote workload did not obey the exact approved launch or steering scope")
     reference = f"{destination_core}:{remote_id}"
     applied = product_receipt or controller("action-resolve", ACTION, *pin, "--outcome", "applied", "--reference", reference)
     fail_unless(applied["state"] == "applied" and applied["reference"] == reference and applied["payload_sha256"] == digest,
@@ -940,7 +960,8 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
         controller("action-approve", *pending_approval)
         fail_unless(controller("action-reserve", *pending_approval)["granted"] is True,
                     "the source did not grant the in-flight delivery")
-    sent = native(source_env, "send", qualified, command)
+    if not finish_before_reconcile:
+        sent = native(source_env, "send", qualified, command)
     partition_evidence = {}
     if partition:
         pin, partition_evidence = finish_across_partition(root, source_env, destination_env, native, screen, await_screen,
@@ -996,6 +1017,8 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                           "exact_spawn_recovered_from_inventory": True, "applied_spawn_receipts": len(effects)}
         if operator_reconcile:
             fault_evidence["operator_command_refused_wrong_pin_and_generation"] = True
+        if finish_before_reconcile:
+            fault_evidence["natural_exit_observed_before_reconciliation"] = True
     elif not source_restart:
         # The worker must refuse the next scoped input on its own destination-side HEAD check.
         git(destination_env, checkout, "checkout", "--quiet", "--detach", drifted)

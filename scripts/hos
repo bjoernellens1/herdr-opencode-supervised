@@ -3967,7 +3967,7 @@ def observed_remote_spawn(pin, project, action, worktree):
     with authenticated_herdr_connection(6) as (connection, deadline):
         if herdr_source_core(connection, deadline) != pin["source_core"]:
             raise RuntimeError("current Herdr core does not match the approved remote spawn source")
-        snapshot = herdr_status_call(connection, "terminal.list", {}, deadline, request_id=2)
+        snapshot = herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=2)
     if connected_resource_route(snapshot, pin["peer"], pin["core"]) != tuple(pin["route"]):
         raise RuntimeError("the approved remote spawn route is unavailable or changed")
     labels = {"hos-project": project, "hos-action": action, "hos-worktree": worktree}
@@ -3978,12 +3978,17 @@ def observed_remote_spawn(pin, project, action, worktree):
                and re.fullmatch(rf"{re.escape(pin['peer'])}/t[0-9a-z]+", row["address"])
                and (row.get("parent"), row.get("cwd"), row.get("name"), row.get("labels"), row.get("argv"))
                == (pin["parent"], pin["cwd"], pin["name"], labels, pin["argv"])]
-    if (len(matches) != 1 or matches[0].get("state") != "live" or type(matches[0].get("pid")) is not int
-            or matches[0]["pid"] <= 0):
-        raise RuntimeError("remote spawn has no unique matching live terminal")
-    address = matches[0]["address"]
+    if len(matches) != 1:
+        raise RuntimeError("remote spawn has no unique matching native terminal")
+    terminal, = matches
+    address = terminal["address"]
     if sum(row.get("address") == address for row in rows) != 1:
         raise RuntimeError("remote spawn address is ambiguous in native inventory")
+    state, pid, exit_code = (terminal.get(key) for key in ("state", "pid", "exit_code"))
+    exited = (state == "finished" and terminal.get("reason") == "exited"
+              and type(exit_code) is int and 0 <= exit_code <= 255)
+    if type(pid) is not int or pid <= 0 or (state != "live" and not exited):
+        raise RuntimeError("remote spawn has no verified live or naturally exited native process")
     return f"{pin['core']}:{address.split('/', 1)[1]}"
 
 
@@ -5187,7 +5192,7 @@ def main():
                                help="include one host memory sample from the pinned Herdr peer in the human overview")
     status.add_argument("--remote-route-pin", type=Path, metavar="FILE",
                         help="require the approved source core and peer transport for remote resource sampling")
-    reconcile = subs.add_parser("reconcile-remote-spawn", help="settle an approved pending spawn from exact live Herdr inventory")
+    reconcile = subs.add_parser("reconcile-remote-spawn", help="settle an approved pending spawn from exact Herdr inventory")
     reconcile.add_argument("project")
     reconcile.add_argument("action_id")
     reconcile.add_argument("--holder", required=True)

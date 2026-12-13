@@ -143,8 +143,28 @@ python3 -B tests/fixtures/private_hc_authenticated_partition.py \
   --ssh-host-key-alias "$HOS_TEST_SSH_HOST_KEY_ALIAS" --remote-hc "$HOS_TEST_REMOTE_HC"
 ```
 
-Authenticated report replay remains open. The pinned Mac SSH route timed out
-during preflight.
+The pinned Mac SSH route timed out during this replay's preflight.
+
+#### Authenticated report replay between Linux hosts
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --linux-ssh --hc /absolute/path/to/hc --ssh-host approved-linux-alias
+```
+
+On 2026-12-13, two physical Linux hosts ran the same pinned Herdr 0.1.23
+binary over strict OpenSSH. One revision-pinned scripted worker completed
+while the private route was disconnected. Its first native callback returned
+`unavailable`. Reconnect preserved the original worker, parent, and cores.
+One explicit callback replay delivered the exact receipt to the source
+verifier. The verifier committed one report with the applied spawn reference
+and acknowledged it under the original holder. Both writes deduplicated on
+retry. The separate same-address source terminal stayed live, the destination
+checkout stayed clean, and both cores and remote scratch were removed.
+
+This verifies the same-authority scripted worker path. Model admission,
+physical host restart, and authenticated cross-host authority transfer
+retain separate acceptance checks.
 
 ## Destination core replacement fixture
 

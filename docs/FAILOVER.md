@@ -997,12 +997,15 @@ checkpoint in the same transaction. The controller holds that checkpoint
 while the action is reserved or uncertain. Reconciliation to applied or
 absent allows checkpoint updates again.
 
-For a pending action with an exact native terminal target, an applied Send
-receipt must name that terminal and its native turn. An applied Stop receipt
-must name the approved terminal. The native recovery fixtures refused a
-receipt for another terminal on the same core and kept the action pending
-until the original receipt was verified. The exact reconciliation preserved
-the transfer fence and added one applied journal entry.
+For a pending action with an exact native terminal target, a structured
+Send receipt must name that terminal and its native turn. An operator can
+also reconcile an applied Send with a stable witness ID containing no
+colon. The MCP replay then reports the applied outcome without native
+delivery details. An applied Stop receipt must name the approved terminal.
+The native recovery fixtures refused a receipt for another terminal on
+the same core and kept the action pending until the original receipt was
+verified. Reconciliation preserved the transfer fence and added one
+applied journal entry.
 
 ### Offline recovery acceptance
 

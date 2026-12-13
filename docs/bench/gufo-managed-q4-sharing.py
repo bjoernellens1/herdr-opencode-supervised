@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify two synthetic clients on a cold managed one-slot Q4/MTP gateway."""
+"""Qualify healthy sharing and recovery on a cold managed one-slot Q4/MTP gateway."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
@@ -242,14 +242,22 @@ def verify_gpu_process(gpu, invocation, process_env, argv, home, override, relat
             "the managed GPU invocation changed before verification")
     require(process_env.get("HOME") == str(home) and (process_env.get("HOS_HOST_ENV") or None) == override,
             "the running GPU process has a different default HOME or profile")
-    expected = {"--speculative": "mtp", "--context": str(context), "--sessions": "1",
-                "--served-model-name": MODEL, "--model": f"/models/{relative}"}
-    require("--dflash-model" not in argv and all(
-        [arg for option, arg in zip(argv, argv[1:]) if option == flag] == [value]
-        for flag, value in expected.items()), "the running GPU process arguments differ from the frozen profile")
+    arguments = list(zip(argv, argv[1:]))
+    models = [Path(arg) for option, arg in arguments if option == "--model"]
+    sessions = [arg for option, arg in arguments if option == "--sessions"]
+    expected = {"--speculative": "mtp", "--context": str(context), "--served-model-name": MODEL}
+    require(models == [Path("/models") / relative] and sessions in (["1"], ["01"])
+            and "--dflash-model" not in argv and "--mmproj" not in argv and all(
+                [arg for option, arg in arguments if option == flag] == [value]
+                for flag, value in expected.items()), "the running GPU process arguments differ from the frozen profile")
 
 
-def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cache=False, process_loss=None):
+def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cache=False,
+               process_loss=None, shared_pi=None):
+    require(sum(bool(mode) for mode in (cancel_pending, process_loss, shared_pi)) <= 1,
+            "choose one managed sharing benchmark mode")
+    native_pi = process_loss or shared_pi
+    require(not native_pi or not q8_cache, "installed shared Pi requires the Q4 benchmark profile")
     hos = runpy.run_path(str(ROOT / "scripts/hos"))
     gateway_port = hos["GATEWAY_PORTS"]["gpu"]
     gpu_epoch = hos["gufo_service_epoch"]
@@ -273,15 +281,14 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
 
     initial_gateway = gateway_epoch()
     gateway_env = process_environment(initial_gateway[1])
-    if process_loss:
+    if native_pi:
         installed = hos["HOME"] / ".local/lib/herdr-opencode-supervised"
-        for name in ("hos", "hos-gateway", "gpu-server", "hos_pi_worker.py"):
-            require((installed / name).read_bytes() == (ROOT / "scripts" / name).read_bytes(),
-                    f"installed {name} differs from the reviewed checkout")
+        preflight = runpy.run_path(str(Path(__file__).with_name("gufo-managed-worker-preflight.py")))
+        installed_assets = preflight["verify_assets"](installed)
         command = Path(f"/proc/{initial_gateway[1]}/cmdline").read_bytes().split(b"\0")
         require(os.fsencode(installed / "hos-gateway") in command,
                 "the running gateway does not use the installed entry point")
-        hc, package = process_loss
+        hc, package = native_pi
         require(hc.is_file() and os.access(hc, os.X_OK), "private Herdr launcher is not executable")
         runpy.run_path(str(installed / "hos_pi_worker.py"))["package_cli"](package)
 
@@ -319,7 +326,7 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                 and hos["lease_status"]("gpu") == "free" and not hos["preempt_requested"]("gpu")
                 and not hos["shared_active"]("gpu"), "GPU lane is not cold, free and unreserved")
         hos["assert_off"]("gpu")
-        if process_loss:
+        if native_pi:
             holders = subprocess.run(["/usr/bin/fuser", "/dev/kfd"], capture_output=True, timeout=5)
             require(holders.returncode == 1 and not (holders.stdout or holders.stderr),
                     "the cold GPU has unrelated or unverifiable HIP holders")
@@ -359,9 +366,11 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
             code, raw = hos["gufo_probe"]("/props")
             props = hos["telemetry_json"](raw)
             identity = hos["gufo_model_info"](raw)
+            model_path = props.get("model_path") if isinstance(props, dict) else None
             require(code == 200 and identity == {"model": MODEL, "context_per_slot_tokens": context,
                                                  "configured_slots": 1, "vision": False}
-                    and props.get("model_path") == f"/models/{relative}" and "0.41.0" in str(props.get("build_info", "")),
+                    and isinstance(model_path, str) and Path(model_path) == Path("/models") / relative
+                    and "0.41.0" in str(props.get("build_info", "")),
                     "the ready Gufo service differs from the frozen profile")
             return invocation
 
@@ -387,12 +396,11 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                     counts["task_id"] = hos["telemetry_json"](slots)[0].get("id_task")
                 return counts
 
-            if process_loss:
-                helper = runpy.run_path(str(Path(__file__).with_name("gufo-managed-worker-restart.py")))
-                result = helper["exercise"](
+            if native_pi:
+                result = preflight["RESTART"]["exercise"](
                     hos=hos, installed=installed, hc=hc, package=package, profile=profile, runtime=runtime,
                     old_invocation=invocation, nonce=nonce, keep_owner=keep_owner, status=status,
-                    sample=sample, demand_replacement=demand,
+                    sample=sample, demand_replacement=demand if process_loss else None, healthy=bool(shared_pi),
                 )
             else:
                 with ExitStack() as worker:
@@ -412,6 +420,9 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
 
             release(status, gpu_epoch, assert_released, gateway_epoch, initial_gateway, invocation, ttl + 55)
     require(hashlib.sha256(profile.read_bytes()).hexdigest() == config_hash, "profile changed during the trial")
+    if native_pi:
+        require(preflight["verify_assets"](installed) == installed_assets, "installed Pi assets changed during the trial")
+        result["installed_asset_sha256"] = installed_assets
     return {**result, "gpu_invocation": invocation, "gateway_invocation": initial_gateway[0],
             "profile_source": "explicit" if override else "installed-default", "profile_sha256": config_hash,
             "memory_floor_gib": floor, "gpu_released": True, "passed": True}
@@ -421,23 +432,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--approved-managed-window", action="store_true", help="confirm a dedicated live HOS benchmark window")
     parser.add_argument("--profile", type=Path, help="optionally assert the absolute profile path selected by both units")
-    parser.add_argument("--cancel-pending", action="store_true", help="qualify cancellation of one queued request")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--cancel-pending", action="store_true", help="qualify cancellation of one queued request")
     parser.add_argument("--verify-overflow", action="store_true", help="also require 429 from a private one-request queue")
-    parser.add_argument("--process-loss", action="store_true", help="cut only the test Gufo process during a native Pi turn")
+    modes.add_argument("--process-loss", action="store_true", help="cut only the test Gufo process during a native Pi turn")
+    modes.add_argument("--shared-pi", action="store_true", help="verify two healthy native Pi turns on one installed invocation")
     parser.add_argument("--hc", type=Path, help="absolute Herdr CLI path for the disposable core")
     parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi 1.10.0 npm prefix")
     args = parser.parse_args()
     if not args.approved_managed_window or (args.profile is not None and not args.profile.is_absolute()):
         parser.error("requires an approved managed window and an absolute --profile when supplied")
-    if args.process_loss:
-        if args.cancel_pending or args.verify_overflow or not all(
+    if args.process_loss or args.shared_pi:
+        if args.verify_overflow or not all(
             path is not None and path.is_absolute() for path in (args.hc, args.pi_prefix)
         ):
-            parser.error("--process-loss requires absolute --hc and --pi-prefix and runs on its own")
-        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+            parser.error("Pi modes require absolute --hc and --pi-prefix and run on their own")
+        if args.process_loss and (not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal")):
             parser.error("--process-loss requires Linux Python with pidfd support, such as /usr/bin/python3")
     elif args.hc is not None or args.pi_prefix is not None:
-        parser.error("--hc and --pi-prefix require --process-loss")
+        parser.error("--hc and --pi-prefix require --shared-pi or --process-loss")
 
     def interrupt(_signal, _frame):
         raise KeyboardInterrupt
@@ -446,7 +459,9 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     try:
         process_loss = (args.hc, args.pi_prefix) if args.process_loss else None
-        report = live_probe(args.profile, args.cancel_pending, args.verify_overflow, process_loss=process_loss)
+        shared_pi = (args.hc, args.pi_prefix) if args.shared_pi else None
+        report = live_probe(args.profile, args.cancel_pending, args.verify_overflow,
+                            process_loss=process_loss, shared_pi=shared_pi)
     except KeyboardInterrupt:
         print("managed Q4 probe interrupted", file=sys.stderr)
         return 130

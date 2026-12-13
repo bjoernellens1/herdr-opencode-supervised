@@ -1,12 +1,13 @@
 """Provider-free checks for the installed Gufo fault boundary."""
 
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
 from pathlib import Path
 import signal
 import subprocess
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -53,6 +54,162 @@ class NativePiReply(unittest.TestCase):
                 marker + text.replace(b'"type": "text"', b'"type": "text", "type": "text"')):
             with self.subTest(log=log), self.assertRaises(RuntimeError):
                 RESTART.native_pi_reply(log, self.SESSION)
+
+
+class HealthySharedPi(unittest.TestCase):
+    def test_requires_an_approved_window_and_rejects_mixed_fault_mode(self):
+        common = ["--hc", "/native/hc", "--pi-prefix", "/native/pi"]
+        for flags, reason in ((["--shared-pi"], "requires an approved managed window"),
+                              (["--approved-managed-window", "--shared-pi", "--process-loss"], "not allowed")):
+            with (self.subTest(flags=flags), patch.object(SHARING, "live_probe") as live,
+                  patch.object(SHARING.sys, "argv", ["probe", *flags, *common]), redirect_stderr(io.StringIO()) as errors,
+                  self.assertRaises(SystemExit) as failure):
+                SHARING.main()
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn(reason, errors.getvalue())
+            live.assert_not_called()
+
+    def test_healthy_cli_selects_only_the_nonfault_arm(self):
+        hc, package = Path("/native/hc"), Path("/native/pi")
+        argv = ["probe", "--approved-managed-window", "--shared-pi", "--hc", str(hc), "--pi-prefix", str(package)]
+        with (patch.object(SHARING, "live_probe", return_value={"passed": True}) as live,
+              patch.object(SHARING.sys, "argv", argv), patch.object(SHARING.signal, "signal"), redirect_stdout(io.StringIO())):
+            self.assertEqual(SHARING.main(), 0)
+        live.assert_called_once_with(None, False, False, process_loss=None, shared_pi=(hc, package))
+
+    def test_healthy_turns_keep_original_owner_and_never_request_process_loss(self):
+        for changed in (False, True):
+            with self.subTest(changed_owner=changed), tempfile.TemporaryDirectory() as temporary:
+                self.exercise(Path(temporary), changed=changed)
+
+    def test_healthy_turn_rejects_nonclean_or_malformed_native_exits(self):
+        cases = ((0, {"reason": "killed", "exit_code": 0}), (1, {"reason": "exited", "exit_code": 1}),
+                 (0, {"reason": "exited", "exit_code": False}), (1, {"reason": "exited", "exit_code": "0"}),
+                 (1, {"exit_code": 0}))
+        for turn, exit_fields in cases:
+            with self.subTest(turn=turn, exit_fields=exit_fields), tempfile.TemporaryDirectory() as temporary:
+                self.exercise(Path(temporary), bad_exit=(turn, exit_fields))
+
+    def test_healthy_recall_requires_completed_marker_on_same_appended_inode(self):
+        for append in ("unchanged", "replaced", "user-marker-only", "not-completed", "wrong-marker"):
+            with self.subTest(append=append), tempfile.TemporaryDirectory() as temporary:
+                self.exercise(Path(temporary), bad_append=append)
+
+    def exercise(self, root, *, changed=False, bad_exit=None, bad_append=None):
+        core, invocation, job = "a" * 32, "b" * 32, "c" * 32
+        owner = {"unit": [invocation], "gufo": ["d" * 64], "lease": "e" * 32}
+        marker, session, name = "HOS-RESTART-FIXTURE", NativePiReply.SESSION, "restart-fixture"
+        checkout = root / "checkout"
+        checkout.mkdir()
+        assignments = root / "home/.local/state/hos/assignments"
+        sessions = assignments / ".pi" / job / "sessions"
+        sessions.mkdir(parents=True)
+        log, record = root / "worker.log", assignments / (name + ".json")
+        transcript = sessions / f"seed_{session}.jsonl"
+        transcript.touch(mode=0o600)
+        header = {"type": "session", "version": 3, "id": session, "cwd": "/work"}
+        transcript.write_text(json.dumps(header) + "\n")
+        turns = []
+        data = {}
+
+        def fake_run(*args):
+            if args[0] == "git":
+                return ""
+            operation = args[3]
+            self.assertEqual(operation, "assign" if not turns else "steer")
+            if not turns:
+                self.assertEqual(args[args.index("--harness") + 1], "pi")
+                self.assertIn("--share", args)
+                self.assertIn(marker, args[-1].read_text())
+            else:
+                self.assertNotIn(marker, args[-1])
+            number = len(turns)
+            turns.append(operation)
+            data.update(harness="pi", share=True, worktree=str(checkout), pi_core=core, pi_job_id=job, session=session,
+                        pi_terminal=f"t{number + 1}", pi_native_pid=9000 + number, pi_turn=f"turn-{number}",
+                        pi_native_start=str(500 + number), state="running", steers=number, log=str(log))
+            record.write_text(json.dumps(data))
+            return ""
+
+        def fake_native(*args):
+            if args == ("server", "status"):
+                return {"core": {"id": core}}
+            self.assertEqual(args, ("get", data["pi_terminal"]))
+            row = dict(address=data["pi_terminal"], pid=data["pi_native_pid"], name=name, cwd=str(checkout),
+                       labels={"hos-pi-turn": data["pi_turn"]}, state="live" if data["state"] == "running" else "finished")
+            if row["state"] == "finished":
+                fields = bad_exit[1] if bad_exit and bad_exit[0] == data["steers"] else {"reason": "exited", "exit_code": 0}
+                row.update(fields)
+            return row
+
+        def fake_registry():
+            if data.get("state") != "running":
+                return []
+            info = checkout.stat()
+            return [{"name": name, "backend": "gpu", "pid": data["pi_native_pid"], "start": data["pi_native_start"],
+                     "pi": {"owner": owner, "worktree": str(checkout), "checkout": [info.st_dev, info.st_ino]}}]
+
+        def fake_sample():
+            active = int(data.get("state") == "running")
+            if active:
+                data["state"] = "done"
+                record.write_text(json.dumps(data))
+                with log.open("a") as output:
+                    for row in ({"type": "pi_session", "sessionID": session},
+                                {"type": "text", "sessionID": session, "part": {"text": marker}}):
+                        print(json.dumps(row), file=output)
+                mode = bad_append if data["steers"] == 1 else None
+                if mode == "replaced":
+                    replacement = sessions / "replacement"
+                    replacement.touch(mode=0o600)
+                    replacement.write_bytes(transcript.read_bytes())
+                    replacement.replace(transcript)
+                if mode != "unchanged":
+                    message = {"role": "user" if mode == "user-marker-only" else "assistant",
+                               "stopReason": "length" if mode == "not-completed" else "stop",
+                               "content": [{"type": "text", "text": "unexpected" if mode == "wrong-marker" else marker}]}
+                    with transcript.open("a") as output:
+                        print(json.dumps({"type": "message", "message": message}), file=output)
+            return {"active": active, "processing": active, "pending": 0, "memory": 80.0 - active}
+
+        def fake_owner():
+            if changed and data.get("state") == "done":
+                return owner | {"lease": "f" * 32}
+            return owner
+
+        def check_posts(actual, count):
+            self.assertEqual(actual, invocation)
+            self.assertEqual(count, len(turns))
+            return ["r8", "r9"][:count]
+
+        @contextmanager
+        def fixture(*_):
+            yield root, checkout, core, fake_native, fake_run
+
+        hos = {"pi_shared_owner": fake_owner, "shared_registry": fake_registry,
+               "shared_active": lambda _: bool(fake_registry()),
+               "lease_status": lambda _: "held" if fake_registry() else "free"}
+        with (patch.object(RESTART, "worker_scope", fixture), patch.object(RESTART, "request_ids", side_effect=check_posts),
+              patch.object(RESTART, "no_unrelated_hip_holders"), patch.object(RESTART, "pinned_process_loss") as loss):
+            options = dict(hos=hos, installed=root, hc=None, package=root, profile=None, runtime=None,
+                           old_invocation=invocation, nonce="FIXTURE", keep_owner=Mock(), status=Mock(), sample=fake_sample,
+                           healthy=True)
+            error = ("owner changed" if changed else "did not exit cleanly" if bad_exit else {
+                "unchanged": "did not append", "replaced": "did not append", "user-marker-only": "completed assistant reply",
+                "not-completed": "completed assistant reply", "wrong-marker": "exact assistant marker",
+            }.get(bad_append))
+            if error:
+                with self.assertRaisesRegex(RuntimeError, error):
+                    RESTART.exercise(**options)
+                expected_turns = ["assign"] if changed or (bad_exit and bad_exit[0] == 0) else ["assign", "steer"]
+                self.assertEqual(turns, expected_turns)
+            else:
+                receipt = RESTART.exercise(**options)
+                self.assertEqual(turns, ["assign", "steer"])
+                self.assertEqual(receipt["native_session"], session)
+                self.assertEqual(receipt["request_ids"], ["r8", "r9"])
+                self.assertTrue(receipt["native_slot_observed_on_both_turns"] and receipt["queue_drained"])
+            loss.assert_not_called()
 
 
 class PinnedGufoLoss(unittest.TestCase):

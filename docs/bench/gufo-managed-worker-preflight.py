@@ -95,7 +95,8 @@ def private_preflight(outside):
         profile, runtime = root / "q4.env", root / "runtime"
         runtime.mkdir(mode=0o700)
         # A synthetic profile exercises normal option resolution without reading operator configuration.
-        profile.write_text("HOS_GPU_QUANTIZATION=q4\nGUFO_SPECULATIVE=mtp\nHOS_GPU_CONTEXT=131072\nHOS_GPU_SESSIONS=1\nHOS_GPU_VISION=0\n")
+        profile.write_text("HOS_GPU_QUANTIZATION=q4\nGUFO_SPECULATIVE=mtp\nHOS_GPU_CONTEXT=131072\nHOS_GPU_SESSIONS=1\n"
+                           "HOS_GPU_VISION=0\nGUFO_MODEL_REL=Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf\n")
         with RESTART["worker_scope"](HC, profile, runtime) as (scratch, checkout, core, native, run):
             receipt = scratch / "bootstrap.json"
             version = run(HC, "-V")

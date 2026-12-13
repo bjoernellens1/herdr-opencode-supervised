@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded private registered Pi recovery across a Gufo scheduler loss."""
+"""Bounded private registered worker recovery across a Gufo scheduler loss."""
 
 import argparse
 from contextlib import ExitStack, closing, nullcontext
@@ -28,12 +28,17 @@ from private_hos_pi_launcher import (HC, HOS, INITIAL_LEAD, MODEL, MODEL_REL, PH
                                     private_gateway, require, run, wait_for)
 
 
+from private_hos_opencode_scheduler_worker import OPENCODE, TITLE, OpenCodeWorker, check_turn, session_id, wait_disconnect
+from private_hos_continuation import scripted_stream
+
+
 PI_RECOVERY = runpy.run_path(str(ROOT / "docs/bench/gufo-managed-worker-restart.py"))
 NAME = "scheduler-pi-recovery"
 KEY = "HOS-PI-SCHEDULER-43"
 TASK = f"Remember the exact key {KEY}. Return only that key and do not call any tools."
 HOLD = "Begin a new draft and do not call any tools."
 RECALL = "Return only the exact key from my first message. Do not call any tools."
+OPENCODE_PROMPTS = [TASK, HOLD, RECALL]
 PROMPTS = [INITIAL_LEAD + WORKER_SCOPE + TASK, RESUME_LEAD + WORKER_SCOPE + HOLD,
            RESUME_LEAD + WORKER_SCOPE + RECALL]
 NATIVE_SESSION = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
@@ -203,7 +208,7 @@ class Worker:
                 "same_gateway_lease": True, "replayed_failed_turn": False}
 
 
-def capsule(outside_netns, *, physical=False, close_delimited_loss=False):
+def capsule(outside_netns, *, physical=False, close_delimited_loss=False, opencode=False):
     require(outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "private CPU-only namespace was not established")
@@ -229,6 +234,16 @@ def capsule(outside_netns, *, physical=False, close_delimited_loss=False):
         host.lease_names = ("gpu", "wt-" + hashlib.sha1(os.fsencode(checkout)).hexdigest()[:16])
         task = root / "task.txt"
         task.write_text(TASK)
+        if opencode:
+            config = json.loads((ROOT / "config/opencode.json").read_bytes())
+            config["small_model"] = "hos-gpu/recovery-title"
+            config["providers"]["hos-gpu"]["models"]["recovery-title"] = {
+                "modelID": TITLE, "name": "Private OpenCode scheduler recovery title",
+                "limit": {"context": 4096, "output": 128},
+            }
+            config_dir = home / ".config/opencode"
+            config_dir.mkdir(parents=True, mode=0o700)
+            (config_dir / "opencode.json").write_text(json.dumps(config))
         transport = physical_backend(host) if physical else nullcontext()
         with host.service(), transport, private_gateway(host, physical=physical) as (hos, lane):
             if physical:
@@ -240,9 +255,14 @@ def capsule(outside_netns, *, physical=False, close_delimited_loss=False):
                             "private Q4 gateway did not acquire its lease")
             native("server", "start", "--json")
             try:
-                host.native_scope = Worker(host, hos, checkout, physical=physical,
-                                           close_delimited_loss=close_delimited_loss)
-                receipt = host.native_scope.exercise(lane, task)
+                if opencode:
+                    worker = OpenCodeWorker(host, hos, checkout, physical=physical, env=os.environ.copy(),
+                                            prompts=OPENCODE_PROMPTS, key=KEY, hold=HOLD, recall=RECALL, bridge=bridge_call)
+                    host.provider_reply = worker.provider_reply
+                else:
+                    worker = host.native_scope = Worker(host, hos, checkout, physical=physical,
+                                                       close_delimited_loss=close_delimited_loss)
+                receipt = worker.exercise(lane, task)
             finally:
                 native("server", "stop", "--json")
         require(host.gpu is None and not any(host.held(lease) for lease in host.lease_names), "private leases survived cleanup")
@@ -250,8 +270,11 @@ def capsule(outside_netns, *, physical=False, close_delimited_loss=False):
 
 
 class NativeBackend:
-    def __init__(self, checks, unit, hos, markers, floor):
+    def __init__(self, checks, unit, hos, markers, floor, *, opencode):
         self.checks, self.unit, self.hos, self.markers, self.floor = checks, unit, hos, markers, floor
+        self.opencode = opencode
+        self.fault_closed = threading.Event()
+        self.titles = []
         self.stall = checks["STALL"]
         self.owners, self.requests, self.errors = [], [], []
         self.fault = None
@@ -301,7 +324,8 @@ class NativeBackend:
             return self.identity(profile=path == "/fixture/profile")
         if path == "/fixture/state":
             self.guard()
-            return {"running": self.hos.port_open("gpu"), "starts": len(self.owners), "requests": list(self.requests)}
+            return {"running": self.hos.port_open("gpu"), "starts": len(self.owners), "requests": list(self.requests),
+                    "fault_ready": self.fault is not None, "fault_closed": self.fault_closed.is_set()}
         if path == "/fixture/off":
             return self.off()
         if path == "/ready":
@@ -344,11 +368,19 @@ class NativeBackend:
         with self.lock:
             step = len(self.requests)
             body = json.loads(payload)
-            users = [message_text(row["content"]) for row in body["messages"] if row["role"] == "user"]
-            require(step < 3 and NATIVE_SESSION.fullmatch(session) and body["model"] == MODEL and body["stream"] is True
-                    and body["reasoning_effort"] == "none" and users[0] == PROMPTS[0] and users[-1] == PROMPTS[step]
-                    and all(row["role"] in {"system", "user", "assistant"} and not row.get("tool_calls") for row in body["messages"])
-                    and (not step or self.requests[0]["session"] == session), "native scheduler relay refused an unexpected Pi turn")
+            if self.opencode:
+                if body.get("model") == TITLE:
+                    require(not self.titles and step <= 1, "unexpected OpenCode title retry")
+                    self.titles.append(session)
+                    return 200, "text/event-stream", scripted_stream(TITLE, {"content": "Private recovery"}, "stop")
+                check_turn(body, OPENCODE_PROMPTS, KEY, step)
+                require(not step or self.requests[0]["session"] == session, "OpenCode changed native session")
+            else:
+                users = [message_text(row["content"]) for row in body["messages"] if row["role"] == "user"]
+                require(step < 3 and NATIVE_SESSION.fullmatch(session) and body["model"] == MODEL and body["stream"] is True
+                        and body["reasoning_effort"] == "none" and users[0] == PROMPTS[0] and users[-1] == PROMPTS[step]
+                        and all(row["role"] in {"system", "user", "assistant"} and not row.get("tool_calls") for row in body["messages"])
+                        and (not step or self.requests[0]["session"] == session), "native scheduler relay refused an unexpected Pi turn")
             owner = self.identity()
             require(self.owners[step // 2] == owner, "the Pi turn reached the wrong native invocation")
             with closing(http.client.HTTPConnection("127.0.0.1", 18080, timeout=105 if step == 1 else 25)) as upstream:
@@ -422,7 +454,9 @@ class Bridge(BaseHTTPRequestHandler):
 
     def do_POST(self):
         def post():
-            require(not self.headers.get("Transfer-Encoding") and not self.headers.get("Authorization"),
+            auth = self.headers.get("Authorization")
+            require(not self.headers.get("Transfer-Encoding") and
+                    (auth is None or self.server.backend.opencode and self.path == CHAT and auth == "Bearer local-unused"),
                     "unexpected private scheduler relay framing or credentials")
             if self.path in {"/fixture/start", "/fixture/stop"}:
                 require(self.headers.get("Content-Length") == "0", "private scheduler control must have no body")
@@ -432,7 +466,15 @@ class Bridge(BaseHTTPRequestHandler):
                     and not self.headers.get("X-HOS-Shared-Worker"), "unexpected private scheduler relay route or registration leak")
             data = self.rfile.read(length)
             require(len(data) == length, "truncated private Pi request")
-            self.respond(*self.server.backend.forward(data, self.headers["X-Session-Id"]))
+            backend = self.server.backend
+            session = session_id(self.headers) if backend.opencode else self.headers["X-Session-Id"]
+            response = backend.forward(data, session)
+            if backend.opencode and len(backend.requests) == 2 and backend.fault is not None and not backend.fault_closed.is_set():
+                # Keep the native fault receipt out of the OpenCode retry loop until its exact worker is cancelled.
+                wait_disconnect(self)
+                backend.fault_closed.set()
+                return
+            self.respond(*response)
 
         self.dispatch(post)
 
@@ -444,12 +486,12 @@ class Bridge(BaseHTTPRequestHandler):
             self.send_error(503)
 
 
-def native_run(output, argv):
+def native_run(output, argv, *, opencode):
     checks = runpy.run_path(str(ROOT / "docs/bench/gufo-gateway-scheduler-recovery.py"))
 
     def exercise(unit, gateway, hos, markers, floor):
         del gateway
-        backend = NativeBackend(checks, unit, hos, markers, floor)
+        backend = NativeBackend(checks, unit, hos, markers, floor, opencode=opencode)
         with tempfile.TemporaryDirectory(prefix="pi-scheduler-bridge-") as temp, ExitStack() as lifetime:
             path = Path(temp) / "gufo.sock"
             server = lifetime.enter_context(socketserver.ThreadingUnixStreamServer(str(path), Bridge))
@@ -475,7 +517,7 @@ def native_run(output, argv):
                     f"private native Pi composition failed: {backend.errors}, {stderr[-1800:]}")
             receipt = json.loads(stdout)
             require(receipt["verified"] is True and len(backend.owners) == 2 and backend.fault is not None
-                    and len(backend.requests) == 3 and {row["session"] for row in backend.requests} == {receipt["pi_session"]},
+                    and len(backend.requests) == 3 and {row["session"] for row in backend.requests} == {receipt["opencode_session" if opencode else "pi_session"]},
                     "private receipt and native Pi journals disagree")
             backend.verify_posts(checks["journal"](backend.owners[1]["unit"][0]), backend.requests[2:])
             require(backend.off()["off"], "native Pi composition left a Gufo owner active")
@@ -495,25 +537,31 @@ def main():
     parser.add_argument("--close-delimited-loss", action="store_true",
                         help="use an interrupted close-delimited stream in the private CPU replay")
     parser.add_argument("--hc", type=Path)
-    parser.add_argument("--pi-prefix", type=Path)
+    harness = parser.add_mutually_exclusive_group()
+    harness.add_argument("--pi-prefix", type=Path)
+    harness.add_argument("--opencode", type=Path, help="absolute installed OpenCode binary")
     parser.add_argument("--output", type=Path, help="new private directory for the live receipt")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--native-child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--opencode-child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.close_delimited_loss and not args.replay:
         parser.error("--close-delimited-loss requires --replay")
     if args.outside_netns:
         require(not (args.native_child and args.close_delimited_loss), "close-delimited loss is a scripted CPU case")
         print(json.dumps(capsule(args.outside_netns, physical=args.native_child,
-                                 close_delimited_loss=args.close_delimited_loss), indent=2))
+                                 close_delimited_loss=args.close_delimited_loss, opencode=args.opencode_child), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
-    if not bwrap or not (args.replay or args.live) or not all(path is not None and path.is_absolute() for path in (args.hc, args.pi_prefix)):
-        parser.error("use --replay or --live with Bubblewrap and absolute --hc and --pi-prefix paths")
+    worker = args.opencode or args.pi_prefix
+    if not bwrap or not (args.replay or args.live) or not all(path is not None and path.is_absolute() for path in (args.hc, worker)):
+        parser.error("use --replay or --live with Bubblewrap, absolute --hc and one of --pi-prefix or --opencode")
+    if args.opencode and args.close_delimited_loss:
+        parser.error("--close-delimited-loss only supports Pi")
     if args.live and (not shutil.which("socat") or args.output is None or not args.output.is_absolute()):
         parser.error("--live needs socat and an absolute --output directory")
     files = {"/hos": ROOT, SELF: ROOT / "tests/fixtures/private_hos_pi_launcher.py", HC: args.hc.resolve(strict=True),
-             "/package": args.pi_prefix.resolve(strict=True), HOS: ROOT / "scripts/hos",
+             (OPENCODE if args.opencode else "/package"): worker.resolve(strict=True), HOS: ROOT / "scripts/hos",
              "/candidate/lib/hos-gateway": ROOT / "scripts/hos-gateway",
              "/candidate/lib/hos_pi_worker.py": ROOT / "scripts/hos_pi_worker.py",
              "/candidate/lib/hos-numbered-read.mjs": ROOT / "pi-extensions/hos-numbered-read.mjs",
@@ -526,6 +574,8 @@ def main():
         argv.extend(("--ro-bind", str(source), target))
     argv.extend(("--", "/usr/bin/python3", "-B", f"/hos/docs/bench/{Path(__file__).name}",
                  "--outside-netns", os.readlink("/proc/self/ns/net")))
+    if args.opencode:
+        argv.append("--opencode-child")
     if args.close_delimited_loss:
         argv.extend(("--replay", "--close-delimited-loss"))
     if args.live:
@@ -535,7 +585,7 @@ def main():
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, interrupt)
         os.umask(0o077)
-        native_run(args.output, argv)
+        native_run(args.output, argv, opencode=args.opencode is not None)
         return 0
     return subprocess.run(argv, timeout=85).returncode
 

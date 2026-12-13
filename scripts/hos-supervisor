@@ -149,6 +149,7 @@ IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 LOCAL_HOLDER = re.compile(r"local(?:[-:][a-zA-Z0-9][a-zA-Z0-9_.:-]{0,121})?")
 NATIVE_TERMINAL = re.compile(r"t[0-9a-z]+")
 NATIVE_WORKTREE_TARGET = re.compile(r"worktree:([a-f0-9]{32}):[a-f0-9]{64}")
+NATIVE_TERMINAL_TARGET = re.compile(r"terminal:([a-f0-9]{32}:t[0-9a-z]+)")
 HANDOVER_PATH = re.compile(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+){0,15}")
 HANDOVER_DIGEST = re.compile(r"[0-9a-f]{64}")
 HANDOVER_REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
@@ -2935,6 +2936,20 @@ def cmd_action_status(args):
     return EXIT_OK
 
 
+def require_native_terminal_receipt(kind, target, reference):
+    native = NATIVE_TERMINAL_TARGET.fullmatch(target)
+    if native is None:
+        return
+    terminal = native[1]
+    if kind == "cancel":
+        if reference != terminal:
+            raise Usage("an applied native cancellation requires a receipt for the approved terminal")
+        return
+    delivered, _, turn = (reference or "").rpartition(":turn:")
+    if delivered != terminal or not re.fullmatch(r"[0-9]{1,20}", turn) or int(turn) >= 2**64:
+        raise Usage("an applied native send requires a turn receipt for the approved terminal")
+
+
 def cmd_action_resolve(args):
     action_scope(args)
     if args.reference is not None and (args.outcome != "applied" or not IDENTITY.fullmatch(args.reference)):
@@ -2957,6 +2972,8 @@ def cmd_action_resolve(args):
         if (row["state"], row["reference"]) != (state, args.reference):
             if row["state"] not in ("reserved", "uncertain"):
                 raise Conflict("action must be pending or already have the same resolution")
+            if state == "applied" and row["kind"] in ("send", "cancel"):
+                require_native_terminal_receipt(row["kind"], row["target"], args.reference)
             db.execute("UPDATE supervisor_actions SET state=?, reference=?, updated=? WHERE project=? AND id=?",
                        (state, args.reference, time.time(), args.project, args.id))
             journal(db, args.project, "action_" + state, {"id": args.id, "generation": args.generation})

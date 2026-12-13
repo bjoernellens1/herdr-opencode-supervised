@@ -25,6 +25,15 @@ from private_managed_acp import require
 
 
 EVIDENCE = Path("/evidence")
+INSTALLED_MOD = Path("/installed-agent-chat")
+INSTALLED_COMMANDS = ("hos", "hos-managed-chat")
+GENERATED_EDITOR_FILES = {"gpui-kit.d.ts", "jsconfig.json"}
+ASSET_SOURCES = {
+    **{name: f"scripts/{name}" for name in ("hos", "hos-supervisor", "hos-gateway", "hos-managed-chat",
+       "hos-managed-chat-sandbox", "hos-managed-acp", "hos-managed-acp-parent.py", "hos-pi-acp", "hos_pi_worker.py")},
+    "context/managed-chat-opencode.json": "config/opencode.json",
+    "hos-numbered-read.mjs": "pi-extensions/hos-numbered-read.mjs",
+}
 LIVE_SOCKET = ROOT / "live-gufo.sock"
 LIVE_NPU_SOCKET = ROOT / "live-flm.sock"
 NPU_STOP_GRACE_NS = 1_000_000_000
@@ -124,6 +133,37 @@ def matching_stop_scope(send_target, stop_target, worker, invocation, execution,
     return send_target == stop_target == "execution:" + hashlib.sha256(encoded).hexdigest()
 
 
+def installed_commands(library):
+    require(library.is_dir() and library.resolve(strict=True) == library,
+            "provide the canonical installed library directory")
+    commands = library.parent.parent / "bin"
+    for name in INSTALLED_COMMANDS:
+        command = commands / name
+        require(command.is_symlink() and os.readlink(command) == str(library / name),
+                f"installed command does not point to the verified library: {name}")
+    return commands
+
+
+def verified_assets(library):
+    result = {}
+    for name, source in ASSET_SOURCES.items():
+        path = library / name
+        require(path.is_file() and path.resolve(strict=True) == path, f"invalid installed asset: {name}")
+        raw = path.read_bytes()
+        require(raw == (SCRIPTS.parent / source).read_bytes(), f"installed asset differs from the reviewed checkout: {name}")
+        result[name] = hashlib.sha256(raw).hexdigest()
+    return result
+
+
+def mod_manifest(root):
+    result = {}
+    for path in sorted(root.rglob("*")):
+        require(not path.is_symlink() and (path.is_dir() or path.is_file()), "unsupported installed mod entry")
+        name = path.relative_to(root).as_posix()
+        result[name] = None if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
+
+
 def panel_driver(args):
     def drive(*, stack, env, checkout, worker, invocation, request, approve, gateway):
         root = checkout.parent / "panel"
@@ -138,8 +178,23 @@ def panel_driver(args):
             return result.stdout.strip()
 
         require(command(args.herdr_app, "--version") == "herdr-app 0.1.21", "expected Herdr app 0.1.21")
-        command(sys.executable, "-B", "/hos/context/mods/agent-chat/build.py", "--source", args.mod,
-                "--client", SCRIPTS / "hos-managed-chat", "--output", apphome / "mods" / "agent-chat")
+        dest = apphome / "mods" / "agent-chat"
+        builder = (sys.executable, "-B", "/hos/context/mods/agent-chat/build.py", "--source", args.mod)
+        if args.installed_lib:
+            commands = installed_commands(args.installed_lib)
+            with tempfile.TemporaryDirectory(dir=root) as directory:
+                expected = Path(directory) / "agent-chat"
+                command(*builder, "--client", commands / "hos-managed-chat", "--output", expected)
+                shutil.copytree(args.installed_mod, dest, symlinks=True)
+                manifest = mod_manifest(dest)
+                # gpui-shell creates these root editor files when the mod loads.
+                editor = {name: manifest.pop(name) for name in GENERATED_EDITOR_FILES if name in manifest}
+                require(all(digest is not None for digest in editor.values()) and manifest == mod_manifest(expected),
+                        "installed Agent Chat runtime differs from the reviewed builder and pinned upstream")
+                (EVIDENCE / "installed-mod-sha256.json").write_text(
+                    json.dumps({"runtime": manifest, "generated_editor": editor}, sort_keys=True, indent=2))
+        else:
+            command(*builder, "--client", SCRIPTS / "hos-managed-chat", "--output", dest)
         libraries = dict(env, LD_LIBRARY_PATH=str(args.display_tools / "lib64"))
         with display_path.open("w") as stream:
             xvfb = sp.Popen((args.display_tools / "bin/Xvfb", "-displayfd", str(stream.fileno()), "-screen",
@@ -588,8 +643,12 @@ def main():
     live = parser.add_mutually_exclusive_group()
     live.add_argument("--live-q4", action="store_true", help="use the installed Q4/MTP service under hos experiment --exclusive")
     live.add_argument("--live-npu", action="store_true", help="use FastFlowLM light under hos experiment --exclusive")
+    parser.add_argument("--installed-lib", type=absolute_path, help="verify and mount the actual installed HOS library")
+    parser.add_argument("--installed-mod", type=absolute_path, help="verify and copy the actual installed Agent Chat mod")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if bool(args.installed_lib) != bool(args.installed_mod) or (args.installed_lib and (args.live_q4 or args.live_npu)):
+        parser.error("installed-library panel mode needs both installed paths and uses a scripted upstream")
     if args.pi_package and args.live_npu:
         parser.error("--pi-package does not support the live NPU route")
     runtime = args.pi_package or args.opencode
@@ -605,6 +664,13 @@ def main():
             require(relay.is_socket(), "live fixture requires the private host model relay")
             result = probe(args.hc, args.opencode, drive=panel_driver(args), backend=backend, unix_upstream=relay,
                            pi_package=args.pi_package)
+        elif args.installed_lib:
+            commands = installed_commands(args.installed_lib)
+            assets = verified_assets(args.installed_lib)
+            result = probe(args.hc, args.opencode, drive=panel_driver(args), pi_package=args.pi_package,
+                           scripts=args.installed_lib, commands=commands)
+            result.update(installed_assets_sha256=assets, installed_command_paths=[str(commands / name) for name in INSTALLED_COMMANDS],
+                          installed_mod_matches_builder=True)
         else:
             result = probe(args.hc, args.opencode, drive=panel_driver(args), pi_package=args.pi_package)
         (EVIDENCE / "verification.json").write_text(json.dumps(result, indent=2))
@@ -618,6 +684,16 @@ def main():
         args.output_dir.mkdir(mode=0o700)
     except OSError as error:
         parser.error(f"provide a new private evidence directory: {error}")
+    installed_mounts, installed_args = [], []
+    if args.installed_lib:
+        commands = installed_commands(args.installed_lib)
+        require(args.installed_mod.is_dir() and args.installed_mod.resolve(strict=True) == args.installed_mod,
+                "provide the canonical installed Agent Chat directory")
+        installed_mounts = ["--ro-bind", str(args.installed_lib), str(args.installed_lib),
+                            "--ro-bind", str(args.installed_mod), str(INSTALLED_MOD)]
+        for name in INSTALLED_COMMANDS:
+            installed_mounts += ["--symlink", str(args.installed_lib / name), str(commands / name)]
+        installed_args = ["--installed-lib", str(args.installed_lib), "--installed-mod", str(INSTALLED_MOD)]
     argv = [sandbox, "--unshare-pid", "--unshare-net", "--unshare-ipc", "--die-with-parent", "--new-session",
             "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", str(ROOT),
             "--tmpfs", "/run", "--perms", "0700", "--dir", f"/run/user/{os.getuid()}",
@@ -629,12 +705,12 @@ def main():
             "--ro-bind", str(args.mod.resolve(strict=True)), "/upstream-agent-chat",
             "--ro-bind", str(args.display_tools.resolve(strict=True)), "/display-tools",
             "--ro-bind", str(args.vulkan_icd.resolve(strict=True)), "/software-icd.json",
-            "--bind", str(args.output_dir.resolve()), str(EVIDENCE),
+            "--bind", str(args.output_dir.resolve()), str(EVIDENCE), *installed_mounts,
             "--setenv", "LANG", "C.UTF-8", "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(ROOT),
             "--", "/usr/bin/python3", "-B", f"/hos/tests/fixtures/{Path(__file__).name}",
             "--hc", "/hc", runtime_arg, runtime_mount, "--herdr-app", "/herdr-app", "--mod", "/upstream-agent-chat",
             "--display-tools", "/display-tools", "--vulkan-icd", "/software-icd.json", "--output-dir", str(EVIDENCE),
-            "--outside-netns", os.readlink("/proc/self/ns/net")]
+            *installed_args, "--outside-netns", os.readlink("/proc/self/ns/net")]
     if args.live_q4 or args.live_npu:
         signals = (signal.SIGTERM, signal.SIGHUP)
         previous = {sig: signal.signal(sig, interrupted) for sig in signals}

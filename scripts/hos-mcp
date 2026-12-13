@@ -679,11 +679,18 @@ def t_local_handover(args):
     result = supervisor("handover-context", "--artifact-root", str(root))
     if result.returncode:
         raise RuntimeError("Verified local handover is unavailable")
-    branch_bound = require_verified_handover(json_object(result.stdout), project, holder, GEN, revision, branch)
+    receipt = json_object(result.stdout)
+    branch_bound = require_verified_handover(receipt, project, holder, GEN, revision, branch)
+    sequence = receipt["handover"].get("sequence")
+    if type(sequence) is not int or sequence < 1:
+        raise RuntimeError("Verified local handover has no valid checkpoint sequence")
     if (native_handover_root(project, holder) != root or git_value(root, "--verify", "HEAD") != revision
             or (branch_bound and git_head_branch(root) != branch)):
         raise RuntimeError("FENCED: the native checkout changed during handover verification")
-    require_current()
+    checked = supervisor("--project", project, "handover-read", "--holder", holder,
+                         "--generation", str(GEN), "--expect-sequence", str(sequence))
+    if checked.returncode:
+        raise RuntimeError("FENCED: the local handover owner or approved checkpoint changed during verification")
     return result.stdout.strip()
 
 

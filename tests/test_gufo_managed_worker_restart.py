@@ -57,6 +57,15 @@ class NativePiReply(unittest.TestCase):
 
 
 class OpenCodeManagedFaultCLI(unittest.TestCase):
+    def test_selects_only_the_open_code_fault_mode(self):
+        hc, executable = Path("/native/hc"), Path("/native/opencode")
+        argv = ["probe", "--approved-managed-window", "--process-loss-opencode",
+                "--hc", str(hc), "--opencode", str(executable)]
+        with (patch.object(SHARING, "live_probe", return_value={"passed": True}) as live,
+              patch.object(SHARING.sys, "argv", argv), patch.object(SHARING.signal, "signal"), redirect_stdout(io.StringIO())):
+            self.assertEqual(SHARING.main(), 0)
+        live.assert_called_once_with(None, False, False, process_loss=None, shared_pi=None, opencode_loss=(hc, executable))
+
     def test_refuses_unapproved_or_mixed_fault_runs_before_admission(self):
         opencode = ["--process-loss-opencode", "--opencode", "/native/opencode"]
         flags = (
@@ -64,7 +73,7 @@ class OpenCodeManagedFaultCLI(unittest.TestCase):
             (["--approved-managed-window", *opencode], "absolute"),
             (["--approved-managed-window", *opencode, "--hc", "relative-hc"], "absolute"),
             (["--approved-managed-window", *opencode, "--hc", "/native/hc", "--process-loss"], "not allowed"),
-            (["--approved-managed-window", *opencode, "--hc", "/native/hc", "--verify-overflow"], "OpenCode"),
+            (["--approved-managed-window", *opencode, "--hc", "/native/hc", "--verify-overflow"], "--process-loss-opencode"),
         )
         for args, reason in flags:
             with (self.subTest(args=args), patch.object(SHARING, "live_probe") as live,

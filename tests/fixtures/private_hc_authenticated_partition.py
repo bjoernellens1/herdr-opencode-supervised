@@ -22,6 +22,7 @@ from private_hc_delegation import (
     ACTION, APPROVED_BYTES, ORIGIN, OWNER, PARTIAL_BYTES, PROJECT, SCRIPTS, TASK_PATH, WORKER,
     canonical, fail_unless, install_partition_peer, sha, stop_across_source_restart, wait_for,
 )
+from private_hc_mac_model_probe import PROBE_TIMEOUT, listener_pin, verify_witness
 from private_hc_routing import TERMINAL_PROBE, core_env
 from private_hc_worker_scope import TERMINAL_FIELDS
 
@@ -183,27 +184,33 @@ def destination(args, scratch, remote_pids, scratch_state):
             yield str(root), env, transport, invoke, str(root / "bin/hc")
         return
 
-    root = "/tmp/hos-report-reconnect-" + uuid.uuid4().hex[:12]
+    nonce = uuid.uuid4().hex[:12]
+    root = "/tmp/hos-report-reconnect-" + nonce
     env = {f"XDG_{key}": f"{root}/{key.lower()}" for key in ("CONFIG_HOME", "STATE_HOME", "DATA_HOME", "CACHE_HOME", "RUNTIME_DIR")}
-    env.update(HOME=f"{root}/home", HC_SOCKET=f"{root}/core.sock", HC_SESSION=Path(root).name, TERM="xterm-256color",
+    env.update(HOME=f"{root}/home", HC_SOCKET=f"{root}/core.sock", HC_SESSION=f"report-{nonce}", TERM="xterm-256color",
                PATH=f"{args.remote_hc.parent}:/usr/bin:/bin")
     prefix = ("/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()))
     control = scratch / "ssh.sock"
+    timeout = args.ssh_timeout
+    keepalive = min(15, max(4, timeout // 3)) if timeout else 4
     ssh = ["ssh", "-T", "-S", str(control), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-           "-o", f"HostKeyAlias={args.ssh_host_key_alias}", "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1",
+           "-o", f"HostKeyAlias={args.ssh_host_key_alias}", "-o", f"ConnectTimeout={timeout or 5}", "-o", "ConnectionAttempts=1",
            "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
-           "-o", "ServerAliveInterval=4", "-o", "ServerAliveCountMax=2"]
-    command([*ssh, args.ssh_host, "/usr/bin/uname -s"], timeout=8)
-    master = sp.Popen([*ssh, "-M", "-N", args.ssh_host], stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+           "-o", f"ServerAliveInterval={keepalive}", "-o", "ServerAliveCountMax=2"]
+    master_log = scratch / "ssh-master.stderr"
+    with master_log.open("wb") as errors:
+        master = sp.Popen([*ssh, "-M", "-N", args.ssh_host], stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=errors)
     created = False
     try:
-        wait_for(lambda: control.is_socket() or master.poll() is not None, "fresh private SSH control socket did not open", 7)
-        fail_unless(control.is_socket() and master.poll() is None, "private strict SSH master exited")
-        transport = [*ssh, "-o", "ControlMaster=no", args.ssh_host]
+        wait_for(lambda: control.is_socket() or master.poll() is not None,
+                 "fresh private SSH control socket did not open", timeout or 7)
+        fail_unless(control.is_socket() and master.poll() is None,
+                    f"private strict SSH master exited: {master_log.read_text(errors='replace')[-1000:]}")
+        transport = [*ssh, "-o", "ControlMaster=no", "-o", "ProxyCommand=/usr/bin/false", args.ssh_host]
 
         def invoke(*argv, data=None, expect=0):
             fail_unless(control.is_socket() and master.poll() is None, "private SSH master is no longer available")
-            return command([*transport, shlex.join([*prefix, *argv])], data=data, expect=expect)
+            return command([*transport, shlex.join([*prefix, *argv])], data=data, expect=expect, timeout=timeout or 12)
 
         fail_unless(output(invoke("/usr/bin/uname", "-s")) == "Darwin" and output(invoke(str(args.remote_hc), "-V")) == VERSION,
                     "authenticated destination OS or Herdr version changed")
@@ -224,7 +231,7 @@ def destination(args, scratch, remote_pids, scratch_state):
                     raise RuntimeError(f"private destination cleanup could not be verified at {root}: {error}") from error
         finally:
             if control.is_socket() and master.poll() is None:
-                command([*ssh, "-O", "exit", args.ssh_host], expect=None, timeout=5)
+                command([*ssh, "-O", "exit", args.ssh_host], expect=None, timeout=timeout or 5)
             if master.poll() is None:
                 master.terminate()
                 master.wait(timeout=5)
@@ -232,6 +239,7 @@ def destination(args, scratch, remote_pids, scratch_state):
 
 
 def proof(args):
+    mac_omlx = listener_pin(*args.mac_omlx_listener) if args.mac_omlx_listener else None
     with tempfile.TemporaryDirectory(prefix="hc-report-") as temporary:
         scratch = Path(temporary)
         env = core_env(scratch / "source", str(args.hc))
@@ -239,7 +247,7 @@ def proof(args):
         fail_unless(output(command([args.hc, "-V"], env)) == VERSION, "source Herdr version changed")
 
         def source(*argv, expect=0):
-            result = command([args.hc, "--json", *argv], env, expect=expect)
+            result = command([args.hc, "--json", *argv], env, expect=expect, timeout=args.ssh_timeout or 12)
             return json.loads(result.stdout) if expect == 0 else result
 
         def controller(*argv, expect=0):
@@ -285,6 +293,10 @@ def proof(args):
             command([*git, "bundle", "create", bundle, "HEAD"], env)
             upload(f"{root}/seed.bundle", bundle.read_bytes())
             upload(f"{root}/pinned-worker.py", WORKER.encode())
+            if mac_omlx:
+                probe = Path(__file__).with_name("private_hc_mac_model_probe.py")
+                probe_source = probe.read_bytes()
+                upload(f"{root}/{probe.name}", probe_source)
             repo = f"{root}/repo"
             remote("git", "clone", "-q", "--no-checkout", f"{root}/seed.bundle", repo)
             remote("git", "-C", repo, "remote", "set-url", "origin", ORIGIN)
@@ -408,6 +420,11 @@ def proof(args):
             spec = {"project": PROJECT, "action": ACTION, "labels": labels, "source_core": local_core, "parent": parent,
                     "destination_core": remote_core, "checkout": checkout, "git_common_dir": common, "origin": ORIGIN,
                     "lineage": head, "revision": head, "task": TASK_PATH, "evidence": evidence_path, "partition": partition}
+            if args.ssh_timeout:
+                spec["finish_timeout"] = 20 + 3 * args.ssh_timeout
+                spec["callback_timeout"] = args.ssh_timeout
+            if mac_omlx:
+                spec.update(mac_omlx=mac_omlx, mac_omlx_timeout=PROBE_TIMEOUT, mac_omlx_probe_sha256=sha(probe_source))
             if args.partial_edits:
                 spec["partial_edit"] = {"path": TASK_PATH, "before_sha256": sha(APPROVED_BYTES),
                                         "content": PARTIAL_BYTES.decode()}
@@ -444,13 +461,13 @@ def proof(args):
                 dispatch = [SCRIPTS / "hos", "dispatch-remote-spawn", PROJECT, ACTION, *PIN, "--pin-file"]
                 changed = scratch / "changed-spawn.json"
                 changed.write_bytes(canonical({**spawn_data, "name": "unapproved-worker-name"}))
-                command([*dispatch, changed], ledger, expect=1)
+                command([*dispatch, changed], ledger, expect=1, timeout=args.ssh_timeout or 12)
                 fail_unless(controller("action-status", ACTION)["state"] == "approved",
                             "an altered pin reserved the approved remote launch")
-                applied = json.loads(command([*dispatch, spawn_pin], ledger, timeout=30).stdout)
+                applied = json.loads(command([*dispatch, spawn_pin], ledger, timeout=max(30, args.ssh_timeout or 0)).stdout)
                 address_match = re.fullmatch(rf"{remote_core}:(t[0-9a-z]+)", applied.get("reference") or "")
                 fail_unless(address_match and applied["state"] == "applied"
-                            and json.loads(command([*dispatch, spawn_pin], ledger).stdout) == applied,
+                            and json.loads(command([*dispatch, spawn_pin], ledger, timeout=args.ssh_timeout or 12).stdout) == applied,
                             "remote dispatcher did not preserve the exact applied receipt")
                 address = address_match[1]
                 qualified = f"peer/{address}"
@@ -472,7 +489,8 @@ def proof(args):
             wait_for(lambda: "PINNED-READY " + head in screen(qualified), "private worker rejected checkout or reverse grant")
             if args.dispatch_remote_spawn:
                 reconciled = json.loads(command([SCRIPTS / "hos", "reconcile-remote-spawn", PROJECT, ACTION,
-                                                 *PIN, "--pin-file", spawn_pin], ledger).stdout)
+                                                 *PIN, "--pin-file", spawn_pin], ledger,
+                                                timeout=args.ssh_timeout or 12).stdout)
                 fail_unless(reconciled == applied, "dispatcher and reconciler receipts differ")
             elif overview_token or args.remote_stop_reconcile:
                 applied = json.loads(command([SCRIPTS / "hos", "reconcile-remote-spawn", PROJECT, ACTION,
@@ -604,14 +622,16 @@ def proof(args):
                        "core": remote_core, "terminal": address}
             if args.partial_edits:
                 receipt["partial_sha256"] = sha(PARTIAL_BYTES)
-            marker = f'RECEIVED source <hc from="{qualified}">HOS-RESULT-{sha(canonical(receipt))[:16]}</hc>'
 
             def exists(path):
                 return remote("/bin/test", "-f", path, expect=None).returncode == 0
 
             def callbacks():
-                if exists(partition["callbacks"]):
-                    return [json.loads(row) for row in output(remote("/bin/cat", partition["callbacks"])).splitlines()]
+                scan = remote("/bin/sh", "-c", 'test -f "$1" && exec /bin/cat "$1"', "sh",
+                              partition["callbacks"], expect=None)
+                if scan.returncode != 1:
+                    fail_unless(scan.returncode == 0, "could not read the pinned worker callback evidence")
+                    return [json.loads(row) for row in output(scan).splitlines()]
 
             source("send", exact, "HOS-EXECUTE-PINNED")
             wait_for(lambda: exists(partition["started"]), "approved worker did not enter its synthetic task")
@@ -635,12 +655,19 @@ def proof(args):
                                 and not re.search(r"worker scope memory [0-9]", disconnected_dashboard),
                                 "the ordinary dashboard displayed worker memory during disconnect")
                 remote("/usr/bin/touch", partition["finish"])
-                failed = wait_for(callbacks, "offline worker did not attempt its native callback")
+                failed = wait_for(callbacks, "offline worker did not attempt its native callback",
+                                  PROBE_TIMEOUT + 12 if mac_omlx else 10)
+                recorded = remote("/bin/cat", evidence_path).stdout
+                if mac_omlx:
+                    native_receipt = json.loads(recorded)
+                    fail_unless(isinstance(native_receipt, dict), "Mac oMLX receipt was not a JSON object")
+                    receipt["mac_omlx"] = verify_witness(mac_omlx, native_receipt.get("mac_omlx"))
+                marker = f'RECEIVED source <hc from="{qualified}">HOS-RESULT-{sha(canonical(receipt))[:16]}</hc>'
                 fail_unless(len(failed) == 1 and failed[0]["rc"] != 0 and failed[0]["error"] == "unavailable"
-                            and output(remote("/bin/cat", evidence_path)) == canonical(receipt).decode()
+                            and recorded == canonical(receipt) + b"\n"
                             and not controller("inbox") and marker not in screen(parent),
                             "expected one completed offline effect and no native report delivery")
-                if args.partial_edits:
+                if args.partial_edits or mac_omlx:
                     verify_checkout("while the native route was disconnected")
             finally:
                 offline.unlink(missing_ok=True)
@@ -649,7 +676,7 @@ def proof(args):
                 result = source("get", exact, expect=None)
                 return json.loads(result.stdout) if result.returncode == 0 else None
 
-            routed = wait_for(connected, "the original private route did not reconnect", 18)
+            routed = wait_for(connected, "the original private route did not reconnect", max(18, args.ssh_timeout or 0))
             fail_unless(all(routed[key] == original[key] for key in IDENTITY) and routed["parent"] == parent
                         and source("server", "status")["core"]["id"] == local_core and peer("server", "status")["core"]["id"] == remote_core,
                         "reconnect did not restore the originally authorized cores and worker")
@@ -660,10 +687,17 @@ def proof(args):
                 fail_unless(expect_plan_attribution() > first_plan_observed_ms,
                             "the exporter did not show a new dashboard observation after reconnect")
             source("send", exact, "HOS-RETRY-PINNED-REPORT")
-            attempts = wait_for(lambda: (rows if (rows := callbacks()) and len(rows) >= 2 else None), "reconnected callback did not run")
+            try:
+                attempts = wait_for(lambda: (rows if (rows := callbacks()) and len(rows) >= 2 else None),
+                                    "reconnected callback did not run", args.ssh_timeout or 10)
+            except RuntimeError as error:
+                if not args.ssh_timeout:
+                    raise
+                observed = peer("read", address, "--lines", "10")["text"]
+                raise RuntimeError(f"{error}; exact private worker tail: {observed[-1200:]}") from error
             found = wait_for(lambda: marker in screen(parent), "the original source parent did not receive the report")
             fail_unless(found and screen(parent).count(marker) == 1 and len(attempts) == 2 and attempts[-1]["rc"] == 0
-                        and output(remote("/bin/cat", evidence_path)) == canonical(receipt).decode()
+                        and remote("/bin/cat", evidence_path).stdout == recorded
                         and "HOS-RESULT-" not in screen(sentinel), "the report duplicated or reached an unrelated terminal")
             report_text = canonical(receipt).decode()
             report_id = sha(canonical(["private-worker-report", PROJECT, ACTION, reference, report_text]))[:32]
@@ -818,6 +852,8 @@ def proof(args):
                if args.partial_edits else {"same_worker_and_authority": True}),
             **({"approved_cli_remote_dispatch": True, "altered_pin_refused_before_reservation": True,
                 "applied_dispatch_and_reconcile_receipts_equal": True} if args.dispatch_remote_spawn else {}),
+            **({"mac_omlx_model_witness": receipt["mac_omlx"],
+                "mac_omlx_resource_owner": "operator-owned private listener wrapper"} if mac_omlx else {}),
             **stop_evidence, **scope_evidence}
 
 
@@ -843,11 +879,23 @@ def main():
                         help="preserve one approved unstaged edit and transfer custody of the report before acknowledgment")
     parser.add_argument("--ssh-host")
     parser.add_argument("--ssh-host-key-alias")
+    parser.add_argument("--ssh-timeout", type=int, help="Darwin private SSH command timeout in seconds (12–60)")
+    parser.add_argument("--mac-omlx-listener", type=int, nargs=2, metavar=("PID", "PORT"),
+                        help="opt in to a marker turn on an owned disposable Darwin oMLX listener")
     parser.add_argument("--remote-hc", type=Path)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.hc.is_absolute():
         parser.error("--hc requires an absolute path")
+    if args.ssh_timeout is not None and (args.local or args.linux_ssh or not 12 <= args.ssh_timeout <= 60):
+        parser.error("--ssh-timeout must be between 12 and 60 seconds and is only supported on the Darwin SSH arm")
+    if args.mac_omlx_listener:
+        if args.local or args.linux_ssh or not args.dispatch_remote_spawn:
+            parser.error("--mac-omlx-listener requires the Darwin SSH arm and --dispatch-remote-spawn")
+        try:
+            listener_pin(*args.mac_omlx_listener)
+        except ValueError as error:
+            parser.error(str(error))
     if args.source_restart_after_stop and not (args.local or args.linux_ssh):
         parser.error("--source-restart-after-stop requires --local or --linux-ssh")
     if args.remote_stop_reconcile and (not (args.local or args.linux_ssh) or args.source_restart_after_stop
@@ -902,5 +950,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, RuntimeError, sp.SubprocessError, KeyboardInterrupt) as error:
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError, KeyboardInterrupt) as error:
         sys.exit(f"private authenticated report: {error or type(error).__name__}")

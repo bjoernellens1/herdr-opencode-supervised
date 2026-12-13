@@ -288,12 +288,14 @@ def verify_export_attachment(data, observation_id, session, checkout, revision, 
     first = export()
     artifact = artifacts / first["path"]
     raw = artifact.read_bytes()
+    native = rollout.read_bytes()
+    rollout.write_bytes(native + native.splitlines()[-1] + b'\n{"type":')
     require(export() == first and set(artifacts.iterdir()) == artifact_names | {artifact}
             and ctl("handover-context", "--artifact-root", str(artifacts)) == before
             and ledger.read_bytes() == ledger_bytes and original.read_bytes() == original_bytes
             and hashlib.sha256(snapshot.read_bytes()).hexdigest() == digest
             and not any(snapshot.with_name(snapshot.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")),
-            "export altered custody or native data, or did not reuse the content-addressed file")
+            "appended native events changed the export or private state")
     require(hashlib.sha256(raw).hexdigest() == first["sha256"] and artifact.stat().st_mode & 0o777 == 0o600
             and json.loads(raw)["branch"] == approved["branch"]
             and all(value.encode() not in raw for value in private),
@@ -314,6 +316,7 @@ def verify_export_attachment(data, observation_id, session, checkout, revision, 
                                                       first["id"]: {"status": "verified"}},
             "separate explicit memory attachment did not verify exactly once under the same owner")
     return {"scoped_claude_mem_export_read_only": True, "separate_claude_mem_attachment_verified": True,
+            "appended_native_events_preserved_exact_export": True,
             "private_digest_only_export": True, "foreign_or_tampered_snapshot_evidence_refused": True}
 
 

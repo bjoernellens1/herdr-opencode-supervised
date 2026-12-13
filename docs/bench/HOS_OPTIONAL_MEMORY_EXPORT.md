@@ -139,3 +139,22 @@ preserved the ledger and observer files, and explicit attachment verified.
 python3 -B tests/fixtures/private_claude_mem_observer.py \
   --check-claude-export --archive "$archive" --bun "$bun" --node "$node" --claude "$claude"
 ```
+
+## Replay after a native session appends
+
+The approved capture's SHA-256 identifies a complete JSONL prefix of the native
+transcript. Within the existing 2 MiB read limit, a same-scope capture retry
+returns the original receipt, and reviewed memory exports still verify that
+prefix. Changes inside the prefix cause refusal. Later records cannot supply a
+tool observation or citation for the existing capture.
+
+```bash
+python3 -B -m unittest discover -s tests -p test_cloud_session_enrollment.py -k publication_is_exact
+python3 -B -m unittest discover -s tests -p test_handover_capture.py -k exact_capture_prefix
+```
+
+The Memex commands above cover appends for both native transcript formats with
+a disposable index and no model requests. The Claude-Mem commands cover the
+same case using Codex 0.177.3 and Claude Code 2.1.345 with the pinned v17.3.5
+observer. Those private CPU fixtures use scripted loopback providers. Physical
+accelerators and live authenticated providers remain outside this evidence.

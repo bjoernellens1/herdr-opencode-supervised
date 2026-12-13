@@ -405,6 +405,17 @@ def transcript_export_anchor(store, args, checkout, artifacts, directory):
     return (review["owner"], git_identity), handover, ref, source_digest, verification["assistant_events"]
 
 
+def reviewed_transcript(capture, ref, checkout, revision, transcript, source_digest, assistant_events):
+    source = ref["source"]
+    root = transcript.parents[3] if source == "codex" else transcript.parent
+    identity = capture["STORE"]["cloud_directory"](root)
+    native, count = capture["cloud_native"](source, ref["session"], checkout, revision, root, transcript,
+                                            identity=identity, captured_digest=source_digest)
+    if count != assistant_events:
+        raise ValueError("approved transcript does not match the captured assistant count")
+    return native
+
+
 def verify_memex_record(dream, response, args, checkout, transcript, source, session):
     if (dream["id"] != args.dream_id or dream["generation"] != args.dream_generation
             or dream["status"] != "active" or dream["evidence"] != "supported"):
@@ -501,19 +512,10 @@ def memex_export(args):
             raw_record = read("show", "--record-id", args.record_id, "--machine", "local", "--max-chars", "8192", *flags)
         dream, response = map(store["handover_json"], (raw_dream, raw_record))
         record = verify_memex_record(dream, response, args, checkout, transcript, source, session)
-        native_root = transcript.parents[3] if source == "codex" else transcript.parent
-        directory_identity = store["cloud_directory"](native_root)
-        if source == "codex":
-            native = capture["codex_log"](native_root, transcript, session, checkout, checkpoint["revision"],
-                                         directory_identity)
-            count = capture["codex_metadata"](native, checkout)
-            contains_record = codex_contains_record
-        else:
-            native = capture["claude_log"](native_root, transcript, session, directory_identity)
-            count = capture["claude_metadata"](native, session, checkout)
-            contains_record = claude_contains_record
-        if (hashlib.sha256(native).hexdigest() != source_digest or count != assistant_events
-                or not contains_record(native, record, store["handover_json"], branch=branch)):
+        native = reviewed_transcript(capture, ref, checkout, checkpoint["revision"], transcript,
+                                     source_digest, assistant_events)
+        contains_record = codex_contains_record if source == "codex" else claude_contains_record
+        if not contains_record(native, record, store["handover_json"], branch=branch):
             raise ValueError("cited record does not match the exact captured native transcript")
         if transcript_export_anchor(store, args, checkout, artifacts, directory) != anchor:
             raise ValueError("approved export scope changed during verification")
@@ -697,19 +699,10 @@ def claude_mem_export(args):
         if not branch:
             raise ValueError("the observation export requires a branch-bound checkpoint")
         parse = store["handover_json"]
-        if source == "codex":
-            native_root = transcript.parents[3]
-            native = capture["codex_log"](native_root, transcript, session, checkout, checkpoint["revision"],
-                                         store["cloud_directory"](native_root))
-            count = capture["codex_metadata"](native, checkout)
-            if "refs/heads/" + parse(native.splitlines()[0])["payload"]["git"]["branch"] != branch:
-                raise ValueError("the native rollout is from a different branch")
-        else:
-            native_root = transcript.parent
-            native = capture["claude_log"](native_root, transcript, session, store["cloud_directory"](native_root))
-            count = capture["claude_metadata"](native, session, checkout)
-        if hashlib.sha256(native).hexdigest() != source_digest or count != assistant_events:
-            raise ValueError("the native rollout no longer matches the approved transcript")
+        native = reviewed_transcript(capture, ref, checkout, checkpoint["revision"], transcript,
+                                     source_digest, assistant_events)
+        if source == "codex" and "refs/heads/" + parse(native.splitlines()[0])["payload"]["git"]["branch"] != branch:
+            raise ValueError("the native rollout is from a different branch")
         snapshot = claude_mem_snapshot(store, database, args.snapshot_sha256)
         observed = claude_mem_observation(snapshot, args.observation_id, session, args.observer_project, checkout, source)
         if source == "codex":

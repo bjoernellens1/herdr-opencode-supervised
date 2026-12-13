@@ -175,11 +175,13 @@ def attach_verified_export(checkout, original, plan, revision, session, rollout,
     reviewed = snapshot("reviewed")
     evidence = export(*reviewed)
     raw = (artifacts / evidence["path"]).read_bytes()
+    native = rollout.read_bytes()
+    rollout.write_bytes(native + native.splitlines()[-1] + b'\n{"type":')
     require(evidence == export(*reviewed) and hash_bytes(raw) == evidence["sha256"]
             and json.loads(raw)["branch"] == checkpoint["branch"]
             and all(value.encode() not in raw for value in (*hidden, TITLE))
             and (state / "supervisor.db").read_bytes() == ledger and original.read_bytes() == original_bytes
-            and hash_bytes(reviewed[0].read_bytes()) == reviewed[1], "export altered approved state or leaked native content")
+            and hash_bytes(reviewed[0].read_bytes()) == reviewed[1], "appended native events changed the export or private state")
 
     def attach(ref, sequence, *, expected=0, error=None):
         return ctl("handover-memory-attach", *pin, "--approve", "--expect-sequence", str(sequence),
@@ -225,6 +227,7 @@ def attach_verified_export(checkout, original, plan, revision, session, rollout,
             "returning to the approved branch did not restore the exact export")
     return {"scripted_claude_requests": 2, "pinned_observer_requests": 1, "native_source": "claude",
             "exact_bash_observation_exported": True, "changed_stdout_and_tool_id_refused": True,
+            "appended_native_events_preserved_exact_export": True,
             "digest_only_artifact": True, "explicit_attachment_verified": True,
             "branchless_export_refused": True, "same_head_alias_attach_refused": True,
             "same_head_alias_stale_then_approved_branch_verified": True}

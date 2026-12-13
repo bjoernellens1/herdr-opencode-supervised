@@ -119,6 +119,31 @@ class ActionLedger(SupBase):
         self.assertEqual(self.resolve("applied", "request-1", "--reference", reference), applied)
         self.assertEqual(self.call("transfer", "--to", "claude")["generation"], 2)
 
+    def test_native_send_and_stop_require_receipts_for_the_approved_terminal(self):
+        core = "a" * 32
+        terminal = f"{core}:t1"
+        foreign = "b" * 32 + ":t1"
+        for kind, suffix, invalid in (("send", ":turn:5", (terminal, f"{terminal}:turn:{2**64}")),
+                                      ("cancel", "", (f"{terminal}:turn:5",))):
+            with self.subTest(kind=kind):
+                scope = {"kind": kind, "target": f"terminal:{terminal}"}
+                self.approve(kind, **scope)
+                self.reserve(kind, **scope)
+                self.resolve("applied", kind, expect=2)
+                pending = self.resolve("unknown", kind)
+                journal = self.call("journal")
+                for bad in (f"{core}:t2{suffix}", foreign + suffix, *invalid):
+                    with self.subTest(reference=bad):
+                        self.resolve("applied", kind, "--reference", bad, expect=2)
+                        self.assertEqual(self.call("action-status"), pending)
+                self.assertEqual(self.call("journal"), journal)
+                self.assertFalse(self.reserve(kind, **scope)["granted"])
+                self.call("transfer", "--to", "claude", expect=4)
+                applied = self.resolve("applied", kind, "--reference", terminal + suffix)
+                self.assertEqual((applied["state"], applied["reference"]), ("applied", terminal + suffix))
+                self.assertEqual(self.resolve("applied", kind, "--reference", terminal + suffix), applied)
+        self.assertEqual(self.call("transfer", "--to", "claude")["generation"], 2)
+
     def test_f4_activation_stays_queued_while_effect_is_pending(self):
         self.approve()
         self.reserve()

@@ -24,6 +24,9 @@ the filesystem watchers. When Git atomically replaces the file and a watcher
 misses the update, the next identity check reloads the plan and updates the
 selected task bindings.
 
+Agenttrail displays a task's final `tech:` field. Keep earlier evidence in
+the plan and place the current result last so the card shows it.
+
 ## Remote worker observations
 
 Select one approved Linux worker in the [HOS dashboard configuration](bench/HERDR_PRIVATE_ROUTING.md#display-memory-for-an-approved-remote-worker).

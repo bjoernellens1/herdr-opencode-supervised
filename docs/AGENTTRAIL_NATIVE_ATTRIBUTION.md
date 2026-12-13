@@ -19,6 +19,11 @@ route, transcript access or change to Claude and Codex log ingestion is required
 Session bindings are available on the owning board's loopback model and are
 stripped from peer boards' aggregate views.
 
+The board also checks the identity of `PLAN.md` every two seconds alongside
+the filesystem watchers. When Git atomically replaces the file and a watcher
+misses the update, the next identity check reloads the plan and updates the
+selected task bindings.
+
 ## Remote worker observations
 
 Select one approved Linux worker in the [HOS dashboard configuration](bench/HERDR_PRIVATE_ROUTING.md#display-memory-for-an-approved-remote-worker).
@@ -58,12 +63,15 @@ Apply the patch from an Agenttrail checkout at `3785d4e`.
 git apply --check /path/to/hos/docs/patches/agenttrail-0.4.1-hos-attribution.patch
 git apply /path/to/hos/docs/patches/agenttrail-0.4.1-hos-attribution.patch
 HOS_TEST_REAL_EXPORTER=/path/to/hos/scripts/hos-plan-attribution \
-  node --test test/hos-attribution.test.mjs test/herdr-map.test.mjs test/request-boundary.test.mjs
+  node --test test/hos-attribution.test.mjs test/herdr-map.test.mjs \
+    test/request-boundary.test.mjs test/plan-replacement.test.mjs
 ```
 
 The optional exporter test uses a disposable Git repository, linked worktree,
 and HOS assignment metadata to verify the complete path. The default tests also
 exercise forwarded hook spoofing, revoked plan assignments and sibling boards.
+The replacement test disables watcher events and verifies that repeated
+same-mtime replacements and an update during a read reach the loopback board.
 
 For an isolated UI evaluation, start the patched daemon on a free loopback port
 with a trusted absolute exporter path. Use the patched Map mod from the same

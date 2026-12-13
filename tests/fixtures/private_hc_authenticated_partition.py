@@ -15,6 +15,7 @@ import stat
 import subprocess as sp
 import sys
 import tempfile
+import urllib.request
 import uuid
 
 from private_hc_delegation import (
@@ -43,6 +44,41 @@ def output(result):
 
 def unavailable(result):
     return result.returncode != 0 and json.loads(result.stderr).get("error", {}).get("kind") == "unavailable"
+
+
+def private_agenttrail(cli, plan, tasks, env, scratch, cleanup):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    log = cleanup.enter_context((scratch / "agenttrail.log").open("wb"))
+    node = shutil.which("node")
+    fail_unless(node, "a Node.js executable is required for the private Agenttrail board")
+    options = [item for task in tasks for item in ("--hos-task", task)]
+    process = sp.Popen([node, cli, plan, "--port", str(port), "--no-open",
+                        "--hos-exporter", SCRIPTS / "hos-plan-attribution", *options],
+                       env=env, stdin=sp.DEVNULL, stdout=log, stderr=log)
+
+    def retire():
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=4)
+            except sp.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=4)
+
+    cleanup.callback(retire)
+    http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def read_board():
+        fail_unless(process.poll() is None, "the private Agenttrail daemon exited")
+        try:
+            with http.open(f"http://127.0.0.1:{port}/board-lite", timeout=1) as response:
+                return json.load(response)
+        except OSError:
+            return None
+
+    return read_board
 
 
 @contextmanager
@@ -410,6 +446,27 @@ def proof(args):
                 expect_dashboard_memory()
                 first_plan_observed_ms = expect_plan_attribution()
                 expect_plan_unavailable(other_task)
+                if args.agenttrail_cli:
+                    read_board = private_agenttrail(args.agenttrail_cli, plan_repo, (plan_task, other_task),
+                                                   dashboard_env, scratch, cleanup)
+
+                    def board_has_expected_worker(sample):
+                        board = read_board()
+                        if board is None:
+                            return False
+                        tasks = {node["id"]: node for node in board["plan"] if node["level"] == "task"}
+                        if set(tasks) != {plan_task, other_task}:
+                            return False
+                        fail_unless("hosRemoteWorker" not in tasks[other_task],
+                                    "Agenttrail displayed the worker on an unrelated task")
+                        return tasks[plan_task].get("hosRemoteWorker") == sample
+
+                    def expect_board_sample():
+                        observation = json.loads(plan_export(plan_task).stdout)["remote_worker"]
+                        expected = {"assignment": plan_assignment, **observation}
+                        wait_for(lambda: board_has_expected_worker(expected), "Agenttrail did not show the approved worker", 19)
+
+                    expect_board_sample()
             else:
                 applied = controller("action-resolve", ACTION, *PIN, "--outcome", "applied", "--reference", reference)
             denied = {"granted": False, "action": applied}
@@ -539,6 +596,8 @@ def proof(args):
                 configure_dashboard(fingerprint)
                 expect_dashboard_memory()
                 expect_plan_attribution()
+                if args.agenttrail_cli:
+                    expect_board_sample()
                 dashboard_pin.unlink()
                 dashboard_host_env.write_text("")
                 expect_plan_unavailable()
@@ -549,6 +608,9 @@ def proof(args):
                                   "ordinary_dashboard_inventory_only_without_config": True,
                                   "agenttrail_task_bound_remote_worker_receipt_verified": True,
                                   "worker_scope_unloaded": True}
+                if args.agenttrail_cli:
+                    wait_for(lambda: board_has_expected_worker(None), "Agenttrail retained a removed worker observation", 22)
+                    scope_evidence["agenttrail_loopback_task_worker_verified"] = True
             stop_evidence = {}
             if args.source_restart_after_stop:
                 def native_on(native_env, *argv):
@@ -592,6 +654,8 @@ def main():
                         help="reconcile one delivered Stop after replacing the private source core")
     parser.add_argument("--linux-worker-overview", action="store_true",
                         help="exercise the installed-layout HOS scoped launcher and overview on two Linux hosts")
+    parser.add_argument("--agenttrail-cli", type=Path,
+                        help="also check a private loopback board using this patched Agenttrail entry point")
     parser.add_argument("--linux-worker-scope-memory", action="store_true",
                         help="attest and sample the exclusive worker cgroup using destination-local SSH control")
     parser.add_argument("--ssh-host")
@@ -607,6 +671,9 @@ def main():
         parser.error("--linux-worker-scope-memory requires --linux-ssh without the source restart arm")
     if args.linux_worker_overview and (not args.linux_ssh or args.linux_worker_scope_memory or args.source_restart_after_stop):
         parser.error("--linux-worker-overview requires --linux-ssh and runs as its own arm")
+    if args.agenttrail_cli and (not args.linux_worker_overview or not args.agenttrail_cli.is_absolute()
+                               or not args.agenttrail_cli.is_file()):
+        parser.error("--agenttrail-cli requires --linux-worker-overview and an absolute Agenttrail entry point")
     args.hc = args.hc.resolve(strict=True)
     if args.local and not args.outside_netns:
         wrapper = shutil.which("bwrap")

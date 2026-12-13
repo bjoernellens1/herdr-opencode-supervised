@@ -1,11 +1,14 @@
 """Exercise configured dashboard refresh without a Herdr service or accelerator."""
 
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, closing, nullcontext, redirect_stdout
+import hashlib
 from io import StringIO
 import json
 import os
 from pathlib import Path
 import runpy
+import sqlite3
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -139,3 +142,59 @@ class RemoteDashboard(unittest.TestCase):
         self.assertIn(INVENTORY_ONLY, observed)
         self.assertIn(UNAVAILABLE, observed)
         self.assertNotIn("12.0 MiB", observed)
+
+    def test_plan_receipt_requires_fresh_sample_and_exact_live_worker(self):
+        state = self.root / "supervisor"
+        state.mkdir(mode=0o700)
+        git = ["git", "-C", str(self.root)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-q", "--allow-empty", "-m", "Pinned plan"], check=True)
+        revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        self.write_config({**self.settings, "version": 2, "plan_repo": str(self.root.resolve()),
+                           "plan_task": "remote-work", "plan_assignment": "fixture",
+                           "plan_revision": revision})
+        worktree = hashlib.sha256(self.pin["cwd"].encode()).hexdigest()
+        with closing(sqlite3.connect(state / "supervisor.db")) as db, db:
+            db.execute("CREATE TABLE supervisor_actions (project, id, kind, state, target, reference, payload_sha256)")
+            db.execute("INSERT INTO supervisor_actions VALUES (?, ?, 'spawn', 'applied', ?, ?, ?)",
+                       ("project", "spawn-one", f"worktree:{CORE}:{worktree}", f"{CORE}:t2", self.expected_pin[1]))
+        self.inventory["machines"].append({"name": "peer", "id": CORE, "state": "connected",
+                                           "target": "private", "via": False, "session": None})
+        worker = {"address": "peer/t2", "state": "live", "pid": 42, "created_ms": 50, "parent": "t1",
+                  "name": self.pin["name"], "cwd": self.pin["cwd"], "argv": self.pin["argv"],
+                  "labels": {"hos-project": "project", "hos-action": "spawn-one", "hos-worktree": worktree}}
+        self.inventory["terminals"].append(worker)
+        self.sample.update(pid=42, created_ms=50)
+        namespace = self.main.__globals__
+        query = namespace["dashboard_worker_attribution"]
+        receipt = state / "remote-dashboard-observation.json"
+        with patch.dict(os.environ, HOS_SUPERVISOR_STATE_DIR=str(state)), patch.dict(namespace, {
+            "authenticated_herdr_connection": lambda _: nullcontext((object(), 0)),
+            "herdr_source_core": lambda *_: "a" * 32,
+            "herdr_status_call": lambda _connection, method, *_args, **_kwargs: (
+                self.inventory if method == "terminal.list" else self.fail(f"unexpected remote query: {method}")),
+        }):
+            self.invoke("--remote-dashboard")
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+            sample = query(self.root.resolve(), "remote-work", "fixture")
+            self.assertEqual(sample["memory_current_bytes"], 12 << 20)
+            self.assertEqual(sample["address"], "peer/t2")
+            self.assertIsNone(query(self.root.resolve(), "unrelated", "fixture"))
+            unrelated = subprocess.check_output([*git, "-c", "user.name=Fixture", "-c",
+                                                 "user.email=fixture@example.invalid", "commit-tree",
+                                                 "HEAD^{tree}", "-m", "Unrelated plan"], text=True).strip()
+
+            def switch_checkout(_connection, _method, *_args, **_kwargs):
+                subprocess.run([*git, "update-ref", "HEAD", unrelated], check=True)
+                return self.inventory
+
+            with patch.dict(namespace, herdr_status_call=switch_checkout):
+                self.assertIsNone(query(self.root.resolve(), "remote-work", "fixture"))
+            subprocess.run([*git, "update-ref", "HEAD", revision], check=True)
+            worker["pid"] = 43
+            self.assertIsNone(query(self.root.resolve(), "remote-work", "fixture"))
+            worker["pid"] = 42
+            record = json.loads(receipt.read_text())
+            receipt.write_text(json.dumps({**record, "observed_unix_ms": record["observed_unix_ms"] - 30_000}))
+            self.assertIsNone(query(self.root.resolve(), "remote-work", "fixture"))

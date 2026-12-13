@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Export an explicit PLAN.md task, HOS assignment and OpenCode session binding."""
+"""Export an explicit PLAN.md task and its verified HOS assignment observations."""
 
 import argparse
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 
@@ -72,11 +73,7 @@ def repository_identity(root):
     return Path(parts[1]).resolve(strict=True)
 
 
-def attribution(args):
-    repo = args.repo.resolve(strict=True)
-    identity = repository_identity(repo)
-    plan = read_bounded(repo / "PLAN.md", 256 * 1024)
-    name = explicit_assignment(plan, args.task)
+def recorded_opencode_session(args, identity, name):
     record = json.loads(read_bounded(args.assignments_dir / (name + ".json"), 32 * 1024))
     if not isinstance(record, dict) or record.get("name") != name or not isinstance(record.get("worktree"), str):
         raise ValueError("invalid HOS assignment metadata")
@@ -86,7 +83,30 @@ def attribution(args):
     session = record.get("session")
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         raise ValueError("the HOS assignment has no recorded OpenCode session")
-    return {"task_id": args.task, "assignment": name, "session_id": session, "agent": "opencode"}
+    return session
+
+
+def attribution(args):
+    repo = args.repo.resolve(strict=True)
+    identity = repository_identity(repo)
+    plan_path = repo / "PLAN.md"
+    plan = read_bounded(plan_path, 256 * 1024)
+    name = explicit_assignment(plan, args.task)
+    result = {"task_id": args.task, "assignment": name}
+    local_error = None
+    try:
+        session = recorded_opencode_session(args, identity, name)
+    except (OSError, ValueError, subprocess.SubprocessError, RecursionError) as exc:
+        local_error = exc
+    else:
+        result.update(session_id=session, agent="opencode")
+    checker = runpy.run_path(str(Path(__file__).resolve().with_name("hos")))["dashboard_worker_attribution"]
+    remote = checker(repo, args.task, name)
+    if remote is not None and read_bounded(plan_path, 256 * 1024) == plan:
+        result["remote_worker"] = remote
+    if local_error is not None and "remote_worker" not in result:
+        raise local_error
+    return result
 
 
 def main(argv=None):

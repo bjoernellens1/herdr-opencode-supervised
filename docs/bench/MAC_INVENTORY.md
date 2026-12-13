@@ -507,3 +507,30 @@ off. Compare a short text control and a native tool call followed by
 its tool result. Record model load, memory pressure, swap growth,
 time to first token and output correctness.
 [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) · [Native Qwen tool parser](https://github.com/ggml-org/llama.cpp/blob/88405c1afe4557e6e90e078650d94d61a3a568aa/common/chat.cpp#L1611-L1618)
+
+#### oMLX route using the same weights
+
+oMLX supports Qwen4 directly with compatible MLX checkpoints. Its GGUF
+route uses Splash as an external engine. On the M5 Pro, the pinned
+oMLX 0.8.6rc1 build recognized the two Qwen4 GGUF headers as one
+`qwen4_exp` model, detected a private Splash 1.8.1 launcher, and
+reported that this route requires the matching DFlash2 draft. This
+network-disabled preflight read headers only and ran no inference.
+[Native Qwen4 support](https://github.com/jundot/omlx/releases/tag/v0.8.5) · [Pinned oMLX GGUF integration](https://github.com/jundot/omlx/blob/v0.8.6rc1/docs/Splash.md) · [Splash 1.8.1](https://github.com/incoai/splash/releases/tag/1.8.1)
+
+The official portable Splash arm64 macOS 26+ archive matched
+SHA-256 `a0870c23da7f04941a1ebccdbd3ac6bbe9a7baf2eb5b0d4a6f5f03a4393d08a9`.
+The pinned RadixArk DFlash2 draft uses `model.safetensors` of
+790,326,352 bytes, SHA-256
+`50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d`,
+and `config.json` with Git blob ID
+`b2daeb1fd1a7ba4cd3949be7a999338747fe97ee`. Keep both files in the
+same private draft directory.
+[Pinned draft tree](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8)
+
+With both model shards and the draft verified, check that the model
+appears in the private oMLX endpoint before sending one 4K text and
+tool round trip. Configure one concurrent Splash request, disable the
+persistent cache and ANE prefill, and keep the direct llama.cpp
+one-slot run as the control. Measure memory admission and tool
+success in both routes before promoting either.

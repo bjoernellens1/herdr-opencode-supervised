@@ -40,6 +40,8 @@ def exercise(*, restart, hos, installed, hc, executable, profile, runtime, old_i
              nonce, keep_owner, status, sample, demand_replacement):
     config = json.loads((installed / "context/managed-chat-opencode.json").read_bytes())
     config["providers"] = {"hos-gpu": config["providers"]["hos-gpu"]}
+    gateway = hos["GATEWAY_PORTS"]["gpu"]
+    config["providers"]["hos-gpu"]["settings"]["baseURL"] = f"http://127.0.0.1:{gateway}/v1"
     config["policies"] = [{"action": "provider.use", "resource": name, "effect": effect}
                           for name, effect in (("*", "deny"), ("hos-gpu", "allow"))]
     config["small_model"] = "hos-gpu/worker"
@@ -83,8 +85,11 @@ def exercise(*, restart, hos, installed, hc, executable, profile, runtime, old_i
 
         def committed(data, native_exit, prefix):
             code = native_exit.get("exit_code")
-            require(data["state"] == "done" and native_exit.get("reason") == "exited" and type(code) is int and code == 0
-                    and data.get("transcript_revision") == revision, "OpenCode did not commit the approved checkout")
+            if not (data["state"] == "done" and native_exit.get("reason") == "exited" and type(code) is int and code == 0
+                    and data.get("transcript_revision") == revision):
+                terminal_tail = native("read", "--lines", "12", native_exit["address"])["text"][-1200:]
+                raise RuntimeError(f"OpenCode did not commit the approved checkout (state={data['state']}, exit={code}, "
+                                   f"error={data.get('error')}): {terminal_tail}")
             messages = transcript(data["session"])
             require(messages[:len(prefix)] == prefix and messages[-1].get("outcome") == "succeeded"
                     and messages[-1].get("type") == "idle"

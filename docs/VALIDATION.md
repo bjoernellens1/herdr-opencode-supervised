@@ -678,5 +678,11 @@ Eligible standalone Q4/MTP workers use Pi 1.10.0 at 128K with one slot.
 OpenCode serves normal shared GPU and NPU work. The exact installed-layout
 shared-Pi preflight passed again at `b323c79` with Herdr 0.1.23. It verified
 six installed assets, native terminal creation, Pi UUID allocation, and
-checkout lock release. The ordinary healthy shared-Pi run and the separate
-process-loss run remain pending. [Installed sharing checks](bench/GUFO_MANAGED_Q4_SHARING.md)
+checkout lock release.
+
+The approved physical shared-Pi run passed through the ordinary installed
+gateway on the same revision. Two marked requests completed in the same Pi
+session and Gufo invocation. A post-unload journal read found exactly those
+two requests, and both accelerator leases were free. This verifies ordinary
+healthy installed sharing. The separate process-loss run remains pending.
+[Installed sharing results](bench/GUFO_MANAGED_Q4_SHARING.md#installed-healthy-pi-result)

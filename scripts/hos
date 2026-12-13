@@ -2,6 +2,7 @@
 """Cooperative resource admission and supervised OpenCode launcher (Linux only)."""
 import argparse
 import base64
+from collections import Counter
 import contextlib
 import fcntl
 import hashlib
@@ -4138,16 +4139,18 @@ def remote_overview_from_snapshot(snapshot):
     if not isinstance(terminals, list):
         return result
     candidates = []
-    seen = set()
+    # Check the whole snapshot before dropping non-live rows or limiting the display.
+    address_counts = Counter(entry["address"] for entry in terminals
+                             if isinstance(entry, dict) and isinstance(entry.get("address"), str))
     for entry in terminals:
         if not isinstance(entry, dict) or entry.get("state") != "live" or not isinstance(entry.get("address"), str):
             continue
         address = entry["address"]
         alias, _, terminal = address.partition("/")
         peer = peers.get(alias)
-        if not peer or peer["connection"] != "connected" or not re.fullmatch(r"t[0-9a-z]+", terminal) or address in seen:
+        if (not peer or peer["connection"] != "connected" or not re.fullmatch(r"t[0-9a-z]+", terminal)
+                or address_counts[address] != 1):
             continue
-        seen.add(address)
         if len(peer["workers"]) >= 12:
             peer["workers_truncated"] = True
             continue

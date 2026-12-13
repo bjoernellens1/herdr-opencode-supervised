@@ -40,7 +40,7 @@ die() {
 }
 cmd="${1:-}"; [[ -n "$cmd" ]] && shift || true
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; backup=""; config=""; expect=""
-release=""; revision=""
+release=""; revision=""; scratch=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo) repo="$2"; shift 2;; --backup) backup="$2"; shift 2;;
@@ -117,7 +117,19 @@ stage_release() {
   local -a paths=("${REQUIRED_RELEASE_FILES[@]}" herdr/templates systemd
     claude/skills/local-worker/SKILL.md codex/skills/local-worker/SKILL.md
     context/skills/shared-context/SKILL.md)
-  release=$(mktemp -d) || die "cannot create the private release directory"
+  local runtime="${XDG_RUNTIME_DIR:-/run/user/$EUID}" absolute_scratch
+  runtime=${runtime%/}
+  # Activation tests exercise the same kernel lock checks as HOS runtime leases.
+  if [[ "$runtime" == /* && -d "$runtime" && -O "$runtime" && -w "$runtime" &&
+        "$runtime" == "$(realpath -e -- "$runtime" 2>/dev/null)" &&
+        "$(stat -c %a -- "$runtime" 2>/dev/null)" == 700 ]]; then
+    scratch=$(mktemp -d -- "$runtime/hi.XXXXXXXX" 2>/dev/null) || scratch=""
+  fi
+  [[ -n "$scratch" ]] || scratch=$(mktemp -d) || die "cannot create the private release directory"
+  absolute_scratch=$(realpath -e -- "$scratch") || die "cannot resolve the private release directory"
+  scratch=$absolute_scratch
+  release="$scratch/release"
+  mkdir -- "$release" "$scratch/tmp" || die "cannot prepare the private release directory"
   python3 - "$repo" "$revision" "$release" "${paths[@]}" <<'PY' || die "cannot stage the reviewed release inventory"
 import os
 from pathlib import Path
@@ -374,7 +386,7 @@ if truncated:
 run_activation_tests() {
   local log status
   log=$(mktemp -- "$backup/activation-tests.XXXXXX.log") || die "cannot create the private test log"
-  if ( cd "$repo" && python3 -B -m unittest discover -s tests ) 2>&1 | filter_test_diagnostics >"$log"; then
+  if ( cd "$repo" && TMPDIR="$scratch/tmp" python3 -B -m unittest discover -s tests ) 2>&1 | filter_test_diagnostics >"$log"; then
     rm -f -- "$log" || true
   else
     status=("${PIPESTATUS[@]}")
@@ -391,7 +403,7 @@ on_exit() {
     echo "activation failed after changes began; restoring $backup" >&2
     restore_from "$backup" && echo "automatic rollback complete" >&2 || echo "AUTOMATIC ROLLBACK INCOMPLETE; run: $0 rollback --backup $backup" >&2
   fi
-  if [[ -n "$release" ]]; then rm -rf -- "$release"; fi
+  if [[ -n "$scratch" ]]; then rm -rf -- "$scratch"; fi
 }
 trap on_exit EXIT
 

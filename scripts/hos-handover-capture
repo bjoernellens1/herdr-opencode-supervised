@@ -225,10 +225,12 @@ def codex_metadata(raw, worktree):
     return count
 
 
-def claude_metadata(raw, session, worktree):
+def claude_metadata(raw, session, worktree, *, branch=None):
     if not raw.endswith(b"\n"):
         raise ValueError("Claude transcript does not end at a complete record boundary")
     cwd = str(worktree)
+    if branch is not None:
+        branch = branch.removeprefix("refs/heads/")
     scoped_rows = count = 0
     for line in raw.splitlines():
         if not line.strip():
@@ -241,6 +243,8 @@ def claude_metadata(raw, session, worktree):
         if row["type"] in ("user", "assistant"):
             if row.get("sessionId") != session or row.get("cwd") != cwd or row.get("isSidechain", False) is not False:
                 raise ValueError("Claude conversation event is outside the recorded main session or worktree")
+            if branch is not None and row.get("gitBranch") != branch:
+                raise ValueError("Claude conversation event does not match the approved Git branch")
             scoped_rows += 1
             count += row["type"] == "assistant"
     if not scoped_rows:
@@ -280,19 +284,21 @@ def captured_prefix(raw, expected_digest):
     raise ValueError("native transcript no longer contains the exact approved capture")
 
 
-def cloud_native(source, session, worktree, revision, root, path, *, identity=None, captured_digest=None):
+def cloud_native(source, session, worktree, revision, root, path, *, identity=None, captured_digest=None,
+                 claude_branch=None):
     if source == "codex":
         raw = codex_log(root, path, session, worktree, revision, identity, captured_digest=captured_digest)
+        count = codex_metadata(raw, worktree)
     else:
         raw = claude_log(root, path, session, identity, captured_digest=captured_digest)
-    count = codex_metadata(raw, worktree) if source == "codex" else claude_metadata(raw, session, worktree)
+        count = claude_metadata(raw, session, worktree, branch=claude_branch)
     return raw, count
 
 
 def cloud_metadata(source, session, worktree, revision, root, path, *, identity=None, expected_digest=None,
-                   captured_digest=None):
+                   captured_digest=None, claude_branch=None):
     raw, count = cloud_native(source, session, worktree, revision, root, path, identity=identity,
-                              captured_digest=captured_digest)
+                              captured_digest=captured_digest, claude_branch=claude_branch)
     if source == "codex":
         header = {"type": "session_meta", "payload": {"id": session}, "revision": revision}
         marker = {"type": "response_item", "payload": {"type": "message", "role": "assistant"}}
@@ -319,9 +325,11 @@ def capture_enrolled(args):
             or PLAN["explicit_assignment"](plan, pins["task"]) != pins["assignment"]):
         raise ValueError("PLAN.md no longer approves the enrolled assignment")
     captured_digest = previous[1]["receipt"]["source_sha256"] if previous is not None else None
+    # Keep an existing immutable receipt replayable under its original validation scope.
+    claude_branch = pins.get("branch") if args.source == "claude" and previous is None else None
     header, marker, count, source_sha256 = cloud_metadata(
         args.source, row["session"], worktree, pins["revision"], native_root, path,
-        identity=pins["directories"][2], captured_digest=captured_digest)
+        identity=pins["directories"][2], captured_digest=captured_digest, claude_branch=claude_branch)
     if STORE["cloud_files"](pins, hook) != (verified, transcript):
         raise ValueError("enrolled native path or Git identity changed during capture")
     binding = {"project": args.project, "task": pins["task"], "assignment": pins["assignment"]}

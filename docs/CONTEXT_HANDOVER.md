@@ -253,6 +253,24 @@ publishes a metadata-only receipt bound to the exact session and checkpoint
 sequence. Identical retries reuse the receipt. The approved checkpoint can
 incorporate the evidence after separate operator approval.
 
+For a new branch-bound Claude publication, each native main-session user and
+assistant record must report the approved Git branch. This catches a recorded
+turn on a same-commit alias even after the checkout returns to the approved
+branch. A replay verifies the exact prefix of the previously published receipt
+under its original validation scope. Revision-only enrollments still work.
+Codex capture uses session-level Git metadata, so its per-turn branch remains
+unverified.
+
+```bash
+python3 -B -m unittest discover -s tests -p test_cloud_session_enrollment.py -k new_claude_publication
+python3 -B -m unittest discover -s tests -p test_cloud_session_enrollment.py -k existing_claude_publication
+```
+
+The private Claude Code 2.1.345 callback also passed branch-bound publication,
+explicit attachment, and reviewed export using scripted loopback providers.
+The pinned native reproduction is in
+[Optional memory export](bench/HOS_OPTIONAL_MEMORY_EXPORT.md#reviewed-claude-mem-observation-export).
+
 Build the proposed checkpoint from the published receipt. The command
 verifies the artifact again and emits the prior checkpoint with the exact
 assignment session and evidence reference added. Review the result before

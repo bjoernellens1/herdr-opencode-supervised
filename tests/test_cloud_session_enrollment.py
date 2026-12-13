@@ -307,6 +307,8 @@ class CloudSessionEnrollment(SupBase):
             path = self.provider_root / f"{self.session}.jsonl"
             events = [{"type": "assistant", "sessionId": self.session, "cwd": str(self.worktree),
                        "isSidechain": False, "message": "private synthetic text"}]
+            if "branch" in self.checkpoint:
+                events[0]["gitBranch"] = self.git("branch", "--show-current", cwd=self.worktree).strip()
         path.write_text("".join(json.dumps(row) + "\n" for row in events))
         return path
 
@@ -377,6 +379,64 @@ class CloudSessionEnrollment(SupBase):
         self.assertIn("approved Git branch", self.capture(bound, "codex", expect=4))
         self.git("switch", "-q", "approved", cwd=self.worktree)
         self.assertEqual(self.capture(bound, "codex")["assignment"]["session"], self.session)
+
+    def test_new_claude_publication_requires_exact_native_branch_on_each_conversation_row(self):
+        source = "claude"
+        branch = "team/approved"
+        self.git("switch", "-qc", branch, cwd=self.worktree)
+        self.checkpoint["branch"] = f"refs/heads/{branch}"
+        enrollment, native = self.native_capture_fixture(source)
+        checkpoint = self.run_cli("handover-read")
+        seed = json.loads(native.read_bytes())
+        self.git("switch", "-qc", "team/alias", cwd=self.worktree)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.worktree).strip(), self.revision)
+        alias = self.git("branch", "--show-current", cwd=self.worktree).strip()
+        self.git("switch", "-q", branch, cwd=self.worktree)
+
+        def write(*events):
+            native.write_text("".join(json.dumps(row) + "\n" for row in events))
+
+        continued = [dict(seed, type=kind) for kind in ("user", "assistant")]
+        for selected in continued:
+            for native_branch in (alias, None):
+                with self.subTest(role=selected["type"], branch=native_branch):
+                    wrong = dict(selected)
+                    if native_branch is None:
+                        del wrong["gitBranch"]
+                    else:
+                        wrong["gitBranch"] = native_branch
+                    write(seed, *(wrong if row is selected else row for row in continued))
+                    self.assertIn("does not match the approved Git branch", self.capture(enrollment, source, expect=2))
+                    self.assertEqual(list(self.state.parent.glob("claude-*.jsonl")), [])
+                    self.assertEqual(self.run_cli("handover-read"), checkpoint)
+
+        write(seed, *continued)
+        publication = self.capture(enrollment, source)
+        self.assertEqual(publication["assistant_events"], 2)
+        self.assertEqual(publication["assignment"]["session"], self.session)
+        self.assertEqual(publication["source_sha256"], hashlib.sha256(native.read_bytes()).hexdigest())
+        write(seed, *continued, dict(seed, gitBranch=alias))
+        self.assertEqual(self.capture(enrollment, source), publication)
+        self.assertEqual([row["event"] for row in self.run_cli("journal")].count("cloud_capture_published"), 1)
+
+    def test_existing_claude_publication_replays_its_original_validation_scope(self):
+        source = "claude"
+        self.git("switch", "-qc", "approved", cwd=self.worktree)
+        self.checkpoint["branch"] = "refs/heads/approved"
+        enrollment, native = self.native_capture_fixture(source)
+        historical = dict(json.loads(native.read_bytes()), gitBranch="older-branch")
+        native.write_text(json.dumps(historical) + "\n")
+        self.capture(enrollment, source, expect=2)
+        main = runpy.run_path(str(SUP.with_name("hos-handover-capture")))["main"]
+        namespace = main.__globals__
+        validate = namespace["claude_metadata"]
+        # Publish once with the older rule, then replay through the real new CLI.
+        with patch.dict("os.environ", self.env, clear=True), redirect_stdout(io.StringIO()) as output, \
+                patch.dict(namespace, claude_metadata=lambda raw, session, worktree, **_: validate(raw, session, worktree)):
+            main(self.capture_command(enrollment, source))
+        publication = json.loads(output.getvalue())
+        self.assertEqual(self.capture(enrollment, source), publication)
+        self.assertEqual([row["event"] for row in self.run_cli("journal")].count("cloud_capture_published"), 1)
 
     def test_bound_publication_rejects_source_injection_and_unbound_or_substituted_path(self):
         self.initialize()

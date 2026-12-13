@@ -90,7 +90,8 @@ def verify(root, binary, source="codex", *, different_native_branch=False, revis
     cloud_pin = (*pin, "--source", source)
     ctl("init", "--holder", holder)
     checkout_pin = ()
-    if not revision_only:
+    old_revision_only_capture = different_native_branch and source == "claude"
+    if not (revision_only or old_revision_only_capture):
         approved["branch"] = branch
         checkout_pin = ("--checkout", str(checkout))
     ctl("handover-save", *pin, "--expect-sequence", "0", *checkout_pin, data=json.dumps(approved))
@@ -107,6 +108,11 @@ def verify(root, binary, source="codex", *, different_native_branch=False, revis
                                  "--enrollment", enroll["id"], "--artifact-root", str(artifacts)))
     ctl("cloud-capture-attach", *cloud_pin, "--approve", "--expect-sequence", "1",
         "--artifact-root", str(artifacts), data=json.dumps(publication))
+    if old_revision_only_capture:
+        # A reviewed export must also refuse a wrong branch in an older revision-only capture.
+        checkpoint = ctl("handover-read")["handover"]
+        ctl("handover-save", *pin, "--expect-sequence", str(checkpoint["sequence"]), "--checkout", str(checkout),
+            data=json.dumps(dict(checkpoint["checkpoint"], branch=branch)))
 
     # Seed only this disposable index with a deterministic proposal.
     memex = sandbox(binary, corpus, checkout, scratch)
@@ -137,7 +143,8 @@ def verify(root, binary, source="codex", *, different_native_branch=False, revis
     ledger = root / "ledger" / "supervisor.db"
     ledger_bytes = ledger.read_bytes()
     options = {
-        "project": PROJECT, "holder": holder, "generation": "1", "expect-sequence": "2", "task": TASK,
+        "project": PROJECT, "holder": holder, "generation": "1",
+        "expect-sequence": str(before["handover"]["sequence"]), "task": TASK,
         "checkout": str(checkout), "artifact-root": str(artifacts), "index-root": str(index), "memex": str(binary),
         "dream-id": dream["id"], "dream-generation": generation["generation"], "record-id": citation["rid"],
         "native-transcript": str(transcript), "transcript-evidence": publication["evidence"]["id"],

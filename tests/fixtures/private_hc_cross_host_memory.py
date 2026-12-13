@@ -2,7 +2,7 @@
 """Verify HOS remote memory on two disposable cores across pinned OpenSSH."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -28,17 +28,16 @@ def command(argv, *, env=None, data=b"", expect=0):
     return result.stdout.decode().strip()
 
 
-def run_probe(hc, host, installed):
-    for name in ("hos", "hos-dash"):
-        fail_unless((installed / name).read_bytes() == (ROOT / "scripts" / name).read_bytes(),
-                    f"installed {name} differs from reviewed source")
+@contextmanager
+def linux_destination(hc, host, scratch_state):
+    """Prepare private Linux SSH scratch with the same locally verified native executable."""
     hc_version = command([hc, "--version"])
     ssh = ["/usr/bin/ssh", "-T", "-S", "none", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
            "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=5", "-o", "ClearAllForwardings=yes",
            "-o", "ForwardAgent=no", host]
 
-    def remote(*argv, data=b""):
-        return command([*ssh, shlex.join(map(str, argv))], data=data)
+    def remote(*argv, data=b"", expect=0):
+        return command([*ssh, shlex.join(map(str, argv))], data=data, expect=expect)
 
     fail_unless(remote("uname", "-s", "-m") == "Linux x86_64", "the approved peer is not Linux x86_64")
     local_machine = hashlib.sha256(Path("/etc/machine-id").read_bytes()).hexdigest()
@@ -46,16 +45,9 @@ def run_probe(hc, host, installed):
     fail_unless(re.fullmatch(r"[a-f0-9]{64}", remote_machine) and remote_machine != local_machine,
                 "the approved peer did not prove a distinct host")
 
-    with tempfile.TemporaryDirectory(prefix="hc-cross-") as temporary, ExitStack() as stack:
-        root = Path(temporary)
-        destination = Path("/tmp") / ("hos-cross-" + uuid.uuid4().hex)
-        remote("mkdir", "-m", "700", destination)
-
-        def cleanup_destination():
-            remote("rm", "-rf", "--", destination)
-            remote("test", "!", "-e", destination)
-
-        stack.callback(cleanup_destination)
+    destination = Path("/tmp") / ("hos-cross-" + uuid.uuid4().hex)
+    remote("mkdir", "-m", "700", destination)
+    try:
         remote("mkdir", "-m", "700", *(destination / name for name in
                                           ("bin", "home", "config", "state", "data", "cache", "run")))
         remote_hc = destination / "bin/hc"
@@ -65,28 +57,55 @@ def run_probe(hc, host, installed):
                     and remote(remote_hc, "--version") == hc_version,
                     "the staged remote native executable differs")
         remote("ln", "-s", "hc", destination / "bin/herdr-core")
-        probe = destination / "terminal-probe.py"
-        remote("/bin/sh", "-eu", "-c", 'umask 077; cat > "$1"', "sh", probe, data=TERMINAL_PROBE.encode())
         destination_env = {"HOME": str(destination / "home"), "PATH": f"{destination / 'bin'}:/usr/bin:/bin",
                            "TERM": "xterm-256color", "LANG": "C.UTF-8", "HC_SOCKET": str(destination / "core.sock"),
                            "HC_SESSION": "cross-" + destination.name[-16:], "HC_DRAFT_MS": "0"}
         for key, name in (("CONFIG_HOME", "config"), ("STATE_HOME", "state"), ("DATA_HOME", "data"),
                           ("CACHE_HOME", "cache"), ("RUNTIME_DIR", "run")):
             destination_env["XDG_" + key] = str(destination / name)
+        yield destination, destination_env, ssh, remote
+    finally:
+        fail_unless(not scratch_state["core_may_be_live"], f"private Linux stop unverified, scratch retained at {destination}")
+        remote("test", "!", "-S", destination / "core.sock")
+        remote("rm", "-rf", "--", destination)
+        remote("test", "!", "-e", destination)
+
+
+def run_probe(hc, host, installed):
+    for name in ("hos", "hos-dash"):
+        fail_unless((installed / name).read_bytes() == (ROOT / "scripts" / name).read_bytes(),
+                    f"installed {name} differs from reviewed source")
+    hc_version = command([hc, "--version"])
+
+    with tempfile.TemporaryDirectory(prefix="hc-cross-") as temporary, ExitStack() as stack:
+        root = Path(temporary)
+        scratch_state = {"core_may_be_live": False}
+        destination, destination_env, ssh, remote = stack.enter_context(linux_destination(hc, host, scratch_state))
+        remote_hc = destination / "bin/hc"
+        probe = destination / "terminal-probe.py"
+        remote("/bin/sh", "-eu", "-c", 'umask 077; cat > "$1"', "sh", probe, data=TERMINAL_PROBE.encode())
 
         def remote_native(*argv):
             raw = remote("/usr/bin/env", "-i", *(f"{key}={value}" for key, value in destination_env.items()),
                          remote_hc, "--json", *argv)
             return json.loads(raw)
 
-        remote_native("server", "start")
+        pids = []
 
         def stop_destination():
-            remote_native("server", "stop")
+            fail_unless(remote_native("server", "stop").get("stopped") is True, "private Linux core did not confirm shutdown")
             remote("test", "!", "-S", destination_env["HC_SOCKET"])
+            for pid in pids:
+                remote("/bin/ps", "-p", str(pid), "-o", "pid=", expect=1)
+            scratch_state["core_may_be_live"] = False
 
+        scratch_state["core_may_be_live"] = True
+        started = remote_native("server", "start")
         stack.callback(stop_destination)
-        destination_core = remote_native("server", "status")["core"]["id"]
+        pids.append(started["pid"])
+        destination_status = remote_native("server", "status")
+        fail_unless(destination_status["pid"] == started["pid"], "private Linux daemon changed after startup")
+        destination_core = destination_status["core"]["id"]
         source_env = core_env(root / "source", hc)
         (root / "source/bin/hos").symlink_to(installed / "hos")
 
@@ -114,6 +133,7 @@ def run_probe(hc, host, installed):
         original_local = native("get", local_address)
         original = remote_native("get", remote_address)
         fail_unless(original_local["state"] == original["state"] == "live", "private terminals did not start live")
+        pids.append(original["pid"])
         via = root / "peer-via.py"
         install_partition_peer(via, destination_env, ssh=ssh)
         via_command = shlex.join((sys.executable, str(via)))

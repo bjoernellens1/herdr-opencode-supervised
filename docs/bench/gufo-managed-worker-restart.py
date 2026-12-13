@@ -111,7 +111,8 @@ def request_ids(invocation, expected):
          "_SYSTEMD_INVOCATION_ID=" + invocation], text=True, timeout=6,
     )
     posts = list(dict.fromkeys(match.groups() for match in POST.finditer(text)))
-    require(len(posts) == expected and all(row[1] == "/v1/chat/completions" for row in posts),
+    counts = expected if isinstance(expected, tuple) else (expected,)
+    require(len(posts) in counts and all(row[1] == "/v1/chat/completions" for row in posts),
             "Gufo journal did not prove the exact expected worker request count")
     return [row[0] for row in posts]
 
@@ -126,7 +127,7 @@ def pinned_process_loss(before, attest, in_flight, hos, expected_posts):
         # A PID reused before pidfd_open must fail the full post-open recheck.
         require(attest() == before and in_flight(),
                 "Gufo ownership or worker activity changed before the injected loss")
-        require(request_ids(before["unit"][0], 2) == expected_posts,
+        require(request_ids(before["unit"][0], len(expected_posts)) == expected_posts,
                 "Gufo request identity changed before the injected loss")
         no_unrelated_hip_holders(hos, before["gufo"])
         require(in_flight() and attest() == before,
@@ -147,7 +148,7 @@ def no_unrelated_hip_holders(hos, gufo):
 
 
 @contextmanager
-def worker_scope(hc, profile, runtime):
+def worker_scope(hc, profile, runtime, *, opencode_config=None):
     """Separate home, Herdr core, Git worktree and assignments, with real HOS locks."""
     with tempfile.TemporaryDirectory(prefix="hos-restart-") as directory:
         root = Path(directory).resolve()
@@ -161,8 +162,17 @@ def worker_scope(hc, profile, runtime):
                "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime / 'bus'}",
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 
-        def run(*argv):
-            result = subprocess.run(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, text=True,
+        if opencode_config is not None:
+            config_home = home / ".config/hos/opencode-v2"
+            config_dir = config_home / "opencode"
+            config_dir.mkdir(parents=True, mode=0o700)
+            (config_dir / "opencode.json").write_text(json.dumps(opencode_config))
+            env["XDG_CONFIG_HOME"] = str(config_home)
+            for feature in ("AUTOUPDATE", "MODELS_FETCH", "FREE_MODELS", "PROJECT_CONFIG", "CLAUDE_CODE"):
+                env[f"OPENCODE_DISABLE_{feature}"] = "1"
+
+        def run(*argv, cwd=repo):
+            result = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
             require(result.returncode == 0, f"private {Path(argv[0]).name} failed: {result.stderr[:400]}")
             return result.stdout.strip()

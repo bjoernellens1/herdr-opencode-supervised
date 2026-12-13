@@ -200,7 +200,7 @@ def release(sample, gpu_epoch, assert_off, gateway_epoch, initial_gateway, owned
             assert_off()
             require(state[0] == "inactive", "GPU lease released but Gufo finished in failed state")
             require(stayed_idle and (idle_check is None or idle_check()),
-                    "competing traffic, registration or reservation during healthy Pi cleanup")
+                    "competing traffic, registration or reservation during managed worker cleanup")
             return
         time.sleep(0.5)
     raise RuntimeError("could not verify normal GPU idle unload before the cleanup deadline")
@@ -260,11 +260,12 @@ def verify_gpu_process(gpu, invocation, process_env, argv, home, override, relat
 
 
 def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cache=False,
-               process_loss=None, shared_pi=None):
-    require(sum(bool(mode) for mode in (cancel_pending, process_loss, shared_pi)) <= 1,
+               process_loss=None, shared_pi=None, opencode_loss=None):
+    require(sum(bool(mode) for mode in (cancel_pending, process_loss, shared_pi, opencode_loss)) <= 1,
             "choose one managed sharing benchmark mode")
     native_pi = process_loss or shared_pi
-    require(not native_pi or not q8_cache, "installed shared Pi requires the Q4 benchmark profile")
+    native_worker = native_pi or opencode_loss
+    require(not native_worker or not q8_cache, "installed native recovery requires the Q4 benchmark profile")
     hos = runpy.run_path(str(ROOT / "scripts/hos"))
     gateway_port = hos["GATEWAY_PORTS"]["gpu"]
     gpu_epoch = hos["gufo_service_epoch"]
@@ -288,16 +289,20 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
 
     initial_gateway = gateway_epoch()
     gateway_env = process_environment(initial_gateway[1])
-    if native_pi:
+    if native_worker:
         installed = hos["HOME"] / ".local/lib/herdr-opencode-supervised"
         preflight = runpy.run_path(str(Path(__file__).with_name("gufo-managed-worker-preflight.py")))
         installed_assets = preflight["verify_assets"](installed)
         command = Path(f"/proc/{initial_gateway[1]}/cmdline").read_bytes().split(b"\0")
         require(os.fsencode(installed / "hos-gateway") in command,
                 "the running gateway does not use the installed entry point")
-        hc, package = native_pi
+        hc, executable = native_worker
         require(hc.is_file() and os.access(hc, os.X_OK), "private Herdr launcher is not executable")
-        runpy.run_path(str(installed / "hos_pi_worker.py"))["package_cli"](package)
+        if native_pi:
+            runpy.run_path(str(installed / "hos_pi_worker.py"))["package_cli"](executable)
+        else:
+            opencode = runpy.run_path(str(Path(__file__).with_name("gufo-managed-opencode-restart.py")))
+            opencode["verify_open_code"](executable)
 
     def selected_profile():
         return profile_contract(
@@ -333,14 +338,14 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                 and hos["lease_status"]("gpu") == "free" and not hos["preempt_requested"]("gpu")
                 and not hos["shared_active"]("gpu"), "GPU lane is not cold, free and unreserved")
         hos["assert_off"]("gpu")
-        if native_pi:
+        if native_worker:
             holders = subprocess.run(["/usr/bin/fuser", "/dev/kfd"], capture_output=True, timeout=5)
             require(holders.returncode == 1 and not (holders.stdout or holders.stderr),
                     "the cold GPU has unrelated or unverifiable HIP holders")
         nonce = uuid.uuid4().hex[:8].upper()
         name = f"{quantization}-sharing-probe-{nonce.lower()}"
         invocation = None
-        healthy_pair_complete = False
+        require_idle_unreserved = False
 
         def verify_gateway():
             require(gateway_epoch() == initial_gateway and selected_profile() == (profile, home, override)
@@ -406,9 +411,15 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
 
             if native_pi:
                 result = preflight["RESTART"]["exercise"](
-                    hos=hos, installed=installed, hc=hc, package=package, profile=profile, runtime=runtime,
+                    hos=hos, installed=installed, hc=hc, package=executable, profile=profile, runtime=runtime,
                     old_invocation=invocation, nonce=nonce, keep_owner=keep_owner, status=status,
                     sample=sample, demand_replacement=demand if process_loss else None, healthy=bool(shared_pi),
+                )
+            elif opencode_loss:
+                result = opencode["exercise"](
+                    restart=preflight["RESTART"], hos=hos, installed=installed, hc=hc, executable=executable,
+                    profile=profile, runtime=runtime, old_invocation=invocation, nonce=nonce,
+                    keep_owner=keep_owner, status=status, sample=sample, demand_replacement=demand,
                 )
             else:
                 with ExitStack() as worker:
@@ -420,7 +431,7 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                     else:
                         result = measure_pair(sample, lambda marker: marker_request(gateway_port, marker), nonce)
             require(not hos["shared_active"]("gpu"), "shared worker registration remains after the probe")
-            healthy_pair_complete = bool(shared_pi)
+            require_idle_unreserved = bool(shared_pi or opencode_loss)
         finally:
             # Release the registration before waiting. The gateway owns the model and unloads through its normal TTL.
             def assert_released():
@@ -430,17 +441,30 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
             def unreserved_idle():
                 return not hos["preempt_requested"]("gpu") and not hos["shared_active"]("gpu")
 
-            # A failed exercise can still have an owned request draining; only grade a completed healthy pair.
-            idle_check = unreserved_idle if healthy_pair_complete else None
+            # A failed exercise can still have an owned request draining.
+            idle_check = unreserved_idle if require_idle_unreserved else None
             release(status, gpu_epoch, assert_released, gateway_epoch, initial_gateway, invocation, ttl + 55,
                     idle_check=idle_check)
         if shared_pi:
             require(preflight["RESTART"]["request_ids"](invocation, 2) == result["request_ids"],
                     "healthy Pi request identities changed before idle unload")
             result["request_ids_verified_after_unload"] = True
+        if opencode_loss:
+            for leg in ("old", "replacement"):
+                identifiers = result[f"{leg}_request_ids"]
+                require(preflight["RESTART"]["request_ids"](result[f"{leg}_invocation"], len(identifiers)) == identifiers,
+                        "OpenCode request identities changed before idle unload")
+            require(not hos["shared_active"]("gpu") and not hos["preempt_requested"]("gpu"),
+                    "the disposed OpenCode lane is still registered or reserved")
+            result["request_ids_verified_after_unload"] = True
+    if opencode_loss:
+        require(hos["lease_status"]("gpu") == hos["lease_status"]("agent-gpu") == "free",
+                "the ordinary GPU and agent GPU leases did not both release")
+        require(gateway_epoch() == initial_gateway and not status()["held"], "the installed gateway changed at cleanup")
+        result["gpu_and_agent_gpu_leases_released"] = True
     require(hashlib.sha256(profile.read_bytes()).hexdigest() == config_hash, "profile changed during the trial")
-    if native_pi:
-        require(preflight["verify_assets"](installed) == installed_assets, "installed Pi assets changed during the trial")
+    if native_worker:
+        require(preflight["verify_assets"](installed) == installed_assets, "installed native worker assets changed during the trial")
         result["installed_asset_sha256"] = installed_assets
     return {**result, "gpu_invocation": invocation, "gateway_invocation": initial_gateway[0],
             "profile_source": "explicit" if override else "installed-default", "profile_sha256": config_hash,
@@ -456,20 +480,31 @@ def main():
     parser.add_argument("--verify-overflow", action="store_true", help="also require 429 from a private one-request queue")
     modes.add_argument("--process-loss", action="store_true", help="cut only the test Gufo process during a native Pi turn")
     modes.add_argument("--shared-pi", action="store_true", help="verify two healthy native Pi turns on one installed invocation")
+    modes.add_argument("--process-loss-opencode", action="store_true",
+                       help="cut only the test Gufo process during a native OpenCode turn")
+    parser.add_argument("--opencode", type=Path, help="absolute pinned native OpenCode 2.5.1 executable")
     parser.add_argument("--hc", type=Path, help="absolute Herdr CLI path for the disposable core")
     parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi 1.10.0 npm prefix")
     args = parser.parse_args()
     if not args.approved_managed_window or (args.profile is not None and not args.profile.is_absolute()):
         parser.error("requires an approved managed window and an absolute --profile when supplied")
-    if args.process_loss or args.shared_pi:
+    if args.process_loss_opencode:
+        if args.verify_overflow or args.pi_prefix is not None or not all(
+            path is not None and path.is_absolute() for path in (args.hc, args.opencode)
+        ):
+            parser.error("--process-loss-opencode requires absolute --hc and --opencode")
+    elif args.opencode is not None:
+        parser.error("--opencode requires --process-loss-opencode")
+    elif args.process_loss or args.shared_pi:
         if args.verify_overflow or not all(
             path is not None and path.is_absolute() for path in (args.hc, args.pi_prefix)
         ):
             parser.error("Pi modes require absolute --hc and --pi-prefix and run on their own")
-        if args.process_loss and (not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal")):
-            parser.error("--process-loss requires Linux Python with pidfd support, such as /usr/bin/python3")
     elif args.hc is not None or args.pi_prefix is not None:
-        parser.error("--hc and --pi-prefix require --shared-pi or --process-loss")
+        parser.error("--hc and --pi-prefix require a native worker mode")
+    if (args.process_loss or args.process_loss_opencode) and (
+            not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal")):
+        parser.error("process loss needs Linux Python with pidfd support, such as /usr/bin/python3")
 
     def interrupt(_signal, _frame):
         raise KeyboardInterrupt
@@ -479,8 +514,9 @@ def main():
     try:
         process_loss = (args.hc, args.pi_prefix) if args.process_loss else None
         shared_pi = (args.hc, args.pi_prefix) if args.shared_pi else None
+        opencode_args = {"opencode_loss": (args.hc, args.opencode)} if args.process_loss_opencode else {}
         report = live_probe(args.profile, args.cancel_pending, args.verify_overflow,
-                            process_loss=process_loss, shared_pi=shared_pi)
+                            process_loss=process_loss, shared_pi=shared_pi, **opencode_args)
     except KeyboardInterrupt:
         print("managed Q4 probe interrupted", file=sys.stderr)
         return 130

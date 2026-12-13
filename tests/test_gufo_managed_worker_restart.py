@@ -56,6 +56,37 @@ class NativePiReply(unittest.TestCase):
                 RESTART.native_pi_reply(log, self.SESSION)
 
 
+class OpenCodeManagedFaultCLI(unittest.TestCase):
+    def test_selects_only_the_open_code_fault_mode(self):
+        hc, executable = Path("/native/hc"), Path("/native/opencode")
+        argv = ["probe", "--approved-managed-window", "--process-loss-opencode",
+                "--hc", str(hc), "--opencode", str(executable)]
+        with (patch.object(SHARING, "live_probe", return_value={"passed": True}) as live,
+              patch.object(SHARING.os, "pidfd_open", create=True),
+              patch.object(SHARING.signal, "pidfd_send_signal", create=True),
+              patch.object(SHARING.sys, "argv", argv), patch.object(SHARING.signal, "signal"), redirect_stdout(io.StringIO())):
+            self.assertEqual(SHARING.main(), 0)
+        live.assert_called_once_with(None, False, False, process_loss=None, shared_pi=None, opencode_loss=(hc, executable))
+
+    def test_refuses_unapproved_or_mixed_fault_runs_before_admission(self):
+        opencode = ["--process-loss-opencode", "--opencode", "/native/opencode"]
+        flags = (
+            ([*opencode, "--hc", "/native/hc"], "requires an approved managed window"),
+            (["--approved-managed-window", *opencode], "absolute"),
+            (["--approved-managed-window", *opencode, "--hc", "relative-hc"], "absolute"),
+            (["--approved-managed-window", *opencode, "--hc", "/native/hc", "--process-loss"], "not allowed"),
+            (["--approved-managed-window", *opencode, "--hc", "/native/hc", "--verify-overflow"], "--process-loss-opencode"),
+        )
+        for args, reason in flags:
+            with (self.subTest(args=args), patch.object(SHARING, "live_probe") as live,
+                  patch.object(SHARING.sys, "argv", ["probe", *args]), redirect_stderr(io.StringIO()) as errors,
+                  self.assertRaises(SystemExit) as failure):
+                SHARING.main()
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn(reason, errors.getvalue())
+            live.assert_not_called()
+
+
 class HealthySharedPi(unittest.TestCase):
     def test_requires_an_approved_window_and_rejects_mixed_fault_mode(self):
         common = ["--hc", "/native/hc", "--pi-prefix", "/native/pi"]

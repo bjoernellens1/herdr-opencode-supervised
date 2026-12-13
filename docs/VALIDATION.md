@@ -707,3 +707,22 @@ reported a fresh plan.
 The verified installed Agent Chat adaptation passed in separate private
 OpenCode and Pi windows with scripted inference. The focused user window
 remains unverified. [Installed panel replay](bench/AGENT_CHAT_U1.md#opt-in-to-a-managed-terminal)
+
+### Installed remote worker dashboard and Agenttrail attribution, 2026-12-13
+
+The workstation activated `45c6770b043ce2f88d2a31cc9a1fbbf51e1e199b`.
+All 34 runtime scripts matched reviewed main, the 71-entry rollback
+inventory verified, and both configuration digests matched their
+preflight values. Both gateway lanes were healthy with free accelerator
+leases. The installed model profile was Q4/MTP at 128K with one slot.
+[Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49144731881)
+
+The updated pinned Agenttrail daemon and Map files passed isolated
+verification. The live loopback board showed the existing `q8-config`
+OpenCode link and the current `remote-overview` task. The workstation
+had no enrolled remote peer. A separate disposable two-host run showed
+the scoped worker's memory on its approved task, withheld the observation
+on disconnect, and cleared it after configuration removal. The test
+released the private board, cores and worker scope. The isolated loader
+retained the async-reload warning. Focused-window verification remains open.
+[Verification procedure](AGENTTRAIL_NATIVE_ATTRIBUTION.md#remote-worker-observations)

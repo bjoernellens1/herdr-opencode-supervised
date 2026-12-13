@@ -19,7 +19,7 @@ import urllib.request
 import uuid
 
 from private_hc_delegation import (
-    ACTION, APPROVED_BYTES, ORIGIN, OWNER, PROJECT, SCRIPTS, TASK_PATH, WORKER,
+    ACTION, APPROVED_BYTES, ORIGIN, OWNER, PARTIAL_BYTES, PROJECT, SCRIPTS, TASK_PATH, WORKER,
     canonical, fail_unless, install_partition_peer, sha, stop_across_source_restart, wait_for,
 )
 from private_hc_routing import TERMINAL_PROBE, core_env
@@ -213,6 +213,24 @@ def proof(args):
             remote("git", "-C", repo, "worktree", "add", "-q", "--detach", f"{root}/work", head)
             checkout = output(remote("/bin/sh", "-c", 'cd "$1" && pwd -P', "sh", f"{root}/work"))
             common = output(remote("git", "-C", checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            checkout_git = ("git", "--no-optional-locks", "-C", checkout)
+            if args.partial_edits:
+                index_path = output(remote(*checkout_git, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+                original_index = remote("/bin/cat", index_path).stdout
+                fail_unless(original_index and remote(*checkout_git, "status", "--porcelain=v1", "-z").stdout == b"",
+                            "the private checkout was already dirty before the approved edit")
+
+            def verify_checkout(phase):
+                fail_unless(output(remote(*checkout_git, "rev-parse", "--verify", "HEAD")) == head,
+                            f"the destination revision changed {phase}")
+                status = remote(*checkout_git, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout
+                if args.partial_edits:
+                    fail_unless(status == b" M " + os.fsencode(TASK_PATH) + b"\0"
+                                and remote("/bin/cat", f"{checkout}/{TASK_PATH}").stdout == PARTIAL_BYTES
+                                and remote("/bin/cat", index_path).stdout == original_index,
+                                f"the exact unstaged tracked edit or index was changed {phase}")
+                else:
+                    fail_unless(not status, f"the destination checkout became dirty {phase}")
             scope = None
             if args.linux_worker_scope_memory:
                 scope_unit = f"hos-private-worker-{uuid.uuid4().hex}.scope"
@@ -312,6 +330,9 @@ def proof(args):
             spec = {"project": PROJECT, "action": ACTION, "labels": labels, "source_core": local_core, "parent": parent,
                     "destination_core": remote_core, "checkout": checkout, "git_common_dir": common, "origin": ORIGIN,
                     "lineage": head, "revision": head, "task": TASK_PATH, "evidence": evidence_path, "partition": partition}
+            if args.partial_edits:
+                spec["partial_edit"] = {"path": TASK_PATH, "before_sha256": sha(APPROVED_BYTES),
+                                        "content": PARTIAL_BYTES.decode()}
             if scope is not None:
                 spec["worker_scope"] = scope
             worker_command = ["/usr/bin/python3", "-u", f"{root}/pinned-worker.py", canonical(spec).decode()]
@@ -482,6 +503,8 @@ def proof(args):
                             "the destination-local initial scope binding is invalid")
             receipt = {"project": PROJECT, "action": ACTION, "head": head, "sha256": sha(APPROVED_BYTES),
                        "core": remote_core, "terminal": address}
+            if args.partial_edits:
+                receipt["partial_sha256"] = sha(PARTIAL_BYTES)
             marker = f'RECEIVED source <hc from="{qualified}">HOS-RESULT-{sha(canonical(receipt))[:16]}</hc>'
 
             def exists(path):
@@ -493,6 +516,8 @@ def proof(args):
 
             source("send", exact, "HOS-EXECUTE-PINNED")
             wait_for(lambda: exists(partition["started"]), "approved worker did not enter its synthetic task")
+            if args.partial_edits:
+                verify_checkout("before partition")
             offline = scratch / "partition-peer"
             offline.touch()
             try:
@@ -516,6 +541,8 @@ def proof(args):
                             and output(remote("/bin/cat", evidence_path)) == canonical(receipt).decode()
                             and not controller("inbox") and marker not in screen(parent),
                             "expected one completed offline effect and no native report delivery")
+                if args.partial_edits:
+                    verify_checkout("while the native route was disconnected")
             finally:
                 offline.unlink(missing_ok=True)
 
@@ -527,6 +554,8 @@ def proof(args):
             fail_unless(all(routed[key] == original[key] for key in IDENTITY) and routed["parent"] == parent
                         and source("server", "status")["core"]["id"] == local_core and peer("server", "status")["core"]["id"] == remote_core,
                         "reconnect did not restore the originally authorized cores and worker")
+            if args.partial_edits:
+                verify_checkout("after reconnect")
             if overview_token:
                 expect_dashboard_memory()
                 fail_unless(expect_plan_attribution() > first_plan_observed_ms,
@@ -540,28 +569,61 @@ def proof(args):
             report_text = canonical(receipt).decode()
             report_id = sha(canonical(["private-worker-report", PROJECT, ACTION, reference, report_text]))[:32]
             report_args = ("report", "--id", report_id, "--worker", "private-pinned-worker", "--spawn", ACTION,
-                           "--reference", reference, *PIN, "--native-provenance", "--text", report_text)
-            report, replay = controller(*report_args), controller(*report_args)
+                           "--reference", reference, "--native-provenance", "--text", report_text)
+            report, replay = controller(*report_args, *PIN), controller(*report_args, *PIN)
             fail_unless(not report["duplicate"] and replay["duplicate"] and report["id"] == replay["id"] == report_id,
                         "source report replay did not deduplicate")
             provenance = controller("native-report-source", report_id)
             fail_unless((provenance["project"], provenance["action_id"], provenance["reference"], provenance["holder"],
-                         provenance["generation"], provenance["report_sha256"])
-                        == (PROJECT, ACTION, reference, OWNER, 1, sha(report_text.encode())),
+                         provenance["generation"], provenance["target"], provenance["payload_sha256"], provenance["report_sha256"])
+                        == (PROJECT, ACTION, reference, OWNER, 1, applied["target"], spawn_digest, sha(report_text.encode())),
                         "source verifier did not preserve the exact report provenance")
-            ack_args = ("ack", report_id, *PIN)
+            acker, ack_generation, ack_pin = OWNER, 1, PIN
+            final_authority = authority
+            if args.partial_edits:
+                stale_stop = ("remote-stale-partial-stop", *PIN, "--kind", "cancel", "--target", f"terminal:{reference}",
+                              "--payload-sha256", sha(canonical({"spawn_action_id": ACTION, "reference": reference})))
+                approved_stop = controller("action-approve", *stale_stop)
+                fail_unless((approved_stop["state"], approved_stop["holder"], approved_stop["generation"])
+                            == ("approved", OWNER, 1), "the old Stop did not remain an unspent approval")
+                acker, ack_generation = "codex:private-remote-successor", 2
+                ack_pin = ("--holder", acker, "--generation", str(ack_generation))
+                final_authority = controller("transfer", "--from", OWNER, "--to", acker)
+                fail_unless((final_authority["holder"], final_authority["generation"], final_authority["state"])
+                            == (acker, ack_generation, "active"), "the private report authority did not advance")
+                controller(*report_args, *PIN, expect=3)
+                controller(*report_args, *ack_pin, expect=3)
+                controller("action-reserve", *approval, expect=3)
+                controller("action-approve", ACTION, *ack_pin, *approval[5:], expect=4)
+                controller("action-reserve", *stale_stop, expect=3)
+                controller("ack", report_id, *PIN, expect=3)
+                unacked, = controller("inbox", "--unacked")
+                transferred_worker = source("get", exact)
+                fail_unless((unacked["id"], unacked["generation"], unacked["acked_by"]) == (report_id, 1, None)
+                            and controller("native-report-source", report_id) == provenance
+                            and controller("action-status", stale_stop[0]) == approved_stop
+                            and all(transferred_worker[key] == original[key] for key in IDENTITY),
+                            "the transfer changed the report, unspent Stop or exact live worker")
+            else:
+                fail_unless(controller("action-reserve", *approval) == denied, "the native launch granted a replay")
+            ack_args = ("ack", report_id, *ack_pin)
             fail_unless(controller(*ack_args)["acked"] and controller(*ack_args)["already_acked"],
                         "source report acknowledgment was not durable and idempotent")
             stored, = controller("inbox")
-            events = [row["event"] for row in controller("journal") if json.loads(row["detail"]).get("id") == report_id]
-            fail_unless((stored["id"], stored["body"], stored["acked_by"], stored["acked_generation"])
-                        == (report_id, report_text, OWNER, 1) and not controller("inbox", "--unacked")
-                        and events == ["report", "ack"]
-                        and controller("owner") == authority and controller("action-reserve", *approval) == denied
-                        and all(source("get", sentinel)[key] == sentinel_before[key] for key in IDENTITY)
-                        and output(remote("git", "-C", checkout, "rev-parse", "HEAD")) == head
-                        and not output(remote("git", "-C", checkout, "status", "--porcelain")),
-                        "same authority, exact report, checkout or unrelated terminal did not survive")
+            events = [(row["event"], detail) for row in controller("journal")
+                      if (detail := json.loads(row["detail"])).get("id") == report_id]
+            acknowledged_worker = source("get", exact)
+            final_sentinel = source("get", sentinel)
+            fail_unless((stored["id"], stored["body"], stored["generation"], stored["acked_by"], stored["acked_generation"])
+                        == (report_id, report_text, 1, acker, ack_generation) and not controller("inbox", "--unacked")
+                        and [event for event, _detail in events] == ["report", "ack"]
+                        and events[1][1] == {"id": report_id, "by": acker, "generation": ack_generation}
+                        and controller("native-report-source", report_id) == provenance
+                        and controller("owner") == final_authority and controller("action-status", ACTION) == applied
+                        and all(final_sentinel[key] == sentinel_before[key] for key in IDENTITY)
+                        and all(acknowledged_worker[key] == original[key] for key in IDENTITY),
+                        "the expected authority, exact report or native terminals did not survive")
+            verify_checkout("after report acknowledgment")
             if scope is not None:
                 wrong_pin = "0" * 64 if pin["binding"] != "0" * 64 else "1" * 64
                 refused = scope_call("sample", dict(scope_request, binding=wrong_pin), expect=1)
@@ -571,7 +633,7 @@ def proof(args):
                 fail_unless(set(sample) == {"binding", "memory_current_bytes"} and sample["binding"] == pin["binding"]
                             and type(sample["memory_current_bytes"]) is int and sample["memory_current_bytes"] > 0
                             and all(source("get", exact)[key] == original[key] for key in IDENTITY)
-                            and controller("action-reserve", *approval) == denied and controller("owner") == authority,
+                            and controller("action-status", ACTION) == applied and controller("owner") == final_authority,
                             "the scoped sample did not keep the exact live worker and spawn authority")
                 scope_evidence = {"private_worker_cgroup_memory_current_bytes": sample["memory_current_bytes"],
                                   "worker_scope_binding_unchanged": True, "worker_scope_mismatch_refused": True,
@@ -637,10 +699,15 @@ def proof(args):
                             "source recovery changed the acknowledged report provenance, owner or destination checkout")
     return {"verified": True, "transport": "private byte pipe" if args.local else "authenticated SSH",
             **({"distinct_linux_hosts": True} if args.linux_ssh else {}),
-            "completed_while_disconnected": True, "offline_callback_error": "unavailable", "same_worker_and_authority": True,
-            "controlled_callback_replays": 1, "native_effects": 1, "durable_reports": 1, "report_ack_generation": 1,
+            "completed_while_disconnected": True, "offline_callback_error": "unavailable",
+            "controlled_callback_replays": 1, "native_effects": 1, "durable_reports": 1, "report_ack_generation": ack_generation,
             "report_publisher": "source fixture verifier", "spawn_bound_report_and_ack_verified": True,
-            "duplicate_launch_and_report_fenced": True, "checkout_unchanged": True, "private_teardown_complete": True,
+            "duplicate_launch_and_report_fenced": True, "checkout_unchanged": not args.partial_edits, "private_teardown_complete": True,
+            **({"checkout_state": "one approved unstaged tracked edit", "checkout_revision_and_index_unchanged": True,
+                "partial_edit_verified_before_during_and_after_cut_and_ack": True, "partial_sha256": receipt["partial_sha256"],
+                "same_worker_survived_holder_transfer": True, "stale_stop_and_report_rebinding_refused": True,
+                "original_report_provenance_preserved_by_successor_ack": True}
+               if args.partial_edits else {"same_worker_and_authority": True}),
             **stop_evidence, **scope_evidence}
 
 
@@ -658,6 +725,8 @@ def main():
                         help="also check a private loopback board using this patched Agenttrail entry point")
     parser.add_argument("--linux-worker-scope-memory", action="store_true",
                         help="attest and sample the exclusive worker cgroup using destination-local SSH control")
+    parser.add_argument("--partial-edits", action="store_true",
+                        help="preserve one approved unstaged edit and transfer custody of the report before acknowledgment")
     parser.add_argument("--ssh-host")
     parser.add_argument("--ssh-host-key-alias")
     parser.add_argument("--remote-hc", type=Path)
@@ -667,6 +736,8 @@ def main():
         parser.error("--hc requires an absolute path")
     if args.source_restart_after_stop and not (args.local or args.linux_ssh):
         parser.error("--source-restart-after-stop requires --local or --linux-ssh")
+    if args.partial_edits and (not (args.local or args.linux_ssh) or args.source_restart_after_stop):
+        parser.error("--partial-edits requires --local or --linux-ssh without the source restart arm")
     if args.linux_worker_scope_memory and (not args.linux_ssh or args.source_restart_after_stop):
         parser.error("--linux-worker-scope-memory requires --linux-ssh without the source restart arm")
     if args.linux_worker_overview and (not args.linux_ssh or args.linux_worker_scope_memory or args.source_restart_after_stop):
@@ -682,7 +753,8 @@ def main():
                           "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
                           "--setenv", "PATH", "/usr/bin:/bin", "--", sys.executable, "-B", str(Path(__file__).resolve()),
                           "--local", "--hc", args.hc, "--outside-netns", os.readlink("/proc/self/ns/net"),
-                          *(["--source-restart-after-stop"] if args.source_restart_after_stop else [])], expect=None, timeout=100)
+                          *(["--source-restart-after-stop"] if args.source_restart_after_stop else []),
+                          *(["--partial-edits"] if args.partial_edits else [])], expect=None, timeout=100)
         sys.stdout.buffer.write(result.stdout)
         sys.stderr.buffer.write(result.stderr)
         return result.returncode

@@ -418,6 +418,21 @@ appear as unavailable. A worker shows a HOS project only when its native core,
 terminal, project and action labels, and checkout digest match an applied spawn
 in the local source store. [Herdr native inventory](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/api.rs#L277-L315)
 
+The overview withholds a qualified terminal address that occurs more than once
+in the current authenticated inventory snapshot. This also covers a live row
+and a conflicting finished row. Other qualified addresses stay visible, even
+when they use the same bare terminal ID on a different peer.
+
+```bash
+python3 -B -m unittest discover -s tests -p test_remote_overview.py
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" --partition
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" --private-linux-ssh
+```
+
+The unit regression injects the conflicting records in both orders. The native
+Herdr 0.1.23 controls passed with two private Linux cores on one host. Cross-host
+Linux remains open.
+
 The private `--partition` run checks the overview before, during, and after the
 transport interruption. It connects the same verified worker to its applied
 receipt before and after the disconnect.

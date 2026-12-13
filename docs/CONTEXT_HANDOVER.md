@@ -453,3 +453,26 @@ that a fresh read returns the new checkpoint.
 The fixture exercises durable ownership and evidence retrieval with private synthetic
 records. Live OpenCode capture and continuation, Claude and Codex session selection,
 and optional memory export wiring remain separate qualification steps.
+
+### Scoped checkpoint and optional memory acceptance
+
+The native H1 replays used Codex 0.177.1, Claude Code 2.1.345, Herdr
+0.1.23 and OpenCode 2.5.1 with scripted loopback providers. Both source
+sessions preserved the exact branch, revision, remaining check, session
+and evidence in the receiving checkout. A same-HEAD alias was refused.
+Restoring the approved branch also restored the same verification
+result. Existing report acknowledgments and the pending report survived.
+
+The Memex 0.37.0 replay exercised all optional evidence states through
+the same read-only MCP. The missing, conflicting, and stale cases
+preserved the approved task, decision and reports. The result contained
+only scoped metadata and dispositions. It made zero model requests.
+The reproducible invocation is in the
+[optional memory verification report](bench/HOS_OPTIONAL_MEMORY_EXPORT.md).
+
+If an intentionally scoped reader encounters an unknown project,
+the controller's initial `FENCED` response is preserved. The fallback
+owner lookup only supplies a candidate generation for an audited
+native rebind. The proactive control still verifies the exact
+checkpoint after that rebind. Authenticated publication and continued
+work through the installed gateway remain tracked in the roadmap.

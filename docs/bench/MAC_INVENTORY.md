@@ -212,8 +212,13 @@ from the verified cache.
 python3 docs/bench/mac-mlkv-smoke.py preflight &&
 /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' \
   /usr/bin/xcrun swift build --package-path "$private_package" \
-  --only-use-versions-from-resolved-file --jobs 2 -c release --product hos-mlkv-smoke
+  --disable-sandbox --only-use-versions-from-resolved-file --jobs 2 -c release --product hos-mlkv-smoke
 ```
+
+The outer macOS sandbox denies networking for the build. SwiftPM's nested
+manifest sandbox was rejected on the M5 Pro, so the build uses the outer
+sandbox for isolation and resolves the pinned dependencies from its private
+offline cache.
 
 With other accelerator benchmarks idle, use the executable just built and
 an unused evidence directory with an existing parent. Set `model_dir`,
@@ -330,3 +335,37 @@ reported 51% system-wide memory free and dispatch pressure level 2, warning,
 with 1,055.44 MiB existing swap use. The Core ML guard requires normal
 pressure before a start. The read-only disk image detached after the preview.
 [XNU pressure sysctl mapping](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_memorystatus_notify.c#L1651-L1778) · [XNU dispatch pressure flags](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/event_private.h#L299-L304)
+
+### Resumed Mac qualification, 2026-12-13
+
+Pinned SSH reached the same M5 Pro with normal native pressure. The
+Qwen3.5-0.8B fixture built in 85.83 seconds with networking denied and
+the pinned Swift dependencies resolved from the private cache. Eleven of
+the 16 selected model and tokenizer files passed digest verification
+before macOS moved to warning pressure. Ten further pressure checks
+stayed at level 2. The remaining files verified after pressure returned
+to normal.
+
+The guarded Qwen3.5-0.8B MLKV smoke returned the expected `LIME` answer
+twice from the same 40-token prompt and four returned token IDs. Native
+wall times, including compilation and loading, were 6.957 and 6.674
+seconds. Prefill took 612 and 658 ms. Average decode was 11.07 and 11.48
+ms per token. Both children exited successfully and were reaped.
+The sampled repeat tied `ANE_ProgramSendRequest` to the exact runner
+PID during generation. This verifies ANE participation for the short
+smoke. Sustained serving, broader task acceptance, compiled context
+occupancy and coexistence remain open.
+
+The original Qwen3.5-2B control also passed after all its files were
+reverified. It returned `Paris.` with 16 token IDs in 9.804 seconds
+including compilation and loading. Native pressure stayed normal
+through cleanup. This control requested CPU and ANE compute units.
+The two sizes used different smoke prompts.
+
+The checksum-verified oMLX 0.8.6rc1 read-only preview then reported 47%
+system-wide memory free, warning pressure, and a one-byte safe-tier
+ceiling under the dynamic limit. The Qwen3.8 model estimate was
+11,391,895,840 bytes. Two subsequent previews at normal pressure after
+the ANE smokes reported 80% free and safe-tier ceilings of
+10,303,963,976 and 10,397,844,296 bytes. Each preview detached its
+private disk image. The GPU smoke remains pending.

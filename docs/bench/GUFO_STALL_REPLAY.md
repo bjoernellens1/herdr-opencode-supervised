@@ -486,5 +486,5 @@ OpenCode session, assignment and checkout. The native journals contained
 two old invocation requests and one fresh invocation request. The
 private registration and checkout lock cleared, both Gufo invocations
 unloaded, and all experiment leases released. The installed gateway
-was idle throughout. This exercised the reviewed HOS source in an isolated
+was idle at both maintenance boundaries. This exercised the reviewed HOS source in an isolated
 lane. The ordinary installed OpenCode fault-delivery route remains open.

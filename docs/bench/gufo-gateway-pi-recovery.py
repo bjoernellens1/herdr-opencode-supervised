@@ -270,7 +270,7 @@ def capsule(outside_netns, *, physical=False, close_delimited_loss=False, openco
 
 
 class NativeBackend:
-    def __init__(self, checks, unit, hos, markers, floor, *, opencode):
+    def __init__(self, checks, unit, hos, markers, floor, *, opencode=False):
         self.checks, self.unit, self.hos, self.markers, self.floor = checks, unit, hos, markers, floor
         self.opencode = opencode
         self.fault_closed = threading.Event()

@@ -54,8 +54,6 @@ def wait_disconnect(handler, timeout=16):
 
 
 class OpenCodeWorker:
-    title_model = TITLE
-
     def __init__(self, host, hos, checkout, *, physical, env, prompts, key, hold, recall, bridge):
         self.host, self.hos, self.checkout, self.physical, self.env = host, hos, checkout, physical, env
         self.prompts, self.key, self.hold, self.recall, self.bridge = prompts, key, hold, recall, bridge

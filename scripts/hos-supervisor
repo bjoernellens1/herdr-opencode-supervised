@@ -961,6 +961,40 @@ def claude_recovery_matches_session(detail, *exhaustions):
                and original["session_id"] == recovered["session_id"] for original in originals)
 
 
+def claude_failure_revokes_recovery(db, project, owner, pin, detail, dedupe, now):
+    if owner is None or owner["state"] not in ("active", "managed_handback_pending"):
+        return False
+    generation = owner["generation"]
+    activation = db.execute(
+        "SELECT a.* FROM activations a JOIN verified_activation_feeds f ON f.attempt_id=a.id "
+        "WHERE a.project=? AND a.state='active' AND a.source='claude' AND a.cloud_holder=? "
+        "AND a.cloud_generation=? AND a.local_holder=? AND (a.generation=? OR EXISTS ("
+        "SELECT 1 FROM managed_handbacks h WHERE h.project=a.project AND h.generation=? "
+        "AND h.state='aborted' AND h.activation_id=a.id AND h.local_holder=a.local_holder "
+        "AND h.cloud_holder=a.cloud_holder))",
+        (project, *pin, owner["holder"], generation, generation - 1),
+    ).fetchone()
+    if activation is None:
+        return False
+    if owner["state"] == "managed_handback_pending":
+        staged = handback_row(db, "managed_handbacks", project, generation)
+        if (staged is None or (staged["state"], staged["activation_id"], staged["cloud_holder"]) !=
+                ("pending", activation["id"], pin[0]) or owner["pending_holder"] != pin[0]):
+            return False
+    recovered = activation_feed_row(db, project, "claude", now)
+    if (recovered is None or recovered["kind"] != "quota_recovered"
+            or not claude_recovery_matches_session(recovered["detail"], detail)):
+        return False
+    failure = handover_json(detail)
+    if dedupe != f'{failure["session_id"]}|{failure["error"]}':
+        return False
+    try:
+        require_handback_recovery(db, activation, recovered["id"], now, require_fresh=False)
+    except Conflict:
+        return False
+    return True
+
+
 def cmd_signal(args):
     if args.kind not in SIGNAL_KINDS:
         raise Usage(f"--kind must be one of {', '.join(SIGNAL_KINDS)} (got {args.kind!r})")
@@ -1033,9 +1067,12 @@ def cmd_signal(args):
         elif expected_pin != (None, None) and (
             row is None or (row["holder"], row["generation"], row["state"]) != (*expected_pin, "active")
         ):
-            db.rollback()
-            print(json.dumps({"stale": True}))
-            return EXIT_OK
+            # The verified Claude session may fail again while waiting for handback.
+            if args.source != "claude" or not claude_failure_revokes_recovery(
+                    db, args.project, row, pin, detail, dedupe, time.time()):
+                db.rollback()
+                print(json.dumps({"stale": True}))
+                return EXIT_OK
         if account_scope is not None:
             other_scope = db.execute(
                 "SELECT 1 FROM quota_account_evidence q JOIN signals s ON s.id=q.signal_id "

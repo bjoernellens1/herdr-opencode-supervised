@@ -589,6 +589,8 @@ class SignalLogCLI(QuotaBase):
             self.hook("claude", json.dumps(CLAUDE_STOP), "--pinned", env=pin)
         _, recovered = self.signal_rows()
         self.assertEqual(recovered["dedupe_key"], f"ok|{exhausted}")
+        self.hook("claude", json.dumps(CLAUDE_LIMIT), "--pinned", env=pin)
+        self.assertEqual(self.quota_status("claude")["signal_id"], recovered["id"])
         owner = self.sup_json(*stage, str(recovered["id"]))["owner"]
         self.assertEqual((owner["holder"], owner["generation"], owner["pending_holder"]),
                          ("local-supervisor", 2, "claude:original"))
@@ -645,6 +647,64 @@ class SignalLogCLI(QuotaBase):
         self.assertIn("no matching fresh recovery", refused.stderr)
         owner = self.sup_json("owner")
         self.assertEqual((owner["holder"], owner["generation"], owner["state"]), ("local-supervisor", 2, "active"))
+
+    def test_verified_claude_reexhaustion_fences_pending_handback(self):
+        pin, exhausted, stage = self.pinned_claude_takeover(verified=True)
+        self.hook("claude", json.dumps(CLAUDE_STOP), "--pinned", env=pin)
+        recovered = self.quota_status("claude")["signal_id"]
+        self.assertGreater(recovered, exhausted)
+        self.sup_json(*stage, str(recovered))
+        failures = self.signal_rows()
+        for wrong_env, wrong_event in (
+            (pin, dict(CLAUDE_LIMIT, session_id="foreign-thread")),
+            (dict(pin, HOS_SUPERVISOR_GEN="2"), CLAUDE_LIMIT),
+            (dict(pin, HOS_SUPERVISOR_ID="claude:other"), CLAUDE_LIMIT),
+        ):
+            self.hook("claude", json.dumps(wrong_event), "--pinned", env=wrong_env)
+        self.assertEqual(self.signal_rows(), failures)
+        self.hook("claude", json.dumps(CLAUDE_LIMIT), "--pinned", env=pin)
+        claim = ("handback-claim", "--attempt", stage[2], "--holder", "claude:original",
+                 "--generation", "2", "--checkpoint-sequence", "1", "--approve")
+        self.assertIn("no matching fresh recovery", self.sup(*claim, expect=4).stderr)
+        self.assertEqual(self.sup_json("owner")["state"], "managed_handback_pending")
+        signals = self.signal_rows()
+        self.assertEqual([row["kind"] for row in signals], ["quota_exhausted", "quota_recovered", "quota_exhausted"])
+
+    def test_verified_claude_reexhaustion_requires_new_recovery_before_staging(self):
+        pin, exhausted, stage = self.pinned_claude_takeover(verified=True)
+        self.hook("claude", json.dumps(CLAUDE_STOP), "--pinned", env=pin)
+        recovered = self.quota_status("claude")["signal_id"]
+        self.hook("claude", json.dumps(CLAUDE_LIMIT), "--pinned", env=pin)
+        second = self.quota_status("claude")["signal_id"]
+        self.assertGreater(second, recovered)
+        self.assertIn("no matching fresh recovery", self.sup(*stage, str(recovered), expect=4).stderr)
+        self.hook("claude", json.dumps(CLAUDE_STOP), "--pinned", env=pin)
+        newest = self.signal_rows()[-1]
+        self.assertEqual(newest["dedupe_key"], f"ok|{second}")
+        self.assertGreater(newest["id"], exhausted)
+        self.assertEqual(self.sup_json(*stage, str(newest["id"]))["owner"]["state"], "managed_handback_pending")
+
+    def test_verified_claude_reexhaustion_fences_handback_restage_after_abort(self):
+        pin, _, stage = self.pinned_claude_takeover(verified=True)
+        self.hook("claude", json.dumps(CLAUDE_STOP), "--pinned", env=pin)
+        recovered = str(self.quota_status("claude")["signal_id"])
+        self.sup_json(*stage, recovered)
+        attempt = stage[2]
+        aborted = self.sup_json("handback-abort", "--attempt", attempt, "--holder", "local-supervisor",
+                                "--generation", "2", "--checkpoint-sequence", "1", "--approve")
+        self.assertEqual(aborted["owner"]["generation"], 3)
+        checkpoint = self.sup_json("handover-read")["handover"]["checkpoint"]
+        save = subprocess.run([sys.executable, str(SUP), "handover-save", "--holder", "local-supervisor",
+                               "--generation", "3", "--expect-sequence", "1"], env=self.env,
+                              input=json.dumps(checkpoint), text=True, capture_output=True, timeout=5)
+        self.assertEqual(save.returncode, 0, save.stderr)
+        common = ("--attempt", attempt, "--generation", "3", "--checkpoint-sequence", "2", "--approve")
+        staged = self.sup_json("handback-stage", *common, "--holder", "local-supervisor",
+                               "--pending", "preserve", "--recovery-signal", recovered)
+        self.hook("claude", json.dumps(CLAUDE_LIMIT), "--pinned", env=pin)
+        claim = ("handback-claim", *common, "--holder", "claude:original")
+        self.assertIn("no matching fresh recovery", self.sup(*claim, expect=4).stderr)
+        self.assertEqual(self.sup_json("owner"), staged["owner"])
 
     def test_codex_sparse_stale_or_other_bucket_does_not_clear_exhaustion(self):
         full = {"limitId": "codex", "primary": {"usedPercent": 20, "resetsAt": 10, "windowDurationMins": 60},

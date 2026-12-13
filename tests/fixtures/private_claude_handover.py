@@ -336,7 +336,7 @@ def prepare_quota_handback(supervisor, checkout, cloud, checkpoint, exhaustion):
     action = ("quota-handback-spawn", *local_pin, "--kind", "spawn", "--target", "t9", "--payload-sha256", "a" * 64)
     approved = supervisor("action-approve", *action)
 
-    def handback(recovery):
+    def handback(recovery, reexhaust=None):
         require(supervisor("check", *local_pin)["ok"] is True, "native recovery changed local ownership before review")
         supervisor("handback-claim", *common, "--holder", cloud, "--approve", expected=3)
         staged = supervisor(*stage, str(recovery))
@@ -344,6 +344,13 @@ def prepare_quota_handback(supervisor, checkout, cloud, checkpoint, exhaustion):
                 "the exact recovery did not stage handback to the original Claude holder")
         supervisor("action-reserve", *action, expected=3)
         require(supervisor("action-status", action[0]) == approved, "pending handback changed the local launch approval")
+        if reexhaust is not None:
+            reexhaust()
+            supervisor("handback-claim", *common, "--holder", cloud, "--approve", expected=4,
+                       diagnostic="no matching fresh recovery")
+            require(supervisor("owner") == staged["owner"], "new exhaustion changed the staged owner")
+            return {"verified_feed_activation_generation": 2, "local_supervisor": "fixture launch receipt",
+                    "staged_local_dispatch_refused": True, "second_native_429_fenced_claim": True}
         claimed = supervisor("handback-claim", *common, "--holder", cloud, "--approve")
         require(claimed["owner"]["holder"] == cloud and claimed["owner"]["generation"] == 3,
                 "explicit handback did not grant the original Claude holder generation 3")
@@ -359,7 +366,7 @@ def prepare_quota_handback(supervisor, checkout, cloud, checkpoint, exhaustion):
     return handback
 
 
-def probe_quota(outside_netns, *, handback=False):
+def probe_quota(outside_netns, *, handback=False, repeat_exhaustion=False):
     require_private_runtime(outside_netns)
     root = Path("/scratch")
     require(Path.home() == root / "fixture-home", "quota fixture requires a disposable Claude profile")
@@ -451,7 +458,21 @@ def probe_quota(outside_netns, *, handback=False):
                     and 1 <= server.requests - rejected_requests <= 8,
                     "native recovery did not link the one exhausted episode")
             if handback:
-                handback_proof = finish_handback(recovered["signal_id"])
+                def reexhaust():
+                    requests_before = server.requests
+                    server.reject = True
+                    os.write(fd, USER_TEXT.encode())
+                    time.sleep(.25)
+                    os.write(fd, b"\r")
+                    await_terminal(fd, "Request rejected (429)", "Resend your message to try again")
+                    rejected = await_quota(fd, "exhausted")
+                    require(rejected["signal_id"] > recovered["signal_id"]
+                            and rejected["owner_pin"] == exhausted["owner_pin"]
+                            and rejected["detail"] == exhausted["detail"]
+                            and 1 <= server.requests - requests_before <= 8,
+                            "the second native failure did not supersede the staged recovery")
+
+                handback_proof = finish_handback(recovered["signal_id"], reexhaust if repeat_exhaustion else None)
         finally:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
@@ -903,6 +924,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--quota-transition", action="store_true", help="exercise the bundled Claude quota hooks")
     mode.add_argument("--quota-handback", action="store_true", help="use native Claude quota signals to exercise managed handback")
+    mode.add_argument("--quota-repeat-exhaustion", action="store_true", help="refuse staged handback after a second native 429")
     mode.add_argument("--handback-resume", action="store_true", help="resume the original native session after handback")
     mode.add_argument("--attested-handback-resume", action="store_true", help="verify the native resume hook and scoped MCP fence")
     mode.add_argument("--operator-handback-resume", action="store_true", help="verify the operator launcher after claimed handback")
@@ -923,8 +945,9 @@ def main():
     if args.lose_ack_reply and not args.operator_npu_dispatch:
         parser.error("--lose-ack-reply requires --operator-npu-dispatch")
     if args.outside_netns:
-        if args.quota_handback:
-            print(json.dumps(probe_quota(args.outside_netns, handback=True), indent=2))
+        if args.quota_handback or args.quota_repeat_exhaustion:
+            print(json.dumps(probe_quota(args.outside_netns, handback=True,
+                                         repeat_exhaustion=args.quota_repeat_exhaustion), indent=2))
             return 0
         if (args.attested_handback_resume or args.operator_handback_resume or args.operator_pi_refusal
                 or args.operator_pi_dispatch or args.operator_npu_dispatch):
@@ -957,6 +980,8 @@ def main():
             argv.append("--quota-transition")
         if args.quota_handback:
             argv.append("--quota-handback")
+        if args.quota_repeat_exhaustion:
+            argv.append("--quota-repeat-exhaustion")
         if args.handback_resume:
             argv.append("--handback-resume")
         if args.attested_handback_resume:

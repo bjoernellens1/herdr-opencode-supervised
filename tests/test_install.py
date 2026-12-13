@@ -175,6 +175,37 @@ class InstallRoundTrip(unittest.TestCase):
         d = next((self.tmp / "state" / "repair-backups").iterdir())
         self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)
 
+    def test_release_and_tests_share_private_scratch(self):
+        repo = self.make_full_repo("scratch-repo")
+        runtime = self.tmp / "run"
+        runtime.mkdir(mode=0o700)
+        fallback = self.tmp / "fallback"
+        fallback.mkdir()
+        shared = self.tmp / "shared"
+        shared.mkdir(mode=0o755)
+        alias = self.tmp / "runtime-alias"
+        alias.symlink_to(runtime)
+        (repo / "tests/test_scratch.py").write_text(
+            "import os, stat, tempfile, unittest\n"
+            "from pathlib import Path\n"
+            "class Scratch(unittest.TestCase):\n"
+            "    def test_private_stage(self):\n"
+            "        tmp = Path(tempfile.gettempdir())\n"
+            "        self.assertEqual(tmp.parent.parent, Path(os.environ['INSTALLER_EXPECTED_TMP']))\n"
+            "        self.assertEqual(stat.S_IMODE(tmp.parent.stat().st_mode), 0o700)\n"
+            "        staged = tmp.parent / 'release/scripts/hos'\n"
+            "        self.assertEqual(staged.read_bytes(), Path('scripts/hos').read_bytes())\n"
+        )
+        for candidate, expected in ((runtime, runtime), (shared, fallback),
+                                    (alias, fallback), (self.tmp / "missing", fallback)):
+            with self.subTest(runtime=candidate.name):
+                env = dict(self.env, TMPDIR=str(fallback), XDG_RUNTIME_DIR=str(candidate),
+                           INSTALLER_EXPECTED_TMP=str(expected))
+                result = self.run_cmd("activate", "--repo", str(repo), env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(list(runtime.iterdir()), [])
+                self.assertEqual(list(fallback.iterdir()), [])
+
     def test_paths_with_spaces_roundtrip(self):
         t = self.tmp
         spaced = t / "My Tools" / "lib"; spaced.mkdir(parents=True)
@@ -331,10 +362,14 @@ class InstallRoundTrip(unittest.TestCase):
         )
         backup = self.tmp / "custom snapshot"
         self.assertEqual(self.run_cmd("backup", "--repo", str(repo), "--backup", str(backup)).returncode, 0)
-        result = self.run_cmd("activate", "--repo", str(repo), "--backup", str(backup))
+        runtime = self.tmp / "run"
+        runtime.mkdir(mode=0o700)
+        result = self.run_cmd("activate", "--repo", str(repo), "--backup", str(backup),
+                              env=dict(self.env, XDG_RUNTIME_DIR=str(runtime)))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("activation tests", result.stderr)
         self.assertIn("test suite failed (exit 1)", result.stderr)
+        self.assertEqual(list(runtime.iterdir()), [])
         log, = backup.glob("activation-tests.*.log")
         self.assertIn(str(log), result.stderr)
         self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)

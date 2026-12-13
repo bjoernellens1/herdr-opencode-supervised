@@ -726,3 +726,19 @@ on disconnect, and cleared it after configuration removal. The test
 released the private board, cores and worker scope. The isolated loader
 retained the async-reload warning. Focused-window verification remains open.
 [Verification procedure](AGENTTRAIL_NATIVE_ATTRIBUTION.md#remote-worker-observations)
+
+### Installed branch-qualified cloud handover, 2026-12-13
+
+The workstation activated `563a1199a7c740265365c3f4a2418d73f26462a2`
+after the full offline suite passed in a private directory on the same
+tmpfs as the HOS leases. The original staging attempt hit the `/tmp` user
+quota, and a second attempt on Btrfs exposed different device IDs in
+`stat` and the kernel's FLOCK records. The successful attempt verified a
+71-entry rollback inventory, matched all 34 installed scripts, and
+preserved the host profile, OpenCode configuration, and gateway invocation.
+Both accelerator lanes were idle and released.
+
+Installed Codex 0.177.1 then published a branch-qualified capture with a
+scripted local provider. The exact receipt replayed and attached once,
+and the fixture refused a stale approval. The approved ref matched the
+native startup rollout. [Handover procedure](CONTEXT_HANDOVER.md)

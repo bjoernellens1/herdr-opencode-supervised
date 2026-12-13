@@ -80,10 +80,12 @@ def run_supervisor(source, operation, *args):
     return result
 
 
-def signal(source, kind, dedupe, detail, expected=None, pin=None, account_scope=None):
+def signal(source, kind, dedupe, detail, expected=None, pin=None, account_scope=None, *, supersedes_recovery=None):
     args = ["--kind", kind, "--dedupe", dedupe, "--detail", json.dumps(detail)]
     if expected is not None:
         args += ["--expect-exhausted", str(expected)]
+    if supersedes_recovery is not None:
+        args += ["--expect-superseded-recovery", str(supersedes_recovery)]
     if pin is UNMANAGED_WATCH_PIN:
         args += ["--expect-unmanaged"]
     elif pin is not None:
@@ -192,7 +194,7 @@ def codex_windows_match(windows, previous, *, partial=False):
     return True
 
 
-def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scope=None):
+def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scope=None, supersedes_recovery=None):
     snap = codex_snapshot(payload)
     if snap is None:
         return
@@ -252,7 +254,7 @@ def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scop
             return
     if expected is not None and codex_windows_match(windows, previous):
         if signal("codex", "quota_recovered", f"ok|{expected}", {}, expected,
-                  pin=pin, account_scope=account_scope) is None:
+                  pin=pin, account_scope=account_scope, supersedes_recovery=supersedes_recovery) is None:
             return SIGNAL_WRITE_FAILED
 
 
@@ -671,7 +673,8 @@ def watch_scoped_codex(path, scope_file):
                     if payload["result"]["ordinaryUsageAllowed"]:
                         if status.get("status") == "exhausted":
                             refresh = status["signal_id"], status["detail"].get("windows", {}), {}
-                            handle_codex(payload, refresh=refresh, pin=pin, account_scope=digest)
+                            handle_codex(payload, refresh=refresh, pin=pin, account_scope=digest,
+                                         supersedes_recovery=status.get("supersedes_recovery"))
                     elif owns_cloud:
                         handle_codex(payload, pin=pin, account_scope=digest)
                 time.sleep(ACCOUNT_POLL_SECONDS)

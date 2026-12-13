@@ -542,6 +542,12 @@ owner and every intervening approved abort in one transaction, then writes a reb
 Earlier action approvals remain tied to their old generations. Save an updated checkpoint
 before staging again.
 
+After the audited rebind, the scoped Codex quota watcher can refresh an expired recovery
+receipt for the original account and exhaustion event. The watcher reads the verified
+account again and binds the new receipt to the exact expired receipt it observed. Restaging
+uses the new recovery receipt and updated checkpoint. Staging and claim each still require
+explicit approval.
+
 The existing manual commands still support legacy handbacks. Once managed handback is staged,
 the approved claim or abort closes it. This workflow requires explicit operator approval and
 does not start or resume a cloud agent.

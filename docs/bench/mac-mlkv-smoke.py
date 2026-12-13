@@ -100,7 +100,7 @@ def stop_owned_child(child):
         child.wait()
 
 
-def run_child(binary, scratch, evidence, data):
+def run_child(binary, scratch, evidence, data, *, observe=None):
     home = scratch / "home"
     temp = scratch / "tmp"
     home.mkdir()
@@ -127,6 +127,8 @@ def run_child(binary, scratch, evidence, data):
                     require_normal_pressure()
                     if time.monotonic() - start >= DEADLINE_SECONDS:
                         raise ValueError("The owned model child exceeded its deadline")
+                    if observe is not None:
+                        observe(child.pid)
                     time.sleep(0.25)
                 data["child_exit"] = child.returncode
                 require_normal_pressure()

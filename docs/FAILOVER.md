@@ -1012,6 +1012,16 @@ of an acknowledgement commit, and contention against a real SQLite writer. A rep
 acknowledgement records receipt even when the action prompted by that report has no native
 effect yet. Duplicate report and acknowledgement retries preserve their original records.
 
+The scoped Q8 OpenCode worker waits for the applied native dispatch receipt
+before warming Gufo or registering with the shared gateway. A CPU check
+places the receipt in an uncertain state and confirms zero gateway
+requests, no shared registration and a free GPU lease. A delayed applied
+receipt allows one cold readiness request and one worker launch.
+
+```bash
+python3 -B -m unittest discover -s tests -p test_managed_shared_worker.py
+```
+
 Run the private OpenCode 2.5.1 worker replay with a scripted loopback provider
 to test native report reply loss.
 

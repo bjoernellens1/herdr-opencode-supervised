@@ -25,7 +25,7 @@ class ManagedSharedWorker(ShareBase):
         digest = hashlib.sha256(json.dumps(self.payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         self.action = {"id": "action-1", "project": "test-scope", "holder": "local-supervisor", "generation": 2,
                        "kind": "spawn", "target": f"worktree:{self.core}:{path_hash}", "payload_sha256": digest,
-                       "state": "reserved"}
+                       "state": "applied", "reference": f"{self.core}:t42"}
         self.terminal = {"address": "t42", "pid": os.getpid(), "state": "live", "name": "review", "parent": "t7",
                          "cwd": str(self.root), "labels": {"hos-project": "test-scope", "hos-action": "action-1",
                                                           "hos-worktree": path_hash}}
@@ -91,6 +91,14 @@ class ManagedSharedWorker(ShareBase):
         return stack.enter_context(patch.object(hos, "stop"))
 
     def test_cold_managed_gateway_and_real_shared_registry_preserve_supervisor_slot(self):
+        self.action["state"] = "reserved"
+
+        def commit_receipt(delay):
+            self.assertEqual(delay, 0.1)
+            self.assertEqual(self.attempted_cold_ready, [])
+            self.assertEqual(hos.shared_names("gpu"), [])
+            self.action["state"] = "applied"
+
         def run(argv, **kwargs):
             self.assertEqual(hos.lease_status("agent-gpu"), "held")
             self.assertEqual(kwargs["fds"], [])
@@ -107,7 +115,9 @@ class ManagedSharedWorker(ShareBase):
                                                         "HOS_SUPERVISOR_GEN": "2"}))
             hos.acquire(stack, ["agent-gpu"])
             stop = self.shared_fixture(stack, run)
+            sleep = stack.enter_context(patch.object(hos.time, "sleep", side_effect=commit_receipt))
             self.assertEqual(hos.managed_worker(json.dumps(self.request)), 0)
+            sleep.assert_called_once_with(0.1)
             self.assertEqual(self.attempted_cold_ready, ["/ready"])
             self.assertEqual(hos.shared_names("gpu"), [])
             self.assertEqual(hos.lease_status("agent-gpu"), "held")
@@ -125,6 +135,25 @@ class ManagedSharedWorker(ShareBase):
                 with self.assertRaisesRegex(RuntimeError, "terminal does not match"):
                     hos.managed_worker(json.dumps(self.request))
             self.assertEqual(self.attempted_cold_ready, [])
+            stop.assert_not_called()
+
+    def test_lost_dispatch_receipt_keeps_q8_cold(self):
+        self.action["state"] = "reserved"
+        readings = iter((self.action, {**self.action, "state": "uncertain"}))
+
+        def controller(request, command, *args):
+            if command == "action-status":
+                return next(readings)
+            return self.fake_controller(request, command, *args)
+
+        with contextlib.ExitStack() as stack:
+            stop = self.shared_fixture(stack, lambda *_args, **_kwargs: self.fail("worker started"))
+            stack.enter_context(patch.object(hos, "managed_controller", side_effect=controller))
+            with self.assertRaisesRegex(RuntimeError, "requires an applied native dispatch receipt"):
+                hos.managed_worker(json.dumps(self.request))
+            self.assertEqual(self.attempted_cold_ready, [])
+            self.assertEqual(hos.shared_names("gpu"), [])
+            self.assertEqual(hos.lease_status("gpu"), "free")
             stop.assert_not_called()
 
     def test_refuses_a_competing_gpu_owner_or_experiment(self):

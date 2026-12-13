@@ -11,10 +11,12 @@ import shlex
 import shutil
 import signal
 import socket
+import socketserver
 import stat
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import urllib.request
 import uuid
 
@@ -45,6 +47,57 @@ def output(result):
 
 def unavailable(result):
     return result.returncode != 0 and json.loads(result.stderr).get("error", {}).get("kind") == "unavailable"
+
+
+@contextmanager
+def discard_spawn_reply(path, source_socket, expected):
+    """Forward one pinned run to the disposable source core and withhold its successful reply."""
+    frame_limit = 1024 * 1024 + 1
+
+    class Relay(socketserver.StreamRequestHandler):
+        def handle(self):
+            state = self.server
+            try:
+                self.connection.settimeout(8)
+                with socket.socket(socket.AF_UNIX) as upstream:
+                    upstream.settimeout(8)
+                    upstream.connect(source_socket)
+                    with upstream.makefile("rb") as reader:
+                        while raw := self.rfile.readline(frame_limit):
+                            fail_unless(len(raw) < frame_limit and raw.endswith(b"\n"), "invalid private request frame")
+                            request = json.loads(raw)
+                            method = request["method"]
+                            if method == "terminal.run":
+                                state.runs += 1
+                                fail_unless(state.runs == 1 and request["params"] == expected,
+                                            "unexpected or repeated run at the private reply-loss boundary")
+                            else:
+                                fail_unless(method in {"server.status", "terminal.list"}, "unexpected private method")
+                            upstream.sendall(raw)
+                            reply = reader.readline(frame_limit)
+                            fail_unless(len(reply) < frame_limit and reply.endswith(b"\n"), "invalid private reply frame")
+                            if method == "terminal.run":
+                                native = json.loads(reply)
+                                fail_unless(native.get("id") == request["id"] and "error" not in native
+                                            and re.fullmatch(r"peer/t[0-9a-z]+", native.get("result", {}).get("address", "")),
+                                            "native execution did not return a successful worker address")
+                                state.address = native["result"]["address"]
+                                return
+                            self.wfile.write(reply)
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
+                state.errors.append(str(error))
+
+    with socketserver.UnixStreamServer(str(path), Relay) as server:
+        server.runs, server.address, server.errors = 0, None, []
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(2)
+            path.unlink()
+            fail_unless(not thread.is_alive(), "private spawn reply relay survived cleanup")
 
 
 def private_agenttrail(cli, plan, tasks, env, scratch, cleanup):
@@ -457,20 +510,41 @@ def proof(args):
             controller("action-approve", *approval)
             grant = scratch / "approved-delegation.json"
             wait_for(lambda: "READY source" in screen(parent), "private source parent was not ready")
+            loss_evidence = {}
             if args.dispatch_remote_spawn:
-                dispatch = [SCRIPTS / "hos", "dispatch-remote-spawn", PROJECT, ACTION, *PIN, "--pin-file"]
+                client = ledger
+
+                def spawn_operator(mode, *, owner=PIN, pin=spawn_pin, expect=0, timeout=None):
+                    return command([SCRIPTS / "hos", f"{mode}-remote-spawn", PROJECT, ACTION, *owner, "--pin-file", pin],
+                                   client, expect=expect, timeout=timeout or args.ssh_timeout or 12)
+
                 changed = scratch / "changed-spawn.json"
                 changed.write_bytes(canonical({**spawn_data, "name": "unapproved-worker-name"}))
-                command([*dispatch, changed], ledger, expect=1, timeout=args.ssh_timeout or 12)
+                spawn_operator("dispatch", pin=changed, expect=1)
                 fail_unless(controller("action-status", ACTION)["state"] == "approved",
                             "an altered pin reserved the approved remote launch")
-                applied = json.loads(command([*dispatch, spawn_pin], ledger, timeout=max(30, args.ssh_timeout or 0)).stdout)
-                address_match = re.fullmatch(rf"{remote_core}:(t[0-9a-z]+)", applied.get("reference") or "")
-                fail_unless(address_match and applied["state"] == "applied"
-                            and json.loads(command([*dispatch, spawn_pin], ledger, timeout=args.ssh_timeout or 12).stdout) == applied,
-                            "remote dispatcher did not preserve the exact applied receipt")
-                address = address_match[1]
-                qualified = f"peer/{address}"
+                if args.drop_spawn_reply:
+                    relay_path = scratch / "spawn.sock"
+                    expected = {key: spawn_data[key] for key in ("cwd", "name", "argv")}
+                    expected.update(on=remote_core, caller=parent, labels=labels, no_notify=True)
+                    relay = cleanup.enter_context(discard_spawn_reply(relay_path, source_socket, expected))
+                    client = dict(ledger, HC_SOCKET=str(relay_path))
+                    failed = spawn_operator("dispatch", expect=1, timeout=30)
+                    pending = controller("action-status", ACTION)
+                    fail_unless(not failed.stdout and b"remote dispatch outcome is uncertain" in failed.stderr
+                                and (pending["state"], pending["reference"], pending["payload_sha256"])
+                                == ("uncertain", None, spawn_digest) and relay.runs == 1 and not relay.errors
+                                and relay.address is not None, f"one successful native dispatch was not held uncertain: {relay.errors}")
+                    qualified = relay.address
+                    address = qualified.split("/", 1)[1]
+                else:
+                    applied = json.loads(spawn_operator("dispatch", timeout=max(30, args.ssh_timeout or 0)).stdout)
+                    address_match = re.fullmatch(rf"{remote_core}:(t[0-9a-z]+)", applied.get("reference") or "")
+                    fail_unless(address_match and applied["state"] == "applied"
+                                and json.loads(spawn_operator("dispatch").stdout) == applied,
+                                "remote dispatcher did not preserve the exact applied receipt")
+                    address = address_match[1]
+                    qualified = f"peer/{address}"
             else:
                 fail_unless(controller("action-reserve", *approval)["granted"], "private spawn had no exact grant")
                 args_labels = [value for key, label in labels.items() for value in ("--label", f"{key}={label}")]
@@ -487,10 +561,13 @@ def proof(args):
                         and original["cwd"] == checkout and source("get", exact)["parent"] == parent,
                         "private worker did not match its approved launch and reverse parent")
             wait_for(lambda: "PINNED-READY " + head in screen(qualified), "private worker rejected checkout or reverse grant")
-            if args.dispatch_remote_spawn:
-                reconciled = json.loads(command([SCRIPTS / "hos", "reconcile-remote-spawn", PROJECT, ACTION,
-                                                 *PIN, "--pin-file", spawn_pin], ledger,
-                                                timeout=args.ssh_timeout or 12).stdout)
+            if args.drop_spawn_reply:
+                replay = spawn_operator("dispatch", expect=1)
+                fail_unless(not replay.stdout and controller("action-status", ACTION) == pending
+                            and relay.runs == 1 and not relay.errors,
+                            "the uncertain spawn allowed redispatch before the route was cut")
+            elif args.dispatch_remote_spawn:
+                reconciled = json.loads(spawn_operator("reconcile").stdout)
                 fail_unless(reconciled == applied, "dispatcher and reconciler receipts differ")
             elif overview_token or args.remote_stop_reconcile:
                 applied = json.loads(command([SCRIPTS / "hos", "reconcile-remote-spawn", PROJECT, ACTION,
@@ -607,7 +684,7 @@ def proof(args):
                         wait_for(lambda: board_has_expected_worker(expected), "Agenttrail did not show the approved worker", 19)
 
                     expect_board_sample()
-            denied = {"granted": False, "action": applied}
+            denied = {"granted": False, "action": pending if args.drop_spawn_reply else applied}
             scope_evidence = {}
             if scope is not None:
                 scope_request = {
@@ -667,6 +744,18 @@ def proof(args):
                             and recorded == canonical(receipt) + b"\n"
                             and not controller("inbox") and marker not in screen(parent),
                             "expected one completed offline effect and no native report delivery")
+                report_text = canonical(receipt).decode()
+                report_id = sha(canonical(["private-worker-report", PROJECT, ACTION, reference, report_text]))[:32]
+                report_args = ("report", "--id", report_id, "--worker", "private-pinned-worker", "--spawn", ACTION,
+                               "--reference", reference, "--native-provenance", "--text", report_text)
+                if args.drop_spawn_reply:
+                    refused = spawn_operator("reconcile", expect=1)
+                    fail_unless(not refused.stdout and b"remote spawn route is unavailable" in refused.stderr
+                                and controller(*report_args, *PIN, expect=3) is None
+                                and controller("transfer", "--to", "codex:private-remote-successor", expect=4) is None
+                                and controller("action-reserve", *approval) == denied
+                                and controller("action-status", ACTION) == pending and not controller("inbox"),
+                                "a late result resolved the uncertain action, allowed transfer or was published offline")
                 if args.partial_edits or mac_omlx:
                     verify_checkout("while the native route was disconnected")
             finally:
@@ -699,10 +788,18 @@ def proof(args):
             fail_unless(found and screen(parent).count(marker) == 1 and len(attempts) == 2 and attempts[-1]["rc"] == 0
                         and remote("/bin/cat", evidence_path).stdout == recorded
                         and "HOS-RESULT-" not in screen(sentinel), "the report duplicated or reached an unrelated terminal")
-            report_text = canonical(receipt).decode()
-            report_id = sha(canonical(["private-worker-report", PROJECT, ACTION, reference, report_text]))[:32]
-            report_args = ("report", "--id", report_id, "--worker", "private-pinned-worker", "--spawn", ACTION,
-                           "--reference", reference, "--native-provenance", "--text", report_text)
+            if args.drop_spawn_reply:
+                wrong = spawn_operator("reconcile", pin=changed, expect=1)
+                fail_unless(not wrong.stdout and b"pin does not match" in wrong.stderr
+                            and controller("action-status", ACTION) == pending and not controller("inbox"),
+                            "the altered pin changed the uncertain action or prematurely published a report")
+                applied = json.loads(spawn_operator("reconcile").stdout)
+                fail_unless((applied["state"], applied["reference"], applied["payload_sha256"]) == ("applied", reference, spawn_digest)
+                            and json.loads(spawn_operator("reconcile").stdout) == applied
+                            and json.loads(spawn_operator("dispatch").stdout) == applied
+                            and controller("action-status", ACTION) == applied,
+                            "the exact original native receipt did not reconcile idempotently")
+                denied = {"granted": False, "action": applied}
             report, replay = controller(*report_args, *PIN), controller(*report_args, *PIN)
             fail_unless(not report["duplicate"] and replay["duplicate"] and report["id"] == replay["id"] == report_id,
                         "source report replay did not deduplicate")
@@ -713,7 +810,7 @@ def proof(args):
                         "source verifier did not preserve the exact report provenance")
             acker, ack_generation, ack_pin = OWNER, 1, PIN
             final_authority = authority
-            if args.partial_edits:
+            if args.partial_edits or args.drop_spawn_reply:
                 stale_stop = ("remote-stale-partial-stop", *PIN, "--kind", "cancel", "--target", f"terminal:{reference}",
                               "--payload-sha256", sha(canonical({"spawn_action_id": ACTION, "reference": reference})))
                 approved_stop = controller("action-approve", *stale_stop)
@@ -730,6 +827,11 @@ def proof(args):
                 controller("action-approve", ACTION, *ack_pin, *approval[5:], expect=4)
                 controller("action-reserve", *stale_stop, expect=3)
                 controller("ack", report_id, *PIN, expect=3)
+                if args.drop_spawn_reply:
+                    stale = spawn_operator("dispatch", expect=1)
+                    rebind = spawn_operator("dispatch", owner=ack_pin, expect=1)
+                    fail_unless(not stale.stdout and not rebind.stdout and relay.runs == 1 and not relay.errors,
+                                "authority transfer permitted stale or rebound remote dispatch")
                 unacked, = controller("inbox", "--unacked")
                 transferred_worker = source("get", exact)
                 fail_unless((unacked["id"], unacked["generation"], unacked["acked_by"]) == (report_id, 1, None)
@@ -757,6 +859,22 @@ def proof(args):
                         and all(acknowledged_worker[key] == original[key] for key in IDENTITY),
                         "the expected authority, exact report or native terminals did not survive")
             verify_checkout("after report acknowledgment")
+            if args.drop_spawn_reply:
+                inventory = peer("ls", "--all")["terminals"]
+                launched = (peer("get", row["address"]) for row in inventory if re.fullmatch(r"t[0-9a-z]+", row["address"]))
+                launches = [row for row in launched if row["labels"] == labels]
+                action_events = [row["event"] for row in controller("journal")
+                                 if json.loads(row["detail"]).get("id") == ACTION]
+                fail_unless(len(launches) == 1 and (launches[0]["address"], launches[0]["pid"]) == (address, original["pid"])
+                            and action_events.count("action_uncertain") == action_events.count("action_applied") == 1
+                            and relay.runs == 1 and not relay.errors,
+                            f"unexpected private recovery counts (workers={len(launches)}, events={action_events}, "
+                            f"runs={relay.runs}, errors={relay.errors})")
+                loss_evidence = {"native_spawn_reply_deliberately_withheld": True, "native_run_requests": relay.runs,
+                                 "unresolved_spawn_fenced_redispatch_report_and_transfer": True,
+                                 "late_worker_result_preserved_through_reconciliation": True,
+                                 "stale_and_rebound_redispatch_refused": True,
+                                 "original_report_provenance_preserved_by_successor_ack": True}
             if scope is not None:
                 wrong_pin = "0" * 64 if pin["binding"] != "0" * 64 else "1" * 64
                 refused = scope_call("sample", dict(scope_request, binding=wrong_pin), expect=1)
@@ -849,12 +967,12 @@ def proof(args):
                 "partial_edit_verified_before_during_and_after_cut_and_ack": True, "partial_sha256": receipt["partial_sha256"],
                 "same_worker_survived_holder_transfer": True, "stale_stop_and_report_rebinding_refused": True,
                 "original_report_provenance_preserved_by_successor_ack": True}
-               if args.partial_edits else {"same_worker_and_authority": True}),
+               if args.partial_edits else {"same_worker_and_authority": True} if not args.drop_spawn_reply else {}),
             **({"approved_cli_remote_dispatch": True, "altered_pin_refused_before_reservation": True,
                 "applied_dispatch_and_reconcile_receipts_equal": True} if args.dispatch_remote_spawn else {}),
             **({"mac_omlx_model_witness": receipt["mac_omlx"],
                 "mac_omlx_resource_owner": "operator-owned private listener wrapper"} if mac_omlx else {}),
-            **stop_evidence, **scope_evidence}
+            **stop_evidence, **scope_evidence, **loss_evidence}
 
 
 def main():
@@ -869,6 +987,8 @@ def main():
                         help="settle an approved Stop after reconnect to the same private source core")
     parser.add_argument("--dispatch-remote-spawn", action="store_true",
                         help="submit the approved private worker through the HOS CLI")
+    parser.add_argument("--drop-spawn-reply", action="store_true",
+                        help="withhold one successful dispatch reply and reconcile after the worker finishes offline")
     parser.add_argument("--linux-worker-overview", action="store_true",
                         help="exercise the installed-layout HOS scoped launcher and overview on two Linux hosts")
     parser.add_argument("--agenttrail-cli", type=Path,
@@ -887,6 +1007,9 @@ def main():
     args = parser.parse_args()
     if not args.hc.is_absolute():
         parser.error("--hc requires an absolute path")
+    if args.drop_spawn_reply and (not args.dispatch_remote_spawn or not (args.local or args.linux_ssh)
+                                  or args.source_restart_after_stop or args.remote_stop_reconcile or args.linux_worker_overview):
+        parser.error("--drop-spawn-reply requires --dispatch-remote-spawn on a private Linux route without other recovery arms")
     if args.ssh_timeout is not None and (args.local or args.linux_ssh or not 12 <= args.ssh_timeout <= 60):
         parser.error("--ssh-timeout must be between 12 and 60 seconds and is only supported on the Darwin SSH arm")
     if args.mac_omlx_listener:
@@ -921,6 +1044,7 @@ def main():
                           *(["--source-restart-after-stop"] if args.source_restart_after_stop else []),
                           *(["--remote-stop-reconcile"] if args.remote_stop_reconcile else []),
                           *(["--dispatch-remote-spawn"] if args.dispatch_remote_spawn else []),
+                          *(["--drop-spawn-reply"] if args.drop_spawn_reply else []),
                           *(["--partial-edits"] if args.partial_edits else [])], expect=None, timeout=100)
         sys.stdout.buffer.write(result.stdout)
         sys.stderr.buffer.write(result.stderr)

@@ -145,6 +145,34 @@ python3 -B tests/fixtures/private_hc_authenticated_partition.py \
 
 The pinned Mac SSH route timed out during this replay's preflight.
 
+#### Private Mac model-backed report replay
+
+The explicit Darwin arm accepts `--dispatch-remote-spawn --mac-omlx-listener PID PORT`.
+Start the disposable listener under the Mac accelerator lease before running the
+fixture. Use only a private IPv4 loopback oMLX listener serving the pinned
+`Qwen4-35B-A3B-UD-IQ2_XXS` model with an 8192-token context. An optional
+`--ssh-timeout` from 12 to 60 seconds accommodates a slower relay. The fixture
+uses the one authenticated OpenSSH control connection for session channels.
+
+The approved worker runs one fixed marker request while its Herdr route is
+disconnected. It checks the listener PID and model, then binds the native
+completion ID, marker digest and token usage into the same report. After
+reconnection the source verifies one replay of the failed callback. It publishes
+and acknowledges one durable report under the original holder.
+Verify that the listener wrapper observed one chat request, stopped the
+listener and released its lease. The fixture exercises native report custody
+with a model turn. Destination resource admission requires separate evidence.
+
+On 2026-12-14, the Linux source and M5 Pro Mac passed this arm with Herdr
+0.1.23 and the private oMLX 0.8.6rc1 and Splash listener. The Mac completed
+one Qwen4 marker turn during the transport cut with 45 prompt and 3
+completion tokens. The callback was unavailable during the cut. One replay
+from the original worker reached the original parent after reconnect.
+The source published and acknowledged one provenance-bound report under
+generation 1, and the checkout and unrelated terminal stayed intact.
+The listener logged one completion and closed. macOS memory pressure rose to
+warning and returned to normal, with 0.31 MiB of sampled swap growth.
+
 #### Authenticated report replay between Linux hosts
 
 ```bash

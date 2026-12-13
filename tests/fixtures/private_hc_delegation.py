@@ -132,7 +132,7 @@ def write_partial(edit):
 
 def callback(evidence):
     result = sp.run(['hc', '--json', 'send', parent, 'HOS-RESULT-' + sha(evidence)[:16], '--if', 'idle'],
-                    capture_output=True, text=True, timeout=8)
+                    capture_output=True, text=True, timeout=spec.get('callback_timeout', 8))
     if not partition:
         result.check_returncode()
         return
@@ -162,7 +162,7 @@ for line in commands:
         if edit := spec.get('partial_edit'):
             write_partial(edit)
         Path(partition['started']).touch()
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + spec.get('finish_timeout', 20)
         while not Path(partition['finish']).is_file():
             if time.monotonic() >= deadline:
                 raise RuntimeError('the private finish gate did not open')
@@ -171,6 +171,15 @@ for line in commands:
     result = sp.check_output(['git', 'show', spec['revision'] + ':' + spec['task']], timeout=5)
     receipt = {'project': spec['project'], 'action': spec['action'], 'head': spec['revision'], 'sha256': sha(result),
                'core': spec['destination_core'], 'terminal': terminal['address']}
+    if model_pin := spec.get('mac_omlx'):
+        probe_source = Path(__file__).with_name('private_hc_mac_model_probe.py').read_bytes()
+        if sha(probe_source) != spec['mac_omlx_probe_sha256']:
+            raise RuntimeError('the private Mac oMLX probe changed after approval')
+        receipt['mac_omlx'] = json.loads(sp.check_output(
+            [sys.executable, '-I', '-B', '-', str(model_pin['listener_pid']), str(model_pin['listener_port'])],
+            input=probe_source, timeout=spec['mac_omlx_timeout'],
+        ))
+        verify_checkout()
     if edit := spec.get('partial_edit'):
         receipt['partial_sha256'] = sha(Path(edit['path']).read_bytes())
         if receipt['partial_sha256'] != sha(edit['content'].encode()):

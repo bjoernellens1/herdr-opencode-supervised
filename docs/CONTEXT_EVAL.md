@@ -450,6 +450,28 @@ imported two observations and left 38 slots unfilled. These are one cold
 pair with preselected evidence. The matched campaign, live retrieval, warm
 continuation and manual handover measurements remain open.
 
+### Screen offline retrieval on the frozen task questions
+
+```bash
+python3 -B context/eval/verify_task_retrieval.py --binary /path/to/verified/memex
+```
+
+The verifier builds a private lexical index of the six public excerpts from
+the cold campaign, checks each excerpt against its digest, and queries it
+through `hos-context memex-find` from a temporary linked checkout. Query words
+come from each task question. Task categories and answer keys are excluded from
+query construction. The report lists returned record IDs, retrieved bytes,
+lookup wall time and agreement with the old static topic selection. Bubblewrap
+keeps indexing and search offline.
+
+On Memex v0.37.0, 18 of 20 questions returned hits. All 39 returned records
+matched the exact seeded transcript and text. The static topic ranked first
+for 5 questions and appeared in the top three for 7. The median HOS lookup
+took 0.123 seconds, including process startup and scope checks. A same-checkout
+lookup was refused. This measures lexical retrieval and agreement with an
+existing projection. Task acceptance, evidence recall and model tokens still
+require separately frozen provider runs. The cold campaign manifest is unchanged.
+
 ### Import a resumed Codex turn
 
 Capture the local app-server JSONL stream and the complete canonical rollout for

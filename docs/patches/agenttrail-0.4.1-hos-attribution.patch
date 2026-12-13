@@ -1,5 +1,5 @@
 diff --git a/bin/agenttrail.mjs b/bin/agenttrail.mjs
-index 229fe0f..f57b500 100644
+index 229fe0f..8b5a09b 100644
 --- a/bin/agenttrail.mjs
 +++ b/bin/agenttrail.mjs
 @@ -10,6 +10,7 @@ import os from 'node:os'
@@ -35,27 +35,60 @@ index 229fe0f..f57b500 100644
  const planPath = path.join(repo, 'PLAN.md')
  const atDir = path.join(repo, '.agenttrail')
  // Logs record the resolved path; a repo reached through a symlink must still match.
-@@ -189,6 +199,7 @@ function parsePlan(text) {
+@@ -187,14 +197,16 @@ function parsePlan(text) {
+
+ // ---------- live state ----------
  const session = { id: Math.random().toString(36).slice(2, 10), project: path.basename(repo), startedAt: new Date().toISOString() }
++let planFile = planFileState()
  let planText = safeRead(planPath)
  let parsed = parsePlan(planText)
 +let hosBindings = new Map()
  const inferring = () => planText.length === 0 // no plan: the map is built from git history
  const SCAN_FORMAT = 1 // raise when a saved scan's shape changes: an older one is dropped, not read
  let gitScan = null // what git-scan.mjs last read, plus { print, scannedAt, splitAt }
-@@ -649,6 +660,11 @@ function readPlan() {
+ let activity = null // { file, at } — most recent non-plan repo write
+ let recentActivity = [] // last N writes, newest first — feeds the live-view drill-down
+-let planMtime = statMtime(planPath)
++let planMtime = planFile.mtime
+ const clients = new Set()
+
+ // ---------- observed activity per component (files: globs) ----------
+@@ -637,7 +649,12 @@ const firstGitScan = inferring() ? scanGit() : null
+ setInterval(scanGit, GIT_POLL_MS).unref()
+
+ function safeRead(p) { try { return fs.readFileSync(p, 'utf8') } catch { return '' } }
+-function statMtime(p) { try { return fs.statSync(p).mtimeMs } catch { return null } }
++function planFileState() {
++  try {
++    const { dev, ino, size, mtimeNs, ctimeNs } = fs.statSync(planPath, { bigint: true })
++    return { identity: `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`, mtime: Number(mtimeNs) / 1e6 }
++  } catch { return { identity: null, mtime: null } }
++}
+ // A folder that has just gone can only be told from a file by what was seen inside it.
+ function isFolder(rel) {
+   try {
+@@ -645,11 +662,18 @@ function isFolder(rel) {
+     return st ? st.isDirectory() : folderPrefixed(rel)
+   } catch { return false }
+ }
+-function readPlan() {
++function readPlan(beforeRead = planFileState()) {
    const was = inferring()
    planText = safeRead(planPath)
    parsed = parsePlan(planText)
+-  planMtime = statMtime(planPath)
++  // Keep the pre-read identity so a replacement racing this read is visible on the next poll.
++  planFile = beforeRead
++  planMtime = beforeRead.mtime
 +  if (hosExporter) {
 +    hosBindings = new Map()
 +    worldCache = { at: 0, data: null }
 +    refreshHosBindings()
 +  }
-   planMtime = statMtime(planPath)
    if (inferring()) { useGit(); if (!gitScan) scanGit() }
    else { if (was) dropGit(); rebuildMatchers() }
-@@ -708,7 +724,7 @@ function model({ lite = false } = {}) {
+ }
+@@ -708,7 +732,7 @@ function model({ lite = false } = {}) {
    return {
      boards, port,
      runs: liveRuns(),
@@ -64,7 +97,7 @@ index 229fe0f..f57b500 100644
      planTitle: parsed.title,
      hasPlan: planText.length > 0, treeTruncated,
      activity, recentActivity, planMtime, handoffs, hotFiles: hotFiles(), cycles,
-@@ -829,15 +845,19 @@ function liteModel() {
+@@ -829,15 +853,19 @@ function liteModel() {
  }
  let worldCache = { at: 0, data: null }
  async function worldModel() {
@@ -87,7 +120,7 @@ index 229fe0f..f57b500 100644
    out.sort((a, b) => a.port - b.port)
    worldCache = { at: Date.now(), data: out }
    return out
-@@ -1074,8 +1094,20 @@ function startLogs() {
+@@ -1074,8 +1102,27 @@ function startLogs() {
    pollLogs()
    setInterval(pollLogs, 2000).unref()
  }
@@ -101,6 +134,13 @@ index 229fe0f..f57b500 100644
 +}
  function onListen() {
    publishActionToken()
++  // A missed watcher event after atomic replacement must not leave the plan stale.
++  setInterval(() => {
++    const current = planFileState()
++    if (current.identity === planFile.identity) return
++    readPlan(current)
++    broadcast()
++  }, 2000).unref()
 +  if (hosExporter) {
 +    refreshHosBindings()
 +    setInterval(refreshHosBindings, 15000).unref()
@@ -547,4 +587,67 @@ index 0000000..3c76a62
 +    await board?.stop()
 +    project.cleanup()
 +  }
++})
+diff --git a/test/plan-replacement.test.mjs b/test/plan-replacement.test.mjs
+new file mode 100644
+index 0000000..aa2698a
+--- /dev/null
++++ b/test/plan-replacement.test.mjs
+@@ -0,0 +1,57 @@
++import assert from 'node:assert/strict'
++import fs from 'node:fs'
++import path from 'node:path'
++import { setTimeout as sleep } from 'node:timers/promises'
++import { test } from 'node:test'
++import { pathToFileURL } from 'node:url'
++import { freePortBase, startMap, tempWorld, until } from './helpers.mjs'
++
++test('the daemon follows repeated atomic plan replacements without watcher events', async t => {
++  const plan = title => `# ${title}\n\n## Work {#work}\n- [ ] Keep track {#track}\n`
++  const world = tempWorld(plan('alpha'))
++  const file = path.join(world.repo, 'PLAN.md')
++  const pending = path.join(world.repo, 'replacement')
++  const raced = path.join(world.repo, 'during-read')
++  const shim = path.join(world.root, 'no-watch.mjs')
++  const reads = path.join(world.root, 'plan-reads')
++  const mtime = new Date('2026-01-01T00:00:00Z')
++  const write = (location, title) => {
++    fs.writeFileSync(location, plan(title))
++    fs.utimesSync(location, mtime, mtime)
++  }
++  fs.utimesSync(file, mtime, mtime)
++  write(raced, 'delta')
++  fs.writeFileSync(shim, `
++    import fs from 'node:fs'
++    fs.watch = () => ({ close() {} })
++    const read = fs.readFileSync
++    fs.readFileSync = (file, ...args) => {
++      const data = read(file, ...args)
++      if (file === ${JSON.stringify(file)}) {
++        fs.appendFileSync(${JSON.stringify(reads)}, '.')
++        if (typeof data === 'string' && data.startsWith('# charm\\n'))
++          fs.renameSync(${JSON.stringify(raced)}, file)
++      }
++      return data
++    }
++  `)
++
++  let daemon
++  t.after(async () => { await daemon?.stop(); world.cleanup() })
++  daemon = await startMap({ repo: world.repo, home: world.home, base: await freePortBase(),
++    env: { NODE_OPTIONS: `--import=${pathToFileURL(shim)}` } })
++  const title = async () => (await daemon.model()).planTitle
++  assert.equal(await title(), 'alpha')
++
++  write(pending, 'bravo')
++  fs.renameSync(pending, file)
++  await until(async () => (await title()) === 'bravo', 'first atomic plan replacement', 5500)
++
++  write(pending, 'charm')
++  fs.renameSync(pending, file)
++  await until(async () => (await title()) === 'delta', 'second replacement and its concurrent replacement', 6500)
++
++  await sleep(2200)
++  assert.equal(await title(), 'delta')
++  assert.equal(fs.readFileSync(reads, 'utf8'), '....', 'unchanged plans do not repeat the read')
 +})

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import threading
+import time
 
 from private_claude_npu_dispatch import OPEN_CODE, RUNTIME, NpuDispatch, NpuGateway, held
 from private_codex_attested_resume import (CLOUD, CODEX_ANSWER, PROJECT, REPORT, ROOT, TOOLS, ResumeResponses, Trial,
@@ -100,16 +101,19 @@ class HeldNpuGateway(NpuGateway):
         super().do_POST()
 
     def report_turn(self, request):
-        if self.server.turn == 0:
-            self.require_native_worker()
+        first = self.server.turn == 0
+        response = super().report_turn(request)
+        if first:
             trial = self.server.trial
+            trial.response_held_ns = time.monotonic_ns()
             trial.entered.set()
-            require(trial.release.wait(18), "the private NPU turn remained held past the test deadline")
-        return super().report_turn(request)
+            require(trial.release.wait(18), "the first worker response remained held past the test deadline")
+        return response
 
 
 class HeldNpuDispatch(NpuDispatch):
     gateway_handler = HeldNpuGateway
+    hold_ready_timeout = 8
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -125,13 +129,17 @@ class HeldNpuDispatch(NpuDispatch):
                 self.release.set()
 
     def await_held(self, action):
-        require(self.entered.wait(8), "the private model request did not reach its hold point")
+        require(self.entered.wait(self.hold_ready_timeout), "the first worker response did not reach its hold point")
         child = self.child(action)
         pid, address = child["pid"], child["address"]
-        require(child["state"] == "live" and type(pid) is int and held("agent-npu") and held(self.worktree_lease)
-                and self.gateway.turn == 0 and not self.release.is_set(), "the exact native worker did not stay held")
+        npu, checkout = held("agent-npu"), held(self.worktree_lease)
+        require(child["state"] == "live" and type(pid) is int and npu and checkout and self.gateway.turn == 1
+                and self.gateway.posts and not self.release.is_set() and not self.gateway.errors,
+                f"worker did not stay held (state={child['state']}, npu={npu}, checkout={checkout}, "
+                f"turn={self.gateway.turn}, posts={len(self.gateway.posts)}, released={self.release.is_set()})")
         start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-        return address, pid, start
+        lease = (RUNTIME / "hos" / f"{self.worktree_lease}.lock").stat()
+        return address, pid, start, (lease.st_dev, lease.st_ino)
 
 
 def operator_resume(trial, server, original, *, label="npu", turns=TURNS, prompt=PROMPT, answer=COMPLETE):
@@ -144,6 +152,7 @@ def operator_resume(trial, server, original, *, label="npu", turns=TURNS, prompt
                  "--npu-worktree", str(dispatch.worker), "--npu-opencode", str(OPEN_CODE))
     command = subprocess.run(arguments, cwd=trial.repo, env=dict(trial.env, TMPDIR=str(trial.launch_temp)),
                              text=True, capture_output=True, timeout=40)
+    exited_ns = time.monotonic_ns()
     require(command.returncode == 0 and server.error is None,
             f"native Codex resume failed: {server.error or command.stderr[-1200:]}")
     session, rollout, inode = original
@@ -155,10 +164,10 @@ def operator_resume(trial, server, original, *, label="npu", turns=TURNS, prompt
             "native Codex did not finish in the exact original thread")
     directory, _, nonce = server.operator_observed
     require(not directory.exists() and not list(trial.launch_temp.iterdir()), "private resume artifacts survived")
-    return nonce
+    return nonce, exited_ns
 
 
-def run(dispatch_type=NpuDispatch, *, restart_supervisor=False):
+def run(dispatch_type=None, *, restart_supervisor=False):
     os.environ["HOME"] = str(Path.home())
     RUNTIME.mkdir(mode=0o700)
     trial = Trial(operator=True)
@@ -169,28 +178,41 @@ def run(dispatch_type=NpuDispatch, *, restart_supervisor=False):
         with (trial.home / "config.toml").open("a") as stream:
             stream.write('\n[mcp_servers.hos.tools.hos_spawn]\napproval_mode = "approve"\n')
         server.operator_scope, server.launch_temp = approved, trial.launch_temp
-        if restart_supervisor:
-            dispatch_type = HeldNpuDispatch
+        if dispatch_type is None:
+            dispatch_type = HeldNpuDispatch if restart_supervisor else NpuDispatch
         dispatch = dispatch_type(trial.command, trial.controller, trial.git, PROJECT, worker, ACTION, CLOUD,
                                   approved["revision"], approved["checkpoint_sequence"])
         with dispatch.serve():
             server.dispatch = dispatch
             if restart_supervisor:
-                first_nonce = operator_resume(trial, server, original, label="npu_start", turns=("hos_spawn",),
-                                              prompt=START_PROMPT, answer=STARTED)
-                require(dispatch.await_held(server.first_action) == server.first_worker
+                first_nonce, first_exited_ns = operator_resume(
+                    trial, server, original, label="npu_start", turns=("hos_spawn",), prompt=START_PROMPT, answer=STARTED,
+                )
+                worker_after_exit = dispatch.await_held(server.first_action)
+                require(worker_after_exit == server.first_worker
                         and [report["id"] for report in trial.controller("inbox")] == [REPORT],
                         "the original native worker did not stay live across supervisor exit")
+                response_released_ns = time.monotonic_ns()
+                require(dispatch.response_held_ns <= first_exited_ns <= response_released_ns,
+                        "the first Codex launcher did not exit while the worker response was held")
                 dispatch.release.set()
                 server.worker_proof, server.report = dispatch.finish(REPORT)
-                worker_posts = len(dispatch.gateway.posts)
-                second_nonce = operator_resume(trial, server, original, label="npu_replay")
+                worker_posts = tuple(dispatch.gateway.posts)
+                second_nonce, _ = operator_resume(trial, server, original, label="npu_replay")
                 terminals = dispatch.native("ls", "--all", "--json")["terminals"]
                 require(second_nonce != first_nonce and [item["address"] for item in terminals] == [server.first_worker[0]]
-                        and len(dispatch.gateway.posts) == worker_posts,
+                        and tuple(dispatch.gateway.posts) == worker_posts,
                         "native resume replay duplicated worker delivery or reused attestation")
-                server.worker_proof.update(worker_outlived_first_resume=True, second_resume_replayed_exact_spawn=True,
-                                           worker_provider_posts_during_replay=0)
+                address, pid, start, lease = worker_after_exit
+                server.worker_proof.update(
+                    worker_outlived_first_resume=True, second_resume_replayed_exact_spawn=True,
+                    second_resume_used_fresh_attestation=True, worker_provider_posts_during_replay=0,
+                    worker_gateway_posts_before_replay=len(worker_posts),
+                    worker_live_after_first_exit={"address": address, "pid": pid, "start_ticks": start,
+                                                 "worktree_lease": list(lease)},
+                    response_held_ns=dispatch.response_held_ns, first_launcher_exit_observed_ns=first_exited_ns,
+                    response_released_ns=response_released_ns,
+                )
             else:
                 operator_resume(trial, server, original)
             original_report, worker_report = trial.controller("inbox")
@@ -200,6 +222,11 @@ def run(dispatch_type=NpuDispatch, *, restart_supervisor=False):
                     and worker_report["acked_at"] is not None
                     and trial.controller("handover-read")["handover"]["checkpoint"] == trial.checkpoint,
                     "durable report acknowledgment or the approved checkpoint changed unexpectedly")
+            if restart_supervisor:
+                acknowledgments = [json.loads(row["detail"]) for row in trial.controller("journal") if row["event"] == "ack"]
+                require(acknowledgments == [{"id": worker_report["id"], "by": CLOUD, "generation": 3}],
+                        "the restarted supervisor did not durably acknowledge the worker report exactly once")
+                server.worker_proof["worker_report_acknowledgment_events"] = len(acknowledgments)
         return {**server.worker_proof, "codex": trial.version, "same_native_thread": True,
                 "worker_report_acknowledged_generation": 3, "original_report_pending": True,
                 "private_core_and_resume_artifacts_released": True, "codex_requests": server.requests}

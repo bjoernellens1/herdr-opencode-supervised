@@ -515,7 +515,12 @@ each HOS invocation. The gateway records terminal loss or an interrupted
 stream against that live registration. If the native client retries the
 same attempt, the gateway refuses it before warming or forwarding to a
 backend. An explicit steer opens a new attempt on the recorded session.
-Legacy clients continue to use their existing admission path.
+Legacy clients continue to use their existing admission path. The running
+gateway also keeps an exact attempt fenced if it cannot persist the marker.
+The framing regression delivers `[DONE]` while the upstream socket remains
+open and checks that a missing finish reason fences a retry before admission.
+The downstream-disconnect control verifies that a client closing a healthy
+response does not retire the attempt.
 
 On 2026-12-13, the physical Gufo 0.41.0 Q4/MTP 128K single-slot run
 delivered a truncated HTTP 200 event stream. Native logs recorded the

@@ -61,6 +61,7 @@ class Lane:
         self.active = 0
         self.passthrough_active = 0  # in-flight requests proxied to another owner's server (shared mode)
         self.pi_epoch = None       # An individual gateway-owned GPU lease, separate from a Gufo invocation.
+        self.failed_opencode_attempts = set()  # In-flight markers and markers whose registry write failed.
         self.last = clock()
         self.observer_profile = None  # disabled unless explicitly enabled by the operator
 
@@ -309,6 +310,11 @@ class Lane:
     def reap(self):
         """Unload when idle past the TTL, or at once when an experiment asked for the accelerator."""
         with self.mutex:
+            if self.failed_opencode_attempts:
+                with contextlib.suppress(OSError, RuntimeError):
+                    live = {(row["name"], pin["token"]) for row in self.hos.shared_registry()
+                            if isinstance((pin := row.get("opencode")), dict) and isinstance(pin.get("token"), str)}
+                    self.failed_opencode_attempts.intersection_update(live)
             if not self.held or self.active:
                 return False
             if self.hos.preempt_requested(self.backend) or self.clock() - self.last >= self.ttl:
@@ -516,6 +522,8 @@ class SSEProgress:
             return False  # event:/id:/retry: fields carry no payload
         payload = line[5:].strip()
         if not payload or payload == b"[DONE]":
+            if payload == b"[DONE]" and self.track_terminal and not self.finish_seen and not self.stream_error:
+                self.terminal_failure = True
             return False
         try:
             frame = json.loads(payload)
@@ -912,6 +920,8 @@ class Handler(BaseHTTPRequestHandler):
         if opencode_attempt is not None:
             try:
                 failed_attempt = lane.hos.shared_opencode_attempt(*opencode_attempt)
+                with lane.mutex:
+                    failed_attempt |= opencode_attempt in lane.failed_opencode_attempts
             except (OSError, ValueError, RuntimeError) as exc:
                 return self.reply(503, {"error": {"code": "opencode_attempt_unavailable", "message": str(exc)}},
                                   [("X-Should-Retry", "false")])
@@ -948,12 +958,23 @@ class Handler(BaseHTTPRequestHandler):
         streaming = False
         watchdog = None
         request_sent = False
+        reading_upstream = False
 
         def mark_failed_attempt():
-            if opencode_attempt is not None and request_sent:
-                # The worker may have retired while the gateway drained its connection.
-                with contextlib.suppress(ValueError):
-                    lane.hos.shared_opencode_attempt(*opencode_attempt, mark_failed=True)
+            if opencode_attempt is None or not request_sent:
+                return
+            # Fence retries even if replacing the on-disk registration fails.
+            with lane.mutex:
+                if opencode_attempt in lane.failed_opencode_attempts:
+                    return
+                lane.failed_opencode_attempts.add(opencode_attempt)
+            try:
+                lane.hos.shared_opencode_attempt(*opencode_attempt, mark_failed=True)
+            except (OSError, RuntimeError, ValueError) as exc:
+                print(f"hos-gateway: could not persist OpenCode failure ({type(exc).__name__})", file=sys.stderr)
+            else:
+                with lane.mutex:
+                    lane.failed_opencode_attempts.discard(opencode_attempt)
 
         try:
             if pi_chat:
@@ -995,6 +1016,7 @@ class Handler(BaseHTTPRequestHandler):
                        if k.lower() not in dropped}
             conn.request(self.command, target or self.path, body=data, headers=headers)
             request_sent = True
+            reading_upstream = True
             res = conn.getresponse()
             content_type = (res.getheader("Content-Type") or "").lower()
             prefetched = b""
@@ -1017,15 +1039,17 @@ class Handler(BaseHTTPRequestHandler):
                     body = json.loads(prefetched)
                     error = body.get("error") if isinstance(body, dict) else None
                     terminal_gpu_fault = isinstance(error, dict) and error.get("code") == "device_lost"
+            reading_upstream = False
             streaming = "text/event-stream" in content_type
             if watchdog is not None:
                 watchdog.set_streaming(streaming)
+            if terminal_gpu_fault:
+                # The old model context is gone. Keep the error and let the operator continue explicitly.
+                mark_failed_attempt()
             headers_sent = True
             self.send_response(res.status)
             dropped_response = {"transfer-encoding", "connection", "content-length"}
             if terminal_gpu_fault:
-                # The old model context is gone. Keep the error and let the operator continue explicitly.
-                mark_failed_attempt()
                 dropped_response.add("x-should-retry")
                 self.send_header("X-Should-Retry", "false")
             for key, value in res.getheaders():
@@ -1041,8 +1065,13 @@ class Handler(BaseHTTPRequestHandler):
             attempt_marked = False
             pi_stream = (PiSSEStream() if streaming and res.status == 200 and (pi_registration is not None or pi_chat)
                          else None)
-            while chunk := prefetched or res.read1(8192):
+            while True:
+                reading_upstream = True
+                chunk = prefetched or res.read1(8192)
+                reading_upstream = False
                 prefetched = b""
+                if not chunk:
+                    break
                 if parser is not None:
                     prior_prefill = parser.prefill_tokens
                     progressed = parser.feed(chunk)
@@ -1064,6 +1093,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             # read1() can return EOF without throwing when Content-Length bytes remain.
             if res.length:
+                reading_upstream = True
                 raise http.client.IncompleteRead(b"", res.length)
             if watchdog is not None:
                 phase = watchdog.stop()
@@ -1103,8 +1133,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             if watchdog is not None and watchdog.cancelled:
                 return
-            mark_failed_attempt()
             phase = watchdog.phase if watchdog is not None else None
+            if reading_upstream or phase is not None:
+                mark_failed_attempt()
             if phase is not None:
                 self._watchdog_abort(phase, headers_sent, streaming)
             elif (passthrough or pi_registration is not None or pi_chat) and not headers_sent:

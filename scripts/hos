@@ -5548,26 +5548,26 @@ def main():
     try:
         remote_sample_options = {}
         if args.cmd == "status":
-            worker = args.remote_worker_fingerprint or args.remote_worker_memory
-            if args.remote_spawn_pin is not None and not worker:
+            worker_selection = args.remote_worker_fingerprint or args.remote_worker_memory
+            if args.remote_spawn_pin is not None and not worker_selection:
                 status.error("--remote-spawn-pin requires remote worker fingerprint or memory mode")
             if args.scope_fingerprint is not None and not args.remote_worker_memory:
                 status.error("--scope-fingerprint requires --remote-worker-memory")
-            if worker:
+            if worker_selection:
                 if args.remote_spawn_pin is None:
                     status.error("remote worker memory probes require --remote-spawn-pin")
                 if args.remote_route_pin is not None:
                     status.error("remote worker memory uses the route from --remote-spawn-pin")
                 if args.remote_worker_memory and not re.fullmatch(r"[a-f0-9]{64}", args.scope_fingerprint or ""):
                     status.error("--remote-worker-memory requires a 64-digit --scope-fingerprint")
-                if not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", value) for value in worker):
+                if not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", value) for value in worker_selection):
                     status.error("invalid remote worker project or action ID")
                 pin, digest = read_remote_spawn_pin(args.remote_spawn_pin)
-                report = remote_worker_memory_snapshot(*worker, pin, digest, args.scope_fingerprint)
+                measurement = remote_worker_memory_snapshot(*worker_selection, pin, digest, args.scope_fingerprint)
                 if args.remote_worker_fingerprint:
-                    print(json.dumps({key: report[key] for key in ("peer", "core", "address", "scope_fingerprint")}))
-                    return 0 if report["scope_fingerprint"] is not None else 1
-                doctor(remote_worker_memory=report)
+                    print(json.dumps({key: measurement[key] for key in ("peer", "core", "address", "scope_fingerprint")}))
+                    return 0 if measurement["scope_fingerprint"] is not None else 1
+                doctor(remote_worker_memory=measurement)
                 return 0
         if args.cmd == "status" and args.remote_route_pin is not None:
             if not (args.remote_resources or args.remote_memory):

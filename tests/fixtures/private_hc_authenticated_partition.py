@@ -44,7 +44,7 @@ def unavailable(result):
 
 
 @contextmanager
-def destination(args, scratch, remote_pids):
+def destination(args, scratch, remote_pids, scratch_state):
     if args.local:
         root = str(scratch / "destination")
         env = core_env(Path(root), str(args.hc))
@@ -52,7 +52,19 @@ def destination(args, scratch, remote_pids):
         def invoke(*argv, data=None, expect=0):
             return command(argv, env=env, data=data, expect=expect)
 
-        yield root, env, None, invoke
+        yield root, env, None, invoke, str(args.hc)
+        return
+
+    if args.linux_ssh:
+        from private_hc_cross_host_memory import linux_destination
+
+        with linux_destination(args.hc, args.ssh_host, scratch_state) as (root, env, transport, _remote):
+            prefix = ("/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()))
+
+            def invoke(*argv, data=None, expect=0):
+                return command([*transport, shlex.join([*prefix, *argv])], data=data, expect=expect)
+
+            yield str(root), env, transport, invoke, str(root / "bin/hc")
         return
 
     root = "/tmp/hos-report-reconnect-" + uuid.uuid4().hex[:12]
@@ -82,7 +94,7 @@ def destination(args, scratch, remote_pids):
         invoke("/bin/mkdir", "-m", "700", root)
         created = True
         invoke("/bin/mkdir", "-m", "700", env["HOME"], *(path for key, path in env.items() if key.startswith("XDG_")))
-        yield root, env, transport, invoke
+        yield root, env, transport, invoke, str(args.remote_hc)
     finally:
         try:
             if created:
@@ -122,20 +134,23 @@ def proof(args):
             return source("read", address, "--lines", "60")["text"]
 
         remote_pids = []
-        with destination(args, scratch, remote_pids) as (root, peer_env, transport, remote), ExitStack() as cleanup:
+        scratch_state = {"core_may_be_live": False}
+        with destination(args, scratch, remote_pids, scratch_state) as (root, peer_env, transport, remote, peer_hc), ExitStack() as cleanup:
             def peer(*argv):
-                return json.loads(remote(str(args.remote_hc or args.hc), "--json", *argv).stdout)
+                return json.loads(remote(peer_hc, "--json", *argv).stdout)
 
             def upload(path, data):
                 remote("/bin/sh", "-c", 'umask 077; /bin/cat > "$1"', "sh", path, data=data)
 
-            def stop(call, socket_path, pids, probe):
+            def stop(call, socket_path, pids, probe, *, linux_scratch=None):
                 fail_unless(call("server", "stop").get("stopped") is True, "private core did not stop")
                 wait_for(lambda: probe("/bin/test", "!", "-S", socket_path, expect=None).returncode == 0,
                          "private native socket survived", 3)
                 for pid in pids:
                     wait_for(lambda: probe("/bin/ps", "-p", str(pid), "-o", "pid=", expect=None).returncode == 1,
                              "private terminal process survived", 3)
+                if linux_scratch is not None:
+                    linux_scratch["core_may_be_live"] = False
 
             seed = scratch / "seed"
             command(["git", "init", "-q", seed], env)
@@ -155,13 +170,21 @@ def proof(args):
             remote("git", "-C", repo, "worktree", "add", "-q", "--detach", f"{root}/work", head)
             checkout = output(remote("/bin/sh", "-c", 'cd "$1" && pwd -P', "sh", f"{root}/work"))
             common = output(remote("git", "-C", checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-            peer("server", "start")
-            cleanup.callback(stop, peer, peer_env["HC_SOCKET"], remote_pids, remote)
+            if args.linux_ssh:
+                scratch_state["core_may_be_live"] = True
+            started = peer("server", "start")
+            cleanup.callback(stop, peer, peer_env["HC_SOCKET"], remote_pids, remote,
+                             linux_scratch=scratch_state if args.linux_ssh else None)
+            if args.linux_ssh:
+                remote_pids.append(started["pid"])
             source("server", "start")
             source_pids = []
             cleanup.callback(stop, source, env["HC_SOCKET"], source_pids, lambda *argv, **kw: command(argv, env, **kw))
             local_core = source("server", "status")["core"]["id"]
-            remote_core = peer("server", "status")["core"]["id"]
+            remote_status = peer("server", "status")
+            if args.linux_ssh:
+                fail_unless(remote_status["pid"] == started["pid"], "private Linux daemon changed after startup")
+            remote_core = remote_status["core"]["id"]
             fail_unless(local_core != remote_core, "the two private cores collided")
             via = scratch / "peer-via.py"
             install_partition_peer(via, peer_env, ssh=transport)
@@ -259,29 +282,45 @@ def proof(args):
             fail_unless(found and screen(parent).count(marker) == 1 and len(attempts) == 2 and attempts[-1]["rc"] == 0
                         and output(remote("/bin/cat", evidence_path)) == canonical(receipt).decode()
                         and "HOS-RESULT-" not in screen(sentinel), "the report duplicated or reached an unrelated terminal")
-            report_args = ("report", "--worker", "private-pinned-worker", "--producer", "fixture:" + reference,
-                           "--text", canonical(receipt).decode())
+            report_text = canonical(receipt).decode()
+            report_id = sha(canonical(["private-worker-report", PROJECT, ACTION, reference, report_text]))[:32]
+            report_args = ("report", "--id", report_id, "--worker", "private-pinned-worker", "--spawn", ACTION,
+                           "--reference", reference, *PIN, "--native-provenance", "--text", report_text)
             report, replay = controller(*report_args), controller(*report_args)
-            fail_unless(not report["duplicate"] and replay["duplicate"] and report["id"] == replay["id"],
+            fail_unless(not report["duplicate"] and replay["duplicate"] and report["id"] == replay["id"] == report_id,
                         "source report replay did not deduplicate")
-            controller("ack", report["id"], *PIN)
+            provenance = controller("native-report-source", report_id)
+            fail_unless((provenance["project"], provenance["action_id"], provenance["reference"], provenance["holder"],
+                         provenance["generation"], provenance["report_sha256"])
+                        == (PROJECT, ACTION, reference, OWNER, 1, sha(report_text.encode())),
+                        "source verifier did not preserve the exact report provenance")
+            ack_args = ("ack", report_id, *PIN)
+            fail_unless(controller(*ack_args)["acked"] and controller(*ack_args)["already_acked"],
+                        "source report acknowledgment was not durable and idempotent")
             stored, = controller("inbox")
-            fail_unless(stored["id"] == report["id"] and stored["acked_generation"] == 1 and not controller("inbox", "--unacked")
+            events = [row["event"] for row in controller("journal") if json.loads(row["detail"]).get("id") == report_id]
+            fail_unless((stored["id"], stored["body"], stored["acked_by"], stored["acked_generation"])
+                        == (report_id, report_text, OWNER, 1) and not controller("inbox", "--unacked")
+                        and events == ["report", "ack"]
                         and controller("owner") == authority and controller("action-reserve", *approval) == denied
                         and all(source("get", sentinel)[key] == sentinel_before[key] for key in IDENTITY)
                         and output(remote("git", "-C", checkout, "rev-parse", "HEAD")) == head
                         and not output(remote("git", "-C", checkout, "status", "--porcelain")),
                         "same authority, exact report, checkout or unrelated terminal did not survive")
     return {"verified": True, "transport": "private byte pipe" if args.local else "authenticated SSH",
+            **({"distinct_linux_hosts": True} if args.linux_ssh else {}),
             "completed_while_disconnected": True, "offline_callback_error": "unavailable", "same_worker_and_authority": True,
             "controlled_callback_replays": 1, "native_effects": 1, "durable_reports": 1, "report_ack_generation": 1,
+            "report_publisher": "source fixture verifier", "spawn_bound_report_and_ack_verified": True,
             "duplicate_launch_and_report_fenced": True, "checkout_unchanged": True, "private_teardown_complete": True}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", type=Path, required=True)
-    parser.add_argument("--local", action="store_true", help="exercise the exact proof with a CPU-only local peer")
+    transport = parser.add_mutually_exclusive_group()
+    transport.add_argument("--local", action="store_true", help="exercise the exact proof with a CPU-only local peer")
+    transport.add_argument("--linux-ssh", action="store_true", help="stage the local Herdr executable on a distinct pinned Linux x86_64 peer")
     parser.add_argument("--ssh-host")
     parser.add_argument("--ssh-host-key-alias")
     parser.add_argument("--remote-hc", type=Path)
@@ -302,6 +341,10 @@ def main():
     if args.local:
         fail_unless(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                     and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")), "local control is not isolated")
+    elif args.linux_ssh:
+        if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,126}", args.ssh_host or "")
+                or args.ssh_host_key_alias is not None or args.remote_hc is not None):
+            parser.error("--linux-ssh requires the approved SSH alias and stages the verified --hc executable")
     elif (any(not value or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", value)
               for value in (args.ssh_host, args.ssh_host_key_alias)) or not args.remote_hc or not args.remote_hc.is_absolute()):
         parser.error("require a pinned SSH host, host-key alias and absolute remote hc")

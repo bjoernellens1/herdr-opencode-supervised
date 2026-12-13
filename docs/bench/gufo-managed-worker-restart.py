@@ -198,8 +198,9 @@ def worker_scope(hc, profile, runtime, *, opencode_config=None):
 
 
 def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
-             nonce, keep_owner, status, sample, demand_replacement=None, healthy=False):
+             nonce, keep_owner, status, sample, demand_replacement=None, healthy=False, operator_default=False):
     require(healthy != (demand_replacement is not None), "choose healthy sharing or owned process loss")
+    require(not operator_default or healthy, "operator default requires healthy shared Pi")
     with worker_scope(hc, profile, runtime) as (root, checkout, core, native, run):
         name = f"restart-{nonce.lower()}"
         assignment_dir = root / "home/.local/state/hos/assignments"
@@ -295,7 +296,8 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
         seed = root / "seed"
         seed.write_text(f"Remember verification key {marker}. " + ("\n" + padding("Seed") if healthy else "")
                         + "Reply with only that key and use no tools.\n")
-        run(*launcher, "assign", "explorer", "--backend", "gpu", "--share", "--harness", "pi",
+        harness = [] if operator_default else ["--harness", "pi"]
+        run(*launcher, "assign", "explorer", "--backend", "gpu", "--share", *harness,
             "--pi-package", package, "--effort", "off", "--timeout", "90",
             "--name", name, "--worktree", checkout, "--task", seed)
         if healthy:
@@ -336,6 +338,7 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
             posts = request_ids(old_invocation, 2)
             require(posts[:1] == first_posts and len(set(posts)) == 2, "healthy Pi request identities changed")
             return {"scope": "healthy installed shared Pi", "same_gateway_lease": True,
+                    "operator_default_selected": operator_default,
                     "native_session": first["session"], "request_ids": posts, "gpu_container_id": old["gufo"][0],
                     "seed_transcript_sha256": hashlib.sha256(original).hexdigest(), "exact_marker_recalled": True,
                     "native_slot_observed_on_both_turns": True, "queue_drained": True,

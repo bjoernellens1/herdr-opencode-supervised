@@ -1,6 +1,13 @@
 # Pi and OpenCode short harness pilot
 
-Pi is the HOS default for eligible new standalone Qwen4 Q4/MTP 128K single-slot text work. OpenCode remains the default for shared GPU, NPU, and automatic routing. Pi reduced input-token overhead in this pilot. Q8 took longer in both lean harnesses and had the same task outcomes.
+The workstation qualified Pi as the default for eligible new standalone Qwen4
+Q4/MTP 128K single-slot text work. The extended operator policy also prefers
+Pi for eligible `--share` jobs when the gateway already owns that verified
+profile. The installed implicit shared-selection check is pending. OpenCode
+continues to cover other shared workloads, NPU and automatic routing. Pi
+reduced input-token overhead in the pilot. Q8 took longer in both lean
+harnesses and had the same task outcomes. See the [operator policy](../SETUP.md#operator-policy-for-new-gpu-workers)
+and the [shared qualification](GUFO_MANAGED_Q4_SHARING.md#installed-implicit-shared-selection).
 
 ## Setup
 
@@ -96,11 +103,11 @@ missed the E2 drain/admission order plus the R1 fresh-install distinction.
 The candidate's numbered-read remediation is evaluated separately from
 these first-attempt scores.
 
-The verified model default is Q4/MTP at 128K and one slot. The workstation
+The verified model default was Q4/MTP at 128K and one slot. The workstation
 activated HOS revision `28f2fca` and selected Pi 1.10.0 for eligible new
-standalone text jobs. Edits require named existing writable files. OpenCode
-serves shared GPU, NPU and automatic routing by default, and assignments
-resume with their recorded harness. See the [operator policy and rollback](../SETUP.md#operator-policy-for-new-gpu-workers).
+standalone text jobs. Edits required named existing writable files. At that
+revision, shared GPU, NPU and automatic routing still defaulted to OpenCode.
+Assignments resume with their recorded harness. See the [operator policy and rollback](../SETUP.md#operator-policy-for-new-gpu-workers).
 
 ## Managed Pi hardware checks, 2026-12-12
 
@@ -162,8 +169,8 @@ over its dedicated Unix relay. Pi returned the exact answer, kept the checkout
 clean and released the registration without acquiring an agent lease. The
 physical invocation stayed stable, its slot and queue drained, and the fixture
 unloaded it. Minimum available host memory was 77.333 GiB against a 16 GiB
-floor. The installed shared gateway and any promotion to a shared default
-remain open.
+floor. The installed shared gateway was a follow-up to this private run.
+See the [installed result](GUFO_MANAGED_Q4_SHARING.md#installed-healthy-pi-result).
 
 ### Pi parent loss and session recovery on physical Gufo
 
@@ -183,8 +190,8 @@ transcript and retrieved the exact synthetic key. The same Gufo invocation
 served both requests, the slot and queue drained, and the fixture unloaded
 its GPU service. Minimum available memory was 75.802 GiB against a 16 GiB
 floor. The scripted control uses `--shared --parent-recovery`. This recovery
-uses the persisted first-turn transcript. Installed shared gateway validation
-and gateway-process-loss recovery on physical Gufo remain open.
+uses the persisted first-turn transcript. A subsequent run verified the
+separate [installed Gufo process-loss gate](GUFO_MANAGED_Q4_SHARING.md#installed-process-loss-result).
 
 ## Installed standalone default
 

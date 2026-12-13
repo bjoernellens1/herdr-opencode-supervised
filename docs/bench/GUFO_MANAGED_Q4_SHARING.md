@@ -220,6 +220,36 @@ available memory was 67.957 GiB.
 These are request timings for two short marker replies. The process-loss
 arm has a separate acceptance result.
 
+### Implicit shared selection
+
+The private gateway selected Pi for an eligible assignment with no harness
+flag. Gufo served one physical Q4/MTP request at 128K on a single slot under
+exclusive HOS experiment leases. The answer matched, unregistered requests
+were refused, and the registration, queue and managed backend cleared.
+Available memory stayed above 74.2 GiB.
+
+```bash
+hos experiment --exclusive -- /usr/bin/python3 -B tests/fixtures/private_hos_pi_launcher.py \
+  --live-shared --operator-default \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pi-installation
+```
+
+The earlier two-turn installed hardware result selected Pi explicitly. With
+`HOS_GPU_WORKER_HARNESS=pi`, run the installed healthy probe with
+`--operator-default` to exercise implicit selection on the already-owned
+Q4 lane. The fixture supplies `--share` and verifies that HOS records Pi,
+then checks the same two turns, session continuity and cleanup.
+
+```bash
+/usr/bin/python3 -B docs/bench/gufo-managed-q4-sharing.py \
+  --approved-managed-window --shared-pi --operator-default \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pi-installation
+```
+
+CPU coverage verifies both public entry points and the OpenCode fallback
+when the owner check fails. The installed implicit-selection run remains
+pending.
+
 ## Gateway-owned process loss with a native Pi worker
 
 Use a separately approved ordinary managed benchmark window for the fault

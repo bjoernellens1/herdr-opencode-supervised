@@ -168,9 +168,14 @@ HOS_PI_PACKAGE=/absolute/path/to/pinned/pi-installation
 Omit `--backend` or use `--backend gpu` with Q4/MTP, 128K, one slot and text input.
 Explorers, reviewers and triage workers can use the policy as read-only jobs.
 Writers must name the approved existing files with `--pi-writable-file`.
-Automatic backend selection, NPU work, shared jobs and
-OpenCode-specific options keep their existing behavior. The policy covers
-new standalone headless jobs. See the [matched Q4/MTP evidence](bench/PI_OPENCODE.md).
+The policy covers new standalone jobs and explicit `--share` jobs on an
+already-running, gateway-owned instance of that exact Q4 profile. HOS checks
+ownership without starting a GPU server. OpenCode remains the default for
+shared jobs when the owner cannot be verified, including cold and externally
+owned lanes, and for sharing requested only via `HOS_SHARE`. Automatic backend
+routing, NPU work and OpenCode-specific options continue to select OpenCode.
+Pi-only options still require a Pi route, including the named writable-file
+scope. See the [matched Q4/MTP evidence](bench/PI_OPENCODE.md).
 
 Explicit `--harness pi` also uses `HOS_PI_PACKAGE` if `--pi-package` is omitted.
 Use `--harness opencode` to override the policy for one job. Restore the

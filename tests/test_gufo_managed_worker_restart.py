@@ -66,7 +66,8 @@ class OpenCodeManagedFaultCLI(unittest.TestCase):
               patch.object(SHARING.signal, "pidfd_send_signal", create=True),
               patch.object(SHARING.sys, "argv", argv), patch.object(SHARING.signal, "signal"), redirect_stdout(io.StringIO())):
             self.assertEqual(SHARING.main(), 0)
-        live.assert_called_once_with(None, False, False, process_loss=None, shared_pi=None, opencode_loss=(hc, executable))
+        live.assert_called_once_with(None, False, False, process_loss=None, shared_pi=None,
+                                     operator_default=False, opencode_loss=(hc, executable))
 
     def test_refuses_unapproved_or_mixed_fault_runs_before_admission(self):
         opencode = ["--process-loss-opencode", "--opencode", "/native/opencode"]
@@ -91,7 +92,9 @@ class HealthySharedPi(unittest.TestCase):
     def test_requires_an_approved_window_and_rejects_mixed_fault_mode(self):
         common = ["--hc", "/native/hc", "--pi-prefix", "/native/pi"]
         for flags, reason in ((["--shared-pi"], "requires an approved managed window"),
-                              (["--approved-managed-window", "--shared-pi", "--process-loss"], "not allowed")):
+                              (["--approved-managed-window", "--shared-pi", "--process-loss"], "not allowed"),
+                              (["--approved-managed-window", "--process-loss", "--operator-default"],
+                               "requires --shared-pi")):
             with (self.subTest(flags=flags), patch.object(SHARING, "live_probe") as live,
                   patch.object(SHARING.sys, "argv", ["probe", *flags, *common]), redirect_stderr(io.StringIO()) as errors,
                   self.assertRaises(SystemExit) as failure):
@@ -103,15 +106,21 @@ class HealthySharedPi(unittest.TestCase):
     def test_healthy_cli_selects_only_the_nonfault_arm(self):
         hc, package = Path("/native/hc"), Path("/native/pi")
         argv = ["probe", "--approved-managed-window", "--shared-pi", "--hc", str(hc), "--pi-prefix", str(package)]
-        with (patch.object(SHARING, "live_probe", return_value={"passed": True}) as live,
-              patch.object(SHARING.sys, "argv", argv), patch.object(SHARING.signal, "signal"), redirect_stdout(io.StringIO())):
-            self.assertEqual(SHARING.main(), 0)
-        live.assert_called_once_with(None, False, False, process_loss=None, shared_pi=(hc, package))
+        for default in (False, True):
+            flags = ["--operator-default"] if default else []
+            with (self.subTest(default=default), patch.object(SHARING, "live_probe", return_value={"passed": True}) as live,
+                  patch.object(SHARING.sys, "argv", [*argv, *flags]), patch.object(SHARING.signal, "signal"),
+                  redirect_stdout(io.StringIO())):
+                self.assertEqual(SHARING.main(), 0)
+            live.assert_called_once_with(None, False, False, process_loss=None, shared_pi=(hc, package),
+                                         operator_default=default)
 
     def test_healthy_turns_keep_original_owner_and_never_request_process_loss(self):
         for changed in (False, True):
             with self.subTest(changed_owner=changed), tempfile.TemporaryDirectory() as temporary:
                 self.exercise(Path(temporary), changed=changed)
+        with tempfile.TemporaryDirectory() as temporary:
+            self.exercise(Path(temporary), operator_default=True)
 
     def test_healthy_turn_rejects_nonclean_or_malformed_native_exits(self):
         cases = ((0, {"reason": "killed", "exit_code": 0}), (1, {"reason": "exited", "exit_code": 1}),
@@ -126,7 +135,7 @@ class HealthySharedPi(unittest.TestCase):
             with self.subTest(append=append), tempfile.TemporaryDirectory() as temporary:
                 self.exercise(Path(temporary), bad_append=append)
 
-    def exercise(self, root, *, changed=False, bad_exit=None, bad_append=None):
+    def exercise(self, root, *, changed=False, bad_exit=None, bad_append=None, operator_default=False):
         core, invocation, job = "a" * 32, "b" * 32, "c" * 32
         owner = {"unit": [invocation], "gufo": ["d" * 64], "lease": "e" * 32}
         marker, session, name = "HOS-RESTART-FIXTURE", NativePiReply.SESSION, "restart-fixture"
@@ -149,7 +158,10 @@ class HealthySharedPi(unittest.TestCase):
             operation = args[3]
             self.assertEqual(operation, "assign" if not turns else "steer")
             if not turns:
-                self.assertEqual(args[args.index("--harness") + 1], "pi")
+                if operator_default:
+                    self.assertNotIn("--harness", args)
+                else:
+                    self.assertEqual(args[args.index("--harness") + 1], "pi")
                 self.assertIn("--share", args)
                 self.assertIn(marker, args[-1].read_text())
             else:
@@ -224,7 +236,7 @@ class HealthySharedPi(unittest.TestCase):
               patch.object(RESTART, "no_unrelated_hip_holders"), patch.object(RESTART, "pinned_process_loss") as loss):
             options = dict(hos=hos, installed=root, hc=None, package=root, profile=None, runtime=None,
                            old_invocation=invocation, nonce="FIXTURE", keep_owner=Mock(), status=Mock(), sample=fake_sample,
-                           healthy=True)
+                           healthy=True, operator_default=operator_default)
             error = ("owner changed" if changed else "did not exit cleanly" if bad_exit else {
                 "unchanged": "did not append", "replaced": "did not append", "user-marker-only": "completed assistant reply",
                 "not-completed": "completed assistant reply", "wrong-marker": "exact assistant marker",
@@ -239,6 +251,7 @@ class HealthySharedPi(unittest.TestCase):
                 self.assertEqual(turns, ["assign", "steer"])
                 self.assertEqual(receipt["native_session"], session)
                 self.assertEqual(receipt["request_ids"], ["r8", "r9"])
+                self.assertEqual(receipt["operator_default_selected"], operator_default)
                 self.assertTrue(receipt["native_slot_observed_on_both_turns"] and receipt["queue_drained"])
             loss.assert_not_called()
 

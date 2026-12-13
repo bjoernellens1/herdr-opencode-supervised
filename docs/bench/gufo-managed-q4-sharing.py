@@ -260,12 +260,13 @@ def verify_gpu_process(gpu, invocation, process_env, argv, home, override, relat
 
 
 def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cache=False,
-               process_loss=None, shared_pi=None, opencode_loss=None):
+               process_loss=None, shared_pi=None, opencode_loss=None, operator_default=False):
     require(sum(bool(mode) for mode in (cancel_pending, process_loss, shared_pi, opencode_loss)) <= 1,
             "choose one managed sharing benchmark mode")
     native_pi = process_loss or shared_pi
     native_worker = native_pi or opencode_loss
     require(not native_worker or not q8_cache, "installed native recovery requires the Q4 benchmark profile")
+    require(not operator_default or shared_pi, "operator default requires healthy shared Pi")
     hos = runpy.run_path(str(ROOT / "scripts/hos"))
     gateway_port = hos["GATEWAY_PORTS"]["gpu"]
     gpu_epoch = hos["gufo_service_epoch"]
@@ -319,6 +320,8 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
     os.environ["HOS_HOST_ENV"] = str(profile)
     os.environ.pop("HOS_WARM_TTL", None)
     env = hos["host_env"]()
+    require(not operator_default or env.get("HOS_GPU_WORKER_HARNESS") == "pi",
+            "the selected profile must opt in to the Pi operator default")
     if verify_overflow:
         require(cancel_pending and requested is not None and override is not None and hos["gpu_max_pending"](env) == 1,
                 "the overflow trial needs an explicitly selected private profile with HOS_GPU_MAX_PENDING=1")
@@ -414,6 +417,7 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                     hos=hos, installed=installed, hc=hc, package=executable, profile=profile, runtime=runtime,
                     old_invocation=invocation, nonce=nonce, keep_owner=keep_owner, status=status,
                     sample=sample, demand_replacement=demand if process_loss else None, healthy=bool(shared_pi),
+                    operator_default=operator_default,
                 )
             elif opencode_loss:
                 result = opencode["exercise"](
@@ -482,12 +486,15 @@ def main():
     modes.add_argument("--shared-pi", action="store_true", help="verify two healthy native Pi turns on one installed invocation")
     modes.add_argument("--process-loss-opencode", action="store_true",
                        help="cut only the test Gufo process during a native OpenCode turn")
+    parser.add_argument("--operator-default", action="store_true", help="omit --harness in the healthy shared Pi arm")
     parser.add_argument("--opencode", type=Path, help="absolute pinned native OpenCode 2.5.1 executable")
     parser.add_argument("--hc", type=Path, help="absolute Herdr CLI path for the disposable core")
     parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi 1.10.0 npm prefix")
     args = parser.parse_args()
     if not args.approved_managed_window or (args.profile is not None and not args.profile.is_absolute()):
         parser.error("requires an approved managed window and an absolute --profile when supplied")
+    if args.operator_default and not args.shared_pi:
+        parser.error("--operator-default requires --shared-pi")
     if args.process_loss_opencode:
         if args.verify_overflow or args.pi_prefix is not None or not all(
             path is not None and path.is_absolute() for path in (args.hc, args.opencode)
@@ -516,7 +523,8 @@ def main():
         shared_pi = (args.hc, args.pi_prefix) if args.shared_pi else None
         opencode_args = {"opencode_loss": (args.hc, args.opencode)} if args.process_loss_opencode else {}
         report = live_probe(args.profile, args.cancel_pending, args.verify_overflow,
-                            process_loss=process_loss, shared_pi=shared_pi, **opencode_args)
+                            process_loss=process_loss, shared_pi=shared_pi, operator_default=args.operator_default,
+                            **opencode_args)
     except KeyboardInterrupt:
         print("managed Q4 probe interrupted", file=sys.stderr)
         return 130

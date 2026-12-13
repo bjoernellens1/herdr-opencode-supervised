@@ -479,6 +479,20 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
                     and not hos.shared_registry() and not host.held(host.lease_names[-1])
                     and not run("git", "status", "--porcelain", cwd=checkout).stdout,
                     "new owner did not resume the original native UUID with only committed memory")
+            successor = reports[1]
+            report_id = successor["id"]
+            require(controller("ack", report_id, *local_pin, check=False).returncode == 3
+                    and new_call("hos_ack", {"id": report_id}) == {"id": report_id, "acked": True}
+                    and new_call("hos_ack", {"id": report_id}) == {"id": report_id, "already_acked": True},
+                    "the successor's exact report was not acknowledged once by the active owner")
+            events = [row["event"] for row in controller("journal") if row["event"] in {"report", "ack"}
+                      and json.loads(row["detail"]).get("id") == report_id]
+            prior, acknowledged = controller("inbox")
+            require(prior == report and acknowledged["acked_at"] > 0
+                    and acknowledged == {**successor, "acked_by": cloud, "acked_generation": 3,
+                                         "acked_at": acknowledged["acked_at"]}
+                    and new_call("hos_inbox", {"unacked": True}) == [report] and events == ["report", "ack"],
+                    "durable report readback or acknowledgment journal changed")
     finally:
         host.continue_reply.set()
         if barrier is not None:
@@ -490,6 +504,7 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
             "old_registration_refused_new_request": True,
             "new_owner_could_resume_committed_session": True, "underlying_requests": len(host.requests),
             "no_retired_content_on_recovery": True, "recovered_report": recovered["report_id"],
+            "successor_report_ack_generation": 3, "successor_report_journal": events,
             "committed_seed": {"bytes": len(original), "sha256": sha(original)},
             "held_turn": {"bytes": len(held), "sha256": sha(held)},
             "archived_retired_turn": {"bytes": len(archived), "sha256": sha(archived)},

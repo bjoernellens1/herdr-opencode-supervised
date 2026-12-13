@@ -645,7 +645,29 @@ Two private Linux cores on one host verified new readings in both
 views before and after pinned OpenSSH reattachment. A mismatched route
 pin and a replacement SSH host key left memory unavailable. This
 exercises explicit polling in the test. Ordinary dashboard refreshes
-remain inventory-only, and cross-host Linux remains unverified.
+remain inventory-only.
+
+### Memory across two physical Linux hosts
+
+On 2026-12-13, Herdr 0.1.23 used the already pinned OpenSSH key of the
+Linux offload host. The fixture staged the same native binary in remote
+scratch and checked a distinct host identity. It ran the installed
+`hos status` and `hos-dash` against two private cores. Each view withheld
+memory for the wrong route pin and during the private transport cut.
+Reconnecting to the original destination core and terminal obtained a
+fresh sample. An independent destination read matched the reported
+125.56 GiB total, and the terminal with the same address on the source
+stayed live. Both test cores stopped and the remote scratch was removed.
+
+```bash
+python3 -B tests/fixtures/private_hc_cross_host_memory.py \
+  --hc /absolute/path/to/hc --ssh-host approved-linux-alias \
+  --installed-lib /absolute/path/to/installed-hos
+```
+
+The probe uses a known host key and stages only the native binary and a
+synthetic terminal probe. Continuous production sampling and per-worker
+resource attribution remain open.
 
 ### Preserve a partial edit through a transport cut
 

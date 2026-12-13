@@ -56,6 +56,18 @@ retries preserve the original worker name, generation, and acknowledgement. Earl
 keep their existing IDs. A retry can resend the parent-terminal notification because `hc send`
 has no idempotency key.
 
+A private Herdr 0.1.23 replay verified this boundary with the normal
+`hos report` command. The generation-1 report was already in SQLite when
+the parent received the first Send. The test discarded the successful
+reply and transferred ownership. The same worker retried the report ID
+and the parent received one repeat notification. The retired holder's
+acknowledgment was refused. The successor's acknowledgment and retry
+left one report event and one acknowledgment event.
+
+```bash
+python3 -B tests/fixtures/private_hos_report_notification_loss.py --hc /absolute/path/to/hc
+```
+
 ## Quota detection (F3)
 
 Native quota-exhaustion detection via a durable **signal log** in the controller and thin **hook

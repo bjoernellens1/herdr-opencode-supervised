@@ -572,6 +572,32 @@ ANE dispatch. The earlier exact-runner sample remains the placement
 evidence. Swap was flat, the private listener closed, and pressure
 returned to normal.
 
+#### Pi coding smoke on Qwen4
+
+Pi 1.10.0 ran natively on the M5 Pro with a private Node.js 22.23.1 arm64
+runtime. Both trials used the same oMLX and Qwen4 GGUF route above, one text
+slot, and Pi's `openai-completions` provider with thinking set to off. Pi's
+4,096-token safety margin reduced the requested output to one token when the
+model was declared with a 4K context. The captured requests confirmed the
+one-token limit with either OpenAI output field. Declaring 8K in both oMLX
+and Pi left room for the intended 384-token output per request.
+[Node.js arm64 release](https://nodejs.org/en/download/archive/v22.23.1)
+
+| Trial on `hos-plan-attribution` from `5d27994` | Result | Requests | Output tokens | Wall time |
+| --- | --- | --- | --- | --- |
+| Read-only review | Read the file and found both requested symbols. Exceeded the required answer format and reached the output cap. | 2 | 445 | 18.05 s including cold load |
+| Scoped edit | Used `read` and `edit`. Changed exactly the requested error text. Independent boundary tests passed on the verified file bytes. | 3 | 140 | 1.91 s warm |
+
+The native sandbox denied access to a private sibling file and blocked a
+second loopback listener. Only the edit trial could modify its scratch source.
+The sandbox also refused the assertion runner from the mounted app bundle.
+The independent check verified the full diff and ran the exact edited bytes
+with system Python, covering reads at the limit, the overflow diagnostic and
+the directory refusal. The original source remained unchanged. Peak sampled
+swap growth was 0.07 MiB. The private listener closed and memory pressure
+returned to normal. The edit smoke passed and the strict review did not.
+Sustained coding and a matched harness comparison remain open.
+
 #### Matched native oMLX speculation benchmark
 
 [The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the

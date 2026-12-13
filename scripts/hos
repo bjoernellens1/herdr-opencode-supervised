@@ -1280,9 +1280,9 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
         checkout_fds = worktree_lock(locks, root)
         if managed is not None:
             verify_managed_worker(managed, root)
+            await_managed_worker_dispatch(managed, "Scoped Pi" if scoped_pi else "Scoped Q8 worker")
+            verify_managed_worker(managed, root, applied=True)
             if scoped_pi:
-                await_managed_worker_dispatch(managed, "Scoped Pi")
-                verify_managed_worker(managed, root, applied=True)
                 pi_spec, resume, pi_intent, pi_custody = prepare_managed_pi(args, root, managed)
                 pi_shared_owner()
             else:
@@ -1320,7 +1320,7 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
             if managed is not None:
                 if not scoped_pi:
                     verify_managed_gpu()
-                verify_managed_worker(managed, root, applied=scoped_pi)
+                verify_managed_worker(managed, root, applied=True)
         else:
             guard_exclusive_start(backend)  # never unload the server shared workers are reusing
             stop(backend)  # each worker owns only its own accelerator; the other one keeps serving

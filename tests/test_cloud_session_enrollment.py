@@ -303,6 +303,8 @@ class CloudSessionEnrollment(SupBase):
                 {"type": "response_item", "payload": {"type": "message", "role": "assistant",
                                                       "content": "private synthetic text"}},
             ]
+            if "branch" in self.checkpoint:
+                events[0]["payload"]["git"]["branch"] = self.git("branch", "--show-current", cwd=self.worktree).strip()
         else:
             path = self.provider_root / f"{self.session}.jsonl"
             events = [{"type": "assistant", "sessionId": self.session, "cwd": str(self.worktree),
@@ -380,6 +382,37 @@ class CloudSessionEnrollment(SupBase):
         self.git("switch", "-q", "approved", cwd=self.worktree)
         self.assertEqual(self.capture(bound, "codex")["assignment"]["session"], self.session)
 
+    def test_new_codex_publication_requires_exact_native_session_branch(self):
+        source = "codex"
+        branch = "team/approved"
+        self.git("switch", "-qc", branch, cwd=self.worktree)
+        self.checkpoint["branch"] = f"refs/heads/{branch}"
+        enrollment, native = self.native_capture_fixture(source)
+        original = native.read_bytes()
+        self.git("switch", "-qc", "team/alias", cwd=self.worktree)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.worktree).strip(), self.revision)
+        alias = self.git("branch", "--show-current", cwd=self.worktree).strip()
+        self.git("switch", "-q", branch, cwd=self.worktree)
+        checkpoint = self.run_cli("handover-read")
+        for header_branch in (alias, None):
+            with self.subTest(header_branch=header_branch):
+                header, assistant = [json.loads(line) for line in original.splitlines()]
+                git = header["payload"]["git"]
+                if header_branch is None:
+                    del git["branch"]
+                else:
+                    git["branch"] = header_branch
+                native.write_text(json.dumps(header) + "\n" + json.dumps(assistant) + "\n")
+                self.assertIn("session header does not match the approved Git branch",
+                              self.capture(enrollment, source, expect=2))
+                self.assertEqual(list(self.state.parent.glob("codex-*.jsonl")), [])
+                self.assertEqual(self.run_cli("handover-read"), checkpoint)
+        native.write_bytes(original)
+        publication = self.capture(enrollment, source)
+        self.assertEqual(publication["source_sha256"], hashlib.sha256(original).hexdigest())
+        artifact = self.state.parent / publication["evidence"]["path"]
+        self.assertEqual(json.loads(artifact.read_bytes().splitlines()[0])["branch"], self.checkpoint["branch"])
+
     def test_new_claude_publication_requires_exact_native_branch_on_each_conversation_row(self):
         source = "claude"
         branch = "team/approved"
@@ -419,8 +452,7 @@ class CloudSessionEnrollment(SupBase):
         self.assertEqual(self.capture(enrollment, source), publication)
         self.assertEqual([row["event"] for row in self.run_cli("journal")].count("cloud_capture_published"), 1)
 
-    def test_branch_bound_claude_projection_follows_the_approved_checkpoint_branch(self):
-        source = "claude"
+    def assert_branch_bound_projection_follows_the_approved_checkpoint_branch(self, source):
         self.git("switch", "-qc", "approved", cwd=self.worktree)
         self.checkpoint["branch"] = "refs/heads/approved"
         enrollment, _ = self.native_capture_fixture(source)
@@ -461,17 +493,28 @@ class CloudSessionEnrollment(SupBase):
         self.assertEqual(artifact.read_bytes(), raw)
         self.assertEqual(json.loads(raw.splitlines()[0])["branch"], self.checkpoint["branch"])
 
-    def test_existing_claude_publication_replays_its_original_validation_scope(self):
-        source = "claude"
+    def test_branch_bound_codex_projection_follows_the_approved_checkpoint_branch(self):
+        self.assert_branch_bound_projection_follows_the_approved_checkpoint_branch("codex")
+
+    def test_branch_bound_claude_projection_follows_the_approved_checkpoint_branch(self):
+        self.assert_branch_bound_projection_follows_the_approved_checkpoint_branch("claude")
+
+    def assert_existing_publication_replays_its_original_validation_scope(self, source):
         self.git("switch", "-qc", "approved", cwd=self.worktree)
         self.checkpoint["branch"] = "refs/heads/approved"
         enrollment, native = self.native_capture_fixture(source)
-        historical = dict(json.loads(native.read_bytes()), gitBranch="older-branch")
-        native.write_text(json.dumps(historical) + "\n")
+        historical = [json.loads(line) for line in native.read_bytes().splitlines()]
+        if source == "codex":
+            historical[0]["payload"]["git"]["branch"] = "older-branch"
+            validator = "codex_header"
+        else:
+            historical[0]["gitBranch"] = "older-branch"
+            validator = "claude_metadata"
+        native.write_text("".join(json.dumps(row) + "\n" for row in historical))
         self.capture(enrollment, source, expect=2)
         main = runpy.run_path(str(SUP.with_name("hos-handover-capture")))["main"]
         namespace = main.__globals__
-        validate = namespace["claude_metadata"]
+        validate = namespace[validator]
         project = namespace["project_metadata"]
 
         def branchless_projection(provider, session, binding, header, *fields):
@@ -480,8 +523,8 @@ class CloudSessionEnrollment(SupBase):
 
         # Publish once with the older rule, then replay through the real new CLI.
         with patch.dict("os.environ", self.env, clear=True), redirect_stdout(io.StringIO()) as output, \
-                patch.dict(namespace, project_metadata=branchless_projection,
-                           claude_metadata=lambda raw, session, worktree, **_: validate(raw, session, worktree)):
+                patch.dict(namespace, {"project_metadata": branchless_projection,
+                                       validator: lambda *args, **_: validate(*args)}):
             main(self.capture_command(enrollment, source))
         publication = json.loads(output.getvalue())
         self.assertEqual(self.capture(enrollment, source), publication)
@@ -499,6 +542,12 @@ class CloudSessionEnrollment(SupBase):
         self.assertEqual(self.run_cli("handover-context", *root)["verification"]["evidence"],
                          checked["verification"]["evidence"])
         self.assertEqual([row["event"] for row in self.run_cli("journal")].count("cloud_capture_published"), 1)
+
+    def test_existing_codex_publication_replays_its_original_validation_scope(self):
+        self.assert_existing_publication_replays_its_original_validation_scope("codex")
+
+    def test_existing_claude_publication_replays_its_original_validation_scope(self):
+        self.assert_existing_publication_replays_its_original_validation_scope("claude")
 
     def test_bound_publication_rejects_source_injection_and_unbound_or_substituted_path(self):
         self.initialize()

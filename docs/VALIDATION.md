@@ -694,3 +694,16 @@ same Pi session. Post-unload journals showed two requests on the original
 invocation and one on the replacement. Both leases were free. Physical GPU
 reset and authenticated handback remain open.
 [Installed process-loss result](bench/GUFO_MANAGED_Q4_SHARING.md#installed-process-loss-result)
+
+### Installed Herdr panels, 2026-12-13
+
+Herdr App 0.1.21 passed isolated loader checks for Agenttrail, Agent Usage,
+its two widgets, and Agent Chat. The checks reported warnings about
+asynchronous work stranded during reload. The configured Map and Usage
+layout had no Blueprint reference, and the Blueprint mod was absent.
+The Agenttrail loopback feed served the current E1 roadmap entry and
+reported a fresh plan.
+
+The verified installed Agent Chat adaptation passed in separate private
+OpenCode and Pi windows with scripted inference. The focused user window
+remains unverified. [Installed panel replay](bench/AGENT_CHAT_U1.md#opt-in-to-a-managed-terminal)

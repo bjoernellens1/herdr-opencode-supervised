@@ -648,3 +648,41 @@ Linux remote-memory display across disconnect, reconnect and replacement.
 The resource replay issued zero model requests and preserved worker
 inventory when the requested memory sample was unavailable.
 [Remote evidence](bench/HERDR_PRIVATE_ROUTING.md)
+
+### Installed Pi continuation and supervisor recovery, 2026-12-13
+
+The Linux workstation activated `7f095d54252b306663bd4d22722a3eba71ca60c7`
+and then `b323c790d250f839994c600ba4e283fee252718c` from reviewed main.
+The first combined suite passed 1,206 tests with 10 skips. The second
+passed 1,211 with 10 skips. For both releases, all 33 installed scripts
+matched the reviewed revision, both host configuration digests verified,
+and the sealed rollback inventory contained 70 verified entries. The
+gateway restarted while idle and both accelerator leases were free
+afterward. The latest rollback inventory SHA-256 is
+`da0508f17e70635bd1918ca23f574d80b99593306d1fa0fdf902fda66b24b762`.
+[First main CI run](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49048561013) ·
+[Second main CI run](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49103544281)
+
+Private CPU replays using the installed scripts verified explicit standalone
+Pi continuation after a truncated response, Codex recovery rollback at the
+quota reset boundary, Claude evidence becoming stale on a different branch
+at the same commit, and one durable remote spawn receipt recovered after
+source core replacement. The remote replay used private native Herdr cores
+on one Linux host. The Pi, Codex, and Claude replays used scripted providers.
+[Pi continuation](bench/PI_OPENCODE.md#standalone-relay-stream-completion) ·
+[Codex quota checks](bench/CODEX_QUOTA_TRANSITION.md) ·
+[Claude evidence](CONTEXT_HANDOVER.md) ·
+[Remote spawn recovery](bench/HERDR_PRIVATE_ROUTING.md#spawn-receipt-after-source-core-replacement)
+
+Eligible standalone Q4/MTP workers use Pi 1.10.0 at 128K with one slot.
+OpenCode serves normal shared GPU and NPU work. The exact installed-layout
+shared-Pi preflight passed again at `b323c79` with Herdr 0.1.23. It verified
+six installed assets, native terminal creation, Pi UUID allocation, and
+checkout lock release.
+
+The approved physical shared-Pi run passed through the ordinary installed
+gateway on the same revision. Two marked requests completed in the same Pi
+session and Gufo invocation. A post-unload journal read found exactly those
+two requests, and both accelerator leases were free. This verifies ordinary
+healthy installed sharing. The separate process-loss run remains pending.
+[Installed sharing results](bench/GUFO_MANAGED_Q4_SHARING.md#installed-healthy-pi-result)

@@ -197,8 +197,28 @@ Gufo invocation after unload. It performs no Gufo process interruption or
 configuration change.
 
 Private installed-layout scripted and private physical Gufo runs already
-covered the shared worker route in disposable runtimes. This arm covers the
-ordinary installed gateway and its normal leases. Its live run remains pending.
+covered the shared worker route in disposable runtimes. The run below used the
+ordinary installed gateway and its normal leases.
+
+### Installed healthy Pi result
+
+On 2026-12-13, the approved run passed on installed HOS `b323c79` with
+Pi 1.10.0, Herdr 0.1.23 and Gufo 0.41.0. The profile was Q4/MTP with a
+128K context and one text slot. The setup turn and explicit steer used
+the same Pi UUID, committed transcript, gateway lease and Gufo
+invocation. Both turns occupied the native slot and returned the exact
+marker. After idle unload, the invocation journal still contained
+exactly two POSTs. The checkout lock and both accelerator leases were
+free, and the gateway invocation was unchanged. Minimum sampled
+available memory was 67.957 GiB.
+
+| Gufo request | Duration | First token | Prompt tokens | Cached tokens | Generated tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Seed | 2.934 s | 2.824 s | 6,606 | 0 | 14 |
+| Recall | 1.880 s | 1.779 s | 11,837 | 6,620 | 14 |
+
+These are request timings for two short marker replies. The process-loss
+arm has a separate acceptance result.
 
 ## Gateway-owned process loss with a native Pi worker
 

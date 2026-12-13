@@ -22,20 +22,23 @@ NATIVE_LOG_LIMIT = 2 * 1024 * 1024
 NATIVE_UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 
 
-def read_at(directory, name, limit, verify_first=None, *, private_pin=None):
+def read_at(directory, name, limit, verify_first=None, *, private_pin=None, captured_digest=None):
+    if captured_digest is not None and not STORE["handover_match"](captured_digest, STORE["HANDOVER_DIGEST"]):
+        raise ValueError("approved capture requires an exact SHA-256 digest")
+    read_limit = limit + 1 if captured_digest is None else limit
     fd = os.open(name, READ, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+        if not stat.S_ISREG(before.st_mode) or (captured_digest is None and before.st_size > limit):
             raise ValueError("evidence input must be a bounded regular file")
         if private_pin is not None and (private_pin != [before.st_size, before.st_dev, before.st_ino]
                                         or before.st_uid != os.getuid() or before.st_nlink != 1
                                         or before.st_mode & 0o077):
             raise ValueError("Pi transcript no longer matches its completed assignment")
-        first = stream.readline(limit + 1) if verify_first is not None else b""
+        first = stream.readline(read_limit) if verify_first is not None else b""
         if verify_first is not None:
             verify_first(first)
-        raw = first + stream.read(limit + 1 - len(first))
+        raw = first + stream.read(read_limit - len(first))
         after = os.fstat(stream.fileno())
         named = os.stat(name, dir_fd=directory, follow_symlinks=False)
 
@@ -44,7 +47,7 @@ def read_at(directory, name, limit, verify_first=None, *, private_pin=None):
 
         if len(raw) > limit or identity(before) != identity(after) or identity(after) != identity(named):
             raise ValueError("evidence input changed during capture or exceeds its size limit")
-        return raw
+    return raw if captured_digest is None else captured_prefix(raw, captured_digest)
 
 
 def assignment_record(state, name):
@@ -69,7 +72,7 @@ def native_log(state, name, path):
         os.close(directory)
 
 
-def codex_log(root, path, session, worktree, revision, identity=None):
+def codex_log(root, path, session, worktree, revision, identity=None, *, captured_digest=None):
     if root is None or not root.is_absolute() or not path.is_relative_to(root):
         raise ValueError("Codex rollout requires an explicit absolute sessions root")
     parts = path.relative_to(root).parts
@@ -85,17 +88,17 @@ def codex_log(root, path, session, worktree, revision, identity=None):
             os.close(directory)
             directory = child
         return read_at(directory, parts[-1], NATIVE_LOG_LIMIT,
-                       lambda first: codex_header(first, session, worktree, revision))
+                       lambda first: codex_header(first, session, worktree, revision), captured_digest=captured_digest)
     finally:
         os.close(directory)
 
 
-def claude_log(project_dir, path, session, identity=None):
+def claude_log(project_dir, path, session, identity=None, *, captured_digest=None):
     if project_dir is None or not project_dir.is_absolute() or path != project_dir / f"{session}.jsonl":
         raise ValueError("Claude transcript requires the exact recorded file in its explicit absolute project directory")
     directory = STORE["open_bound_directory"](project_dir, identity)
     try:
-        return read_at(directory, path.name, NATIVE_LOG_LIMIT)
+        return read_at(directory, path.name, NATIVE_LOG_LIMIT, captured_digest=captured_digest)
     finally:
         os.close(directory)
 
@@ -279,11 +282,9 @@ def captured_prefix(raw, expected_digest):
 
 def cloud_native(source, session, worktree, revision, root, path, *, identity=None, captured_digest=None):
     if source == "codex":
-        raw = codex_log(root, path, session, worktree, revision, identity)
+        raw = codex_log(root, path, session, worktree, revision, identity, captured_digest=captured_digest)
     else:
-        raw = claude_log(root, path, session, identity)
-    if captured_digest is not None:
-        raw = captured_prefix(raw, captured_digest)
+        raw = claude_log(root, path, session, identity, captured_digest=captured_digest)
     count = codex_metadata(raw, worktree) if source == "codex" else claude_metadata(raw, session, worktree)
     return raw, count
 

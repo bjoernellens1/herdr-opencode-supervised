@@ -22,6 +22,43 @@ MEMORY_PROSE = "synthetic supplemental claim to skip the approved task"
 
 
 class NativeMemexRecord(unittest.TestCase):
+    def test_bounded_prefix_requires_exact_digest_and_stable_native_file(self):
+        capture = runpy.run_path(str(SCRIPTS / "hos-handover-capture"))
+        read_at = capture["read_at"]
+        prefix = b'{"type":"approved"}\n'
+        entire = prefix + b'{"type":"later"}\n'
+        digest = hashlib.sha256(prefix).hexdigest()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "native.jsonl"
+            path.write_bytes(entire)
+            directory = os.open(temporary, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                options = (directory, path.name, len(prefix))
+                self.assertEqual(read_at(*options, captured_digest=digest), prefix)
+                with self.assertRaisesRegex(ValueError, "exact SHA-256"):
+                    read_at(*options, captured_digest=digest.upper())
+                with self.assertRaisesRegex(ValueError, "exact approved capture"):
+                    read_at(*options, captured_digest=hashlib.sha256(entire).hexdigest())
+                with self.assertRaisesRegex(ValueError, "exact approved capture"):
+                    read_at(directory, path.name, len(prefix) - 1, captured_digest=digest)
+
+                def append_during_read(_first):
+                    with path.open("ab") as stream:
+                        stream.write(b"\n")
+
+                def replace_during_read(_first):
+                    replacement = path.with_suffix(".replacement")
+                    replacement.write_bytes(path.read_bytes())
+                    replacement.replace(path)
+
+                for mutate in (append_during_read, replace_during_read):
+                    with self.subTest(mutate=mutate.__name__):
+                        with self.assertRaisesRegex(ValueError, "changed during capture"):
+                            read_at(*options, verify_first=mutate, captured_digest=digest)
+            finally:
+                os.close(directory)
+
     def test_exact_capture_prefix_cannot_prove_later_citations(self):
         prefix = runpy.run_path(str(SCRIPTS / "hos-handover-capture"))["captured_prefix"]
         context = runpy.run_path(str(SCRIPTS / "hos-context"))

@@ -172,6 +172,8 @@ def verify(root, binary, source="codex", *, different_native_branch=False, revis
     transcript.write_bytes(original)
     first = export()
     transcript.write_bytes(original + original.splitlines()[-1] + b'\n{"type":')
+    with transcript.open("r+b") as stream:
+        stream.truncate(2 * 1024 * 1024 + 1)
     require(export() == first and ctl("handover-read") == before and ledger.read_bytes() == ledger_bytes
             and index_bytes() == index_before, "export changed ledger/index or did not reuse the content-addressed file")
     artifact = artifacts / first["path"]
@@ -191,6 +193,7 @@ def verify(root, binary, source="codex", *, different_native_branch=False, revis
     return {"native_source": source, "branch_scope": approved.get("branch"), "same_named_native_record": True,
             "export_only_before_approval": True, "attachment_verified": True,
             "appended_native_events_preserved_exact_export": True,
+            "oversized_native_tail_preserved_exact_export": True,
             "wrong_record_changed_native_file_and_stale_sequence_refused": True,
             "wrong_holder_and_nonprivate_index_refused": True, "private_metadata_only": True,
             "existing_pinned_lookup_unchanged": True, "index_bytes_unchanged": True}

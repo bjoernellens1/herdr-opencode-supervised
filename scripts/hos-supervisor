@@ -2731,7 +2731,7 @@ def transcript_capture_binding(raw, ref, project, checkpoint, source_sha256=None
         marker = {"type": "text", "sessionID": session}
     legacy_opencode = source == "opencode" and "revision" not in header
     branch = None
-    if source == "claude" and "branch" in header:
+    if source in ("codex", "claude") and "branch" in header:
         branch = header["branch"]
         if not handover_branch(branch):
             return "conflicting"

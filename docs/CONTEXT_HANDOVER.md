@@ -261,10 +261,10 @@ assistant record must report the approved Git branch. This catches a recorded
 turn on a same-commit alias even after the checkout returns to the approved
 branch. A replay verifies the exact prefix of the previously published receipt
 under its original validation scope. Revision-only enrollments still work.
-Codex capture uses session-level Git metadata, so its per-turn branch remains
-unverified.
+For a new branch-bound Codex publication, the initial `session_meta.git.branch`
+must match the approved branch. Codex stores Git metadata at session level.
 
-New branch-bound Claude projections include the full ref in the artifact digest.
+New branch-bound Codex and Claude projections include the full ref in the artifact digest.
 Attachment checks it against the enrolled branch. Readback reports the evidence
 as stale if the current checkpoint names a same-commit alias or drops its branch.
 Restoring the approved branch verifies the original bytes again. Historical
@@ -272,6 +272,7 @@ branchless receipts retain their original revision-only evidence checks.
 
 ```bash
 python3 -B -m unittest discover -s tests -p test_cloud_session_enrollment.py -k new_claude_publication
+python3 -B -m unittest discover -s tests -p test_cloud_session_enrollment.py -k new_codex_publication
 python3 -B -m unittest discover -s tests -p test_cloud_session_enrollment.py -k existing_claude_publication
 python3 -B -m unittest discover -s tests -p test_cloud_session_enrollment.py -k follows_the_approved_checkpoint_branch
 ```
@@ -280,6 +281,9 @@ The private Claude Code 2.1.345 callback also passed branch-bound publication,
 explicit attachment, and reviewed export using scripted loopback providers.
 The pinned native reproduction is in
 [Optional memory export](bench/HOS_OPTIONAL_MEMORY_EXPORT.md#reviewed-claude-mem-observation-export).
+The private Codex 0.177.1 callback passed branch-bound publication, exact
+receipt replay, explicit attachment, and evidence readback using a scripted
+loopback provider.
 
 Build the proposed checkpoint from the published receipt. The command
 verifies the artifact again and emits the prior checkpoint with the exact

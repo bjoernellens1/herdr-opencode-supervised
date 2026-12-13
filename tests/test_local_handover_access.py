@@ -52,6 +52,15 @@ class LocalHandoverAccess(unittest.TestCase):
         with patch.dict(mcp.os.environ, {**ENV, "HOS_MCP_HANDOVER_ONLY": "0"}, clear=True):
             self.assertNotIn("hos_handover", mcp.active_tools())
 
+    def test_local_handover_preserves_fence_when_project_has_no_owner(self):
+        mcp = load("hos-mcp")
+        mcp.GEN = 1
+        with tempfile.TemporaryDirectory() as state, patch.dict(os.environ, {
+            **ENV, "PATH": os.defpath, "HOS_SUPERVISOR_STATE_DIR": state,
+        }, clear=True):
+            with self.assertRaisesRegex(RuntimeError, r"^FENCED:.*no owner row"):
+                mcp.t_local_handover({"verify": True})
+
     def test_native_launch_argv_must_pin_the_same_git_checkout(self):
         mcp = load("hos-mcp")
         mcp.GEN = 2

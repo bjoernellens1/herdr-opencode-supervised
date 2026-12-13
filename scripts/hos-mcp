@@ -634,7 +634,10 @@ def local_handover_generation(project, holder):
     except RuntimeError:
         # The companion adapter keeps its original generation after the scoped adapter rebinds.
         # The native checkout check requires the durable rebind before any checkpoint is read.
-        owner = project_action(project, "owner")
+        lookup = supervisor("--project", project, "owner")
+        if lookup.returncode:
+            raise
+        owner = json_object(lookup.stdout)
         generation = owner.get("generation")
         if ((owner.get("holder"), owner.get("state")) != (holder, "active")
                 or type(generation) is not int or not GEN < generation <= 2**63 - 1):

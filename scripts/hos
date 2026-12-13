@@ -4042,8 +4042,18 @@ def observed_remote_spawn(pin, project, action, worktree, *, replacement_source_
         snapshot = herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=2)
     if connected_resource_route(snapshot, pin["peer"], pin["core"]) != tuple(pin["route"]):
         raise RuntimeError("the approved remote spawn route is unavailable or changed")
+    terminal = remote_spawn_terminal(snapshot, pin, project, action, worktree, parent)
+    state, pid, exit_code = (terminal.get(key) for key in ("state", "pid", "exit_code"))
+    exited = (state == "finished" and terminal.get("reason") == "exited"
+              and type(exit_code) is int and 0 <= exit_code <= 255)
+    if type(pid) is not int or pid <= 0 or (state != "live" and not exited):
+        raise RuntimeError("remote spawn has no verified live or naturally exited native process")
+    return f"{pin['core']}:{terminal['address'].split('/', 1)[1]}"
+
+
+def remote_spawn_terminal(snapshot, pin, project, action, worktree, parent):
     labels = {"hos-project": project, "hos-action": action, "hos-worktree": worktree}
-    rows = snapshot.get("terminals")
+    rows = snapshot.get("terminals") if snapshot is not None else None
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise RuntimeError("remote spawn inventory is unavailable")
     matches = [row for row in rows if isinstance(row.get("address"), str)
@@ -4056,12 +4066,7 @@ def observed_remote_spawn(pin, project, action, worktree, *, replacement_source_
     address = terminal["address"]
     if sum(row.get("address") == address for row in rows) != 1:
         raise RuntimeError("remote spawn address is ambiguous in native inventory")
-    state, pid, exit_code = (terminal.get(key) for key in ("state", "pid", "exit_code"))
-    exited = (state == "finished" and terminal.get("reason") == "exited"
-              and type(exit_code) is int and 0 <= exit_code <= 255)
-    if type(pid) is not int or pid <= 0 or (state != "live" and not exited):
-        raise RuntimeError("remote spawn has no verified live or naturally exited native process")
-    return f"{pin['core']}:{address.split('/', 1)[1]}"
+    return terminal
 
 
 def reconcile_remote_spawn(args):
@@ -4095,7 +4100,7 @@ def reconcile_remote_spawn(args):
     print(json.dumps(receipt))
 
 
-def remote_memory_values(result, nonce):
+def remote_sample_payload(result, nonce):
     if (result is None or type(result.get("code")) is not int or result["code"] != 0
             or result.get("signal") is not None or result.get("timed_out") is not False
             or result.get("truncated") is not False or result.get("stderr") != ""):
@@ -4107,14 +4112,23 @@ def remote_memory_values(result, nonce):
     if not 0 < len(raw) <= 1024:
         return None
     pairs = json.loads(raw, object_pairs_hook=tuple)
-    if not isinstance(pairs, tuple) or len(pairs) != 5:
+    if not isinstance(pairs, tuple):
         return None
     sample = dict(pairs)
+    if (len(sample) != len(pairs) or type(sample.get("version")) is not int or sample["version"] != 1
+            or sample.get("nonce") != nonce):
+        return None
+    return sample
+
+
+def remote_memory_values(result, nonce):
+    sample = remote_sample_payload(result, nonce)
+    if sample is None:
+        return None
     linux = "available_memory_bytes" in sample
     measure = "available_memory_bytes" if linux else "system_memory_free_percent"
     fields = ("observed_unix_ms", "total_memory_bytes", measure)
-    if (sample.keys() != {"version", "nonce", *fields} or type(sample["version"]) is not int
-            or sample["version"] != 1 or sample["nonce"] != nonce
+    if (sample.keys() != {"version", "nonce", *fields}
             or not all(type(sample[key]) is int for key in fields)
             or sample["observed_unix_ms"] <= 0 or not 0 < sample["total_memory_bytes"] <= 1 << 50):
         return None
@@ -4172,14 +4186,127 @@ def remote_memory_text(values):
     return f"host memory {usage}"
 
 
+def remote_action_db_uri():
+    state = Path(os.environ.get("HOS_SUPERVISOR_STATE_DIR") or HOME / ".local/state/hos/supervisor")
+    return (state / "supervisor.db").absolute().as_uri() + "?mode=ro"
+
+
+def applied_remote_worker_action(project, action):
+    with contextlib.closing(sqlite3.connect(remote_action_db_uri(), uri=True, timeout=.2)) as db:
+        return db.execute("SELECT target, reference, payload_sha256 FROM supervisor_actions WHERE project=? AND id=? "
+                          "AND kind='spawn' AND state='applied'", (project, action)).fetchone()
+
+
+def scoped_worker_launch(argv):
+    if len(argv) < 6 or argv[1:3] != ["launch", "--token"] or argv[4] != "--":
+        return None
+    launcher, token = argv[0], argv[3]
+    path = Path(launcher)
+    if (not path.is_absolute() or launcher.startswith("//") or launcher != path.as_posix()
+            or ".." in path.parts or path.parts[-4:] != (".local", "lib", "herdr-opencode-supervised", "hos-remote-scope")
+            or not re.fullmatch(r"[a-f0-9]{32}", token)):
+        return None
+    return launcher, token
+
+
+REMOTE_WORKER_SCOPE_REPORTER = r"""
+import os
+import stat
+import sys
+
+launcher = os.path.expanduser('~/.local/lib/herdr-opencode-supervised/hos-remote-scope')
+if sys.argv[1] != launcher or os.path.realpath(launcher) != launcher:
+    sys.exit(1)
+parent = os.stat(os.path.dirname(launcher), follow_symlinks=False)
+binary = os.stat(launcher, follow_symlinks=False)
+if (not stat.S_ISDIR(parent.st_mode) or not stat.S_ISREG(binary.st_mode)
+        or parent.st_uid != os.geteuid() or binary.st_uid != os.geteuid()
+        or (parent.st_mode | binary.st_mode) & 0o022):
+    sys.exit(1)
+os.execv(launcher, [launcher, *sys.argv[2:]])
+"""
+
+
+def remote_worker_memory_sample(result, nonce, token, terminal, fingerprint):
+    sample = remote_sample_payload(result, nonce)
+    if sample is None or sample.keys() != {"version", "nonce", "token", "terminal", "scope_fingerprint",
+                                           "observed_unix_ms", "memory_current_bytes"}:
+        return None
+    binding, time_ms, amount = (sample[key] for key in ("scope_fingerprint", "observed_unix_ms", "memory_current_bytes"))
+    if ((sample["token"], sample["terminal"]) != (token, terminal)
+            or not isinstance(binding, str) or not re.fullmatch(r"[a-f0-9]{64}", binding)
+            or type(time_ms) is not int or time_ms <= 0):
+        return None
+    if fingerprint is None:
+        if amount is not None:
+            return None
+    elif binding != fingerprint or type(amount) is not int or not 0 <= amount <= 1 << 50:
+        return None
+    return binding, amount
+
+
+def remote_worker_memory_snapshot(project, action, pin, digest, fingerprint=None):
+    """Probe a single approved native worker over its original source and destination route."""
+    alias, core = pin["peer"], pin["core"]
+    report = {"peer": alias, "core": core, "project": project, "action": action, "address": None,
+              "scope_fingerprint": None, "memory_current_bytes": None}
+    scope = scoped_worker_launch(pin["argv"])
+    try:
+        approved = applied_remote_worker_action(project, action)
+        worktree = hashlib.sha256(os.fsencode(pin["cwd"])).hexdigest()
+        if approved is None or (approved[0], approved[2]) != (f"worktree:{core}:{worktree}", digest):
+            return report
+        reference = approved[1]
+        if not isinstance(reference, str) or not re.fullmatch(rf"{core}:t[0-9a-z]+", reference):
+            return report
+        terminal = reference.split(":", 1)[1]
+        address = f"{alias}/{terminal}"
+        report["address"] = address
+        if scope is None:
+            return report
+        launcher, token = scope
+        route = tuple(pin["route"])
+
+        def exact_worker(snapshot):
+            if connected_resource_route(snapshot, alias, core) != route:
+                raise RuntimeError("the approved worker route changed")
+            row = remote_spawn_terminal(snapshot, pin, project, action, worktree, pin["parent"])
+            pid, created = row.get("pid"), row.get("created_ms")
+            if (row["address"] != address or row.get("state") != "live" or type(pid) is not int or pid <= 1
+                    or type(created) is not int or created <= 0):
+                raise RuntimeError("no exact live worker for the approved scope")
+            return pid, created
+
+        with authenticated_herdr_connection(8) as (connection, deadline):
+            if herdr_source_core(connection, deadline) != pin["source_core"]:
+                return report
+            before = herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=2)
+            pid, created = exact_worker(before)
+            nonce = uuid.uuid4().hex
+            command = ["/usr/bin/python3", "-I", "-S", "-c", REMOTE_WORKER_SCOPE_REPORTER, launcher,
+                       "sample", "--token", token, "--terminal", terminal, "--core", core, "--pid", str(pid), "--nonce", nonce]
+            if fingerprint is not None:
+                command.extend(("--scope-fingerprint", fingerprint))
+            native = herdr_status_call(connection, "machine.exec", {"on": core, "argv": command, "timeout": 5},
+                                       deadline, request_id=3, maximum=16384)
+            sample = remote_worker_memory_sample(native, nonce, token, terminal, fingerprint)
+            if sample is None:
+                return report
+            after = herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=4)
+            if exact_worker(after) != (pid, created) or applied_remote_worker_action(project, action) != approved:
+                return report
+            report.update(scope_fingerprint=sample[0], memory_current_bytes=sample[1], inventory=after)
+    except (OSError, ValueError, TypeError, AttributeError, ImportError, RecursionError, RuntimeError, sqlite3.Error):
+        pass
+    return report
+
+
 def remote_managed_actions(candidates):
     """Match native labels and checkout to source-owned applied spawn receipts only."""
     if not candidates:
         return
-    state = Path(os.environ.get("HOS_SUPERVISOR_STATE_DIR") or HOME / ".local/state/hos/supervisor")
-    path = (state / "supervisor.db").absolute()
     try:
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+        with contextlib.closing(sqlite3.connect(remote_action_db_uri(), uri=True, timeout=.2)) as db:
             for worker, project, action, reference, worktree in candidates:
                 row = db.execute("SELECT target, reference FROM supervisor_actions WHERE project=? AND id=? "
                                  "AND kind='spawn' AND state='applied'", (project, action)).fetchone()
@@ -4245,8 +4372,9 @@ def remote_overview_from_snapshot(snapshot):
     return result
 
 
-def remote_status_lines(*, remote_memory=None):
-    snapshot = remote_memory.get("inventory") if remote_memory is not None else None
+def remote_status_lines(*, remote_memory=None, remote_worker_memory=None):
+    report = remote_memory if remote_memory is not None else remote_worker_memory
+    snapshot = report.get("inventory") if report is not None else None
     if snapshot is None:
         snapshot = herdr_status_snapshot()
     overview = remote_overview_from_snapshot(snapshot)
@@ -4258,6 +4386,13 @@ def remote_status_lines(*, remote_memory=None):
         route = remote_memory.get("route")
         if route is not None and connected_resource_route(snapshot, alias, core) == route:
             samples = remote_memory["resources"]
+    if remote_worker_memory is not None:
+        who = remote_worker_memory["address"] or remote_worker_memory["peer"]
+        worker_amount = remote_worker_memory["memory_current_bytes"]
+        worker_memory_text = (f"worker scope memory {worker_amount / (1 << 20):.1f} MiB"
+                              if type(worker_amount) is int and report.get("inventory") is not None
+                              else "worker scope memory unavailable")
+        fallback = [f"remote: {who}, {worker_memory_text}"]
     if overview["peer_inventory"] == "unavailable":
         return ["remote: Herdr peer inventory unavailable", *fallback]
     if not overview["peers"]:
@@ -4275,7 +4410,16 @@ def remote_status_lines(*, remote_memory=None):
             status = f"live, {worker['activity']}" if worker["activity"] else "live, activity unavailable"
             name = f" {worker['name']}" if worker["name"] else ""
             managed = f", HOS project {worker['managed']['project']}" if worker["managed"] else ""
-            lines.append(f"remote: {worker['address']}{name} ({status}{managed})")
+            resource = ""
+            if (remote_worker_memory is not None and worker["address"] == remote_worker_memory["address"]
+                    and peer["core"] == remote_worker_memory["core"]):
+                if worker["managed"] == {
+                        "project": remote_worker_memory["project"], "action": remote_worker_memory["action"]}:
+                    resource = f", {worker_memory_text}"
+                else:
+                    resource = ", worker scope memory unavailable"
+                fallback = []
+            lines.append(f"remote: {worker['address']}{name} ({status}{managed}{resource})")
     return lines + fallback
 
 
@@ -5199,7 +5343,7 @@ def validate_worker_overlap(args):
 def validate(args):
     return validate_overlap(args) if args.what == "overlap" else validate_worker_overlap(args)
 
-def status_lines(*, remote_memory=None):
+def status_lines(*, remote_memory=None, remote_worker_memory=None):
     """Concurrency policy and what is running per accelerator right now."""
     live = []
     for path in sorted(ASSIGNMENTS.glob("*.json")):
@@ -5225,7 +5369,9 @@ def status_lines(*, remote_memory=None):
     if auto:
         lines.append("auto-routed assignments: " + ", ".join(auto))
     lines.append(f"memory admission: floor {mem_floor_gib(host_env()):.0f} GiB, MemAvailable {mem_available_gib():.1f} GiB")
-    return lines + remote_status_lines(remote_memory=remote_memory) + offload_hint()
+    remote_lines = (remote_status_lines(remote_worker_memory=remote_worker_memory) if remote_worker_memory is not None
+                    else remote_status_lines(remote_memory=remote_memory))
+    return lines + remote_lines + offload_hint()
 
 def local_model_active():
     """A managed model server (worker or assignment) is up; an experiment alone does not count."""
@@ -5240,13 +5386,13 @@ def offload_hint():
                 "accelerator experiments stay on this machine, under hos experiment"]
     return ["job-offload commands (HOS_JOB_OFFLOAD_COMMANDS): " + (", ".join(runners) or "none configured")]
 
-def doctor(*, remote_memory=None):
+def doctor(*, remote_memory=None, remote_worker_memory=None):
     for name in ("podman","systemctl","git","opencode","opencode2","herdr","claude","codex","flm","xrt-smi","rocminfo"):
         print(f"{name}: {shutil.which(name) or 'not found'}")
     for p in ("/dev/kfd","/dev/dri","/dev/accel","/sys/class/kfd/kfd/topology/nodes"):
         print(f"{p}: {Path(p).exists()}")
     print("host config:", CONFIG / "host.env")
-    print("\n".join(status_lines(remote_memory=remote_memory)))
+    print("\n".join(status_lines(remote_memory=remote_memory, remote_worker_memory=remote_worker_memory)))
     for name in ("admission", "gpu", "npu"):
         print(name + " lease:", lease_status(name))
     for backend in PORTS:
@@ -5268,8 +5414,16 @@ def main():
                                help="sample Linux or macOS host memory once on this trusted, already-connected Herdr peer")
     remote_status.add_argument("--remote-memory", nargs=2, metavar=("PEER", "CORE_ID"),
                                help="include one host memory sample from the pinned Herdr peer in the human overview")
+    remote_status.add_argument("--remote-worker-fingerprint", nargs=2, metavar=("PROJECT", "ACTION_ID"),
+                               help="read the enrolled scope fingerprint for an approved live remote worker")
+    remote_status.add_argument("--remote-worker-memory", nargs=2, metavar=("PROJECT", "ACTION_ID"),
+                               help="include one pinned Linux worker scope sample in the human overview")
     status.add_argument("--remote-route-pin", type=Path, metavar="FILE",
                         help="require the approved source core and peer transport for remote resource sampling")
+    status.add_argument("--remote-spawn-pin", type=Path, metavar="FILE",
+                        help="require the original approved remote spawn pin for a worker memory probe")
+    status.add_argument("--scope-fingerprint", metavar="HEX",
+                        help="require the fingerprint retained from the enrolled worker scope")
     reconcile = subs.add_parser("reconcile-remote-spawn", help="settle an approved pending spawn from exact Herdr inventory")
     reconcile.add_argument("project")
     reconcile.add_argument("action_id")
@@ -5393,6 +5547,28 @@ def main():
     args = p.parse_args()
     try:
         remote_sample_options = {}
+        if args.cmd == "status":
+            worker_selection = args.remote_worker_fingerprint or args.remote_worker_memory
+            if args.remote_spawn_pin is not None and not worker_selection:
+                status.error("--remote-spawn-pin requires remote worker fingerprint or memory mode")
+            if args.scope_fingerprint is not None and not args.remote_worker_memory:
+                status.error("--scope-fingerprint requires --remote-worker-memory")
+            if worker_selection:
+                if args.remote_spawn_pin is None:
+                    status.error("remote worker memory probes require --remote-spawn-pin")
+                if args.remote_route_pin is not None:
+                    status.error("remote worker memory uses the route from --remote-spawn-pin")
+                if args.remote_worker_memory and not re.fullmatch(r"[a-f0-9]{64}", args.scope_fingerprint or ""):
+                    status.error("--remote-worker-memory requires a 64-digit --scope-fingerprint")
+                if not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", value) for value in worker_selection):
+                    status.error("invalid remote worker project or action ID")
+                pin, digest = read_remote_spawn_pin(args.remote_spawn_pin)
+                measurement = remote_worker_memory_snapshot(*worker_selection, pin, digest, args.scope_fingerprint)
+                if args.remote_worker_fingerprint:
+                    print(json.dumps({key: measurement[key] for key in ("peer", "core", "address", "scope_fingerprint")}))
+                    return 0 if measurement["scope_fingerprint"] is not None else 1
+                doctor(remote_worker_memory=measurement)
+                return 0
         if args.cmd == "status" and args.remote_route_pin is not None:
             if not (args.remote_resources or args.remote_memory):
                 status.error("--remote-route-pin requires --remote-resources or --remote-memory")

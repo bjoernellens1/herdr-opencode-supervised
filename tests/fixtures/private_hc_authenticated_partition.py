@@ -192,12 +192,35 @@ def proof(args):
                     wait_for(lambda: scope_call("unloaded", expect=None).returncode == 0,
                              "the exclusive private worker scope did not unload", 10)
 
+            overview_token = None
+            if args.linux_worker_overview:
+                overview_token = uuid.uuid4().hex
+                overview_unit = f"hos-remote-worker-{overview_token}.scope"
+                peer_lib = Path(peer_env["HOME"]) / ".local/lib/herdr-opencode-supervised"
+                remote("mkdir", "-m", "700", "-p", str(peer_lib))
+                for script in ("hos", "hos-activate", "hos-remote-scope"):
+                    path = str(peer_lib / script)
+                    upload(path, (SCRIPTS / script).read_bytes())
+                    remote("chmod", "700", path)
+                peer_launcher = str(peer_lib / "hos-remote-scope")
+                uid = output(remote("id", "-u"))
+                fail_unless(re.fullmatch(r"[1-9][0-9]*", uid), "the worker overview needs an unprivileged peer")
+                (scratch / "source/bin/hos").symlink_to(SCRIPTS / "hos")
+
+                def verify_scope_retired():
+                    def unloaded():
+                        probe = remote("/usr/bin/env", f"XDG_RUNTIME_DIR=/run/user/{uid}", "/usr/bin/systemctl",
+                                       "--user", "show", "--property=LoadState", "--value", overview_unit, expect=None)
+                        return probe.returncode in (0, 1) and output(probe) == "not-found"
+
+                    wait_for(unloaded, "the enrolled remote worker scope did not unload", 10)
+
             if args.linux_ssh:
                 scratch_state["core_may_be_live"] = True
             started = peer("server", "start")
             cleanup.callback(stop, peer, peer_env["HC_SOCKET"], remote_pids, remote,
                              linux_scratch=scratch_state if args.linux_ssh else None,
-                             verify_scope=verify_scope_retired if scope is not None else None)
+                             verify_scope=verify_scope_retired if scope is not None or overview_token else None)
             if args.linux_ssh:
                 remote_pids.append(started["pid"])
             source_started = source("server", "start")
@@ -225,7 +248,8 @@ def proof(args):
             fail_unless(local_core != remote_core, "the two private cores collided")
             via = scratch / "peer-via.py"
             install_partition_peer(via, peer_env, ssh=transport)
-            target = source("machine", "add", "--temp", "--name", "peer", "--via", shlex.join([sys.executable, str(via)]),
+            via_command = shlex.join([sys.executable, str(via)])
+            target = source("machine", "add", "--temp", "--name", "peer", "--via", via_command,
                             "--session", peer_env["HC_SESSION"])
             fail_unless(target["id"] == remote_core, "private transport reached another core")
             terminal = scratch / "terminal-probe.py"
@@ -253,12 +277,6 @@ def proof(args):
                     "lineage": head, "revision": head, "task": TASK_PATH, "evidence": evidence_path, "partition": partition}
             if scope is not None:
                 spec["worker_scope"] = scope
-            spawn_digest = sha(canonical(spec))
-            approval = (ACTION, *PIN, "--kind", "spawn", "--target", f"worktree:{remote_core}:{digest}", "--payload-sha256", spawn_digest)
-            controller("init", "--holder", OWNER)
-            authority = controller("owner")
-            controller("action-approve", *approval)
-            fail_unless(controller("action-reserve", *approval)["granted"], "private spawn had no exact grant")
             worker_command = ["/usr/bin/python3", "-u", f"{root}/pinned-worker.py", canonical(spec).decode()]
             worker = worker_command
             if scope is not None:
@@ -270,6 +288,20 @@ def proof(args):
                     "/usr/bin/env", "-u", "DBUS_SESSION_BUS_ADDRESS", f"XDG_RUNTIME_DIR={peer_env['XDG_RUNTIME_DIR']}",
                     *worker_command,
                 ]
+            spawn_data = spec
+            if overview_token:
+                worker = [peer_launcher, "launch", "--token", overview_token, "--", *worker_command]
+                spawn_data = {"source_core": local_core, "peer": "peer", "core": remote_core,
+                              "route": [via_command, True, peer_env["HC_SESSION"]], "parent": parent,
+                              "cwd": checkout, "name": "private-pinned-worker", "argv": worker}
+                spawn_pin = scratch / "approved-spawn.json"
+                spawn_pin.write_bytes(canonical(spawn_data))
+            spawn_digest = sha(canonical(spawn_data))
+            approval = (ACTION, *PIN, "--kind", "spawn", "--target", f"worktree:{remote_core}:{digest}", "--payload-sha256", spawn_digest)
+            controller("init", "--holder", OWNER)
+            authority = controller("owner")
+            controller("action-approve", *approval)
+            fail_unless(controller("action-reserve", *approval)["granted"], "private spawn had no exact grant")
             args_labels = [value for key, label in labels.items() for value in ("--label", f"{key}={label}")]
             grant = scratch / "approved-delegation.json"
             grant.write_bytes(canonical(["run", "--bg", "--on", "peer", "--name", "private-pinned-worker", "--no-notify",
@@ -286,7 +318,19 @@ def proof(args):
                         and original["cwd"] == checkout and source("get", exact)["parent"] == parent,
                         "private worker did not match its approved launch and reverse parent")
             wait_for(lambda: "PINNED-READY " + head in screen(qualified), "private worker rejected checkout or reverse grant")
-            applied = controller("action-resolve", ACTION, *PIN, "--outcome", "applied", "--reference", reference)
+            if overview_token:
+                applied = json.loads(command([SCRIPTS / "hos", "reconcile-remote-spawn", PROJECT, ACTION,
+                                              *PIN, "--pin-file", spawn_pin], ledger).stdout)
+                selection = [PROJECT, ACTION, "--remote-spawn-pin", spawn_pin]
+                enrollment = json.loads(command([SCRIPTS / "hos", "status", "--remote-worker-fingerprint",
+                                                 *selection], ledger).stdout)
+                fingerprint = enrollment["scope_fingerprint"]
+                fail_unless(enrollment == {"peer": "peer", "core": remote_core, "address": qualified,
+                                           "scope_fingerprint": fingerprint} and re.fullmatch(r"[a-f0-9]{64}", fingerprint),
+                            "the normal HOS enrollment command did not attest the approved remote worker")
+                overview_args = ["--remote-worker-memory", *selection, "--scope-fingerprint", fingerprint]
+            else:
+                applied = controller("action-resolve", ACTION, *PIN, "--outcome", "applied", "--reference", reference)
             denied = {"granted": False, "action": applied}
             scope_evidence = {}
             if scope is not None:
@@ -319,6 +363,10 @@ def proof(args):
                 fail_unless(not exists(evidence_path) and all(peer("get", address)[key] == original[key] for key in IDENTITY)
                             and controller("action-reserve", *approval) == denied and controller("owner") == authority,
                             "private worker, consumable grant, or authority did not survive the partition")
+                if overview_token:
+                    disconnected = output(command([SCRIPTS / "hos", "status", *overview_args], ledger))
+                    fail_unless(f"remote: {qualified}, worker scope memory unavailable" in disconnected,
+                                "a disconnected worker displayed memory")
                 remote("/usr/bin/touch", partition["finish"])
                 failed = wait_for(callbacks, "offline worker did not attempt its native callback")
                 fail_unless(len(failed) == 1 and failed[0]["rc"] != 0 and failed[0]["error"] == "unavailable"
@@ -381,6 +429,20 @@ def proof(args):
                 scope_evidence = {"private_worker_cgroup_memory_current_bytes": sample["memory_current_bytes"],
                                   "worker_scope_binding_unchanged": True, "worker_scope_mismatch_refused": True,
                                   "worker_scope_unloaded": True}
+            if overview_token:
+                wrong = "0" * 64 if fingerprint != "0" * 64 else "1" * 64
+                refused = output(command([SCRIPTS / "hos", "status", *overview_args[:-1], wrong], ledger))
+                fail_unless("worker scope memory unavailable" in refused, "a changed fingerprint displayed worker memory")
+                status = output(command([SCRIPTS / "hos", "status", *overview_args], ledger))
+                dashboard = output(command([SCRIPTS / "hos-dash", *overview_args], ledger))
+                for view in (status, dashboard):
+                    rows = [line for line in view.splitlines() if line.startswith(f"remote: {qualified} ")]
+                    fail_unless(len(rows) == 1 and re.search(r"worker scope memory [0-9]+\.[0-9] MiB", rows[0])
+                                and str(spawn_pin) not in view and worker_command[-1] not in view,
+                                "the normal overview did not display a bounded memory sample for the approved worker")
+                scope_evidence = {"worker_memory_status_and_dashboard": True, "remote_spawn_reconciled_by_hos": True,
+                                  "worker_memory_unavailable_after_cut_and_wrong_fingerprint": True,
+                                  "worker_scope_unloaded": True}
             stop_evidence = {}
             if args.source_restart_after_stop:
                 def native_on(native_env, *argv):
@@ -422,6 +484,8 @@ def main():
     transport.add_argument("--linux-ssh", action="store_true", help="stage the local Herdr executable on a distinct pinned Linux x86_64 peer")
     parser.add_argument("--source-restart-after-stop", action="store_true",
                         help="reconcile one delivered Stop after replacing the private source core")
+    parser.add_argument("--linux-worker-overview", action="store_true",
+                        help="exercise the installed-layout HOS scoped launcher and overview on two Linux hosts")
     parser.add_argument("--linux-worker-scope-memory", action="store_true",
                         help="attest and sample the exclusive worker cgroup using destination-local SSH control")
     parser.add_argument("--ssh-host")
@@ -435,6 +499,8 @@ def main():
         parser.error("--source-restart-after-stop requires --local or --linux-ssh")
     if args.linux_worker_scope_memory and (not args.linux_ssh or args.source_restart_after_stop):
         parser.error("--linux-worker-scope-memory requires --linux-ssh without the source restart arm")
+    if args.linux_worker_overview and (not args.linux_ssh or args.linux_worker_scope_memory or args.source_restart_after_stop):
+        parser.error("--linux-worker-overview requires --linux-ssh and runs as its own arm")
     args.hc = args.hc.resolve(strict=True)
     if args.local and not args.outside_netns:
         wrapper = shutil.which("bwrap")

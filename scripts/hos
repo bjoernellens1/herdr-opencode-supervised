@@ -5354,9 +5354,9 @@ def main():
                 raise ValueError("Worker timeout must be between 1 and 1800 seconds.")
             select_new_worker_harness(args)
         if args.cmd == "status" and args.remote_resources:
-            report = remote_resource_snapshot(*args.remote_resources, **remote_sample_options)
-            print(json.dumps(report, indent=2))
-            return 0 if report["resource_state"] == "observed" else 1
+            snapshot = remote_resource_snapshot(*args.remote_resources, **remote_sample_options)
+            print(json.dumps(snapshot, indent=2))
+            return 0 if snapshot["resource_state"] == "observed" else 1
         if args.cmd == "status" and args.remote_json:
             print(json.dumps(remote_overview(), indent=2))
         elif args.cmd == "status" and args.remote_memory:

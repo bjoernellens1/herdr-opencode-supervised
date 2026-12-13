@@ -61,10 +61,10 @@ class LocalHandoverAccess(unittest.TestCase):
             native = {"name": "fixture-terminal", "keep": False, "cwd": str(root), "argv": ["hos", "agent", str(root)]}
             with patch.object(mcp, "local_native_activation", return_value=(activation, native)), \
                     patch.object(mcp, "git_value", return_value=str(root)):
-                self.assertEqual(mcp.native_handover_root(PROJECT, HOLDER), root)
+                self.assertEqual(mcp.native_handover_root(PROJECT, HOLDER, 2), root)
                 native["argv"][-1] = "/unrelated/checkout"
                 with self.assertRaisesRegex(RuntimeError, "FENCED:.*activated Git checkout"):
-                    mcp.native_handover_root(PROJECT, HOLDER)
+                    mcp.native_handover_root(PROJECT, HOLDER, 2)
 
     def test_verified_lookup_is_pinned_and_rechecks_after_read(self):
         mcp = load("hos-mcp")

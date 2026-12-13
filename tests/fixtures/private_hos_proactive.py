@@ -85,6 +85,12 @@ def stage_s3(run, checkout, inputs, controller, terminal):
 def probe(args, policy):
     with tempfile.TemporaryDirectory(prefix="hos-private-f8-") as temp, contextlib.ExitStack() as cleanup:
         root = Path(temp)
+        running = None
+        project, local = PROJECT, LOCAL
+        if args.running_worker:
+            import private_hos_running_worker_handback as running
+
+            project, local = running.PROJECT, running.LOCAL
         gateway = cleanup.enter_context(ThreadingHTTPServer(("127.0.0.1", 18090), StaticGateway))
         gateway.posts = []
         worker = threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": .02})
@@ -112,10 +118,11 @@ def probe(args, policy):
             return result.stdout
 
         def native(*argv):
-            return json.loads(run(args.hc, *argv, "--json"))
+            flags = () if "--json" in argv else ("--json",)
+            return json.loads(run(args.hc, *argv, *flags))
 
         def controller(command, *argv, expect=0, data=None):
-            raw = run(sys.executable, str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, command, *argv,
+            raw = run(sys.executable, str(SCRIPTS / "hos-supervisor"), "--project", project, command, *argv,
                       expect=expect, data=data)
             return json.loads(raw) if raw else None
 
@@ -129,12 +136,17 @@ def probe(args, policy):
             "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "F8 fixture")
         revision = run("git", "rev-parse", "HEAD").strip()
         run("git", "worktree", "add", "--detach", str(checkout))
+        if running is not None:
+            worker_checkout = root / "worker"
+            run("git", "worktree", "add", "--detach", str(worker_checkout))
+            env["HOS_MCP_DELEGATION_WORKTREE"] = str(worker_checkout)
+            running.setup(root, checkout, env, gateway, controller, abrupt_lifecycle=True, proactive=True)
         native("server", "start")
         fail_unless(Path(env["HC_SOCKET"]).is_socket(), "private native core did not bind")
         cleanup.callback(native, "server", "stop")
         core = native("server", "status")["core"]["id"]
-        bootstrap = ["--project", PROJECT, "bootstrap", "--request-id", "approved-local-start", "--generation", "0",
-                     "--local-holder", LOCAL, "--worktree", str(checkout), "--revision", revision, "--backend", "gpu",
+        bootstrap = ["--project", project, "bootstrap", "--request-id", "approved-local-start", "--generation", "0",
+                     "--local-holder", local, "--worktree", str(checkout), "--revision", revision, "--backend", "gpu",
                      "--profile", "q8", "--approve", "--wait", "12"]
         with patch.dict(os.environ, env, clear=True):
             launcher = load_launcher()
@@ -156,9 +168,11 @@ def probe(args, policy):
                     and row["labels"].get("hos-activation") == attempt["id"] and row["cwd"] == str(checkout)
                     and marker_ready(row) and row["status"]["state"] == "idle"
                     and launcher.owns_agent_slot(hos, "gpu", row["pid"]), "native candidate or approval retry failed attestation")
-        controller("check", "--holder", LOCAL, "--generation", "1")
-        controller("check", "--holder", LOCAL, "--generation", "0", expect=3)
-        if inputs is None:
+        controller("check", "--holder", local, "--generation", "1")
+        controller("check", "--holder", local, "--generation", "0", expect=3)
+        if running is not None:
+            outcome = running.verify_running(root, worker_checkout, env, native, controller, attempt, abrupt_lifecycle=True)
+        elif inputs is None:
             outcome = transfer(policy, checkout, revision, terminal, attempt, env, controller)
         else:
             checkpoint, pending, verify_after_transfer = stage_s3(run, checkout, inputs, controller, terminal)
@@ -171,12 +185,16 @@ def probe(args, policy):
                 outcome["s3"] = dict(verify_after_transfer(), experiment_pending_through_claim=True)
         final = native("get", terminal)
         journal = [entry["event"] for entry in controller("journal")]
+        expected_state = "live" if running is None else "finished"
         fail_unless(controller("signals") == [] and journal.count("bootstrap_reserved") == 1
                     and journal.count("bootstrap_active") == 1 and not gateway.posts
-                    and final["state"] == "live" and all(final[key] == row[key] for key in ("pid", "argv", "labels"))
+                    and final["state"] == expected_state and all(final[key] == row[key] for key in ("pid", "argv", "labels"))
                     and native("server", "status")["core"]["id"] == core, "private native bootstrap evidence changed")
-        transfers = 1 if policy == "local-first" else 0
-        fail_unless(all(journal.count(f"proactive_handback_{event}") == transfers for event in ("staged", "claimed")),
+        transfers = int(policy == "local-first")
+        aborts = int(running is not None)
+        fail_unless(journal.count("proactive_handback_staged") == transfers + aborts
+                    and journal.count("proactive_handback_aborted") == aborts
+                    and journal.count("proactive_handback_claimed") == transfers,
                     "the native bootstrap did not produce the expected proactive transition history")
         return {"policy": policy, "hc": run(args.hc, "-V").strip(), "opencode": run(args.opencode, "--version").strip(),
                 "native_bootstrap_generation": 1, "native_scope_verified": True,
@@ -269,7 +287,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True)
     parser.add_argument("--opencode", required=True)
-    parser.add_argument("--s3-case", type=Path, help="use the prepared S3 benchmark inputs in a local-first handback")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--s3-case", type=Path, help="use the prepared S3 benchmark inputs in a local-first handback")
+    scenario.add_argument("--running-worker", action="store_true", help="exercise native abort and rebind with a live scoped worker")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not all(Path(exe).is_absolute() for exe in (args.hc, args.opencode)):
@@ -283,6 +303,8 @@ def main():
         if args.s3_case is not None:
             case_bind = ["--ro-bind", str(args.s3_case.resolve(strict=True)), "/tmp/frozen-s3"]
             case_args = ["--s3-case", "/tmp/frozen-s3"]
+        elif args.running_worker:
+            case_args = ["--running-worker"]
         return subprocess.run([bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                                "--tmpfs", "/run/user", *case_bind, "--", sys.executable, str(Path(__file__).resolve()),
@@ -291,7 +313,7 @@ def main():
     if (args.outside_netns == os.readlink("/proc/self/ns/net") or {name for _, name in socket.if_nameindex()} != {"lo"}
             or any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel"))):
         raise ValueError("private F8 fixture needs private loopback and no accelerator nodes")
-    modes = ("local-first",) if args.s3_case else ("local-first", "local-only")
+    modes = ("local-first",) if args.s3_case or args.running_worker else ("local-first", "local-only")
     result = {mode: probe(args, mode) for mode in modes}
     print(json.dumps({"verified": True, "trials": result}, indent=2))
     return 0

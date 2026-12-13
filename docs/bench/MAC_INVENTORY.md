@@ -343,11 +343,23 @@ Qwen3.5-0.8B fixture built in 85.83 seconds with networking denied and
 the pinned Swift dependencies resolved from the private cache. Eleven of
 the 16 selected model and tokenizer files passed digest verification
 before macOS moved to warning pressure. Ten further pressure checks
-stayed at level 2. Transfer completion, generation and ANE placement
-remain pending.
+stayed at level 2. The remaining files verified after pressure returned
+to normal.
+
+The guarded Qwen3.5-0.8B MLKV smoke returned the expected `LIME` answer
+twice from the same 40-token prompt and four returned token IDs. Native
+wall times, including compilation and loading, were 6.957 and 6.674
+seconds. Prefill took 612 and 658 ms. Average decode was 11.07 and 11.48
+ms per token. Both children exited successfully and were reaped.
+The sampled repeat tied `ANE_ProgramSendRequest` to the exact runner
+PID during generation. This verifies ANE participation for the short
+smoke. Sustained serving, broader task acceptance, compiled context
+occupancy and coexistence remain open.
 
 The checksum-verified oMLX 0.8.6rc1 read-only preview then reported 47%
 system-wide memory free, warning pressure, and a one-byte safe-tier
 ceiling under the dynamic limit. The Qwen3.8 model estimate was
-11,391,895,840 bytes. The preview detached its private disk image.
-The GPU smoke remains pending.
+11,391,895,840 bytes. Two subsequent previews at normal pressure after
+the ANE smokes reported 80% free and safe-tier ceilings of
+10,303,963,976 and 10,397,844,296 bytes. Each preview detached its
+private disk image. The GPU smoke remains pending.

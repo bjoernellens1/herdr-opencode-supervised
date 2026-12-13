@@ -123,7 +123,8 @@ class ActionLedger(SupBase):
         core = "a" * 32
         terminal = f"{core}:t1"
         foreign = "b" * 32 + ":t1"
-        for kind, suffix, invalid in (("send", ":turn:5", (terminal, f"{terminal}:turn:{2**64}")),
+        invalid_send = (terminal, f"{core}:t:turn:5", f"{terminal}:turn", f"{terminal}:turn:unknown", f"{terminal}:turn:{2**64}")
+        for kind, suffix, invalid in (("send", ":turn:5", invalid_send),
                                       ("cancel", "", (f"{terminal}:turn:5",))):
             with self.subTest(kind=kind):
                 scope = {"kind": kind, "target": f"terminal:{terminal}"}

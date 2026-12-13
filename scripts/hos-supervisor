@@ -2950,9 +2950,13 @@ def require_native_terminal_receipt(kind, target, reference):
         if reference != terminal:
             raise Usage("an applied native cancellation requires a receipt for the approved terminal")
         return
+    # An operator may reconcile Send with a witness ID. Only structured
+    # references can establish a native submission turn.
+    if reference and ":" not in reference:
+        return
     delivered, _, turn = (reference or "").rpartition(":turn:")
     if delivered != terminal or not re.fullmatch(r"[0-9]{1,20}", turn) or int(turn) >= 2**64:
-        raise Usage("an applied native send requires a turn receipt for the approved terminal")
+        raise Usage("an applied native send requires an operator witness ID or a turn receipt for the approved terminal")
 
 
 def cmd_action_resolve(args):

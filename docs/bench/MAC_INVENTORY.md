@@ -545,3 +545,22 @@ checkpoint. Control the prompt, context, reasoning and generation
 limits. Record prefill, decode time, draft acceptance and tool
 success. The existing direct llama.cpp fixture remains an optional
 comparison. [Native oMLX MTP and DFlash2](https://github.com/jundot/omlx/releases/tag/v0.8.6rc1)
+
+#### Matched native oMLX speculation benchmark
+
+[The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the
+maintainer's native Qwen4 oQ2.5h checkpoint. The release image matched its
+published SHA-256 on the staging host. The checkpoint's index declares
+76 MTP tensors. Its tokenizer and processor Python files have the
+same Git blob IDs as the upstream Qwen checkpoint. The publisher
+lists about 14.0 GiB of weights in RAM with SSD n-gram offload enabled,
+plus runtime buffers and the KV cache. The pinned checkpoint takes
+about 26.0 GiB on disk. Mac admission and speed remain open.
+[Release notes](https://github.com/jundot/omlx/releases/tag/v0.8.6rc2) · [Pinned MLX checkpoint](https://huggingface.co/Jundot/Qwen4-35B-A3B-oQ2.5h-mtp/tree/eef9f15679a025e29e548d878247ffee077db964)
+
+Use the native MLX engine and one 4K slot for both trials. Enable
+`qwen4_ple_ssd_offload` and leave MoE expert offload disabled in both
+arms. Enable `mtp_enabled` for Lightning MTP or `dflash_enabled` with
+the pinned RadixArk draft for DFlash2. Verify active speculation on
+each timed request and preserve the same prompts, sampling,
+reasoning, and cache policy. Run the existing GGUF smoke first.

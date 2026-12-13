@@ -1,0 +1,138 @@
+{
+  "runtime": {
+    "repository": "https://github.com/jundot/omlx",
+    "version": "0.8.6rc2",
+    "revision": "640b13b8636de7cfcf0ec0ec9ab467dc4537f99f",
+    "asset": {
+      "path": "oMLX-0.8.6rc2-macos26-27.dmg",
+      "size_bytes": 403997700,
+      "sha256": "97231668564766e58f6114a78208d1d03e46189361bf8ed0618fc03a6125c432"
+    }
+  },
+  "model": {
+    "repository": "Jundot/Qwen4-35B-A3B-oQ2.5h-mtp",
+    "revision": "eef9f15679a025e29e548d878247ffee077db964",
+    "license": "Apache-2.0",
+    "count": 18,
+    "bytes": 27888479827,
+    "files": [
+      {
+        "path": "config.json",
+        "size_bytes": 179194,
+        "git_blob_sha1": "c6fd7f2686c7b896f494d1615ddb8cf2aac5f939"
+      },
+      {
+        "path": "encoding_qwen4.py",
+        "size_bytes": 32745,
+        "git_blob_sha1": "ab094b2bfaa3c499007664ae8722eeaac3740ed6"
+      },
+      {
+        "path": "generation_config.json",
+        "size_bytes": 201,
+        "git_blob_sha1": "8fd7f7dbbded6006f8dd45e83fca0bafe48f4a04"
+      },
+      {
+        "path": "model-00001-of-00007.safetensors",
+        "size_bytes": 5000135784,
+        "git_blob_sha1": "61468498cf068b90c2e24c1a3f978b3559b3a87b",
+        "lfs_sha256": "d749c002f404a445dbd02fcdd0de66b3511291c625665106d76769b2c1ed881a"
+      },
+      {
+        "path": "model-00002-of-00007.safetensors",
+        "size_bytes": 5000135846,
+        "git_blob_sha1": "5498397b407c9fc656a5e9712082de4e915fbf53",
+        "lfs_sha256": "9c2b2d23c48f885b2bb222a4fffdb5ccd239e52582b7fd2ec815a3d6c2d545ec"
+      },
+      {
+        "path": "model-00003-of-00007.safetensors",
+        "size_bytes": 5039026669,
+        "git_blob_sha1": "b4b565bb973c4a75cee9e101562454968ad977ce",
+        "lfs_sha256": "a0828c23762b40edae7485fc665a333f8f42ae5c0e2259908cce18c5fa5d61ac"
+      },
+      {
+        "path": "model-00004-of-00007.safetensors",
+        "size_bytes": 301990647,
+        "git_blob_sha1": "e3005f6cc92a73b45a26f6eca7b9b3448c14db89",
+        "lfs_sha256": "757fbee888c03a46d72da1d37858aeb56e02b06908ba44a7ea1ca5219c99f5f5"
+      },
+      {
+        "path": "model-00005-of-00007.safetensors",
+        "size_bytes": 5212294405,
+        "git_blob_sha1": "38751d9e725cd140b1ad7e743dc853ea9c274d7a",
+        "lfs_sha256": "aaf3467b979b7929da80a4ca8b327f9309af70594dc23f70948af368c13359b4"
+      },
+      {
+        "path": "model-00006-of-00007.safetensors",
+        "size_bytes": 5100982142,
+        "git_blob_sha1": "02d950b8e06fce85bbb156c172f203552b80b64c",
+        "lfs_sha256": "f24e1e990b60fc5bd79a515a2a35d69aedda2eb2efe4da48c8ff4dc4003c4f95"
+      },
+      {
+        "path": "model-00007-of-00007.safetensors",
+        "size_bytes": 2228458525,
+        "git_blob_sha1": "66c3f07617e8a023f6a490fa2f66223f1184cf05",
+        "lfs_sha256": "29544db0319fbf687f9cb316a762109d7b2c6bfa819d49daf0bd6c2e1d4d2ea5"
+      },
+      {
+        "path": "model.safetensors.index.json",
+        "size_bytes": 361696,
+        "git_blob_sha1": "d1e460e4c2ebac092283a6bc3c055e46eacdf612"
+      },
+      {
+        "path": "preprocessor_config.json",
+        "size_bytes": 476,
+        "git_blob_sha1": "5193406987c561d139035b002868f738fa857545"
+      },
+      {
+        "path": "processing_qwen4.py",
+        "size_bytes": 31336,
+        "git_blob_sha1": "19d817396734e30033ec18022359490cedc1b7bb"
+      },
+      {
+        "path": "processor_config.json",
+        "size_bytes": 132,
+        "git_blob_sha1": "dc4d03544015ebe91c93fe9c47d093045e9e6fa5"
+      },
+      {
+        "path": "tiktoken.model",
+        "size_bytes": 4827458,
+        "git_blob_sha1": "6a395406223c9ce71ea8c1866f5af005cc1da53c",
+        "lfs_sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+      },
+      {
+        "path": "tokenization_qwen4.py",
+        "size_bytes": 14766,
+        "git_blob_sha1": "b2dbd06411f0e0de33f78b4f2e3bd649dc60f638"
+      },
+      {
+        "path": "tokenizer_config.json",
+        "size_bytes": 7334,
+        "git_blob_sha1": "2b41c8b4e2d42db09607c728785cb5e2bb47b60a"
+      },
+      {
+        "path": "video_preprocessor_config.json",
+        "size_bytes": 471,
+        "git_blob_sha1": "99c30fc9460d75518770fbbb0f3804d77f671896"
+      }
+    ]
+  },
+  "draft": {
+    "repository": "RadixArk/Qwen4-35B-A3B-Dflash2",
+    "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+    "license": "Apache-2.0",
+    "count": 2,
+    "bytes": 790328424,
+    "files": [
+      {
+        "path": "config.json",
+        "size_bytes": 2072,
+        "git_blob_sha1": "b2daeb1fd1a7ba4cd3949be7a999338747fe97ee"
+      },
+      {
+        "path": "model.safetensors",
+        "size_bytes": 790326352,
+        "lfs_sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"
+      }
+    ]
+  }
+}

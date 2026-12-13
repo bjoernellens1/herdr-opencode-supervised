@@ -598,6 +598,26 @@ swap growth was 0.07 MiB. The private listener closed and memory pressure
 returned to normal. The edit smoke passed and the strict review did not.
 Sustained coding and a matched harness comparison remain open.
 
+The [reproducible fixture](mac-pi-omlx-smoke.py) passed both trials on the same
+8K Mac configuration. It ran the review at temperature zero with the original
+prompt and exact scoring rule. The review returned `re.I ValueError` in 57
+output tokens and 15.65 seconds including cold load. The warm edit completed
+in 1.91 seconds with 142 output tokens. The fixture accepted only the exact
+approved change before running the independent assertions. The private
+listener closed, pressure returned to normal, and sampled swap stayed flat.
+
+Use the reviewed Pi npm prefix and unpacked Node arm64 runtime in the same
+directory. The preflight checks the runtime, frozen source, and both sandbox
+profiles without contacting a model. The live command checks the supplied
+PID and exact loopback listener before running either trial.
+
+```bash
+python3 -B docs/bench/mac-pi-omlx-smoke.py --runtime "$runtime" --check-only
+python3 -B docs/bench/mac-pi-omlx-smoke.py --runtime "$runtime" \
+  --approved-local-listener --port "$port" --listener-pid "$listener_pid" \
+  --out /absolute/path/to/new-trial-evidence
+```
+
 #### Matched native oMLX speculation benchmark
 
 [The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the

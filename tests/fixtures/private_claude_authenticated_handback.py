@@ -74,7 +74,7 @@ def command(label, argv, *, env=None, cwd=None, data=None, timeout=15, native_js
     return envelope
 
 
-def verify_resume_tools(raw, *, plan_digest, report, body):
+def verify_resume_tools(raw, *, handover, report, body):
     calls, results = [], {}
     for line in raw.splitlines():
         item = json.loads(line)
@@ -90,14 +90,68 @@ def verify_resume_tools(raw, *, plan_digest, report, body):
                 key = block["tool_use_id"]
                 require(key not in results and block.get("is_error") is not True,
                         "native tool returned a duplicate or error result")
-                results[key] = json.dumps(block.get("content"))
+                results[key] = block.get("content")
     require([call["name"] for call in calls] == TOOLS, "native resume did not call the three scoped tools in order")
     ids = [call["id"] for call in calls]
     require(len(set(ids)) == 3 and set(ids) == results.keys(), "native tool receipts did not match the call IDs")
     require(calls[0]["input"] == {"verify": True} and calls[1]["input"] == {"unacked": True}
             and calls[2]["input"] == {"id": report}, "native tool inputs did not match the approved scope")
-    require(plan_digest in results[ids[0]] and report in results[ids[1]] and body in results[ids[1]],
+    content = results[ids[0]]
+    texts = [content] if isinstance(content, str) else [
+        block["text"] for block in content if block.get("type") == "text"
+    ]
+    receipt, = [text for text in texts if text.lstrip().startswith("{")]
+    receipt = re.sub(r"\s*<system-reminder>\s*<total_tokens>\d+ tokens left</total_tokens>"
+                     r"\s*</system-reminder>\s*$", "", receipt)
+    inbox = json.dumps(results[ids[1]])
+    require(json.loads(receipt) == handover and report in inbox and body in inbox,
             "native handover or inbox result did not carry the approved evidence")
+
+
+def attach_seed_capture(supervisor, env, initial, enrolled, session, evidence, marker):
+    flags = ("--holder", CLOUD, "--generation", "1", "--source", "claude",
+             "--artifact-root", str(evidence))
+    publication = evidence / f"cloud-capture-{enrolled['id']}.json"
+    info = publication.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= 16 * 1024,
+            "native close did not publish an owner-only metadata receipt")
+    published = publication.read_text()
+    receipt = json.loads(published)
+    assignment = {"name": ASSIGNMENT, "task": TASK, "source": "claude", "session": session}
+    require((receipt["enrollment"], receipt["generation"], receipt["checkpoint_sequence"], receipt["assignment"])
+            == (enrolled["id"], 1, initial["handover"]["sequence"], assignment)
+            and receipt["assistant_events"] > 0,
+            "native publication does not match the approved seed enrollment")
+    replay = command(
+        "exact native capture replay",
+        (sys.executable, "-I", "-B", str(SCRIPTS / "hos-handover-capture"), "--project", PROJECT,
+         "--enrollment", enrolled["id"], *flags), env=env, cwd=CHECKOUT,
+    )
+    require(json.loads(replay) == receipt and supervisor("handover-read") == initial,
+            "capture replay changed the published receipt or approved checkpoint")
+    ref = receipt["evidence"]
+    artifact = (evidence / ref["path"]).read_bytes()
+    require(json.loads(artifact.splitlines()[0])["branch"] == "refs/heads/approved"
+            and marker.encode() not in artifact, "native projection lacks branch-qualified metadata-only evidence")
+    flags += ("--expect-sequence", str(receipt["checkpoint_sequence"]))
+    expected = {**initial["handover"]["checkpoint"], "assignments": [assignment], "evidence": [ref]}
+    proposal = supervisor("cloud-capture-propose", *flags, data=published)
+    require(proposal == expected and supervisor("handover-read") == initial,
+            "native capture proposal changed the approved checkpoint")
+    attached = supervisor("cloud-capture-attach", *flags, "--approve", data=published)
+    require(attached == {"holder": CLOUD, "generation": 1, "sequence": receipt["checkpoint_sequence"] + 1,
+                         "enrollment": enrolled["id"], "evidence_id": ref["id"]},
+            "approved native capture did not attach once to the seed checkpoint")
+    verified = supervisor("handover-context", "--artifact-root", str(evidence))
+    require(verified["handover"]["checkpoint"] == expected
+            and verified["handover"]["sequence"] == attached["sequence"]
+            and verified["verification"] == {
+                "plan": {"status": "verified"},
+                "evidence": {ref["id"]: {"status": "verified", "session": session,
+                                        "assistant_events": receipt["assistant_events"]}},
+            }, "native capture could not be verified after explicit attachment")
+    return verified
 
 
 def probe(check_only):
@@ -110,9 +164,11 @@ def probe(check_only):
     if check_only:
         return {"claude": version, "private_envelope_checked": True, "provider_turns": 0}
     CHECKOUT.mkdir(mode=0o700)
+    evidence = Path("/scratch/initial/evidence")
+    evidence.mkdir(parents=True, mode=0o700)
     env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
            "HOS_SUPERVISOR_STATE_DIR": "/scratch/supervisor", "HOS_SUPERVISOR_AUTO_FAILOVER": "1",
-           "HOS_SUPERVISOR_PROJECT": PROJECT, "HOS_HANDOVER_ARTIFACT_ROOT": str(CHECKOUT)}
+           "HOS_SUPERVISOR_PROJECT": PROJECT, "HOS_HANDOVER_ARTIFACT_ROOT": str(evidence)}
 
     def supervisor(*args, data=None):
         output = command(f"controller {args[0]}",
@@ -125,8 +181,10 @@ def probe(check_only):
                        ("git", "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid", *args),
                        env=env, cwd=CHECKOUT)
 
-    plan = b"# Private authenticated handback\n\n- [~] Review the pending report {#native-resume}\n"
+    plan = (f"# Private authenticated handback\n\n- [~] Review the pending report {{#{TASK}}}\n"
+            f"  by: {ASSIGNMENT}\n").encode()
     (CHECKOUT / "PLAN.md").write_bytes(plan)
+    (evidence / "PLAN.md").write_bytes(plan)
     git("init", "--quiet", "--initial-branch=approved")
     git("add", "PLAN.md")
     git("commit", "--quiet", "-m", "Approved private resume checkout")
@@ -152,15 +210,12 @@ def probe(check_only):
                           "--expect-sequence", str(initial["sequence"]), "--task", TASK, "--assignment", ASSIGNMENT,
                           "--repo", str(CHECKOUT), "--worktree", str(CHECKOUT), "--provider-root", str(provider_root),
                           "--approve")
-    initial_dir = Path("/scratch/initial")
-    initial_dir.mkdir(mode=0o700)
-    evidence = initial_dir / "evidence"
-    evidence.mkdir(mode=0o700)
-    manifest = initial_dir / "launch.json"
+    original = supervisor("handover-read")
+    manifest = evidence.parent / "launch.json"
     with os.fdopen(os.open(manifest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
         json.dump({"project": PROJECT, "holder": CLOUD, "provider": "claude", "generation": 1,
                    "state_dir": env["HOS_SUPERVISOR_STATE_DIR"], "worktree": str(CHECKOUT),
-                   "evidence_root": str(evidence), "enrollment": enrolled["id"]}, stream)
+                   "evidence_root": str(evidence), "enrollment": enrolled["id"], "capture_on_close": True}, stream)
     settings = command("native enrollment hook settings",
                        (sys.executable, "-I", "-B", str(SCRIPTS / "hos-cloud-session-hook"),
                         "--manifest", str(manifest), "--claude-settings"), env=env, cwd=CHECKOUT)
@@ -175,6 +230,8 @@ def probe(check_only):
     transcript = provider_root / (session + ".jsonl")
     inode, before = transcript.stat().st_ino, transcript.read_bytes()
     require(before.endswith(b"\n") and marker.encode() in before, "private seed transcript was not persisted")
+    attached = attach_seed_capture(supervisor, env, original, enrolled, session, evidence, marker)
+    checkpoint = attached["handover"]["checkpoint"]
 
     # This remains a private controller transition. Claude sees no simulated provider errors.
     exhausted = supervisor("signal", "--source", "claude", "--kind", "quota_exhausted",
@@ -185,9 +242,8 @@ def probe(check_only):
     receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
     supervisor("activation-finalize", "--receipt",
                json.dumps(dict(receipt, outcome="ready", terminal="fixture-local-terminal")))
-    checkpoint["assignments"][0]["session"] = session
     saved = supervisor("handover-save", "--holder", LOCAL, "--generation", "2", "--checkout", str(CHECKOUT),
-                       "--expect-sequence", str(initial["sequence"]), data=json.dumps(checkpoint))
+                       "--expect-sequence", str(attached["handover"]["sequence"]), data=json.dumps(checkpoint))
     supervisor("report", "--worker", "local-reviewer", "--id", report, "--text", body)
     recovery = supervisor("signal", "--source", "claude", "--kind", "quota_recovered",
                           "--dedupe", "synthetic-authenticated-handback-recovery",
@@ -202,13 +258,16 @@ def probe(check_only):
                           str(saved["sequence"]), "--approve")
     require(approved["session"] == session and approved["enrollment"] == enrolled["id"],
             "controller did not approve the original startup enrollment")
+    handover = supervisor("handover-context", "--artifact-root", str(evidence))
+    require(handover["handover"]["checkpoint"] == checkpoint and handover["verification"] == attached["verification"],
+            "handover changed the explicitly attached seed evidence")
     prompt = ("Call hos_handover with verify=true. Then call hos_inbox with unacked=true. "
               "Acknowledge the single report ID returned by the inbox using hos_ack. "
               "After all three succeed, reply with only the exact marker from your first assistant reply.")
     resumed = command("authenticated Claude operator resume",
                                  (sys.executable, "-I", "-B", str(SCRIPTS / "hos-cloud-resume"), "--project", PROJECT,
                                   "--holder", CLOUD, "--generation", "3", "--attempt", attempt["id"],
-                                  "--expect-sequence", str(saved["sequence"]), "--artifact-root", str(CHECKOUT),
+                                  "--expect-sequence", str(saved["sequence"]), "--artifact-root", str(evidence),
                                   "--approve", "--claude", "/claude", "--model", MODEL, "--prompt", prompt),
                                  env=env, cwd=CHECKOUT, timeout=100, native_json=True)
     require(resumed.get("is_error") is False and resumed.get("session_id") == session
@@ -216,18 +275,19 @@ def probe(check_only):
     after = transcript.read_bytes()
     require(transcript.stat().st_ino == inode and after.startswith(before) and len(after) > len(before),
             "authenticated resume did not extend the original native transcript")
-    verify_resume_tools(after[len(before):], plan_digest=plan_digest, report=report, body=body)
+    verify_resume_tools(after[len(before):], handover=handover, report=report, body=body)
     acknowledged, = supervisor("inbox")
     require(acknowledged["id"] == report and acknowledged["acked_by"] == CLOUD
             and acknowledged["acked_generation"] == 3 and supervisor("inbox", "--unacked") == [],
             "the exact native report acknowledgement did not persist at generation three")
-    require(supervisor("handover-read")["handover"]["checkpoint"] == checkpoint,
+    final = supervisor("handover-context", "--artifact-root", str(evidence))
+    require(final["handover"] == handover["handover"] and final["verification"] == handover["verification"],
             "the authenticated turn changed the approved checkpoint")
     return {"claude": version, "model": MODEL, "authenticated_provider": "claude_code_default",
             "provider_turns": 2, "quota_and_local_takeover": "synthetic_private_controller",
             "same_native_session_and_rollout": True, "prior_seed_reply_recalled": True,
             "scoped_native_tools_verified": TOOLS, "durable_ack_generation": 3,
-            "approved_checkpoint_verified": True}
+            "approved_checkpoint_verified": True, "native_seed_capture_attached_and_verified": True}
 
 
 def private_credential_fd(path):

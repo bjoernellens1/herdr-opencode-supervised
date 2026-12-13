@@ -421,6 +421,27 @@ class WatchdogTests(unittest.TestCase):
         self.assertNotEqual(epoch, bound_epoch)
         self.assertFalse(bind_gateway or mark_failed)
 
+    def test_completed_failure_write_still_overrides_a_stale_registry_read(self):
+        marked = []
+
+        def check(name, token, *, gateway_epoch, bind_gateway=False, mark_failed=False):
+            if mark_failed:
+                marked.append(token)
+                return True
+            return False  # The reader saw the record before the failure write.
+
+        with shared_opencode_probe(check) as (client, post, admissions):
+            token = "b" * 32
+            with client() as conn:
+                lost = post(conn, "device-lost", token)
+                self.assertEqual(json.loads(lost.read())["error"]["code"], "device_lost")
+            self.assertEqual(marked, [token])
+            with client() as conn:
+                refused = post(conn, "finished-stream", token)
+                self.assertEqual(refused.status, 503)
+                self.assertEqual(json.loads(refused.read())["error"]["code"], "opencode_attempt_failed")
+            self.assertEqual(len(admissions), 1)
+
     def test_shared_opencode_done_without_finish_fences_before_http_closes(self):
         token = "c" * 32
         sent_done, release_http = threading.Event(), threading.Event()

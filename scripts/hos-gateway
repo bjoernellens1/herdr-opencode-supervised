@@ -62,7 +62,7 @@ class Lane:
         self.passthrough_active = 0  # in-flight requests proxied to another owner's server (shared mode)
         self.pi_epoch = None       # An individual gateway-owned GPU lease, separate from a Gufo invocation.
         self.opencode_epoch = uuid.uuid4().hex  # The gateway lifetime, including passthrough requests.
-        self.failed_opencode_attempts = set()  # In-flight markers and markers whose registry write failed.
+        self.failed_opencode_attempts = set()  # Keep rejected markers until their exact registrations retire.
         self.last = clock()
         self.observer_profile = None  # disabled unless explicitly enabled by the operator
 
@@ -969,7 +969,7 @@ class Handler(BaseHTTPRequestHandler):
         def mark_failed_attempt():
             if opencode_attempt is None or not request_sent:
                 return
-            # Fence retries even if replacing the on-disk registration fails.
+            # Keep the marker while a concurrent reader may still hold the previous record.
             with lane.mutex:
                 if opencode_attempt in lane.failed_opencode_attempts:
                     return
@@ -978,9 +978,6 @@ class Handler(BaseHTTPRequestHandler):
                 lane.hos.shared_opencode_attempt(*opencode_attempt, gateway_epoch=lane.opencode_epoch, mark_failed=True)
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"hos-gateway: could not persist OpenCode failure ({type(exc).__name__})", file=sys.stderr)
-            else:
-                with lane.mutex:
-                    lane.failed_opencode_attempts.discard(opencode_attempt)
 
         try:
             if pi_chat:

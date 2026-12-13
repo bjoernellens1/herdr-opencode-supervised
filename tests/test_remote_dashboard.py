@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -99,6 +98,8 @@ class RemoteDashboard(unittest.TestCase):
                 self.assertIn(INVENTORY_ONLY, observed)
                 self.assertIn(UNAVAILABLE, observed)
                 self.assertNotIn(str(self.config), observed)
+        self.config.write_text(json.dumps(self.settings)[:-1] + ', "version": 1}')
+        self.assertIn(UNAVAILABLE, self.invoke("--remote-dashboard"))
         self.write_config(self.settings)
         self.config.chmod(0o644)
         self.assertIn(UNAVAILABLE, self.invoke("--remote-dashboard"))
@@ -120,22 +121,3 @@ class RemoteDashboard(unittest.TestCase):
         self.assertIn(INVENTORY_ONLY, observed)
         self.assertIn(UNAVAILABLE, observed)
         self.assertNotIn("12.0 MiB", observed)
-
-    def test_ordinary_shell_refresh_requests_the_dashboard_mode(self):
-        log = self.root / "calls.jsonl"
-        fake_hos = self.root / "hos"
-        fake_hos.write_text(f"#!{sys.executable}\n"
-                            "import json, sys\n"
-                            f"with open({str(log)!r}, 'a') as log:\n"
-                            "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-                            "print('remote: fixture')\n")
-        fake_hos.chmod(0o700)
-        for name in ("hc", "id"):
-            (self.root / name).symlink_to("/usr/bin/true")
-        manual = ["--remote-memory", "peer", CORE]
-        for arguments in ([], [], manual):
-            result = subprocess.run([SCRIPTS / "hos-dash", *arguments], env={"PATH": f"{self.root}:/usr/bin:/bin"},
-                                    capture_output=True, text=True, timeout=5, check=True)
-            self.assertIn("remote: fixture", result.stdout)
-        status = [row for line in log.read_text().splitlines() if (row := json.loads(line))[0] == "status"]
-        self.assertEqual(status, [["status", "--remote-dashboard"], ["status", "--remote-dashboard"], ["status", *manual]])

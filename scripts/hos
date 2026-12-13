@@ -2636,6 +2636,7 @@ def host_env():
         return {}
     settings_env = dict(os.environ)
     settings_env.pop(LOCAL_GPU_NPU_OPENCODE, None)
+    settings_env.pop("HOS_DASH_REMOTE_WORKER", None)
     out = sp.run(["bash","-c",'set -a; source "$1" >/dev/null; env -0',"_",str(path)],
                  check=True, capture_output=True, timeout=15, env=settings_env).stdout
     return dict(item.split("=",1) for item in out.decode().split("\0") if "=" in item)
@@ -4027,6 +4028,34 @@ def read_remote_spawn_pin(path):
     return pin, hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def read_dashboard_worker(path):
+    if not Path(path).is_absolute():
+        raise ValueError("the dashboard worker requires an absolute config path")
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("the dashboard worker config must be private")
+        raw = stream.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("the dashboard worker config exceeds 4 KiB")
+    pairs = json.loads(raw, object_pairs_hook=tuple)
+    if not isinstance(pairs, tuple):
+        raise ValueError("the dashboard worker config must be an object")
+    config = dict(pairs)
+    if (len(config) != len(pairs) or config.keys() != {"version", "project", "action_id", "spawn_pin", "scope_fingerprint"}
+            or type(config["version"]) is not int or config["version"] != 1):
+        raise ValueError("the dashboard worker config has an invalid schema")
+    project, action, pin_path, fingerprint = (config[key] for key in ("project", "action_id", "spawn_pin", "scope_fingerprint"))
+    if (not all(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", value)
+                for value in (project, action))
+            or not isinstance(pin_path, str) or not Path(pin_path).is_absolute()
+            or not isinstance(fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", fingerprint)):
+        raise ValueError("the dashboard worker requires an exact assignment and scope pin")
+    pin, digest = read_remote_spawn_pin(pin_path)
+    return project, action, pin, digest, fingerprint
+
+
 def herdr_source_core(connection, deadline):
     status = herdr_status_call(connection, "server.status", {}, deadline)
     core = status.get("core") if status is not None else None
@@ -5399,6 +5428,24 @@ def doctor(*, remote_memory=None, remote_worker_memory=None):
         result = ctl("show","-p","ActiveState","--value",unit(backend),check=False)
         print(backend, result.stdout.strip(), "listening:", port_open(backend))
 
+def remote_dashboard_status():
+    setting = "HOS_DASH_REMOTE_WORKER"
+    path = host_env().get(setting)
+    if not path:
+        doctor()
+        return
+    try:
+        selection = read_dashboard_worker(path)
+        measurement = remote_worker_memory_snapshot(*selection)
+        if host_env().get(setting) != path or read_dashboard_worker(path) != selection:
+            raise ValueError("the dashboard worker config changed during sampling")
+    except (OSError, ValueError, RecursionError):
+        doctor()
+        print("remote: configured worker sampling unavailable")
+        return
+    doctor(remote_worker_memory=measurement)
+
+
 def main():
     os.umask(0o077)
     # SIGHUP (closed terminal) must run the same cleanup as SIGTERM: stop the child, unload the model, drop the lease.
@@ -5410,6 +5457,8 @@ def main():
     status = subs.add_parser("status")
     remote_status = status.add_mutually_exclusive_group()
     remote_status.add_argument("--remote-json", action="store_true", help="show the read-only Herdr peer and worker overview")
+    remote_status.add_argument("--remote-dashboard", action="store_true",
+                               help="include the explicitly configured dashboard worker sample when available")
     remote_status.add_argument("--remote-resources", nargs=2, metavar=("PEER", "CORE_ID"),
                                help="sample Linux or macOS host memory once on this trusted, already-connected Herdr peer")
     remote_status.add_argument("--remote-memory", nargs=2, metavar=("PEER", "CORE_ID"),
@@ -5583,6 +5632,8 @@ def main():
             return 0 if snapshot["resource_state"] == "observed" else 1
         if args.cmd == "status" and args.remote_json:
             print(json.dumps(remote_overview(), indent=2))
+        elif args.cmd == "status" and args.remote_dashboard:
+            remote_dashboard_status()
         elif args.cmd == "status" and args.remote_memory:
             doctor(remote_memory=remote_resource_snapshot(*args.remote_memory, include_route=True, **remote_sample_options))
         elif args.cmd == "reconcile-remote-spawn": reconcile_remote_spawn(args)

@@ -314,7 +314,7 @@ class RemoteResourceSnapshot(unittest.TestCase):
         sample.assert_called_once_with("peer", CORE, include_route=True)
         overview.assert_called_once_with(remote_memory=report)
 
-    def test_dashboard_only_passes_an_explicit_pin_to_status(self):
+    def test_dashboard_separates_configured_and_one_shot_status_modes(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root)
             calls = path / "calls.jsonl"
@@ -336,7 +336,7 @@ class RemoteResourceSnapshot(unittest.TestCase):
                                         capture_output=True, text=True, timeout=5, check=True)
                 self.assertIn("remote: fixture", result.stdout)
             status_calls = [row for line in calls.read_text().splitlines() if (row := json.loads(line))[0] == "status"]
-        self.assertEqual(status_calls, [["status"], ["status"], ["status", *explicit],
+        self.assertEqual(status_calls, [["status", "--remote-dashboard"], ["status", "--remote-dashboard"], ["status", *explicit],
                                         ["status", *with_pin], ["status", *worker]])
 
     def test_worker_scope_only_queries_exact_applied_spawn_and_current_terminal(self):

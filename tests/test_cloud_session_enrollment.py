@@ -419,6 +419,48 @@ class CloudSessionEnrollment(SupBase):
         self.assertEqual(self.capture(enrollment, source), publication)
         self.assertEqual([row["event"] for row in self.run_cli("journal")].count("cloud_capture_published"), 1)
 
+    def test_branch_bound_claude_projection_follows_the_approved_checkpoint_branch(self):
+        source = "claude"
+        self.git("switch", "-qc", "approved", cwd=self.worktree)
+        self.checkpoint["branch"] = "refs/heads/approved"
+        enrollment, _ = self.native_capture_fixture(source)
+        self.run_cli("report", "--worker", "other", "--text", "Keep this earlier report.", "--id", "report-1")
+        original_reports = self.run_cli("inbox")
+        publication = self.capture(enrollment, source)
+        self.assertEqual(self.capture(enrollment, source), publication)
+        evidence = publication["evidence"]
+        artifact = self.state.parent / evidence["path"]
+        raw = artifact.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), evidence["sha256"])
+        self.assertEqual(self.attach(publication, source)["evidence_id"], evidence["id"])
+        root = ("--artifact-root", str(self.state.parent))
+        attached = self.run_cli("handover-context", *root)
+        verified = {"status": "verified", "session": self.session, "assistant_events": 1}
+        self.assertEqual(attached["verification"]["evidence"][evidence["id"]], verified)
+        self.checkpoint = attached["handover"]["checkpoint"]
+
+        self.git("switch", "-qc", "same-head-alias", cwd=self.worktree)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.worktree).strip(), self.revision)
+        self.checkpoint["branch"] = "refs/heads/same-head-alias"
+        self.save(source, sequence=2)
+        self.assertEqual(self.run_cli("handover-context", *root)["verification"]["evidence"][evidence["id"]],
+                         {"status": "stale"})
+
+        del self.checkpoint["branch"]
+        self.save(source, sequence=3)
+        self.assertEqual(self.run_cli("handover-context", *root)["verification"]["evidence"][evidence["id"]],
+                         {"status": "stale"})
+
+        self.git("switch", "-q", "approved", cwd=self.worktree)
+        self.checkpoint["branch"] = "refs/heads/approved"
+        self.save(source, sequence=4)
+        restored = self.run_cli("handover-context", *root)
+        self.assertEqual(restored["verification"]["evidence"][evidence["id"]], verified)
+        self.assertEqual(restored["reports"], attached["reports"])
+        self.assertEqual(self.run_cli("inbox"), original_reports)
+        self.assertEqual(artifact.read_bytes(), raw)
+        self.assertEqual(json.loads(raw.splitlines()[0])["branch"], self.checkpoint["branch"])
+
     def test_existing_claude_publication_replays_its_original_validation_scope(self):
         source = "claude"
         self.git("switch", "-qc", "approved", cwd=self.worktree)
@@ -430,12 +472,32 @@ class CloudSessionEnrollment(SupBase):
         main = runpy.run_path(str(SUP.with_name("hos-handover-capture")))["main"]
         namespace = main.__globals__
         validate = namespace["claude_metadata"]
+        project = namespace["project_metadata"]
+
+        def branchless_projection(provider, session, binding, header, *fields):
+            return project(provider, session, binding, {key: value for key, value in header.items() if key != "branch"},
+                           *fields)
+
         # Publish once with the older rule, then replay through the real new CLI.
         with patch.dict("os.environ", self.env, clear=True), redirect_stdout(io.StringIO()) as output, \
-                patch.dict(namespace, claude_metadata=lambda raw, session, worktree, **_: validate(raw, session, worktree)):
+                patch.dict(namespace, project_metadata=branchless_projection,
+                           claude_metadata=lambda raw, session, worktree, **_: validate(raw, session, worktree)):
             main(self.capture_command(enrollment, source))
         publication = json.loads(output.getvalue())
         self.assertEqual(self.capture(enrollment, source), publication)
+        evidence = publication["evidence"]
+        artifact = self.state.parent / evidence["path"]
+        self.assertNotIn("branch", json.loads(artifact.read_bytes().splitlines()[0]))
+        self.assertEqual(self.attach(publication, source)["evidence_id"], evidence["id"])
+        root = ("--artifact-root", str(self.state.parent))
+        checked = self.run_cli("handover-context", *root)
+        self.assertEqual(checked["verification"]["evidence"][evidence["id"]]["status"], "verified")
+        self.checkpoint = checked["handover"]["checkpoint"]
+        self.git("switch", "-qc", "same-head-alias", cwd=self.worktree)
+        self.checkpoint["branch"] = "refs/heads/same-head-alias"
+        self.save(source, sequence=2)
+        self.assertEqual(self.run_cli("handover-context", *root)["verification"]["evidence"],
+                         checked["verification"]["evidence"])
         self.assertEqual([row["event"] for row in self.run_cli("journal")].count("cloud_capture_published"), 1)
 
     def test_bound_publication_rejects_source_injection_and_unbound_or_substituted_path(self):

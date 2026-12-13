@@ -261,9 +261,16 @@ under its original validation scope. Revision-only enrollments still work.
 Codex capture uses session-level Git metadata, so its per-turn branch remains
 unverified.
 
+New branch-bound Claude projections include the full ref in the artifact digest.
+Attachment checks it against the enrolled branch. Readback reports the evidence
+as stale if the current checkpoint names a same-commit alias or drops its branch.
+Restoring the approved branch verifies the original bytes again. Historical
+branchless receipts retain their original revision-only evidence checks.
+
 ```bash
 python3 -B -m unittest discover -s tests -p test_cloud_session_enrollment.py -k new_claude_publication
 python3 -B -m unittest discover -s tests -p test_cloud_session_enrollment.py -k existing_claude_publication
+python3 -B -m unittest discover -s tests -p test_cloud_session_enrollment.py -k follows_the_approved_checkpoint_branch
 ```
 
 The private Claude Code 2.1.345 callback also passed branch-bound publication,

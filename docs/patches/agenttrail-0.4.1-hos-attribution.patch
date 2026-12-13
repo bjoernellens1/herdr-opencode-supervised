@@ -1,5 +1,5 @@
 diff --git a/bin/agenttrail.mjs b/bin/agenttrail.mjs
-index 229fe0f..51c1550 100644
+index 229fe0f..f57b500 100644
 --- a/bin/agenttrail.mjs
 +++ b/bin/agenttrail.mjs
 @@ -10,6 +10,7 @@ import os from 'node:os'
@@ -64,16 +64,30 @@ index 229fe0f..51c1550 100644
      planTitle: parsed.title,
      hasPlan: planText.length > 0, treeTruncated,
      activity, recentActivity, planMtime, handoffs, hotFiles: hotFiles(), cycles,
-@@ -835,7 +851,7 @@ async function worldModel() {
-     if (b.self) { out.push(liteModel()); return }
+@@ -829,15 +845,19 @@ function liteModel() {
+ }
+ let worldCache = { at: 0, data: null }
+ async function worldModel() {
+-  if (Date.now() - worldCache.at < 1500 && worldCache.data) return worldCache.data
++  if (Date.now() - worldCache.at < 1500 && worldCache.data) {
++    return worldCache.data.map(b => b.port === port && Array.isArray(b.plan) && b.plan.some(n => n?.hosRemoteWorker)
++      ? liteModel() : b)
++  }
+   const out = []
+   await Promise.allSettled(boards.map(async b => {
+-    if (b.self) { out.push(liteModel()); return }
++    if (b.self) return
      try {
        const r = await fetch(`http://127.0.0.1:${b.port}/board-lite`, { signal: AbortSignal.timeout(500) })
 -      out.push(await r.json())
 +      out.push(withoutHosBindings(await r.json()))
      } catch {}
    }))
++  if (boards.some(b => b.self)) out.push(liteModel())
    out.sort((a, b) => a.port - b.port)
-@@ -1074,8 +1090,20 @@ function startLogs() {
+   worldCache = { at: Date.now(), data: out }
+   return out
+@@ -1074,8 +1094,20 @@ function startLogs() {
    pollLogs()
    setInterval(pollLogs, 2000).unref()
  }
@@ -96,10 +110,10 @@ index 229fe0f..51c1550 100644
    else startLogs()
 diff --git a/bin/lib/hos-attribution.mjs b/bin/lib/hos-attribution.mjs
 new file mode 100644
-index 0000000..f448906
+index 0000000..4c58e7f
 --- /dev/null
 +++ b/bin/lib/hos-attribution.mjs
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,62 @@
 +import { execFile } from 'node:child_process'
 +import { promisify } from 'node:util'
 +
@@ -107,6 +121,17 @@ index 0000000..f448906
 +export const taskId = /^[a-z0-9][a-z0-9-]{0,127}$/
 +const assignmentName = /^[a-z0-9][a-z0-9_-]{0,31}$/
 +const sessionId = /^ses_[a-zA-Z0-9]{1,124}$/
++const workerAddress = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}\/t[0-9a-z]{1,16}$/
++
++function currentRemoteWorker(value, now) {
++  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 3) return null
++  const { address, memory_current_bytes, observed_unix_ms } = value
++  if (typeof address !== 'string' || address !== address.trim() || !workerAddress.test(address)
++      || !Number.isSafeInteger(memory_current_bytes) || memory_current_bytes < 0 || memory_current_bytes > 2 ** 50
++      || !Number.isSafeInteger(observed_unix_ms) || observed_unix_ms <= 0
++      || observed_unix_ms > now || now - observed_unix_ms > 20000) return null
++  return { address, memory_current_bytes, observed_unix_ms }
++}
 +
 +async function loadBinding(executable, repo, task) {
 +  try {
@@ -114,9 +139,11 @@ index 0000000..f448906
 +      cwd: repo, timeout: 1500, maxBuffer: 1024,
 +    })
 +    const row = JSON.parse(stdout)
-+    if (row?.task_id !== task.id || row.assignment !== task.by || row.agent !== 'opencode'
-+        || typeof row.session_id !== 'string' || !sessionId.test(row.session_id)) return null
-+    return [task.id, { assignment: row.assignment, id: row.session_id }]
++    if (row?.task_id !== task.id || row.assignment !== task.by) return null
++    const id = row.agent === 'opencode' && typeof row.session_id === 'string' && sessionId.test(row.session_id)
++      ? row.session_id : null
++    const remoteWorker = currentRemoteWorker(row.remote_worker, Date.now())
++    return id || remoteWorker ? [task.id, { assignment: row.assignment, id, remoteWorker }] : null
 +  } catch {
 +    return null
 +  }
@@ -126,31 +153,48 @@ index 0000000..f448906
 +  const bindings = await Promise.all(selected.map(id => {
 +    const owners = nodes.filter(node => node.id === id)
 +    const task = owners[0]
-+    if (owners.length !== 1 || task.level !== 'task' || !assignmentName.test(task.by)) return null
++    if (owners.length !== 1 || task.level !== 'task' || typeof task.by !== 'string' || !assignmentName.test(task.by)) return null
 +    return loadBinding(executable, repo, task)
 +  }))
 +  return new Map(bindings.filter(Boolean))
 +}
 +
-+export function attachHosBinding(node, bindings) {
++export function attachHosBinding(node, bindings, now = Date.now()) {
 +  const binding = bindings.get(node.id)
-+  return node.level === 'task' && binding?.assignment === node.by ? { ...node, hosSession: binding } : node
++  if (!binding || node.level !== 'task' || binding.assignment !== node.by) return node
++  const { assignment, id } = binding
++  const worker = currentRemoteWorker(binding.remoteWorker, now)
++  return { ...node, ...(id ? { hosSession: { assignment, id } } : {}),
++    ...(worker ? { hosRemoteWorker: { assignment, ...worker } } : {}) }
 +}
 +
 +export function withoutHosBindings(board) {
 +  if (!Array.isArray(board?.plan)) return board
 +  return { ...board, plan: board.plan.map(node => {
-+    if (!node?.hosSession) return node
-+    const { hosSession, ...rest } = node
++    if (!node || (!Object.hasOwn(node, 'hosSession') && !Object.hasOwn(node, 'hosRemoteWorker'))) return node
++    const { hosSession, hosRemoteWorker, ...rest } = node
 +    return rest
 +  }) }
 +}
 diff --git a/herdr/agenttrail/mods/agenttrail/feed.js b/herdr/agenttrail/mods/agenttrail/feed.js
-index a7b65a4..b27ed2b 100644
+index a7b65a4..f8cc082 100644
 --- a/herdr/agenttrail/mods/agenttrail/feed.js
 +++ b/herdr/agenttrail/mods/agenttrail/feed.js
-@@ -57,9 +57,14 @@ const tool = (t) => ({ name: text(t.name), detail: text(t.detail), at: count(t.a
+@@ -55,11 +55,28 @@ const ids = (v) => (Array.isArray(v) ? v.map(safeId).filter(Boolean) : []);
+ const touch = (a) => ({ file: text(a.file), n: count(a.n), at: count(a.at) });
+ const tool = (t) => ({ name: text(t.name), detail: text(t.detail), at: count(t.at) });
 
++export function cleanHosRemoteWorker(worker, by, now = Date.now()) {
++  if (!isObj(worker) || Object.keys(worker).length !== 4 || worker.assignment !== by
++      || typeof by !== "string" || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(by)) return null;
++  const { address, memory_current_bytes, observed_unix_ms } = worker;
++  if (typeof address !== "string" || address !== address.trim() || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}\/t[0-9a-z]{1,16}$/.test(address)
++      || !Number.isSafeInteger(memory_current_bytes) || memory_current_bytes < 0 || memory_current_bytes > 2 ** 50
++      || !Number.isSafeInteger(observed_unix_ms) || observed_unix_ms <= 0
++      || observed_unix_ms > now || now - observed_unix_ms > 20000) return null;
++  return { assignment: by, address, memory_current_bytes, observed_unix_ms };
++}
++
  function cleanNode(n) {
    const id = safeId(n.id);
 +  const binding = n.hosSession;
@@ -158,37 +202,115 @@ index a7b65a4..b27ed2b 100644
 +    && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(binding.assignment)
 +    && typeof binding.id === "string" && /^ses_[a-zA-Z0-9]{1,124}$/.test(binding.id)
 +    ? { id: binding.id, assignment: text(binding.assignment) } : null;
++  const hosRemoteWorker = n.level === "task" ? cleanHosRemoteWorker(n.hosRemoteWorker, n.by) : null;
    return {
      ...n, id, level: text(n.level), parent: safeId(n.parent) || null, title: text(n.title) || id, status: text(n.status) || "pending",
 -    tech: text(n.tech), needs: ids(n.needs), links: ids(n.links), by: text(n.by) || null, src: text(n.src),
-+    tech: text(n.tech), needs: ids(n.needs), links: ids(n.links), by: text(n.by) || null, src: text(n.src), hosSession,
++    tech: text(n.tech), needs: ids(n.needs), links: ids(n.links), by: text(n.by) || null, src: text(n.src), hosSession, hosRemoteWorker,
      kind: typeof n.kind === "string" ? n.kind : undefined, col: Number.isInteger(n.col) && n.col >= 0 && n.col < 1000 ? n.col : null,
      touchedAt: time(n.touchedAt), recent: list(n.recent).map(touch).filter((a) => a.file),
      derived: Boolean(n.derived), commits: list(n.commits).map((c) => ({ s: text(c.s), at: count(c.at), landed: Boolean(c.landed) })),
+@@ -180,7 +197,10 @@ export class Feed {
+   settle(kind, repo, port, board) {
+     const here = this.maps.find((m) => m.port === port);
+     const state = { kind, repo: here?.repoPath ?? (this.fixed ? null : repo), port, others: this.maps.filter((m) => m.port !== port), away: this.chosen ? this.place : null };
+-    const sig = JSON.stringify({ state, board: board && { ...board, now: 0 } });
++    const now = this.now();
++    const workerAges = board?.plan.filter((n) => n.hosRemoteWorker)
++      .map((n) => Math.floor((now - n.hosRemoteWorker.observed_unix_ms) / 1000));
++    const sig = JSON.stringify({ state, board: board && { ...board, now: 0 }, workerAges });
+     if (sig === this.sig) return false;
+     Object.assign(this, { sig, state, board, port: board ? port : null });
+     return true;
 diff --git a/herdr/agenttrail/mods/agenttrail/graph.js b/herdr/agenttrail/mods/agenttrail/graph.js
-index 9f72d8b..2dc13c3 100644
+index 9f72d8b..08dd449 100644
 --- a/herdr/agenttrail/mods/agenttrail/graph.js
 +++ b/herdr/agenttrail/mods/agenttrail/graph.js
-@@ -21,6 +21,7 @@ export function taskDetails(b, task, ago) {
+@@ -3,6 +3,8 @@
+ // lands where it lands in the browser. No Herdr imports: node tests compare it
+ // against the page's own code.
+
++import { cleanHosRemoteWorker } from "./feed.js";
++
+ export const REGION_X = 80;
+ export const REGION_Y = 80;
+ export const REGION_HEAD = 56;
+@@ -16,11 +18,15 @@ export const compLive = (b, p, now) => p.status === "active" || touched(p, now)
+ export const isUnfolded = (b, p, ui, now) => !ui.closed.has(p.id) && (ui.open.has(p.id) || (!p.derived && compLive(b, p, now)));
+ export const taskIsOpen = (task, ui) => ui.openTasks.has(task.id) || (!ui.closedTasks.has(task.id) && task.status === "active");
+
+-export function taskDetails(b, task, ago) {
++export function taskDetails(b, task, ago, now = Date.now()) {
+   const comp = b.plan.find((x) => x.id === task.parent);
    const compActive = b.plan.some((x) => x.parent === task.parent && x.status === "active");
    const live = Boolean(comp && (comp.recent ?? []).length && (task.status === "active" || task.status === "blocked" || (task.status === "done" && !compActive)));
    const rows = live ? comp.recent.slice(0, 4).map((a) => ({ label: a.file + (a.n > 1 ? ` ×${a.n}` : ""), meta: ago(a.at) })) : [];
 +  if (task.hosSession) rows.push({ label: `OpenCode ${task.hosSession.id}`, meta: "HOS" });
++  const worker = cleanHosRemoteWorker(task.hosRemoteWorker, task.by, now);
++  if (worker) rows.push({ label: `Remote worker ${worker.address} · ${(worker.memory_current_bytes / 2 ** 20).toFixed(1)} MiB`,
++                          meta: `${Math.floor((now - worker.observed_unix_ms) / 1000)}s ago` });
    if (task.tech) rows.push({ label: task.tech, meta: "" });
    if (!rows.length) rows.push({ label: "No activity recorded yet", meta: "" });
    return { rows, live };
+@@ -51,7 +57,7 @@ export function inferredNote(b, narrow) {
+ export function detailHeight(b, p, ui, now) {
+   if (p.derived) { const n = cardCommits(p).length; return n ? n * 44 + n - 1 : 64; }
+   const list = kids(b, p.id);
+-  const openRows = list.filter((t) => taskIsOpen(t, ui)).reduce((a, t) => a + 16 + Math.max(taskDetails(b, t, () => "").rows.length, 5) * 20, 0);
++  const openRows = list.filter((t) => taskIsOpen(t, ui)).reduce((a, t) => a + 16 + Math.max(taskDetails(b, t, () => "", now).rows.length, 5) * 20, 0);
+   const sessN = (b.runs ?? []).filter((r) => r.componentId === p.id).reduce((a, r) => a + (r.todos ?? []).length, 0)
+     + (touched(p, now) && !list.some((k) => k.status === "active" || k.status === "blocked") ? 1 : 0);
+   const n = list.length + sessN;
 diff --git a/public/index.html b/public/index.html
-index 6a803ff..83ce124 100644
+index 6a803ff..a2aa56a 100644
 --- a/public/index.html
 +++ b/public/index.html
-@@ -372,6 +372,7 @@ function graphTaskMarker(task,index){if(task.status==='done')return`<span class=
+@@ -371,14 +371,24 @@ function graphTaskIsOpen(task){if(openGraphTasks.has(ns(task.id)))return true;if
+ function graphTaskMarker(task,index){if(task.status==='done')return`<span class="task-capsule-badge" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></span>`;if(task.status==='blocked')return`<span class="task-capsule-badge blocked" aria-hidden="true">!</span>`;return`<span class="task-capsule-marker" aria-hidden="true"><svg viewBox="0 0 24 24"><circle class="ring-track" cx="12" cy="12" r="11"/><circle class="ring-live" cx="12" cy="12" r="11"/></svg><span>${index+1}</span></span>`}
  function graphTaskDetails(task){const comp=M.plan.find(x=>x.id===task.parent),compActive=M.plan.some(x=>x.parent===task.parent&&x.status==='active')
    const live=!!(comp&&(comp.recent||[]).length&&(task.status==='active'||task.status==='blocked'||(task.status==='done'&&!compActive)))
-   const rows=live?comp.recent.slice(0,4).map(a=>({label:a.file+(a.n>1?` ×${a.n}`:''),meta:ago(a.at)})):[]
+-  const rows=live?comp.recent.slice(0,4).map(a=>({label:a.file+(a.n>1?` ×${a.n}`:''),meta:ago(a.at)})):[]
++  return{rows:graphTaskDetailRows(task,live?comp.recent:[]),live,comp}}
++function graphTaskDetailRows(task,recent,now=Date.now()){
++  const rows=recent.slice(0,4).map(a=>({label:a.file+(a.n>1?` ×${a.n}`:''),meta:ago(a.at)}))
 +  if(task.hosSession)rows.push({label:`OpenCode ${task.hosSession.id}`,meta:'HOS'})
++  const w=task.hosRemoteWorker
++  if(w&&typeof w==='object'&&!Array.isArray(w)&&Object.keys(w).length===4&&w.assignment===task.by
++      &&typeof task.by==='string'&&/^[a-z0-9][a-z0-9_-]{0,31}$/.test(task.by)
++      &&typeof w.address==='string'&&w.address===w.address.trim()&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}\/t[0-9a-z]{1,16}$/.test(w.address)
++      &&Number.isSafeInteger(w.memory_current_bytes)&&w.memory_current_bytes>=0&&w.memory_current_bytes<=2**50
++      &&Number.isSafeInteger(w.observed_unix_ms)&&w.observed_unix_ms>0&&w.observed_unix_ms<=now&&now-w.observed_unix_ms<=20000){
++    rows.push({label:`Remote worker ${w.address} · ${(w.memory_current_bytes/2**20).toFixed(1)} MiB`,meta:`${Math.floor((now-w.observed_unix_ms)/1000)}s ago`})}
    if(task.tech)rows.push({label:task.tech,meta:''})
    if(!rows.length)rows.push({label:'No activity recorded yet',meta:''})
-   return{rows,live,comp}}
+-  return{rows,live,comp}}
++  return rows}
+ function graphSessionRow(t,i,ended){const st=t.status==='completed'?'done':t.status==='in_progress'?'active':'pending'
+   const marker=st==='done'?`<span class="task-capsule-badge" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></span>`:`<span class="task-capsule-marker" aria-hidden="true"><svg viewBox="0 0 24 24"><circle class="ring-track" cx="12" cy="12" r="11"/><circle class="ring-live" cx="12" cy="12" r="11"/></svg><span>${i+1}</span></span>`
+   return`<div class="task-capsule sess ${st}${ended?' sess-ended':''}" role="listitem"><button class="task-capsule-button" type="button" style="cursor:default"><span class="task-capsule-marker-wrap">${marker}</span><span class="task-capsule-copy">${esc(t.content)}</span><span class="task-capsule-pill now">Session plan</span></button></div>`}
+-function graphTaskRow(task,index){const open=graphTaskIsOpen(task),details=graphTaskDetails(task),pill=task.status==='blocked'?'<span class="task-capsule-pill blocked">Blocked</span>':task.status==='done'?'<span class="task-capsule-pill">Completed</span>':task.status==='pending'&&task.src==='agent'?'<span class="task-capsule-pill now">Session plan</span>':task.status==='pending'&&task.src==='roadmap'?'<span class="task-capsule-pill backlog">Roadmap</span>':'',amount=task.status==='active'?'Editing now':'';return`<div class="task-capsule ${task.status} ${open?'open':''}" data-task="${ns(task.id)}" role="listitem" style="animation-delay:${index*80}ms"><button class="task-capsule-button" type="button" aria-expanded="${open}" onclick="toggleGraphTask('${ns(task.id)}',event)"><span class="task-capsule-marker-wrap">${graphTaskMarker(task,index)}</span><span class="task-capsule-copy">${esc(task.title)}</span>${task.by?`<span class="agent-chip${task.status==='done'?' faded':''}" style="color:${agentColor(task.by)}" title="${esc(task.by)}">${agentIcon(task.by)?`<svg viewBox="0 0 24 24" width="14" height="14"><path fill="${agentColor(task.by)}" d="${agentIcon(task.by)}"/></svg>`:agentGlyph(task.by)}</span>`:''}${amount?`<span class="task-capsule-amount">${amount}</span>`:''}${pill}<span class="task-capsule-chevron" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span></button><div class="task-capsule-detail"><div class="task-capsule-detail-clip"><div class="task-capsule-detail-grid"><span class="task-capsule-detail-line" aria-hidden="true"></span><div class="task-capsule-detail-list" data-dl-task="${ns(task.id)}" data-dl-comp="${task.parent?ns(task.parent):''}" data-tech="${esc(task.tech||'')}">${details.rows.map((detail,i)=>`<div class="task-capsule-detail-row" style="animation-delay:${120+i*80}ms"><span>${esc(detail.label)}</span><span class="task-capsule-detail-meta">${esc(detail.meta)}</span></div>`).join('')}</div></div></div></div></div>`}
++function graphTaskRow(task,index){const open=graphTaskIsOpen(task),details=graphTaskDetails(task),pill=task.status==='blocked'?'<span class="task-capsule-pill blocked">Blocked</span>':task.status==='done'?'<span class="task-capsule-pill">Completed</span>':task.status==='pending'&&task.src==='agent'?'<span class="task-capsule-pill now">Session plan</span>':task.status==='pending'&&task.src==='roadmap'?'<span class="task-capsule-pill backlog">Roadmap</span>':'',amount=task.status==='active'?'Editing now':'';return`<div class="task-capsule ${task.status} ${open?'open':''}" data-task="${ns(task.id)}" role="listitem" style="animation-delay:${index*80}ms"><button class="task-capsule-button" type="button" aria-expanded="${open}" onclick="toggleGraphTask('${ns(task.id)}',event)"><span class="task-capsule-marker-wrap">${graphTaskMarker(task,index)}</span><span class="task-capsule-copy">${esc(task.title)}</span>${task.by?`<span class="agent-chip${task.status==='done'?' faded':''}" style="color:${agentColor(task.by)}" title="${esc(task.by)}">${agentIcon(task.by)?`<svg viewBox="0 0 24 24" width="14" height="14"><path fill="${agentColor(task.by)}" d="${agentIcon(task.by)}"/></svg>`:agentGlyph(task.by)}</span>`:''}${amount?`<span class="task-capsule-amount">${amount}</span>`:''}${pill}<span class="task-capsule-chevron" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span></button><div class="task-capsule-detail"><div class="task-capsule-detail-clip"><div class="task-capsule-detail-grid"><span class="task-capsule-detail-line" aria-hidden="true"></span><div class="task-capsule-detail-list" data-dl-task="${ns(task.id)}" data-dl-comp="${task.parent?ns(task.parent):''}">${details.rows.map((detail,i)=>`<div class="task-capsule-detail-row" style="animation-delay:${120+i*80}ms"><span>${esc(detail.label)}</span><span class="task-capsule-detail-meta">${esc(detail.meta)}</span></div>`).join('')}</div></div></div></div></div>`}
+ function nodeStatusIcon(p,w){const cx=w-26,cy=26
+   if(p.kind==='human'&&p.status!=='done')return`<g><circle cx="${cx}" cy="${cy}" r="9" fill="var(--accent)"/><text x="${cx}" y="${cy+4}" text-anchor="middle" fill="#141414" font-size="12" font-weight="700" font-family="var(--font)">!</text><title>waiting on a human</title></g>`
+   if(p.status==='done')return`<g><circle cx="${cx}" cy="${cy}" r="9" fill="#3f7f57"/><path d="M${cx-4.5} ${cy} l3.2 3.2 l6-6.5" stroke="#fff" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>`
+@@ -612,13 +622,10 @@ function renderObserved(){const now=Date.now(),boards=boardsAll()
+     for(const el of g.querySelectorAll('[data-dl-task]')){const traw=el.dataset.dlTask.slice(el.dataset.dlTask.indexOf(':')+1)
+       const t=kidsOf.find(x=>x.id===traw);if(!t)continue
+       const isLive=!!(comp.recent||[]).length&&(t.status==='active'||t.status==='blocked'||(inferred&&t.id===inferred.id)||(live&&!declared&&t.status==='done'&&!inferred))
+-      if(isLive){const rows=(comp.recent||[]).slice(0,4).map(a=>`<div class="task-capsule-detail-row"><span>${esc(a.file)}${a.n>1?` ×${a.n}`:''}</span><span class="task-capsule-detail-meta">${ago(a.at)}</span></div>`)
+-        if(el.dataset.tech)rows.push(`<div class="task-capsule-detail-row"><span style="opacity:.6">${esc(el.dataset.tech)}</span><span class="task-capsule-detail-meta"></span></div>`)
+-        el.innerHTML=rows.join('');el.dataset.obsLines='1'}
+-      else if(el.dataset.obsLines){const rows=[]
+-        if(el.dataset.tech)rows.push(`<div class="task-capsule-detail-row"><span>${esc(el.dataset.tech)}</span><span class="task-capsule-detail-meta"></span></div>`)
+-        if(!rows.length)rows.push('<div class="task-capsule-detail-row"><span>No activity recorded yet</span><span class="task-capsule-detail-meta"></span></div>')
+-        el.innerHTML=rows.join('');delete el.dataset.obsLines}}}
++      if(isLive||el.dataset.obsLines||t.hosRemoteWorker){
++        const rows=graphTaskDetailRows(t,isLive?comp.recent:[],now)
++        el.innerHTML=rows.map(d=>`<div class="task-capsule-detail-row"><span>${esc(d.label)}</span><span class="task-capsule-detail-meta">${esc(d.meta)}</span></div>`).join('')
++        if(isLive)el.dataset.obsLines='1';else delete el.dataset.obsLines}}}
+   for(const el of document.querySelectorAll('[data-obs-copy]')){const key=el.dataset.obsCopy,ci=key.indexOf(':'),b=findB(key.slice(0,ci))
+     const comp=b&&b.plan.find(x=>x.id===key.slice(ci+1)),a=comp&&(comp.recent||[])[0]
+     if(a)el.textContent=`Revising · ${a.file.split('/').pop()}${a.n>1?` ×${a.n}`:''}`}
 diff --git a/test/helpers.mjs b/test/helpers.mjs
 index 3a82934..08766cf 100644
 --- a/test/helpers.mjs
@@ -204,18 +326,32 @@ index 3a82934..08766cf 100644
      env: cleanEnv(home, { AGENTTRAIL_PORT_BASE: String(base), AGENTTRAIL_PORT: String(port), ...env }),
      stdio: ['ignore', 'pipe', 'pipe'],
    })
+diff --git a/test/herdr-map.test.mjs b/test/herdr-map.test.mjs
+index 3ebb658..2faaa52 100644
+--- a/test/herdr-map.test.mjs
++++ b/test/herdr-map.test.mjs
+@@ -21,7 +21,7 @@ const NOW = 1_000_000
+
+ // The page's graph code, in a scope holding only the state it reads.
+ function pageGraph(M, open = [], closed = []) {
+-  const source = ['compLive', 'isUnfolded', 'kids', 'graphTaskIsOpen', 'graphTaskDetails', 'graphDetailHeight', 'graphNodeMetrics', 'boardLayout', 'graphEdge', 'graphLinkEdge'].map(fn).join('\n')
++  const source = ['compLive', 'isUnfolded', 'kids', 'graphTaskIsOpen', 'graphTaskDetails', 'graphTaskDetailRows', 'graphDetailHeight', 'graphNodeMetrics', 'boardLayout', 'graphEdge', 'graphLinkEdge'].map(fn).join('\n')
+   const make = new Function('M', 'openGraphDetails', 'closedGraphDetails', 'Date', `
+     const openGraphTasks = new Set(), closedGraphTasks = new Set(), fileMode = false, ns = id => id, ago = () => ''
+     const agentColor = () => '', esc = s => s
 diff --git a/test/hos-attribution.test.mjs b/test/hos-attribution.test.mjs
 new file mode 100644
-index 0000000..12104e3
+index 0000000..3c76a62
 --- /dev/null
 +++ b/test/hos-attribution.test.mjs
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,203 @@
 +import assert from 'node:assert/strict'
 +import { execFileSync } from 'node:child_process'
 +import fs from 'node:fs'
 +import path from 'node:path'
 +import { after, before, test } from 'node:test'
-+import { cleanBoard } from '../herdr/agenttrail/mods/agenttrail/feed.js'
++import { attachHosBinding } from '../bin/lib/hos-attribution.mjs'
++import { cleanBoard, Feed } from '../herdr/agenttrail/mods/agenttrail/feed.js'
 +import { taskDetails } from '../herdr/agenttrail/mods/agenttrail/graph.js'
 +import { freePortBase, startMap, stopAll, tempWorld, until } from './helpers.mjs'
 +
@@ -231,6 +367,16 @@ index 0000000..12104e3
 +  '  by: check-hos',
 +  '- [ ] Ambiguous duplicate {#duplicate}',
 +  '  by: check-hos',
++  '- [ ] Remote-only assignment {#remote-only}',
++  '  by: remote-worker',
++  '- [ ] Expired remote scope {#remote-expired}',
++  '  by: remote-worker',
++  '- [ ] Future remote scope {#remote-future}',
++  '  by: remote-worker',
++  '- [ ] Invalid remote scope {#remote-invalid}',
++  '  by: remote-worker',
++  '- [ ] Unselected remote scope {#remote-unselected}',
++  '  by: remote-worker',
 +].join('\n')
 +let world, foreign, map, sibling
 +const task = (board, id = 'review-hos') => board.plan.find(n => n.id === id)
@@ -242,14 +388,19 @@ index 0000000..12104e3
 +  fs.writeFileSync(executable, `#!/usr/bin/env node
 +const [repoFlag, repo, taskFlag, id] = process.argv.slice(2)
 +if (repoFlag !== '--repo' || repo !== process.env.FIXTURE_REPO || taskFlag !== '--task') process.exit(2)
-+const assignments = {'review-hos': 'check-hos', 'other-task': 'wrong-worker', 'duplicate': 'check-hos'}
++const assignments = {'review-hos': 'check-hos', 'other-task': 'wrong-worker', 'duplicate': 'check-hos',
++                     'remote-only':'remote-worker', 'remote-expired':'remote-worker', 'remote-future':'remote-worker',
++                     'remote-invalid':'remote-worker', 'remote-unselected':'remote-worker'}
 +if (!assignments[id]) process.exit(2)
-+console.log(JSON.stringify({task_id: id, assignment: assignments[id], agent: 'opencode', session_id: 'ses_fixture1',
-+                            unapproved: 'PRIVATE EXTRA METADATA'}))
++const remote_worker = {address: id === 'remote-invalid' ? '/private/terminal' : 'peer/t2', memory_current_bytes: 12 * 2 ** 20,
++                       observed_unix_ms: id === 'remote-expired' ? 1 : id === 'remote-future' ? Number.MAX_SAFE_INTEGER : Date.now()}
++const local = id.startsWith('remote-') ? {} : {agent: 'opencode', session_id: 'ses_fixture1'}
++console.log(JSON.stringify({task_id: id, assignment: assignments[id], ...local, remote_worker, unapproved: 'PRIVATE EXTRA METADATA'}))
 +`, { mode: 0o700 })
 +  const base = await freePortBase()
 +  const args = ['--hos-exporter', executable, '--hos-task', 'review-hos', '--hos-task', 'other-task',
-+                '--hos-task', 'missing-session', '--hos-task', 'duplicate']
++                '--hos-task', 'missing-session', '--hos-task', 'duplicate', '--hos-task', 'remote-only',
++                '--hos-task', 'remote-expired', '--hos-task', 'remote-future', '--hos-task', 'remote-invalid']
 +  const env = { FIXTURE_REPO: world.repo }
 +  map = await startMap({ repo: world.repo, home: world.home, base, args, env })
 +  sibling = await startMap({ repo: foreign.repo, home: foreign.home, base, port: base + 1, args, env })
@@ -267,8 +418,22 @@ index 0000000..12104e3
 +  assert.equal(task(board, 'missing-session').hosSession, undefined)
 +  assert.equal(task(board, 'duplicate').hosSession, undefined)
 +  const clean = cleanBoard(board)
-+  assert.deepEqual(taskDetails(clean, task(clean), () => '').rows,
-+                   [{ label: 'OpenCode ses_fixture1', meta: 'HOS' }])
++  const sample = task(clean).hosRemoteWorker
++  assert.deepEqual(sample, { assignment: 'check-hos', address: 'peer/t2', memory_current_bytes: 12 * 2 ** 20,
++                             observed_unix_ms: sample.observed_unix_ms })
++  assert.deepEqual(taskDetails(clean, task(clean), () => '', sample.observed_unix_ms + 3000).rows,
++                   [{ label: 'OpenCode ses_fixture1', meta: 'HOS' },
++                    { label: 'Remote worker peer/t2 · 12.0 MiB', meta: '3s ago' }])
++})
++
++test('only approved fresh remote-only details survive exporter intake', async () => {
++  const board = await map.model()
++  assert.equal(task(board, 'remote-only').hosSession, undefined)
++  assert.equal(task(board, 'remote-only').hosRemoteWorker.address, 'peer/t2')
++  for (const id of ['other-task', 'duplicate', 'missing-session', 'remote-expired', 'remote-future', 'remote-invalid', 'remote-unselected']) {
++    assert.equal(task(board, id).hosRemoteWorker, undefined, id)
++  }
++  assert.ok(!JSON.stringify(board).includes('/private/terminal'))
 +})
 +
 +test('generic hooks cannot supply task attribution and Claude runs retain their behavior', async () => {
@@ -276,11 +441,15 @@ index 0000000..12104e3
 +                           hook_event_name: 'SessionStart', source: 'startup' })
 +  await map.post('/hook', { cwd: world.repo, session_id: 'ses_untrusted', agent: 'opencode',
 +                           hook_event_name: 'SessionStart', task_id: 'review-hos',
-+                           hosSession: { assignment: 'check-hos', id: 'ses_untrusted' } })
++                           hosSession: { assignment: 'check-hos', id: 'ses_untrusted' },
++                           hosRemoteWorker: { assignment: 'check-hos', address: 'private/t2',
++                                              memory_current_bytes: 0, observed_unix_ms: Date.now() } })
 +  const board = await map.model()
 +  assert.equal(board.runs.find(run => run.id === 'claude-1').provider, 'claude')
 +  assert.equal(task(board).hosSession.id, 'ses_fixture1')
++  assert.equal(task(board).hosRemoteWorker.address, 'peer/t2')
 +  assert.equal(board.runs.find(run => run.id === 'ses_untrusted').hosSession, undefined)
++  assert.equal(board.runs.find(run => run.id === 'ses_untrusted').hosRemoteWorker, undefined)
 +})
 +
 +test('another projects board and its world view do not expose the HOS binding', async () => {
@@ -290,6 +459,8 @@ index 0000000..12104e3
 +    return response.find(board => board.port === map.port)
 +  }, 'peer board')
 +  assert.equal(task(peer).hosSession, undefined)
++  assert.equal(task(peer).hosRemoteWorker, undefined)
++  assert.equal(task(peer, 'remote-only').hosRemoteWorker, undefined)
 +})
 +
 +test('changing the plan owner withdraws the binding', async () => {
@@ -299,6 +470,58 @@ index 0000000..12104e3
 +    return current?.by === 'different-worker' && current
 +  }, 'changed plan owner')
 +  assert.equal(row.hosSession, undefined)
++  assert.equal(row.hosRemoteWorker, undefined)
++})
++
++test('remote observations expire at the daemon and on both task detail surfaces', () => {
++  const observed = 1_000_000
++  const worker = { address: 'Pinned-peer/t0a', memory_current_bytes: 4 * 2 ** 20, observed_unix_ms: observed }
++  const node = { id: 'ready', level: 'task', parent: 'component', by: 'remote-worker' }
++  const bindings = new Map([[node.id, { assignment: node.by, id: null, remoteWorker: worker }]])
++  assert.ok(attachHosBinding(node, bindings, observed + 20_000).hosRemoteWorker)
++  assert.equal(attachHosBinding(node, bindings, observed + 20_001).hosRemoteWorker, undefined)
++  assert.equal(attachHosBinding(node, bindings, observed - 1).hosRemoteWorker, undefined)
++  assert.equal(attachHosBinding({ ...node, by: 'different' }, bindings, observed).hosRemoteWorker, undefined)
++
++  const selected = attachHosBinding(node, bindings, observed)
++  const board = { port: 53, plan: [{ id: 'component', level: 'component' }, selected] }
++  let now = observed
++  const feed = new Feed({ now: () => now })
++  assert.equal(feed.settle('map', '/project', 53, board), true)
++  assert.equal(feed.settle('map', '/project', 53, board), false)
++  now += 3000
++  assert.equal(feed.settle('map', '/project', 53, board), true)
++  const page = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8')
++  const fn = name => {
++    const start = page.indexOf(`function ${name}(`)
++    return page.slice(start, start + 1 + page.slice(start + 1).search(/\n(?:function |window\.)/))
++  }
++  const render = new Function('board', 'cell', 'now', `
++    const Date = { now: () => now }, ago = () => '0s', esc = s => s, boardsAll = () => [board]
++    const detail = { dataset: { detail: '53:component' }, querySelectorAll: s => s === '[data-dl-task]' ? [cell] : [] }
++    const document = { querySelectorAll: s => s === 'g.graph-detail[data-detail]' ? [detail] : [] }
++    ${fn('graphTaskDetailRows')}
++    ${fn('renderObserved')}
++    renderObserved()
++  `)
++  const cell = { dataset: { dlTask: '53:ready' }, innerHTML: '' }
++  render(board, cell, observed + 20_000)
++  assert.match(cell.innerHTML, /Remote worker Pinned-peer\/t0a · 4\.0 MiB.*20s ago/)
++  assert.match(taskDetails(board, selected, () => '', observed + 20_000).rows[0].label, /4\.0 MiB/)
++  render(board, cell, observed + 20_001)
++  assert.doesNotMatch(cell.innerHTML, /Pinned-peer/)
++  assert.deepEqual(taskDetails(board, selected, () => '', observed + 20_001).rows,
++                   [{ label: 'No activity recorded yet', meta: '' }])
++
++  for (const changes of [{ address: 'peer/t1\n' }, { address: 'peer/t<script>' },
++                         { memory_current_bytes: 2 ** 50 + 1 }, { memory_current_bytes: 1.5 },
++                         { memory_current_bytes: -1 }, { path: '/private/path' }]) {
++    const invalid = { ...selected, hosRemoteWorker: { ...selected.hosRemoteWorker, ...changes } }
++    const scope = { ...board, plan: [board.plan[0], invalid] }
++    assert.equal(taskDetails(scope, invalid, () => '', observed).rows[0].label, 'No activity recorded yet')
++    render(scope, cell, observed)
++    assert.doesNotMatch(cell.innerHTML, /Remote worker/)
++  }
 +})
 +
 +test('real HOS exporter proves a linked-worktree session', { skip: !process.env.HOS_TEST_REAL_EXPORTER }, async () => {

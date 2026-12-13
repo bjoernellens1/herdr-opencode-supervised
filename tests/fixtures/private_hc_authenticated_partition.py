@@ -11,9 +11,11 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess as sp
 import sys
 import tempfile
+import urllib.request
 import uuid
 
 from private_hc_delegation import (
@@ -42,6 +44,41 @@ def output(result):
 
 def unavailable(result):
     return result.returncode != 0 and json.loads(result.stderr).get("error", {}).get("kind") == "unavailable"
+
+
+def private_agenttrail(cli, plan, tasks, env, scratch, cleanup):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    log = cleanup.enter_context((scratch / "agenttrail.log").open("wb"))
+    node = shutil.which("node")
+    fail_unless(node, "a Node.js executable is required for the private Agenttrail board")
+    options = [item for task in tasks for item in ("--hos-task", task)]
+    process = sp.Popen([node, cli, plan, "--port", str(port), "--no-open",
+                        "--hos-exporter", SCRIPTS / "hos-plan-attribution", *options],
+                       env=env, stdin=sp.DEVNULL, stdout=log, stderr=log)
+
+    def retire():
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=4)
+            except sp.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=4)
+
+    cleanup.callback(retire)
+    http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def read_board():
+        fail_unless(process.poll() is None, "the private Agenttrail daemon exited")
+        try:
+            with http.open(f"http://127.0.0.1:{port}/board-lite", timeout=1) as response:
+                return json.load(response)
+        except OSError:
+            return None
+
+    return read_board
 
 
 @contextmanager
@@ -332,6 +369,23 @@ def proof(args):
                 dashboard_host_env = scratch / "dashboard-host.env"
                 dashboard_pin = scratch / "dashboard-worker.json"
                 dashboard_env = dict(ledger, HOS_HOST_ENV=str(dashboard_host_env))
+                plan_repo = scratch.resolve() / "plan"
+                plan_repo.mkdir()
+                plan_task, other_task, plan_assignment = "scoped-worker", "other-worker", "private-remote"
+                (plan_repo / "PLAN.md").write_text(
+                    "# Private worker plan\n\n## Work\n"
+                    f"- [~] Selected worker {{#{plan_task}}}\n  by: {plan_assignment}\n"
+                    f"- [ ] Other task {{#{other_task}}}\n  by: {plan_assignment}\n"
+                )
+                plan_git = ["git", "-C", plan_repo]
+                command([*plan_git, "init", "-q"], env)
+                command([*plan_git, "add", "PLAN.md"], env)
+                command([*plan_git, "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid",
+                         "commit", "--no-gpg-sign", "-qm", "Private attribution plan"], env)
+                plan_revision = output(command([*plan_git, "rev-parse", "HEAD"], env))
+                empty_assignments = scratch / "empty-plan-assignments"
+                empty_assignments.mkdir()
+                observation_pin = Path(ledger["HOS_SUPERVISOR_STATE_DIR"]) / "remote-dashboard-observation.json"
 
                 def refresh_dashboard():
                     view = output(command([SCRIPTS / "hos-dash"], dashboard_env))
@@ -351,10 +405,35 @@ def proof(args):
                     fail_unless("worker scope memory" not in view, "an unconfigured dashboard displayed worker memory")
 
                 def configure_dashboard(binding):
-                    dashboard_pin.write_bytes(canonical({"version": 1, "project": PROJECT, "action_id": ACTION,
-                                                         "spawn_pin": str(spawn_pin), "scope_fingerprint": binding}))
+                    dashboard_pin.write_bytes(canonical({"version": 2, "project": PROJECT, "action_id": ACTION,
+                                                         "spawn_pin": str(spawn_pin), "scope_fingerprint": binding,
+                                                         "plan_repo": str(plan_repo), "plan_task": plan_task,
+                                                         "plan_assignment": plan_assignment, "plan_revision": plan_revision}))
                     dashboard_pin.chmod(0o600)
                     dashboard_host_env.write_text(f"HOS_DASH_REMOTE_WORKER={shlex.quote(str(dashboard_pin))}\n")
+
+                def plan_export(task, expect=0):
+                    return command([SCRIPTS / "hos-plan-attribution", "--repo", plan_repo, "--task", task,
+                                    "--assignments-dir", empty_assignments], dashboard_env, expect=expect)
+
+                def expect_plan_attribution():
+                    info = observation_pin.lstat()
+                    fail_unless(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                                and stat.S_IMODE(info.st_mode) == 0o600,
+                                "the worker observation receipt did not remain private")
+                    observation = json.loads(observation_pin.read_bytes())
+                    report = json.loads(plan_export(plan_task).stdout)
+                    memory, time_ms = (observation[key] for key in ("memory_current_bytes", "observed_unix_ms"))
+                    fail_unless(type(memory) is int and memory > 0 and type(time_ms) is int and time_ms > 0
+                                and report == {"task_id": plan_task, "assignment": plan_assignment, "remote_worker": {
+                                    "address": qualified, "memory_current_bytes": memory, "observed_unix_ms": time_ms,
+                                }},
+                                "the export did not show only the approved task's qualified worker observation")
+                    return time_ms
+
+                def expect_plan_unavailable(task=plan_task):
+                    unavailable_export = plan_export(task, expect=2)
+                    fail_unless(not unavailable_export.stdout, "the exporter displayed a rejected worker observation")
 
                 def expect_dashboard_memory():
                     row = dashboard_worker_row(refresh_dashboard())
@@ -365,6 +444,29 @@ def proof(args):
                 expect_dashboard_inventory_only()
                 configure_dashboard(fingerprint)
                 expect_dashboard_memory()
+                first_plan_observed_ms = expect_plan_attribution()
+                expect_plan_unavailable(other_task)
+                if args.agenttrail_cli:
+                    read_board = private_agenttrail(args.agenttrail_cli, plan_repo, (plan_task, other_task),
+                                                   dashboard_env, scratch, cleanup)
+
+                    def board_has_expected_worker(sample):
+                        board = read_board()
+                        if board is None:
+                            return False
+                        tasks = {node["id"]: node for node in board["plan"] if node["level"] == "task"}
+                        if set(tasks) != {plan_task, other_task}:
+                            return False
+                        fail_unless("hosRemoteWorker" not in tasks[other_task],
+                                    "Agenttrail displayed the worker on an unrelated task")
+                        return tasks[plan_task].get("hosRemoteWorker") == sample
+
+                    def expect_board_sample():
+                        observation = json.loads(plan_export(plan_task).stdout)["remote_worker"]
+                        expected = {"assignment": plan_assignment, **observation}
+                        wait_for(lambda: board_has_expected_worker(expected), "Agenttrail did not show the approved worker", 19)
+
+                    expect_board_sample()
             else:
                 applied = controller("action-resolve", ACTION, *PIN, "--outcome", "applied", "--reference", reference)
             denied = {"granted": False, "action": applied}
@@ -400,6 +502,7 @@ def proof(args):
                             and controller("action-reserve", *approval) == denied and controller("owner") == authority,
                             "private worker, consumable grant, or authority did not survive the partition")
                 if overview_token:
+                    expect_plan_unavailable()
                     disconnected = output(command([SCRIPTS / "hos", "status", *overview_args], ledger))
                     fail_unless(f"remote: {qualified}, worker scope memory unavailable" in disconnected,
                                 "a disconnected worker displayed memory")
@@ -426,6 +529,8 @@ def proof(args):
                         "reconnect did not restore the originally authorized cores and worker")
             if overview_token:
                 expect_dashboard_memory()
+                fail_unless(expect_plan_attribution() > first_plan_observed_ms,
+                            "the exporter did not show a new dashboard observation after reconnect")
             source("send", exact, "HOS-RETRY-PINNED-REPORT")
             attempts = wait_for(lambda: (rows if (rows := callbacks()) and len(rows) >= 2 else None), "reconnected callback did not run")
             found = wait_for(lambda: marker in screen(parent), "the original source parent did not receive the report")
@@ -483,18 +588,29 @@ def proof(args):
                                 and str(spawn_pin) not in view and worker_command[-1] not in view,
                                 "the normal overview did not display a bounded memory sample for the approved worker")
                 configure_dashboard(wrong)
+                expect_plan_unavailable()
                 refused_dashboard = refresh_dashboard()
                 fail_unless("worker scope memory unavailable" in dashboard_worker_row(refused_dashboard)
                             and not re.search(r"worker scope memory [0-9]", refused_dashboard),
                             "the ordinary dashboard displayed memory with a changed fingerprint")
+                configure_dashboard(fingerprint)
+                expect_dashboard_memory()
+                expect_plan_attribution()
+                if args.agenttrail_cli:
+                    expect_board_sample()
                 dashboard_pin.unlink()
                 dashboard_host_env.write_text("")
+                expect_plan_unavailable()
                 expect_dashboard_inventory_only()
                 scope_evidence = {"worker_memory_status_and_dashboard": True, "remote_spawn_reconciled_by_hos": True,
                                   "worker_memory_unavailable_after_cut_and_wrong_fingerprint": True,
                                   "ordinary_dashboard_refresh_worker_memory_qualified": True,
                                   "ordinary_dashboard_inventory_only_without_config": True,
+                                  "agenttrail_task_bound_remote_worker_receipt_verified": True,
                                   "worker_scope_unloaded": True}
+                if args.agenttrail_cli:
+                    wait_for(lambda: board_has_expected_worker(None), "Agenttrail retained a removed worker observation", 22)
+                    scope_evidence["agenttrail_loopback_task_worker_verified"] = True
             stop_evidence = {}
             if args.source_restart_after_stop:
                 def native_on(native_env, *argv):
@@ -538,6 +654,8 @@ def main():
                         help="reconcile one delivered Stop after replacing the private source core")
     parser.add_argument("--linux-worker-overview", action="store_true",
                         help="exercise the installed-layout HOS scoped launcher and overview on two Linux hosts")
+    parser.add_argument("--agenttrail-cli", type=Path,
+                        help="also check a private loopback board using this patched Agenttrail entry point")
     parser.add_argument("--linux-worker-scope-memory", action="store_true",
                         help="attest and sample the exclusive worker cgroup using destination-local SSH control")
     parser.add_argument("--ssh-host")
@@ -553,6 +671,9 @@ def main():
         parser.error("--linux-worker-scope-memory requires --linux-ssh without the source restart arm")
     if args.linux_worker_overview and (not args.linux_ssh or args.linux_worker_scope_memory or args.source_restart_after_stop):
         parser.error("--linux-worker-overview requires --linux-ssh and runs as its own arm")
+    if args.agenttrail_cli and (not args.linux_worker_overview or not args.agenttrail_cli.is_absolute()
+                               or not args.agenttrail_cli.is_file()):
+        parser.error("--agenttrail-cli requires --linux-worker-overview and an absolute Agenttrail entry point")
     args.hc = args.hc.resolve(strict=True)
     if args.local and not args.outside_netns:
         wrapper = shutil.which("bwrap")

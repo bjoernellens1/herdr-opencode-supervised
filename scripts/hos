@@ -4028,7 +4028,7 @@ def read_remote_spawn_pin(path):
     return pin, hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def read_dashboard_worker(path):
+def read_private_dashboard_json(path):
     if not Path(path).is_absolute():
         raise ValueError("the dashboard worker requires an absolute config path")
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY
@@ -4043,8 +4043,17 @@ def read_dashboard_worker(path):
     if not isinstance(pairs, tuple):
         raise ValueError("the dashboard worker config must be an object")
     config = dict(pairs)
-    if (len(config) != len(pairs) or config.keys() != {"version", "project", "action_id", "spawn_pin", "scope_fingerprint"}
-            or type(config["version"]) is not int or config["version"] != 1):
+    if len(config) != len(pairs):
+        raise ValueError("the dashboard worker config repeats a field")
+    return config
+
+
+def read_dashboard_worker(path):
+    config = read_private_dashboard_json(path)
+    fields = {"version", "project", "action_id", "spawn_pin", "scope_fingerprint"}
+    version = config.get("version")
+    if type(version) is not int or version not in (1, 2) or config.keys() != (fields | (
+            {"plan_repo", "plan_task", "plan_assignment", "plan_revision"} if version == 2 else set())):
         raise ValueError("the dashboard worker config has an invalid schema")
     project, action, pin_path, fingerprint = (config[key] for key in ("project", "action_id", "spawn_pin", "scope_fingerprint"))
     if (not all(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", value)
@@ -4052,8 +4061,18 @@ def read_dashboard_worker(path):
             or not isinstance(pin_path, str) or not Path(pin_path).is_absolute()
             or not isinstance(fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", fingerprint)):
         raise ValueError("the dashboard worker requires an exact assignment and scope pin")
+    binding = None
+    if version == 2:
+        repo, task, assignment, revision = (config[key] for key in
+                                           ("plan_repo", "plan_task", "plan_assignment", "plan_revision"))
+        if (not isinstance(repo, str) or not Path(repo).is_absolute() or str(Path(repo).resolve(strict=True)) != repo
+                or not isinstance(task, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", task)
+                or not isinstance(assignment, str) or not NAME_RE.fullmatch(assignment)
+                or not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", revision)):
+            raise ValueError("the dashboard worker requires a canonical plan root, task and assignment")
+        binding = (repo, task, assignment, revision)
     pin, digest = read_remote_spawn_pin(pin_path)
-    return project, action, pin, digest, fingerprint
+    return (project, action, pin, digest, fingerprint), binding
 
 
 def herdr_source_core(connection, deadline):
@@ -4215,9 +4234,13 @@ def remote_memory_text(values):
     return f"host memory {usage}"
 
 
-def remote_action_db_uri():
+def remote_supervisor_state():
     state = Path(os.environ.get("HOS_SUPERVISOR_STATE_DIR") or HOME / ".local/state/hos/supervisor")
-    return (state / "supervisor.db").absolute().as_uri() + "?mode=ro"
+    return state.absolute()
+
+
+def remote_action_db_uri():
+    return (remote_supervisor_state() / "supervisor.db").as_uri() + "?mode=ro"
 
 
 def applied_remote_worker_action(project, action):
@@ -4274,6 +4297,17 @@ def remote_worker_memory_sample(result, nonce, token, terminal, fingerprint):
     return binding, amount
 
 
+def exact_remote_worker(snapshot, pin, project, action, worktree, address):
+    if connected_resource_route(snapshot, pin["peer"], pin["core"]) != tuple(pin["route"]):
+        raise RuntimeError("the approved worker route changed")
+    row = remote_spawn_terminal(snapshot, pin, project, action, worktree, pin["parent"])
+    pid, created = row.get("pid"), row.get("created_ms")
+    if (row["address"] != address or row.get("state") != "live" or type(pid) is not int or pid <= 1
+            or type(created) is not int or created <= 0):
+        raise RuntimeError("no exact live worker for the approved scope")
+    return pid, created
+
+
 def remote_worker_memory_snapshot(project, action, pin, digest, fingerprint=None):
     """Probe a single approved native worker over its original source and destination route."""
     alias, core = pin["peer"], pin["core"]
@@ -4294,23 +4328,11 @@ def remote_worker_memory_snapshot(project, action, pin, digest, fingerprint=None
         if scope is None:
             return report
         launcher, token = scope
-        route = tuple(pin["route"])
-
-        def exact_worker(snapshot):
-            if connected_resource_route(snapshot, alias, core) != route:
-                raise RuntimeError("the approved worker route changed")
-            row = remote_spawn_terminal(snapshot, pin, project, action, worktree, pin["parent"])
-            pid, created = row.get("pid"), row.get("created_ms")
-            if (row["address"] != address or row.get("state") != "live" or type(pid) is not int or pid <= 1
-                    or type(created) is not int or created <= 0):
-                raise RuntimeError("no exact live worker for the approved scope")
-            return pid, created
-
         with authenticated_herdr_connection(8) as (connection, deadline):
             if herdr_source_core(connection, deadline) != pin["source_core"]:
                 return report
             before = herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=2)
-            pid, created = exact_worker(before)
+            pid, created = exact_remote_worker(before, pin, project, action, worktree, address)
             nonce = uuid.uuid4().hex
             command = ["/usr/bin/python3", "-I", "-S", "-c", REMOTE_WORKER_SCOPE_REPORTER, launcher,
                        "sample", "--token", token, "--terminal", terminal, "--core", core, "--pid", str(pid), "--nonce", nonce]
@@ -4322,9 +4344,11 @@ def remote_worker_memory_snapshot(project, action, pin, digest, fingerprint=None
             if sample is None:
                 return report
             after = herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=4)
-            if exact_worker(after) != (pid, created) or applied_remote_worker_action(project, action) != approved:
+            if (exact_remote_worker(after, pin, project, action, worktree, address) != (pid, created)
+                    or applied_remote_worker_action(project, action) != approved):
                 return report
-            report.update(scope_fingerprint=sample[0], memory_current_bytes=sample[1], inventory=after)
+            report.update(scope_fingerprint=sample[0], memory_current_bytes=sample[1], inventory=after,
+                          pid=pid, created_ms=created)
     except (OSError, ValueError, TypeError, AttributeError, ImportError, RecursionError, RuntimeError, sqlite3.Error):
         pass
     return report
@@ -4452,17 +4476,113 @@ def remote_status_lines(*, remote_memory=None, remote_worker_memory=None):
     return lines + fallback
 
 
+DASHBOARD_WORKER_SETTING = "HOS_DASH_REMOTE_WORKER"
+DASHBOARD_OBSERVATION_TTL_MS = 20_000
+
+
+def dashboard_observation_path():
+    state = remote_supervisor_state()
+    info = state.lstat()
+    if (state.resolve(strict=True) != state or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+        raise ValueError("the dashboard observation requires a user-owned HOS state directory")
+    return state / "remote-dashboard-observation.json"
+
+
+def dashboard_selection_digest(selection, binding):
+    project, action, _pin, digest, fingerprint = selection
+    data = json.dumps([*binding, project, action, digest, fingerprint], separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def publish_dashboard_observation(selection, binding, measurement):
+    if binding is None:
+        return
+    temp = None
+    try:
+        path = dashboard_observation_path()
+        record = {"selection": dashboard_selection_digest(selection, binding),
+                  "observed_unix_ms": time.time_ns() // 1_000_000}
+        for key in ("address", "pid", "created_ms", "memory_current_bytes"):
+            record[key] = measurement.get(key)
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".remote-dashboard-", delete=False) as stream:
+            temp = Path(stream.name)
+            json.dump(record, stream)
+        os.replace(temp, path)
+    except (OSError, ValueError):
+        pass
+    finally:
+        if temp is not None:
+            with contextlib.suppress(OSError):
+                temp.unlink(missing_ok=True)
+
+
+def dashboard_worker_attribution(repo, task, assignment):
+    """Read a recent dashboard observation and verify the live native identity locally."""
+    try:
+        path = host_env().get(DASHBOARD_WORKER_SETTING)
+        if not path:
+            return None
+        selection, binding = read_dashboard_worker(path)
+        if binding is None or binding[:3] != (str(repo), task, assignment):
+            return None
+        project, action, pin, digest, _fingerprint = selection
+        receipt_path = dashboard_observation_path()
+        record = read_private_dashboard_json(receipt_path)
+        if record.get("selection") != dashboard_selection_digest(selection, binding):
+            return None
+        address, pid, created, amount, observed = (record.get(key) for key in
+                                                  ("address", "pid", "created_ms", "memory_current_bytes", "observed_unix_ms"))
+        if (not all(type(value) is int for value in (pid, created, amount, observed))
+                or not 0 <= amount <= 1 << 50 or not 0 <= time.time_ns() // 1_000_000 - observed < DASHBOARD_OBSERVATION_TTL_MS
+                or not isinstance(address, str) or not re.fullmatch(rf"{re.escape(pin['peer'])}/t[0-9a-z]+", address)):
+            return None
+        worktree = hashlib.sha256(os.fsencode(pin["cwd"])).hexdigest()
+        reference = f"{pin['core']}:{address.split('/', 1)[1]}"
+        approved = (f"worktree:{pin['core']}:{worktree}", reference, digest)
+        if applied_remote_worker_action(project, action) != approved:
+            return None
+        git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        git_command = ["git", "--no-replace-objects", "-C", str(repo)]
+        head_command = [*git_command, "rev-parse", "--verify", "HEAD"]
+        head = sp.check_output(head_command, env=git_env, stderr=sp.DEVNULL, timeout=.5, text=True).strip()
+        git = sp.run([*git_command, "merge-base", "--is-ancestor", binding[3], head],
+                     env=git_env, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=.5, check=False)
+        if git.returncode:
+            return None
+        with authenticated_herdr_connection(.75) as (connection, deadline):
+            if herdr_source_core(connection, deadline) != pin["source_core"]:
+                return None
+            inventory = herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=2)
+            if exact_remote_worker(inventory, pin, project, action, worktree, address) != (pid, created):
+                return None
+        if (sp.check_output(head_command, env=git_env, stderr=sp.DEVNULL, timeout=.5, text=True).strip() != head
+                or applied_remote_worker_action(project, action) != approved
+                or host_env().get(DASHBOARD_WORKER_SETTING) != path
+                or read_dashboard_worker(path) != (selection, binding)
+                or read_private_dashboard_json(receipt_path) != record
+                or not 0 <= time.time_ns() // 1_000_000 - observed < DASHBOARD_OBSERVATION_TTL_MS):
+            return None
+        return {"address": address, "memory_current_bytes": amount, "observed_unix_ms": observed}
+    except (OSError, ValueError, TypeError, AttributeError, ImportError, RecursionError, RuntimeError,
+            sqlite3.Error, sp.SubprocessError):
+        return None
+
+
 def remote_dashboard_lines():
-    setting = "HOS_DASH_REMOTE_WORKER"
-    path = host_env().get(setting)
+    path = host_env().get(DASHBOARD_WORKER_SETTING)
     if not path:
         return remote_status_lines()
     try:
-        selection = read_dashboard_worker(path)
+        selection, binding = read_dashboard_worker(path)
         measurement = remote_worker_memory_snapshot(*selection)
         lines = remote_status_lines(remote_worker_memory=measurement)
-        if host_env().get(setting) == path and read_dashboard_worker(path) == selection:
-            return lines
+        if (host_env().get(DASHBOARD_WORKER_SETTING) == path
+                and read_dashboard_worker(path) == (selection, binding)):
+            publish_dashboard_observation(selection, binding, measurement)
+            if binding is None or (host_env().get(DASHBOARD_WORKER_SETTING) == path
+                                   and read_dashboard_worker(path) == (selection, binding)):
+                return lines
     except (OSError, ValueError, RecursionError):
         pass
     return remote_status_lines() + ["remote: configured worker sampling unavailable"]

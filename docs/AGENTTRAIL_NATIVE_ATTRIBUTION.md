@@ -19,6 +19,37 @@ route, transcript access or change to Claude and Codex log ingestion is required
 Session bindings are available on the owning board's loopback model and are
 stripped from peer boards' aggregate views.
 
+## Remote worker observations
+
+Select one approved Linux worker in the [HOS dashboard configuration](bench/HERDR_PRIVATE_ROUTING.md#display-memory-for-an-approved-remote-worker).
+For Agenttrail attribution, set the JSON version to `2` and add these fields.
+
+| Field | Value |
+| --- | --- |
+| `plan_repo` | Absolute canonical path to the Git worktree that owns PLAN.md |
+| `plan_revision` | Full commit ID in the ancestry of that worktree's HEAD |
+| `plan_task` | Unique task ID in PLAN.md |
+| `plan_assignment` | Exact `by:` value of that task |
+
+Pass the same task ID as one of the daemon's `--hos-task` arguments. Each
+successful dashboard refresh stores one private observation in the source
+supervisor state directory. Keep the dashboard and exporter on the same
+source Herdr socket and HOS supervisor state directory. The exporter
+checks the selected plan, applied spawn, live route and worker identity
+against the receipt using local reads. Agenttrail displays the qualified
+worker address, cgroup memory and observation age on the owning task.
+Observations expire after 20 seconds. Aggregate peer boards omit the
+worker observation.
+
+The private two-host verification drives the native dashboard, real HOS
+exporter and patched board with the same worker scope.
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --linux-ssh --linux-worker-overview --hc /absolute/path/to/hc \
+  --ssh-host approved-linux-alias --agenttrail-cli /path/to/agenttrail/bin/agenttrail.mjs
+```
+
 ## Reproduce in a separate source worktree
 
 Apply the patch from an Agenttrail checkout at `3785d4e`.

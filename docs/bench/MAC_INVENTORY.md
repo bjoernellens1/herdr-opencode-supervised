@@ -533,12 +533,26 @@ oMLX API reached readiness in 12.403 seconds using the Qwen4
 headers and the verified draft. It listed
 `Qwen4-35B-A3B-UD-IQ2_XXS` with a 4,096-token limit. The status route
 reported the model unloaded. The listener closed and host memory
-pressure was normal after cleanup. This measures API discovery. The
-full Qwen4 model still needs to load and generate on the Mac.
+pressure was normal after cleanup. That run measured API discovery.
 
-Prioritize one oMLX text and tool round trip with the verified full
-GGUF pair through Splash. Use one concurrent request with persistent
-cache and ANE prefill disabled. The GGUF path uses DFlash2. For a
+The full GGUF pair passed SHA-256 verification before native inference on
+the M5 Pro. The private oMLX 0.8.6rc1 endpoint used Splash 1.8.1 and the
+pinned DFlash2 draft. The API advertised 4,096 tokens with one concurrent
+request. Persistent caching and ANE prefill were disabled.
+
+| Check | Result |
+| --- | --- |
+| Plain reply | Returned the exact active value `LIME` |
+| Tool round trip | Called `lookup_record` with `HOS-27` and returned the tool's exact `READY` status |
+| Reported cold model load | 26.18 s |
+| Warm tool turn and follow-up | 0.293 s and 0.064 s end to end |
+| Native memory pressure | Warning during the run, normal after teardown |
+| Sampled swap growth | 0 MiB |
+| Cleanup | Private API listener closed |
+
+The longest request used 252 prompt tokens. This qualifies the short text
+and structured tool path on this checkpoint. The full 4K working window,
+sustained coding and concurrent inference still need measurement. For a
 matched native oMLX MTP versus DFlash2 comparison, qualify a compatible
 MLX checkpoint with its MTP head and run both modes on that same
 checkpoint. Control the prompt, context, reasoning and generation
@@ -546,16 +560,30 @@ limits. Record prefill, decode time, draft acceptance and tool
 success. The existing direct llama.cpp fixture remains an optional
 comparison. [Native oMLX MTP and DFlash2](https://github.com/jundot/omlx/releases/tag/v0.8.6rc1)
 
+#### Qwen4 and ANE coexistence check
+
+With the same Qwen4 profile, the standalone Qwen3.5-0.8B Core ML control
+returned the exact expected answer. The GPU-only arm produced 171
+matching words and took 17.56 seconds including cold load. When it
+finished, macOS still reported warning pressure. The existing ANE guard
+refused to start a second Core ML turn with Qwen4 resident, so there was
+no overlapping generation. The new standalone sample did not capture
+ANE dispatch. The earlier exact-runner sample remains the placement
+evidence. Swap was flat, the private listener closed, and pressure
+returned to normal.
+
 #### Matched native oMLX speculation benchmark
 
 [The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the
 maintainer's native Qwen4 oQ2.5h checkpoint. The release image matched its
-published SHA-256 on the staging host. The checkpoint's index declares
+published SHA-256 on the Mac. The signed 0.8.6rc2 runtime accepted both
+MTP and DFlash2 in its metadata-only eligibility checks at 4K. The checkpoint's index declares
 76 MTP tensors. Its tokenizer and processor Python files have the
 same Git blob IDs as the upstream Qwen checkpoint. The publisher
 lists about 14.0 GiB of weights in RAM with SSD n-gram offload enabled,
 plus runtime buffers and the KV cache. The pinned checkpoint takes
-about 26.0 GiB on disk. Mac admission and speed remain open.
+about 26.0 GiB on disk. That separate download was paused during Mac storage
+cleanup. Weight loading, memory admission and comparative inference remain open.
 [Release notes](https://github.com/jundot/omlx/releases/tag/v0.8.6rc2) · [Pinned MLX checkpoint](https://huggingface.co/Jundot/Qwen4-35B-A3B-oQ2.5h-mtp/tree/eef9f15679a025e29e548d878247ffee077db964)
 
 Use the native MLX engine and one 4K slot for both trials. Enable
@@ -563,4 +591,4 @@ Use the native MLX engine and one 4K slot for both trials. Enable
 arms. Enable `mtp_enabled` for Lightning MTP or `dflash_enabled` with
 the pinned RadixArk draft for DFlash2. Verify active speculation on
 each timed request and preserve the same prompts, sampling,
-reasoning, and cache policy. Run the existing GGUF smoke first.
+reasoning, and cache policy.

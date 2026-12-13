@@ -14,6 +14,7 @@ import signal
 import stat
 import subprocess as sp
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 import uuid
@@ -123,7 +124,8 @@ def usage_summary(rows, sid, request_count):
     require(all(row.get("source") == "agent" and row.get("status") == 200 and
                 row.get("reported_opencode_session_sha256") in (None, session_digest) for row in gpu),
             "unexpected GPU source, status or other native session during E1")
-    qualified = request_count is not None and len(gpu) == request_count
+    qualified = bool(gpu) and len(gpu) == request_count and all(
+        row.get("reported_opencode_session_sha256") == session_digest for row in gpu)
 
     def total(key, minimum=0):
         values = [row.get(key) for row in gpu]
@@ -133,8 +135,7 @@ def usage_summary(rows, sid, request_count):
     return {"native_requests": request_count, "local_prompt_tokens": total("prompt_tokens", 1),
             "local_generated_tokens": total("completion_tokens", 1), "cached_prompt_tokens": total("cached_tokens"),
             "reasoning_tokens": total("reasoning_tokens"),
-            "gateway_session_digest_verified": qualified and all(
-                row.get("reported_opencode_session_sha256") == session_digest for row in gpu)}
+            "gateway_session_digest_verified": qualified}
 
 
 def verify_assets(installed, binaries):
@@ -217,6 +218,7 @@ def measure_turn(args, lane, worktree, prompt, env, native, terminal, core, pid,
                     "unexpected ordinary GPU traffic or registration during E1")
             if (running and fixture.marker_ready(current) and (current["status"]["state"] == "done"
                     or type(current.get("turn")) is int and current["turn"] > sent["turn"])):
+                require(time.monotonic() < deadline, "native E1 did not complete before the benchmark deadline")
                 break
             time.sleep(0.2)
         else:
@@ -333,10 +335,10 @@ def run(args, worktree, prompt, proof):
 
 
 def save_receipt(output, proof):
-    temporary = output / ".receipt.json.tmp"
-    with temporary.open("x") as stream:
-        stream.write(json.dumps(proof, indent=2) + "\n")
-    temporary.replace(output / "receipt.json")
+    with tempfile.TemporaryDirectory(dir=output, prefix=".receipt-") as directory:
+        temporary = Path(directory) / "receipt.json"
+        temporary.write_text(json.dumps(proof, indent=2) + "\n")
+        temporary.replace(output / "receipt.json")
 
 
 def main(argv=None):

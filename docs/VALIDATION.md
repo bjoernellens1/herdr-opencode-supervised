@@ -742,3 +742,25 @@ Installed Codex 0.177.1 then published a branch-qualified capture with a
 scripted local provider. The exact receipt replayed and attached once,
 and the fixture refused a stale approval. The approved ref matched the
 native startup rollout. [Handover procedure](CONTEXT_HANDOVER.md)
+
+### Installed shared Pi policy and remote attribution guard, 2026-12-14
+
+The workstation activated `0263a889081c25fd13f887b34ed93f156cfbeb23`.
+The offline suite and main CI passed. All 34 runtime scripts matched, and
+all 71 rollback entries verified. The host profile, OpenCode configuration
+and gateway invocation stayed unchanged. Both accelerator lanes were idle
+and free at the activation boundary.
+[Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49177283714)
+
+Eligible new shared workers use Pi when the gateway proves it already owns
+a healthy Q4/MTP 128K single-slot text backend. A separate private native
+assignment selected Pi implicitly and completed one physical Gufo request
+under exclusive experiment leases. The installed-package private handback
+also preserved its gateway owner and recorded one generation-3 successor
+acknowledgment with scripted inference. The ordinary installed two-turn
+implicit-selection comparison remains open.
+[Shared Pi proof and replay instructions](bench/GUFO_MANAGED_Q4_SHARING.md#implicit-shared-selection)
+
+The installed remote overview preserves native rows while withholding HOS
+assignment attribution from aliases that share one core ID. The regression
+covers a connected or unreachable duplicate alias and a separate unique peer.

@@ -865,6 +865,39 @@ def quota_state(rows, now, max_age, source=None):
             "signal_id": newest["id"], "since": newest["ts"]}
 
 
+def exhaustion_for_expired_codex_recovery(db, project, recovery, now):
+    if not (type(recovery["ts"]) in (int, float) and now - recovery["ts"] >= DEFAULT_QUOTA_MAX_AGE):
+        return None
+    activation = db.execute(
+        "SELECT a.*, staged.exhausted_id AS rebound_episode FROM owner o "
+        "JOIN managed_handbacks h ON h.project=o.project AND h.generation=o.generation-1 "
+        "AND h.local_holder=o.holder AND h.state='aborted' "
+        "JOIN activations a ON a.id=h.activation_id AND a.project=h.project AND a.source='codex' "
+        "AND a.state='active' AND a.local_holder=h.local_holder AND a.cloud_holder=h.cloud_holder "
+        "JOIN verified_activation_feeds f ON f.attempt_id=a.id "
+        "JOIN activation_rebinds b ON b.project=o.project AND b.activation_id=a.id "
+        "AND b.generation=o.generation AND b.terminal=a.terminal "
+        "JOIN quota_recoveries staged ON staged.signal_id=h.recovery_id "
+        "WHERE o.project=? AND o.state='active'",
+        (project,),
+    ).fetchone()
+    if activation is None:
+        return None
+    try:
+        exhausted_id = require_handback_recovery(db, activation, recovery["id"], now, require_fresh=False)
+    except Conflict:
+        return None
+    if exhausted_id != activation["rebound_episode"]:
+        return None
+    pin = (activation["cloud_holder"], activation["cloud_generation"])
+    original = activation_feed_row(db, project, "codex", now, activation["signal_id"])
+    exhausted = activation_feed_row(db, project, "codex", now, exhausted_id)
+    if (not is_verified_feed_row(original, "codex", pin) or not is_verified_feed_row(exhausted, "codex", pin)
+            or original["scope"] != exhausted["scope"] or original["scope"] != recovery["scope"]):
+        return None
+    return {**dict(exhausted), "supersedes_recovery": recovery["id"]}
+
+
 def recovery_exhaustion(db, project, source, now, *, require_authority=False):
     current = db.execute(
         "SELECT s.id, s.kind, s.ts, s.detail, p.holder, p.generation, p.natural_key, q.scope FROM signals s "
@@ -874,7 +907,11 @@ def recovery_exhaustion(db, project, source, now, *, require_authority=False):
         "ORDER BY s.ts DESC, s.id DESC LIMIT 1",
         (project, source, *QUOTA_KINDS),
     ).fetchone()
-    if current is None or current["kind"] != "quota_exhausted" or current["ts"] is None:
+    if current is None or current["ts"] is None:
+        return None
+    if current["kind"] != "quota_exhausted":
+        if require_authority and source == "codex":
+            return exhaustion_for_expired_codex_recovery(db, project, current, now)
         return None
     pin = (current["holder"], current["generation"])
     if now - current["ts"] < DEFAULT_QUOTA_MAX_AGE:
@@ -929,6 +966,7 @@ def cmd_signal(args):
     expected = args.expect_exhausted
     if expected is not None and (expected < 1 or args.kind != "quota_recovered"):
         raise Usage("--expect-exhausted requires a positive signal ID and quota_recovered")
+    expected_recovery = args.expect_superseded_recovery
     expected_pin = (args.expect_holder, args.expect_generation)
     if args.expect_unmanaged and (
         expected_pin != (None, None) or args.source != "codex"
@@ -949,6 +987,9 @@ def cmd_signal(args):
         or not HANDOVER_DIGEST.fullmatch(account_scope)
     ):
         raise Usage("account scope requires a pinned Codex quota observation and a SHA-256 digest")
+    if expected_recovery is not None and (expected is None or account_scope is None
+                                          or not 1 <= expected_recovery < 2**63):
+        raise Usage("--expect-superseded-recovery requires a positive signal ID and account-scoped matched recovery")
     detail = args.detail if args.detail is not None else "{}"
     try:
         parsed = json.loads(detail)
@@ -960,6 +1001,7 @@ def cmd_signal(args):
         raise Usage("--detail must be at most 2000 bytes")
     dedupe = args.dedupe or uuid.uuid4().hex
     storage_key = dedupe
+    supersedes_recovery = None
     db = connect(args.project)
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -972,13 +1014,18 @@ def cmd_signal(args):
         if expected is not None:
             current = recovery_exhaustion(db, args.project, args.source, time.time(),
                                           require_authority=account_scope is not None)
+            supersedes_recovery = dict(current).get("supersedes_recovery") if current is not None else None
             if (current is None or current["id"] != expected or (current["holder"], current["generation"]) != pin
                     or current["scope"] != account_scope
+                    or supersedes_recovery != expected_recovery
                     or (args.source == "claude" and is_verified_feed_row(current, args.source, pin)
                         and not claude_recovery_matches_session(detail, current["detail"]))):
                 db.rollback()
                 print(json.dumps({"stale": True}))
                 return EXIT_OK
+            if supersedes_recovery is not None:
+                storage_key = "\x00" + json.dumps(["renewed-recovery", supersedes_recovery, expected, dedupe],
+                                                   separators=(",", ":"))
         elif expected_pin != (None, None) and (
             row is None or (row["holder"], row["generation"], row["state"]) != (*expected_pin, "active")
         ):
@@ -1056,6 +1103,8 @@ def cmd_signal(args):
             db.execute("INSERT INTO quota_recoveries(signal_id, exhausted_id) VALUES (?,?)",
                        (cur.lastrowid, expected))
             record["exhausted_id"] = expected
+            if supersedes_recovery is not None:
+                record["supersedes_recovery_id"] = supersedes_recovery
         journal(db, args.project, "signal", record)
         db.commit()
         print(json.dumps({"id": cur.lastrowid, "duplicate": False}))
@@ -1101,6 +1150,8 @@ def cmd_quota_status(args):
                                       require_authority=args.require_recovery_authority)
         if current is not None:
             status.update(status="exhausted", signal_id=current["id"], since=current["ts"])
+            if "supersedes_recovery" in current.keys():
+                status["supersedes_recovery"] = current["supersedes_recovery"]
         else:
             status.update(status="unknown", signal_id=None, since=None)
     if args.include_signal:
@@ -2136,7 +2187,7 @@ def require_handback_checkpoint(db, args, local_holder):
         raise Conflict("approved checkpoint does not match the current local generation and sequence")
 
 
-def require_handback_recovery(db, activation, signal_id, now):
+def require_handback_recovery(db, activation, signal_id, now, *, require_fresh=True):
     row = db.execute(
         "SELECT s.id, s.kind, s.ts, s.detail AS recovered_detail, e.id AS exhausted_id, e.ts AS exhausted_at, "
         "e.detail AS exhausted_detail, f.attempt_id AS verified_feed, issued.detail AS issued_detail, "
@@ -2161,7 +2212,8 @@ def require_handback_recovery(db, activation, signal_id, now):
     ).fetchone()
     if (row is None or row["id"] != signal_id or row["kind"] != "quota_recovered"
             or type(row["ts"]) not in (int, float) or type(row["exhausted_at"]) not in (int, float)
-            or not 0 <= now - row["ts"] < DEFAULT_QUOTA_MAX_AGE or row["ts"] < activation["updated"]
+            or not 0 <= now - row["ts"] or (require_fresh and now - row["ts"] >= DEFAULT_QUOTA_MAX_AGE)
+            or row["ts"] < activation["updated"]
             or row["exhausted_id"] is None or not activation["signal_id"] <= row["exhausted_id"] < row["id"]
             or not row["exhausted_at"] <= row["ts"]
             or (row["original_holder"] is not None and (row["observed_holder"], row["observed_generation"]) !=
@@ -2171,6 +2223,7 @@ def require_handback_recovery(db, activation, signal_id, now):
             or (activation["source"] == "claude" and row["verified_feed"] is not None
                 and not claude_recovery_matches_session(row["recovered_detail"], row["exhausted_detail"], row["issued_detail"]))):
         raise Conflict("original cloud source has no matching fresh recovery linked to its exhaustion")
+    return row["exhausted_id"]
 
 
 def handback_table(activation_table):
@@ -2963,6 +3016,8 @@ def main(argv=None):
     s.add_argument("--detail", default=None, help="JSON object, at most 2000 bytes (default: {})")
     s.add_argument("--expect-exhausted", type=int,
                    help="only record recovery when this source's current exhaustion has the specified ID")
+    s.add_argument("--expect-superseded-recovery", type=int,
+                   help="require the expired Codex recovery receipt observed before a scoped quota read")
     s.add_argument("--expect-holder", help="Codex owner holder pinned to the quota observation")
     s.add_argument("--expect-generation", type=int, help="Codex owner generation pinned to the quota observation")
     s.add_argument("--account-scope", help="bind a scoped Codex quota observation to an account scope digest")

@@ -463,6 +463,92 @@ class AccountProbe(unittest.TestCase):
         self.check_reads(received, 1)
         self.assertEqual([row["kind"] for row in self.signals()], ["quota_exhausted"])
 
+    def test_scoped_watch_renews_expired_recovery_after_audited_handback_abort(self):
+        episode = self.start_episode()
+        attempt = self.supervisor("activation-reserve", "--source", "codex", "--verified-feed",
+                                  "--cloud-holder", "codex:cloud", "--local-holder", "local-supervisor",
+                                  "--generation", "1", "--signal-id", str(episode),
+                                  "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')["attempt"]
+        receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        self.supervisor("activation-finalize", "--receipt",
+                        json.dumps(dict(receipt, outcome="ready", terminal="t9")))
+        self.env.update(HOS_SUPERVISOR_ID="codex:cloud", HOS_SUPERVISOR_GEN="1")
+        later = int(time.time()) + 7200
+        with self.server(poll(1, scoped_quota(20, True, later))) as received:
+            self.run_watch()
+        self.check_reads(received, 1)
+        exhausted, original_recovery = self.signals()
+        self.assertEqual(exhausted["id"], episode)
+
+        checkpoint = {"repository": "team/hos", "revision": "a" * 40, "plan": {"path": "PLAN.md", "sha256": "a" * 64},
+                      "tasks": [], "assignments": [], "pending_decisions": [], "evidence": []}
+        self.supervisor("handover-save", "--holder", "local-supervisor", "--generation", "2",
+                        "--expect-sequence", "0", input_data=json.dumps(checkpoint))
+        handback = ("--attempt", attempt["id"], "--generation", "2", "--checkpoint-sequence", "1", "--approve")
+        self.supervisor("handback-stage", *handback, "--holder", "local-supervisor",
+                        "--pending", "preserve", "--recovery-signal", str(original_recovery["id"]))
+        state = Path(self.env["HOS_SUPERVISOR_STATE_DIR"])
+        with contextlib.closing(sqlite3.connect(state / "supervisor.db")) as db, db:
+            db.execute("UPDATE signals SET ts=ts-25200")
+            db.execute("UPDATE activations SET created=created-25200, updated=updated-25200")
+        with self.assertRaises(subprocess.CalledProcessError) as expired:
+            self.supervisor("handback-claim", *handback, "--holder", "codex:cloud")
+        self.assertEqual(expired.exception.returncode, 4)
+        self.supervisor("handback-abort", *handback, "--holder", "local-supervisor")
+        status = ("quota-status", "--source", "codex", "--include-signal", "--for-recovery",
+                  "--require-recovery-authority")
+        self.assertEqual(self.supervisor(*status)["status"], "unknown")
+
+        core = "b" * 32
+        checkout = str(self.scope.parent)
+        argv = ["/opt/hos/hos", "agent", checkout]
+        launches = state / "launches"
+        launches.mkdir()
+        (launches / f"{attempt['id']}.json").write_text(json.dumps(dict(
+            receipt, core=core, phase="submitted", argv=argv, root=checkout, terminal="t9")))
+        proof = {"id": attempt["id"], "holder": "local-supervisor", "launch_generation": 2, "generation": 3,
+                 "terminal": "t9", "core": core, "cwd": checkout,
+                 "argv_sha256": hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode()).hexdigest()}
+        self.supervisor("activation-rebind", "--proof", json.dumps(proof))
+        renewable = self.supervisor(*status)
+        self.assertEqual((renewable["status"], renewable["signal_id"]), ("exhausted", episode))
+        observed_receipt = ("--expect-superseded-recovery", str(original_recovery["id"]))
+        self.assertEqual(renewable["supersedes_recovery"], original_recovery["id"])
+        self.assertEqual(self.supervisor("quota-status", "--source", "codex", "--for-recovery")["status"], "unknown")
+        replacement = ("signal", "--source", "codex", "--kind", "quota_recovered", "--dedupe", f"ok|{episode}",
+                       "--expect-exhausted", str(episode), "--expect-holder", "codex:cloud", "--expect-generation", "1")
+        self.assertEqual(self.supervisor(*replacement, *observed_receipt, "--account-scope", "0" * 64), {"stale": True})
+        self.assertEqual(self.supervisor(*replacement, "--account-scope", renewable["account_scope"]), {"stale": True})
+
+        with self.server(poll(1, scoped_quota(20, True, later))) as received:
+            self.run_watch()
+        self.check_reads(received, 1)
+        _, historical, renewed = self.signals()
+        self.assertEqual(historical["id"], original_recovery["id"])
+        self.assertEqual(renewed["kind"], "quota_recovered")
+        last_signal = [event for event in self.supervisor("journal") if event["event"] == "signal"][-1]
+        self.assertEqual(json.loads(last_signal["detail"])["supersedes_recovery_id"], original_recovery["id"])
+        self.assertEqual(self.supervisor(*replacement, *observed_receipt, "--account-scope", renewable["account_scope"]),
+                         {"stale": True})
+        with contextlib.closing(sqlite3.connect(state / "supervisor.db")) as db, db:
+            db.execute("UPDATE signals SET ts=ts-25200")
+            db.execute("UPDATE activations SET created=created-25200, updated=updated-25200")
+        self.assertEqual(self.supervisor(*status)["supersedes_recovery"], renewed["id"])
+        self.assertEqual(self.supervisor(*replacement, *observed_receipt, "--account-scope", renewable["account_scope"]),
+                         {"stale": True})
+        with self.server(poll(1, scoped_quota(20, True, later))) as received:
+            self.run_watch()
+        self.check_reads(received, 1)
+        _, _, _, renewed = self.signals()
+        self.assertEqual(self.supervisor("owner")["generation"], 3)
+        self.supervisor("handover-save", "--holder", "local-supervisor", "--generation", "3",
+                        "--expect-sequence", "1", input_data=json.dumps(checkpoint))
+        handback = ("--attempt", attempt["id"], "--generation", "3", "--checkpoint-sequence", "2", "--approve")
+        self.supervisor("handback-stage", *handback, "--holder", "local-supervisor",
+                        "--pending", "preserve", "--recovery-signal", str(renewed["id"]))
+        owner = self.supervisor("handback-claim", *handback, "--holder", "codex:cloud")["owner"]
+        self.assertEqual((owner["holder"], owner["generation"], owner["state"]), ("codex:cloud", 4, "active"))
+
     def test_scoped_recovery_survives_watcher_kill_and_overlapping_duplicate(self):
         episode = self.start_episode()
         exhausted = self.supervisor("quota-status", "--source", "codex", "--include-signal",

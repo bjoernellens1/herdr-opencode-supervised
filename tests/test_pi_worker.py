@@ -1,5 +1,6 @@
 """CPU checks for the opt-in Pi worker's trust and routing boundary."""
 
+import base64
 from contextlib import ExitStack
 from dataclasses import replace
 import fcntl
@@ -11,12 +12,14 @@ import json
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess as sp
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import zlib
 from unittest.mock import Mock, patch
 
 
@@ -27,6 +30,18 @@ with patch.object(sys, "path", [str(Path(__file__).parents[1] / "scripts"), *sys
 UUID = "01a269c6-84cd-72b8-9ab1-b3063dae8a02"
 PI_TEST_PACKAGE = os.environ.get("HOS_TEST_PI_PACKAGE")
 DUMMY_SECRET = "DUMMY_DENIED_WORKSPACE_BYTES"
+IMAGE_FIXTURES = Path(__file__).parents[1] / "docs/bench/vision-fixtures"
+
+
+def wide_png():
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    width, height = 2049, 32
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    pixels = (b"\x00" + b"\xe7\xf1\xf9" * width) * height
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
 
 
 class PiWorkerTests(unittest.TestCase):
@@ -166,6 +181,57 @@ class PiWorkerTests(unittest.TestCase):
         self.assertTrue(pi.normalized_output(lines, output, UUID))
         self.assertEqual(json.loads(output.getvalue()), {"type": "text", "sessionID": UUID, "part": {"text": "partial"}})
 
+    def test_only_exact_initial_user_images_cross_the_relay(self):
+        def image(url):
+            return {"type": "image_url", "image_url": {"url": url}}
+
+        urls = [pi.PNG_DATA_URL + value for value in ("YQ==", "Yg==")]
+        pin = tuple(hashlib.sha256(url.encode()).hexdigest() for url in urls)
+        parts = [image(url) for url in urls]
+        initial = {"role": "user", "content": parts}
+        followup = {"role": "user", "content": "continue"}
+        self.assertTrue(pi.valid_messages([initial, followup], pin, require_images=True))
+        self.assertTrue(pi.valid_messages([followup], pin))
+        self.assertFalse(pi.valid_messages([followup], pin, require_images=True))
+        for messages in ([initial | {"content": parts[::-1]}], [initial | {"content": parts[:1]}],
+                         [initial | {"content": parts + parts}], [followup, initial],
+                         [initial | {"role": "tool"}], [initial | {"content": [image("https://example.invalid")]}],
+                         [initial | {"content": [image(pi.PNG_DATA_URL + "Yw=="), parts[1]]}]):
+            with self.subTest(messages=messages):
+                self.assertFalse(pi.valid_messages(messages, pin))
+
+    def test_image_scope_and_staging_fail_before_model_use(self):
+        spec = replace(self.spec, image_files=(Path("screenshot.png"),))
+        self.assertEqual(pi.validate(spec)["image_files"], ["screenshot.png"])
+        for unsupported in (replace(spec, context=131072), replace(spec, shared=True, context=131072),
+                            replace(spec, image_files=(Path(".ssh/private.png"),)),
+                            replace(spec, image_files=(Path("../../outside.png"),)),
+                            replace(spec, image_files=spec.image_files * 2)):
+            with self.subTest(spec=unsupported), self.assertRaises(ValueError):
+                pi.validate(unsupported)
+        for index, (data, error) in enumerate(((b"not a PNG", "invalid Pi PNG"),
+                                                (b"a" * (pi.MAX_IMAGE_BYTES + 1), "combined byte limit"))):
+            control = self.root / str(index)
+            view = control / "work"
+            view.mkdir(parents=True)
+            (view / "screenshot.png").write_bytes(data)
+            with self.assertRaisesRegex(ValueError, error):
+                pi.stage_image_files(control, spec.image_files)
+        control = self.root / "linked-image"
+        view = control / "work"
+        view.mkdir(parents=True)
+        (view / "screenshot.png").symlink_to(IMAGE_FIXTURES.resolve() / "dashboard.png")
+        with self.assertRaisesRegex(ValueError, "canonical absolute"):
+            pi.stage_image_files(control, spec.image_files)
+        with (self.worktree / "screenshot.png").open("wb") as stream:
+            stream.truncate(pi.MAX_IMAGE_BYTES + 1)
+        with self.assertRaisesRegex(ValueError, "combined byte limit"):
+            pi.check_image_files(spec)
+        projection = self.root / "bounded-projection"
+        with self.assertRaisesRegex(ValueError, "combined byte limit"):
+            pi.snapshot_workspace(spec, projection, pi.role_policy(spec.role), self.stack, initial_images=True)
+        self.assertEqual((projection / "screenshot.png").stat().st_size, 0)
+
     def test_installed_policy_fallback_is_required(self):
         layout = self.root / "installed"
         policy = layout / "context/managed-chat-opencode.json"
@@ -191,6 +257,67 @@ class PiWorkerTests(unittest.TestCase):
         for args in (["init", "-q"], ["add", "."],
                      ["-c", "user.name=Pi fixture", "-c", "user.email=pi@example.invalid", "commit", "-qm", "seed"]):
             sp.run(["git", *args], cwd=self.worktree, check=True, timeout=10)
+
+    @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
+    def test_native_vision_resume_replays_only_the_approved_initial_attachments(self):
+        images = (Path("dashboard.png"), Path("latency.png"))
+        expected = []
+        for image, data in zip(images, (wide_png(), (IMAGE_FIXTURES / "latency.png").read_bytes())):
+            (self.worktree / image).write_bytes(data)
+            expected.append(pi.PNG_DATA_URL + base64.b64encode(data).decode())
+        spec = replace(self.spec, package_prefix=Path(PI_TEST_PACKAGE), image_files=images, writable_files=())
+        self.initialize_repo()
+        locks = self.locks()
+        for fd in locks:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        requests = []
+
+        class FakeGufo(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.headers.get("X-Session-Id"), request["messages"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                packet = {"id": "vision-test", "object": "chat.completion.chunk", "created": 1, "model": pi.MODEL,
+                          "choices": [{"index": 0, "finish_reason": "stop", "delta": {"content": "private vision reply"}}]}
+                self.wfile.write(f"data: {json.dumps(packet)}\n\ndata: [DONE]\n\n".encode())
+
+        relay = pi.model_relay
+        with ThreadingHTTPServer(("127.0.0.1", 0), FakeGufo) as upstream:
+            thread = threading.Thread(target=upstream.serve_forever)
+            thread.start()
+
+            def private_target(*args, target, **kwargs):
+                self.assertIsNone(target)
+                return relay(*args, target=(upstream.server_port, "/v1/chat/completions", {}), **kwargs)
+
+            try:
+                with patch.object(pi, "model_relay", side_effect=private_target):
+                    output = io.StringIO()
+                    first = pi.run(spec, "Inspect both attachments.", output, sys.stderr, timeout=20, lease_fds=locks)
+                    self.assertEqual(first.status, 0)
+                    (self.worktree / images[0]).unlink()
+                    (self.worktree / images[1]).write_bytes(b"changed after the approved first turn")
+                    second = pi.run(spec, "Continue with the original attachments.", output, sys.stderr,
+                                    session_id=first.session_id, timeout=20, lease_fds=locks)
+                    self.assertEqual(second, first)
+                    self.assertEqual(pi.read_session_id(spec), first.session_id)
+            finally:
+                upstream.shutdown()
+                thread.join(2)
+        self.assertEqual([session for session, _ in requests], [first.session_id, first.session_id])
+        first_users, second_users = ([row["content"] for row in messages if row["role"] == "user"]
+                                     for _, messages in requests)
+        self.assertEqual(len(first_users), 1)
+        self.assertEqual(len(second_users), 2)
+        self.assertEqual(first_users[0], second_users[0])
+        self.assertEqual([part["image_url"]["url"] for part in first_users[0] if part["type"] == "image_url"], expected)
+        self.assertNotIn("image_url", json.dumps(second_users[1]))
+        self.assertEqual(output.getvalue().count("private vision reply"), 2)
 
     @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
     def test_native_shared_resume_uses_only_the_pinned_gateway_route_and_never_retries_refusal(self):

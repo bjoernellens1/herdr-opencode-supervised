@@ -205,6 +205,28 @@ also presents the expected process arguments with a different model path
 in `/props`. The launcher refuses the assignment before sending a model
 request and releases the temporary service and leases.
 
+### Managed Q8 vision
+
+```bash
+hos experiment --exclusive -- python3 -B docs/bench/pi-q8-standalone.py --vision \
+  --pi-prefix /absolute/path/to/pinned/pi-installation
+```
+
+The physical fixture used Gufo 0.41.0 with Q8/MTP, one 256K slot, the
+checksum-verified BF16 projector, and Pi 1.10.0 at medium effort. It
+passed all three dashboard and chart checks on the initial two-image
+request and both recall checks after a text follow-up. Both turns used
+the same native Pi UUID, Gufo invocation, and real HOS leases. Available
+RAM stayed above 59.9 GiB. Cleanup released the model and restored the
+original profile. The benchmark uses the standalone driver and launcher
+options under an exclusive experiment.
+
+The private CPU replay checked exact image bytes and order over the
+native Pi relay. After removing one original file and modifying the
+other, continuation replayed the same authorized image history. The
+relay refuses remote URLs, modified images and images inserted into
+later user or tool turns.
+
 ### Headless cancellation and session recovery
 
 ```bash

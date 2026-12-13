@@ -62,6 +62,8 @@ class OpenCodeManagedFaultCLI(unittest.TestCase):
         argv = ["probe", "--approved-managed-window", "--process-loss-opencode",
                 "--hc", str(hc), "--opencode", str(executable)]
         with (patch.object(SHARING, "live_probe", return_value={"passed": True}) as live,
+              patch.object(SHARING.os, "pidfd_open", create=True),
+              patch.object(SHARING.signal, "pidfd_send_signal", create=True),
               patch.object(SHARING.sys, "argv", argv), patch.object(SHARING.signal, "signal"), redirect_stdout(io.StringIO())):
             self.assertEqual(SHARING.main(), 0)
         live.assert_called_once_with(None, False, False, process_loss=None, shared_pi=None, opencode_loss=(hc, executable))

@@ -290,15 +290,33 @@ An active experiment reservation would refuse shared-worker admission.
   --hc /absolute/path/to/hc --opencode /absolute/path/to/native/opencode
 ```
 
-The OpenCode executable must work under the fixture's private home. On
-workstations with the HOS OpenCode wrapper, pass the underlying pinned
-OpenCode binary. The probe seeds a synthetic key in an isolated native
-session, then cuts the exact Gufo process while the same worker's next
+Pass the pinned Linux OpenCode 2.5.1 executable from the
+[scoped tool qualification](OPENCODE_SCOPED_TOOLS.md). The fixture installs
+the packaged role permissions in a private home and points both the primary
+model and title model at the ordinary gateway. The probe seeds a synthetic
+key in an isolated native session and cuts the exact Gufo process while the same worker's next
 turn holds the registered native slot. The interrupted turn must settle
 as failed and preserve the committed seed. Only after the old invocation
 drains does the probe request the replacement and steer the same native
 session. The journal check accounts for all inference requests on both
 invocations and the probe waits for ordinary idle unload and lease release.
+
+### Installed OpenCode process-loss result
+
+On 2026-12-13, the run passed on installed HOS `b3b9fbc` with OpenCode
+2.5.1, Herdr 0.1.23 and Gufo 0.41.0 Q4/MTP at 128K with one text slot.
+The original Gufo process exited 137 during the registered turn. OpenCode
+recorded the gateway's HTTP 503 `opencode_attempt_failed` reply. The gateway
+refused the retry before Gufo admission. The interrupted turn failed and
+the committed seed stayed intact.
+
+One explicit steer recalled the exact key in the same native OpenCode
+session and checkout on a new Gufo invocation under the original gateway
+lease. The journal after idle unload contained three old invocation requests
+for the seed, title and interrupted turn, plus one request on the replacement.
+Both GPU locks and the checkout lock released. The installed gateway process
+and profile were preserved. Physical GPU reset and native HIP loss through
+the installed gateway remain separate acceptance checks.
 
 ```bash
 python3 -B -m unittest discover -s tests -p test_managed_q4_sharing_probe.py -v

@@ -286,20 +286,16 @@ gateway recorded one receipt matched to the original native OpenCode
 session. The replay retired the interrupted worker before replacement and
 used one explicit steer. It used scripted inference.
 
-The live continuation check needs a separately approved managed-sharing
-window. An active `hos experiment` reservation blocks shared admission in
-both the launcher and gateway. In an approved sharing window, reuse the
-[Q4/MTP shared-owner recovery setup](GUFO_MANAGED_Q4_SHARING.md) with one
-disposable `hos assign --share` worker. First complete a harmless marker turn
-and record its native session and checkout revision. For one subsequent request,
-require observed gateway passthrough before stopping only the benchmark's
-verified Gufo invocation. Retire that request and its shared registration
-through explicit operator cancellation while the backend is offline. Then
-restore the owner through the normal HOS path and use `hos steer` once on the
-same assignment. Require two different managed invocations, the same native
-session, one exact continuation receipt, no replay of the interrupted request,
-and normal profile and lease cleanup. A controlled stop measures native
-recovery separately from Gufo `device_lost` and authenticated cloud handback.
+The [ordinary installed OpenCode probe](GUFO_MANAGED_Q4_SHARING.md#gateway-owned-process-loss-with-a-native-opencode-worker)
+uses a disposable `hos assign --share` worker during a separately approved
+managed window. It observes the registered request in a native slot, ends the
+exact Gufo process owned by the installed gateway, and verifies that the
+interrupted turn fails and its registration retires. One explicit `hos steer`
+resumes the same assignment, checkout and native OpenCode session on a new
+Gufo invocation. The journals and idle unload prove request and lease cleanup.
+The controlled process interruption qualifies native worker recovery.
+Physical GPU reset, native HIP loss and authenticated cloud handback have
+their own acceptance checks.
 
 
 ## Installed pre-reservation intent and checkout proof

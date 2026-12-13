@@ -487,7 +487,8 @@ two old invocation requests and one fresh invocation request. The
 private registration and checkout lock cleared, both Gufo invocations
 unloaded, and all experiment leases released. The installed gateway
 was idle at both maintenance boundaries. This exercised the reviewed HOS source in an isolated
-lane. The ordinary installed OpenCode fault-delivery route remains open.
+lane. The [ordinary installed OpenCode process-loss run](GUFO_MANAGED_Q4_SHARING.md#installed-opencode-process-loss-result)
+subsequently verified failure delivery and continuation through the installed gateway.
 
 ### Native failure delivery and registered OpenCode retry
 
@@ -530,5 +531,6 @@ recorded the scoped refusal as a failed turn. One explicit steer recalled
 the seed on the same OpenCode session and checkout. The gateway observed
 four generation POSTs. Gufo's journals contained two requests on the
 original invocation and one on the replacement. Both services unloaded
-and all leases released. The benchmark used a private gateway, and
-ordinary installed routing remains separately tracked.
+and all leases released. This benchmark used a private gateway. See the
+[installed process-loss result](GUFO_MANAGED_Q4_SHARING.md#installed-opencode-process-loss-result)
+for the ordinary gateway qualification.

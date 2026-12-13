@@ -183,6 +183,25 @@ class ManagedQ4SharingProbeTest(unittest.TestCase):
             probe.release(lambda: {"held": False, "active": 0}, lambda: ("failed", "gpu-epoch"),
                           assertion, lambda: ("gateway", 42), ("gateway", 42), "gpu-epoch", 1)
 
+    def test_healthy_pi_cleanup_stays_until_unload_but_rejects_late_competing_work(self):
+        gateway, invocation = ("gateway", 42), "gpu-epoch"
+        cases = ((0, [True] * 5, True), (1, [True] * 5, False),
+                 (0, [False, True, True, True, True], False), (0, [True, False, True, True, True], False),
+                 (0, [True, True, True, True, False], False))
+        for active, observations, valid in cases:
+            with self.subTest(active=active, observations=observations), patch.object(probe.time, "sleep"):
+                sample = Mock(side_effect=[{"held": True, "active": active}, {"held": False, "active": 0}])
+                state = Mock(side_effect=[("active", invocation), ("inactive", None)])
+                assertion = Mock()
+                idle = Mock(side_effect=observations)
+                if valid:
+                    probe.release(sample, state, assertion, lambda: gateway, gateway, invocation, 1, idle_check=idle)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "competing traffic, registration or reservation"):
+                        probe.release(sample, state, assertion, lambda: gateway, gateway, invocation, 1, idle_check=idle)
+                self.assertEqual(sample.call_count, 2)
+                assertion.assert_called_once_with()
+
     def test_wrong_profile_fails_before_network_or_lease(self):
         fake = {"host_env": lambda: {}, "gpu_quantization": lambda _: "q8", "gpu_context": lambda _: 131072,
                 "gpu_sessions": lambda _: 1, "gpu_speculative": lambda _: "mtp", "gpu_vision": lambda _: False,

@@ -86,6 +86,7 @@ class Lane:
         self.active = 0
         self.mutex = threading.Lock()
         self.failed_opencode_attempts = set()
+        self.opencode_epoch = "e" * 32
     def begin(self, _):
         self.active += 1
         return True
@@ -305,8 +306,9 @@ class WatchdogTests(unittest.TestCase):
             admissions = []
             original_begin = lane.begin
 
-            def check(name, token, *, mark_failed=False):
+            def check(name, token, *, gateway_epoch, bind_gateway=False, mark_failed=False):
                 self.assertEqual(name, "scoped-worker")
+                self.assertEqual(gateway_epoch, lane.opencode_epoch)
                 if mark_failed:
                     failed[token] = True
                 return failed[token]
@@ -350,7 +352,7 @@ class WatchdogTests(unittest.TestCase):
         registered = {old: False}
         failed_writes = []
 
-        def check(name, token, *, mark_failed=False):
+        def check(name, token, *, gateway_epoch, bind_gateway=False, mark_failed=False):
             self.assertEqual(name, "scoped-worker")
             if mark_failed:
                 failed_writes.append(token)
@@ -378,6 +380,68 @@ class WatchdogTests(unittest.TestCase):
             self.assertEqual(len(admissions), 2)
             self.assertEqual(delivery, (503, "device_lost"))
 
+    def test_shared_opencode_does_not_upload_when_invocation_bind_fails(self):
+        requests = []
+
+        class ObservedUpstream(Upstream):
+            def do_POST(self):
+                requests.append(self.path)
+                super().do_POST()
+
+        def check(name, token, *, gateway_epoch, bind_gateway=False, mark_failed=False):
+            if bind_gateway:
+                raise OSError(errno.ENOSPC, "scripted registry write failure")
+            return False
+
+        with shared_opencode_probe(check, upstream_handler=ObservedUpstream) as (client, post, admissions):
+            with client() as conn:
+                refused = post(conn, "finished-stream", "b" * 32)
+                self.assertEqual((refused.status, refused.getheader("X-Should-Retry")), (503, "false"))
+                self.assertEqual(json.loads(refused.read())["error"]["code"], "opencode_attempt_unavailable")
+            self.assertEqual(len(admissions), 1)
+            self.assertEqual(requests, [])
+
+    def test_previous_gateway_attempt_is_refused_before_lane_admission(self):
+        bound_epoch = "e" * 32
+        checks = []
+
+        def check(name, token, *, gateway_epoch, bind_gateway=False, mark_failed=False):
+            checks.append((gateway_epoch, bind_gateway, mark_failed))
+            return gateway_epoch != bound_epoch
+
+        with shared_opencode_probe(check) as (client, post, admissions):
+            with client() as conn:
+                refused = post(conn, "finished-stream", "a" * 32)
+                self.assertEqual((refused.status, refused.getheader("X-Should-Retry")), (503, "false"))
+                self.assertEqual(json.loads(refused.read())["error"]["code"], "opencode_attempt_failed")
+            self.assertEqual(admissions, [])
+        self.assertEqual(len(checks), 1)
+        epoch, bind_gateway, mark_failed = checks[0]
+        self.assertRegex(epoch, r"^[a-f0-9]{32}$")
+        self.assertNotEqual(epoch, bound_epoch)
+        self.assertFalse(bind_gateway or mark_failed)
+
+    def test_completed_failure_write_still_overrides_a_stale_registry_read(self):
+        marked = []
+
+        def check(name, token, *, gateway_epoch, bind_gateway=False, mark_failed=False):
+            if mark_failed:
+                marked.append(token)
+                return True
+            return False  # The reader saw the record before the failure write.
+
+        with shared_opencode_probe(check) as (client, post, admissions):
+            token = "b" * 32
+            with client() as conn:
+                lost = post(conn, "device-lost", token)
+                self.assertEqual(json.loads(lost.read())["error"]["code"], "device_lost")
+            self.assertEqual(marked, [token])
+            with client() as conn:
+                refused = post(conn, "finished-stream", token)
+                self.assertEqual(refused.status, 503)
+                self.assertEqual(json.loads(refused.read())["error"]["code"], "opencode_attempt_failed")
+            self.assertEqual(len(admissions), 1)
+
     def test_shared_opencode_done_without_finish_fences_before_http_closes(self):
         token = "c" * 32
         sent_done, release_http = threading.Event(), threading.Event()
@@ -396,7 +460,7 @@ class WatchdogTests(unittest.TestCase):
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
 
-        def check(name, token, *, mark_failed=False):
+        def check(name, token, *, gateway_epoch, bind_gateway=False, mark_failed=False):
             if mark_failed:
                 failed[name, token] = True
             return failed.get((name, token), False)
@@ -437,7 +501,7 @@ class WatchdogTests(unittest.TestCase):
                     self.wfile = BreakFinalChunk(self.wfile)
                 super().do_POST()
 
-        def check(name, token, *, mark_failed=False):
+        def check(name, token, *, gateway_epoch, bind_gateway=False, mark_failed=False):
             if mark_failed:
                 marked.append((name, token))
             return (name, token) in marked

@@ -435,30 +435,42 @@ def shared_attach(backend, args, model, *, pi_pin=None, opencode_token=None):
         if pi_pin is not None:
             rec["pi"] = pi_pin
         if opencode_token is not None:
-            rec["opencode"] = {"token": opencode_token, "failed": False}
+            rec["opencode"] = {"token": opencode_token, "failed": False, "gateway_epoch": None}
         write_shared_registration(rec)
     return identity
 
-def shared_opencode_attempt(name, token, *, mark_failed=False):
+def shared_opencode_attempt(name, token, *, gateway_epoch, bind_gateway=False, mark_failed=False):
     """Check or retire the exact registered shared GPU OpenCode worker attempt."""
     if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,120}", name)
-            or not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)):
+            or not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)
+            or not isinstance(gateway_epoch, str) or not re.fullmatch(r"[a-f0-9]{32}", gateway_epoch)):
         raise ValueError("Invalid shared OpenCode attempt identity")
     with contextlib.ExitStack() as stack:
         acquire(stack, ["shared-registry"], wait=True)
         record = next((rec for rec in _shared_registry() if rec["name"] == name), None)
         pin = record.get("opencode") if record is not None else None
         if record is not None and "opencode" in record and (
-                not isinstance(pin, dict) or pin.keys() != {"token", "failed"} or type(pin["failed"]) is not bool
+                not isinstance(pin, dict) or pin.keys() not in ({"token", "failed"}, {"token", "failed", "gateway_epoch"})
+                or type(pin["failed"]) is not bool
                 or not isinstance(pin["token"], str) or not re.fullmatch(r"[a-f0-9]{32}", pin["token"])
+                or (pin.get("gateway_epoch") is not None and (not isinstance(pin["gateway_epoch"], str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", pin["gateway_epoch"])))
                 or "pi" in record or record["backend"] != "gpu" or record.get("model") != "worker"):
             raise RuntimeError("Malformed shared OpenCode GPU attempt")
         if pin is None or pin["token"] != token or proc_start(record["pid"], live=True) != record["start"]:
             if mark_failed:
                 return False  # The worker may have retired while the gateway drained its request.
             raise RuntimeError("The exact shared OpenCode GPU attempt is no longer live")
-        if mark_failed and not pin["failed"]:
+        # A legacy token cannot prove it was never submitted by an earlier gateway.
+        if "gateway_epoch" not in pin or pin["gateway_epoch"] not in (None, gateway_epoch):
+            return True
+        if pin["failed"]:
+            return True
+        if mark_failed and pin["gateway_epoch"] == gateway_epoch:
             pin["failed"] = True
+            write_shared_registration(record)
+        elif bind_gateway and pin["gateway_epoch"] is None:
+            pin["gateway_epoch"] = gateway_epoch
             write_shared_registration(record)
         return pin["failed"]
 
@@ -4148,6 +4160,69 @@ def reconcile_remote_spawn(args):
     print(json.dumps(receipt))
 
 
+def observe_remote_stop(pin, project, spawn_id, worktree, reference, pid, created):
+    with authenticated_herdr_connection(6) as (connection, deadline):
+        if herdr_source_core(connection, deadline) != pin["source_core"]:
+            raise RuntimeError("remote Stop reconciliation requires the original Herdr source core")
+        snapshot = herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=2)
+    if connected_resource_route(snapshot, pin["peer"], pin["core"]) != tuple(pin["route"]):
+        raise RuntimeError("the approved remote Stop route is unavailable or changed")
+    terminal = remote_spawn_terminal(snapshot, pin, project, spawn_id, worktree, pin["parent"])
+    address = f"{pin['peer']}/{reference.split(':', 1)[1]}"
+    if (terminal["address"] != address or (terminal.get("state"), terminal.get("reason")) != ("finished", "killed")
+            or type(terminal.get("pid")) is not int or terminal["pid"] != pid
+            or type(terminal.get("created_ms")) is not int or terminal["created_ms"] != created):
+        raise RuntimeError("remote Stop has no matching stopped native worker record")
+
+
+def reconcile_remote_stop(args):
+    if (args.action_id == args.spawn_action_id or not 1 <= args.generation < 2**63
+            or not 1 < args.worker_pid < 2**31 or not 0 < args.worker_created_ms < 2**63):
+        raise ValueError("remote Stop requires distinct action IDs and a positive generation, worker PID and creation time")
+    pin, digest = read_remote_spawn_pin(args.spawn_pin)
+    request = {"project": args.project}
+    holder = ("--holder", args.holder, "--generation", str(args.generation))
+
+    def require_active_holder():
+        owner = managed_controller(request, "check", *holder)
+        if (owner.get("managed") is not True or owner.get("ok") is not True
+                or (owner.get("holder"), owner.get("generation"), owner.get("state"))
+                != (args.holder, args.generation, "active")):
+            raise RuntimeError("remote Stop reconciliation requires its active project holder")
+
+    require_active_holder()
+    worktree = hashlib.sha256(os.fsencode(pin["cwd"])).hexdigest()
+    spawn = managed_controller(request, "action-status", args.spawn_action_id)
+    expected_spawn = {"project": args.project, "id": args.spawn_action_id, "kind": "spawn", "state": "applied",
+                      "target": f"worktree:{pin['core']}:{worktree}", "payload_sha256": digest}
+    reference, generation = spawn.get("reference"), spawn.get("generation")
+    if (any(spawn.get(key) != value for key, value in expected_spawn.items())
+            or not isinstance(reference, str) or not re.fullmatch(rf"{pin['core']}:t[0-9a-z]+", reference)
+            or type(generation) is not int or not 1 <= generation <= args.generation
+            or (generation == args.generation and spawn.get("holder") != args.holder)):
+        raise RuntimeError("the remote Stop pin does not match the recorded applied spawn")
+    payload = {"spawn_action_id": args.spawn_action_id, "reference": reference}
+    stop_digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    exact = {"project": args.project, "id": args.action_id, "holder": args.holder, "generation": args.generation,
+             "kind": "cancel", "target": f"terminal:{reference}", "payload_sha256": stop_digest}
+    stop = managed_controller(request, "action-status", args.action_id)
+    if any(stop.get(key) != value for key, value in exact.items()):
+        raise RuntimeError("the recorded Stop does not match the approved worker and holder")
+    applied = stop.get("state") == "applied" and stop.get("reference") == reference
+    if not applied and (stop.get("state") not in {"reserved", "uncertain"} or stop.get("reference") is not None):
+        raise RuntimeError("remote Stop requires a pending reserved or uncertain action")
+    observe_remote_stop(pin, args.project, args.spawn_action_id, worktree, reference, args.worker_pid, args.worker_created_ms)
+    if applied:
+        require_active_holder()
+        print(json.dumps(stop))
+        return
+    receipt = managed_controller(request, "action-resolve", args.action_id, *holder,
+                                 "--outcome", "applied", "--reference", reference)
+    if any(receipt.get(key) != value for key, value in {**exact, "state": "applied", "reference": reference}.items()):
+        raise RuntimeError("remote Stop resolution did not return the exact applied action")
+    print(json.dumps(receipt))
+
+
 def remote_sample_payload(result, nonce):
     if (result is None or type(result.get("code")) is not int or result["code"] != 0
             or result.get("signal") is not None or result.get("timed_out") is not False
@@ -5603,6 +5678,15 @@ def main():
     reconcile.add_argument("--pin-file", type=Path, required=True)
     reconcile.add_argument("--replacement-source-core", metavar="CORE_ID",
                            help="inspect the original spawn from this explicit replacement Herdr source core")
+    reconcile_stop = subs.add_parser("reconcile-remote-stop", help="settle an approved Stop from the exact native stopped record")
+    reconcile_stop.add_argument("project")
+    reconcile_stop.add_argument("action_id")
+    reconcile_stop.add_argument("--spawn-action-id", required=True)
+    reconcile_stop.add_argument("--holder", required=True)
+    reconcile_stop.add_argument("--generation", type=int, required=True)
+    reconcile_stop.add_argument("--spawn-pin", type=Path, required=True, help="original approved remote spawn pin")
+    reconcile_stop.add_argument("--worker-pid", type=int, required=True, help="native worker PID recorded before Stop")
+    reconcile_stop.add_argument("--worker-created-ms", type=int, required=True, help="native terminal created_ms recorded before Stop")
     w = subs.add_parser("worktree")
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
     gp = subs.add_parser("gpu-profile", help="Show GPU context, queue limit, steps, cache and memory admission")
@@ -5759,6 +5843,7 @@ def main():
         elif args.cmd == "status" and args.remote_memory:
             doctor(remote_memory=remote_resource_snapshot(*args.remote_memory, include_route=True, **remote_sample_options))
         elif args.cmd == "reconcile-remote-spawn": reconcile_remote_spawn(args)
+        elif args.cmd == "reconcile-remote-stop": reconcile_remote_stop(args)
         elif args.cmd in {"doctor","status"}: doctor()
         elif args.cmd == "worktree": make_worktree(args.repo,args.task,args.ref)
         elif args.cmd == "gpu-profile": gpu_profile(args)

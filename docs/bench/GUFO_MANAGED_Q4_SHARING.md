@@ -318,6 +318,28 @@ Both GPU locks and the checkout lock released. The installed gateway process
 and profile were preserved. Physical GPU reset and native HIP loss through
 the installed gateway remain separate acceptance checks.
 
+### Gateway process replacement during OpenCode work
+
+The shared OpenCode registration binds to its gateway invocation before
+the gateway forwards an upstream request. A replacement gateway rejects
+an attempt already bound to another invocation before lane admission
+and responds with HTTP 503 and `X-Should-Retry: false`. A fresh attempt
+created by an explicit `hos steer` can attach to the replacement.
+
+The private installed-layout Linux replay restarted the gateway while the
+original OpenCode worker still held its registration. After an explicit
+cancel and steer, OpenCode 2.5.1 continued the same session and checkout.
+The replacement forwarded one fresh primary request and the two
+registrations recorded different gateway invocations. The trial used
+scripted loopback inference. Focused HTTP tests checked refusal before
+admission and suppression of upload when the registration write fails.
+
+```bash
+python3 -B tests/fixtures/private_hos_headless_resume.py \
+  --gateway-restart-before-cancel --installed-lib /absolute/path/to/hos-library \
+  --hc /absolute/path/to/hc --opencode /absolute/path/to/opencode
+```
+
 ```bash
 python3 -B -m unittest discover -s tests -p test_managed_q4_sharing_probe.py -v
 python3 -B -m unittest discover -s tests -p test_gufo_managed_worker_restart.py -v

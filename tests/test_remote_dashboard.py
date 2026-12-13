@@ -121,3 +121,21 @@ class RemoteDashboard(unittest.TestCase):
         self.assertIn(INVENTORY_ONLY, observed)
         self.assertIn(UNAVAILABLE, observed)
         self.assertNotIn("12.0 MiB", observed)
+
+    def test_removed_setting_withholds_a_sample_even_after_formatting(self):
+        namespace = self.main.__globals__
+        render = namespace["remote_status_lines"]
+
+        def remove_after_render(**options):
+            lines = render(**options)
+            if options.get("remote_worker_memory") is not None:
+                self.config.unlink()
+                self.host_env.write_text("")
+            return lines
+
+        with patch.dict(namespace, remote_status_lines=remove_after_render):
+            observed = self.invoke("--remote-dashboard")
+        self.probe.assert_called_once()
+        self.assertIn(INVENTORY_ONLY, observed)
+        self.assertIn(UNAVAILABLE, observed)
+        self.assertNotIn("12.0 MiB", observed)

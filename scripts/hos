@@ -4452,6 +4452,22 @@ def remote_status_lines(*, remote_memory=None, remote_worker_memory=None):
     return lines + fallback
 
 
+def remote_dashboard_lines():
+    setting = "HOS_DASH_REMOTE_WORKER"
+    path = host_env().get(setting)
+    if not path:
+        return remote_status_lines()
+    try:
+        selection = read_dashboard_worker(path)
+        measurement = remote_worker_memory_snapshot(*selection)
+        lines = remote_status_lines(remote_worker_memory=measurement)
+        if host_env().get(setting) == path and read_dashboard_worker(path) == selection:
+            return lines
+    except (OSError, ValueError, RecursionError):
+        pass
+    return remote_status_lines() + ["remote: configured worker sampling unavailable"]
+
+
 def agents(args):
     rows = []
     inventory = hc_inventory()
@@ -5372,7 +5388,7 @@ def validate_worker_overlap(args):
 def validate(args):
     return validate_overlap(args) if args.what == "overlap" else validate_worker_overlap(args)
 
-def status_lines(*, remote_memory=None, remote_worker_memory=None):
+def status_lines(*, remote_memory=None, remote_worker_memory=None, remote_dashboard=False):
     """Concurrency policy and what is running per accelerator right now."""
     live = []
     for path in sorted(ASSIGNMENTS.glob("*.json")):
@@ -5398,6 +5414,9 @@ def status_lines(*, remote_memory=None, remote_worker_memory=None):
     if auto:
         lines.append("auto-routed assignments: " + ", ".join(auto))
     lines.append(f"memory admission: floor {mem_floor_gib(host_env()):.0f} GiB, MemAvailable {mem_available_gib():.1f} GiB")
+    if remote_dashboard:
+        offload_lines = offload_hint()
+        return lines + remote_dashboard_lines() + offload_lines
     remote_lines = (remote_status_lines(remote_worker_memory=remote_worker_memory) if remote_worker_memory is not None
                     else remote_status_lines(remote_memory=remote_memory))
     return lines + remote_lines + offload_hint()
@@ -5415,36 +5434,19 @@ def offload_hint():
                 "accelerator experiments stay on this machine, under hos experiment"]
     return ["job-offload commands (HOS_JOB_OFFLOAD_COMMANDS): " + (", ".join(runners) or "none configured")]
 
-def doctor(*, remote_memory=None, remote_worker_memory=None):
+def doctor(*, remote_memory=None, remote_worker_memory=None, remote_dashboard=False):
     for name in ("podman","systemctl","git","opencode","opencode2","herdr","claude","codex","flm","xrt-smi","rocminfo"):
         print(f"{name}: {shutil.which(name) or 'not found'}")
     for p in ("/dev/kfd","/dev/dri","/dev/accel","/sys/class/kfd/kfd/topology/nodes"):
         print(f"{p}: {Path(p).exists()}")
     print("host config:", CONFIG / "host.env")
-    print("\n".join(status_lines(remote_memory=remote_memory, remote_worker_memory=remote_worker_memory)))
+    print("\n".join(status_lines(remote_memory=remote_memory, remote_worker_memory=remote_worker_memory,
+                                 remote_dashboard=remote_dashboard)), flush=remote_dashboard)
     for name in ("admission", "gpu", "npu"):
         print(name + " lease:", lease_status(name))
     for backend in PORTS:
         result = ctl("show","-p","ActiveState","--value",unit(backend),check=False)
         print(backend, result.stdout.strip(), "listening:", port_open(backend))
-
-def remote_dashboard_status():
-    setting = "HOS_DASH_REMOTE_WORKER"
-    path = host_env().get(setting)
-    if not path:
-        doctor()
-        return
-    try:
-        selection = read_dashboard_worker(path)
-        measurement = remote_worker_memory_snapshot(*selection)
-        if host_env().get(setting) != path or read_dashboard_worker(path) != selection:
-            raise ValueError("the dashboard worker config changed during sampling")
-    except (OSError, ValueError, RecursionError):
-        doctor()
-        print("remote: configured worker sampling unavailable")
-        return
-    doctor(remote_worker_memory=measurement)
-
 
 def main():
     os.umask(0o077)
@@ -5633,7 +5635,7 @@ def main():
         if args.cmd == "status" and args.remote_json:
             print(json.dumps(remote_overview(), indent=2))
         elif args.cmd == "status" and args.remote_dashboard:
-            remote_dashboard_status()
+            doctor(remote_dashboard=True)
         elif args.cmd == "status" and args.remote_memory:
             doctor(remote_memory=remote_resource_snapshot(*args.remote_memory, include_route=True, **remote_sample_options))
         elif args.cmd == "reconcile-remote-spawn": reconcile_remote_spawn(args)

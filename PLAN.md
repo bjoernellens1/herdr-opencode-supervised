@@ -386,6 +386,7 @@ files: [scripts/hos-supervisor, scripts/hos-activate, scripts/hos-mcp, config/**
 - [~] Compare matched cloud-first/local-first HOS work and preserve continuity through approved escalation {#local-first-eval}
   by: cloud-vision
   tech: The reproducible four-arm pilot freezes E1 and S3 from revision 6c963df. Private fixtures rehearsed proactive handback, worker continuation and scoped cloud metadata publication. The pilot has one approved escalation in local-first S3. The composed private native S3 run sealed the frozen inputs, actual dirty patch, interrupted assignment and pending report. The selected cloud fixture adopted generation 2 and acknowledged the same report while the waiting experiment remained reserved. Old retry approval was fenced, the dirty diff stayed identical and zero model requests were made. Matched real model, account and usage measurements remain open.
+  tech: The E1 drivers pin the exact same public revision, prompt and sparse source index for both arms. Private native Codex 0.177.3 bound one scripted turn to its cloud-first enrollment and recorded exact usage. The local-first driver's frozen-input and installed-asset preflight passed. The S3 handback rehearsal again preserved the exact dirty diff and pending report through the approved claim. Real E1 timing and both S3 measured arms remain open. See docs/bench/HOS_LOCAL_FIRST_PILOT.md.
 
 ## MacBook heterogeneous execution node (P1, independent qualification) {#mac-node}
 needs: [foundation]

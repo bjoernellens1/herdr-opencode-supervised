@@ -208,7 +208,7 @@ class Worker:
                 "same_gateway_lease": True, "replayed_failed_turn": False}
 
 
-def capsule(outside_netns, *, physical=False, close_delimited_loss=False, opencode=False):
+def capsule(outside_netns, *, physical=False, close_delimited_loss=False, opencode=False, deliver_fault=False):
     require(outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "private CPU-only namespace was not established")
@@ -244,8 +244,15 @@ def capsule(outside_netns, *, physical=False, close_delimited_loss=False, openco
             config_dir = home / ".config/opencode"
             config_dir.mkdir(parents=True, mode=0o700)
             (config_dir / "opencode.json").write_text(json.dumps(config))
+        worker = None
+
+        def observe_request(handler, data):
+            if worker is not None:
+                worker.observe_request(handler, data)
+
         transport = physical_backend(host) if physical else nullcontext()
-        with host.service(), transport, private_gateway(host, physical=physical) as (hos, lane):
+        observer = observe_request if opencode else None
+        with host.service(), transport, private_gateway(host, physical=physical, observe_request=observer) as (hos, lane):
             if physical:
                 bind_native_backend(hos, lane)
             with closing(http.client.HTTPConnection("127.0.0.1", 18090, timeout=105 if physical else 10)) as conn:
@@ -257,7 +264,8 @@ def capsule(outside_netns, *, physical=False, close_delimited_loss=False, openco
             try:
                 if opencode:
                     worker = OpenCodeWorker(host, hos, checkout, physical=physical, env=os.environ.copy(),
-                                            prompts=OPENCODE_PROMPTS, key=KEY, hold=HOLD, recall=RECALL, bridge=bridge_call)
+                                            prompts=OPENCODE_PROMPTS, key=KEY, hold=HOLD, recall=RECALL, bridge=bridge_call,
+                                            deliver_fault=deliver_fault)
                     host.provider_reply = worker.provider_reply
                 else:
                     worker = host.native_scope = Worker(host, hos, checkout, physical=physical,
@@ -270,14 +278,17 @@ def capsule(outside_netns, *, physical=False, close_delimited_loss=False, openco
 
 
 class NativeBackend:
-    def __init__(self, checks, unit, hos, markers, floor, *, opencode=False):
+    def __init__(self, checks, unit, hos, markers, floor, *, opencode=False, deliver_fault=False, response_class=None):
         self.checks, self.unit, self.hos, self.markers, self.floor = checks, unit, hos, markers, floor
         self.opencode = opencode
+        self.deliver_fault = deliver_fault
+        self.response_class = response_class
         self.fault_closed = threading.Event()
         self.titles = []
         self.stall = checks["STALL"]
         self.owners, self.requests, self.errors = [], [], []
         self.fault = None
+        self.fault_http = None
         self.lock = threading.Lock()
 
     def guard(self):
@@ -384,6 +395,8 @@ class NativeBackend:
             owner = self.identity()
             require(self.owners[step // 2] == owner, "the Pi turn reached the wrong native invocation")
             with closing(http.client.HTTPConnection("127.0.0.1", 18080, timeout=105 if step == 1 else 25)) as upstream:
+                if self.deliver_fault and self.response_class is not None:
+                    upstream.response_class = self.response_class
                 upstream.connect()
                 require(self.identity() == owner, "native scheduler owner changed before request forwarding")
                 if step == 1:
@@ -400,11 +413,23 @@ class NativeBackend:
                     require((status == 200 and "text/event-stream" in kind) or
                             (step == 1 and status == 503 and "application/json" in kind), "unexpected native Pi response")
                     request_id = self.stall["response_id"](response)
+                    truncated = False
                     try:
                         raw = response.read((1 << 20) + 1)
+                        if response.length and len(raw) < (1 << 20) + 1:
+                            raise http.client.IncompleteRead(raw, response.length)
                     except http.client.IncompleteRead as incomplete:
-                        require(step == 1, "private native healthy stream ended prematurely")
+                        require(step == 1 and (not self.deliver_fault or status == 200),
+                                "the native fault response framing was incomplete")
                         raw = incomplete.partial
+                        truncated = True
+                    if step == 1 and self.deliver_fault:
+                        if status == 503:
+                            require(json.loads(raw)["error"]["code"] == "device_lost",
+                                    "physical HTTP error was not Gufo device_lost")
+                        self.fault_http = {"status": status, "content_type": kind,
+                                           "truncated": truncated, "body_sha256": hashlib.sha256(raw).hexdigest(),
+                                           "bytes": len(raw)}
                     require(len(raw) <= 1 << 20, "private native Pi stream exceeded its bound")
             self.requests.append({"turn": step, "session": session, "invocation": owner["unit"][0],
                                   "request_id": request_id, "body_bytes": len(payload)})
@@ -470,8 +495,23 @@ class Bridge(BaseHTTPRequestHandler):
             session = session_id(self.headers) if backend.opencode else self.headers["X-Session-Id"]
             response = backend.forward(data, session)
             if backend.opencode and len(backend.requests) == 2 and backend.fault is not None and not backend.fault_closed.is_set():
-                # Keep the native fault receipt out of the OpenCode retry loop until its exact worker is cancelled.
-                wait_disconnect(self)
+                if backend.deliver_fault:
+                    status, kind, body = response
+                    if backend.fault_http["truncated"]:
+                        # Preserve the physical truncation, including the missing final chunk.
+                        self.send_response(status)
+                        self.send_header("Content-Type", kind)
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                        if body:
+                            self.wfile.write(b"%x\r\n" % len(body) + body + b"\r\n")
+                            self.wfile.flush()
+                        self.close_connection = True
+                    else:
+                        self.respond(status, kind, body)
+                else:
+                    # Hold the reply while the explicit cancellation arm retires its worker.
+                    wait_disconnect(self)
                 backend.fault_closed.set()
                 return
             self.respond(*response)
@@ -486,12 +526,12 @@ class Bridge(BaseHTTPRequestHandler):
             self.send_error(503)
 
 
-def native_run(output, argv, *, opencode):
+def native_run(output, argv, *, opencode, deliver_fault):
     checks = runpy.run_path(str(ROOT / "docs/bench/gufo-gateway-scheduler-recovery.py"))
 
     def exercise(unit, gateway, hos, markers, floor):
-        del gateway
-        backend = NativeBackend(checks, unit, hos, markers, floor, opencode=opencode)
+        backend = NativeBackend(checks, unit, hos, markers, floor, opencode=opencode,
+                                deliver_fault=deliver_fault, response_class=gateway["PiHTTPResponse"])
         with tempfile.TemporaryDirectory(prefix="pi-scheduler-bridge-") as temp, ExitStack() as lifetime:
             path = Path(temp) / "gufo.sock"
             server = lifetime.enter_context(socketserver.ThreadingUnixStreamServer(str(path), Bridge))
@@ -521,7 +561,8 @@ def native_run(output, argv, *, opencode):
                     "private receipt and native Pi journals disagree")
             backend.verify_posts(checks["journal"](backend.owners[1]["unit"][0]), backend.requests[2:])
             require(backend.off()["off"], "native Pi composition left a Gufo owner active")
-            return {**receipt, "native_scheduler_loss": backend.fault, "native_requests": backend.requests}
+            return {**receipt, "native_scheduler_loss": backend.fault, "native_requests": backend.requests,
+                    **({"native_fault_http": backend.fault_http} if deliver_fault else {})}
 
     # Keep the reviewed scheduler runner's image, lease, memory, staged launch,
     # exact cleanup and receipt gates. Replace only its disposable HTTP client.
@@ -541,16 +582,21 @@ def main():
     harness.add_argument("--pi-prefix", type=Path)
     harness.add_argument("--opencode", type=Path, help="absolute installed OpenCode binary")
     parser.add_argument("--output", type=Path, help="new private directory for the live receipt")
+    parser.add_argument("--deliver-opencode-fault", action="store_true",
+                        help="deliver the native Gufo fault and require a failed turn before explicit recovery")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--native-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--opencode-child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.close_delimited_loss and not args.replay:
         parser.error("--close-delimited-loss requires --replay")
+    if args.deliver_opencode_fault and not (args.opencode or args.opencode_child):
+        parser.error("--deliver-opencode-fault requires --opencode")
     if args.outside_netns:
         require(not (args.native_child and args.close_delimited_loss), "close-delimited loss is a scripted CPU case")
         print(json.dumps(capsule(args.outside_netns, physical=args.native_child,
-                                 close_delimited_loss=args.close_delimited_loss, opencode=args.opencode_child), indent=2))
+                                 close_delimited_loss=args.close_delimited_loss, opencode=args.opencode_child,
+                                 deliver_fault=args.deliver_opencode_fault), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     worker = args.opencode or args.pi_prefix
@@ -576,6 +622,8 @@ def main():
                  "--outside-netns", os.readlink("/proc/self/ns/net")))
     if args.opencode:
         argv.append("--opencode-child")
+    if args.deliver_opencode_fault:
+        argv.append("--deliver-opencode-fault")
     if args.close_delimited_loss:
         argv.extend(("--replay", "--close-delimited-loss"))
     if args.live:
@@ -585,7 +633,7 @@ def main():
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, interrupt)
         os.umask(0o077)
-        native_run(args.output, argv, opencode=args.opencode is not None)
+        native_run(args.output, argv, opencode=args.opencode is not None, deliver_fault=args.deliver_opencode_fault)
         return 0
     return subprocess.run(argv, timeout=85).returncode
 

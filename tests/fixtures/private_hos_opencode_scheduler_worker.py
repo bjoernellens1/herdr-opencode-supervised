@@ -54,11 +54,13 @@ def wait_disconnect(handler, timeout=16):
 
 
 class OpenCodeWorker:
-    def __init__(self, host, hos, checkout, *, physical, env, prompts, key, hold, recall, bridge):
+    def __init__(self, host, hos, checkout, *, physical, env, prompts, key, hold, recall, bridge, deliver_fault=False):
         self.host, self.hos, self.checkout, self.physical, self.env = host, hos, checkout, physical, env
         self.prompts, self.key, self.hold, self.recall, self.bridge = prompts, key, hold, recall, bridge
+        self.deliver_fault = deliver_fault
         self.fault_ready, self.fault_closed = threading.Event(), threading.Event()
         self.titles = []
+        self.ingress = []
         self.core = self.native("server", "status")["core"]["id"]
         self.revision = run("git", "-C", checkout, "rev-parse", "HEAD").stdout.strip()
 
@@ -96,6 +98,14 @@ class OpenCodeWorker:
                 "OpenCode export changed its assignment identity")
         return session, snapshot["messages"]
 
+    def observe_request(self, handler, raw):
+        if handler.command == "POST" and handler.path == "/v1/chat/completions" and raw:
+            body = json.loads(raw)
+            if body.get("model") == MODEL:
+                step = sum(row["role"] == "user" for row in body["messages"]) - 1
+                check_turn(body, self.prompts, self.key, step)
+                self.ingress.append((session_id(handler.headers), step))
+
     def provider_reply(self, handler, body, session):
         require(session_id(handler.headers) == session, "OpenCode worker session headers disagree")
         if body["model"] == TITLE:
@@ -113,7 +123,16 @@ class OpenCodeWorker:
             if step == 1:
                 self.host.stop_gpu()
                 self.fault_ready.set()
-                wait_disconnect(handler)
+                if self.deliver_fault:
+                    handler.send_response(200)
+                    handler.send_header("Content-Type", "text/event-stream")
+                    handler.end_headers()
+                    frame = b'data: {"choices":[{"index":0,"delta":{"content":"Unfinished draft."},"finish_reason":null}]}\n\n'
+                    handler.wfile.write(frame)
+                    handler.wfile.flush()
+                    handler.close_connection = True
+                else:
+                    wait_disconnect(handler)
                 self.fault_closed.set()
                 return
             payload = scripted_stream(MODEL, {"content": self.key}, "stop")
@@ -152,16 +171,35 @@ class OpenCodeWorker:
         run(HOS, "steer", NAME, self.hold)
         wait_for(lambda: self.model_state()["fault_ready"], "private OpenCode fault was not reached",
                  timeout=105 if self.physical else 12)
-        require(len(self.model_state()["requests"]) == 2 and lane.held and lane.active == 1
-                and len(self.hos.shared_registry()) == 1, "OpenCode interruption lost its exact in-flight scope")
-        run(HOS, "cancel", NAME)
+        if not self.deliver_fault:
+            require(len(self.model_state()["requests"]) == 2 and lane.held and lane.active == 1
+                    and len(self.hos.shared_registry()) == 1, "OpenCode interruption lost its exact in-flight scope")
+            run(HOS, "cancel", NAME)
         stopped, interrupted = self.finished(1)
+        if self.deliver_fault:
+            failed_session, failed_messages = self.transcript()
+            last = failed_messages[-1]
+            error = last.get("error") or {}
+            body = json.loads((error.get("response") or {}).get("body", "null"))
+            require(interrupted["reason"] == "exited" and interrupted["exit_code"] != 0
+                    and failed_session == session and last["type"] == "idle" and last["outcome"] == "failed"
+                    and error.get("status") == 503 and isinstance(body, dict)
+                    and body["error"]["code"] in {"device_lost", "opencode_attempt_failed"},
+                    "the native OpenCode transcript did not record device loss or the scoped retry refusal")
+            retry_refused = body["error"]["code"] == "opencode_attempt_failed"
+        else:
+            retry_refused = False
+        expected_ingress = [(session, 0), (session, 1)]
+        if retry_refused:
+            expected_ingress.append((session, 1))
         wait_for(lambda: self.model_state()["fault_closed"] and lane.active == lane.passthrough_active == 0,
                  "interrupted OpenCode gateway transport did not drain", timeout=8)
         faulted = self.model_state()
-        require(stopped["state"] == "cancelled" and stopped["session"] == session and not faulted["running"]
+        expected = "failed" if self.deliver_fault else "cancelled"
+        require(stopped["state"] == expected and stopped["session"] == session and not faulted["running"]
                 and faulted["starts"] == 1 and len(faulted["requests"]) == 2 and not self.hos.shared_registry()
-                and self.transcript()[1][:len(prefix)] == prefix, "OpenCode interruption changed committed custody")
+                and self.ingress == expected_ingress
+                and self.transcript()[1][:len(prefix)] == prefix, "OpenCode interruption changed custody or attempted a retry")
         with ExitStack() as reservation:
             self.hos.acquire(reservation, [self.hos.experiment_lock("gpu")])
             code, refusal = gateway_call("/ready")
@@ -180,6 +218,7 @@ class OpenCodeWorker:
         require(sid == session and messages[:len(prefix)] == prefix and replacement != original and model["starts"] == 2
                 and [row["invocation"] for row in model["requests"]] == [original, original, replacement]
                 and all(row["session"] == session for row in model["requests"])
+                and self.ingress == [*expected_ingress, (session, 2)]
                 and all(resumed[key] == seed[key] for key in ("name", "created", "worktree", "log"))
                 and terminal["address"] != interrupted["address"] and lane.stack is original_stack
                 and lane.active == lane.passthrough_active == 0 and not self.host.errors
@@ -188,5 +227,8 @@ class OpenCodeWorker:
                 "OpenCode replacement did not preserve the exact session, checkout and fresh request")
         return {"verified": True, "backend": "native Gufo" if self.physical else "scripted CPU",
                 "opencode_session": session, "old_requests": 2, "replacement_requests": 1,
+                "gateway_generation_posts": len(self.ingress), "automatic_retry_refused": retry_refused,
                 "failed_turn_preserved_session": True, "reservation_refused_replacement": True,
-                "same_gateway_lease": True, "replayed_failed_turn": False, "cancelled_before_fault_delivery": True}
+                "same_gateway_lease": True, "replayed_failed_turn": False,
+                "fault_delivered_to_opencode": self.deliver_fault,
+                "cancelled_before_fault_delivery": not self.deliver_fault}

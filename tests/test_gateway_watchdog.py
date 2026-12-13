@@ -35,13 +35,29 @@ class Upstream(BaseHTTPRequestHandler):
     def do_POST(self):
         mode = self.rfile.read(int(self.headers['content-length'])).decode()
         with contextlib.suppress(OSError):
-            if mode == 'device-lost':
-                body = b'{"error":{"code":"device_lost"}}'
+            if mode in {"device-lost", "temporarily-unavailable", "large-error"}:
+                error = {"code": "busy" if mode == "temporarily-unavailable" else "device_lost"}
+                if mode == "large-error":
+                    error["message"] = "x" * (gw.GPU_FAULT_MAX_BYTES + 1)
+                body = json.dumps({"error": error}).encode()
                 self.send_response(503)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(body)))
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-Should-Retry", "true")
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if mode in {"open-stream", "device-lost-stream", "finished-stream"}:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.send_frame(b'data: {"choices":[{"delta":{"content":"draft"}}]}\n\n')
+                if mode == "device-lost-stream":
+                    self.send_frame(b'data: {"error":{"code":"device_lost","message":"lost"}}\n\n')
+                elif mode == "finished-stream":
+                    self.send_frame(b'data: {"choices":[{"finish_reason":"stop"}]}\n\n')
+                self.wfile.write(b"0\r\n\r\n")
                 return
             if mode == 'quiet':
                 time.sleep(.6)
@@ -242,6 +258,54 @@ class WatchdogTests(unittest.TestCase):
                 gw.watchdog_deadlines({name: value})
         self.assertEqual(gw.watchdog_deadlines({name: "120"}), {"first_output": 120.0})
 
+    def test_interrupted_shared_opencode_attempt_cannot_reenter_admission(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as lifetime:
+            upstream = lifetime.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Upstream))
+            lane = Lane(pathlib.Path(tmp) / "metrics.jsonl", upstream.server_port)
+            failed = {"lost": False, "unfinished": False, "fresh": False}
+            admissions = []
+            original_begin = lane.begin
+
+            def check(name, token, *, mark_failed=False):
+                self.assertEqual(name, "scoped-worker")
+                if mark_failed:
+                    failed[token] = True
+                return failed[token]
+
+            def begin(model):
+                admissions.append(model)
+                return original_begin(model)
+
+            lane.hos.shared_opencode_attempt = check
+            lane.begin = begin
+            handler = type("ScopedOpenCodeGateway", (gw.Handler,), {"lane": lane})
+            gateway = lifetime.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), handler))
+            for server in (gateway, upstream):
+                server.daemon_threads = True
+                thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+                thread.start()
+                lifetime.callback(thread.join, 2)
+                lifetime.callback(server.shutdown)
+
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", gateway.server_port, timeout=2)) as client:
+                def post(mode, token):
+                    client.request("POST", "/v1/chat/completions", body=mode, headers={
+                        "X-HOS-OpenCode-Worker": "scoped-worker", "X-HOS-OpenCode-Attempt": token,
+                    })
+                    response = client.getresponse()
+                    return response.status, response.getheader("X-Should-Retry"), response.read()
+
+                for mode, token in (("device-lost-stream", "lost"), ("open-stream", "unfinished")):
+                    with self.subTest(mode=mode):
+                        self.assertEqual(post(mode, token)[0], 200)
+                        status, retry, body = post(mode, token)
+                        self.assertEqual((status, retry), (503, "false"))
+                        self.assertEqual(json.loads(body)["error"]["code"], "opencode_attempt_failed")
+                self.assertEqual(post("finished-stream", "fresh")[0], 200)
+                self.assertEqual(post("finished-stream", "fresh")[0], 200)
+                self.assertEqual(failed, {"lost": True, "unfinished": True, "fresh": False})
+                self.assertEqual(len(admissions), 4)
+
     def test_native_device_loss_keeps_shared_lease_and_reports_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as owner:
             hos = gw.load_hos()
@@ -268,10 +332,20 @@ class WatchdogTests(unittest.TestCase):
                                          kwargs={"poll_interval": .02}, daemon=True).start()
                     client = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=2)
                     try:
-                        client.request("POST", "/v1/chat/completions", body="device-lost")
-                        response = client.getresponse()
-                        self.assertEqual(response.status, 503)
-                        self.assertEqual(json.loads(response.read())["error"]["code"], "device_lost")
+                        for mode, retry, code in (
+                            ("device-lost", "false", "device_lost"),
+                            ("temporarily-unavailable", "true", "busy"),
+                            ("large-error", "true", "device_lost"),
+                        ):
+                            with self.subTest(mode=mode):
+                                client.request("POST", "/v1/chat/completions", body=mode)
+                                response = client.getresponse()
+                                self.assertEqual(response.status, 503)
+                                self.assertEqual(response.headers.get_all("X-Should-Retry"), [retry])
+                                error = json.loads(response.read())["error"]
+                                self.assertEqual(error["code"], code)
+                                if mode == "large-error":
+                                    self.assertEqual(len(error["message"]), gw.GPU_FAULT_MAX_BYTES + 1)
 
                         # The native server has exited but its shared owner still holds the lease.
                         service.stdout = "failed"
@@ -282,7 +356,7 @@ class WatchdogTests(unittest.TestCase):
                         self.assertEqual(lane.passthrough_active, 0)
                         self.assertEqual(hos.lease_status("gpu"), "held")
                         self.assertFalse(lane.held)
-                        self.assertEqual(service_calls, ["show", "show"])
+                        self.assertEqual(service_calls, ["show"] * 4)
                     finally:
                         client.close()
                         proxy.shutdown()

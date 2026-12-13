@@ -211,6 +211,24 @@ class SharedRegistry(ShareBase):
         hos.shared_unregister("w1")
         self.assertFalse(hos.shared_active("gpu"))
 
+    def test_failed_opencode_attempt_cannot_change_same_name_replacement(self):
+        args = argparse.Namespace(name="worker", log=None)
+        old, fresh = "a" * 32, "b" * 32
+        with (patch.object(hos, "require_shared_owner"), patch.object(hos, "ensure_gateway"),
+              patch.object(hos, "mem_available_gib", return_value=64.0)):
+            name = hos.shared_attach("gpu", args, "worker", opencode_token=old)
+            self.assertFalse(hos.shared_opencode_attempt(name, old))
+            self.assertTrue(hos.shared_opencode_attempt(name, old, mark_failed=True))
+            self.assertTrue(hos.shared_opencode_attempt(name, old))
+
+            hos.shared_unregister(name, opencode_token=old)
+            self.assertEqual(hos.shared_attach("gpu", args, "worker", opencode_token=fresh), name)
+            with self.assertRaisesRegex(RuntimeError, "no longer live"):
+                hos.shared_opencode_attempt(name, old)
+            self.assertFalse(hos.shared_opencode_attempt(name, old, mark_failed=True))
+            hos.shared_unregister(name, opencode_token=old)
+            self.assertFalse(hos.shared_opencode_attempt(name, fresh))
+
     def test_attach_memory_admission_and_session_knob(self):
         args = argparse.Namespace(name="w1", log=None)
         with patch.object(hos, "require_shared_owner"), patch.object(hos, "mem_available_gib", return_value=4.0), patch.object(hos, "ensure_gateway") as eg:

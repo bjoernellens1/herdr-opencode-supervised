@@ -32,7 +32,9 @@ PI_SHARED_CHAT = OBSERVER_PREFIX + "/pi-shared/v1/chat/completions"
 PI_SHARED_HEADERS = ("X-HOS-Shared-Worker", "X-HOS-Shared-Registration")
 PI_MANAGED_CHAT_STATUS = OBSERVER_PREFIX + "/pi-chat/status"
 PI_MANAGED_CHAT_POST = OBSERVER_PREFIX + "/pi-chat/v1/chat/completions"
+OPENCODE_ATTEMPT_HEADERS = ("X-HOS-OpenCode-Worker", "X-HOS-OpenCode-Attempt")
 GPU_AGENT_MAX_REQUEST_BYTES = 8 << 20  # Gufo 0.41.0 --max-request-bytes default
+GPU_FAULT_MAX_BYTES = 8192
 GATEWAY_PORTS = {"gpu": 18090, "npu": 18091}  # model servers stay on hos.PORTS (18080 / 18081)
 OPENCODE_SESSION_HEADERS = ("x-opencode-session", "x-opencode-session-id", "x-session-affinity", "x-session-id")
 
@@ -59,6 +61,7 @@ class Lane:
         self.active = 0
         self.passthrough_active = 0  # in-flight requests proxied to another owner's server (shared mode)
         self.pi_epoch = None       # An individual gateway-owned GPU lease, separate from a Gufo invocation.
+        self.failed_opencode_attempts = set()  # In-flight markers and markers whose registry write failed.
         self.last = clock()
         self.observer_profile = None  # disabled unless explicitly enabled by the operator
 
@@ -307,6 +310,11 @@ class Lane:
     def reap(self):
         """Unload when idle past the TTL, or at once when an experiment asked for the accelerator."""
         with self.mutex:
+            if self.failed_opencode_attempts:
+                with contextlib.suppress(OSError, RuntimeError):
+                    live = {(row["name"], pin["token"]) for row in self.hos.shared_registry()
+                            if isinstance((pin := row.get("opencode")), dict) and isinstance(pin.get("token"), str)}
+                    self.failed_opencode_attempts.intersection_update(live)
             if not self.held or self.active:
                 return False
             if self.hos.preempt_requested(self.backend) or self.clock() - self.last >= self.ttl:
@@ -480,13 +488,17 @@ class SSEProgress:
     MAX_LINE = 1 << 20  # 1 MiB
     MAX_PROMPT_TOKENS = 1 << 20  # largest managed GPU context
 
-    def __init__(self, *, prompt_route=None):
+    def __init__(self, *, prompt_route=None, track_terminal=False):
         self.pending = bytearray()
         self.discarding = False
         self.prompt_route = prompt_route
         self.prompt_identity = None
         self.prompt_time_ms = 0
         self.prefill_tokens = 0
+        self.track_terminal = track_terminal
+        self.finish_seen = False
+        self.stream_error = False
+        self.terminal_failure = False
 
     def feed(self, chunk):
         progressed = False
@@ -510,11 +522,25 @@ class SSEProgress:
             return False  # event:/id:/retry: fields carry no payload
         payload = line[5:].strip()
         if not payload or payload == b"[DONE]":
+            if payload == b"[DONE]" and self.track_terminal and not self.finish_seen and not self.stream_error:
+                self.terminal_failure = True
             return False
         try:
             frame = json.loads(payload)
         except (ValueError, RecursionError):
             return False  # malformed frame: ignored
+        if self.track_terminal and isinstance(frame, dict):
+            error = frame.get("error")
+            if isinstance(error, dict):
+                self.stream_error = True
+                self.terminal_failure |= error.get("code") == "device_lost"
+            choices = frame.get("choices")
+            if isinstance(choices, list):
+                for choice in choices:
+                    reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+                    if isinstance(reason, str) and reason:
+                        self.finish_seen = True
+                        self.terminal_failure |= reason in {"error", "network_error"}
         if sse_frame_progress(frame):
             return True
         if self.prompt_route is not None and isinstance(frame, dict) and frame.get("error") is None:
@@ -861,6 +887,12 @@ class Handler(BaseHTTPRequestHandler):
         if pi_chat:
             return self.proxy(data, target="/v1/chat/completions", pi_chat=True)
         if not observer:
+            scope = [self.headers.get_all(name, []) for name in OPENCODE_ATTEMPT_HEADERS]
+            if any(scope):
+                if (self.lane.backend != "gpu" or self.path != "/v1/chat/completions"
+                        or any(len(values) != 1 for values in scope)):
+                    return self.reject_body(400, "one exact shared OpenCode GPU attempt is required")
+                return self.proxy(data, opencode_attempt=tuple(values[0] for values in scope))
             return self.proxy(data)
         if self.path != OBSERVER_PREFIX + "/v1/chat/completions":
             return self.reply(404, {"error": {"message": "unknown observer endpoint"}})
@@ -883,8 +915,20 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         return self.reply(status, {"error": {"message": message}}, [("Connection", "close")])
 
-    def proxy(self, data, target=None, source="agent", *, pi_registration=None, pi_chat=False):
+    def proxy(self, data, target=None, source="agent", *, pi_registration=None, pi_chat=False, opencode_attempt=None):
         lane = self.lane
+        if opencode_attempt is not None:
+            try:
+                failed_attempt = lane.hos.shared_opencode_attempt(*opencode_attempt)
+                with lane.mutex:
+                    failed_attempt |= opencode_attempt in lane.failed_opencode_attempts
+            except (OSError, ValueError, RuntimeError) as exc:
+                return self.reply(503, {"error": {"code": "opencode_attempt_unavailable", "message": str(exc)}},
+                                  [("X-Should-Retry", "false")])
+            if failed_attempt:
+                return self.reply(503, {"error": {"code": "opencode_attempt_failed",
+                                                 "message": "The OpenCode worker attempt ended after model loss. Continue with hos steer."}},
+                                  [("X-Should-Retry", "false")])
         model_id = None
         prompt_progress_requested = False
         if data:
@@ -913,6 +957,25 @@ class Handler(BaseHTTPRequestHandler):
         headers_sent = False
         streaming = False
         watchdog = None
+        request_sent = False
+        reading_upstream = False
+
+        def mark_failed_attempt():
+            if opencode_attempt is None or not request_sent:
+                return
+            # Fence retries even if replacing the on-disk registration fails.
+            with lane.mutex:
+                if opencode_attempt in lane.failed_opencode_attempts:
+                    return
+                lane.failed_opencode_attempts.add(opencode_attempt)
+            try:
+                lane.hos.shared_opencode_attempt(*opencode_attempt, mark_failed=True)
+            except (OSError, RuntimeError, ValueError) as exc:
+                print(f"hos-gateway: could not persist OpenCode failure ({type(exc).__name__})", file=sys.stderr)
+            else:
+                with lane.mutex:
+                    lane.failed_opencode_attempts.discard(opencode_attempt)
+
         try:
             if pi_chat:
                 try:
@@ -948,34 +1011,78 @@ class Handler(BaseHTTPRequestHandler):
                 except Unavailable as exc:
                     return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
             dropped = {"host", "connection", "content-length", "x-hos-managed-chat",
-                       *(name.lower() for name in PI_SHARED_HEADERS)}
+                       *(name.lower() for name in (*PI_SHARED_HEADERS, *OPENCODE_ATTEMPT_HEADERS))}
             headers = {k: v for k, v in self.headers.items()
                        if k.lower() not in dropped}
             conn.request(self.command, target or self.path, body=data, headers=headers)
+            request_sent = True
+            reading_upstream = True
             res = conn.getresponse()
-            headers_sent = True
-            streaming = "text/event-stream" in (res.getheader("Content-Type") or "").lower()
+            content_type = (res.getheader("Content-Type") or "").lower()
+            prefetched = b""
+            terminal_gpu_fault = False
+            if (lane.backend == "gpu" and route in GENERATION_ROUTES and res.status == 503
+                    and content_type.partition(";")[0].strip() == "application/json"
+                    and 0 < (res.length or 0) <= GPU_FAULT_MAX_BYTES
+                    and res.headers.get_all("Content-Length") == [str(res.length)]
+                    and res.getheader("Transfer-Encoding") is None):
+                # read() verifies the complete declared body before we interpret a terminal fault.
+                prefetched = res.read()
+                if watchdog is not None:
+                    phase = watchdog.stop()
+                    if watchdog.cancelled:
+                        self.close_connection = True
+                        return
+                    if phase is not None:
+                        raise _WatchdogAborted(phase)
+                with contextlib.suppress(ValueError, RecursionError):
+                    body = json.loads(prefetched)
+                    error = body.get("error") if isinstance(body, dict) else None
+                    terminal_gpu_fault = isinstance(error, dict) and error.get("code") == "device_lost"
+            reading_upstream = False
+            streaming = "text/event-stream" in content_type
             if watchdog is not None:
                 watchdog.set_streaming(streaming)
+            if terminal_gpu_fault:
+                # The old model context is gone. Keep the error and let the operator continue explicitly.
+                mark_failed_attempt()
+            headers_sent = True
             self.send_response(res.status)
+            dropped_response = {"transfer-encoding", "connection", "content-length"}
+            if terminal_gpu_fault:
+                dropped_response.add("x-should-retry")
+                self.send_header("X-Should-Retry", "false")
             for key, value in res.getheaders():
-                if key.lower() not in {"transfer-encoding", "connection", "content-length"}:
+                if key.lower() not in dropped_response:
                     self.send_header(key, value)
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             prompt_route = None
             if res.status == 200 and prompt_progress_requested and route in PROMPT_PROGRESS_ROUTES:
                 prompt_route = route
-            parser = SSEProgress(prompt_route=prompt_route) if watchdog is not None and streaming and config else None
+            parser = (SSEProgress(prompt_route=prompt_route, track_terminal=opencode_attempt is not None)
+                      if streaming and (config or opencode_attempt is not None) else None)
+            attempt_marked = False
             pi_stream = (PiSSEStream() if streaming and res.status == 200 and (pi_registration is not None or pi_chat)
                          else None)
-            while chunk := res.read1(8192):
+            while True:
+                reading_upstream = True
+                chunk = prefetched or res.read1(8192)
+                reading_upstream = False
+                prefetched = b""
+                if not chunk:
+                    break
                 if parser is not None:
                     prior_prefill = parser.prefill_tokens
-                    if parser.feed(chunk):
-                        watchdog.mark()
-                    elif parser.prefill_tokens > prior_prefill:
-                        watchdog.mark_prefill()
+                    progressed = parser.feed(chunk)
+                    if watchdog is not None:
+                        if progressed:
+                            watchdog.mark()
+                        elif parser.prefill_tokens > prior_prefill:
+                            watchdog.mark_prefill()
+                    if parser.terminal_failure and not attempt_marked:
+                        mark_failed_attempt()
+                        attempt_marked = True
                 if pi_stream is not None:
                     chunk = pi_stream.feed(chunk)
                     if not chunk:
@@ -986,6 +1093,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             # read1() can return EOF without throwing when Content-Length bytes remain.
             if res.length:
+                reading_upstream = True
                 raise http.client.IncompleteRead(b"", res.length)
             if watchdog is not None:
                 phase = watchdog.stop()
@@ -994,6 +1102,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if phase is not None:
                     raise _WatchdogAborted(phase)
+            if (opencode_attempt is not None and parser is not None and res.status == 200
+                    and not parser.finish_seen and not parser.stream_error and not attempt_marked):
+                mark_failed_attempt()
             if pi_stream is not None:
                 terminal = pi_stream.take_finish()
                 if terminal is None:
@@ -1016,12 +1127,15 @@ class Handler(BaseHTTPRequestHandler):
                 record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status,
                               extract_usage(bytes(tail), strict=(source == "observer")), request, source)
         except _WatchdogAborted as exc:
+            mark_failed_attempt()
             self._watchdog_abort(exc.phase, headers_sent, streaming)
         except (OSError, http.client.HTTPException):
             self.close_connection = True
             if watchdog is not None and watchdog.cancelled:
                 return
             phase = watchdog.phase if watchdog is not None else None
+            if reading_upstream or phase is not None:
+                mark_failed_attempt()
             if phase is not None:
                 self._watchdog_abort(phase, headers_sent, streaming)
             elif (passthrough or pi_registration is not None or pi_chat) and not headers_sent:

@@ -621,7 +621,7 @@ def standalone_cli():
 
 
 @contextlib.contextmanager
-def private_gateway(host, physical=False):
+def private_gateway(host, physical=False, *, observe_request=None):
     gateway = runpy.run_path(GATEWAY)
     hos = gateway["load_hos"]()
     lane = gateway["Lane"](hos, "gpu")
@@ -651,7 +651,14 @@ def private_gateway(host, physical=False):
     else:
         hos.overlap_gpu_container = container_witness
         lane.verify_pi_connection = verify_after_connect
-    handler = type("PrivateSharedPi", (gateway["Handler"],), {"lane": lane})
+    attributes = {"lane": lane}
+    if observe_request is not None:
+        def proxy(handler, data, *args, **kwargs):
+            observe_request(handler, data)
+            return gateway["Handler"].proxy(handler, data, *args, **kwargs)
+
+        attributes["proxy"] = proxy
+    handler = type("PrivateSharedWorker", (gateway["Handler"],), attributes)
     with ThreadingHTTPServer(("127.0.0.1", 18090), handler) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
         thread.start()

@@ -488,3 +488,47 @@ private registration and checkout lock cleared, both Gufo invocations
 unloaded, and all experiment leases released. The installed gateway
 was idle at both maintenance boundaries. This exercised the reviewed HOS source in an isolated
 lane. The ordinary installed OpenCode fault-delivery route remains open.
+
+### Native failure delivery and registered OpenCode retry
+
+The delivered-fault arm uses the same canonical worker and staged physical
+profile. It observes generation POSTs before HOS model admission. The
+private bridge preserves whether the physical response finished its HTTP
+framing and delivers the response before the worker exits.
+
+```sh
+hos experiment --exclusive -- python3 -B docs/bench/gufo-gateway-pi-recovery.py \
+  --live --deliver-opencode-fault --hc /absolute/path/to/hc \
+  --opencode /absolute/path/to/opencode --output /absolute/path/to/new-receipt
+```
+
+OpenCode 2.5.1 retried a delivered scripted 503 in the baseline. The retry
+started a replacement backend before the fixture refused the repeated
+prompt. A separately typed HTTP 503 `device_lost` probe also retried before
+the fix. The gateway now retains the native error status and body for a
+complete bounded JSON `device_lost` response and supplies
+`X-Should-Retry: false`. Transient overload responses preserve their
+existing retry headers. [OpenCode 2.5.1 retry implementation](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/model-retry.ts)
+
+A registered shared GPU OpenCode worker obtains a fresh attempt token for
+each HOS invocation. The gateway records terminal loss or an interrupted
+stream against that live registration. If the native client retries the
+same attempt, the gateway refuses it before warming or forwarding to a
+backend. An explicit steer opens a new attempt on the recorded session.
+Legacy clients continue to use their existing admission path. The running
+gateway also keeps an exact attempt fenced if it cannot persist the marker.
+The framing regression delivers `[DONE]` while the upstream socket remains
+open and checks that a missing finish reason fences a retry before admission.
+The downstream-disconnect control verifies that a client closing a healthy
+response does not retire the attempt.
+
+On 2026-12-13, the physical Gufo 0.41.0 Q4/MTP 128K single-slot run
+delivered a truncated HTTP 200 event stream. Native logs recorded the
+60,000 ms scheduler watchdog reason and exit status 75. OpenCode sent
+one repeated request that the gateway refused. The native session
+recorded the scoped refusal as a failed turn. One explicit steer recalled
+the seed on the same OpenCode session and checkout. The gateway observed
+four generation POSTs. Gufo's journals contained two requests on the
+original invocation and one on the replacement. Both services unloaded
+and all leases released. The benchmark used a private gateway, and
+ordinary installed routing remains separately tracked.

@@ -44,6 +44,7 @@ PI_READ_ONLY_ROLES = {"explorer", "reviewer", "triage"}
 PI_SHARED_OWNER = "/observer/pi-shared/owner"
 PI_SHARED_CHAT = "/observer/pi-shared/v1/chat/completions"
 PI_SHARED_HEADERS = ("X-HOS-Shared-Worker", "X-HOS-Shared-Registration")
+OPENCODE_SHARED_HEADERS = ("X-HOS-OpenCode-Worker", "X-HOS-OpenCode-Attempt")
 PI_MANAGED_CHAT_STATUS = "/observer/pi-chat/status"
 LOCAL_SUPERVISOR_ROLE = "local-supervisor"
 HANDOVER_MCP_SERVER = "hos-handover"
@@ -347,17 +348,18 @@ def guard_exclusive_start(backend):
     if names:
         raise RuntimeError(f"shared workers active on {backend}: {', '.join(names)}; exclusive start refused")
 
-def shared_unregister(identity, *, token=None):
+def shared_unregister(identity, *, token=None, opencode_token=None):
     with contextlib.ExitStack() as stack:
         acquire(stack, ["shared-registry"], wait=True)
         path = STATE / f"shared-{identity}.json"
-        if token is not None:
+        kind, expected = ("opencode", opencode_token) if opencode_token is not None else ("pi", token)
+        if expected is not None:
             try:
                 record = json.loads(path.read_text())
             except FileNotFoundError:
                 return
-            pin = record.get("pi") if isinstance(record, dict) else None
-            if not isinstance(pin, dict) or pin.get("token") != token:
+            pin = record.get(kind) if isinstance(record, dict) else None
+            if not isinstance(pin, dict) or pin.get("token") != expected:
                 return
         path.unlink(missing_ok=True)
 
@@ -381,8 +383,25 @@ def shared_reservation_gib(entries, env):
         total += budget
     return total
 
-def shared_attach(backend, args, model, *, pi_pin=None):
+def write_shared_registration(record):
+    """Atomically publish a registration while holding the shared-registry lock."""
+    path = STATE / f"shared-{record['name']}.json"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=STATE, prefix=".shared-", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(record, stream)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+def shared_attach(backend, args, model, *, pi_pin=None, opencode_token=None):
     """Reserve shared-session headroom and publish the registration as one operation."""
+    if opencode_token is not None and (backend != "gpu" or model != "worker" or pi_pin is not None
+                                      or not isinstance(opencode_token, str)
+                                      or not re.fullmatch(r"[a-f0-9]{32}", opencode_token)):
+        raise ValueError("Invalid shared OpenCode GPU attempt")
     env = host_env()
     session_gib, floor = shared_session_gib(env), mem_floor_gib(env)
     identity = getattr(args, "name", None) or (Path(args.log).stem if getattr(args, "log", None)
@@ -415,14 +434,33 @@ def shared_attach(backend, args, model, *, pi_pin=None):
                "model": model, "created": time.time(), "reservation_gib": session_gib}
         if pi_pin is not None:
             rec["pi"] = pi_pin
-        path = STATE / f"shared-{identity}.json"
-        tmp = path.with_suffix(".json.tmp")
-        try:
-            tmp.write_text(json.dumps(rec))
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        if opencode_token is not None:
+            rec["opencode"] = {"token": opencode_token, "failed": False}
+        write_shared_registration(rec)
     return identity
+
+def shared_opencode_attempt(name, token, *, mark_failed=False):
+    """Check or retire the exact registered shared GPU OpenCode worker attempt."""
+    if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,120}", name)
+            or not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)):
+        raise ValueError("Invalid shared OpenCode attempt identity")
+    with contextlib.ExitStack() as stack:
+        acquire(stack, ["shared-registry"], wait=True)
+        record = next((rec for rec in _shared_registry() if rec["name"] == name), None)
+        pin = record.get("opencode") if record is not None else None
+        if record is not None and "opencode" in record and (
+                not isinstance(pin, dict) or pin.keys() != {"token", "failed"} or type(pin["failed"]) is not bool
+                or not isinstance(pin["token"], str) or not re.fullmatch(r"[a-f0-9]{32}", pin["token"])
+                or "pi" in record or record["backend"] != "gpu" or record.get("model") != "worker"):
+            raise RuntimeError("Malformed shared OpenCode GPU attempt")
+        if pin is None or pin["token"] != token or proc_start(record["pid"], live=True) != record["start"]:
+            if mark_failed:
+                return False  # The worker may have retired while the gateway drained its request.
+            raise RuntimeError("The exact shared OpenCode GPU attempt is no longer live")
+        if mark_failed and not pin["failed"]:
+            pin["failed"] = True
+            write_shared_registration(record)
+        return pin["failed"]
 
 def pi_shared_registration(name, token, *, parent=None, worktree=None):
     if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,120}", name)
@@ -1301,6 +1339,7 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
         profile = getattr(args, "npu_profile", None) or DEFAULT_NPU_PROFILE
         gate = None if shared else start_admission(locks)
         pi_registration = None
+        opencode_attempt = None
         if shared:
             require_shared_server(backend, profile)  # the owner's server must already be up; never stop/start it here
             if harness == "pi":
@@ -1315,8 +1354,13 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
                 shared_identity = shared_attach(backend, args, MODELS["gpu"], pi_pin=pin)
                 locks.callback(shared_unregister, shared_identity, token=token)
                 pi_registration = (shared_identity, token)
+            elif backend == "gpu":
+                token = uuid.uuid4().hex
+                shared_identity = shared_attach(backend, args, "worker", opencode_token=token)
+                locks.callback(shared_unregister, shared_identity, opencode_token=token)
+                opencode_attempt = (shared_identity, token)
             else:
-                shared_identity = shared_attach(backend, args, "worker" if backend == "gpu" else profile)
+                shared_identity = shared_attach(backend, args, profile)
                 locks.callback(shared_unregister, shared_identity)
             if managed is not None:
                 if not scoped_pi:
@@ -1358,8 +1402,12 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
                     env.pop(key, None)
             if harness == "opencode":
                 effort_override = getattr(args, "effort", None)
-                env["OPENCODE_CONFIG_CONTENT"] = json.dumps(local_opencode_config(
-                    backend, args.role, f"hos-{backend}/{model_name}", gateway=shared, effort_override=effort_override))
+                config = local_opencode_config(
+                    backend, args.role, f"hos-{backend}/{model_name}", gateway=shared, effort_override=effort_override)
+                if opencode_attempt is not None:
+                    config["providers"]["hos-gpu"]["settings"]["headers"] = dict(zip(OPENCODE_SHARED_HEADERS,
+                                                                                     opencode_attempt, strict=True))
+                env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
             lead = ("Continue your previous session. The supervisor sends this update; it supersedes conflicting "
                     "earlier instructions. Return a short evidence report.\n\n" if resume else
                     "Execute the bounded task below; return a short evidence report. ")

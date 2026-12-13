@@ -373,6 +373,13 @@ benchmark state directory with SHA-256
 The installed production gateway under a physical GPU reset remains a
 separate qualification.
 
+The December 13 workstation preflight found that PCI device `0000:c4:00.0`
+backs both the display node and the KFD inference node at `renderD128`.
+Two connectors on its display node reported `connected`, and KWin Wayland
+and Xwayland were active. The HOS GPU service was inactive and its leases
+were free. A physical reset on this host remains pending an approved
+display-disruption window.
+
 ### Gateway-owned replacement after confirmed HIP loss
 
 ```bash

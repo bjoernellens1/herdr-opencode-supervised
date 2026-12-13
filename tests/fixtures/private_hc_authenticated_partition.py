@@ -18,7 +18,7 @@ import uuid
 
 from private_hc_delegation import (
     ACTION, APPROVED_BYTES, ORIGIN, OWNER, PROJECT, SCRIPTS, TASK_PATH, WORKER,
-    canonical, fail_unless, install_partition_peer, sha, wait_for,
+    canonical, fail_unless, install_partition_peer, sha, stop_across_source_restart, wait_for,
 )
 from private_hc_routing import TERMINAL_PROBE, core_env
 
@@ -126,8 +126,8 @@ def proof(args):
             result = command([args.hc, "--json", *argv], env, expect=expect)
             return json.loads(result.stdout) if expect == 0 else result
 
-        def controller(*argv):
-            result = command([sys.executable, "-B", SCRIPTS / "hos-supervisor", "--project", PROJECT, *argv], ledger)
+        def controller(*argv, expect=0):
+            result = command([sys.executable, "-B", SCRIPTS / "hos-supervisor", "--project", PROJECT, *argv], ledger, expect=expect)
             return json.loads(result.stdout) if result.stdout else None
 
         def screen(address):
@@ -142,13 +142,16 @@ def proof(args):
             def upload(path, data):
                 remote("/bin/sh", "-c", 'umask 077; /bin/cat > "$1"', "sh", path, data=data)
 
-            def stop(call, socket_path, pids, probe, *, linux_scratch=None):
-                fail_unless(call("server", "stop").get("stopped") is True, "private core did not stop")
+            def verify_stopped(socket_path, pids, probe):
                 wait_for(lambda: probe("/bin/test", "!", "-S", socket_path, expect=None).returncode == 0,
                          "private native socket survived", 3)
                 for pid in pids:
                     wait_for(lambda: probe("/bin/ps", "-p", str(pid), "-o", "pid=", expect=None).returncode == 1,
-                             "private terminal process survived", 3)
+                             "private core or terminal process survived", 3)
+
+            def stop(call, socket_path, pids, probe, *, linux_scratch=None):
+                fail_unless(call("server", "stop").get("stopped") is True, "private core did not stop")
+                verify_stopped(socket_path, pids, probe)
                 if linux_scratch is not None:
                     linux_scratch["core_may_be_live"] = False
 
@@ -177,9 +180,23 @@ def proof(args):
                              linux_scratch=scratch_state if args.linux_ssh else None)
             if args.linux_ssh:
                 remote_pids.append(started["pid"])
-            source("server", "start")
-            source_pids = []
-            cleanup.callback(stop, source, env["HC_SOCKET"], source_pids, lambda *argv, **kw: command(argv, env, **kw))
+            source_started = source("server", "start")
+            source_pids = [source_started["pid"]]
+            source_socket = env["HC_SOCKET"]
+
+            def local_probe(*argv, **kwargs):
+                return command(argv, env, **kwargs)
+
+            def retire_source():
+                stop(source, source_socket, source_pids, local_probe)
+
+            def cleanup_source():
+                if Path(source_socket).is_socket():
+                    retire_source()
+                else:
+                    verify_stopped(source_socket, source_pids, local_probe)
+
+            cleanup.callback(cleanup_source)
             local_core = source("server", "status")["core"]["id"]
             remote_status = peer("server", "status")
             if args.linux_ssh:
@@ -307,12 +324,37 @@ def proof(args):
                         and output(remote("git", "-C", checkout, "rev-parse", "HEAD")) == head
                         and not output(remote("git", "-C", checkout, "status", "--porcelain")),
                         "same authority, exact report, checkout or unrelated terminal did not survive")
+            stop_evidence = {}
+            if args.source_restart_after_stop:
+                def native_on(native_env, *argv):
+                    if native_env is peer_env:
+                        return peer(*argv)
+                    return json.loads(command([args.hc, "--json", *argv], native_env).stdout)
+
+                def collision_on(native_env, role):
+                    return native_on(native_env, "run", "--bg", "--no-parent", "--no-notify", "--name", role,
+                                     "--cwd", native_env["HOME"], "--", sys.executable, "-u", str(terminal), role)["address"]
+
+                def screen_on(native_env, terminal_id):
+                    return native_on(native_env, "read", terminal_id, "--lines", "60")["text"]
+
+                stop_evidence = stop_across_source_restart(
+                    scratch, env, peer_env, native_on, collision_on, screen_on, controller, PIN, applied, original, spec,
+                    ledger_path=Path(ledger["HOS_SUPERVISOR_STATE_DIR"]) / "supervisor.db", retire_source=retire_source,
+                    reconnect_timeout=18,
+                )
+                fail_unless(controller("native-report-source", report_id) == provenance
+                            and controller("inbox") == [stored] and controller("owner") == authority
+                            and output(remote("git", "-C", checkout, "rev-parse", "HEAD")) == head
+                            and not output(remote("git", "-C", checkout, "status", "--porcelain")),
+                            "source recovery changed the acknowledged report provenance, owner or destination checkout")
     return {"verified": True, "transport": "private byte pipe" if args.local else "authenticated SSH",
             **({"distinct_linux_hosts": True} if args.linux_ssh else {}),
             "completed_while_disconnected": True, "offline_callback_error": "unavailable", "same_worker_and_authority": True,
             "controlled_callback_replays": 1, "native_effects": 1, "durable_reports": 1, "report_ack_generation": 1,
             "report_publisher": "source fixture verifier", "spawn_bound_report_and_ack_verified": True,
-            "duplicate_launch_and_report_fenced": True, "checkout_unchanged": True, "private_teardown_complete": True}
+            "duplicate_launch_and_report_fenced": True, "checkout_unchanged": True, "private_teardown_complete": True,
+            **stop_evidence}
 
 
 def main():
@@ -321,6 +363,8 @@ def main():
     transport = parser.add_mutually_exclusive_group()
     transport.add_argument("--local", action="store_true", help="exercise the exact proof with a CPU-only local peer")
     transport.add_argument("--linux-ssh", action="store_true", help="stage the local Herdr executable on a distinct pinned Linux x86_64 peer")
+    parser.add_argument("--source-restart-after-stop", action="store_true",
+                        help="reconcile one delivered Stop after replacing the private source core")
     parser.add_argument("--ssh-host")
     parser.add_argument("--ssh-host-key-alias")
     parser.add_argument("--remote-hc", type=Path)
@@ -328,6 +372,8 @@ def main():
     args = parser.parse_args()
     if not args.hc.is_absolute():
         parser.error("--hc requires an absolute path")
+    if args.source_restart_after_stop and not (args.local or args.linux_ssh):
+        parser.error("--source-restart-after-stop requires --local or --linux-ssh")
     args.hc = args.hc.resolve(strict=True)
     if args.local and not args.outside_netns:
         wrapper = shutil.which("bwrap")
@@ -335,9 +381,11 @@ def main():
         result = command([wrapper, "--unshare-net", "--unshare-pid", "--die-with-parent", "--new-session", "--clearenv",
                           "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
                           "--setenv", "PATH", "/usr/bin:/bin", "--", sys.executable, "-B", str(Path(__file__).resolve()),
-                          "--local", "--hc", args.hc, "--outside-netns", os.readlink("/proc/self/ns/net")], timeout=100)
+                          "--local", "--hc", args.hc, "--outside-netns", os.readlink("/proc/self/ns/net"),
+                          *(["--source-restart-after-stop"] if args.source_restart_after_stop else [])], expect=None, timeout=100)
         sys.stdout.buffer.write(result.stdout)
-        return 0
+        sys.stderr.buffer.write(result.stderr)
+        return result.returncode
     if args.local:
         fail_unless(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                     and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")), "local control is not isolated")
@@ -355,8 +403,9 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
     os.umask(0o077)
-    print(json.dumps(proof(args), indent=2))
-    return 0
+    result = proof(args)
+    print(json.dumps(result, indent=2))
+    return 0 if result["verified"] else 2
 
 
 if __name__ == "__main__":

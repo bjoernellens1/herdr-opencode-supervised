@@ -35,6 +35,11 @@ FOLLOWUP = "Private headless follow-up task 361."
 ANSWER = "Private headless follow-up receipt 361."
 PRIMARY = "hos-qwen4"
 SMALL = "fixture-headless-title"
+INSTALLED_ASSETS = {
+    "hos": "scripts/hos",
+    "hos-gateway": "scripts/hos-gateway",
+    "context/managed-chat-opencode.json": "config/opencode.json",
+}
 
 
 class ScriptedGateway(BaseHTTPRequestHandler):
@@ -105,8 +110,27 @@ def gateway_status():
     return {}
 
 
-def start_gateway(stack, env):
-    gateway = subprocess.Popen([sys.executable, "-B", str(ROOT / "scripts/hos-gateway")], env=env,
+def installed_command(library):
+    fail_unless(library.is_dir() and library.resolve(strict=True) == library, "use the canonical installed library")
+    entry = library.parent.parent / "bin/hos"
+    fail_unless(entry.is_symlink() and os.readlink(entry) == str(library / "hos"),
+                "installed hos command does not point to the verified library")
+    return entry
+
+
+def verify_installed_assets(library):
+    assets = {}
+    for name, source in INSTALLED_ASSETS.items():
+        path = library / name
+        fail_unless(path.is_file() and path.resolve(strict=True) == path, f"invalid installed asset: {name}")
+        raw = path.read_bytes()
+        fail_unless(raw == (ROOT / source).read_bytes(), f"installed asset differs from the reviewed checkout: {name}")
+        assets[name] = hashlib.sha256(raw).hexdigest()
+    return assets
+
+
+def start_gateway(stack, env, argv):
+    gateway = subprocess.Popen(argv, env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def stop():
@@ -136,6 +160,17 @@ def probe(args):
         raise RuntimeError("Private loopback and no accelerator devices are required")
     with tempfile.TemporaryDirectory(prefix="hos-headless-") as temporary, contextlib.ExitStack() as stack:
         root = Path(temporary)
+        gateway_command = (sys.executable, "-B", ROOT / "scripts/hos-gateway")
+        worker_command = (sys.executable, ROOT / "scripts/hos")
+        config_source = ROOT / "config/opencode.json"
+        installed = {}
+        if args.installed_lib:
+            worker_command = (installed_command(args.installed_lib),)
+            gateway_command = (args.installed_lib / "hos-gateway",)
+            config_source = args.installed_lib / "context/managed-chat-opencode.json"
+            installed = {"installed_assets_sha256": verify_installed_assets(args.installed_lib),
+                         "installed_hos_command": str(worker_command[0]),
+                         "installed_gateway_command": str(gateway_command[0])}
         ports = (18080,) if args.gateway_restart else (18080, 18090)
         for port in ports:
             provider = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", port), ScriptedGateway))
@@ -167,9 +202,9 @@ def probe(args):
         fake_owner = stack.enter_context((runtime / "gpu.lock").open("w"))
         fcntl.flock(fake_owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.gateway_restart:
-            gateway, stop_gateway = start_gateway(stack, env)
+            gateway, stop_gateway = start_gateway(stack, env, gateway_command)
 
-        config = json.loads((ROOT / "config/opencode.json").read_bytes())
+        config = json.loads(config_source.read_bytes())
         config["small_model"] = "hos-gpu/headless-title"
         config["providers"]["hos-gpu"]["models"]["headless-title"] = {
             "modelID": SMALL, "name": "Private headless title", "limit": {"context": 4096, "output": 128}}
@@ -191,7 +226,7 @@ def probe(args):
             return json.loads(run(args.hc, *argv, check=check) or "{}")
 
         def hos(*argv, extra=None):
-            return run(sys.executable, str(ROOT / "scripts/hos"), *argv, extra=extra)
+            return run(*worker_command, *argv, extra=extra)
 
         def record():
             path = Path(env["HOME"]) / ".local/state/hos/assignments" / (NAME + ".json")
@@ -258,7 +293,7 @@ def probe(args):
             metrics = Path(env["HOME"]) / ".local/state/hos/metrics.jsonl"
             metric_offset = metrics.stat().st_size if metrics.exists() else 0
             initial_titles = len(provider.titles)
-            replacement, _ = start_gateway(stack, env)
+            replacement, _ = start_gateway(stack, env, gateway_command)
             fail_unless(gateway.pid != replacement.pid, "gateway recovery did not start a new process")
             recovery = {"gateway_process_restarted": True, "initial_model_turn_interrupted": True,
                         "operator_retired_interrupted_worker": True}
@@ -284,6 +319,11 @@ def probe(args):
                     and provider.titles in ([], [sid]) and len(answers) == 1 and answers[0]["sessionID"] == sid
                     and snapshot["info"]["outcome"] == "succeeded" and resumed["address"] != worker["address"]
                     and resumed["cwd"] == str(checkout), "expected one exact continuation in the original session")
+        if args.installed_lib:
+            expected_argv = [str(args.installed_lib / "hos"), "_lease-hold", "--name", NAME]
+            fail_unless(worker["argv"][1:] == resumed["argv"][1:] == expected_argv
+                        and done["harness"] == stopped["harness"] == "opencode",
+                        "both native worker terminals must use the verified installed OpenCode entry point")
         fail_unless(not list(runtime.glob("shared-*.json")) and not unexpected_ctl.exists(),
                     "private shared registration or unexpected service command")
         worktree_lock = "wt-" + hashlib.sha1(os.fsencode(checkout)).hexdigest()[:16] + ".lock"
@@ -300,7 +340,7 @@ def probe(args):
                         and status.get("held") is False and status.get("passthrough_active") == 0,
                         "replacement gateway did not record one successful receipt for the original session")
             recovery["replacement_gateway_receipts"] = len(receipts)
-        return {"verified": True, "parent_loss": True, **recovery, "persisted_session_reused": True,
+        return {"verified": True, "parent_loss": True, **recovery, **installed, "persisted_session_reused": True,
                 "same_assignment_and_worktree": True, "transcript_revision_preserved": True,
                 "native_user_turns": len(users), "primary_requests": len(provider.primary), "exact_followup_receipts": len(answers),
                 "private_worktree_and_shared_registration_released": True,
@@ -312,17 +352,35 @@ def main(argv=None):
     parser.add_argument("--hc", required=True)
     parser.add_argument("--opencode", required=True)
     parser.add_argument("--gateway-restart", action="store_true", help="interrupt an in-flight turn by replacing the private HOS gateway")
+    parser.add_argument("--installed-lib", type=Path, help="verify the canonical installed runtime in a private gateway replay")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.installed_lib and (not args.installed_lib.is_absolute() or not args.gateway_restart):
+        parser.error("--installed-lib requires an absolute library and --gateway-restart")
     if not all(Path(exe).is_absolute() for exe in (args.hc, args.opencode)):
         parser.error("use absolute installed executable paths")
     if args.outside_netns is None:
         if not (bwrap := shutil.which("bwrap")):
             parser.error("Bubblewrap is required")
-        command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
-                   "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run/user",
-                   "--", sys.executable, str(Path(__file__).resolve()), "--hc", args.hc, "--opencode", args.opencode,
-                   "--outside-netns", os.readlink("/proc/self/ns/net")]
+        command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc"]
+        namespace = ("--outside-netns", os.readlink("/proc/self/ns/net"))
+        if args.installed_lib:
+            entry = installed_command(args.installed_lib)
+            command += ["--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--ro-bind", "/usr", "/usr",
+                        "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                        "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
+                        "--tmpfs", "/tmp", "--tmpfs", "/run", "--ro-bind", str(ROOT), "/hos",
+                        "--ro-bind", str(args.installed_lib), str(args.installed_lib),
+                        "--symlink", str(args.installed_lib / "hos"), str(entry),
+                        "--ro-bind", str(Path(args.hc).resolve(strict=True)), "/hc",
+                        "--ro-bind", str(Path(args.opencode).resolve(strict=True)), "/opencode",
+                        "--chdir", "/hos", "--", "/usr/bin/python3", "-B",
+                        f"/hos/tests/fixtures/{Path(__file__).name}", "--hc", "/hc", "--opencode", "/opencode",
+                        "--installed-lib", str(args.installed_lib), *namespace]
+        else:
+            command += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                        "--tmpfs", "/tmp", "--tmpfs", "/run/user", "--", sys.executable, str(Path(__file__).resolve()),
+                        "--hc", args.hc, "--opencode", args.opencode, *namespace]
         if args.gateway_restart:
             command.append("--gateway-restart")
         return subprocess.run(command, timeout=60, check=False).returncode

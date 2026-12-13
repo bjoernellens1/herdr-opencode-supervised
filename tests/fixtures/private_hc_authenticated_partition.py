@@ -81,6 +81,84 @@ def private_agenttrail(cli, plan, tasks, env, scratch, cleanup):
     return read_board
 
 
+def reconcile_after_stop(scratch, args, source_env, ledger, source, peer, controller, approved, spawn_pin, worker):
+    """Discard the native reply and settle only the exact observed postcondition."""
+    action_id = "private-remote-stop"
+    reference = approved["reference"]
+    core, terminal = reference.split(":")
+    address = f"{core}/{terminal}"
+    before = source("get", address)
+    pid, created = before["pid"], before["created_ms"]
+    fail_unless(pid == worker["pid"] and type(pid) is int and pid > 1 and type(created) is int and created > 0,
+                "cannot pin the original native worker before Stop")
+    approval = (action_id, *PIN, "--kind", "cancel", "--target", f"terminal:{reference}",
+                "--payload-sha256", sha(canonical({"spawn_action_id": ACTION, "reference": reference})))
+    controller("action-approve", *approval)
+    reservation = controller("action-reserve", *approval)
+    fail_unless(reservation["granted"], "the original holder did not reserve the exact approved Stop")
+    pending = reservation["action"]
+
+    def observe(*, worker_pid=pid, created_ms=created, generation=1, expect=0):
+        result = command([SCRIPTS / "hos", "reconcile-remote-stop", PROJECT, action_id,
+                          "--spawn-action-id", ACTION, "--holder", OWNER, "--generation", str(generation),
+                          "--spawn-pin", spawn_pin, "--worker-pid", str(worker_pid),
+                          "--worker-created-ms", str(created_ms)], ledger, expect=expect)
+        if expect:
+            fail_unless(not result.stdout and controller("action-status", action_id) == pending,
+                        "refusing an observation changed the pending Stop")
+            return None
+        return json.loads(result.stdout)
+
+    observe(expect=1)
+    cut = scratch / "partition-peer"
+    cut_seen = scratch / "partition-observed"
+    cut_seen.unlink(missing_ok=True)
+    # Only this reservation gets a native delivery. The CLI's reply is deliberately discarded.
+    with sp.Popen([args.hc, "--json", "kill", address], env=source_env,
+                  stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL) as delivery:
+        def exact_killed():
+            native = peer("get", terminal)
+            return native if (native["state"], native.get("reason"), native.get("pid")) == ("finished", "killed", pid) else None
+
+        try:
+            wait_for(exact_killed, "the destination did not observe the approved Stop", 7)
+            cut.touch()
+            wait_for(cut_seen.is_file, "the private route did not detach after the Stop", 8)
+            wait_for(lambda: unavailable(source("get", address, expect=None)), "the source still reached the stopped worker")
+            observe(expect=1)
+            fail_unless(controller("action-reserve", *approval) == {"granted": False, "action": pending}
+                        and controller("transfer", "--to", "codex:private-stop-successor", expect=4) is None,
+                        "an unresolved Stop reopened delivery or permitted transfer")
+        finally:
+            if delivery.poll() is None:
+                delivery.terminate()
+                delivery.wait(timeout=4)
+            cut.unlink(missing_ok=True)
+
+    def original_tombstone():
+        result = source("get", address, expect=None)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+
+    observed = wait_for(original_tombstone, "the original source did not regain the destination tombstone", 18)
+    fail_unless((observed["state"], observed["reason"], observed["pid"], observed["created_ms"])
+                == ("finished", "killed", pid, created),
+                "the source regained a different worker after its private reconnect")
+    observe(worker_pid=pid + 1, expect=1)
+    observe(created_ms=created + 1, expect=1)
+    observe(generation=2, expect=1)
+    settled = observe()
+    fail_unless(settled["state"] == "applied" and settled["reference"] == reference and observe() == settled
+                and controller("action-reserve", *approval) == {"granted": False, "action": settled},
+                "the exact observed Stop was not settled idempotently")
+    events = [entry for entry in controller("journal") if entry["event"] == "action_applied"
+              and json.loads(entry["detail"]).get("id") == action_id]
+    fail_unless(len(events) == 1, "the operator reconciler recorded more than one Stop")
+    return {"remote_stop_reply_discarded": True, "remote_stop_native_deliveries": 1,
+            "remote_stop_settled_by_operator_cli": True, "pending_stop_fenced_retry_and_transfer": True,
+            "live_disconnected_stale_and_wrong_stop_evidence_refused": True}
+
+
 @contextmanager
 def destination(args, scratch, remote_pids, scratch_state):
     if args.local:
@@ -349,6 +427,7 @@ def proof(args):
             spawn_data = spec
             if overview_token:
                 worker = [peer_launcher, "launch", "--token", overview_token, "--", *worker_command]
+            if overview_token or args.remote_stop_reconcile:
                 spawn_data = {"source_core": local_core, "peer": "peer", "core": remote_core,
                               "route": [via_command, True, peer_env["HC_SESSION"]], "parent": parent,
                               "cwd": checkout, "name": "private-pinned-worker", "argv": worker}
@@ -376,9 +455,12 @@ def proof(args):
                         and original["cwd"] == checkout and source("get", exact)["parent"] == parent,
                         "private worker did not match its approved launch and reverse parent")
             wait_for(lambda: "PINNED-READY " + head in screen(qualified), "private worker rejected checkout or reverse grant")
-            if overview_token:
+            if overview_token or args.remote_stop_reconcile:
                 applied = json.loads(command([SCRIPTS / "hos", "reconcile-remote-spawn", PROJECT, ACTION,
                                               *PIN, "--pin-file", spawn_pin], ledger).stdout)
+            else:
+                applied = controller("action-resolve", ACTION, *PIN, "--outcome", "applied", "--reference", reference)
+            if overview_token:
                 selection = [PROJECT, ACTION, "--remote-spawn-pin", spawn_pin]
                 enrollment = json.loads(command([SCRIPTS / "hos", "status", "--remote-worker-fingerprint",
                                                  *selection], ledger).stdout)
@@ -488,8 +570,6 @@ def proof(args):
                         wait_for(lambda: board_has_expected_worker(expected), "Agenttrail did not show the approved worker", 19)
 
                     expect_board_sample()
-            else:
-                applied = controller("action-resolve", ACTION, *PIN, "--outcome", "applied", "--reference", reference)
             denied = {"granted": False, "action": applied}
             scope_evidence = {}
             if scope is not None:
@@ -674,7 +754,16 @@ def proof(args):
                     wait_for(lambda: board_has_expected_worker(None), "Agenttrail retained a removed worker observation", 22)
                     scope_evidence["agenttrail_loopback_task_worker_verified"] = True
             stop_evidence = {}
-            if args.source_restart_after_stop:
+            if args.remote_stop_reconcile:
+                stop_evidence = reconcile_after_stop(scratch, args, env, ledger, source, peer, controller,
+                                                     applied, spawn_pin, original)
+                fail_unless(controller("native-report-source", report_id) == provenance
+                            and controller("inbox") == [stored] and controller("owner") == final_authority
+                            and controller("action-status", ACTION) == applied
+                            and all(source("get", sentinel)[key] == sentinel_before[key] for key in IDENTITY),
+                            "Stop reconciliation changed the spawn, report, authority or unrelated terminal")
+                verify_checkout("after Stop reconciliation")
+            elif args.source_restart_after_stop:
                 def native_on(native_env, *argv):
                     if native_env is peer_env:
                         return peer(*argv)
@@ -719,6 +808,8 @@ def main():
     transport.add_argument("--linux-ssh", action="store_true", help="stage the local Herdr executable on a distinct pinned Linux x86_64 peer")
     parser.add_argument("--source-restart-after-stop", action="store_true",
                         help="reconcile one delivered Stop after replacing the private source core")
+    parser.add_argument("--remote-stop-reconcile", action="store_true",
+                        help="settle an approved Stop after reconnect to the same private source core")
     parser.add_argument("--linux-worker-overview", action="store_true",
                         help="exercise the installed-layout HOS scoped launcher and overview on two Linux hosts")
     parser.add_argument("--agenttrail-cli", type=Path,
@@ -736,6 +827,9 @@ def main():
         parser.error("--hc requires an absolute path")
     if args.source_restart_after_stop and not (args.local or args.linux_ssh):
         parser.error("--source-restart-after-stop requires --local or --linux-ssh")
+    if args.remote_stop_reconcile and (not (args.local or args.linux_ssh) or args.source_restart_after_stop
+                                       or args.partial_edits):
+        parser.error("--remote-stop-reconcile requires --local or --linux-ssh with the original holder and core")
     if args.partial_edits and (not (args.local or args.linux_ssh) or args.source_restart_after_stop):
         parser.error("--partial-edits requires --local or --linux-ssh without the source restart arm")
     if args.linux_worker_scope_memory and (not args.linux_ssh or args.source_restart_after_stop):
@@ -754,6 +848,7 @@ def main():
                           "--setenv", "PATH", "/usr/bin:/bin", "--", sys.executable, "-B", str(Path(__file__).resolve()),
                           "--local", "--hc", args.hc, "--outside-netns", os.readlink("/proc/self/ns/net"),
                           *(["--source-restart-after-stop"] if args.source_restart_after_stop else []),
+                          *(["--remote-stop-reconcile"] if args.remote_stop_reconcile else []),
                           *(["--partial-edits"] if args.partial_edits else [])], expect=None, timeout=100)
         sys.stdout.buffer.write(result.stdout)
         sys.stderr.buffer.write(result.stderr)

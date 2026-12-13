@@ -186,6 +186,41 @@ core. The old action and the fresh action each produce one effect. This covers
 private process replacement with fresh native state. Host reboot, authenticated
 cross-machine transport and production remote mutation require live qualification.
 
+## Settle a stopped worker after reconnect
+
+Retain the original approved remote spawn pin and capture the exact
+worker PID and `created_ms` from the native terminal before dispatching
+the approved Stop. If the reply is lost, keep the Stop pending until the
+original source core can observe the worker again on its approved route.
+
+```bash
+hos reconcile-remote-stop PROJECT STOP_ACTION --spawn-action-id SPAWN_ACTION \
+  --holder HOLDER --generation GENERATION --spawn-pin FILE \
+  --worker-pid PID --worker-created-ms CREATED_MS
+```
+
+The command records the observed stopped state under the pending Stop
+approval. Its only native operations are source status and inventory reads.
+It requires the original source core, exact route and unique worker with
+the pinned parent, PID and creation time, recorded by Herdr as
+`finished/killed`. A successful repeat verifies the same evidence and
+returns the existing receipt. Replacement source cores require separate
+parent evidence.
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --linux-ssh --remote-stop-reconcile --hc /absolute/path/to/hc \
+  --ssh-host approved-linux-alias
+```
+
+Two private Linux cores on different physical hosts exercised one approved
+Stop. The source discarded the native CLI reply and cut the relay while
+its reservation remained pending. The controller fenced transfer and
+redelivery until reconnect. The operator command refused a live worker,
+the disconnected route, a stale holder generation and altered process
+identity. After reconnect it settled the exact stopped record once,
+preserving the applied launch, acknowledged report and unrelated terminal.
+
 ## Linux OpenSSH host-key replacement
 
 ```bash

@@ -259,6 +259,68 @@ class PiWorkerTests(unittest.TestCase):
             sp.run(["git", *args], cwd=self.worktree, check=True, timeout=10)
 
     @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
+    def test_native_standalone_pi_refuses_truncated_terminal_and_resumes(self):
+        spec = replace(self.spec, package_prefix=Path(PI_TEST_PACKAGE), effort="off", output_limit=256)
+        self.initialize_repo()
+        leases = self.locks()
+        for descriptor in leases:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        requests = []
+
+        class FakeGufo(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                requests.append(self.headers["X-Session-Id"])
+                truncated = len(requests) == 1
+                answer = "uncommitted partial answer" if truncated else "verified private recall"
+
+                def event(text, reason):
+                    packet = {"id": "private-pi", "object": "chat.completion.chunk", "created": 1, "model": pi.MODEL,
+                              "choices": [{"index": 0, "finish_reason": reason, "delta": text}]}
+                    return f"data: {json.dumps(packet)}\n\n".encode()
+
+                body = event({"content": answer}, None) + event({}, "stop") + b"data: [DONE]\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", str(len(body) + 1 if truncated else len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = self.stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), FakeGufo))
+        thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": .02})
+        thread.start()
+        self.stack.callback(thread.join, 2)
+        self.stack.callback(upstream.shutdown)
+        relay = pi.model_relay
+
+        def direct_fixture(*args, target, **kwargs):
+            self.assertIsNone(target)
+            return relay(*args, target=(upstream.server_port, "/v1/chat/completions", {}), **kwargs)
+
+        with patch.object(pi, "model_relay", side_effect=direct_fixture), tempfile.TemporaryFile() as diagnostics:
+            failed = pi.run(spec, "Private interrupted turn", io.StringIO(), diagnostics, timeout=12, lease_fds=leases)
+            self.assertEqual(failed.status, 1)
+            self.assertIsNotNone(failed.session_id)
+            transcript = pi.native_session(spec.state_dir / "sessions", failed.session_id)
+            prefix = transcript.read_bytes()
+            assistants = [row["message"] for row in map(json.loads, prefix.splitlines())
+                          if row.get("type") == "message" and row.get("message", {}).get("role") == "assistant"]
+            self.assertEqual([message.get("stopReason") for message in assistants], ["error"])
+            output = io.StringIO()
+            resumed = pi.run(spec, "Private explicit continuation", output, diagnostics, session_id=failed.session_id,
+                             timeout=12, lease_fds=leases)
+        self.assertEqual((resumed.status, resumed.session_id), (0, failed.session_id))
+        self.assertTrue(transcript.read_bytes().startswith(prefix))
+        self.assertIn("verified private recall", output.getvalue())
+        self.assertEqual(requests, [failed.session_id, failed.session_id])
+
+    @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
     def test_native_vision_resume_replays_only_the_approved_initial_attachments(self):
         images = (Path("dashboard.png"), Path("latency.png"))
         expected = []

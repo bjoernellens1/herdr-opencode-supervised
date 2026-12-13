@@ -3964,10 +3964,12 @@ def herdr_source_core(connection, deadline):
     return core.get("id") if isinstance(core, dict) else None
 
 
-def observed_remote_spawn(pin, project, action, worktree):
+def observed_remote_spawn(pin, project, action, worktree, *, replacement_source_core=None):
+    source_core = replacement_source_core or pin["source_core"]
+    parent = f"{pin['source_core']}/{pin['parent']}" if replacement_source_core else pin["parent"]
     with authenticated_herdr_connection(6) as (connection, deadline):
-        if herdr_source_core(connection, deadline) != pin["source_core"]:
-            raise RuntimeError("current Herdr core does not match the approved remote spawn source")
+        if herdr_source_core(connection, deadline) != source_core:
+            raise RuntimeError("current Herdr core does not match the expected remote spawn observer")
         snapshot = herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=2)
     if connected_resource_route(snapshot, pin["peer"], pin["core"]) != tuple(pin["route"]):
         raise RuntimeError("the approved remote spawn route is unavailable or changed")
@@ -3978,7 +3980,7 @@ def observed_remote_spawn(pin, project, action, worktree):
     matches = [row for row in rows if isinstance(row.get("address"), str)
                and re.fullmatch(rf"{re.escape(pin['peer'])}/t[0-9a-z]+", row["address"])
                and (row.get("parent"), row.get("cwd"), row.get("name"), row.get("labels"), row.get("argv"))
-               == (pin["parent"], pin["cwd"], pin["name"], labels, pin["argv"])]
+               == (parent, pin["cwd"], pin["name"], labels, pin["argv"])]
     if len(matches) != 1:
         raise RuntimeError("remote spawn has no unique matching native terminal")
     terminal, = matches
@@ -3995,6 +3997,10 @@ def observed_remote_spawn(pin, project, action, worktree):
 
 def reconcile_remote_spawn(args):
     pin, digest = read_remote_spawn_pin(args.pin_file)
+    replacement = args.replacement_source_core
+    if replacement is not None and (not re.fullmatch(r"[a-f0-9]{32}", replacement)
+                                    or replacement in {pin["source_core"], pin["core"]}):
+        raise ValueError("replacement source must be a full Herdr core ID distinct from the original source and destination")
     request = {"project": args.project}
     holder = ("--holder", args.holder, "--generation", str(args.generation))
     owner = managed_controller(request, "check", *holder)
@@ -4012,7 +4018,7 @@ def reconcile_remote_spawn(args):
         return
     if action.get("state") not in {"reserved", "uncertain"} or action.get("reference") is not None:
         raise RuntimeError("remote spawn requires a pending reserved or uncertain action")
-    reference = observed_remote_spawn(pin, args.project, args.action_id, worktree)
+    reference = observed_remote_spawn(pin, args.project, args.action_id, worktree, replacement_source_core=replacement)
     receipt = managed_controller(request, "action-resolve", args.action_id, *holder,
                                  "--outcome", "applied", "--reference", reference)
     if any(receipt.get(key) != value for key, value in {**exact, "state": "applied", "reference": reference}.items()):
@@ -5201,6 +5207,8 @@ def main():
     reconcile.add_argument("--holder", required=True)
     reconcile.add_argument("--generation", type=int, required=True)
     reconcile.add_argument("--pin-file", type=Path, required=True)
+    reconcile.add_argument("--replacement-source-core", metavar="CORE_ID",
+                           help="inspect the original spawn from this explicit replacement Herdr source core")
     w = subs.add_parser("worktree")
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
     gp = subs.add_parser("gpu-profile", help="Show GPU context, queue limit, steps, cache and memory admission")

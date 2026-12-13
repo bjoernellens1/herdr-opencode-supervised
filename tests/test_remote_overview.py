@@ -378,6 +378,30 @@ class RemoteResourceSnapshot(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         hos.observed_remote_spawn(pin, "private-project", "spawn-approved", WORKTREE_SHA)
 
+    def test_replacement_source_requires_the_original_core_qualified_parent(self):
+        source, replacement = "c" * 32, "d" * 32
+        route = registered_peer()
+        pin = {"source_core": source, "peer": "peer", "core": CORE, "parent": "t1", "cwd": WORKTREE,
+               "route": (route["target"], route["via"], route["session"]), "name": "worker", "argv": ["private-command"]}
+        observed = {**terminal("peer/t2"), "pid": 42}
+        original_parent = f"{source}/t1"
+        for parent in (original_parent, "t1", f"{replacement}/t1", f"{source}/t2"):
+            def respond(row, position):
+                if position == 1:
+                    self.assertEqual(row["method"], "server.status")
+                    return {"result": {"core": {"id": replacement}}}
+                self.assertEqual((row["method"], row["params"]), ("terminal.list", {"all": True}))
+                return {"result": {"machines": [route], "terminals": [{**observed, "parent": parent}]}}
+
+            arguments = (pin, "private-project", "spawn-approved", WORKTREE_SHA)
+            with self.subTest(parent=parent), self.private_rpc(respond) as requests:
+                if parent == original_parent:
+                    self.assertEqual(hos.observed_remote_spawn(*arguments, replacement_source_core=replacement), CORE + ":t2")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "no unique matching native terminal"):
+                        hos.observed_remote_spawn(*arguments, replacement_source_core=replacement)
+            self.assertEqual([row["method"] for row in requests], ["server.status", "terminal.list"])
+
     def test_disconnected_replaced_or_ambiguous_registrations_do_not_dispatch(self):
         cases = ([registered_peer(state="unreachable")], [registered_peer(id="b" * 32)],
                  [registered_peer(), registered_peer(name="other")], [registered_peer(via="true")])

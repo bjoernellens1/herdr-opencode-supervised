@@ -88,6 +88,12 @@ class ModelFixture(BaseHTTPRequestHandler):
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
                     return
+                if isinstance(command, tuple):
+                    raw, = command
+                    self.wfile.write(raw)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
                 self.wfile.write(b"%x\r\n" % len(command) + command + b"\r\n" if chunked else command)
                 self.wfile.flush()
         except (OSError, queue.Empty):
@@ -394,6 +400,28 @@ class SharedLifecycle(unittest.TestCase):
                     self.assertEqual(interrupted.exception.partial, b"")
                 self.wait_for(lambda: fixture.lane.status()["active"] == 0, "invalid Pi stream did not drain")
                 self.assertEqual(fixture.metrics(), [])
+
+    def test_scoped_pi_terminal_requires_complete_chunk_end_and_trailers(self):
+        delta = event({"content": "partial"})
+        terminal = TERMINAL + USAGE + DONE
+        for ending, valid in ((b"\r\n0\r\n\r\n", True), (b"\r\n00;marker=yes\r\nX-Trailer: ok\r\n\r\n", True),
+                              (b"\r\n0", False), (b"\r\n0\r\n", False), (b"\r\n0\r\nX-Trailer: partial\r\n", False),
+                              (b"\r\n0\n\n", False), (b"\r\n0\r\n\n", False), (b"AB0\r\n\r\n", False)):
+            with self.subTest(ending=ending), self.fixture() as (fixture, stack):
+                headers = self.register_pi(fixture, stack)
+                script = fixture.scripts["slow"]
+                script.feed("headers", delta)
+                with fixture.request(stack, "slow", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as response:
+                    self.assertEqual(response.read(len(delta)), delta)
+                    script.feed((b"%x\r\n" % len(terminal) + terminal + ending,))
+                    if valid:
+                        self.assertEqual(response.read(), terminal)
+                    else:
+                        with self.assertRaises(http.client.IncompleteRead) as interrupted:
+                            response.read()
+                        self.assertEqual(interrupted.exception.partial, b"")
+                self.wait_for(lambda: fixture.lane.status()["active"] == 0, "framing test did not drain")
+                self.assertEqual(len(fixture.metrics()), int(valid))
 
     def test_scoped_pi_terminal_events_wait_for_watchdog_and_preserve_upstream_error(self):
         delta = event({"content": "partial"})

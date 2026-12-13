@@ -540,6 +540,41 @@ class SSEProgress:
             self.prefill_tokens = processed - cache
             self.prompt_time_ms = elapsed
 
+class PiHTTPResponse(http.client.HTTPResponse):
+    """Require complete chunk framing before Pi can receive its final SSE event."""
+
+    MAX_LINE = 65536
+    CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]+)(?:[ \t]*;[^\r\n]*)?")
+    TRAILER = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\r\n]*")
+
+    def chunk_line(self):
+        line = self.fp.readline(self.MAX_LINE + 1)
+        if len(line) > self.MAX_LINE:
+            raise http.client.LineTooLong("Pi HTTP chunk or trailer line")
+        if not line.endswith(b"\r\n"):
+            raise http.client.IncompleteRead(b"")
+        return line[:-2]
+
+    def _read_next_chunk_size(self):
+        match = self.CHUNK_SIZE.fullmatch(self.chunk_line())
+        if match is None:
+            raise http.client.IncompleteRead(b"")
+        return int(match[1], 16)
+
+    def _read_and_discard_trailer(self):
+        while line := self.chunk_line():
+            if not self.TRAILER.fullmatch(line):
+                raise http.client.IncompleteRead(b"")
+
+    def _get_chunk_left(self):
+        if self.chunk_left == 0:
+            # The standard reader discards these two bytes without checking them.
+            if self._safe_read(2) != b"\r\n":
+                raise http.client.IncompleteRead(b"")
+            self.chunk_left = None
+        return super()._get_chunk_left()
+
+
 class PiSSEStream:
     """Buffer Pi's terminal events until the upstream HTTP response completes."""
 
@@ -902,6 +937,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=timeout)
             if pi_registration is not None or pi_chat:
+                conn.response_class = PiHTTPResponse
                 if conn.sock is None:
                     conn.connect()
                 try:

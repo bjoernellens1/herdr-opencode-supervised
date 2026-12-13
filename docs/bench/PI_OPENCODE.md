@@ -255,8 +255,9 @@ loopback upstream, and the pinned Pi 1.10.0 package. Both Pi gateway
 routes pass complete `Content-Length` and chunked responses. The gateway
 streams partial text promptly and releases the finish event, usage, and
 `[DONE]` in order after the upstream body completes and the watchdog
-clears. Truncated responses and watchdog timeouts withhold the success
-events. A provider error still reaches the client.
+clears. Chunked responses require valid chunk delimiters and a complete
+final trailer block. Truncated responses and watchdog timeouts withhold
+the success events. A provider error still reaches the client.
 
 On the previous gateway, native Pi reported success after a complete
 SSE ending arrived inside a truncated HTTP body. With the new check, the

@@ -973,7 +973,7 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
         fault_evidence = stop_across_reconnect(root, authority_env, destination_env, native, controller, pin, applied, remote)
     elif ssh_transport is not None:
         fault_evidence = ssh_transport.verify_key_replacement(
-            root, source_env, native, qualified, destination_core, remote)
+            root, source_env, native, qualified, destination_core, remote, source_core=source_core, scripts=scripts)
         fail_unless(git(destination_env, checkout, "rev-parse", "--verify", "HEAD") == approved,
                     "the approved checkout changed during strict SSH route restoration")
     elif partial_edits:

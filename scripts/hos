@@ -3908,46 +3908,64 @@ def connected_resource_route(snapshot, alias, core):
     return target, via, session
 
 
-def read_remote_spawn_pin(path):
-    with path.open("rb") as stream:
+def read_remote_route_pin(path, *, extra_fields=frozenset()):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("remote route pin requires a regular file")
         raw = stream.read(32769)
     if len(raw) > 32768:
-        raise ValueError("remote spawn pin exceeds 32 KiB")
+        raise ValueError("remote route pin exceeds 32 KiB")
 
     def unique_fields(pairs):
         value = dict(pairs)
         if len(value) != len(pairs):
-            raise ValueError("remote spawn pin repeats a field")
+            raise ValueError("remote route pin repeats a field")
         return value
 
     try:
         pin = json.loads(raw, object_pairs_hook=unique_fields)
     except RecursionError as exc:
-        raise ValueError("remote spawn pin is too deeply nested") from exc
-    fields = {"source_core", "peer", "core", "route", "parent", "cwd", "name", "argv"}
-    if not isinstance(pin, dict) or pin.keys() != fields:
-        raise ValueError("remote spawn pin is missing exact native launch fields")
+        raise ValueError("remote route pin is too deeply nested") from exc
+    fields = {"source_core", "peer", "core", "route"}
+    if not isinstance(pin, dict) or pin.keys() != fields | extra_fields:
+        raise ValueError("remote pin does not contain the exact required fields")
     patterns = {"source_core": r"[a-f0-9]{32}", "peer": r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}",
-                "core": r"[a-f0-9]{32}", "parent": r"t[0-9a-z]+", "name": NAME_RE}
+                "core": r"[a-f0-9]{32}"}
     if any(not isinstance(pin[key], str) or not re.fullmatch(pattern, pin[key]) for key, pattern in patterns.items()):
-        raise ValueError("remote spawn pin has an invalid native identifier")
-    cwd, route, argv = (pin[key] for key in ("cwd", "route", "argv"))
-    if (pin["source_core"] == pin["core"] or not isinstance(cwd, str) or not Path(cwd).is_absolute()
-            or cwd.startswith("//") or str(Path(cwd)) != cwd or ".." in Path(cwd).parts or "\0" in cwd
-            or not isinstance(route, list) or len(route) != 3 or not isinstance(route[0], str) or not route[0]
-            or type(route[1]) is not bool or route[2] is not None and not isinstance(route[2], str)
+        raise ValueError("remote route pin has an invalid native identifier")
+    route = pin["route"]
+    if (pin["source_core"] == pin["core"] or not isinstance(route, list) or len(route) != 3
+            or not isinstance(route[0], str) or not route[0] or type(route[1]) is not bool
+            or (route[2] is not None and not isinstance(route[2], str))):
+        raise ValueError("remote route pin requires a distinct destination and exact native route")
+    return pin
+
+
+def read_remote_spawn_pin(path):
+    pin = read_remote_route_pin(path, extra_fields={"parent", "cwd", "name", "argv"})
+    parent, cwd, name, argv = (pin[key] for key in ("parent", "cwd", "name", "argv"))
+    if (not isinstance(parent, str) or not re.fullmatch(r"t[0-9a-z]+", parent)
+            or not isinstance(name, str) or not NAME_RE.fullmatch(name)
+            or not isinstance(cwd, str) or not Path(cwd).is_absolute() or cwd.startswith("//")
+            or str(Path(cwd)) != cwd or ".." in Path(cwd).parts or "\0" in cwd
             or not isinstance(argv, list) or not argv or not all(isinstance(part, str) and "\0" not in part for part in argv)
             or not argv[0]):
-        raise ValueError("remote spawn pin requires a distinct destination and exact route, checkout and command")
+        raise ValueError("remote spawn pin requires an exact parent, checkout, name and command")
     # Reject surrogate code points that a Unix path cannot represent as UTF-8.
     cwd.encode()
     return pin, hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def herdr_source_core(connection, deadline):
+    status = herdr_status_call(connection, "server.status", {}, deadline)
+    core = status.get("core") if status is not None else None
+    return core.get("id") if isinstance(core, dict) else None
+
+
 def observed_remote_spawn(pin, project, action, worktree):
     with authenticated_herdr_connection(6) as (connection, deadline):
-        source = herdr_status_call(connection, "server.status", {}, deadline)
-        if source is None or not isinstance(source.get("core"), dict) or source["core"].get("id") != pin["source_core"]:
+        if herdr_source_core(connection, deadline) != pin["source_core"]:
             raise RuntimeError("current Herdr core does not match the approved remote spawn source")
         snapshot = herdr_status_call(connection, "terminal.list", {}, deadline, request_id=2)
     if connected_resource_route(snapshot, pin["peer"], pin["core"]) != tuple(pin["route"]):
@@ -4024,28 +4042,38 @@ def remote_memory_values(result, nonce):
     return {key: sample[key] for key in fields}
 
 
-def remote_resource_snapshot(alias, core, *, include_route=False):
+def remote_resource_snapshot(alias, core, *, include_route=False, route_pin=None):
     """Ask an operator-pinned, already-connected Herdr peer for fresh host memory."""
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}", alias) or not re.fullmatch(r"[a-f0-9]{32}", core):
         raise ValueError("Remote resource sampling requires a peer alias and full native core ID")
+    if route_pin is not None and (route_pin["peer"], route_pin["core"]) != (alias, core):
+        raise ValueError("Remote resource peer and core do not match the approved route pin")
     report = {"source": "herdr", "peer": alias, "core": core, "resource_state": "unavailable", "resources": None}
     try:
         with authenticated_herdr_connection(6) as (connection, deadline):
-            before = herdr_status_call(connection, "machine.list", {}, deadline)
+            if route_pin is not None and herdr_source_core(connection, deadline) != route_pin["source_core"]:
+                return report
+            request_id = 1 if route_pin is None else 2
+            before = herdr_status_call(connection, "machine.list", {}, deadline, request_id=request_id)
             route = connected_resource_route(before, alias, core)
-            if route is None:
+            if route is None or (route_pin is not None and route != tuple(route_pin["route"])):
                 return report
             nonce = uuid.uuid4().hex
             request = {"on": core, "argv": ["/usr/bin/python3", "-I", "-S", "-c", REMOTE_MEMORY_REPORTER, nonce], "timeout": 4}
-            native = herdr_status_call(connection, "machine.exec", request, deadline, request_id=2, maximum=16384)
+            native = herdr_status_call(connection, "machine.exec", request, deadline, request_id=request_id + 1, maximum=16384)
             values = remote_memory_values(native, nonce)
             if values is None:
                 return report
-            after = herdr_status_call(connection, "machine.list", {}, deadline, request_id=3)
+            # The pinned human overview renders the inventory from this same authenticated source connection.
+            include_inventory = include_route and route_pin is not None
+            method = "terminal.list" if include_inventory else "machine.list"
+            after = herdr_status_call(connection, method, {}, deadline, request_id=request_id + 2)
             if connected_resource_route(after, alias, core) == route:
                 report.update(resource_state="observed", resources=values)
                 if include_route:
                     report["route"] = route
+                if include_inventory:
+                    report["inventory"] = after
     except (OSError, ValueError, TypeError, AttributeError, ImportError, RecursionError):
         pass
     return report
@@ -4135,7 +4163,9 @@ def remote_overview_from_snapshot(snapshot):
 
 
 def remote_status_lines(*, remote_memory=None):
-    snapshot = herdr_status_snapshot()
+    snapshot = remote_memory.get("inventory") if remote_memory is not None else None
+    if snapshot is None:
+        snapshot = herdr_status_snapshot()
     overview = remote_overview_from_snapshot(snapshot)
     fallback = []
     samples = None
@@ -5155,6 +5185,8 @@ def main():
                                help="sample Linux or macOS host memory once on this trusted, already-connected Herdr peer")
     remote_status.add_argument("--remote-memory", nargs=2, metavar=("PEER", "CORE_ID"),
                                help="include one host memory sample from the pinned Herdr peer in the human overview")
+    status.add_argument("--remote-route-pin", type=Path, metavar="FILE",
+                        help="require the approved source core and peer transport for remote resource sampling")
     reconcile = subs.add_parser("reconcile-remote-spawn", help="settle an approved pending spawn from exact live Herdr inventory")
     reconcile.add_argument("project")
     reconcile.add_argument("action_id")
@@ -5275,18 +5307,23 @@ def main():
     e.add_argument("command",nargs=argparse.REMAINDER)
     args = p.parse_args()
     try:
+        remote_sample_options = {}
+        if args.cmd == "status" and args.remote_route_pin is not None:
+            if not (args.remote_resources or args.remote_memory):
+                status.error("--remote-route-pin requires --remote-resources or --remote-memory")
+            remote_sample_options["route_pin"] = read_remote_route_pin(args.remote_route_pin)
         if args.cmd in {"worker", "assign"}:
             if not 1 <= args.timeout <= 1800:
                 raise ValueError("Worker timeout must be between 1 and 1800 seconds.")
             select_new_worker_harness(args)
         if args.cmd == "status" and args.remote_resources:
-            report = remote_resource_snapshot(*args.remote_resources)
+            report = remote_resource_snapshot(*args.remote_resources, **remote_sample_options)
             print(json.dumps(report, indent=2))
             return 0 if report["resource_state"] == "observed" else 1
         if args.cmd == "status" and args.remote_json:
             print(json.dumps(remote_overview(), indent=2))
         elif args.cmd == "status" and args.remote_memory:
-            doctor(remote_memory=remote_resource_snapshot(*args.remote_memory, include_route=True))
+            doctor(remote_memory=remote_resource_snapshot(*args.remote_memory, include_route=True, **remote_sample_options))
         elif args.cmd == "reconcile-remote-spawn": reconcile_remote_spawn(args)
         elif args.cmd in {"doctor","status"}: doctor()
         elif args.cmd == "worktree": make_worktree(args.repo,args.task,args.ref)

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # One-screen overview of all background work (the bg-dashboard terminal).
 units=${HOS_MIRROR_UNITS:-}
+usage='Usage: hos-dash [--remote-memory PEER CORE_ID [--remote-route-pin FILE]]'
 if [[ $# -eq 1 && ( $1 == --help || $1 == -h ) ]]; then
-  echo "Usage: hos-dash [--remote-memory PEER CORE_ID]"
+  echo "$usage"
   exit 0
 fi
-if [[ $# -ne 0 && ( $# -ne 3 || $1 != --remote-memory ) ]]; then
-  echo "Usage: hos-dash [--remote-memory PEER CORE_ID]" >&2
+if [[ $# -ne 0 && ( $1 != --remote-memory || ( $# -ne 3 && ( $# -ne 5 || $4 != --remote-route-pin ) ) ) ]]; then
+  echo "$usage" >&2
   exit 2
 fi
 echo "== $(date +%T)  HOS"

@@ -543,6 +543,47 @@ the cut, after reconnect, and when the registered peer returned a different
 core. It also checked that a wrong memory pin leaves the connected native
 worker visible.
 
+For an explicit transport approval that remains fixed across invocations,
+save the trusted source core and peer registration as a local JSON file.
+Use the full core IDs and exact registered transport values in place of
+these illustrative values.
+
+```json
+{
+  "source_core": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "peer": "peer",
+  "core": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "route": ["approved-transport-target", true, "approved-session"]
+}
+```
+
+The route array contains the native target, the `via` boolean, and the
+session name or `null`. The registered SSH route still uses the
+operator-approved host key. Pass the file to either explicit view.
+
+```bash
+hos status --remote-resources peer "$approved_core_id" --remote-route-pin "$pin_file"
+hos status --remote-memory peer "$approved_core_id" --remote-route-pin "$pin_file"
+hos-dash --remote-memory peer "$approved_core_id" --remote-route-pin "$pin_file"
+```
+
+The source checks the approved route before and after the memory
+request. Herdr's `machine.exec` addresses a core and exposes no route
+generation. A route change to the same core that is restored entirely
+between those two checks cannot be detected. The pinned human overview
+uses the post-sample inventory from the same authenticated source
+connection. The resource JSON keeps its existing fields.
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" --private-linux-ssh
+```
+
+Two private Linux cores on one host verified new readings in both
+views before and after pinned OpenSSH reattachment. A mismatched route
+pin and a replacement SSH host key left memory unavailable. This
+exercises explicit polling in the test. Ordinary dashboard refreshes
+remain inventory-only, and cross-host Linux remains unverified.
+
 ### Preserve a partial edit through a transport cut
 
 ```bash

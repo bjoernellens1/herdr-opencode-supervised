@@ -89,3 +89,14 @@ class LocalFirstE1Tests(unittest.TestCase):
             DRIVER["usage_summary"]([dict(row, reported_opencode_session_sha256="wrong")], SID, 1)
         with self.assertRaisesRegex(RuntimeError, "unexpected NPU"):
             DRIVER["usage_summary"]([row, {"backend": "npu"}], SID, 1)
+
+    def test_usage_with_one_unattributed_gpu_receipt_keeps_all_tokens_unknown(self):
+        row = {"backend": "gpu", "source": "agent", "status": 200, "prompt_tokens": 20,
+               "completion_tokens": 10, "reasoning_tokens": 4, "cached_tokens": 7}
+        attributed = dict(row, reported_opencode_session_sha256=DRIVER["sha"](SID.encode()))
+        for unattributed in (row, dict(row, reported_opencode_session_sha256=None)):
+            with self.subTest(unattributed=unattributed):
+                self.assertEqual(DRIVER["usage_summary"]([attributed, unattributed], SID, 2),
+                                 {"native_requests": 2, "local_prompt_tokens": None,
+                                  "local_generated_tokens": None, "cached_prompt_tokens": None,
+                                  "reasoning_tokens": None, "gateway_session_digest_verified": False})

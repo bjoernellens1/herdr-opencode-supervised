@@ -123,7 +123,8 @@ def usage_summary(rows, sid, request_count):
     require(all(row.get("source") == "agent" and row.get("status") == 200 and
                 row.get("reported_opencode_session_sha256") in (None, session_digest) for row in gpu),
             "unexpected GPU source, status or other native session during E1")
-    qualified = request_count is not None and len(gpu) == request_count
+    qualified = bool(gpu) and len(gpu) == request_count and all(
+        row.get("reported_opencode_session_sha256") == session_digest for row in gpu)
 
     def total(key, minimum=0):
         values = [row.get(key) for row in gpu]
@@ -133,8 +134,7 @@ def usage_summary(rows, sid, request_count):
     return {"native_requests": request_count, "local_prompt_tokens": total("prompt_tokens", 1),
             "local_generated_tokens": total("completion_tokens", 1), "cached_prompt_tokens": total("cached_tokens"),
             "reasoning_tokens": total("reasoning_tokens"),
-            "gateway_session_digest_verified": qualified and all(
-                row.get("reported_opencode_session_sha256") == session_digest for row in gpu)}
+            "gateway_session_digest_verified": qualified}
 
 
 def verify_assets(installed, binaries):

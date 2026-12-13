@@ -329,6 +329,42 @@ def proof(args):
                                            "scope_fingerprint": fingerprint} and re.fullmatch(r"[a-f0-9]{64}", fingerprint),
                             "the normal HOS enrollment command did not attest the approved remote worker")
                 overview_args = ["--remote-worker-memory", *selection, "--scope-fingerprint", fingerprint]
+                dashboard_host_env = scratch / "dashboard-host.env"
+                dashboard_pin = scratch / "dashboard-worker.json"
+                dashboard_env = dict(ledger, HOS_HOST_ENV=str(dashboard_host_env))
+
+                def refresh_dashboard():
+                    view = output(command([SCRIPTS / "hos-dash"], dashboard_env))
+                    fail_unless(all(value not in view for value in (str(dashboard_pin), str(spawn_pin), fingerprint, worker_command[-1])),
+                                "the ordinary dashboard displayed private worker settings")
+                    return view
+
+                def dashboard_worker_row(view):
+                    rows = [line for line in view.splitlines() if line.startswith(f"remote: {qualified} ")]
+                    fail_unless(len(rows) == 1 and f"HOS project {PROJECT}" in rows[0],
+                                "the ordinary dashboard did not show the approved worker inventory")
+                    return rows[0]
+
+                def expect_dashboard_inventory_only():
+                    view = refresh_dashboard()
+                    dashboard_worker_row(view)
+                    fail_unless("worker scope memory" not in view, "an unconfigured dashboard displayed worker memory")
+
+                def configure_dashboard(binding):
+                    dashboard_pin.write_bytes(canonical({"version": 1, "project": PROJECT, "action_id": ACTION,
+                                                         "spawn_pin": str(spawn_pin), "scope_fingerprint": binding}))
+                    dashboard_pin.chmod(0o600)
+                    dashboard_host_env.write_text(f"HOS_DASH_REMOTE_WORKER={shlex.quote(str(dashboard_pin))}\n")
+
+                def expect_dashboard_memory():
+                    row = dashboard_worker_row(refresh_dashboard())
+                    sample = re.search(r"worker scope memory ([0-9]+\.[0-9]) MiB\)$", row)
+                    fail_unless(sample and float(sample[1]) > 0, "the ordinary dashboard did not display scoped worker memory")
+
+                dashboard_host_env.write_text("")
+                expect_dashboard_inventory_only()
+                configure_dashboard(fingerprint)
+                expect_dashboard_memory()
             else:
                 applied = controller("action-resolve", ACTION, *PIN, "--outcome", "applied", "--reference", reference)
             denied = {"granted": False, "action": applied}
@@ -367,6 +403,10 @@ def proof(args):
                     disconnected = output(command([SCRIPTS / "hos", "status", *overview_args], ledger))
                     fail_unless(f"remote: {qualified}, worker scope memory unavailable" in disconnected,
                                 "a disconnected worker displayed memory")
+                    disconnected_dashboard = refresh_dashboard()
+                    fail_unless(f"remote: {qualified}, worker scope memory unavailable" in disconnected_dashboard
+                                and not re.search(r"worker scope memory [0-9]", disconnected_dashboard),
+                                "the ordinary dashboard displayed worker memory during disconnect")
                 remote("/usr/bin/touch", partition["finish"])
                 failed = wait_for(callbacks, "offline worker did not attempt its native callback")
                 fail_unless(len(failed) == 1 and failed[0]["rc"] != 0 and failed[0]["error"] == "unavailable"
@@ -384,6 +424,8 @@ def proof(args):
             fail_unless(all(routed[key] == original[key] for key in IDENTITY) and routed["parent"] == parent
                         and source("server", "status")["core"]["id"] == local_core and peer("server", "status")["core"]["id"] == remote_core,
                         "reconnect did not restore the originally authorized cores and worker")
+            if overview_token:
+                expect_dashboard_memory()
             source("send", exact, "HOS-RETRY-PINNED-REPORT")
             attempts = wait_for(lambda: (rows if (rows := callbacks()) and len(rows) >= 2 else None), "reconnected callback did not run")
             found = wait_for(lambda: marker in screen(parent), "the original source parent did not receive the report")
@@ -440,8 +482,18 @@ def proof(args):
                     fail_unless(len(rows) == 1 and re.search(r"worker scope memory [0-9]+\.[0-9] MiB", rows[0])
                                 and str(spawn_pin) not in view and worker_command[-1] not in view,
                                 "the normal overview did not display a bounded memory sample for the approved worker")
+                configure_dashboard(wrong)
+                refused_dashboard = refresh_dashboard()
+                fail_unless("worker scope memory unavailable" in dashboard_worker_row(refused_dashboard)
+                            and not re.search(r"worker scope memory [0-9]", refused_dashboard),
+                            "the ordinary dashboard displayed memory with a changed fingerprint")
+                dashboard_pin.unlink()
+                dashboard_host_env.write_text("")
+                expect_dashboard_inventory_only()
                 scope_evidence = {"worker_memory_status_and_dashboard": True, "remote_spawn_reconciled_by_hos": True,
                                   "worker_memory_unavailable_after_cut_and_wrong_fingerprint": True,
+                                  "ordinary_dashboard_refresh_worker_memory_qualified": True,
+                                  "ordinary_dashboard_inventory_only_without_config": True,
                                   "worker_scope_unloaded": True}
             stop_evidence = {}
             if args.source_restart_after_stop:

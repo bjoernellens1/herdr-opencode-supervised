@@ -494,11 +494,13 @@ python3 context/eval/collect_codex_campaign.py \
 
 Rerun the same command after saving additional receipts. The report lists
 imported run rows, unresolved slots and every attempt's status. Identical
-copies of an imported attempt count once. Distinct captures for a slot and
-reuse of a run ID or native turn across slots require reconciliation. Keep raw
-attempts for review, including incomplete and invalid records. If a reviewed
-attempt is excluded from intake, retain it with its disposition in the campaign's
-private evidence record.
+copies of an imported attempt count once. Each native thread belongs to one
+campaign slot, including across cold and warm captures. Different turns of
+the same thread can carry history between arms, so intake withholds both slots.
+Distinct captures for one slot and run ID reuse across slots still require
+reconciliation. Keep raw attempts for review, including incomplete and invalid
+records. If a reviewed attempt is excluded from intake, retain it with its
+disposition in the campaign's private evidence record.
 
 Supply `--acceptance /private/path/acceptance.jsonl` to request strict scoring
 against independent grades. Scoring requires complete coverage and matching
@@ -522,8 +524,9 @@ separate clean threads with identical synthetic history, shut down app-server,
 and resume the exact thread in a new app-server process before measuring the
 task turn. The loopback provider checks the submitted prompt and whether the
 expected history reached the measured request. The importer accounts for only
-the selected turn. The grader and strict evaluator check result identity,
-acceptance and complete pair coverage. Use `--pairs 2` for one cold and warm
+the selected turn. The collector checks that each native thread occupies one
+slot. The grader and strict evaluator check result identity, acceptance and
+complete pair coverage. Use `--pairs 2` for one cold and warm
 task pair smoke test. [Codex app-server stdio protocol](https://developers.openai.com/codex/app-server#protocol)
 
 The provider supplies scripted answers and usage. Bubblewrap exposes a

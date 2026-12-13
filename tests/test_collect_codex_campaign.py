@@ -81,6 +81,36 @@ class CollectCodexCampaign(unittest.TestCase):
         self.assertEqual([attempt["status"] for attempt in report["attempts"]], ["conflict"] * 3)
         self.assertEqual(sum(slot["status"] == "conflict" for slot in report["unresolved_slots"]), 2)
 
+    def test_distinct_warm_turns_on_one_thread_cannot_fill_both_arms(self):
+        identity, wire, rollout = self.fixture.warm_fixture()
+        receipt, records = self.fixture.encoded(wire), self.fixture.encoded(rollout)
+        first = self.attempt("first", identity, receipt, records)
+        shutil.copytree(first, self.captures / "retry")
+        repeated = self.collect()
+        self.assertEqual(repeated["imported_slots"], 1)
+        self.assertEqual([attempt["status"] for attempt in repeated["attempts"]], ["imported", "duplicate"])
+
+        baseline = dict(identity, run_id="different-root-turn", arm="baseline", position=1, turn_id="next-turn")
+        self.attempt("second", baseline, receipt.replace(b"target-turn", b"next-turn"),
+                     records.replace(b"target-turn", b"next-turn"))
+        conflict = self.collect()
+        self.assertFalse(conflict["runs"])
+        self.assertEqual([attempt["status"] for attempt in conflict["attempts"]], ["conflict"] * 3)
+        self.assertEqual(sum(slot["status"] == "conflict" for slot in conflict["unresolved_slots"]), 2)
+        self.assertNotIn(identity["thread_id"], json.dumps(conflict))
+        self.assertNotIn(identity["turn_id"], json.dumps(conflict))
+
+    def test_cold_and_warm_cannot_share_one_thread_across_slots(self):
+        identity, wire, rollout = self.fixture.warm_fixture()
+        self.attempt("warm", identity, self.fixture.encoded(wire), self.fixture.encoded(rollout))
+        events = self.fixture.events(self.fixture.usage)
+        events[0]["thread_id"] = identity["thread_id"]
+        self.attempt("cold", {"task": "fixture-1", "run_id": "cold-run"}, self.fixture.encoded(events))
+        conflict = self.collect()
+        self.assertFalse(conflict["runs"])
+        self.assertEqual([attempt["status"] for attempt in conflict["attempts"]], ["conflict"] * 2)
+        self.assertEqual(sum(slot["status"] == "conflict" for slot in conflict["unresolved_slots"]), 2)
+
     def test_full_score_requires_independent_matching_grades(self):
         for task_index in range(20):
             task = f"fixture-{task_index}"

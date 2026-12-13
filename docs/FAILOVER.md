@@ -807,6 +807,24 @@ leases. The Claude verification receipt has SHA-256
 `6d40da7ff51ef88dd8b5e0913bf2938847d1b54b56b54f36ba69042281ba9636`.
 Ordinary installed routing and authenticated cloud-model delegation remain open.
 
+On 2026-12-14, the reserved worker-survival replay made one physical
+FastFlowLM light call. It took 3.752 seconds and recorded 515 attributed XDNA
+completions in 88 samples. The private gateway held the validated response
+after inference while the first Codex launcher exited. The same OpenCode
+worker PID, process start time and checkout lease stayed live across that
+boundary. The second launch used a fresh attestation on the original Codex
+thread, recovered the exact previously applied spawn, and acknowledged the
+worker report once under generation 3. The second launch sent zero additional
+worker provider requests. The selector and leases were restored. Minimum
+available memory was 98.91 GiB. The supervisor provider was scripted.
+
+```bash
+hos experiment --exclusive -- /usr/bin/python3 -B tests/fixtures/private_codex_resume_physical_npu.py \
+  --live --worker-survives-supervisor-exit \
+  --codex /absolute/path/to/pinned/codex --hc /absolute/path/to/hc \
+  --opencode /absolute/path/to/pinned/opencode --output /private/new-receipt.json
+```
+
 The private native fixture runs Codex 0.177.1 or 0.177.3 with a trusted fixture hook and a
 scripted provider. A different existing thread reaches the provider and all
 three HOS tools refuse it. The approved thread keeps its original rollout,

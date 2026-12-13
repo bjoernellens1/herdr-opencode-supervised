@@ -15,7 +15,7 @@ import threading
 from private_claude_handover import probe_handback_resume
 from private_claude_npu_dispatch import NpuDispatch, NpuGateway
 from private_codex_attested_resume import ROOT, system_hooks
-from private_codex_resume_npu import native_runtime_mounts, run
+from private_codex_resume_npu import HeldNpuDispatch, HeldNpuGateway, native_runtime_mounts, run
 from private_hos_managed_chat_panel import interrupted
 from private_hos_native_npu_delegation import RELAY, physical
 from private_hos_native_worker_reports import capsule_command, require
@@ -42,6 +42,21 @@ class PhysicalDispatch(NpuDispatch):
         return {**proof, **evidence}, report
 
 
+class HeldPhysicalGateway(HeldNpuGateway, OneToolFromAttestedWorker):
+    """Hold the matched response after the real FastFlowLM request is complete."""
+
+
+class HeldPhysicalDispatch(HeldNpuDispatch, PhysicalDispatch):
+    gateway_handler = HeldPhysicalGateway
+    hold_ready_timeout = 20
+
+    def finish(self, original_report):
+        evidence, report = super().finish(original_report)
+        require(evidence["request_interval_ns"][1] <= self.response_held_ns,
+                "the held response did not follow the measured FastFlowLM request")
+        return evidence, report
+
+
 def command(args, temporary):
     directory = Path(temporary)
     passwd = directory / "passwd"
@@ -54,8 +69,9 @@ def command(args, temporary):
                 *argv[boundary:], "--claude", "/claude"]
     hooks = directory / "hooks.json"
     hooks.write_text(json.dumps(system_hooks()))
+    restart = ["--worker-survives-supervisor-exit"] if args.worker_survives_supervisor_exit else []
     return [*argv[:boundary], *native_runtime_mounts(), "--ro-bind", str(hooks), "/etc/codex/hooks.json",
-            "--ro-bind", str(args.codex.resolve(strict=True)), "/codex", *argv[boundary:]]
+            "--ro-bind", str(args.codex.resolve(strict=True)), "/codex", *argv[boundary:], *restart]
 
 
 def main():
@@ -67,18 +83,24 @@ def main():
     parser.add_argument("--opencode", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-survives-supervisor-exit", action="store_true",
+                        help="hold one validated response across Codex launcher exit and resume its original thread")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--replay", action="store_true", help="script one FastFlowLM-shaped tool response over Unix")
     mode.add_argument("--live", action="store_true", help="requires hos experiment --exclusive")
     args = parser.parse_args()
+    restart = args.worker_survives_supervisor_exit
+    if restart and (args.claude or (not args.outside_netns and not args.codex)):
+        parser.error("--worker-survives-supervisor-exit requires --codex")
     if args.outside_netns:
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and Path.home() == ROOT / "fixture-home" and RELAY.is_socket()
                 and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
                 "physical cloud replay requires private loopback, disposable profile, one relay socket, and no devices")
         try:
+            dispatch = HeldPhysicalDispatch if restart else PhysicalDispatch
             result = (probe_handback_resume(args.outside_netns, npu_dispatch=True, npu_dispatch_type=PhysicalDispatch)
-                      if args.claude else run(PhysicalDispatch))
+                      if args.claude else run(dispatch, restart_supervisor=restart))
             print(json.dumps(result))
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"private cloud NPU fixture: {error}", file=sys.stderr)

@@ -1025,6 +1025,27 @@ the same core and kept the action pending until the original receipt was
 verified. Reconciliation preserved the transfer fence and added one
 applied journal entry.
 
+### Native proactive rebind with a running worker
+
+Run the private bootstrap and handback fixture with native Herdr and OpenCode.
+
+```sh
+python3 -B tests/fixtures/private_hos_proactive.py --running-worker \
+  --hc /absolute/path/to/hc --opencode /absolute/path/to/opencode
+```
+
+The generation-1 scoped supervisor staged handback, aborted it with approval,
+and rebound the original terminal at generation 2. A separate read-only MCP
+adapter kept its launch pin. Before the audited rebind it refused the read.
+After rebind it verified the exact checkpoint, then refused again on retirement.
+The read uses the checked generation for native identity, checkout and final
+checkpoint sequence verification. The dispatch adapter retains its separate pin.
+
+After the approved generation-3 claim, the original running worker consumed
+one explicit Send and wrote a durable result with `hos report`. Both reports
+were acknowledged at generation 3. The quota-triggered control reached
+generation 4. The worker and provider were scripted in both private fixtures.
+
 ### Offline recovery acceptance
 
 Run the process-death and contention fixtures with the standard library.

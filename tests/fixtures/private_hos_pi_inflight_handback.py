@@ -24,8 +24,9 @@ def sha(data):
 
 
 class Continuations:
-    def __init__(self, host, session):
+    def __init__(self, host, session, *, committed_followup=False):
         self.host, self.session = host, session
+        self.committed_followup = committed_followup
 
     def pi_reply(self, handler, body, session):
         steps = [(RETIRED_TASK, "retired"), (UPDATE, "recovered")]
@@ -35,9 +36,14 @@ class Continuations:
         messages = body["messages"]
         users = [message_text(row["content"]) for row in messages if row["role"] == "user"]
         assistants = [message_text(row["content"]) for row in messages if row["role"] == "assistant"]
-        require(users == [INITIAL_LEAD + WORKER_SCOPE + SEED, RESUME_LEAD + WORKER_SCOPE + task]
-                and assistants == ["Saved."] and not any(row.get("tool_calls") for row in messages),
-                "the provider saw transcript content outside the committed seed and this approved prompt")
+        expected_users = [INITIAL_LEAD + WORKER_SCOPE + SEED]
+        expected_assistants = ["Saved."]
+        if step == 1 and self.committed_followup:
+            expected_users.append(RESUME_LEAD + WORKER_SCOPE + RETIRED_TASK)
+            expected_assistants.append(RETIRED_REPLY)
+        require(users == [*expected_users, RESUME_LEAD + WORKER_SCOPE + task]
+                and assistants == expected_assistants and not any(row.get("tool_calls") for row in messages),
+                "the provider did not see exactly the committed conversation and this approved prompt")
         self.host.requests.append((label, session))
         handler.send_response(200)
         handler.send_header("Content-Type", "text/event-stream")
@@ -260,11 +266,12 @@ def same_owner_trial(*, hos, host, checkout, controller, authorize, arguments, f
 
 
 def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finished,
-          cloud_env, local_env, attempt, parent, seed, follow, report, custody, transcript, original, worker_death=False):
+          cloud_env, local_env, attempt, parent, seed, follow, report, custody, transcript, original, worker_death=False,
+          report_commit_reply_loss=False):
     cloud, local = cloud_env["HOS_SUPERVISOR_ID"], local_env["HOS_SUPERVISOR_ID"]
     sid = custody["session"]
     follow = dict(follow, task=RETIRED_TASK)
-    host.native_scope = Continuations(host, sid)
+    host.native_scope = Continuations(host, sid, committed_followup=report_commit_reply_loss)
     require(len(original) == custody["evidence"][0] and sha(original) == custody["evidence"][3],
             "committed Pi seed does not match the starting transcript")
     info = transcript.stat()
@@ -281,6 +288,10 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
                   "pending_decisions": [], "evidence": []}
     recovery = controller("signal", "--source", "codex", "--kind", "quota_recovered", "--dedupe", "pi-inflight-recovery",
                           "--expect-exhausted", str(attempt["signal_id"]))
+    barrier = Path.home() / ".pi-report-handback" if report_commit_reply_loss else None
+    if barrier is not None:
+        barrier.mkdir(mode=0o700)
+    pending_reports = [report]
     authorize(follow, local_env)
     try:
         with adapter(local_env) as (old_adapter, old_call):
@@ -301,11 +312,34 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
 
             def stays_live():
                 current = worker()
+                waiting = not ((barrier / "release").exists() if barrier is not None else host.continue_reply.is_set())
                 require(current["state"] == "live" and all(current[k] == started[k] for k in ("pid", "address", "labels", "cwd"))
-                        and not host.continue_reply.is_set(), "handback changed or released the pinned worker")
+                        and waiting, "handback changed or released the pinned worker")
+                if barrier is not None:
+                    require(host.held(host.lease_names[-1]), "the worker released its worktree before recovering the commit")
 
             saved = controller("handover-save", *local_pin, "--expect-sequence", "0", data=json.dumps(checkpoint))
             common = ("--attempt", attempt["id"], "--generation", "2", "--checkpoint-sequence", str(saved["sequence"]))
+            if barrier is not None:
+                host.continue_reply.set()
+                marker = barrier / "committed.json"
+                wait_for(marker.is_file, "the generation-2 worker report did not reach the post-commit barrier", timeout=6)
+                committed = controller("pi-custody", follow["action_id"])
+                committed_tail = transcript.read_bytes()
+                pending_reports = controller("inbox", "--unacked")
+                require(len(pending_reports) == 2 and pending_reports[0] == report,
+                        "the committed continuation did not add exactly one pending report")
+                pending = pending_reports[1]
+                require(json.loads(marker.read_text()) == {"id": pending["id"], "duplicate": False}
+                        and pending["generation"] == 2 and RETIRED_REPLY in pending["body"]
+                        and committed["reference"] == running["reference"] and committed["report_id"] == pending["id"]
+                        and committed["worker"] == follow["name"] and committed["generation"] == 2
+                        and committed["report_sha256"] == sha(pending["body"].encode())
+                        and committed["session"] == sid and committed["job"] == custody["job"]
+                        and committed["evidence"] == [len(committed_tail), info.st_dev, info.st_ino, sha(committed_tail)]
+                        and committed_tail.startswith(original) and RETIRED_REPLY.encode() in committed_tail[len(original):],
+                        "the gate did not hold the exact committed Pi continuation reply and transcript")
+                stays_live()
             staged = controller("handback-stage", *common, "--holder", local, "--recovery-signal", str(recovery["id"]),
                                 "--pending", "preserve", "--approve")
             require(staged["owner"]["state"] == "managed_handback_pending", "controller did not stage exact managed handback")
@@ -320,7 +354,7 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
 
         latest = dict(cloud_env, HOS_SUPERVISOR_GEN="3", HOS_HANDOVER_ARTIFACT_ROOT=str(artifacts))
         with adapter(latest) as (new_adapter, new_call):
-            require(new_adapter.pid != old_adapter.pid and new_call("hos_inbox", {}) == [report],
+            require(new_adapter.pid != old_adapter.pid and new_call("hos_inbox", {}) == pending_reports,
                     "replacement adapter did not preserve the newly authorized owner's inbox")
             verified = new_call("hos_handover", {"verify": True})
             require(verified["handover"]["checkpoint"] == checkpoint and verified["verification"]["plan"]["status"] == "verified",
@@ -334,6 +368,52 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
             require(held.startswith(original), "the admitted Pi turn rewrote the committed seed")
             audit_id = hos.managed_pi_action_id(local_env["HOS_SUPERVISOR_PROJECT"], follow["action_id"])
             audit_path = transcript.parent.parent / f"retired-{audit_id}.jsonl"
+
+            if barrier is not None:
+                (barrier / "release").touch()
+                completed = finished(running)
+                wait_for(lambda: not hos.shared_registry() and not host.held(host.lease_names[-1]),
+                         "the committed worker registration or worktree lease survived")
+                require(json.loads((barrier / "retry.json").read_text()) == {"code": 3, "empty_reply": True}
+                        and (completed["pid"], completed["address"]) == (started["pid"], started["address"])
+                        and controller("inbox", "--unacked") == pending_reports
+                        and controller("pi-custody", seed["action_id"]) == custody
+                        and controller("pi-custody", follow["action_id"]) == committed
+                        and transcript.read_bytes() == committed_tail
+                        and (transcript.stat().st_dev, transcript.stat().st_ino) == (info.st_dev, info.st_ino)
+                        and not audit_path.exists(), "the fenced retry changed durable custody or discarded committed bytes")
+                require(controller("ack", pending["id"], *local_pin, check=False).returncode == 3
+                        and new_call("hos_ack", {"id": pending["id"]}) == {"id": pending["id"], "acked": True}
+                        and new_call("hos_ack", {"id": pending["id"]}) == {"id": pending["id"], "already_acked": True},
+                        "the exact pending report was not acknowledged once by the new owner")
+                retry = arguments("pi-after-handback", "scope-pi-after-handback", UPDATE,
+                                  resume_action_id=follow["action_id"], session_id=sid)
+                authorize(retry, latest)
+                successor = new_call("hos_spawn", retry)
+                finished(successor)
+                recovered = controller("pi-custody", retry["action_id"])
+                final = transcript.read_bytes()
+                reports = controller("inbox")
+                events = [row["event"] for row in controller("journal") if row["event"] in {"report", "ack"}
+                          and json.loads(row["detail"]).get("id") == pending["id"]]
+                require(len(reports) == 3 and reports[0] == report and reports[1]["id"] == pending["id"]
+                        and reports[1]["body"] == pending["body"] and reports[1]["acked_generation"] == 3
+                        and events == ["report", "ack"] and reports[2]["id"] == recovered["report_id"]
+                        and ANSWER in reports[2]["body"] and recovered["session"] == sid and recovered["job"] == custody["job"]
+                        and recovered["reference"] == successor["reference"] and recovered["generation"] == 3
+                        and recovered["evidence"] == [len(final), info.st_dev, info.st_ino, sha(final)]
+                        and final.startswith(committed_tail) and not audit_path.exists()
+                        and host.requests == [("seed", sid), ("retired", sid), ("recovered", sid)] and not host.errors
+                        and not hos.shared_registry() and not host.held(host.lease_names[-1])
+                        and not run("git", "status", "--porcelain", cwd=checkout).stdout,
+                        "the next owner did not continue from the exact committed Pi turn without duplicate effects")
+                return {"verified": True, "provider": "scripted CPU", "native_session": sid,
+                        "handback_generation": 3, "committed_reply_lost_after_handback": True, "old_retry_fenced": True,
+                        "committed_report": pending["id"], "acknowledgment_generation": 3, "report_ack_journal": events,
+                        "committed_turn": {"bytes": len(committed_tail), "sha256": sha(committed_tail)},
+                        "recovered_turn": {"bytes": len(final), "sha256": sha(final)}, "same_transcript_inode": True,
+                        "successor_report": recovered["report_id"], "underlying_requests": len(host.requests),
+                        "registration_and_worktree_lock_released": True}
 
             def original_custody():
                 require(controller("inbox") == [report]
@@ -401,6 +481,8 @@ def trial(*, hos, host, repo, checkout, controller, authorize, arguments, finish
                     "new owner did not resume the original native UUID with only committed memory")
     finally:
         host.continue_reply.set()
+        if barrier is not None:
+            (barrier / "release").touch()
 
     return {"verified": True, "provider": "scripted CPU", "native_session": sid, "committed_report": report["id"],
             "retired_turn_reference": running["reference"], "applied_retry_reference": retry_action["reference"],

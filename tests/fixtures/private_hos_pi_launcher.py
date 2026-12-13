@@ -721,7 +721,7 @@ def check_stale_owner(hos, host, checkout):
 
 
 def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight_worker_death=False,
-                 same_owner_worker_death=False):
+                 same_owner_worker_death=False, report_commit_reply_loss=False):
     project, cloud, local = "native-pi-fixture", "codex:pi-fixture", "local-supervisor"
     host.effort = "medium"
     host.capture_authority = lambda: hos.shared_registry()[0]["pi"]["authority"]
@@ -864,7 +864,8 @@ def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight
         return trial(hos=hos, host=host, repo=repo, checkout=checkout, controller=controller, authorize=authorize,
                      arguments=arguments, finished=finished, cloud_env=cloud_env, local_env=local_env,
                      attempt=attempt, parent=parent, seed=seed, follow=follow, report=first_report,
-                     custody=receipt, transcript=transcript, original=original, worker_death=inflight_worker_death)
+                     custody=receipt, transcript=transcript, original=original, worker_death=inflight_worker_death,
+                     report_commit_reply_loss=report_commit_reply_loss)
     authorize(follow, local_env)
     require("FENCED" in spawn(follow, cloud_env, expect_error=True), "Old cloud generation retained Pi dispatch authority")
     require(controller("report", "--worker", seed["name"], "--text", "unexpected", "--id", "stale-report",
@@ -1066,7 +1067,7 @@ def check_pi_handover(repo, record, transcript, scratch):
 
 def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False, cancel_recovery=False,
           handover_capture=False, native_scoped=False, inflight_handback=False, inflight_worker_death=False,
-          same_owner_worker_death=False):
+          same_owner_worker_death=False, report_commit_reply_loss=False):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
@@ -1144,7 +1145,8 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                 try:
                     return scoped_trial(hos, host, repo, checkout, inflight_handback=inflight_handback,
                                         inflight_worker_death=inflight_worker_death,
-                                        same_owner_worker_death=same_owner_worker_death)
+                                        same_owner_worker_death=same_owner_worker_death,
+                                        report_commit_reply_loss=report_commit_reply_loss)
                 finally:
                     run(HC, "server", "stop", "--json")
             try:
@@ -1268,6 +1270,23 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
             **({"shared_gateway": True, "queued_experiment_refused": True, "changed_container_refused": True} if shared else {})}
 
 
+def drop_committed_continuation_reply(command, barrier):
+    result = subprocess.run(command, capture_output=True, timeout=5)
+    committed = barrier / "committed.json"
+    if not committed.exists():
+        require(result.returncode == 0, "The continuation report failed before the barrier could observe its commit")
+        staged = barrier / "commit.tmp"
+        staged.write_bytes(result.stdout)
+        staged.replace(committed)
+        wait_for((barrier / "release").exists, "The committed Pi reply was never released", timeout=7)
+        return 79
+    with (barrier / "retry.json").open("x") as record:
+        json.dump({"code": result.returncode, "empty_reply": not result.stdout}, record)
+    sys.stdout.buffer.write(result.stdout)
+    sys.stderr.buffer.write(result.stderr)
+    return result.returncode
+
+
 def main():
     if sys.argv[0] == HOS:
         return standalone_cli()
@@ -1276,6 +1295,10 @@ def main():
     if sys.argv[0] == SUPERVISOR:
         args = sys.argv[1:]
         command = [REAL_SUPERVISOR, *args]
+        barrier = Path.home() / ".pi-report-handback"
+        if (barrier.is_dir() and args[2:3] == ["report"] and "--pi-custody" in args
+                and args[args.index("--spawn") + 1] == "pi-continuation"):
+            return drop_committed_continuation_reply(command, barrier)
         if args[2:3] == ["report"] and "--pi-custody" in args and args[args.index("--spawn") + 1] == "pi-seed":
             result = subprocess.run(command, capture_output=True, timeout=10)
             if result.returncode == 0:
@@ -1313,6 +1336,8 @@ def main():
     parser.add_argument("--inflight-handback", action="store_true", help="diagnose scoped Pi custody across active handback")
     parser.add_argument("--inflight-worker-death", action="store_true", help="kill the retired private worker after its native append")
     parser.add_argument("--same-owner-worker-death", action="store_true", help="recover an interrupted native Pi turn without handback")
+    parser.add_argument("--report-commit-reply-loss", action="store_true",
+                        help="transfer ownership between a Pi continuation report commit and its lost reply")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_recovery and not (args.shared or args.live_shared):
@@ -1327,6 +1352,8 @@ def main():
         parser.error("--inflight-worker-death requires --inflight-handback")
     if args.same_owner_worker_death and (not args.scoped or args.inflight_handback):
         parser.error("--same-owner-worker-death requires --scoped and excludes --inflight-handback")
+    if args.report_commit_reply_loss and (not args.inflight_handback or args.inflight_worker_death):
+        parser.error("--report-commit-reply-loss requires --inflight-handback and excludes --inflight-worker-death")
     if args.outside_netns:
         print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared or args.native_scoped,
                                args.operator_default, args.scoped, physical=args.live_shared,
@@ -1334,7 +1361,8 @@ def main():
                                handover_capture=args.handover_capture, native_scoped=args.native_scoped,
                                inflight_handback=args.inflight_handback,
                                inflight_worker_death=args.inflight_worker_death,
-                               same_owner_worker_death=args.same_owner_worker_death), indent=2))
+                               same_owner_worker_death=args.same_owner_worker_death,
+                               report_commit_reply_loss=args.report_commit_reply_loss), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -1388,6 +1416,8 @@ def main():
         command.append("--inflight-worker-death")
     if args.same_owner_worker_death:
         command.append("--same-owner-worker-death")
+    if args.report_commit_reply_loss:
+        command.append("--report-commit-reply-loss")
     if args.native_scoped:
         command.append("--native-scoped")
     if args.operator_default:

@@ -759,9 +759,8 @@ def configure(control, spec):
     (control / "shell").write_text(SHELL_GUARD)
     (control / "shell").chmod(0o500)
     write_json(control / "shell-rules.json", [rule for rule in policy["permissions"] if rule["action"] in ("shell", "*")])
-    settings = {"shellPath": "/control/shell", "quietStartup": True}
-    if spec.shared:
-        settings["retry"] = {"enabled": False, "provider": {"maxRetries": 0}}
+    settings = {"shellPath": "/control/shell", "quietStartup": True,
+                "retry": {"enabled": False, "provider": {"maxRetries": 0}}}
     if spec.image_files:
         settings["images"] = {"autoResize": False}
     write_json(config / "settings.json", settings)
@@ -1036,6 +1035,7 @@ class ModelRelay(BaseHTTPRequestHandler):
         port, route, shared_headers = self.server.target
         try:
             with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as upstream:
+                upstream.response_class = self.server.response_class
                 upstream.connect()
                 peer = upstream.sock
                 peer.settimeout(self.server.upstream_timeout)
@@ -1048,12 +1048,27 @@ class ModelRelay(BaseHTTPRequestHandler):
                                  {"Content-Type": "application/json", "X-Session-Id": self.server.session_id, **shared_headers})
                 with upstream.getresponse() as response:
                     content = response.getheader("Content-Type") or ""
+                    successful = 200 <= response.status < 300
+                    if successful and content.partition(";")[0].strip().lower() != "text/event-stream":
+                        return self.send_error(502, "Pi requires an upstream event stream")
+                    stream = self.server.stream_class() if successful else None
                     started = True
                     self.send_response(response.status)
                     self.send_header("Content-Type", content)
                     self.end_headers()
                     while block := response.read1(8192):
-                        self.wfile.write(block)
+                        if stream is not None:
+                            block = stream.feed(block)
+                        if block:
+                            self.wfile.write(block)
+                            self.wfile.flush()
+                    if response.length:
+                        raise http.client.IncompleteRead(b"", response.length)
+                    if stream is not None:
+                        finish = stream.take_finish()
+                        if finish is None:
+                            return
+                        self.wfile.write(finish)
                         self.wfile.flush()
                     peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0))
         except (OSError, http.client.HTTPException):
@@ -1069,9 +1084,13 @@ def model_relay(path, spec, tools, session_id, timeout, *, target=None, image_di
     class PrivateRelay(socketserver.ThreadingUnixStreamServer):
         daemon_threads = True
 
+    # Both files are installed together. Reuse the gateway's framing checks
+    # even when the standalone worker connects directly to Gufo.
+    transport = runpy.run_path(str(SCRIPTS / "hos-gateway"))
     with PrivateRelay(str(path), ModelRelay) as server:
         server.spec, server.tools, server.session_id = spec, set(tools), session_id
         server.image_digests, server.require_images = image_digests, require_images
+        server.response_class, server.stream_class = transport["PiHTTPResponse"], transport["PiSSEStream"]
         server.target = target or (18080, "/v1/chat/completions", {})
         server.requests, server.admit, server.upstream_timeout = 0, threading.Lock(), timeout
         server.connections, server.connections_lock, server.closing = set(), threading.Lock(), False

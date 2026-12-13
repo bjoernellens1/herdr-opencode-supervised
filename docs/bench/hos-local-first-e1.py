@@ -14,6 +14,7 @@ import signal
 import stat
 import subprocess as sp
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 import uuid
@@ -217,6 +218,7 @@ def measure_turn(args, lane, worktree, prompt, env, native, terminal, core, pid,
                     "unexpected ordinary GPU traffic or registration during E1")
             if (running and fixture.marker_ready(current) and (current["status"]["state"] == "done"
                     or type(current.get("turn")) is int and current["turn"] > sent["turn"])):
+                require(time.monotonic() < deadline, "native E1 did not complete before the benchmark deadline")
                 break
             time.sleep(0.2)
         else:
@@ -333,10 +335,10 @@ def run(args, worktree, prompt, proof):
 
 
 def save_receipt(output, proof):
-    temporary = output / ".receipt.json.tmp"
-    with temporary.open("x") as stream:
-        stream.write(json.dumps(proof, indent=2) + "\n")
-    temporary.replace(output / "receipt.json")
+    with tempfile.TemporaryDirectory(dir=output, prefix=".receipt-") as directory:
+        temporary = Path(directory) / "receipt.json"
+        temporary.write_text(json.dumps(proof, indent=2) + "\n")
+        temporary.replace(output / "receipt.json")
 
 
 def main(argv=None):

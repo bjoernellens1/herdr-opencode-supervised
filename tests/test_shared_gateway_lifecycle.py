@@ -3,12 +3,14 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
 import queue
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -21,10 +23,16 @@ from test_gateway_watchdog import gw
 
 
 PROMPTS = {name: f"HOS synthetic lifecycle client {name}." for name in ("slow", "survivor", "probe")}
+PI_TEST_PACKAGE = os.environ.get("HOS_TEST_PI_PACKAGE")
 
 
 def event(delta):
     return b"data: " + json.dumps({"choices": [{"delta": delta}]}).encode() + b"\n\n"
+
+
+TERMINAL = b'data: {"choices":[{"index":0,"finish_reason":"stop","delta":{}}]}\n\n'
+USAGE = b'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":9,"total_tokens":21}}\n\n'
+DONE = b"data: [DONE]\n\n"
 
 
 class ModelFixture(BaseHTTPRequestHandler):
@@ -35,7 +43,9 @@ class ModelFixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        prompt = request["messages"][0]["content"]
+        prompt = next(row["content"] for row in reversed(request["messages"]) if row["role"] == "user")
+        if isinstance(prompt, list):
+            prompt = "".join(part["text"] for part in prompt if part["type"] == "text")
         script = self.server.scripts[prompt]
         with self.server.receipts_lock:
             self.server.receipts.append(prompt)
@@ -65,6 +75,13 @@ class ModelFixture(BaseHTTPRequestHandler):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Connection", "close")
+                    self.end_headers()
+                    continue
+                if isinstance(command, int):
+                    chunked = False
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(command))
                     self.end_headers()
                     continue
                 if command == "finish":
@@ -225,7 +242,7 @@ class SharedLifecycle(unittest.TestCase):
         self.assertTrue(first.startswith(b"data: "), first)
         return json.loads(first[6:])
 
-    def register_pi(self, fixture, stack):
+    def register_pi(self, fixture, stack, checkout=None):
         hos = fixture.hos
         invocation = {"unit": ["a" * 32, os.getpid(), hos.proc_start(os.getpid()), "/private/hos-gpu.service"],
                       "gufo": ["b" * 64, os.getpid(), hos.proc_start(os.getpid()), "/private/gufo"]}
@@ -235,7 +252,7 @@ class SharedLifecycle(unittest.TestCase):
         fixture.lane.end(fixture.lane.begin(hos.MODELS["gpu"]))
         owner = hos.pi_shared_owner()
         self.assertEqual(owner, {"lease": fixture.lane.pi_epoch, **invocation})
-        checkout = hos.STATE.parent
+        checkout = checkout or hos.STATE.parent
         info = checkout.stat()
         token = "d" * 32
         name = hos.shared_attach("gpu", SimpleNamespace(name="pi"), hos.MODELS["gpu"], pi_pin={
@@ -325,6 +342,147 @@ class SharedLifecycle(unittest.TestCase):
         with self.assertRaisesRegex(http.client.HTTPException, "oversized Pi SSE finish"):
             stream.feed(b": " + b"a" * 90 + b"\n\n")
 
+        for reason in (b"stop", b"length", b"tool_calls", b"content_filter"):
+            with self.subTest(reason=reason):
+                stream = gw.PiSSEStream()
+                terminal = TERMINAL.replace(b"stop", reason) + USAGE + DONE
+                self.assertEqual(stream.feed(terminal), b"")
+                self.assertEqual(stream.take_finish(), terminal)
+                self.assertIsNone(stream.take_finish())
+
+    def test_pi_terminal_events_wait_for_the_whole_upstream_body(self):
+        delta = event({"content": "positive-looking answer " * 1000})
+        terminal = TERMINAL + USAGE + DONE
+        for path in (gw.PI_SHARED_CHAT, gw.PI_MANAGED_CHAT_POST):
+            for framing in ("content-length", "chunked"):
+                for complete in (False, True):
+                    with (self.subTest(path=path, framing=framing, complete=complete),
+                          self.fixture(watchdog_enabled=False) as (fixture, stack)):
+                        headers = self.register_pi(fixture, stack)
+                        fixture.hos.pi_gpu_settings = lambda: None
+                        script = fixture.scripts["slow"]
+                        length = len(delta) + len(terminal) + (0 if complete else 1)
+                        script.feed("headers" if framing == "chunked" else length, delta)
+                        with fixture.request(stack, "slow", path=path, headers=headers).getresponse() as response:
+                            self.assertEqual(response.status, 200)
+                            self.assertEqual(response.read(len(delta)), delta)
+                            tail = "finish" if framing == "chunked" and complete else "drop"
+                            script.feed(terminal, tail)
+                            if complete:
+                                self.assertEqual(response.read(), terminal)
+                            else:
+                                with self.assertRaises(http.client.IncompleteRead) as interrupted:
+                                    response.read()
+                                self.assertEqual(interrupted.exception.partial, b"")
+                        self.wait_for(lambda: fixture.lane.status()["active"] == 0, "Pi gateway request did not drain")
+                        self.assertEqual(fixture.receipts, [PROMPTS["slow"]])
+                        counts = [(row["prompt_tokens"], row["completion_tokens"]) for row in fixture.metrics()]
+                        self.assertEqual(counts, [(12, 9)] if complete else [])
+
+    def test_scoped_pi_rejects_missing_malformed_and_repeated_terminal_events(self):
+        for tail in (DONE, TERMINAL.replace(b'"stop"', b'""') + DONE,
+                     TERMINAL.replace(b'"stop"', b"7") + DONE, TERMINAL + DONE + DONE):
+            with self.subTest(tail=tail), self.fixture() as (fixture, stack):
+                headers = self.register_pi(fixture, stack)
+                script = fixture.scripts["slow"]
+                script.feed("headers", event({"content": "partial"}))
+                with fixture.request(stack, "slow", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as response:
+                    self.assertIn(b"partial", response.read(len(event({"content": "partial"}))))
+                    script.feed(tail, "finish")
+                    with self.assertRaises(http.client.IncompleteRead) as interrupted:
+                        response.read()
+                    self.assertEqual(interrupted.exception.partial, b"")
+                self.wait_for(lambda: fixture.lane.status()["active"] == 0, "invalid Pi stream did not drain")
+                self.assertEqual(fixture.metrics(), [])
+
+    def test_scoped_pi_terminal_events_wait_for_watchdog_and_preserve_upstream_error(self):
+        delta = event({"content": "partial"})
+        error = b'data: {"error":{"message":"upstream model failure"}}\n\n'
+        for expires in (True, False):
+            with self.subTest(expires=expires), self.fixture() as (fixture, stack):
+                headers = self.register_pi(fixture, stack)
+                script = fixture.scripts["slow"]
+                script.feed("headers", delta)
+                terminal_seen = threading.Event()
+                feed = gw.PiSSEStream.feed
+
+                def observed(stream, chunk):
+                    result = feed(stream, chunk)
+                    if stream.completed:
+                        terminal_seen.set()
+                    return result
+
+                with (patch.object(gw.PiSSEStream, "feed", observed),
+                      fixture.request(stack, "slow", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as response):
+                    self.assertEqual(response.read(len(delta)), delta)
+                    if expires:
+                        script.feed(TERMINAL + USAGE + DONE)
+                        self.assertTrue(terminal_seen.wait(2))
+                        fixture.elapsed = 40.0
+                    else:
+                        script.feed(TERMINAL + USAGE + error + DONE, "finish")
+                    with self.assertRaises(http.client.IncompleteRead) as interrupted:
+                        response.read()
+                    if expires:
+                        self.assertIn(b'"phase": "total"', interrupted.exception.partial)
+                        self.assertNotIn(DONE, interrupted.exception.partial)
+                        self.assertNotIn(TERMINAL, interrupted.exception.partial)
+                    else:
+                        self.assertEqual(interrupted.exception.partial, error)
+                self.wait_for(lambda: fixture.lane.status()["active"] == 0, "failed Pi stream did not drain")
+                if expires:
+                    self.wait_for(lambda: fixture.metrics(), "Pi watchdog did not record its timeout")
+                self.assertEqual([row.get("watchdog_phase") for row in fixture.metrics()], ["total"] if expires else [])
+
+    @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
+    def test_native_pi_refuses_truncated_terminal_and_resumes_through_the_private_gateway(self):
+        with patch.object(sys, "path", [str(Path(__file__).parents[1] / "scripts"), *sys.path]):
+            import hos_pi_worker as pi
+
+        def packet(delta, reason=None):
+            row = {"id": "private-pi", "object": "chat.completion.chunk", "created": 1, "model": pi.MODEL,
+                   "choices": [{"index": 0, "finish_reason": reason, "delta": delta}]}
+            return f"data: {json.dumps(row)}\n\n".encode()
+
+        with self.fixture(watchdog_enabled=False) as (fixture, stack):
+            root = fixture.hos.STATE.parent
+            fixture.hos.STATE = root / "runtime/hos"
+            stack.enter_context(patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(fixture.hos.STATE.parent)}))
+            worktree = root / "worktree"
+            worktree.mkdir()
+            env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+            git = ("git", "-c", "user.name=HOS fixture", "-c", "user.email=pi@example.invalid")
+            subprocess.run([*git, "init", "-q"], cwd=worktree, env=env, check=True, timeout=5)
+            subprocess.run([*git, "commit", "--allow-empty", "-qm", "private fixture"],
+                           cwd=worktree, env=env, check=True, timeout=5)
+            headers = self.register_pi(fixture, stack, worktree)
+            leases = fixture.hos.worktree_lock(stack, worktree)
+            spec = pi.PiWorkerSpec(worktree, root / "pi-state", Path(PI_TEST_PACKAGE), "explorer",
+                                   131072, "off", 256, 4, shared=True)
+            registration = tuple(headers[name] for name in gw.PI_SHARED_HEADERS)
+            endpoint = (fixture.proxy.server_port, gw.PI_SHARED_CHAT, headers)
+            ended = packet({}, "stop") + DONE
+            truncated = packet({"content": "truncated answer"}) + ended
+            fixture.scripts["slow"].feed(len(truncated) + 1, truncated, "drop")
+            reply = packet({"content": "verified private recall"}) + ended
+            fixture.scripts["survivor"].feed("headers", reply, "finish")
+            with patch.object(pi, "shared_route", return_value=endpoint), tempfile.TemporaryFile() as diagnostics:
+                failure = pi.run(spec, PROMPTS["slow"], io.StringIO(), diagnostics, timeout=12,
+                                 lease_fds=leases, shared_registration=registration)
+                self.assertEqual(failure.status, 1)
+                self.assertIsNotNone(failure.session_id)
+                original = pi.native_session(spec.state_dir / "sessions", failure.session_id).read_bytes()
+                assistants = [row["message"] for row in map(json.loads, original.splitlines())
+                              if row.get("type") == "message" and row.get("message", {}).get("role") == "assistant"]
+                self.assertEqual([message.get("stopReason") for message in assistants], ["error"])
+                output = io.StringIO()
+                success = pi.run(spec, PROMPTS["survivor"], output, diagnostics, session_id=failure.session_id,
+                                 timeout=12, lease_fds=leases, shared_registration=registration)
+            self.assertEqual((success.status, success.session_id), (0, failure.session_id))
+            self.assertIn("verified private recall", output.getvalue())
+            self.assertEqual(fixture.receipts, [PROMPTS["slow"], PROMPTS["survivor"]])
+            self.wait_for(lambda: fixture.lane.status()["active"] == 0, "native Pi relay did not drain")
+
     def test_scoped_pi_admitted_stream_drains_before_queued_experiment_without_next_request(self):
         with self.fixture() as (fixture, stack), contextlib.ExitStack() as experiment:
             headers = self.register_pi(fixture, stack)
@@ -340,7 +498,7 @@ class SharedLifecycle(unittest.TestCase):
                 self.assertIn(b"reserved for an experiment", blocked.read())
             self.assertFalse(fixture.lane.reap())
             self.assertEqual(fixture.lane.status()["active"], 1)
-            slow.feed(event({"content": "drained"}), b"data: [DONE]\n\n", "finish")
+            slow.feed(event({"content": "drained"}), TERMINAL, DONE, "finish")
             with request.getresponse() as completed:
                 self.assertEqual(completed.status, 200)
                 self.assertIn(b"drained", completed.read())

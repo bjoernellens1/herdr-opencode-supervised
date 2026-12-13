@@ -210,7 +210,9 @@ def attach_verified_export(checkout, original, plan, revision, session, rollout,
         return ctl("handover-context", "--artifact-root", str(artifacts))
 
     moved = save_on_branch(alias, before["handover"])
-    require(moved["verification"] == before["verification"], "moving to the alias unexpectedly changed capture scope")
+    capture_ref = publication["evidence"]["id"]
+    stale_capture = {capture_ref: {"status": "stale"}}
+    require(moved["verification"]["evidence"] == stale_capture, "the alias retained a verified branch-bound capture")
     attach(evidence, moved["handover"]["sequence"], expected=4, error="optional memory export is stale")
     require(ctl("handover-context", "--artifact-root", str(artifacts)) == moved, "refused alias attachment changed the ledger")
     restored = save_on_branch(approved, moved["handover"])
@@ -220,7 +222,7 @@ def attach_verified_export(checkout, original, plan, revision, session, rollout,
     require(after["owner"] == before["owner"] and after["handover"]["sequence"] == restored["handover"]["sequence"] + 1
             and after["verification"]["evidence"] == expected, "explicit attachment did not verify under the same owner")
     stale = save_on_branch(alias, after["handover"])
-    require(stale["verification"]["evidence"] == expected | {evidence["id"]: {"status": "stale"}},
+    require(stale["verification"]["evidence"] == stale_capture | {evidence["id"]: {"status": "stale"}},
             "same-HEAD alias retained verified Claude-Mem evidence")
     recovered = save_on_branch(approved, stale["handover"])
     require(recovered["verification"]["evidence"] == expected,
@@ -230,4 +232,5 @@ def attach_verified_export(checkout, original, plan, revision, session, rollout,
             "appended_native_events_preserved_exact_export": True,
             "digest_only_artifact": True, "explicit_attachment_verified": True,
             "branchless_export_refused": True, "same_head_alias_attach_refused": True,
+            "same_head_alias_capture_stale": True,
             "same_head_alias_stale_then_approved_branch_verified": True}

@@ -325,21 +325,30 @@ def capture_enrolled(args):
             or PLAN["explicit_assignment"](plan, pins["task"]) != pins["assignment"]):
         raise ValueError("PLAN.md no longer approves the enrolled assignment")
     captured_digest = previous[1]["receipt"]["source_sha256"] if previous is not None else None
-    # Keep an existing immutable receipt replayable under its original validation scope.
-    claude_branch = pins.get("branch") if args.source == "claude" and previous is None else None
+    claude_branch = pins.get("branch") if args.source == "claude" else None
     header, marker, count, source_sha256 = cloud_metadata(
         args.source, row["session"], worktree, pins["revision"], native_root, path,
-        identity=pins["directories"][2], captured_digest=captured_digest, claude_branch=claude_branch)
+        identity=pins["directories"][2], captured_digest=captured_digest,
+        claude_branch=claude_branch if previous is None else None)
     if STORE["cloud_files"](pins, hook) != (verified, transcript):
         raise ValueError("enrolled native path or Git identity changed during capture")
     binding = {"project": args.project, "task": pins["task"], "assignment": pins["assignment"]}
-    data, projection = project_metadata(args.source, row["session"], binding, header, marker, count, source_sha256)
     root = STORE["cloud_absolute"](str(args.artifact_root))
     artifact_directory = STORE["cloud_directory"](root)
-    publication = STORE["cloud_capture_result"](
-        args, row, pins, root, artifact_directory, projection, source_sha256)
+
+    def candidate(native_header):
+        data, projection = project_metadata(
+            args.source, row["session"], binding, native_header, marker, count, source_sha256)
+        publication = STORE["cloud_capture_result"](
+            args, row, pins, root, artifact_directory, projection, source_sha256)
+        return data, publication
+
+    data, publication = candidate({**header, "branch": claude_branch} if claude_branch is not None else header)
+    if previous is not None and claude_branch is not None and previous != (row["id"], publication):
+        # A legacy receipt can only replay the exact projection it originally published.
+        data, publication = candidate(header)
     if previous is None:
-        put_artifact(root, projection["evidence"]["path"], data, artifact_directory)
+        put_artifact(root, publication["receipt"]["evidence"]["path"], data, artifact_directory)
     elif previous != (row["id"], publication):
         raise STORE["Conflict"]("owner generation already published a different cloud capture")
     return STORE["publish_cloud_capture"](args, row, pins, checkpoint, publication)

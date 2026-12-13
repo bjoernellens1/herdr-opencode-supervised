@@ -2074,7 +2074,8 @@ def verify_cloud_capture_artifact(args, row, pins, publication):
     receipt = publication["receipt"]
     root = publication["artifact_root"]
     metadata = artifact_check(root, receipt["evidence"], args.project,
-                              {"revision": pins["revision"], "assignments": [receipt["assignment"]]},
+                              {"revision": pins["revision"], "branch": pins.get("branch"),
+                               "assignments": [receipt["assignment"]]},
                               source_sha256=receipt["source_sha256"], root_identity=publication["artifact_directory"])
     if (metadata != {"status": "verified", "session": row["session"],
                      "assistant_events": receipt["assistant_events"]}
@@ -2641,6 +2642,12 @@ def transcript_capture_binding(raw, ref, project, checkpoint, source_sha256=None
         native_header = {"type": "session", "sessionID": session}
         marker = {"type": "text", "sessionID": session}
     legacy_opencode = source == "opencode" and "revision" not in header
+    branch = None
+    if source == "claude" and "branch" in header:
+        branch = header["branch"]
+        if not handover_branch(branch):
+            return "conflicting"
+        fields.add("branch")
     expected = {"name": header.get("assignment"), "task": ref["task"], "source": source, "session": session}
     if (any(header.get(key) != value for key, value in native_header.items())
             or header.get("project") != project or header.get("task") != ref["task"]
@@ -2656,7 +2663,7 @@ def transcript_capture_binding(raw, ref, project, checkpoint, source_sha256=None
         return "conflicting"
     if legacy_opencode:
         return "unavailable"
-    if header["revision"] != checkpoint["revision"]:
+    if header["revision"] != checkpoint["revision"] or (branch is not None and branch != checkpoint.get("branch")):
         return "stale"
     return None
 

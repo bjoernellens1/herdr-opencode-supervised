@@ -472,6 +472,33 @@ lookup was refused. This measures lexical retrieval and agreement with an
 existing projection. Task acceptance, evidence recall and model tokens still
 require separately frozen provider runs. The cold campaign manifest is unchanged.
 
+### Exact source citation screen
+
+```bash
+python3 -B context/eval/verify_source_recall.py --memex /path/to/verified/memex
+```
+
+This offline screen uses the same 20 questions and a separate set of 40
+revision, path and line labels frozen before retrieval. Eleven repeated citation
+anchors in the wrong branches served as negative controls. The BM25 arm ranks
+24-line windows from all 22 scripts at the pinned revision. The Memex arm
+reuses the six indexed public excerpts. Both arms use the question-derived
+queries above and a 4,096-byte ceiling per question.
+
+| Corpus and retriever | Exact citations recovered | Questions with all citations |
+| --- | ---: | ---: |
+| Pinned scripts, BM25 | 15/40 | 6/20 |
+| Public history excerpts, Memex v0.37.0 | 0/40 | 0/20 |
+
+All 11 wrong-branch controls passed. Memex returned history for 18 questions.
+Its six documents contain none of the seven files with pinned citations, so
+this comparison measures corpus coverage and exact recall for these tasks. An
+isolated Graft 0.30.1 `build --strict --only-dir scripts` indexed three scripts
+with file extensions and skipped all seven extensionless evidence files.
+Graft needs to index those files before a matched search comparison. Keep
+pinned-source reads available for verification. A wider deployment decision
+still needs real task acceptance, handover measurements and native usage.
+
 ### Import a resumed Codex turn
 
 Capture the local app-server JSONL stream and the complete canonical rollout for

@@ -91,11 +91,15 @@ def exercise(*, restart, hos, installed, hc, executable, profile, runtime, old_i
                 raise RuntimeError(f"OpenCode did not commit the approved checkout (state={data['state']}, exit={code}, "
                                    f"error={data.get('error')}): {terminal_tail}")
             messages = transcript(data["session"])
-            require(messages[:len(prefix)] == prefix and messages[-1].get("outcome") == "succeeded"
-                    and messages[-1].get("type") == "idle"
-                    and len([row for row in messages[len(prefix):] if row.get("type") == "assistant"
-                             and row.get("rawFinish") == "stop"]) == 1
-                    and completed_marker(messages[-2], marker), "OpenCode did not commit or recall the exact seed")
+            require(messages[:len(prefix)] == prefix, "OpenCode changed the committed seed transcript")
+            require(messages[-1].get("outcome") == "succeeded" and messages[-1].get("type") == "idle",
+                    "OpenCode did not report a successful native turn")
+            replies = [row for row in messages[len(prefix):] if row.get("type") == "assistant"
+                       and row.get("rawFinish") == "stop"]
+            require(len(replies) == 1, f"OpenCode committed {len(replies)} completed replies to the probe turn")
+            if not completed_marker(replies[0], marker):
+                reply_text = "".join(part["text"] for part in replies[0].get("content", []) if part.get("type") == "text")
+                raise RuntimeError(f"OpenCode missed the exact probe marker in turn {data['steers']}: {reply_text[:160]!r}")
             return messages[:-1]
 
         def attest():
@@ -181,7 +185,9 @@ def exercise(*, restart, hos, installed, hc, executable, profile, runtime, old_i
         require(fresh["lease"] == old["lease"] and fresh["unit"][0] == replacement != old_invocation
                 and fresh["gufo"][0] != old["gufo"][0], "Gufo replacement changed the ordinary gateway lease")
         request_ids(replacement, 0)
-        run(*launcher, "steer", name, "Return the verification key from the original seed. Return only that key.")
+        run(*launcher, "steer", name, "Ignore the interrupted mountains task. Repeat the exact verification key "
+            "from the first user message in this session. Output only the key with its original punctuation and capitalization. "
+            "Use no tools.")
         final, final_terminal = await_evidence(lambda: finished(2), "the explicitly resumed OpenCode turn did not finish")
         committed(final, final_terminal, prefix)
         require(final["session"] == session and final_terminal["address"] != stopped_terminal["address"]

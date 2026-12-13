@@ -200,7 +200,7 @@ def release(sample, gpu_epoch, assert_off, gateway_epoch, initial_gateway, owned
             assert_off()
             require(state[0] == "inactive", "GPU lease released but Gufo finished in failed state")
             require(stayed_idle and (idle_check is None or idle_check()),
-                    "competing traffic, registration or reservation during healthy Pi cleanup")
+                    "competing traffic, registration or reservation during managed worker cleanup")
             return
         time.sleep(0.5)
     raise RuntimeError("could not verify normal GPU idle unload before the cleanup deadline")

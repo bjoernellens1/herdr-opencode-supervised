@@ -398,8 +398,11 @@ class HosReportDurable(SupBase):
         self.assertFalse(self.log.exists())  # hc was never touched
 
     def test_parent_exists_sends_via_hc_and_stores(self):
-        out = self.run_report()
-        self.assertEqual(out.strip(), "reported to t1")
+        env = {**self.env, "HOS_HC": str(self.fake_hc), "HC_TERMINAL_ID": "t3"}
+        result = subprocess.run([sys.executable, "-B", str(SCRIPTS / "hos"), "report", "done task"],
+                                env=env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "reported to t1")
         rows = self.stored_reports()
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["worker"], rows[0]["body"]), ("worker-1", "done task"))

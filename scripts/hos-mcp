@@ -628,10 +628,25 @@ def t_handover(a):
         raise RuntimeError((res.stderr or "").strip() or f"handover failed (exit {res.returncode})")
     return res.stdout.strip()
 
-def native_handover_root(project, holder):
+def local_handover_generation(project, holder):
+    try:
+        require_current()
+    except RuntimeError:
+        # The companion adapter keeps its original generation after the scoped adapter rebinds.
+        # The native checkout check requires the durable rebind before any checkpoint is read.
+        owner = project_action(project, "owner")
+        generation = owner.get("generation")
+        if ((owner.get("holder"), owner.get("state")) != (holder, "active")
+                or type(generation) is not int or not GEN < generation <= 2**63 - 1):
+            raise
+        return generation
+    return GEN
+
+
+def native_handover_root(project, holder, generation):
     activation, native = local_native_activation(project, holder)
-    if GEN != activation["generation"]:
-        local_rebind(project, holder, activation, native, GEN, check_only=True)
+    if generation != activation["generation"]:
+        local_rebind(project, holder, activation, native, generation, check_only=True)
     argv = native.get("argv")
     root = Path(native["cwd"])
     if (native.get("name") != activation["launch_name"] or native.get("keep") is not False
@@ -672,23 +687,23 @@ def t_local_handover(args):
     if (os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1" or project == "default"
             or not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder) or GEN is None):
         raise RuntimeError("FENCED: local handover requires a pinned project, holder and generation")
-    require_current()
-    root = native_handover_root(project, holder)
+    generation = local_handover_generation(project, holder)
+    root = native_handover_root(project, holder, generation)
     revision = git_value(root, "--verify", "HEAD")
     branch = git_head_branch(root)
     result = supervisor("handover-context", "--artifact-root", str(root))
     if result.returncode:
         raise RuntimeError("Verified local handover is unavailable")
     receipt = json_object(result.stdout)
-    branch_bound = require_verified_handover(receipt, project, holder, GEN, revision, branch)
+    branch_bound = require_verified_handover(receipt, project, holder, generation, revision, branch)
     sequence = receipt["handover"].get("sequence")
     if type(sequence) is not int or sequence < 1:
         raise RuntimeError("Verified local handover has no valid checkpoint sequence")
-    if (native_handover_root(project, holder) != root or git_value(root, "--verify", "HEAD") != revision
+    if (native_handover_root(project, holder, generation) != root or git_value(root, "--verify", "HEAD") != revision
             or (branch_bound and git_head_branch(root) != branch)):
         raise RuntimeError("FENCED: the native checkout changed during handover verification")
     checked = supervisor("--project", project, "handover-read", "--holder", holder,
-                         "--generation", str(GEN), "--expect-sequence", str(sequence))
+                         "--generation", str(generation), "--expect-sequence", str(sequence))
     if checked.returncode:
         raise RuntimeError("FENCED: the local handover owner or approved checkpoint changed during verification")
     return result.stdout.strip()

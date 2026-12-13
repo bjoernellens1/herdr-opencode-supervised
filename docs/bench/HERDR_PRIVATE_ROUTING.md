@@ -436,6 +436,24 @@ were refused. Repeating the approved command kept one applied receipt,
 one destination effect and one callback to the original parent.
 Cross-host Linux remains open.
 
+## A worker completes after its spawn reply is lost
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --linux-ssh --dispatch-remote-spawn --drop-spawn-reply --linux-worker-scope-memory \
+  --hc /absolute/path/to/hc --ssh-host approved-linux-alias
+```
+
+On 2026-12-14, a private relay on the source dropped the successful reply to
+one native worker launch over authenticated SSH between two Linux hosts.
+The HOS dispatcher recorded an uncertain action. The worker saved its result
+while disconnected. Reconciliation, report publication and ownership transfer
+stayed fenced until the original worker was reachable again. The source then
+reconciled the exact native receipt and published one provenance-bound report.
+Generation 2 acknowledged it once. Stale and rebound dispatch requests were
+refused. The destination cgroup identity survived the cut and the private
+scope unloaded on exit. This exercised a scripted worker behind the normal HOS CLI.
+
 ## Remote Stop across a transport cut
 
 ```bash

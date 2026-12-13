@@ -771,6 +771,7 @@ def check_stale_owner(hos, host, checkout):
 def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight_worker_death=False,
                  same_owner_worker_death=False, report_commit_reply_loss=False, physical_handoff=False):
     project, cloud, local = "native-pi-fixture", "codex:pi-fixture", "local-supervisor"
+    role = "explorer" if physical_handoff else "documenter"
     host.effort = "medium"
     host.capture_authority = lambda: hos.shared_registry()[0]["pi"]["authority"]
     core = json.loads(run(HC, "server", "status", "--json").stdout)["core"]["id"]
@@ -786,7 +787,7 @@ def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight
         return json.loads(result.stdout) if check else result
 
     def arguments(action, name, task, **options):
-        return dict(action_id=action, name=name, role="documenter", task=task, expected_head=head,
+        return dict(action_id=action, name=name, role=role, task=task, expected_head=head,
                     harness="pi", **options)
 
     def authorize(args, authority, *, legacy=False):

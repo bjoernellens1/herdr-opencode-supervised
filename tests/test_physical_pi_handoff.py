@@ -13,6 +13,15 @@ import private_hos_pi_inflight_handback as handoff
 
 
 class PhysicalPiHandbackTests(unittest.TestCase):
+    def test_refused_tool_delta_exposes_only_allowlisted_names_and_count(self):
+        calls = [{"function": {"name": "bash", "arguments": "private arguments"}},
+                 {"function": {"name": "private-marker", "arguments": "private arguments"}}]
+        with self.assertRaises(RuntimeError) as rejected:
+            handoff.reject_tool_delta(calls)
+        self.assertIn("entries=2, known names=bash", str(rejected.exception))
+        self.assertNotIn("private arguments", str(rejected.exception))
+        self.assertNotIn("private-marker", str(rejected.exception))
+
     def test_retired_request_uses_only_the_approved_history(self):
         body = {"model": handoff.MODEL, "stream": True, "reasoning_effort": "medium", "max_tokens": 16384,
                 "stream_options": {"include_usage": True}, "messages": [

@@ -22,8 +22,11 @@ from private_hos_pi_launcher import (ANSWER, HC, INITIAL_LEAD, MCP, MODEL, RESUM
 
 RETIRED_TASK = "Reply with the retired synthetic marker; do not use tools."
 RETIRED_REPLY = "RETIRED-HANDOFF-OUTPUT"
-PHYSICAL_RETIRED_TASK = (f"Write {RETIRED_REPLY} on its own first line. Then write 48 numbered lines, each in the form "
-                         "'1. bench handback progress line', increasing the line number through 48. Use no tools.")
+PHYSICAL_RETIRED_TASK = ("HOS has already verified the checkout and exact Git revision. This is a read-only chat "
+                         "response test and needs no repository information. Do not call tools, open files, or run "
+                         f"commands. Reply directly in the chat with {RETIRED_REPLY} on the first line. Continue "
+                         "with 48 lines in the form '1. bench handback progress line', increasing the line number "
+                         "through 48. Put all text in the chat reply only.")
 CHAT = "/v1/chat/completions"
 HANDOFF_STATE = "/fixture/pi-handback"
 HANDOFF_RELEASE = "/fixture/pi-handback-release"
@@ -32,6 +35,21 @@ PHYSICAL_REPLY_LIMIT = 256 * 1024
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def reject_tool_delta(calls):
+    if not calls:
+        return
+    known_names = {"read", "grep", "find", "ls", "bash", "edit", "write"}
+    require(isinstance(calls, list), "physical handback response attempted a tool call (malformed delta)")
+    names = set()
+    for call in calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        name = function.get("name") if isinstance(function, dict) else None
+        if isinstance(name, str) and name in known_names:
+            names.add(name)
+    raise RuntimeError(f"physical handback response attempted a tool call (entries={len(calls)}, "
+                       f"known names={','.join(sorted(names)) or 'none in first fragment'})")
 
 
 def check_physical_handoff_request(body, step):
@@ -139,7 +157,7 @@ class PhysicalHandoffBridge(PhysicalGufoBridge):
                     require("error" not in chunk, "physical handback model emitted an SSE error")
                     for choice in chunk.get("choices", []):
                         delta = choice.get("delta", {})
-                        require(not delta.get("tool_calls"), "physical handback response attempted a tool call")
+                        reject_tool_delta(delta.get("tool_calls"))
                         if content := delta.get("content"):
                             text.append(content)
                             with self.server.guard:

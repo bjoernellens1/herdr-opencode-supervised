@@ -196,6 +196,13 @@ class GufoFixture(BaseHTTPRequestHandler):
         try:
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             sid = self.headers["X-Session-Id"]
+            if fixture.provider_reply is not None:
+                lease_states = {name: fixture.held(name) for name in fixture.lease_names}
+                require(self.path == "/v1/chat/completions" and self.headers.get("Authorization") in (None, "Bearer local-unused")
+                        and all(lease_states.values()) and not fixture.held("agent-gpu"),
+                        f"private provider scope changed: route={self.path}, credentials={self.headers.get('Authorization') is not None}, "
+                        f"lease_states={lease_states}, agent_slot={fixture.held('agent-gpu')}")
+                return fixture.provider_reply(self, body, sid)
             require(self.path == "/v1/chat/completions" and body.get("model") == MODEL and body.get("stream") is True
                     and body.get("reasoning_effort") == fixture.effort and self.headers.get("Authorization") is None,
                     "Unexpected provider route, role, or credential")
@@ -510,6 +517,7 @@ class HostFixture:
         self.effort = "none"
         self.capture_authority = None
         self.native_scope = None
+        self.provider_reply = None
         self.gpu = None
         self.props_model = MODEL_REL
         self.argv_model = MODEL_REL if shared else "./" + MODEL_REL.replace("/", "//")

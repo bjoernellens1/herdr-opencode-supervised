@@ -457,3 +457,34 @@ The receipt is `native-pi-scheduler.uWqmhm/run/verification.json` in the
 private HOS release-verification directory. Its SHA-256 is
 `1a253e1c72bf104a365e0c9cd15b1c81c87a61942520f5c15464f5d125d7d2b9`.
 The installed production gateway and physical GPU reset are tracked separately.
+
+### Registered OpenCode continuation after a scheduler failure
+
+Run the private CPU rehearsal first. The live arm uses the same Q4/MTP
+128K single-slot profile and outer exclusive reservation as the Pi arm.
+
+```sh
+python3 -B docs/bench/gufo-gateway-pi-recovery.py --replay \
+  --hc /absolute/path/to/hc --opencode /absolute/path/to/opencode
+
+hos experiment --exclusive -- python3 -B docs/bench/gufo-gateway-pi-recovery.py \
+  --live --hc /absolute/path/to/hc --opencode /absolute/path/to/opencode \
+  --output /absolute/path/to/new-opencode-recovery-receipt
+```
+
+On 2026-12-13, OpenCode 2.5.1 and Herdr 0.1.23 passed the CPU rehearsal
+and the physical Gufo 0.41.0 run. The real scheduler watchdog reported
+60,000 ms without progress, with exit status 75. The native expiry was
+observed after 68.861 s. The private bridge held the fault response
+until the exact operator cancellation and observed the disconnect.
+The held response isolates the explicit recovery path from OpenCode's
+normal retry behavior.
+
+A reservation blocked the replacement until released. One explicit
+steer then returned the key from the committed seed on the same native
+OpenCode session, assignment and checkout. The native journals contained
+two old invocation requests and one fresh invocation request. The
+private registration and checkout lock cleared, both Gufo invocations
+unloaded, and all experiment leases released. The installed gateway
+was idle throughout. This exercised the reviewed HOS source in an isolated
+lane. The ordinary installed OpenCode fault-delivery route remains open.

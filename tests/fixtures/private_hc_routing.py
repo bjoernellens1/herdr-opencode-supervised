@@ -331,8 +331,9 @@ def main():
         if args.installed_hos is not None:
             argv += ["--installed-hos", str(PRIVATE_RUNTIME)]
         return subprocess.run(argv, timeout=50).returncode
-    print(json.dumps(probe(args), indent=2))
-    return 0
+    result = probe(args)
+    print(json.dumps(result, indent=2))
+    return 0 if result["verified"] else 2
 
 
 if __name__ == "__main__":

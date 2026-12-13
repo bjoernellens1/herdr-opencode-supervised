@@ -669,18 +669,42 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
                  seconds=reconnect_timeout)
         observed = native(replacement, "get", f"{core}/{terminal}")
         destination_after = native(destination_env, "server", "status")
-        fail_unless((destination_after["core"]["id"], destination_after["pid"]) == (core, destination_before["pid"])
-                    and tombstone() == stopped and observed["address"] == f"peer/{terminal}"
-                    and all(observed[key] == stopped[key] for key in ("pid", "cwd", "labels", "argv", "state", "reason"))
-                    and observed.get("parent") == f"{spec['source_core']}/{spec['parent']}"
+        after_stop = tombstone()
+        inventory = native(replacement, "ls", "--all")["terminals"]
+        parents = [row.get("parent") for row in inventory if row.get("address") == f"peer/{terminal}"]
+        same_destination = (destination_after["core"]["id"], destination_after["pid"]) == (core, destination_before["pid"])
+        routed_fields = ("pid", "cwd", "labels", "argv", "state", "reason")
+        changed = [key for key in routed_fields if observed[key] != stopped[key]]
+        expected_parent = f"{spec['source_core']}/{spec['parent']}"
+        fail_unless(same_destination and after_stop == stopped and observed["address"] == f"peer/{terminal}"
+                    and not changed
                     and "HOS-RESULT-" not in screen(replacement, lookalike),
-                    "the replacement route did not recover the original independent Stop proof")
+                    "the replacement route did not recover the original independent Stop proof "
+                    f"(destination={same_destination}, exact_tombstone={after_stop == stopped}, "
+                    f"changed={changed}, address={observed['address']})")
         require_pending()
         controller("action-resolve", action, *pin, "--outcome", "applied", expect=2)
         controller("action-resolve", action, *pin, "--outcome", "applied", "--reference", f"{core}:{lookalike}", expect=2)
         controller("action-resolve", action, "--holder", pin[1], "--generation", str(int(pin[3]) + 1),
                    "--outcome", "applied", "--reference", applied["reference"], expect=3)
         require_pending()
+        if observed.get("parent") == lookalike and parents == [lookalike]:
+            # A bare address on the replacement core supplies no original parent authority.
+            events = sorted(row["event"] for row in controller("journal") if json.loads(row["detail"]).get("id") == action)
+            current_ledger = ledger.stat()
+            fail_unless(events == ["action_approved", "action_reserved"]
+                        and (current_ledger.st_dev, current_ledger.st_ino) == (ledger_info.st_dev, ledger_info.st_ino)
+                        and controller("check", *pin) == owned,
+                        "the ambiguous route changed the source ledger or settled the Stop")
+            return {"verified": False, "reason": "replacement_parent_unqualified",
+                    "source_core_replaced_while_stop_unresolved": True, "destination_tombstone_unchanged": True,
+                    "replacement_get_parent": observed["parent"], "replacement_inventory_parent": parents[0],
+                    "expected_parent": expected_parent, "destination_record_parent": after_stop.get("parent"),
+                    "unresolved_stop_fenced_grant_and_transfer": True, "stop_native_deliveries": 1,
+                    "original_source_ledger_and_report_preserved": True,
+                    "wrong_or_missing_stop_receipt_and_stale_generation_refused": True}
+        fail_unless(observed.get("parent") == expected_parent and parents == [expected_parent],
+                    "the replacement inventory did not confirm the original core-qualified parent")
         resolve = ("action-resolve", action, *pin, "--outcome", "applied", "--reference", applied["reference"])
         settled = controller(*resolve)
         replayed = controller(*resolve)

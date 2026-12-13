@@ -377,6 +377,33 @@ Reconciliation used the original SQLite ledger, preserved the prior
 spawn and acknowledged report, and recorded one applied Stop. Repeating
 the operation kept one native delivery and one journaled resolution.
 
+#### Stop evidence after source-core replacement over Linux SSH
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --linux-ssh --source-restart-after-stop --hc /absolute/path/to/hc \
+  --ssh-host approved-linux-alias
+```
+
+The December 13 run delivered one approved Stop on the Linux destination,
+retired the original source core, then registered the same destination from
+a new source core. The destination retained the exact stopped terminal and
+the replacement reached it by its qualified address. Both `get` and terminal
+inventory on the replacement reported the parent as bare `t1`, which was
+also the replacement's local terminal ID. The destination displayed a host
+alias for the original parent. Neither view supplied the original parent
+core ID required for this recovery.
+
+The fixture returns `verified: false` and exit 2 for that case. The ledger kept
+the Stop reserved with one native delivery, refused redelivery and transfer,
+and preserved the original spawn, report provenance and acknowledgment. Wrong
+or missing Stop receipts and a stale generation were refused. Both private
+cores and remote scratch retired. The local byte-pipe control retained the
+original core-qualified parent and reconciled exactly one Stop.
+
+Authenticated source-core replacement remains open until the native receipt
+proves the original parent core on the pinned route.
+
 ## Authenticated Linux-to-Mac Stop
 
 On December 12, 2026, two disposable Herdr 0.1.23 cores used the verified

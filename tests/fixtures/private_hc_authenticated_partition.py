@@ -382,9 +382,10 @@ def main():
                           "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
                           "--setenv", "PATH", "/usr/bin:/bin", "--", sys.executable, "-B", str(Path(__file__).resolve()),
                           "--local", "--hc", args.hc, "--outside-netns", os.readlink("/proc/self/ns/net"),
-                          *(["--source-restart-after-stop"] if args.source_restart_after_stop else [])], timeout=100)
+                          *(["--source-restart-after-stop"] if args.source_restart_after_stop else [])], expect=None, timeout=100)
         sys.stdout.buffer.write(result.stdout)
-        return 0
+        sys.stderr.buffer.write(result.stderr)
+        return result.returncode
     if args.local:
         fail_unless(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                     and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")), "local control is not isolated")
@@ -402,8 +403,9 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
     os.umask(0o077)
-    print(json.dumps(proof(args), indent=2))
-    return 0
+    result = proof(args)
+    print(json.dumps(result, indent=2))
+    return 0 if result["verified"] else 2
 
 
 if __name__ == "__main__":

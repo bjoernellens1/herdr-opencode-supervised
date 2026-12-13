@@ -4569,6 +4569,7 @@ def remote_overview_from_snapshot(snapshot):
     if not isinstance(terminals, list):
         return result
     candidates = []
+    core_counts = Counter(peer["core"] for peer in peers.values())
     # Check the whole snapshot before dropping non-live rows or limiting the display.
     address_counts = Counter(entry["address"] for entry in terminals
                              if isinstance(entry, dict) and isinstance(entry.get("address"), str))
@@ -4591,7 +4592,8 @@ def remote_overview_from_snapshot(snapshot):
                   "activity": activity if isinstance(activity, str) and re.fullmatch(r"[a-z_-]{1,24}", activity) else None}
         peer["workers"].append(worker)
         peer["worker_inventory"] = "observed"
-        if isinstance(labels, dict) and isinstance(cwd, str) and cwd.startswith("/"):
+        # An applied receipt names a core, so aliases sharing it cannot establish unique attribution.
+        if core_counts[peer["core"]] == 1 and isinstance(labels, dict) and isinstance(cwd, str) and cwd.startswith("/"):
             project, action, worktree = (labels.get(key) for key in ("hos-project", "hos-action", "hos-worktree"))
             if (all(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", value)
                     for value in (project, action)) and worktree == hashlib.sha256(os.fsencode(cwd)).hexdigest()):

@@ -291,6 +291,38 @@ launch pin, then recorded one applied receipt and one acknowledged
 report. It refused a second delivery grant. Cross-host Linux
 qualification remains open.
 
+### Spawn receipt after source core replacement
+
+When the original source core is gone, keep its HOS ledger and original
+launch pin. Connect the replacement core to the same pinned destination
+alias, core and transport. Select the replacement's authenticated socket
+and explicitly name its full core ID to inspect the pending spawn.
+
+```bash
+HC_SOCKET="$replacement_socket" hos reconcile-remote-spawn "$project" "$action" \
+  --holder "$holder" --generation "$generation" --pin-file "$pin_file" \
+  --replacement-source-core "$replacement_core_id"
+```
+
+The original source core stays in the launch approval digest. From the
+replacement socket, the worker's native parent must be the original
+`<source-core-id>/<terminal-id>`. The command commits the original spawn
+receipt in the source ledger. The worker's arrival and its result remain
+separate observations.
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" \
+  --spawn-receipt-loss --operator-reconcile --finish-before-reconcile \
+  --replace-before-reconcile
+```
+
+The private Herdr 0.1.23 replay on one Linux host replaced the source
+after the worker exited. The exact destination process record and old
+parent survived. An unapproved observer and a wrong replacement core
+were refused. Repeating the approved command kept one applied receipt,
+one destination effect and one callback to the original parent.
+Cross-host Linux remains open.
+
 ## Remote Stop across a transport cut
 
 ```bash

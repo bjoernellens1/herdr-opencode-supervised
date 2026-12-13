@@ -2,13 +2,26 @@
 function, and the hos-quota-hook adapters. All state goes to a temp dir via
 HOS_SUPERVISOR_STATE_DIR; no real hc, no network, CPU-only."""
 import importlib.machinery, importlib.util, json, os, select, sqlite3, subprocess, sys, tempfile, textwrap, time, unittest
+import io
+import runpy
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 SUP = SCRIPTS / "hos-supervisor"
 HOOK = SCRIPTS / "hos-quota-hook"
+HOOK_STORE_FIXTURE = textwrap.dedent("""
+    import runpy
+    import sys
+
+    argv = sys.argv[1:]
+    main = runpy.run_path(argv[0])["main"]
+    # These integration cases test signal storage rather than scheduler speed.
+    main.__globals__["TIMEOUT"] = 10.0
+    sys.exit(main(argv))
+""")
 CLAUDE_STOP = {"hook_event_name": "Stop", "session_id": "s1", "stop_hook_active": False,
                "last_assistant_message": "Finished."}
 CLAUDE_LIMIT = {"hook_event_name": "StopFailure", "session_id": "s1", "error": "rate_limit"}
@@ -160,8 +173,10 @@ class QuotaBase(unittest.TestCase):
 
     def hook(self, mode, stdin_text, *opts, env=None, expect=0, stderr=""):
         """Check hook output and any bounded operational diagnostic."""
-        res = subprocess.run([sys.executable, str(HOOK), mode, *opts], input=stdin_text,
-                             capture_output=True, text=True, env=env or self.env, timeout=10)
+        res = subprocess.run(
+            [sys.executable, "-B", "-c", HOOK_STORE_FIXTURE, str(HOOK), mode, *opts],
+            input=stdin_text, capture_output=True, text=True, env=env or self.env, timeout=60,
+        )
         self.assertEqual(res.returncode, expect, f"hook {mode}: {res.stderr}")
         self.assertEqual(res.stdout, "")
         if stderr:
@@ -183,6 +198,17 @@ class QuotaBase(unittest.TestCase):
 
     def quota_status(self, source, *extra):
         return self.sup_json("quota-status", "--source", source, *extra)
+
+
+class QuotaHookDeadline(unittest.TestCase):
+    def test_store_timeout_keeps_client_diagnostic_bounded(self):
+        run_supervisor = runpy.run_path(str(HOOK))["run_supervisor"]
+        err = io.StringIO()
+        timeout = subprocess.TimeoutExpired(["private-child-path"], 1.0, stderr="private-child-output")
+        with patch.object(subprocess, "run", side_effect=timeout) as child, redirect_stderr(err):
+            self.assertIsNone(run_supervisor("codex", "signal"))
+        self.assertEqual(child.call_args.kwargs["timeout"], 1.0)
+        self.assertEqual(err.getvalue(), "hos-quota-hook: codex signal timed out\n")
 
 
 class SignalLogCLI(QuotaBase):

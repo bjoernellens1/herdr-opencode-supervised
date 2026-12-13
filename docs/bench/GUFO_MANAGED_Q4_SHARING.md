@@ -260,6 +260,22 @@ continuation. A physical GPU reset, native HIP loss status, supervisor
 handback and durable supervisor reports are separate gates. The fixture
 does not edit the installed gateway, GPU unit or profile.
 
+### Installed process-loss result
+
+The separately approved run passed on 2026-12-13 using installed HOS
+`b323c79`, Gufo 0.41.0 Q4/MTP at 128K with one slot, and Pi 1.10.0.
+The pinned Gufo process exited with status 137 during the second
+request. Pi recorded the interrupted turn as failed and preserved
+the committed transcript. One explicit steer recalled the original
+key on the same Pi UUID using a new Gufo invocation and the original
+gateway lease.
+
+The journals still contained exactly two requests on the original
+invocation and one on the replacement after idle unload. The gateway
+invocation stayed the same, the GPU server unloaded, and both
+accelerator leases were free. The physical GPU reset and native HIP
+loss gates remain open.
+
 ```bash
 python3 -B -m unittest discover -s tests -p test_managed_q4_sharing_probe.py -v
 python3 -B -m unittest discover -s tests -p test_gufo_managed_worker_restart.py -v

@@ -684,5 +684,13 @@ The approved physical shared-Pi run passed through the ordinary installed
 gateway on the same revision. Two marked requests completed in the same Pi
 session and Gufo invocation. A post-unload journal read found exactly those
 two requests, and both accelerator leases were free. This verifies ordinary
-healthy installed sharing. The separate process-loss run remains pending.
+healthy installed sharing.
 [Installed sharing results](bench/GUFO_MANAGED_Q4_SHARING.md#installed-healthy-pi-result)
+
+The separately approved installed process-loss run also passed. Pi recorded
+the interrupted turn as failed. After one explicit steer, a new Gufo
+invocation on the original gateway lease recalled the original key on the
+same Pi session. Post-unload journals showed two requests on the original
+invocation and one on the replacement. Both leases were free. Physical GPU
+reset and authenticated handback remain open.
+[Installed process-loss result](bench/GUFO_MANAGED_Q4_SHARING.md#installed-process-loss-result)

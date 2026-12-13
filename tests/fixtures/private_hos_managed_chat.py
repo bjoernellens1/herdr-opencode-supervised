@@ -262,9 +262,12 @@ def until(observe, description, timeout=24):
     raise RuntimeError(description)
 
 
-def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_package=None):
+def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_package=None,
+          scripts=SCRIPTS, commands=None):
     live = unix_upstream is not None
     live_pi = live and pi_package is not None
+    hos_entry = (commands / "hos",) if commands else (sys.executable, "-B", scripts / "hos")
+    chat_entry = (commands / "hos-managed-chat",) if commands else (sys.executable, "-B", scripts / "hos-managed-chat")
     with ExitStack() as stack:
         root = ROOT / "operator"
         root.mkdir(mode=0o700)
@@ -280,7 +283,7 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_pac
         gateway_port = PORTS[backend]
         gateway.requests, gateway.unexpected = [], []
         gateway.admitted, gateway.disconnected = threading.Event(), threading.Event()
-        gateway_runtime = runpy.run_path(str(SCRIPTS / "hos-gateway"))
+        gateway_runtime = runpy.run_path(str(scripts / "hos-gateway"))
         profile = {"valid": True}
         identity = {"unit": ["private-scripted-unit"], "container": ["private-scripted-container"]}
 
@@ -325,7 +328,7 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_pac
             return json.loads(successful(str(hc), *argv, "--json") or "{}")
 
         def controller(*argv):
-            raw = successful(sys.executable, "-B", str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, *argv)
+            raw = successful(sys.executable, "-B", str(scripts / "hos-supervisor"), "--project", PROJECT, *argv)
             return json.loads(raw) if raw else {}
 
         successful("git", "init", "-q")
@@ -339,17 +342,20 @@ def probe(hc, opencode, drive=None, backend="gpu", *, unix_upstream=None, pi_pac
         launched = json.loads(successful(str(hc), "run", "--bg", "--json", "--name", "private-chat-route",
                                           "--no-parent", "--cwd", str(checkout), "--label", f"hos-project={PROJECT}",
                                           "--label", "hos-managed-acp=1", "--",
-                                          sys.executable, "-B", str(SCRIPTS / "hos"), "agent", "--managed-chat",
+                                          *hos_entry, "agent", "--managed-chat",
                                           "--backend", backend, "--role", "light-editor", "--name", "private-chat-route",
                                           *(("--npu-profile", "light") if backend == "npu" else ()),
                                           *runtime, str(checkout)))
         address = launched["address"]
+        if commands is not None:
+            require(native("get", address)["argv"][:1] == [str(hos_entry[0])],
+                    "native terminal did not launch the verified installed hos command")
         worker = f"{core}:{address}"
         endpoint = Path(f"/run/user/{os.getuid()}/hos-chat") / worker / "chat.sock"
 
         def request(op, *, rejected=False, **fields):
             command = json.dumps({"op": op, **fields})
-            result = run(sys.executable, "-B", str(SCRIPTS / "hos-managed-chat"), "request",
+            result = run(*chat_entry, "request",
                          "--worker", worker, "--json", command, timeout=70)
             reply = json.loads(result.stdout)
             require(reply.get("ok") is (not rejected) and (result.returncode == 0) is (not rejected),

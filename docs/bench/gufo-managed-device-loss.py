@@ -68,7 +68,23 @@ def stage_fault(source, copied_library, markers):
                           + ' "${server[@]:1}"')
 
 
-def loss_receipt(invocation, request_id, markers):
+def loss_events(journal, request_id, route, status):
+    lines = set(journal.splitlines())
+    loss = [line.partition(" reason=")[2] for line in lines if "event=device_lost remedy=restart reason=" in line]
+    shutdown = [line for line in lines if "event=device_lost_shutdown exit_status=75 " in line]
+    require(len(loss) == len(shutdown) == 1 and loss[0], "native loss and shutdown were not each recorded once")
+    received = f"request={request_id} event=received method=POST path={route} "
+    completed = f"request={request_id} event=completed method=POST path={route} status={status} "
+    outcome = {503: "failed", 200: "stream_error"}[status]
+    completions = [line for line in lines if completed in line]
+    require(sum(received in line for line in lines) == 1 and len(completions) == 1
+            and f"outcome={outcome}" in completions[0].split()
+            and "error_code=device_lost" in completions[0].split(),
+            "native journal did not correlate the failed request with the owned managed service")
+    return loss[0], outcome
+
+
+def loss_receipt(invocation, request_id, markers, *, route="/v1/completions", status=503):
     deadline = time.monotonic() + 13
     while True:
         current = REPLAY["service"](timeout=3)
@@ -85,15 +101,9 @@ def loss_receipt(invocation, request_id, markers):
             and not (markers / "cleanup_attempted").exists(), "upstream fault markers did not prove safe termination")
     journal = subprocess.check_output(["journalctl", "--user", "-u", "hos-gpu.service", "--no-pager", "-o", "cat",
                                        "_SYSTEMD_INVOCATION_ID=" + invocation], text=True, timeout=6)
-    lines = set(journal.splitlines())
-    loss = [line for line in lines if "event=device_lost remedy=" in line]
-    shutdown = [line for line in lines if "event=device_lost_shutdown " in line]
-    require(len(loss) == len(shutdown) == 1, "native loss and shutdown were not each recorded once")
-    receipts = [line for line in lines if f"request={request_id} event=" in line]
-    require(any("event=received" in line for line in receipts) and any("event=completed" in line and "status=503" in line
-                                                                   for line in receipts),
-            "native journal did not correlate the failed request with the owned managed service")
-    return {"invocation": invocation, "request_id": request_id, "http_status": 503, "error_code": "device_lost",
+    cause, outcome = loss_events(journal, request_id, route, status)
+    return {"invocation": invocation, "request_id": request_id, "http_status": status, "error_code": "device_lost",
+            "native_reason": cause, "native_outcome": outcome, "route": route,
             "exit_status": 75, "native_confirmed_loss": True, "dead_context_cleanup_skipped": True}
 
 

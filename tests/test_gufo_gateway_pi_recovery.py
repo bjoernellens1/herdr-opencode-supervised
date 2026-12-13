@@ -1,3 +1,5 @@
+import hashlib
+import io
 import runpy
 import unittest
 from pathlib import Path
@@ -6,6 +8,8 @@ from unittest.mock import Mock
 
 RUNNER = runpy.run_path(str(Path(__file__).resolve().parents[1] / "docs/bench/gufo-gateway-pi-recovery.py"))
 NativeBackend = RUNNER["NativeBackend"]
+LOSS_EVENTS = runpy.run_path(str(Path(__file__).resolve().parents[1] / "docs/bench/gufo-managed-device-loss.py"))["loss_events"]
+HTTP_RESPONSE = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/hos-gateway"))["PiHTTPResponse"]
 
 
 class NativeStopTests(unittest.TestCase):
@@ -56,7 +60,7 @@ class NativeStopTests(unittest.TestCase):
         self.backend.owners = [{"unit": ["owned-invocation"]}]
         self.backend.requests = [{}, {}]
         self.backend.guard = Mock()
-        with self.assertRaisesRegex(RuntimeError, "drained native scheduler failure"):
+        with self.assertRaisesRegex(RuntimeError, "drained native backend failure"):
             self.backend.transition("/fixture/start")
         self.unit.ctl.assert_not_called()
 
@@ -66,3 +70,83 @@ class NativeStopTests(unittest.TestCase):
         self.backend.identity.side_effect = RuntimeError("model profile changed")
         with self.assertRaisesRegex(RuntimeError, "model profile changed"):
             self.backend.control("/v1/models")
+
+
+class NativeHipResponseTests(unittest.TestCase):
+    def test_only_a_complete_typed_native_503_qualifies(self):
+        classify = RUNNER["require_typed_hip_loss"]
+        typed = b'{"error":{"code":"device_lost"}}'
+        classify(503, "application/json; charset=utf-8", typed, False)
+        refused = (
+            (200, "text/event-stream", typed, False),
+            (503, "text/html", typed, False),
+            (503, "application/json", typed, True),
+            (503, "application/json", b'{"error":{"code":"overloaded"}}', False),
+            (503, "application/json", b'{"error":"device_lost"}', False),
+        )
+        for response in refused:
+            with self.subTest(response=response), self.assertRaisesRegex(RuntimeError, "device_lost"):
+                classify(*response)
+
+    def test_typed_failure_still_checks_exact_journal_and_native_exit(self):
+        checks = {"STALL": {}, "journal": Mock(return_value=[{"MESSAGE": "fault"}])}
+        witness = Mock(return_value={"exit_status": 75, "native_confirmed_loss": True})
+        backend = NativeBackend(checks, Mock(), Mock(), Path("/private/markers"), 16,
+                                opencode=True, deliver_fault=True, hip_loss={"NATIVE": {"loss_receipt": witness}})
+        backend.owners = [{"unit": ["held-invocation"]}]
+        backend.requests = [{"request_id": "r1"}, {"request_id": "r2"}]
+        backend.fault_http = {"status": 503}
+        backend.verify_posts = Mock()
+        self.assertEqual(backend.verify_old(None, "r2"), witness.return_value)
+        witness.assert_called_once_with("held-invocation", "r2", Path("/private/markers"),
+                                        route="/v1/chat/completions", status=503)
+        checks["journal"].assert_called_once_with("held-invocation")
+        backend.verify_posts.assert_called_once_with([{"MESSAGE": "fault"}], backend.requests)
+
+    def test_native_sse_correlation_requires_exact_status_route_request_and_stream_error(self):
+        chat = "/v1/chat/completions"
+        received = f"request=r20 event=received method=POST path={chat} body_bytes=7290"
+        finished = (f"request=r20 event=completed method=POST path={chat} status=200 duration_ms=12.0 "
+                    "outcome=stream_error  error_code=device_lost")
+        loss = "event=device_lost remedy=restart reason=Qwen4 prefill: unspecified launch failure"
+        shutdown = "event=device_lost_shutdown exit_status=75 timeout_s=10"
+        self.assertEqual(LOSS_EVENTS("\n".join((received, finished, loss, shutdown, finished)), "r20", chat, 200),
+                         ("Qwen4 prefill: unspecified launch failure", "stream_error"))
+        for changed in (finished.replace("r20", "r21"), finished.replace("status=200", "status=503"),
+                        finished.replace(chat, "/v1/completions"), finished.replace("stream_error", "completed"),
+                        finished.replace("error_code=device_lost", "error_code=overloaded")):
+            with self.subTest(changed=changed), self.assertRaisesRegex(RuntimeError, "correlate"):
+                LOSS_EVENTS("\n".join((received, changed, loss, shutdown)), "r20", chat, 200)
+
+    def test_http_and_sse_completeness_are_recorded_independently(self):
+        error = b'data: {"error":{"code":"device_lost"}}\n\n'
+        chunk = b"%x\r\n" % len(error) + error + b"\r\n"
+        cases = (
+            (b"Transfer-Encoding: chunked", chunk + b"0\r\n\r\n", "chunked", False, error),
+            (b"Transfer-Encoding: chunked", chunk, "chunked", True, error),
+            (b"Transfer-Encoding: chunked", chunk[:-5], "chunked", True, error[:-3]),
+            (b"Content-Length: 100", error, "content-length", True, error),
+            (b"Connection: close", error, "close-delimited", False, error),
+        )
+        for header, wire, framing, truncated, expected in cases:
+            with self.subTest(header=header, truncated=truncated, length=len(expected)):
+                raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" + header + b"\r\n\r\n" + wire
+                response = HTTP_RESPONSE(Mock(makefile=Mock(return_value=io.BytesIO(raw))), method="POST")
+                response.begin()
+                body, receipt = RUNNER["read_hip_response"](response, "text/event-stream")
+                self.assertEqual(body, expected)
+                self.assertEqual(receipt["body_sha256"], hashlib.sha256(expected).hexdigest())
+                self.assertEqual((receipt["http_framing"], receipt["truncated"], receipt["sse_done"]),
+                                 (framing, truncated, False))
+
+    def test_bridge_preserves_native_status_payload_and_terminal_chunk_only_if_present(self):
+        body = b'data: {"error":{"code":"device_lost"}}\n\ndata: [DONE]\n\n'
+        for truncated in (False, True):
+            with self.subTest(truncated=truncated):
+                bridge = Mock(wfile=io.BytesIO())
+                RUNNER["Bridge"].respond_hip_fault(bridge, (200, "text/event-stream", body),
+                                                   {"http_framing": "chunked", "truncated": truncated})
+                bridge.send_response.assert_called_once_with(200)
+                bridge.send_header.assert_any_call("Transfer-Encoding", "chunked")
+                wire = bridge.wfile.getvalue()
+                self.assertEqual(wire, b"%x\r\n" % len(body) + body + b"\r\n" + (b"" if truncated else b"0\r\n\r\n"))

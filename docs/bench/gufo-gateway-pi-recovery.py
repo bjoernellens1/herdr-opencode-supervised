@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded private registered worker recovery across a Gufo scheduler loss."""
+"""Bounded private registered worker recovery across Gufo scheduler or HIP loss."""
 
 import argparse
 from contextlib import ExitStack, closing, nullcontext
@@ -278,11 +278,13 @@ def capsule(outside_netns, *, physical=False, close_delimited_loss=False, openco
 
 
 class NativeBackend:
-    def __init__(self, checks, unit, hos, markers, floor, *, opencode=False, deliver_fault=False, response_class=None):
+    def __init__(self, checks, unit, hos, markers, floor, *, opencode=False, deliver_fault=False, response_class=None,
+                 hip_loss=None):
         self.checks, self.unit, self.hos, self.markers, self.floor = checks, unit, hos, markers, floor
         self.opencode = opencode
         self.deliver_fault = deliver_fault
         self.response_class = response_class
+        self.hip_loss = hip_loss
         self.fault_closed = threading.Event()
         self.titles = []
         self.stall = checks["STALL"]
@@ -335,8 +337,11 @@ class NativeBackend:
             return self.identity(profile=path == "/fixture/profile")
         if path == "/fixture/state":
             self.guard()
-            return {"running": self.hos.port_open("gpu"), "starts": len(self.owners), "requests": list(self.requests),
-                    "fault_ready": self.fault is not None, "fault_closed": self.fault_closed.is_set()}
+            state = {"running": self.hos.port_open("gpu"), "starts": len(self.owners), "requests": list(self.requests),
+                     "fault_ready": self.fault is not None, "fault_closed": self.fault_closed.is_set()}
+            if self.hip_loss is not None and self.fault is not None:
+                state["native_hip_http_status"] = self.fault_http["status"]
+            return state
         if path == "/fixture/off":
             return self.off()
         if path == "/ready":
@@ -365,7 +370,7 @@ class NativeBackend:
             self.off()
             phase = "fresh" if self.owners else "fault"
             require(not self.owners or (self.fault is not None and len(self.requests) == 2),
-                    "replacement requires the drained native scheduler failure")
+                    "replacement requires the drained native backend failure")
             with ExitStack() as locks:
                 self.hos.start_admission(locks)
                 self.hos.check_memory("gpu", self.hos.host_env())
@@ -401,10 +406,14 @@ class NativeBackend:
                 require(self.identity() == owner, "native scheduler owner changed before request forwarding")
                 if step == 1:
                     PI_RECOVERY["no_unrelated_hip_holders"](vars(self.hos), owner["gufo"])
-                    require(self.identity() == owner, "native scheduler owner changed before arming the hold")
-                    (self.markers / "stall.arm").touch(exist_ok=False)
+                    require(self.identity() == owner, "native Gufo owner changed before arming the fault")
+                    if self.hip_loss is None:
+                        (self.markers / "stall.arm").touch(exist_ok=False)
+                    else:
+                        self.hip_loss["arm_fault"](self.markers)
                 upstream.request("POST", CHAT, payload, {"Content-Type": "application/json", "X-Session-Id": session})
-                if step == 1:
+                held = None
+                if step == 1 and self.hip_loss is None:
                     held = self.stall["wait_hold"]("stall", self.markers, owner["unit"][0], vars(self.hos))
                     self.stall["wait_exit"](owner["unit"][0], held, vars(self.hos), self.floor)
                 with upstream.getresponse() as response:
@@ -413,36 +422,57 @@ class NativeBackend:
                     require((status == 200 and "text/event-stream" in kind) or
                             (step == 1 and status == 503 and "application/json" in kind), "unexpected native Pi response")
                     request_id = self.stall["response_id"](response)
-                    truncated = False
-                    try:
-                        raw = response.read((1 << 20) + 1)
-                        if response.length and len(raw) < (1 << 20) + 1:
-                            raise http.client.IncompleteRead(raw, response.length)
-                    except http.client.IncompleteRead as incomplete:
-                        require(step == 1 and (not self.deliver_fault or status == 200),
-                                "the native fault response framing was incomplete")
-                        raw = incomplete.partial
-                        truncated = True
-                    if step == 1 and self.deliver_fault:
+                    if step == 1 and self.hip_loss is not None:
+                        raw, self.fault_http = read_hip_response(response, kind)
+                        # Keep a bounded private wire receipt even if the native witness or client gate fails later.
+                        (self.markers.parent / "fault-response.body").write_bytes(raw)
+                        (self.markers.parent / "fault-response.json").write_text(json.dumps(self.fault_http, indent=2) + "\n")
                         if status == 503:
-                            require(json.loads(raw)["error"]["code"] == "device_lost",
-                                    "physical HTTP error was not Gufo device_lost")
-                        self.fault_http = {"status": status, "content_type": kind,
-                                           "truncated": truncated, "body_sha256": hashlib.sha256(raw).hexdigest(),
-                                           "bytes": len(raw)}
+                            truncated = self.fault_http["truncated"]
+                            require_typed_hip_loss(status, kind, raw, truncated)
+                            require(response.getheader("Retry-After") is None,
+                                    "native terminal HIP loss unexpectedly advised retry")
+                        else:
+                            require(kind.partition(";")[0].strip().lower() == "text/event-stream",
+                                    "native HTTP 200 HIP loss must be an event stream")
+                    else:
+                        truncated = False
+                        try:
+                            raw = response.read((1 << 20) + 1)
+                            if response.length and len(raw) < (1 << 20) + 1:
+                                raise http.client.IncompleteRead(raw, response.length)
+                        except http.client.IncompleteRead as incomplete:
+                            require(step == 1 and (not self.deliver_fault or status == 200),
+                                    "the native fault response framing was incomplete")
+                            raw = incomplete.partial
+                            truncated = True
+                        if step == 1 and self.deliver_fault:
+                            if status == 503:
+                                require(json.loads(raw)["error"]["code"] == "device_lost",
+                                        "physical HTTP error was not Gufo device_lost")
+                            self.fault_http = {"status": status, "content_type": kind,
+                                               "truncated": truncated, "body_sha256": hashlib.sha256(raw).hexdigest(),
+                                               "bytes": len(raw)}
                     require(len(raw) <= 1 << 20, "private native Pi stream exceeded its bound")
             self.requests.append({"turn": step, "session": session, "invocation": owner["unit"][0],
-                                  "request_id": request_id, "body_bytes": len(payload)})
+                                  "request_id": request_id, "body_bytes": len(payload),
+                                  **({"body_sha256": hashlib.sha256(payload).hexdigest()} if self.hip_loss is not None else {})})
             if step == 1:
-                require(not any((self.markers / f"stall.{suffix}").exists() for suffix in ("release", "released", "expired")),
-                        "the scheduler resumed before the native watchdog exit")
-                self.fault = self.verify_old(held)
+                self.fault = self.verify_old(held, request_id)
                 self.unit.allow_fresh()
             return status, kind, raw
 
-    def verify_old(self, held):
-        rows = self.checks["journal"](self.owners[0]["unit"][0])
+    def verify_old(self, held, request_id):
+        invocation = self.owners[0]["unit"][0]
+        if self.hip_loss is not None:
+            fault = self.hip_loss["NATIVE"]["loss_receipt"](invocation, request_id, self.markers,
+                                                           route=CHAT, status=self.fault_http["status"])
+            self.verify_posts(self.checks["journal"](invocation), self.requests[:2])
+            return fault
+        rows = self.checks["journal"](invocation)
         self.verify_posts(rows, self.requests[:2])
+        require(not any((self.markers / f"stall.{suffix}").exists() for suffix in ("release", "released", "expired")),
+                "the scheduler resumed before the native watchdog exit")
         # Check the real Chat route above, then reuse the existing scheduler-log
         # checker with its expected data route for the mechanical log parsing.
         original = ' method=POST path=' + CHAT + ' body_bytes='
@@ -456,6 +486,37 @@ class NativeBackend:
         actual = [match.groups() for line in lines if (match := pattern.search(line))]
         require(actual == [(row["request_id"], CHAT, str(row["body_bytes"])) for row in expected],
                 "native journal shows an unexpected request or replay")
+
+
+def require_typed_hip_loss(status, kind, raw, truncated):
+    require(status == 503 and kind.partition(";")[0].strip().lower() == "application/json" and not truncated,
+            "expected complete native HTTP 503 device_lost for the registered OpenCode turn")
+    body = json.loads(raw)
+    error = body.get("error") if isinstance(body, dict) else None
+    require(isinstance(error, dict) and error.get("code") == "device_lost",
+            "native HTTP error was not Gufo device_lost")
+
+
+def read_hip_response(response, kind):
+    length = response.length
+    framing = "chunked" if response.chunked else "content-length" if length is not None else "close-delimited"
+    raw = bytearray()
+    truncated = False
+    try:
+        while chunk := response.read1(min(8192, (1 << 20) + 1 - len(raw))):
+            raw.extend(chunk)
+            require(len(raw) <= 1 << 20, "private native HIP response exceeded its bound")
+    except http.client.IncompleteRead as incomplete:
+        raw.extend(incomplete.partial)
+        truncated = True
+    require(len(raw) <= 1 << 20, "private native HIP response exceeded its bound")
+    body = bytes(raw)
+    sample = {"status": response.status, "content_type": kind, "http_framing": framing,
+              "http_content_length": length, "truncated": truncated or bool(response.length),
+              "body_sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body)}
+    if kind.partition(";")[0].strip().lower() == "text/event-stream":
+        sample["sse_done"] = bool(re.search(rb"^data:[ \t]*\[DONE\][ \t]*\r?\n\r?\n", body, re.MULTILINE))
+    return body, sample
 
 
 class Bridge(BaseHTTPRequestHandler):
@@ -477,6 +538,28 @@ class Bridge(BaseHTTPRequestHandler):
     def reply_json(self, value):
         self.respond(200, "application/json", json.dumps(value).encode())
 
+    def respond_hip_fault(self, response, framing):
+        status, kind, body = response
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        mode = framing["http_framing"]
+        if mode == "chunked":
+            self.send_header("Transfer-Encoding", "chunked")
+        elif mode == "content-length":
+            self.send_header("Content-Length", str(framing["http_content_length"]))
+        else:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if mode == "chunked":
+            if body:
+                self.wfile.write(b"%x\r\n" % len(body) + body + b"\r\n")
+            if not framing["truncated"]:
+                self.wfile.write(b"0\r\n\r\n")
+        else:
+            self.wfile.write(body)
+        self.wfile.flush()
+        self.close_connection = True
+
     def do_POST(self):
         def post():
             auth = self.headers.get("Authorization")
@@ -495,7 +578,9 @@ class Bridge(BaseHTTPRequestHandler):
             session = session_id(self.headers) if backend.opencode else self.headers["X-Session-Id"]
             response = backend.forward(data, session)
             if backend.opencode and len(backend.requests) == 2 and backend.fault is not None and not backend.fault_closed.is_set():
-                if backend.deliver_fault:
+                if backend.hip_loss is not None:
+                    self.respond_hip_fault(response, backend.fault_http)
+                elif backend.deliver_fault:
                     status, kind, body = response
                     if backend.fault_http["truncated"]:
                         # Preserve the physical truncation, including the missing final chunk.
@@ -526,12 +611,15 @@ class Bridge(BaseHTTPRequestHandler):
             self.send_error(503)
 
 
-def native_run(output, argv, *, opencode, deliver_fault):
+def native_run(output, argv, *, opencode, deliver_fault, hip_loss_args=None):
     checks = runpy.run_path(str(ROOT / "docs/bench/gufo-gateway-scheduler-recovery.py"))
+    hip_loss = (runpy.run_path(str(ROOT / "docs/bench/gufo-gateway-hip-recovery.py"))
+                if hip_loss_args is not None else None)
 
     def exercise(unit, gateway, hos, markers, floor):
         backend = NativeBackend(checks, unit, hos, markers, floor, opencode=opencode,
-                                deliver_fault=deliver_fault, response_class=gateway["PiHTTPResponse"])
+                                deliver_fault=deliver_fault, response_class=gateway["PiHTTPResponse"],
+                                hip_loss=hip_loss)
         with tempfile.TemporaryDirectory(prefix="pi-scheduler-bridge-") as temp, ExitStack() as lifetime:
             path = Path(temp) / "gufo.sock"
             server = lifetime.enter_context(socketserver.ThreadingUnixStreamServer(str(path), Bridge))
@@ -561,9 +649,18 @@ def native_run(output, argv, *, opencode, deliver_fault):
                     "private receipt and native Pi journals disagree")
             backend.verify_posts(checks["journal"](backend.owners[1]["unit"][0]), backend.requests[2:])
             require(backend.off()["off"], "native Pi composition left a Gufo owner active")
-            return {**receipt, "native_scheduler_loss": backend.fault, "native_requests": backend.requests,
+            if hip_loss is not None:
+                require(receipt["fault_delivered_to_opencode"]
+                        and receipt["native_hip_http_status"] == backend.fault_http["status"]
+                        and receipt["opencode_ingress_body_sha256"] == [row["body_sha256"] for row in backend.requests],
+                        "registered OpenCode did not verify the native HIP response and unchanged request bodies")
+            fault_key = "native_hip_loss" if hip_loss is not None else "native_scheduler_loss"
+            return {**receipt, fault_key: backend.fault, "native_requests": backend.requests,
                     **({"native_fault_http": backend.fault_http} if deliver_fault else {})}
 
+    if hip_loss is not None:
+        hip_loss["run"](hip_loss_args, probe=exercise)
+        return
     # Keep the reviewed scheduler runner's image, lease, memory, staged launch,
     # exact cleanup and receipt gates. Replace only its disposable HTTP client.
     checks["run"].__globals__["exercise"] = exercise
@@ -584,6 +681,9 @@ def main():
     parser.add_argument("--output", type=Path, help="new private directory for the live receipt")
     parser.add_argument("--deliver-opencode-fault", action="store_true",
                         help="deliver the native Gufo fault and require a failed turn before explicit recovery")
+    parser.add_argument("--hip-loss-library", type=Path,
+                        help="absolute reviewed process-local HIP loss helper for the live OpenCode arm")
+    parser.add_argument("--hip-loss-sha256", help="SHA-256 of the reviewed process-local HIP loss helper")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--native-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--opencode-child", action="store_true", help=argparse.SUPPRESS)
@@ -592,6 +692,14 @@ def main():
         parser.error("--close-delimited-loss requires --replay")
     if args.deliver_opencode_fault and not (args.opencode or args.opencode_child):
         parser.error("--deliver-opencode-fault requires --opencode")
+    hip_loss_args = None
+    if args.hip_loss_library is not None or args.hip_loss_sha256 is not None:
+        if (not args.live or not args.opencode or args.outside_netns is not None
+                or args.hip_loss_library is None or not args.hip_loss_library.is_absolute()
+                or not re.fullmatch(r"[a-f0-9]{64}", args.hip_loss_sha256 or "")):
+            parser.error("HIP loss requires --live, --opencode, an absolute --hip-loss-library and --hip-loss-sha256")
+        hip_loss_args = argparse.Namespace(library=args.hip_loss_library, sha256=args.hip_loss_sha256, output=args.output)
+    deliver_fault = args.deliver_opencode_fault or hip_loss_args is not None
     if args.outside_netns:
         require(not (args.native_child and args.close_delimited_loss), "close-delimited loss is a scripted CPU case")
         print(json.dumps(capsule(args.outside_netns, physical=args.native_child,
@@ -622,7 +730,7 @@ def main():
                  "--outside-netns", os.readlink("/proc/self/ns/net")))
     if args.opencode:
         argv.append("--opencode-child")
-    if args.deliver_opencode_fault:
+    if deliver_fault:
         argv.append("--deliver-opencode-fault")
     if args.close_delimited_loss:
         argv.extend(("--replay", "--close-delimited-loss"))
@@ -633,7 +741,8 @@ def main():
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, interrupt)
         os.umask(0o077)
-        native_run(args.output, argv, opencode=args.opencode is not None, deliver_fault=args.deliver_opencode_fault)
+        native_run(args.output, argv, opencode=args.opencode is not None, deliver_fault=deliver_fault,
+                   hip_loss_args=hip_loss_args)
         return 0
     return subprocess.run(argv, timeout=85).returncode
 

@@ -22,9 +22,13 @@ FIXTURE = SCHEDULER["SCOPE"]
 require = FIXTURE["require"]
 
 
-def send_fault_request(port, markers, nonce):
+def arm_fault(markers):
     (markers / "loss").touch(exist_ok=False)
     (markers / "armed").touch(exist_ok=False)
+
+
+def send_fault_request(port, markers, nonce):
+    arm_fault(markers)
     fault_prompt = f"Count backwards from one hundred. Private HIP loss probe {nonce}."
     raw = NATIVE["completion_payload"](fault_prompt, 64, stream=False)
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30)) as client:
@@ -74,7 +78,7 @@ def exercise(unit, gateway, hos, markers, floor):
             "gateway_replayed_failed_requests": False}
 
 
-def run(args):
+def run(args, *, probe=exercise):
     installed = Path.home() / ".local/lib/herdr-opencode-supervised"
     for name in ("hos", "hos-gateway", "gpu-server"):
         require((installed / name).read_bytes() == (ROOT / "scripts" / name).read_bytes(),
@@ -118,7 +122,7 @@ def run(args):
     unit = FIXTURE["GatewayUnit"](output / "unit", Path(os.environ["XDG_RUNTIME_DIR"]),
                                  FIXTURE["Systemd"](hos), image["Id"])
     with unit.stage(source, NATIVE["stage_fault"](source, copied, markers), settings):
-        recovery = exercise(unit, gateway, hos, markers, floor)
+        recovery = probe(unit, gateway, hos, markers, floor)
     hos.require_exclusive_experiment_fds("Gufo native HIP gateway cleanup")
     require((unit.root / "released").is_file(), "the guarded managed Gufo unit did not release")
     report = {"image": NATIVE["IMAGE"], "fault_library_sha256": args.sha256,

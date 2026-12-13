@@ -4129,6 +4129,10 @@ def remote_spawn_terminal(snapshot, pin, project, action, worktree, parent):
     return terminal
 
 
+class RemoteSpawnAlreadyPresent(RuntimeError):
+    """Keep the reservation when a worker with this action appears in inventory."""
+
+
 def remote_spawn_preflight(connection, deadline, pin, project, action):
     if herdr_source_core(connection, deadline) != pin["source_core"]:
         raise RuntimeError("remote dispatch requires the original Herdr source core")
@@ -4146,7 +4150,7 @@ def remote_spawn_preflight(connection, deadline, pin, project, action):
         labels, address = row.get("labels"), row.get("address")
         if (isinstance(labels, dict) and (labels.get("hos-project"), labels.get("hos-action")) == (project, action)
                 and isinstance(address, str) and re.fullmatch(rf"{re.escape(pin['peer'])}/t[0-9a-z]+", address)):
-            raise RuntimeError("remote dispatch already has a native terminal for this action")
+            raise RemoteSpawnAlreadyPresent("remote dispatch already has a native terminal for this action")
 
 
 def dispatch_remote_spawn(args):
@@ -4209,6 +4213,8 @@ def dispatch_remote_spawn(args):
         reference = f"{pin['core']}:{address.split('/', 1)[1]}"
         if observed_remote_spawn(pin, args.project, args.action_id, worktree) != reference:
             raise RuntimeError("remote dispatch response differs from the native inventory")
+    except RemoteSpawnAlreadyPresent as exc:
+        raise RuntimeError("remote dispatch observed an existing terminal; reconcile the pending approval") from exc
     except (OSError, RuntimeError, ValueError, TypeError, AttributeError, RecursionError) as exc:
         outcome = "unknown" if submitted else "absent"
         managed_controller(request, "action-resolve", args.action_id, *holder, "--outcome", outcome)

@@ -104,6 +104,8 @@ class RemoteDispatch(unittest.TestCase):
                     machines = [{**self.machine, "target": "changed-route"}]
                 if self.change_after_grant == "parent":
                     rows = [{**self.parent, "state": "finished"}, rows[1]]
+                if self.change_after_grant == "worker":
+                    rows.append(self.worker)
             if self.run_params:
                 rows.append(self.worker)
                 if self.duplicate_worker:
@@ -117,8 +119,8 @@ class RemoteDispatch(unittest.TestCase):
             raise self.native_error
         return self.native_reply
 
-    def invoke(self, *, expect=0):
-        argv = ["hos", "dispatch-remote-spawn", PROJECT, ACTION, *HOLDER_ARGS, "--pin-file", str(self.pin_path)]
+    def invoke(self, *, expect=0, command="dispatch-remote-spawn"):
+        argv = ["hos", command, PROJECT, ACTION, *HOLDER_ARGS, "--pin-file", str(self.pin_path)]
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", argv), redirect_stdout(stdout), redirect_stderr(stderr):
             self.assertEqual(self.main(), expect, stderr.getvalue())
@@ -178,6 +180,15 @@ class RemoteDispatch(unittest.TestCase):
                 self.assertEqual(self.record["state"], "absent")
                 self.assertEqual(self.outcomes(), ["absent"])
                 self.assertEqual(self.run_params, [])
+
+    def test_worker_first_seen_after_grant_leaves_exact_reconcilable_reservation(self):
+        self.change_after_grant = "worker"
+        self.invoke(expect=1)
+        self.assertEqual(self.record["state"], "reserved")
+        self.assertEqual(self.outcomes(), [])
+        result = self.invoke(command="reconcile-remote-spawn")
+        self.assertEqual(result, dict(self.approval, state="applied", reference=REFERENCE))
+        self.assertEqual(self.run_params, [])
 
     def test_ambiguous_submission_preserves_uncertainty_without_replaying(self):
         cases = {

@@ -36,6 +36,17 @@ matching exhaustion episode using scripted JSON-RPC responses.
 [Codex account processor](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server/src/request_processors/account_processor.rs#L1211-L1265),
 [Codex provider spend mapping](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server/src/request_processors/account_processor/usage.rs).
 
+The scoped watcher carries the earliest observed window reset into each
+ledger write. The writer checks it after getting the write lock and again
+before commit. If the snapshot expires in either interval, the watcher
+needs a fresh account and quota read. The private socket regression advances
+the writer's clock to the reset boundary in each case and then supplies a
+fresh read. It verifies one linked recovery and one matching journal entry.
+
+```sh
+python3 -B -m unittest discover -s tests -p test_codex_account_binding.py -k earliest_reset
+```
+
 ## Authenticated read-only account snapshot
 
 On 2026-12-12, a private native Codex 0.177.3 app-server read the current

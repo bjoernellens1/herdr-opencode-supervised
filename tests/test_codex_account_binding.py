@@ -64,16 +64,53 @@ def routing_ready(**overrides):
     return {"method": "account/updated", "params": {"reason": "workspaceRoutingReady", **overrides}}
 
 
+def run_delayed_signal(boundary, reset, argv):
+    """Run the actual writer with the reset crossing at a specified boundary."""
+    from types import SimpleNamespace
+
+    main = runpy.run_path(str(SUPERVISOR))["main"]
+    namespace = main.__globals__
+    reset_clock = SimpleNamespace(time=lambda: float(reset))
+    if boundary == "insert":
+        namespace["time"] = reset_clock
+    elif boundary == "commit":
+        journal = namespace["journal"]
+
+        def cross_reset(*args):
+            journal(*args)
+            namespace["time"] = reset_clock
+
+        namespace["journal"] = cross_reset
+    else:
+        raise ValueError(f"unknown fault boundary {boundary}")
+    sys.exit(main(argv))
+
+
 def observe_recovery_write(mode, argv):
     """Expose the real controller write response to the fault test parent."""
     main = runpy.run_path(str(HOOK))["main"]
     namespace = main.__globals__
     run_supervisor = namespace["run_supervisor"]
     namespace["ACCOUNT_POLL_SECONDS"] = 0.01
+    delay = mode.split(":")[1:] if mode.startswith("reset:") else None
 
     def observe(source, operation, *args):
-        result = run_supervisor(source, operation, *args)
-        if source == "codex" and operation == "signal" and args[:2] == ("--kind", "quota_recovered"):
+        nonlocal delay
+        is_recovery = source == "codex" and operation == "signal" and args[:2] == ("--kind", "quota_recovered")
+        if is_recovery and delay is not None:
+            # The watcher already validated the provider read. Advance only the
+            # ledger writer's clock to simulate crossing a reset while waiting.
+            response = subprocess.run(
+                [sys.executable, "-B", "-c",
+                 "import runpy, sys; runpy.run_path(sys.argv[1])['run_delayed_signal'](*sys.argv[2:4], sys.argv[4:])",
+                 __file__, *delay, operation, "--source", source, *args],
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            result = json.loads(response.stdout)
+            delay = None
+        else:
+            result = run_supervisor(source, operation, *args)
+        if is_recovery:
             print(json.dumps(result), flush=True)
             if mode == "crash":
                 sys.stdin.buffer.read(1)
@@ -331,6 +368,47 @@ class AccountProbe(unittest.TestCase):
             ledger = "\n".join(db.iterdump())
         for canary in (USER, WORKSPACE, SESSION, EMAIL, RPC_ERROR):
             self.assertNotIn(canary, ledger)
+
+    def test_scoped_recovery_refuses_a_snapshot_after_its_earliest_reset_at_write(self):
+        self.check_scoped_recovery_reset_race("insert")
+
+    def test_scoped_recovery_rolls_back_if_its_earliest_reset_passes_before_commit(self):
+        self.check_scoped_recovery_reset_race("commit")
+
+    def check_scoped_recovery_reset_race(self, boundary):
+        episode = self.start_episode()
+        exhausted = self.supervisor("quota-status", "--source", "codex", "--include-signal")
+        reset = exhausted["detail"]["windows"]["primary"]["resetsAt"]
+        earlier_reset = reset - 1800
+        original = scoped_quota(20, True, reset)
+        fresh = scoped_quota(20, True, reset)
+        for result, secondary_reset in ((original, earlier_reset), (fresh, reset)):
+            result["rateLimits"]["secondary"] = {
+                "usedPercent": 5, "windowDurationMins": 300, "resetsAt": secondary_reset,
+            }
+        with self.server({**poll(1, original), **poll(4, fresh),
+                          7: [{"method": "account/login/completed"}]}) as received:
+            watcher = subprocess.run(
+                [sys.executable, "-B", "-c",
+                 "import runpy, sys; runpy.run_path(sys.argv[1])['observe_recovery_write'](sys.argv[2], sys.argv[3:])",
+                 __file__, f"reset:{boundary}:{earlier_reset}", *self.watch_command(test_interval=False)[2:]],
+                env=self.env, capture_output=True, text=True, timeout=7,
+            )
+        self.assertEqual(watcher.returncode, 1, watcher.stderr)
+        self.assertEqual(watcher.stderr, "hos-quota-hook: codex watch-account account_changed\n")
+        self.check_reads(received[:-1], 2)
+        results = [json.loads(line) for line in watcher.stdout.splitlines()]
+        self.assertEqual(results[0], {"stale": True})
+        self.assertEqual(len(results), 2)
+        recorded = results[1]
+        self.assertIs(recorded["duplicate"], False)
+        rows = self.signals()
+        self.assertEqual([(row["id"], row["kind"]) for row in rows],
+                         [(episode, "quota_exhausted"), (recorded["id"], "quota_recovered")])
+        self.assertEqual(rows[1]["dedupe_key"], f"ok|{episode}")
+        signals = [json.loads(row["detail"]) for row in self.supervisor("journal") if row["event"] == "signal"]
+        self.assertEqual([row["id"] for row in signals], [episode, recorded["id"]])
+        self.assertEqual(signals[-1]["observation_expires_at"], reset)
 
     def test_scoped_watch_accepts_routing_readiness_before_its_first_bracket(self):
         self.supervisor("init", "--holder", "codex:cloud")

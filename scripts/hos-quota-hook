@@ -80,7 +80,8 @@ def run_supervisor(source, operation, *args):
     return result
 
 
-def signal(source, kind, dedupe, detail, expected=None, pin=None, account_scope=None, *, supersedes_recovery=None):
+def signal(source, kind, dedupe, detail, expected=None, pin=None, account_scope=None, *,
+           supersedes_recovery=None, observation_expires_at=None):
     args = ["--kind", kind, "--dedupe", dedupe, "--detail", json.dumps(detail)]
     if expected is not None:
         args += ["--expect-exhausted", str(expected)]
@@ -92,6 +93,8 @@ def signal(source, kind, dedupe, detail, expected=None, pin=None, account_scope=
         args += ["--expect-holder", pin["holder"], "--expect-generation", str(pin["generation"])]
     if account_scope is not None:
         args += ["--account-scope", account_scope]
+    if observation_expires_at is not None:
+        args += ["--observation-expires-at", str(observation_expires_at)]
     return run_supervisor(source, "signal", *args)
 
 
@@ -194,7 +197,8 @@ def codex_windows_match(windows, previous, *, partial=False):
     return True
 
 
-def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scope=None, supersedes_recovery=None):
+def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scope=None, supersedes_recovery=None,
+                 observation_expires_at=None):
     snap = codex_snapshot(payload)
     if snap is None:
         return
@@ -225,7 +229,7 @@ def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scop
         key = evidence if account_scope is None else dict(evidence, account_scope=account_scope)
         signature = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
         signal("codex", "quota_exhausted", f"{min(resets) if resets else 'reached'}|{signature}",
-               evidence, pin=pin, account_scope=account_scope)
+               evidence, pin=pin, account_scope=account_scope, observation_expires_at=observation_expires_at)
         return ROLLING_BLOCKS_REFRESH if rolling else None
 
     if reached is not None or (snap.get("spendControlReached") is not None and snap["spendControlReached"] is not False):
@@ -254,7 +258,8 @@ def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scop
             return
     if expected is not None and codex_windows_match(windows, previous):
         if signal("codex", "quota_recovered", f"ok|{expected}", {}, expected,
-                  pin=pin, account_scope=account_scope, supersedes_recovery=supersedes_recovery) is None:
+                  pin=pin, account_scope=account_scope, supersedes_recovery=supersedes_recovery,
+                  observation_expires_at=observation_expires_at) is None:
             return SIGNAL_WRITE_FAILED
 
 
@@ -598,23 +603,27 @@ def codex_account_quota(connection, request_id, expected_scope):
     return payload
 
 
-def fresh_scoped_windows(payload, now):
+def scoped_observation_deadline(payload, now):
     snapshot = codex_snapshot(payload)
     if snapshot is None or (snapshot.get("limitId") != "codex"
                             and not isinstance(payload["result"].get("rateLimitsByLimitId"), dict)):
-        return False
+        return None
     reached = snapshot.get("rateLimitReachedType")
     if ("rateLimitReachedType" not in snapshot
             or (reached is not None and (not isinstance(reached, str) or reached not in CODEX_REACHED_TYPES))
             or not all(key in snapshot for key in WINDOW_KEYS)):
-        return False
+        return None
     observed = [snapshot[key] for key in WINDOW_KEYS if snapshot[key] is not None]
-    return bool(observed) and all(
-        isinstance(window, dict) and type(window.get("usedPercent")) in (int, float)
-        and number(window["usedPercent"]) is not None and positive_integer(window.get("windowDurationMins"))
-        and (positive_integer(window.get("resetsAt")) or 0) > now
-        for window in observed
-    )
+    resets = []
+    for window in observed:
+        if (not isinstance(window, dict) or type(window.get("usedPercent")) not in (int, float)
+                or number(window["usedPercent"]) is None or not positive_integer(window.get("windowDurationMins"))):
+            return None
+        reset = positive_integer(window.get("resetsAt"))
+        if reset is None or reset <= now:
+            return None
+        resets.append(reset)
+    return min(resets, default=None)
 
 
 def scoped_codex_authority(pin, digest):
@@ -669,14 +678,16 @@ def watch_scoped_codex(path, scope_file):
             while authority is not None:
                 owns_cloud, status = authority
                 session, payload = poll_scoped_codex(connection, request_ids, scope, session)
-                if fresh_scoped_windows(payload, time.time()):
+                expires_at = scoped_observation_deadline(payload, time.time())
+                if expires_at is not None:
                     if payload["result"]["ordinaryUsageAllowed"]:
                         if status.get("status") == "exhausted":
                             refresh = status["signal_id"], status["detail"].get("windows", {}), {}
                             handle_codex(payload, refresh=refresh, pin=pin, account_scope=digest,
-                                         supersedes_recovery=status.get("supersedes_recovery"))
+                                         supersedes_recovery=status.get("supersedes_recovery"),
+                                         observation_expires_at=expires_at)
                     elif owns_cloud:
-                        handle_codex(payload, pin=pin, account_scope=digest)
+                        handle_codex(payload, pin=pin, account_scope=digest, observation_expires_at=expires_at)
                 time.sleep(ACCOUNT_POLL_SECONDS)
                 authority = scoped_codex_authority(pin, digest)
     except CodexAccountError as error:

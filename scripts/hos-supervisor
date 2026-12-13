@@ -131,6 +131,7 @@ NATIVE_REPORT_SOURCE_FIELDS = ("project", "report_id", "action_id", "reference",
 SIGNAL_KINDS = ("quota_exhausted", "quota_recovered", "api_error")
 QUOTA_KINDS = ("quota_exhausted", "quota_recovered")
 DEFAULT_QUOTA_MAX_AGE = 21600.0
+LEDGER_BUSY_TIMEOUT_MS = 30_000
 UNMANAGED_QUOTA_PIN = ("", 0)
 CODEX_QUOTA_REACHED_TYPES = (
     "rate_limit_reached", "workspace_owner_credits_depleted", "workspace_member_credits_depleted",
@@ -199,7 +200,7 @@ def connect(project, *, readonly=False):
         db = sqlite3.connect(path, timeout=30.0)
     db.isolation_level = None  # explicit BEGIN IMMEDIATE / COMMIT / ROLLBACK only
     db.row_factory = sqlite3.Row
-    db.execute("PRAGMA busy_timeout=30000")
+    db.execute(f"PRAGMA busy_timeout={LEDGER_BUSY_TIMEOUT_MS}")
     if not readonly:
         db.executescript(SCHEMA)
         checkpoint_column = "SELECT 1 FROM pragma_table_info('supervisor_actions') WHERE name='checkpoint_sequence'"
@@ -990,6 +991,9 @@ def cmd_signal(args):
     if expected_recovery is not None and (expected is None or account_scope is None
                                           or not 1 <= expected_recovery < 2**63):
         raise Usage("--expect-superseded-recovery requires a positive signal ID and account-scoped matched recovery")
+    observation_expires_at = args.observation_expires_at
+    if observation_expires_at is not None and (account_scope is None or not 1 <= observation_expires_at < 2**53):
+        raise Usage("--observation-expires-at requires a positive Unix timestamp and an account-scoped observation")
     detail = args.detail if args.detail is not None else "{}"
     try:
         parsed = json.loads(detail)
@@ -1081,11 +1085,18 @@ def cmd_signal(args):
             # Keep the older signal intact. CLI keys contain no NUL, so this
             # encoding lives outside the legacy decoration's namespace.
             storage_key = "\x00" + json.dumps([recovery_id, natural_key], separators=(",", ":"))
+        observed_at = time.time()
+        if observation_expires_at is not None and observed_at >= observation_expires_at:
+            db.rollback()
+            print(json.dumps({"stale": True}))
+            return EXIT_OK
         cur = db.execute("INSERT INTO signals(project, ts, source, kind, dedupe_key, detail) "
                          "VALUES (?,?,?,?,?,?)",
-                         (args.project, time.time(), args.source, args.kind, storage_key, detail))
+                         (args.project, observed_at, args.source, args.kind, storage_key, detail))
         record = {"id": cur.lastrowid, "source": args.source, "kind": args.kind,
                   "dedupe": display_key, "generation": generation}
+        if observation_expires_at is not None:
+            record["observation_expires_at"] = observation_expires_at
         if exhaustion:
             db.execute("INSERT INTO exhaustion_keys VALUES (?,?,?,?,?,?)",
                        (args.project, args.source, recovery_id, natural_key, cur.lastrowid, display_key))
@@ -1106,6 +1117,15 @@ def cmd_signal(args):
             if supersedes_recovery is not None:
                 record["supersedes_recovery_id"] = supersedes_recovery
         journal(db, args.project, "signal", record)
+        if observation_expires_at is not None:
+            remaining = observation_expires_at - time.time()
+            if remaining <= 0:
+                db.rollback()
+                print(json.dumps({"stale": True}))
+                return EXIT_OK
+            # Cap SQLite's reader-lock wait at the time left in this observation.
+            if remaining * 1000 < LEDGER_BUSY_TIMEOUT_MS:
+                db.execute(f"PRAGMA busy_timeout={int(remaining * 1000)}")
         db.commit()
         print(json.dumps({"id": cur.lastrowid, "duplicate": False}))
         return EXIT_OK
@@ -3028,6 +3048,8 @@ def main(argv=None):
     s.add_argument("--expect-holder", help="Codex owner holder pinned to the quota observation")
     s.add_argument("--expect-generation", type=int, help="Codex owner generation pinned to the quota observation")
     s.add_argument("--account-scope", help="bind a scoped Codex quota observation to an account scope digest")
+    s.add_argument("--observation-expires-at", type=int,
+                   help="only accept a scoped Codex observation before its earliest provider reset")
     s.add_argument("--expect-unmanaged", action="store_true",
                    help="only accept the Codex observation while the project still has no owner")
     s = sub.add_parser("signals", help="list the project's signals, newest last")

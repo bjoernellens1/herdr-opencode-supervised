@@ -678,6 +678,8 @@ class SignalLogCLI(QuotaBase):
         second = self.quota_status("claude")["signal_id"]
         self.assertGreater(second, recovered)
         self.assertIn("no matching fresh recovery", self.sup(*stage, str(recovered), expect=4).stderr)
+        self.hook("claude", json.dumps(dict(CLAUDE_STOP, session_id="foreign-thread")), "--pinned", env=pin)
+        self.assertEqual(self.quota_status("claude")["signal_id"], second)
         self.hook("claude", json.dumps(CLAUDE_STOP), "--pinned", env=pin)
         newest = self.signal_rows()[-1]
         self.assertEqual(newest["dedupe_key"], f"ok|{second}")
@@ -705,6 +707,13 @@ class SignalLogCLI(QuotaBase):
         claim = ("handback-claim", *common, "--holder", "claude:original")
         self.assertIn("no matching fresh recovery", self.sup(*claim, expect=4).stderr)
         self.assertEqual(self.sup_json("owner"), staged["owner"])
+        signals = self.signal_rows()
+        self.hook("claude", json.dumps(CLAUDE_STOP), "--pinned", env=pin)
+        self.assertEqual(self.signal_rows(), signals)
+        self.sup_json("handback-abort", *common, "--holder", "local-supervisor")
+        self.sup_json("transfer", "--to", "claude:replacement")
+        self.hook("claude", json.dumps(CLAUDE_STOP), "--pinned", env=pin)
+        self.assertEqual(self.signal_rows(), signals)
 
     def test_codex_sparse_stale_or_other_bucket_does_not_clear_exhaustion(self):
         full = {"limitId": "codex", "primary": {"usedPercent": 20, "resetsAt": 10, "windowDurationMins": 60},

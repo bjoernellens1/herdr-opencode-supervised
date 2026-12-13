@@ -16,6 +16,7 @@ import select
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -319,8 +320,8 @@ def prepare_quota_handback(supervisor, checkout, cloud, checkpoint, exhaustion):
             "the exact native Claude exhaustion did not grant verified activation")
     attempt = reservation["attempt"]
     receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
-    result = supervisor("activation-finalize", "--receipt", json.dumps(dict(receipt, outcome="ready",
-                                                                          terminal="fixture-quota-local-terminal")))
+    terminal = "t9"
+    result = supervisor("activation-finalize", "--receipt", json.dumps(dict(receipt, outcome="ready", terminal=terminal)))
     require(result["state"] == "active" and result["generation"] == 2, "private local takeover did not become active")
     local_pin = ("--holder", local, "--generation", "2")
     saved = supervisor("handover-save", *local_pin, "--expect-sequence", "0", "--checkout", str(checkout),
@@ -336,7 +337,7 @@ def prepare_quota_handback(supervisor, checkout, cloud, checkpoint, exhaustion):
     action = ("quota-handback-spawn", *local_pin, "--kind", "spawn", "--target", "t9", "--payload-sha256", "a" * 64)
     approved = supervisor("action-approve", *action)
 
-    def handback(recovery, reexhaust=None):
+    def handback(recovery, replay=None):
         require(supervisor("check", *local_pin)["ok"] is True, "native recovery changed local ownership before review")
         supervisor("handback-claim", *common, "--holder", cloud, "--approve", expected=3)
         staged = supervisor(*stage, str(recovery))
@@ -344,24 +345,63 @@ def prepare_quota_handback(supervisor, checkout, cloud, checkpoint, exhaustion):
                 "the exact recovery did not stage handback to the original Claude holder")
         supervisor("action-reserve", *action, expected=3)
         require(supervisor("action-status", action[0]) == approved, "pending handback changed the local launch approval")
-        if reexhaust is not None:
-            reexhaust()
+        generation = 3
+        claim_scope = common
+        extra = {}
+        if replay is not None:
+            second_failure = replay(True)["signal_id"]
             supervisor("handback-claim", *common, "--holder", cloud, "--approve", expected=4,
                        diagnostic="no matching fresh recovery")
             require(supervisor("owner") == staged["owner"], "new exhaustion changed the staged owner")
-            return {"verified_feed_activation_generation": 2, "local_supervisor": "fixture launch receipt",
-                    "staged_local_dispatch_refused": True, "second_native_429_fenced_claim": True}
-        claimed = supervisor("handback-claim", *common, "--holder", cloud, "--approve")
-        require(claimed["owner"]["holder"] == cloud and claimed["owner"]["generation"] == 3,
-                "explicit handback did not grant the original Claude holder generation 3")
-        current = ("--holder", cloud, "--generation", "3", "--expect-sequence", str(saved["sequence"]))
+            aborted = supervisor("handback-abort", *common, "--holder", local, "--approve")
+            require(aborted["owner"]["generation"] == 3, "approved abort did not restore local ownership")
+
+            state = checkout.parent / "quota-state"
+            launches = state / "launches"
+            launches.mkdir(exist_ok=True)
+            argv = ["hos", "agent", str(checkout)]
+            core = "a" * 32
+            launch = dict(receipt, phase="submitted", core=core, root=str(checkout), terminal=terminal, argv=argv)
+            (launches / f'{attempt["id"]}.json').write_text(json.dumps(launch))
+            proof = {"id": attempt["id"], "holder": local, "launch_generation": 2, "generation": 3,
+                     "terminal": terminal, "core": core, "cwd": str(checkout),
+                     "argv_sha256": hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode()).hexdigest()}
+            supervisor("activation-rebind", "--proof", json.dumps(proof))
+
+            # Move only the disposable provider episode and activation through the usual six-hour cutoff.
+            with contextlib.closing(sqlite3.connect(state / "supervisor.db")) as db, db:
+                age = 3 * 24 * 60 * 60
+                db.execute("UPDATE signals SET ts=ts-? WHERE project=? AND source='claude'", (age, attempt["project"]))
+                db.execute("UPDATE activations SET created=created-?, updated=updated-? WHERE id=?",
+                           (age, age, attempt["id"]))
+            require(supervisor("quota-status", "--source", "claude")["status"] == "unknown", "fixture failed to age quota")
+            renewed = replay(False)
+            events = [json.loads(row["detail"]) for row in supervisor("journal") if row["event"] == "signal"]
+            require(len(events) == 4 and events[-1]["id"] == renewed["signal_id"]
+                    and events[-1]["exhausted_id"] == second_failure,
+                    "successful native replay did not recover the second, aged failure")
+            saved_after_abort = supervisor("handover-save", "--holder", local, "--generation", "3",
+                                           "--expect-sequence", str(saved["sequence"]), "--checkout", str(checkout),
+                                           data=json.dumps(checkpoint))
+            claim_scope = ("--attempt", attempt["id"], "--generation", "3", "--checkpoint-sequence",
+                           str(saved_after_abort["sequence"]))
+            restage = ("handback-stage", *claim_scope, "--holder", local, "--pending", "preserve", "--approve", "--recovery-signal")
+            supervisor(*restage, str(recovery), expected=4, diagnostic="no matching fresh recovery")
+            supervisor(*restage, str(renewed["signal_id"]))
+            generation = 4
+            extra = {"second_native_429_fenced_claim": True, "exact_fixture_launch_rebound": True,
+                     "aged_exhaustion_recovered_from_same_native_session": True}
+        claimed = supervisor("handback-claim", *claim_scope, "--holder", cloud, "--approve")
+        require(claimed["owner"]["holder"] == cloud and claimed["owner"]["generation"] == generation,
+                "explicit handback did not grant the original Claude holder its next generation")
+        current = ("--holder", cloud, "--generation", str(generation), "--expect-sequence", claim_scope[-1])
         after = supervisor("handover-context", *current)
         require(after["handover"]["checkpoint"] == checkpoint and after["verification"]["plan"]["status"] == "verified"
                 and supervisor("inbox", *current, "--unacked") == [pending],
                 "approved handback changed the checkpoint or pending report")
         return {"verified_feed_activation_generation": 2, "local_supervisor": "fixture launch receipt",
                 "handback_requires_native_recovery": True, "staged_local_dispatch_refused": True,
-                "approved_handback_generation": 3, "pending_report_preserved": True}
+                "approved_handback_generation": generation, "pending_report_preserved": True, **extra}
 
     return handback
 
@@ -458,21 +498,23 @@ def probe_quota(outside_netns, *, handback=False, repeat_exhaustion=False):
                     and 1 <= server.requests - rejected_requests <= 8,
                     "native recovery did not link the one exhausted episode")
             if handback:
-                def reexhaust():
+                def replay(reject):
                     requests_before = server.requests
-                    server.reject = True
+                    server.reject = reject
                     os.write(fd, USER_TEXT.encode())
                     time.sleep(.25)
                     os.write(fd, b"\r")
-                    await_terminal(fd, "Request rejected (429)", "Resend your message to try again")
-                    rejected = await_quota(fd, "exhausted")
-                    require(rejected["signal_id"] > recovered["signal_id"]
-                            and rejected["owner_pin"] == exhausted["owner_pin"]
-                            and rejected["detail"] == exhausted["detail"]
+                    if reject:
+                        await_terminal(fd, "Request rejected (429)", "Resend your message to try again")
+                    observed = await_quota(fd, "exhausted" if reject else "ok")
+                    require(observed["signal_id"] > recovered["signal_id"]
+                            and observed["detail"] == (exhausted["detail"] if reject else {"session_id": session})
+                            and (not reject or observed["owner_pin"] == exhausted["owner_pin"])
                             and 1 <= server.requests - requests_before <= 8,
-                            "the second native failure did not supersede the staged recovery")
+                            "the resumed native quota notice did not match the same approved session")
+                    return observed
 
-                handback_proof = finish_handback(recovered["signal_id"], reexhaust if repeat_exhaustion else None)
+                handback_proof = finish_handback(recovered["signal_id"], replay if repeat_exhaustion else None)
         finally:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)

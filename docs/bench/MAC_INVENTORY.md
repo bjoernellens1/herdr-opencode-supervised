@@ -463,3 +463,47 @@ listener closure.
 These runs verified model loading and short text generation. Tool
 reliability, agent task acceptance and long-context occupancy remain
 open.
+
+A repeat used the publisher's sampling settings with thinking off
+(temperature 0.6, top-p 0.95 and top-k 20). It stopped after 85
+generated tokens and returned zero tool calls. The request took
+6.28 seconds including load, with no sampled swap growth. The pinned
+oMLX implementation routes named and automatic tool choices through the
+same parser. The earlier named-choice result therefore gives no separate
+forced-decoding evidence.
+[Model sampling settings](https://huggingface.co/empero-ai/Qwen3.8-35B-A3B-Distill#best-practices) · [Pinned oMLX chat handler](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/server.py#L5086)
+
+In the co-residency smoke, Qwen3.5-0.8B returned the expected answer
+through Core ML while Qwen3.8 remained loaded in oMLX. oMLX's short
+warmup passed. Its 1,883-token recall request failed and finished
+7.5 seconds before Core ML generation began. Minimum reported host
+memory free was 17%, with 6.31 MiB peak swap growth. The Core ML child
+exited and the private oMLX listener closed. The result establishes
+short co-residency. Concurrent generation and persistent operation
+remain open.
+
+### Qwen4 Mac GPU candidate
+
+The original Qwen3.8 Mac selection used an already available 10.123 GiB
+MLX checkpoint. With model loading and plain text verified but tool
+calling still failing, the next candidate is the original-architecture
+Qwen4-35B-A3B UD-IQ2_XXS checkpoint. It pairs an 11.06 GiB model shard
+with a 10.73 GiB lookup-table shard. The initial candidate uses
+on-demand lookup from SSD. These are storage sizes. Runtime allocations,
+memory headroom and tool success still need to be measured.
+[Pinned Qwen4 model tree](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ2_XXS)
+
+| File in the pinned model tree | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf` | 11,876,524,128 | `a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b` |
+| `Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf` | 11,520,258,240 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
+
+The official macOS arm64 llama.cpp b13171 archive matched SHA-256
+`2aabc6be47f7287c30c734c6af2118a765b8e1db17bde84af3a34c134561d84b`.
+The private binary ran on the M5 Pro, reported commit `88405c1af`,
+and exposed the expected mmap, lazy loading, additional shard and
+Jinja flags. Start with one 4,096-token slot, Metal, and speculation
+off. Compare a short text control and a native tool call followed by
+its tool result. Record model load, memory pressure, swap growth,
+time to first token and output correctness.
+[llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) · [Native Qwen tool parser](https://github.com/ggml-org/llama.cpp/blob/88405c1afe4557e6e90e078650d94d61a3a568aa/common/chat.cpp#L1611-L1618)

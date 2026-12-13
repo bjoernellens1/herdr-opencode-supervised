@@ -1,6 +1,7 @@
 """Private OpenCode worker adapter for the owned Gufo scheduler-loss fixture."""
 
 from contextlib import ExitStack, closing
+import hashlib
 from http.client import HTTPConnection
 import json
 import re
@@ -17,6 +18,7 @@ OPENCODE = "/opencode"
 TITLE = "private-opencode-recovery-title"
 SESSION = re.compile(r"ses_[0-9A-Za-z]{12,64}")
 HEADERS = ("X-OpenCode-Session", "X-OpenCode-Session-Id", "X-Session-Affinity", "X-Session-Id")
+ATTEMPT_HEADERS = ("X-HOS-OpenCode-Worker", "X-HOS-OpenCode-Attempt")
 NAME = "scheduler-opencode-recovery"
 
 
@@ -61,6 +63,8 @@ class OpenCodeWorker:
         self.fault_ready, self.fault_closed = threading.Event(), threading.Event()
         self.titles = []
         self.ingress = []
+        self.ingress_bodies = {}
+        self.ingress_attempts = {}
         self.core = self.native("server", "status")["core"]["id"]
         self.revision = run("git", "-C", checkout, "rev-parse", "HEAD").stdout.strip()
 
@@ -105,6 +109,8 @@ class OpenCodeWorker:
                 step = sum(row["role"] == "user" for row in body["messages"]) - 1
                 check_turn(body, self.prompts, self.key, step)
                 self.ingress.append((session_id(handler.headers), step))
+                self.ingress_bodies.setdefault(step, hashlib.sha256(raw).hexdigest())
+                self.ingress_attempts.setdefault(step, tuple(handler.headers.get(name) for name in ATTEMPT_HEADERS))
 
     def provider_reply(self, handler, body, session):
         require(session_id(handler.headers) == session, "OpenCode worker session headers disagree")
@@ -169,8 +175,13 @@ class OpenCodeWorker:
         original = self.model_state()["requests"][0]["invocation"]
         original_stack = lane.stack
         run(HOS, "steer", NAME, self.hold)
-        wait_for(lambda: self.model_state()["fault_ready"], "private OpenCode fault was not reached",
-                 timeout=105 if self.physical else 12)
+        def reached_fault():
+            state = self.model_state()
+            return state if state["fault_ready"] else None
+
+        fault_state = wait_for(reached_fault, "private OpenCode fault was not reached",
+                               timeout=105 if self.physical else 12)
+        hip_status = fault_state.get("native_hip_http_status")
         if not self.deliver_fault:
             require(len(self.model_state()["requests"]) == 2 and lane.held and lane.active == 1
                     and len(self.hos.shared_registry()) == 1, "OpenCode interruption lost its exact in-flight scope")
@@ -180,13 +191,23 @@ class OpenCodeWorker:
             failed_session, failed_messages = self.transcript()
             last = failed_messages[-1]
             error = last.get("error") or {}
-            body = json.loads((error.get("response") or {}).get("body", "null"))
+            require(isinstance(error, dict) and error, "private OpenCode failed without an error receipt")
+            status = error.get("status")
+            try:
+                body = json.loads((error.get("response") or {}).get("body", "null"))
+            except (TypeError, ValueError):
+                body = None                 # SSE errors may have no standalone JSON HTTP response.
+            detail = body.get("error") if isinstance(body, dict) else None
+            native_error = detail.get("code") if isinstance(detail, dict) else None
             require(interrupted["reason"] == "exited" and interrupted["exit_code"] != 0
-                    and failed_session == session and last["type"] == "idle" and last["outcome"] == "failed"
-                    and error.get("status") == 503 and isinstance(body, dict)
-                    and body["error"]["code"] in {"device_lost", "opencode_attempt_failed"},
-                    "the native OpenCode transcript did not record device loss or the scoped retry refusal")
-            native_error = body["error"]["code"]
+                    and failed_session == session and last["type"] == "idle" and last["outcome"] == "failed",
+                    "the native OpenCode transcript did not preserve the failed turn")
+            if hip_status == 503:
+                require(status == 503 and native_error == "device_lost",
+                        "registered OpenCode did not record the exact typed Gufo fault without retry")
+            elif hip_status != 200 or native_error == "opencode_attempt_failed":
+                require(status == 503 and native_error in {"device_lost", "opencode_attempt_failed"},
+                        "the native OpenCode transcript did not record device loss or the scoped retry refusal")
         else:
             native_error = None
         retry_refused = native_error == "opencode_attempt_failed"
@@ -201,6 +222,10 @@ class OpenCodeWorker:
                 and faulted["starts"] == 1 and len(faulted["requests"]) == 2 and not self.hos.shared_registry()
                 and self.ingress == expected_ingress
                 and self.transcript()[1][:len(prefix)] == prefix, "OpenCode interruption changed custody or attempted a retry")
+        if hip_status is not None:
+            with lane.mutex:
+                require(self.ingress_attempts[1] in lane.failed_opencode_attempts,
+                        "the registered OpenCode gateway did not fence the failed attempt")
         with ExitStack() as reservation:
             self.hos.acquire(reservation, [self.hos.experiment_lock("gpu")])
             code, refusal = gateway_call("/ready")
@@ -233,4 +258,8 @@ class OpenCodeWorker:
                 "same_gateway_lease": True, "replayed_failed_turn": False,
                 "fault_delivered_to_opencode": self.deliver_fault,
                 "opencode_terminal_error_code": native_error,
+                **({"native_hip_http_status": hip_status, "opencode_terminal_http_status": status,
+                    "failed_attempt_marked_before_replacement": True,
+                    "opencode_ingress_body_sha256": [self.ingress_bodies[step] for step in (0, 1, 2)]}
+                   if hip_status is not None else {}),
                 "cancelled_before_fault_delivery": not self.deliver_fault}

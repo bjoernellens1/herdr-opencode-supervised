@@ -182,7 +182,9 @@ class InstallRoundTrip(unittest.TestCase):
         fallback = self.tmp / "fallback"
         fallback.mkdir()
         shared = self.tmp / "shared"
-        shared.mkdir(mode=0o755)
+        shared.mkdir()
+        # The CI harness uses umask 077. Keep this fixture deliberately shared.
+        shared.chmod(0o755)
         alias = self.tmp / "runtime-alias"
         alias.symlink_to(runtime)
         (repo / "tests/test_scratch.py").write_text(

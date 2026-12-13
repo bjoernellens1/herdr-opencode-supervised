@@ -245,6 +245,15 @@ def validate(spec):
     return identity
 
 
+def check_image_files(spec):
+    remaining = MAX_IMAGE_BYTES
+    for relative in spec.image_files:
+        info = canonical(spec.worktree / relative).stat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Pi image inputs must be regular files without aliases")
+        remaining -= info.st_size
+        require(remaining >= 0, "Pi image inputs exceed the combined byte limit")
+
+
 def check_mounts(root):
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         mount = Path(re.sub(r"\\([0-7]{3})", lambda value: chr(int(value[1], 8)), line.split()[4]))
@@ -753,6 +762,8 @@ def configure(control, spec):
     settings = {"shellPath": "/control/shell", "quietStartup": True}
     if spec.shared:
         settings["retry"] = {"enabled": False, "provider": {"maxRetries": 0}}
+    if spec.image_files:
+        settings["images"] = {"autoResize": False}
     write_json(config / "settings.json", settings)
     model = {"id": MODEL, "name": MODEL, "reasoning": spec.effort != "off", "input": ["text"],
              "contextWindow": spec.context, "maxTokens": spec.output_limit}
@@ -762,11 +773,13 @@ def configure(control, spec):
                "apiKey": "local-placeholder", "api": "openai-completions", "models": [model]}}})
 
 
-def snapshot_workspace(spec, view, policy, mounts):
+def snapshot_workspace(spec, view, policy, mounts, *, initial_images=False):
     """Copy allowed checkout bytes without exposing denied inodes to any child."""
     root = spec.worktree
     view.mkdir(mode=0o700)
     omitted, links, writable = set(), [], {}
+    bounded_images = set(spec.image_files) if initial_images else set()
+    remaining = MAX_IMAGE_BYTES
     for directory, folders, files, dirfd in os.fwalk(root, follow_symlinks=False):
         relative = Path(directory).relative_to(root)
         for name in folders + files:
@@ -790,7 +803,13 @@ def snapshot_workspace(spec, view, policy, mounts):
                     require(stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1
                             and (opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino),
                             "Pi workspace file changed during policy projection")
-                    shutil.copyfileobj(source, target)
+                    if path in bounded_images:
+                        data = source.read(remaining + 1)
+                        require(len(data) <= remaining, "Pi image inputs exceed the combined byte limit")
+                        target.write(data)
+                        remaining -= len(data)
+                    else:
+                        shutil.copyfileobj(source, target)
                     target.flush()
                     os.fchmod(target.fileno(), (info.st_mode & 0o500) | 0o400)
                     if path in spec.writable_files:
@@ -1133,7 +1152,7 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
         configure(control, spec)
         policy = role_policy(spec.role)
         view = control / "work"
-        omitted, writable = snapshot_workspace(spec, view, policy, mounts)
+        omitted, writable = snapshot_workspace(spec, view, policy, mounts, initial_images=owner is None)
         for alias in git_view(spec.worktree, control / "git", policy, omitted):
             entry = view / alias
             if entry.is_file() or entry.is_symlink():

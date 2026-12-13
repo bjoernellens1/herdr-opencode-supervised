@@ -12,12 +12,14 @@ import json
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess as sp
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import zlib
 from unittest.mock import Mock, patch
 
 
@@ -29,6 +31,17 @@ UUID = "01a269c6-84cd-72b8-9ab1-b3063dae8a02"
 PI_TEST_PACKAGE = os.environ.get("HOS_TEST_PI_PACKAGE")
 DUMMY_SECRET = "DUMMY_DENIED_WORKSPACE_BYTES"
 IMAGE_FIXTURES = Path(__file__).parents[1] / "docs/bench/vision-fixtures"
+
+
+def wide_png():
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    width, height = 2049, 32
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    pixels = (b"\x00" + b"\xe7\xf1\xf9" * width) * height
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
 
 
 class PiWorkerTests(unittest.TestCase):
@@ -210,6 +223,14 @@ class PiWorkerTests(unittest.TestCase):
         (view / "screenshot.png").symlink_to(IMAGE_FIXTURES.resolve() / "dashboard.png")
         with self.assertRaisesRegex(ValueError, "canonical absolute"):
             pi.stage_image_files(control, spec.image_files)
+        with (self.worktree / "screenshot.png").open("wb") as stream:
+            stream.truncate(pi.MAX_IMAGE_BYTES + 1)
+        with self.assertRaisesRegex(ValueError, "combined byte limit"):
+            pi.check_image_files(spec)
+        projection = self.root / "bounded-projection"
+        with self.assertRaisesRegex(ValueError, "combined byte limit"):
+            pi.snapshot_workspace(spec, projection, pi.role_policy(spec.role), self.stack, initial_images=True)
+        self.assertEqual((projection / "screenshot.png").stat().st_size, 0)
 
     def test_installed_policy_fallback_is_required(self):
         layout = self.root / "installed"
@@ -241,8 +262,7 @@ class PiWorkerTests(unittest.TestCase):
     def test_native_vision_resume_replays_only_the_approved_initial_attachments(self):
         images = (Path("dashboard.png"), Path("latency.png"))
         expected = []
-        for image in images:
-            data = (IMAGE_FIXTURES / image).read_bytes()
+        for image, data in zip(images, (wide_png(), (IMAGE_FIXTURES / "latency.png").read_bytes())):
             (self.worktree / image).write_bytes(data)
             expected.append(pi.PNG_DATA_URL + base64.b64encode(data).decode())
         spec = replace(self.spec, package_prefix=Path(PI_TEST_PACKAGE), image_files=images, writable_files=())

@@ -445,19 +445,21 @@ Apple's default Metal limits, one inference slot, the 65,536-token
 configuration, and speculation off. The pinned Qwen3.8 35B 2-bit model
 passed all nine file digest checks before loading.
 
-| Smoke at the custom ceiling | Automatic tool | Named tool | Plain text |
-| --- | ---: | ---: | ---: |
-| Prompt tokens | 367 | 367 | 45 |
-| Returned tokens | 128 | 128 | 2 |
-| Request wall time including load | 8.17 s | 6.06 s | 5.08 s |
-| Native MLX allocation peak | 10.80 GiB | 10.80 GiB | 10.27 GiB |
-| Minimum reported host memory free | 27% | 31% | 29% |
-| Peak sampled swap growth | 21.25 MiB | 0 MiB | 0.50 MiB |
+| Smoke at the custom ceiling | Automatic tool | Named tool | Plain text | Tool with thinking |
+| --- | ---: | ---: | ---: | ---: |
+| Returned tokens | 128 | 128 | 2 | 384 |
+| Request wall time including load | 8.17 s | 6.06 s | 5.08 s | 8.36 s |
+| Native MLX allocation peak | 10.80 GiB | 10.80 GiB | 10.27 GiB | 10.80 GiB |
+| Minimum reported host memory free | 27% | 31% | 29% | 30% |
+| Peak sampled swap growth | 21.25 MiB | 0 MiB | 0.50 MiB | 0 MiB |
 
-Both tool requests returned the same repetitive text up to their
-token cap and produced zero tool calls. The plain text request
-returned `LIME` and stopped normally. All three receipts sampled GPU
-submission from the owned server and verified listener closure.
+With thinking off, the automatic and named tool requests returned
+the same repetitive text up to their token caps and produced zero
+tool calls. The thinking run repeated fragments in its reasoning
+stream, spent 381 reasoning tokens and produced zero tool calls. The
+plain text request returned `LIME` and stopped normally. All four
+receipts sampled GPU submission from the owned server and verified
+listener closure.
 These runs verified model loading and short text generation. Tool
 reliability, agent task acceptance and long-context occupancy remain
 open.

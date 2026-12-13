@@ -186,9 +186,10 @@ class OpenCodeWorker:
                     and error.get("status") == 503 and isinstance(body, dict)
                     and body["error"]["code"] in {"device_lost", "opencode_attempt_failed"},
                     "the native OpenCode transcript did not record device loss or the scoped retry refusal")
-            retry_refused = body["error"]["code"] == "opencode_attempt_failed"
+            native_error = body["error"]["code"]
         else:
-            retry_refused = False
+            native_error = None
+        retry_refused = native_error == "opencode_attempt_failed"
         expected_ingress = [(session, 0), (session, 1)]
         if retry_refused:
             expected_ingress.append((session, 1))
@@ -231,4 +232,5 @@ class OpenCodeWorker:
                 "failed_turn_preserved_session": True, "reservation_refused_replacement": True,
                 "same_gateway_lease": True, "replayed_failed_turn": False,
                 "fault_delivered_to_opencode": self.deliver_fault,
+                "opencode_terminal_error_code": native_error,
                 "cancelled_before_fault_delivery": not self.deliver_fault}

@@ -56,7 +56,7 @@ class NativeStopTests(unittest.TestCase):
         self.backend.owners = [{"unit": ["owned-invocation"]}]
         self.backend.requests = [{}, {}]
         self.backend.guard = Mock()
-        with self.assertRaisesRegex(RuntimeError, "drained native scheduler failure"):
+        with self.assertRaisesRegex(RuntimeError, "drained native backend failure"):
             self.backend.transition("/fixture/start")
         self.unit.ctl.assert_not_called()
 
@@ -66,3 +66,33 @@ class NativeStopTests(unittest.TestCase):
         self.backend.identity.side_effect = RuntimeError("model profile changed")
         with self.assertRaisesRegex(RuntimeError, "model profile changed"):
             self.backend.control("/v1/models")
+
+
+class NativeHipResponseTests(unittest.TestCase):
+    def test_only_a_complete_typed_native_503_qualifies(self):
+        classify = RUNNER["require_typed_hip_loss"]
+        typed = b'{"error":{"code":"device_lost"}}'
+        classify(503, "application/json; charset=utf-8", typed, False)
+        refused = (
+            (200, "text/event-stream", typed, False),
+            (503, "text/html", typed, False),
+            (503, "application/json", typed, True),
+            (503, "application/json", b'{"error":{"code":"overloaded"}}', False),
+            (503, "application/json", b'{"error":"device_lost"}', False),
+        )
+        for response in refused:
+            with self.subTest(response=response), self.assertRaisesRegex(RuntimeError, "device_lost"):
+                classify(*response)
+
+    def test_typed_failure_still_checks_exact_journal_and_native_exit(self):
+        checks = {"STALL": {}, "journal": Mock(return_value=[{"MESSAGE": "fault"}])}
+        witness = Mock(return_value={"exit_status": 75, "native_confirmed_loss": True})
+        backend = NativeBackend(checks, Mock(), Mock(), Path("/private/markers"), 16,
+                                opencode=True, deliver_fault=True, hip_loss={"NATIVE": {"loss_receipt": witness}})
+        backend.owners = [{"unit": ["held-invocation"]}]
+        backend.requests = [{"request_id": "r1"}, {"request_id": "r2"}]
+        backend.verify_posts = Mock()
+        self.assertEqual(backend.verify_old(None, "r2"), witness.return_value)
+        witness.assert_called_once_with("held-invocation", "r2", Path("/private/markers"))
+        checks["journal"].assert_called_once_with("held-invocation")
+        backend.verify_posts.assert_called_once_with([{"MESSAGE": "fault"}], backend.requests)

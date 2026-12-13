@@ -134,9 +134,9 @@ def wait_for(predicate, detail, timeout=12):
     raise RuntimeError(detail)
 
 
-def physical_rpc(path):
+def physical_rpc(path, *, method="GET"):
     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", 18080, timeout=8)) as connection:
-        connection.request("GET", path)
+        connection.request(method, path)
         with connection.getresponse() as response:
             require(response.status == 200, "physical Gufo attestation failed")
             return json.load(response)
@@ -419,11 +419,16 @@ class PhysicalGufoBridge(BaseHTTPRequestHandler):
         require(self.server.seed_finished, "recovery seed did not finish its physical SSE stream")
 
 
-def hardware_shared(command, *, scoped_turn=None):
+def hardware_shared(command, *, scoped_turn=None, physical_handoff=False):
     from private_hos_managed_chat_panel import gpu_drained, gpu_progress, reserved_gufo
 
     recovery = "--parent-recovery" in command
     require(not (recovery and scoped_turn), "choose a single scoped physical turn or the parent-loss replay")
+    bridge_handler = PhysicalGufoBridge
+    if physical_handoff:
+        from private_hos_pi_inflight_handback import PhysicalHandoffBridge, verify_physical_handoff
+
+        bridge_handler = PhysicalHandoffBridge
     with reserved_gufo() as (hos, epoch, floor), tempfile.TemporaryDirectory(prefix="hos-physical-pi-shared-") as temporary:
         expected = hos["pi_shared_gpu_profile"]()
         require(expected["unit"][0] == epoch and gpu_drained(hos), "physical Gufo owner did not start idle")
@@ -438,7 +443,7 @@ def hardware_shared(command, *, scoped_turn=None):
             daemon_threads = True
 
         path = Path(temporary) / "gufo.sock"
-        with Bridge(str(path), PhysicalGufoBridge) as bridge, contextlib.ExitStack() as cleanup:
+        with Bridge(str(path), bridge_handler) as bridge, contextlib.ExitStack() as cleanup:
             bridge.attest, bridge.ready = attest, lambda: hos["gufo_probe"]("/ready")[0] == 200
             bridge.port, bridge.errors, bridge.sessions, bridge.guard = hos["PORTS"]["gpu"], [], [], threading.Lock()
             bridge.parent_recovery = recovery
@@ -446,6 +451,10 @@ def hardware_shared(command, *, scoped_turn=None):
                 bridge.approved_prompt, bridge.approved_effort, bridge.approved_output = scoped_turn
                 bridge.completed = []
             bridge.seed_outputs, bridge.seed_finished, bridge.gpu_processing = [], False, lambda: gpu_progress(hos)
+            if physical_handoff:
+                bridge_handler.configure(bridge)
+                # The child may fail while its private relay is holding the terminal event.
+                cleanup.callback(bridge.handoff_release.set)
             server = threading.Thread(target=bridge.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
             server.start()
             cleanup.callback(server.join, 2)
@@ -453,7 +462,7 @@ def hardware_shared(command, *, scoped_turn=None):
             index = command.index("--")
             argv = [*command[:index], "--ro-bind", str(path), PHYSICAL_SOCKET, *command[index:]]
             with subprocess.Popen(argv, stdout=subprocess.PIPE, text=True) as child:
-                readings, deadline = [], time.monotonic() + (80 if recovery or scoped_turn is not None else 55)
+                readings, deadline = [], time.monotonic() + (90 if physical_handoff else 80 if recovery or scoped_turn is not None else 55)
                 try:
                     while child.poll() is None:
                         require(time.monotonic() < deadline, "private shared Pi physical assignment timed out")
@@ -474,7 +483,10 @@ def hardware_shared(command, *, scoped_turn=None):
             require(child.returncode == 0, f"private shared Pi assignment failed: {bridge.errors!r}")
             result = json.loads(stdout)
             count = 2 if recovery else 1
-            if scoped_turn is not None:
+            if physical_handoff:
+                result.update(verify_physical_handoff(bridge, epoch, result))
+                count, session = 3, result["native_session"]
+            elif scoped_turn is not None:
                 require(result.get("native_pi_report_read_and_acknowledged") is True
                         and result.get("same_native_session") is True and result.get("pi_requests") == 1
                         and bridge.completed == [result["pi_session"]],
@@ -492,11 +504,11 @@ def hardware_shared(command, *, scoped_turn=None):
                         "no physical first-turn output straddled the exact parent-loss boundary")
                 result.update(physical_output_continued_after_parent_loss=True,
                               physical_output_after_parent_loss_s=(bridge.seed_outputs[-1] - boundary) / 1e9)
-            else:
+            elif not physical_handoff:
                 result["one_exact_physical_request"] = True
             wait_for(lambda: gpu_drained(hos), "physical Gufo slot or queue did not drain")
             attest(profile=True)
-        result.update(physical_gufo=True, exact_physical_requests=count, same_physical_invocation=True,
+        result.update(physical_gufo=True, exact_physical_requests=1 if physical_handoff else count, same_physical_invocation=True,
                       physical_slot_and_queue_drained=True, min_available_gib=min(readings), memory_floor_gib=floor)
     result["managed_gpu_released"] = True
     return result
@@ -757,7 +769,7 @@ def check_stale_owner(hos, host, checkout):
 
 
 def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight_worker_death=False,
-                 same_owner_worker_death=False, report_commit_reply_loss=False):
+                 same_owner_worker_death=False, report_commit_reply_loss=False, physical_handoff=False):
     project, cloud, local = "native-pi-fixture", "codex:pi-fixture", "local-supervisor"
     host.effort = "medium"
     host.capture_authority = lambda: hos.shared_registry()[0]["pi"]["authority"]
@@ -814,11 +826,14 @@ def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight
             raise RuntimeError(f"Unexpected managed Pi exit: {row['exit_code']} {screen.stdout[-1500:]}")
         return row
 
+    def requests():
+        return physical_rpc("/fixture/pi-handback")["requests"] if physical_handoff else host.requests
+
     controller("init", "--holder", cloud)
     legacy = arguments("legacy-open-code-approval", "old-worker", SEED)
     authorize(legacy, cloud_env, legacy=True)
     require("another owner generation, target or payload" in spawn(legacy, cloud_env, expect_error=True)
-            and not host.requests, "A legacy approval authorized Pi without a candidate review")
+            and not requests(), "A legacy approval authorized Pi without a candidate review")
     seed = arguments("pi-seed", SCOPED_SEED_NAME, SEED)
     approved = authorize(seed, cloud_env)
     wrapper = Path.home() / "hc-drop-dispatch-reply"
@@ -842,7 +857,7 @@ def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight
     wait_for(lambda: host.held(host.lease_names[-1]), "The live Pi worker did not acquire its private worktree lock")
     require(spawn(seed, fault_env) == held
             and controller("transfer", "--to", "codex:successor", check=False).returncode == 4
-            and not host.requests and not hos.shared_registry() and not controller("inbox")
+            and not requests() and not hos.shared_registry() and not controller("inbox")
             and controller("pi-custody", seed["action_id"], check=False).returncode == 2,
             "An uncommitted Pi dispatch ran inference, published evidence, or allowed transfer")
     pin = ("--holder", cloud, "--generation", "1")
@@ -901,7 +916,7 @@ def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight
                      arguments=arguments, finished=finished, cloud_env=cloud_env, local_env=local_env,
                      attempt=attempt, parent=parent, seed=seed, follow=follow, report=first_report,
                      custody=receipt, transcript=transcript, original=original, worker_death=inflight_worker_death,
-                     report_commit_reply_loss=report_commit_reply_loss)
+                     report_commit_reply_loss=report_commit_reply_loss, physical_handoff=physical_handoff)
     authorize(follow, local_env)
     require("FENCED" in spawn(follow, cloud_env, expect_error=True), "Old cloud generation retained Pi dispatch authority")
     require(controller("report", "--worker", seed["name"], "--text", "unexpected", "--id", "stale-report",
@@ -1103,7 +1118,7 @@ def check_pi_handover(repo, record, transcript, scratch):
 
 def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False, cancel_recovery=False,
           handover_capture=False, native_scoped=False, inflight_handback=False, inflight_worker_death=False,
-          same_owner_worker_death=False, report_commit_reply_loss=False, installed_pin=None):
+          same_owner_worker_death=False, report_commit_reply_loss=False, installed_pin=None, physical_handoff=False):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
@@ -1185,7 +1200,8 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                     result = scoped_trial(hos, host, repo, checkout, inflight_handback=inflight_handback,
                                           inflight_worker_death=inflight_worker_death,
                                           same_owner_worker_death=same_owner_worker_death,
-                                          report_commit_reply_loss=report_commit_reply_loss)
+                                          report_commit_reply_loss=report_commit_reply_loss,
+                                          physical_handoff=physical_handoff)
                     if installed_pin is not None:
                         require(lane.pi_owner() == original_owner and lane.status()["active"] == 0
                                 and not hos.shared_registry()
@@ -1382,6 +1398,8 @@ def main():
     parser.add_argument("--cancel-recovery", action="store_true", help="cancel a live standalone default Pi turn and resume its session")
     parser.add_argument("--handover-capture", action="store_true", help="verify the completed Pi session as handover evidence")
     parser.add_argument("--inflight-handback", action="store_true", help="diagnose scoped Pi custody across active handback")
+    parser.add_argument("--live-handback", action="store_true",
+                        help="run only the retired handback continuation on exclusively leased physical Gufo")
     parser.add_argument("--inflight-worker-death", action="store_true", help="kill the retired private worker after its native append")
     parser.add_argument("--same-owner-worker-death", action="store_true", help="recover an interrupted native Pi turn without handback")
     parser.add_argument("--report-commit-reply-loss", action="store_true",
@@ -1417,15 +1435,18 @@ def main():
         parser.error("--installed-lib requires an absolute host path")
     if args.installed_pin is not None and (args.outside_netns is None or not isinstance(args.installed_pin, dict)):
         parser.error("invalid private installed runtime pin")
+    if args.live_handback and (not args.inflight_handback or not (args.installed_lib or args.installed_pin)):
+        parser.error("--live-handback requires --scoped --inflight-handback and --installed-lib")
     if args.outside_netns:
         print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared or args.native_scoped,
-                               args.operator_default, args.scoped, physical=args.live_shared,
+                               args.operator_default, args.scoped, physical=args.live_shared or args.live_handback,
                                parent_recovery=args.parent_recovery, cancel_recovery=args.cancel_recovery,
                                handover_capture=args.handover_capture, native_scoped=args.native_scoped,
                                inflight_handback=args.inflight_handback,
                                inflight_worker_death=args.inflight_worker_death,
                                same_owner_worker_death=args.same_owner_worker_death,
-                               report_commit_reply_loss=args.report_commit_reply_loss, installed_pin=args.installed_pin), indent=2))
+                               report_commit_reply_loss=args.report_commit_reply_loss, installed_pin=args.installed_pin,
+                               physical_handoff=args.live_handback), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -1491,16 +1512,16 @@ def main():
         command.append("--parent-recovery")
     if args.cancel_recovery:
         command.append("--cancel-recovery")
-    if args.live_shared:
+    if args.live_shared or args.live_handback:
         require(shutil.which("socat"), "socat is required for the private physical Gufo relay")
-        command.append("--live-shared")
+        command.append("--live-handback" if args.live_handback else "--live-shared")
 
         def interrupted(_signum, _frame):
             raise KeyboardInterrupt
 
         previous = signal.signal(signal.SIGTERM, interrupted)
         try:
-            print(json.dumps(hardware_shared(command), indent=2))
+            print(json.dumps(hardware_shared(command, physical_handoff=args.live_handback), indent=2))
         finally:
             signal.signal(signal.SIGTERM, previous)
         return 0

@@ -256,7 +256,7 @@ verified the PID on both cores before recording the applied receipt.
 The original worker produced one report. Repeating reconciliation kept
 one applied spawn, and the same-address source terminal stayed isolated.
 
-### Operator reconciliation of an approved spawn
+### Operator dispatch and reconciliation of an approved spawn
 
 Save the exact launch pin before approving delivery. Use the same source
 project, action ID, holder and generation throughout the operation. The
@@ -302,6 +302,36 @@ print(f"worktree:{pin['core']}:{checkout}")
 print(hashlib.sha256(canonical).hexdigest())
 PY
 ```
+
+After recording the exact spawn approval, submit it from the original source
+with its supervisor ledger and configured Herdr socket.
+
+```bash
+hos dispatch-remote-spawn "$project" "$action" \
+  --holder "$holder" --generation "$generation" --pin-file "$pin_file"
+```
+
+The command checks the live source parent and the pinned destination route
+before and after reserving the approved action. It submits one native run to
+the destination core ID and records the receipt after verifying that the
+native reply and inventory identify the same terminal. Repeating an applied
+request returns the recorded receipt. If the route changes before delivery
+after reservation, the command settles the action as absent. After a
+missing or ambiguous native reply, retain the original approval and use
+reconciliation to determine its outcome. The destination launcher provides
+checkout revision checks and model resource admission.
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --linux-ssh --dispatch-remote-spawn --linux-worker-overview --partial-edits \
+  --hc /absolute/path/to/hc --ssh-host approved-linux-alias
+```
+
+The private two-host replay refused a changed pin before reservation,
+launched one scoped worker, and returned the same receipt on repeat and
+through reconciliation. The worker's exact checkout edit and native parent
+survived a transport cut. Generation 2 acknowledged the preserved report
+once. The existing dashboard and Agenttrail attribution matched the worker.
 
 For a `reserved` or `uncertain` spawn whose delivery reply was lost, run
 the following command from the source with its supervisor ledger and

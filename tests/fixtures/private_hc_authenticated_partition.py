@@ -427,7 +427,7 @@ def proof(args):
             spawn_data = spec
             if overview_token:
                 worker = [peer_launcher, "launch", "--token", overview_token, "--", *worker_command]
-            if overview_token or args.remote_stop_reconcile:
+            if overview_token or args.remote_stop_reconcile or args.dispatch_remote_spawn:
                 spawn_data = {"source_core": local_core, "peer": "peer", "core": remote_core,
                               "route": [via_command, True, peer_env["HC_SESSION"]], "parent": parent,
                               "cwd": checkout, "name": "private-pinned-worker", "argv": worker}
@@ -438,15 +438,30 @@ def proof(args):
             controller("init", "--holder", OWNER)
             authority = controller("owner")
             controller("action-approve", *approval)
-            fail_unless(controller("action-reserve", *approval)["granted"], "private spawn had no exact grant")
-            args_labels = [value for key, label in labels.items() for value in ("--label", f"{key}={label}")]
             grant = scratch / "approved-delegation.json"
-            grant.write_bytes(canonical(["run", "--bg", "--on", "peer", "--name", "private-pinned-worker", "--no-notify",
-                                         "--cwd", checkout, *args_labels, "--", *worker]))
             wait_for(lambda: "READY source" in screen(parent), "private source parent was not ready")
-            source("send", parent, "HOS-START-PINNED-WORKER")
-            qualified, address = wait_for(lambda: re.search(r"(?m)^DELEGATED ADDRESS (peer/(t[0-9a-z]+))\s*$", screen(parent)),
-                                          "one approved native launch did not occur").groups()
+            if args.dispatch_remote_spawn:
+                dispatch = [SCRIPTS / "hos", "dispatch-remote-spawn", PROJECT, ACTION, *PIN, "--pin-file"]
+                changed = scratch / "changed-spawn.json"
+                changed.write_bytes(canonical({**spawn_data, "name": "unapproved-worker-name"}))
+                command([*dispatch, changed], ledger, expect=1)
+                fail_unless(controller("action-status", ACTION)["state"] == "approved",
+                            "an altered pin reserved the approved remote launch")
+                applied = json.loads(command([*dispatch, spawn_pin], ledger, timeout=30).stdout)
+                address_match = re.fullmatch(rf"{remote_core}:(t[0-9a-z]+)", applied.get("reference") or "")
+                fail_unless(address_match and applied["state"] == "applied"
+                            and json.loads(command([*dispatch, spawn_pin], ledger).stdout) == applied,
+                            "remote dispatcher did not preserve the exact applied receipt")
+                address = address_match[1]
+                qualified = f"peer/{address}"
+            else:
+                fail_unless(controller("action-reserve", *approval)["granted"], "private spawn had no exact grant")
+                args_labels = [value for key, label in labels.items() for value in ("--label", f"{key}={label}")]
+                grant.write_bytes(canonical(["run", "--bg", "--on", "peer", "--name", "private-pinned-worker", "--no-notify",
+                                             "--cwd", checkout, *args_labels, "--", *worker]))
+                source("send", parent, "HOS-START-PINNED-WORKER")
+                qualified, address = wait_for(lambda: re.search(r"(?m)^DELEGATED ADDRESS (peer/(t[0-9a-z]+))\s*$", screen(parent)),
+                                              "one approved native launch did not occur").groups()
             original = peer("get", address)
             remote_pids.append(original["pid"])
             exact = f"{remote_core}/{address}"
@@ -455,7 +470,11 @@ def proof(args):
                         and original["cwd"] == checkout and source("get", exact)["parent"] == parent,
                         "private worker did not match its approved launch and reverse parent")
             wait_for(lambda: "PINNED-READY " + head in screen(qualified), "private worker rejected checkout or reverse grant")
-            if overview_token or args.remote_stop_reconcile:
+            if args.dispatch_remote_spawn:
+                reconciled = json.loads(command([SCRIPTS / "hos", "reconcile-remote-spawn", PROJECT, ACTION,
+                                                 *PIN, "--pin-file", spawn_pin], ledger).stdout)
+                fail_unless(reconciled == applied, "dispatcher and reconciler receipts differ")
+            elif overview_token or args.remote_stop_reconcile:
                 applied = json.loads(command([SCRIPTS / "hos", "reconcile-remote-spawn", PROJECT, ACTION,
                                               *PIN, "--pin-file", spawn_pin], ledger).stdout)
             else:
@@ -797,6 +816,8 @@ def proof(args):
                 "same_worker_survived_holder_transfer": True, "stale_stop_and_report_rebinding_refused": True,
                 "original_report_provenance_preserved_by_successor_ack": True}
                if args.partial_edits else {"same_worker_and_authority": True}),
+            **({"approved_cli_remote_dispatch": True, "altered_pin_refused_before_reservation": True,
+                "applied_dispatch_and_reconcile_receipts_equal": True} if args.dispatch_remote_spawn else {}),
             **stop_evidence, **scope_evidence}
 
 
@@ -810,6 +831,8 @@ def main():
                         help="reconcile one delivered Stop after replacing the private source core")
     parser.add_argument("--remote-stop-reconcile", action="store_true",
                         help="settle an approved Stop after reconnect to the same private source core")
+    parser.add_argument("--dispatch-remote-spawn", action="store_true",
+                        help="submit the approved private worker through the HOS CLI")
     parser.add_argument("--linux-worker-overview", action="store_true",
                         help="exercise the installed-layout HOS scoped launcher and overview on two Linux hosts")
     parser.add_argument("--agenttrail-cli", type=Path,
@@ -849,6 +872,7 @@ def main():
                           "--local", "--hc", args.hc, "--outside-netns", os.readlink("/proc/self/ns/net"),
                           *(["--source-restart-after-stop"] if args.source_restart_after_stop else []),
                           *(["--remote-stop-reconcile"] if args.remote_stop_reconcile else []),
+                          *(["--dispatch-remote-spawn"] if args.dispatch_remote_spawn else []),
                           *(["--partial-edits"] if args.partial_edits else [])], expect=None, timeout=100)
         sys.stdout.buffer.write(result.stdout)
         sys.stderr.buffer.write(result.stderr)

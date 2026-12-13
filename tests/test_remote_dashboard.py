@@ -49,7 +49,9 @@ class RemoteDashboard(unittest.TestCase):
                        "address": "peer/t2", "scope_fingerprint": FINGERPRINT, "memory_current_bytes": 12 << 20,
                        "inventory": self.inventory}
         self.expected_pin = namespace["read_remote_spawn_pin"](self.pin_path)
-        scoped.enter_context(patch.dict(namespace, ASSIGNMENTS=self.root, ctl=lambda *_, **__: SimpleNamespace(stdout="inactive"),
+        assignments = self.root / "assignments"
+        assignments.mkdir()
+        scoped.enter_context(patch.dict(namespace, ASSIGNMENTS=assignments, ctl=lambda *_, **__: SimpleNamespace(stdout="inactive"),
                                        port_open=lambda _: False, lease_status=lambda _: "free",
                                        shared_names=lambda _: [], mem_available_gib=lambda: 32))
         scoped.enter_context(patch.dict(namespace, herdr_status_snapshot=lambda: self.inventory))

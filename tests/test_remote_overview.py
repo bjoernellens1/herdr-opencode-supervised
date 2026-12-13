@@ -371,8 +371,8 @@ class RemoteResourceSnapshot(unittest.TestCase):
                     command = row["params"]["argv"]
                     nonce = command[command.index("--nonce") + 1]
                     self.assertRegex(nonce, r"^[a-f0-9]{32}$")
-                    expected = [launcher, "sample", "--token", token, "--terminal", "t2", "--core", CORE,
-                                "--pid", "42", "--nonce", nonce]
+                    expected = ["/usr/bin/python3", "-I", "-S", "-c", hos.REMOTE_WORKER_SCOPE_REPORTER, launcher,
+                                "sample", "--token", token, "--terminal", "t2", "--core", CORE, "--pid", "42", "--nonce", nonce]
                     self.assertEqual(command, expected + (["--scope-fingerprint", fingerprint] if fingerprint else []))
                     self.assertEqual(row["params"]["on"], CORE)
                     values = {"version": 1, "nonce": nonce, "token": token, "terminal": "t2", "observed_unix_ms": 777,
@@ -387,7 +387,7 @@ class RemoteResourceSnapshot(unittest.TestCase):
                 return {"result": snapshot}
 
             changed = (*approved[:2], "f" * 64)
-            before = None if mode == "wrong-digest" else approved
+            before = changed if mode == "wrong-digest" else approved
             after = changed if mode == "stale-action" else approved
             if mode in {"wrong-digest", "unscoped"}:
                 with self.subTest(mode), patch.object(hos, "applied_remote_worker_action", return_value=before), \
@@ -405,6 +405,30 @@ class RemoteResourceSnapshot(unittest.TestCase):
             if oracle:
                 self.assertEqual(actual["inventory"], snapshot)
                 self.assertEqual(len(requests), 4)
+
+    def test_worker_reporter_executes_only_the_private_canonical_installation(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            library = home / ".local/lib/herdr-opencode-supervised"
+            library.mkdir(parents=True, mode=0o700)
+            launcher = library / "hos-remote-scope"
+            launcher.write_text('#!/bin/sh\nprintf "%s" "$1"\n')
+            launcher.chmod(0o700)
+            other = home / "checkout/.local/lib/herdr-opencode-supervised/hos-remote-scope"
+            other.parent.mkdir(parents=True)
+            other.symlink_to(launcher)
+
+            def invoke(path):
+                return subprocess.run([sys.executable, "-I", "-S", "-c", hos.REMOTE_WORKER_SCOPE_REPORTER,
+                                       path, "sample"], env={"HOME": root}, text=True, capture_output=True, timeout=3)
+
+            passing = invoke(launcher)
+            self.assertEqual((passing.returncode, passing.stdout), (0, "sample"))
+            refused = invoke(other)
+            self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+            library.chmod(0o722)
+            writable = invoke(launcher)
+            self.assertEqual((writable.returncode, writable.stdout), (1, ""))
 
     def test_worker_scope_memory_only_renders_on_the_verified_live_worker_row(self):
         snapshot = {"machines": [registered_peer()], "terminals": [terminal("peer/t2"), terminal("peer/t3")]}

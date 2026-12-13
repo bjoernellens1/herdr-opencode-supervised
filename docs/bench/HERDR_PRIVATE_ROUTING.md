@@ -734,9 +734,45 @@ parent. The destination refused a changed memory binding and returned
 
 The source retained one report and one acknowledgment. The destination
 checkout stayed clean, the worker scope unloaded, and the private cores and
-scratch were removed. This measures a scoped worker through an explicit
-destination-local probe. Production worker display and continuous sampling
-remain open.
+scratch were removed.
+
+### Display memory for an approved remote worker
+
+On a Linux destination with the HOS runtime installed, use the canonical
+absolute path to `~/.local/lib/herdr-opencode-supervised/hos-remote-scope`
+as the approved worker launcher. Its arguments are
+`launch --token TOKEN -- /absolute/path/to/worker ARGS...`. Use a fresh
+32-digit lowercase hexadecimal token per launch. Record the full argv,
+checkout, route and native parent in the approved spawn pin. Reconcile
+the spawn as usual so the source ledger retains an applied receipt.
+
+From the source host, capture the `scope_fingerprint` returned by the first
+command and retain it with the original spawn pin. Use it for later samples.
+
+```bash
+hos status --remote-worker-fingerprint PROJECT ACTION_ID --remote-spawn-pin FILE
+hos status --remote-worker-memory PROJECT ACTION_ID --remote-spawn-pin FILE --scope-fingerprint HEX
+hos-dash --remote-worker-memory PROJECT ACTION_ID --remote-spawn-pin FILE --scope-fingerprint HEX
+```
+
+The commands query the approved destination and show aggregate Linux
+`memory.current` for the worker's cgroup. HOS withholds the sample if the
+live route, applied spawn, native worker identity or scope fingerprint
+cannot be verified. Ordinary dashboard refreshes use inventory only.
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --linux-ssh --linux-worker-overview \
+  --hc /absolute/path/to/hc --ssh-host approved-linux-alias
+```
+
+The installed-layout test on two physical Linux hosts exercised native scoped
+launch, HOS spawn reconciliation and both views over host-key-checked
+OpenSSH. Both views withheld the reading during the cut and with a changed
+fingerprint. Reconnect brought back the same worker and parent and produced
+a verified sample. The report and acknowledgment survived, and the scope and
+private cores were removed. Continuous sampling for enrolled production
+peers and Agenttrail attribution remain open.
 
 ### Preserve a partial edit through a transport cut
 

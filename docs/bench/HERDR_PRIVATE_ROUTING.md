@@ -258,12 +258,14 @@ hos reconcile-remote-spawn "$project" "$action" \
 ```
 
 The command records an applied receipt only when one live native
-terminal matches the original authority, full route and launch pin.
-An unavailable peer, different route or ambiguous match leaves the
-reservation pending. Repeating the operation returns the recorded
-receipt. The command does not spawn a worker or run a command on the
-destination. The destination launcher still verifies revision and
-runtime admission before doing work.
+terminal or one record of a natural exit matches the original
+authority, observed route and launch pin. The exit record must retain
+the process ID and a valid exit code. A nonzero natural exit still
+proves that the worker was started. Task success requires separate
+result evidence. An unavailable peer, different route, ambiguous
+match or malformed exit leaves the reservation pending. Repeating the
+operation returns the recorded receipt, without starting another worker.
+The destination launcher still verifies revision and runtime admission.
 
 ```bash
 python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" \
@@ -274,6 +276,20 @@ This replay used two private Herdr 0.1.23 cores on one Linux host.
 It refused a changed pin and stale holder generation, then recovered
 one applied spawn receipt and one acknowledged report from the
 original worker.
+
+To finish the approved worker before running reconciliation, use
+
+```bash
+python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" \
+  --spawn-receipt-loss --operator-reconcile --finish-before-reconcile
+```
+
+In this private same-host Linux run, the worker returned its native
+report and exited naturally before the operator reconciled the
+discarded reply. The source verified the original process ID and
+launch pin, then recorded one applied receipt and one acknowledged
+report. It refused a second delivery grant. Cross-host Linux
+qualification remains open.
 
 ## Remote Stop across a transport cut
 

@@ -18,7 +18,7 @@ if [[ $# -ne 0 ]]; then
 fi
 echo "== $(date +%T)  HOS"
 if [[ $# -eq 0 ]]; then
-  hos status 2>/dev/null | grep -E '^(gpu|npu|memory|concurrency|remote):'
+  hos status --remote-dashboard 2>/dev/null | grep -E '^(gpu|npu|memory|concurrency|remote):'
 else
   status_output=$(hos status "$@") || exit "$?"
   grep -E '^(gpu|npu|memory|concurrency|remote):' <<<"$status_output"

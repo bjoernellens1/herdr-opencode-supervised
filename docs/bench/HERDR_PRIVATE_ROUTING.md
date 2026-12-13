@@ -758,7 +758,28 @@ hos-dash --remote-worker-memory PROJECT ACTION_ID --remote-spawn-pin FILE --scop
 The commands query the approved destination and show aggregate Linux
 `memory.current` for the worker's cgroup. HOS withholds the sample if the
 live route, applied spawn, native worker identity or scope fingerprint
-cannot be verified. Ordinary dashboard refreshes use inventory only.
+cannot be verified.
+
+To include the same worker on each dashboard refresh, set
+`HOS_DASH_REMOTE_WORKER` in the source host's HOS `host.env` to an absolute
+path to a private JSON file. Use mode `0600`, the original spawn pin and
+the recorded fingerprint.
+
+```json
+{
+  "version": 1,
+  "project": "PROJECT",
+  "action_id": "ACTION_ID",
+  "spawn_pin": "/absolute/path/to/approved-spawn.json",
+  "scope_fingerprint": "HEX_FROM_ENROLLMENT"
+}
+```
+
+`hos-dash` reads this configuration on each refresh and obtains one fresh
+worker sample. The existing background dashboard uses the same command.
+Removing the setting returns the dashboard to inventory-only refreshes.
+To observe a different worker, update the config with its own approved
+spawn pin and enrolled fingerprint.
 
 ```bash
 python3 -B tests/fixtures/private_hc_authenticated_partition.py \
@@ -771,8 +792,12 @@ launch, HOS spawn reconciliation and both views over host-key-checked
 OpenSSH. Both views withheld the reading during the cut and with a changed
 fingerprint. Reconnect brought back the same worker and parent and produced
 a verified sample. The report and acknowledgment survived, and the scope and
-private cores were removed. Continuous sampling for enrolled production
-peers and Agenttrail attribution remain open.
+private cores were removed. The same test also exercised ordinary dashboard
+refreshes with a private host configuration. These displayed memory before
+the cut and after reconnect, withheld the reading during the cut and on a
+changed fingerprint, and returned to inventory-only after removing the
+setting. Production peer enrollment and task-level Agenttrail attribution
+remain open.
 
 ### Preserve a partial edit through a transport cut
 

@@ -91,6 +91,33 @@ class RemoteOverview(unittest.TestCase):
         self.assertTrue(all(peer["resources"] is None for peer in peers.values()))
         self.assertNotRegex(lines + json.dumps(overview), r"private-(?:custom-command|hostname|command)|/private/")
 
+    def test_conflicting_native_address_cannot_attest_a_remote_worker(self):
+        approved = terminal("peer/t1")
+        other_core = "b" * 32
+        snapshot = {"machines": [machine(), {**machine("other"), "id": other_core}]}
+        applied = "INSERT INTO supervisor_actions VALUES(?,?,?,?,?,?)"
+        with tempfile.TemporaryDirectory() as root, patch.dict(hos.os.environ, {"HOS_SUPERVISOR_STATE_DIR": root}):
+            with closing(sqlite3.connect(Path(root) / "supervisor.db")) as db, db:
+                db.execute("CREATE TABLE supervisor_actions(project, id, kind, state, target, reference)")
+                db.executemany(applied, [
+                    ("private-project", "spawn-approved", "spawn", "applied", f"worktree:{CORE}:{WORKTREE_SHA}", f"{CORE}:t1"),
+                    ("private-project", "other-spawn", "spawn", "applied", f"worktree:{other_core}:{WORKTREE_SHA}", f"{other_core}:t1"),
+                ])
+            for state in ("live", "finished"):
+                conflicting = {**terminal("peer/t1", action="conflicting"), "state": state}
+                for rows in ([approved, conflicting], [conflicting, approved]):
+                    with self.subTest(state=state, first=rows[0]["labels"]["hos-action"]):
+                        snapshot["terminals"] = [*rows, terminal("other/t1", action="other-spawn")]
+                        with patch.object(hos, "herdr_status_snapshot", return_value=snapshot):
+                            other, peer = hos.remote_overview()["peers"]
+                            lines = "\n".join(hos.remote_status_lines())
+                        self.assertEqual((peer["connection"], peer["worker_inventory"], peer["workers"]),
+                                         ("connected", "unavailable", []))
+                        worker, = other["workers"]
+                        self.assertEqual(worker["managed"], {"project": "private-project", "action": "other-spawn"})
+                        self.assertNotIn("peer/t1", lines)
+                        self.assertIn("other/t1 worker (live, idle, HOS project private-project)", lines)
+
     def test_invalid_peer_inventory_is_unavailable_and_valid_list_is_capped(self):
         duplicate = {"machines": [machine(), machine()], "terminals": []}
         with patch.object(hos, "herdr_status_snapshot", return_value=duplicate):

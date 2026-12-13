@@ -1,5 +1,5 @@
 diff --git a/bin/agenttrail.mjs b/bin/agenttrail.mjs
-index 229fe0f..a7d51bc 100644
+index 229fe0f..f57b500 100644
 --- a/bin/agenttrail.mjs
 +++ b/bin/agenttrail.mjs
 @@ -10,6 +10,7 @@ import os from 'node:os'
@@ -64,13 +64,14 @@ index 229fe0f..a7d51bc 100644
      planTitle: parsed.title,
      hasPlan: planText.length > 0, treeTruncated,
      activity, recentActivity, planMtime, handoffs, hotFiles: hotFiles(), cycles,
-@@ -829,15 +845,18 @@ function liteModel() {
+@@ -829,15 +845,19 @@ function liteModel() {
  }
  let worldCache = { at: 0, data: null }
  async function worldModel() {
 -  if (Date.now() - worldCache.at < 1500 && worldCache.data) return worldCache.data
 +  if (Date.now() - worldCache.at < 1500 && worldCache.data) {
-+    return worldCache.data.map(b => b.port === port && b.plan?.some(n => n?.hosRemoteWorker) ? liteModel() : b)
++    return worldCache.data.map(b => b.port === port && Array.isArray(b.plan) && b.plan.some(n => n?.hosRemoteWorker)
++      ? liteModel() : b)
 +  }
    const out = []
    await Promise.allSettled(boards.map(async b => {
@@ -86,7 +87,7 @@ index 229fe0f..a7d51bc 100644
    out.sort((a, b) => a.port - b.port)
    worldCache = { at: Date.now(), data: out }
    return out
-@@ -1074,8 +1093,20 @@ function startLogs() {
+@@ -1074,8 +1094,20 @@ function startLogs() {
    pollLogs()
    setInterval(pollLogs, 2000).unref()
  }

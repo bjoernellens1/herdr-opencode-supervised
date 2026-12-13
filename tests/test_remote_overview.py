@@ -30,8 +30,8 @@ WORKTREE = "/private/remote-worktree"
 WORKTREE_SHA = hashlib.sha256(WORKTREE.encode()).hexdigest()
 
 
-def machine(name="peer", state="connected"):
-    return {"name": name, "id": CORE, "state": state, "target": "private-custom-command", "host": "private-hostname"}
+def machine(name="peer", state="connected", *, core=CORE):
+    return {"name": name, "id": core, "state": state, "target": "private-custom-command", "host": "private-hostname"}
 
 
 def terminal(address, *, action="spawn-approved", cwd=WORKTREE):
@@ -61,7 +61,8 @@ class RemoteOverview(unittest.TestCase):
                 self.assertEqual(hos.herdr_status_socket(), Path("/tmp/private-override.sock"))
 
     def test_only_exact_applied_source_spawn_attests_observed_remote_worker(self):
-        snapshot = {"machines": [machine(), machine("lost", "unreachable"), machine("empty")], "terminals": [
+        snapshot = {"machines": [machine(), machine("lost", "unreachable", core="b" * 32),
+                                 machine("empty", core="c" * 32)], "terminals": [
             terminal("t1"), terminal("peer/t1"), terminal("peer/t2", action="stale"),
             terminal("peer/t3", action="other-path", cwd="/private/other"), terminal("lost/t1"), terminal("unlisted/t1"),
         ]}
@@ -117,6 +118,38 @@ class RemoteOverview(unittest.TestCase):
                         self.assertEqual(worker["managed"], {"project": "private-project", "action": "other-spawn"})
                         self.assertNotIn("peer/t1", lines)
                         self.assertIn("other/t1 worker (live, idle, HOS project private-project)", lines)
+
+    def test_shared_core_cannot_attest_workers_under_either_alias(self):
+        separate_core = "b" * 32
+        rows = [terminal("peer/t1"), terminal("alias/t1"), terminal("separate/t1", action="separate-spawn")]
+        with tempfile.TemporaryDirectory() as root, patch.dict(hos.os.environ, {"HOS_SUPERVISOR_STATE_DIR": root}):
+            with closing(sqlite3.connect(Path(root) / "supervisor.db")) as db, db:
+                db.execute("CREATE TABLE supervisor_actions(project, id, kind, state, target, reference)")
+                db.executemany("INSERT INTO supervisor_actions VALUES(?,?,?,?,?,?)", [
+                    ("private-project", "spawn-approved", "spawn", "applied", f"worktree:{CORE}:{WORKTREE_SHA}", f"{CORE}:t1"),
+                    ("private-project", "separate-spawn", "spawn", "applied",
+                     f"worktree:{separate_core}:{WORKTREE_SHA}", f"{separate_core}:t1"),
+                ])
+            for state in ("connected", "unreachable"):
+                with self.subTest(alias_state=state):
+                    alias = {**machine("alias", state), "target": "different-route"}
+                    snapshot = {"machines": [alias, machine(), machine("separate", core=separate_core)], "terminals": rows}
+                    with patch.object(hos, "herdr_status_snapshot", return_value=snapshot):
+                        peers = {p["name"]: p for p in hos.remote_overview()["peers"]}
+                        lines = "\n".join(hos.remote_status_lines())
+                    worker, = peers["peer"]["workers"]
+                    self.assertIsNone(worker["managed"])
+                    self.assertIn("remote: peer/t1 worker (live, idle)\n", lines)
+                    if state == "connected":
+                        worker, = peers["alias"]["workers"]
+                        self.assertIsNone(worker["managed"])
+                        self.assertIn("remote: alias/t1 worker (live, idle)\n", lines)
+                    else:
+                        self.assertEqual(peers["alias"]["worker_inventory"], "unavailable")
+                        self.assertNotIn("alias/t1", lines)
+                    worker, = peers["separate"]["workers"]
+                    self.assertEqual(worker["managed"], {"project": "private-project", "action": "separate-spawn"})
+                    self.assertIn("remote: separate/t1 worker (live, idle, HOS project private-project)", lines)
 
     def test_invalid_peer_inventory_is_unavailable_and_valid_list_is_capped(self):
         duplicate = {"machines": [machine(), machine()], "terminals": []}

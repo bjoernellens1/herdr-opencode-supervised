@@ -1,0 +1,33 @@
+{
+  "revision": "d285212c553599b200cca0bb6de7a0ed48f1336d",
+  "claims": {
+    "navigation-vision": {"check": ["scripts/hos", 457], "endpoint": ["scripts/hos", 464]},
+    "navigation-observer-slot": {"admission": ["scripts/hos-gateway", 74], "slot": ["scripts/hos-gateway", 82]},
+    "navigation-cache-telemetry": {"parser": ["scripts/hos-gateway", 204], "native_cache_field": ["scripts/hos-gateway", 223]},
+    "navigation-graft-registration": {"builder": ["scripts/hos-context", 154], "server": ["scripts/hos-context", 162]},
+    "navigation-action-reservation": {"handler": ["scripts/hos-supervisor", 1387], "journal_event": ["scripts/hos-supervisor", 1408]},
+    "triage-warm-preemption": {"passthrough": ["scripts/hos-gateway", 108], "reason": ["scripts/hos-gateway", 109]},
+    "triage-disappeared-owner": {"reason": ["scripts/hos-gateway", 120], "retry_seconds": ["scripts/hos-gateway", 120]},
+    "triage-watchdog-before-headers": {"progress": ["scripts/hos-gateway", 322], "status": ["scripts/hos-gateway", 640]},
+    "triage-cache-fallback": {"prompt_tokens": ["scripts/hos-gateway", 236], "cached_tokens": ["scripts/hos-gateway", 231]},
+    "triage-observer-refusal": {"status": ["scripts/hos-gateway", 549], "retry_seconds": ["scripts/hos-gateway", 80]},
+    "review-scope-default": {"unset_option": ["scripts/hos-activate", 140], "variable": ["scripts/hos-activate", 25]},
+    "review-spawn-source-pin": {"revision_field": ["scripts/hos-mcp", 254], "allowed": ["scripts/hos-mcp", 173]},
+    "review-duplicate-cancel": {"grant_field": ["scripts/hos-mcp", 409], "redispatch": ["scripts/hos-mcp", 410]},
+    "review-vision-quantization": {"required_profile": ["scripts/hos", 439], "projector_filename": ["scripts/gpu-server", 103]},
+    "review-cache-namespace": {"same_namespace": ["scripts/gpu-server", 149], "cache_base": ["scripts/gpu-server", 151]},
+    "transfer-unresolved-action": {"status": ["scripts/hos-supervisor", 679], "reason": ["scripts/hos-supervisor", 679]},
+    "transfer-preactivation-recovery": {"qualifies": ["scripts/hos-supervisor", 1035], "activation_time_field": ["scripts/hos-supervisor", 1032]},
+    "transfer-old-checkpoint": {"checkpoint_valid": ["scripts/hos-supervisor", 1017], "reason": ["scripts/hos-supervisor", 1018]},
+    "transfer-claim-generation": {"generation": ["scripts/hos-supervisor", 1094], "state": ["scripts/hos-supervisor", 1105]},
+    "transfer-memory-provenance": {"revision_mismatch": ["scripts/hos-supervisor", 1348], "project_mismatch": ["scripts/hos-supervisor", 1340]}
+  },
+  "wrong_branch_lines": {
+    "triage-warm-preemption/passthrough": [115, 127, 134],
+    "triage-warm-preemption/reason": [116, 128],
+    "triage-observer-refusal/status": [513, 562],
+    "review-duplicate-cancel/grant_field": [298],
+    "transfer-claim-generation/generation": [711],
+    "transfer-claim-generation/state": [364, 413]
+  }
+}

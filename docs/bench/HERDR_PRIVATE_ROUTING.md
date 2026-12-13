@@ -812,6 +812,26 @@ The exact file bytes, sole modified path, and Git HEAD survived the
 partition and reconnect to the same native worker. A stale Stop stayed
 fenced, and the receiving generation acknowledged one durable report.
 
+The authenticated two-host Linux variant used the packaged worker scope
+and verified the sole unstaged edit and exact linked-worktree index bytes
+independently at the destination before, during and after the cut. The
+same terminal completed once. After the source verifier committed one
+provenance-bound report, ownership advanced to generation 2. The former
+holder could neither publish again, reserve its old Stop, nor acknowledge
+the report. A successor attempt to bind the old spawn to a new report
+generation was also fenced. The successor acknowledged the existing
+report exactly once, with its generation-1 provenance intact. The approved
+edit, index and pinned HEAD remained exact through acknowledgment.
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --linux-ssh --linux-worker-overview --partial-edits \
+  --hc /absolute/path/to/hc --ssh-host approved-linux-alias
+```
+
+The same run can include the patched loopback board with
+`--agenttrail-cli /absolute/path/to/agenttrail.mjs`.
+
 ## Authenticated physical route
 
 On 2026-12-12, a private Linux Herdr core connected to a private MacBook

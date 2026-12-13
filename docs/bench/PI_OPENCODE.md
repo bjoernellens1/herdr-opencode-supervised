@@ -380,6 +380,25 @@ durable report. Its model input contained the committed conversation and
 the new prompt. The retired report stayed absent, and the fixture released
 its private registrations and leases.
 
+### A committed report whose reply is lost during handback
+
+The private native replay held the original worker after SQLite committed
+its generation-2 continuation report and transcript custody. Generation 3
+claimed custody while the reply was held. The wrapper discarded the reply
+and the controller fenced the retired worker's retry. The successor
+acknowledged the exact pending report once and made one approved
+continuation on the same Pi UUID and transcript inode. The committed
+9,390-byte prefix was preserved byte for byte. The two original turns and
+one successor turn produced three scripted provider requests. The report
+journal contained one publication and one acknowledgment. The fixture
+released its registration and worktree lock.
+
+```bash
+python3 -B tests/fixtures/private_hos_pi_launcher.py --scoped --inflight-handback \
+  --report-commit-reply-loss --hc /absolute/path/to/hc \
+  --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
 ### A worker killed before restoration
 
 HOS saves a durable intent before a managed Pi continuation can append.

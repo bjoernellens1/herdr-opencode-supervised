@@ -80,9 +80,22 @@ class HealthySharedPi(unittest.TestCase):
     def test_healthy_turns_keep_original_owner_and_never_request_process_loss(self):
         for changed in (False, True):
             with self.subTest(changed_owner=changed), tempfile.TemporaryDirectory() as temporary:
-                self.exercise(Path(temporary), changed)
+                self.exercise(Path(temporary), changed=changed)
 
-    def exercise(self, root, changed):
+    def test_healthy_turn_rejects_nonclean_or_malformed_native_exits(self):
+        cases = ((0, {"reason": "killed", "exit_code": 0}), (1, {"reason": "exited", "exit_code": 1}),
+                 (0, {"reason": "exited", "exit_code": False}), (1, {"reason": "exited", "exit_code": "0"}),
+                 (1, {"exit_code": 0}))
+        for turn, exit_fields in cases:
+            with self.subTest(turn=turn, exit_fields=exit_fields), tempfile.TemporaryDirectory() as temporary:
+                self.exercise(Path(temporary), bad_exit=(turn, exit_fields))
+
+    def test_healthy_recall_requires_completed_marker_on_same_appended_inode(self):
+        for append in ("unchanged", "replaced", "user-marker-only", "not-completed", "wrong-marker"):
+            with self.subTest(append=append), tempfile.TemporaryDirectory() as temporary:
+                self.exercise(Path(temporary), bad_append=append)
+
+    def exercise(self, root, *, changed=False, bad_exit=None, bad_append=None):
         core, invocation, job = "a" * 32, "b" * 32, "c" * 32
         owner = {"unit": [invocation], "gufo": ["d" * 64], "lease": "e" * 32}
         marker, session, name = "HOS-RESTART-FIXTURE", NativePiReply.SESSION, "restart-fixture"
@@ -93,6 +106,9 @@ class HealthySharedPi(unittest.TestCase):
         sessions.mkdir(parents=True)
         log, record = root / "worker.log", assignments / (name + ".json")
         transcript = sessions / f"seed_{session}.jsonl"
+        transcript.touch(mode=0o600)
+        header = {"type": "session", "version": 3, "id": session, "cwd": "/work"}
+        transcript.write_text(json.dumps(header) + "\n")
         turns = []
         data = {}
 
@@ -119,8 +135,12 @@ class HealthySharedPi(unittest.TestCase):
             if args == ("server", "status"):
                 return {"core": {"id": core}}
             self.assertEqual(args, ("get", data["pi_terminal"]))
-            return dict(address=data["pi_terminal"], pid=data["pi_native_pid"], name=name, cwd=str(checkout),
-                        labels={"hos-pi-turn": data["pi_turn"]}, state="live" if data["state"] == "running" else "finished")
+            row = dict(address=data["pi_terminal"], pid=data["pi_native_pid"], name=name, cwd=str(checkout),
+                       labels={"hos-pi-turn": data["pi_turn"]}, state="live" if data["state"] == "running" else "finished")
+            if row["state"] == "finished":
+                fields = bad_exit[1] if bad_exit and bad_exit[0] == data["steers"] else {"reason": "exited", "exit_code": 0}
+                row.update(fields)
+            return row
 
         def fake_registry():
             if data.get("state") != "running":
@@ -138,8 +158,18 @@ class HealthySharedPi(unittest.TestCase):
                     for row in ({"type": "pi_session", "sessionID": session},
                                 {"type": "text", "sessionID": session, "part": {"text": marker}}):
                         print(json.dumps(row), file=output)
-                with transcript.open("a") as output:
-                    print(marker, file=output)
+                mode = bad_append if data["steers"] == 1 else None
+                if mode == "replaced":
+                    replacement = sessions / "replacement"
+                    replacement.touch(mode=0o600)
+                    replacement.write_bytes(transcript.read_bytes())
+                    replacement.replace(transcript)
+                if mode != "unchanged":
+                    message = {"role": "user" if mode == "user-marker-only" else "assistant",
+                               "stopReason": "length" if mode == "not-completed" else "stop",
+                               "content": [{"type": "text", "text": "unexpected" if mode == "wrong-marker" else marker}]}
+                    with transcript.open("a") as output:
+                        print(json.dumps({"type": "message", "message": message}), file=output)
             return {"active": active, "processing": active, "pending": 0, "memory": 80.0 - active}
 
         def fake_owner():
@@ -164,10 +194,15 @@ class HealthySharedPi(unittest.TestCase):
             options = dict(hos=hos, installed=root, hc=None, package=root, profile=None, runtime=None,
                            old_invocation=invocation, nonce="FIXTURE", keep_owner=Mock(), status=Mock(), sample=fake_sample,
                            healthy=True)
-            if changed:
-                with self.assertRaisesRegex(RuntimeError, "owner changed"):
+            error = ("owner changed" if changed else "did not exit cleanly" if bad_exit else {
+                "unchanged": "did not append", "replaced": "did not append", "user-marker-only": "completed assistant reply",
+                "not-completed": "completed assistant reply", "wrong-marker": "exact assistant marker",
+            }.get(bad_append))
+            if error:
+                with self.assertRaisesRegex(RuntimeError, error):
                     RESTART.exercise(**options)
-                self.assertEqual(turns, ["assign"])
+                expected_turns = ["assign"] if changed or (bad_exit and bad_exit[0] == 0) else ["assign", "steer"]
+                self.assertEqual(turns, expected_turns)
             else:
                 receipt = RESTART.exercise(**options)
                 self.assertEqual(turns, ["assign", "steer"])

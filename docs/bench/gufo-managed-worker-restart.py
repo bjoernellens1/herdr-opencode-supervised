@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,45 @@ def native_pi_reply(output, session):
             messages.append(part["text"])
     require(started, "missing native Pi turn marker")
     return "".join(messages).strip()
+
+
+def owned_transcript(path, session):
+    def stamp(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) & 0o077 == 0, "unsafe private Pi transcript")
+        data = stream.read()
+        require(stamp(path.lstat()) == stamp(os.fstat(stream.fileno())) == stamp(info) and len(data) == info.st_size,
+                "the private Pi transcript changed during readback")
+    header_line, _, messages = data.partition(b"\n")
+    header = json.loads(header_line)
+    require(isinstance(header, dict) and (header.get("type"), header.get("version"), header.get("id"), header.get("cwd"))
+            == ("session", 3, session, "/work") and "parentSession" not in header and messages,
+            "private Pi transcript does not match the owned session")
+    return (path, info.st_dev, info.st_ino), data, messages
+
+
+def committed_marker(events, marker):
+    require(events.endswith(b"\n"), "missing or incomplete native Pi transcript append")
+    assistants = []
+    for line in events.splitlines():
+        row = json.loads(line)
+        message = row.get("message") if isinstance(row, dict) and row.get("type") == "message" else None
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            assistants.append(message)
+    require(len(assistants) == 1 and assistants[0].get("stopReason") == "stop",
+            "native Pi transcript does not contain one completed assistant reply")
+    parts = assistants[0].get("content")
+    require(isinstance(parts, list) and all(isinstance(part, dict) for part in parts),
+            "invalid native Pi assistant content")
+    text = [part.get("text") for part in parts if part.get("type") == "text"]
+    require(all(isinstance(value, str) for value in text) and "".join(text).strip() == marker,
+            "native Pi transcript is missing the exact assistant marker")
 
 
 def await_evidence(observe, detail, *, timeout=90):
@@ -177,9 +217,16 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
             if data["state"] not in {"done", "failed", "busy", "cancelled"}:
                 return None
             require(data["steers"] == turn, "the native assignment skipped an approved turn")
-            return data if terminal(data)["state"] == "finished" else None
+            native_exit = terminal(data)
+            if native_exit["state"] != "finished":
+                return None
+            if healthy:
+                code = native_exit.get("exit_code")
+                require(native_exit.get("reason") == "exited" and type(code) is int and code == 0,
+                        "the healthy Pi turn did not exit cleanly in Herdr")
+            return data
 
-        def transcript(data):
+        def transcript_path(data):
             session = data.get("session")
             require(isinstance(session, str) and UUID.fullmatch(session), "invalid native Pi session")
             job = data.get("pi_job_id")
@@ -187,7 +234,10 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
             entries = list((assignment_dir / ".pi" / job / "sessions").iterdir())
             require(len(entries) == 1 and entries[0].name.endswith(f"_{session}.jsonl"),
                     "ambiguous private Pi transcript")
-            return entries[0].read_bytes()
+            return entries[0]
+
+        def transcript(data):
+            return transcript_path(data).read_bytes()
 
         def reply(data, offset):
             return native_pi_reply(Path(data["log"]).read_bytes()[offset:], data.get("session"))
@@ -233,7 +283,7 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
             no_unrelated_hip_holders(hos, old["gufo"])
             request_ids(old_invocation, 0)
         seed = root / "seed"
-        seed.write_text(f"Remember verification key {marker}.\n" + (padding("Seed") if healthy else "")
+        seed.write_text(f"Remember verification key {marker}. " + ("\n" + padding("Seed") if healthy else "")
                         + "Reply with only that key and use no tools.\n")
         run(*launcher, "assign", "explorer", "--backend", "gpu", "--share", "--harness", "pi",
             "--pi-package", package, "--effort", "off", "--timeout", "90",
@@ -243,7 +293,11 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
         first = await_evidence(lambda: finished(0), "the private seed did not finish")
         require(first["state"] == "done" and reply(first, 0) == marker,
                 "the private worker failed to commit the seed marker")
-        original = transcript(first)
+        if healthy:
+            transcript_identity, original, seed_events = owned_transcript(transcript_path(first), first["session"])
+            committed_marker(seed_events, marker)
+        else:
+            original = transcript(first)
         first_offset = Path(first["log"]).stat().st_size
         require(marker.encode() in original and not hos["shared_active"]("gpu"),
                 "the original native transcript or registration was not settled")
@@ -259,12 +313,16 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
             after = sample()
             require(final["state"] == "done" and final["session"] == first["session"]
                     and final["pi_job_id"] == first["pi_job_id"] and final["pi_terminal"] != first["pi_terminal"]
-                    and transcript(final).startswith(original) and reply(final, first_offset) == marker
+                    and reply(final, first_offset) == marker
                     and not run("git", "-C", checkout, "status", "--porcelain")
                     and not hos["shared_active"]("gpu") and native("server", "status")["core"]["id"] == core
                     and hos["lease_status"](checkout_lock) == "free"
                     and (after["active"], after["pending"], after["processing"]) == (0, 0, 0)
                     and attest() == old, "healthy Pi sharing did not preserve the exact session, owner and cleanup")
+            final_identity, recalled, _ = owned_transcript(transcript_path(final), final["session"])
+            require(final_identity == transcript_identity and len(recalled) > len(original) and recalled.startswith(original),
+                    "healthy Pi recall did not append to the exact committed transcript")
+            committed_marker(recalled[len(original):], marker)
             posts = request_ids(old_invocation, 2)
             require(posts[:1] == first_posts and len(set(posts)) == 2, "healthy Pi request identities changed")
             return {"scope": "healthy installed shared Pi", "same_gateway_lease": True,

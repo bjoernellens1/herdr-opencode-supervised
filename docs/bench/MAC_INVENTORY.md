@@ -528,9 +528,20 @@ and `config.json` with Git blob ID
 same private draft directory.
 [Pinned draft tree](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8)
 
-With both model shards and the draft verified, check that the model
-appears in the private oMLX endpoint before sending one 4K text and
-tool round trip. Configure one concurrent Splash request, disable the
-persistent cache and ANE prefill, and keep the direct llama.cpp
-one-slot run as the control. Measure memory admission and tool
-success in both routes before promoting either.
+The pinned draft passed its SHA-256 and Git blob checks. The native
+oMLX API reached readiness in 12.403 seconds using the Qwen4
+headers and the verified draft. It listed
+`Qwen4-35B-A3B-UD-IQ2_XXS` with a 4,096-token limit. The status route
+reported the model unloaded. The listener closed and host memory
+pressure was normal after cleanup. This measures API discovery. The
+full Qwen4 model still needs to load and generate on the Mac.
+
+Prioritize one oMLX text and tool round trip with the verified full
+GGUF pair through Splash. Use one concurrent request with persistent
+cache and ANE prefill disabled. The GGUF path uses DFlash2. For a
+matched native oMLX MTP versus DFlash2 comparison, qualify a compatible
+MLX checkpoint with its MTP head and run both modes on that same
+checkpoint. Control the prompt, context, reasoning and generation
+limits. Record prefill, decode time, draft acceptance and tool
+success. The existing direct llama.cpp fixture remains an optional
+comparison. [Native oMLX MTP and DFlash2](https://github.com/jundot/omlx/releases/tag/v0.8.6rc1)

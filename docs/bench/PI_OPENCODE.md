@@ -264,6 +264,20 @@ SSE ending arrived inside a truncated HTTP body. With the new check, the
 same response commits an assistant error. A separately requested turn
 then completes through the private gateway on the same Pi UUID.
 
+### Standalone relay stream completion
+
+```bash
+HOS_TEST_PI_PACKAGE=/absolute/path/to/pi-installation \
+  python3 -B -m unittest discover -s tests -p test_pi_worker.py -k standalone_pi_refuses_truncated
+```
+
+The standalone Pi worker uses the same stream checks when its private relay
+connects directly to Gufo. Both Pi retry settings are disabled. The private
+CPU replay sends a complete SSE ending inside a truncated HTTP body. Native
+Pi records one assistant error from one upstream request. One explicitly
+requested continuation then returns the expected reply on the same UUID and
+preserves the original transcript prefix.
+
 ## Managed launcher check
 
 ```bash

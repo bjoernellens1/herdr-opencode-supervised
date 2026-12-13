@@ -696,7 +696,8 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
 def delegation(root, source_env, destination_env, source_core, destination_core, parent, destination_peer,
                run, native, collision, screen, await_screen, *, partition=False, peer_restart=False,
                stop_reconnect=False, installed_runtime=None, partial_edits=False, source_restart=False,
-               spawn_receipt_loss=False, operator_reconcile=False, ssh_transport=None, finish_before_reconcile=False):
+               spawn_receipt_loss=False, operator_reconcile=False, ssh_transport=None, finish_before_reconcile=False,
+               replace_before_reconcile=False):
     fail_unless(not partial_edits or partition and installed_runtime is None,
                 "partial edits require the isolated source partition fixture")
     scripts = SCRIPTS
@@ -775,10 +776,13 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
         pin_path = root / "operator-launch-pin.json"
         pin_path.write_bytes(canonical(approval_payload))
 
-    def product_reconcile(path, generation="1", *, expected=0):
+    def product_reconcile(path, generation="1", *, expected=0, observer_env=None, replacement_core=None):
         command = [sys.executable, "-B", str(scripts / "hos"), "reconcile-remote-spawn", PROJECT, ACTION,
                    "--holder", OWNER, "--generation", generation, "--pin-file", str(path)]
-        result = sp.run(command, env=authority_env, text=True, capture_output=True, timeout=16)
+        if replacement_core is not None:
+            command += ["--replacement-source-core", replacement_core]
+        env = authority_env if observer_env is None else {**authority_env, "HC_SOCKET": observer_env["HC_SOCKET"]}
+        result = sp.run(command, env=env, text=True, capture_output=True, timeout=16)
         fail_unless(result.returncode == expected, f"remote spawn reconciliation returned {result.returncode}: {result.stderr[:250]}")
         return json.loads(result.stdout) if result.stdout else None
 
@@ -841,6 +845,66 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                     return True
 
                 wait_for(exited_worker, "the native worker did not naturally exit before recovery")
+            if replace_before_reconcile:
+                original = native(destination_env, "get", sentinel)
+                source_status = native(source_env, "server", "status")
+                destination_status = native(destination_env, "server", "status")
+                qualified = f"peer/{sentinel}"
+                old_parent = f"{source_core}/{parent}"
+                reference = f"{destination_core}:{sentinel}"
+                result = {"project": PROJECT, "action": ACTION, "head": approved, "sha256": sha(APPROVED_BYTES),
+                          "core": destination_core, "terminal": sentinel}
+                callback = f'RECEIVED source <hc from="{qualified}">HOS-RESULT-{sha(canonical(result))[:16]}</hc>'
+                fail_unless(original["parent"] == old_parent and evidence.read_bytes().splitlines() == [canonical(result)]
+                            and screen(source_env, parent).count(callback) == 1,
+                            "destination launch and the original parent callback did not agree")
+                native(source_env, "server", "stop")
+                wait_for(lambda: not Path(source_env["HC_SOCKET"]).exists(), "original source socket survived shutdown")
+                hc = Path(source_env["HOME"]).parent / "bin/hc"
+                replacement = core_env(root / "replacement-source", str(hc.resolve(strict=True)))
+                replacement["HC_SESSION"] = source_env["HC_SESSION"]
+                restarted = native(replacement, "server", "start")
+                try:
+                    replacement_id = restarted["core"]["id"]
+                    fail_unless(replacement_id not in {source_core, destination_core} and restarted["pid"] != source_status["pid"],
+                                "source core did not change")
+                    lookalike = collision(replacement, "replacement-source")
+                    fail_unless(lookalike == parent, "new core did not reuse the bare parent ID")
+                    native(replacement, "machine", "add", "--name", "peer", "--via", peer["target"],
+                           "--session", destination_env["HC_SESSION"])
+
+                    def observe_original():
+                        snapshot = resource_rpc(replacement["HC_SOCKET"], "terminal.list", {"all": True})["result"]
+                        matches = [row for row in snapshot["terminals"] if row["address"] == qualified]
+                        fail_unless(len(matches) <= 1, "replacement inventoried multiple destination workers at the same address")
+                        return matches[0] if matches else None
+
+                    remote = wait_for(observe_original, "replacement did not observe the original worker")
+                    identity = ("parent", "pid", "cwd", "labels", "argv", "state", "reason", "exit_code")
+                    fail_unless(all(remote[key] == original[key] for key in identity)
+                                and product_reconcile(pin_path, observer_env=replacement, expected=1) is None
+                                and product_reconcile(pin_path, observer_env=replacement, replacement_core="f" * 32, expected=1) is None
+                                and controller("action-reserve", *approval) == {"granted": False, "action": pending}
+                                and controller("transfer", "--to", "codex:unexpected-takeover", expect=4) is None,
+                                "replacement observation changed the original identity or reopened pending authority")
+                    settled = product_reconcile(pin_path, observer_env=replacement, replacement_core=replacement_id)
+                    replayed = product_reconcile(pin_path, observer_env=replacement, replacement_core=replacement_id)
+                    events = [row["event"] for row in controller("journal") if json.loads(row["detail"]).get("id") == ACTION]
+                    fail_unless(settled == replayed == controller("action-status", ACTION)
+                                and (settled["state"], settled["reference"], settled["payload_sha256"]) == ("applied", reference, digest)
+                                and events.count("action_applied") == 1 and controller("inbox") == []
+                                and controller("action-reserve", *approval) == {"granted": False, "action": settled}
+                                and native(destination_env, "get", sentinel) == original
+                                and native(destination_env, "server", "status")["pid"] == destination_status["pid"]
+                                and evidence.read_bytes().splitlines() == [canonical(result)]
+                                and "HOS-RESULT-" not in screen(replacement, lookalike),
+                                "replacement settlement did not preserve the exact terminal, parent, or single effect")
+                    return {"hc": run(replacement, "-V"), "source_core": source_core, "replacement_source_core": replacement_id,
+                            "destination_core": destination_core, "destination_worker": qualified, "native_original_parent": old_parent,
+                            "applied_spawn_receipts": 1, "destination_effects": 1, "original_parent_callbacks": 1,
+                            "replacement_parent_id_collision_isolated": True, "verified": True}
+                finally:
+                    native(replacement, "server", "stop")
             product_receipt = product_reconcile(pin_path)
             resolved_core, resolved_terminal = product_receipt["reference"].split(":")
             fail_unless(resolved_core == destination_core, "production reconciliation selected the wrong core")

@@ -36,13 +36,12 @@ def read_attempt(directory, campaign, baseline):
         rollout=read_artifact(rollout) if warm or rollout.exists() or rollout.is_symlink() else None,
     )
     if warm:
-        return row, ("warm", capture["thread_id"], capture["turn_id"])
+        return row, (capture["thread_id"], capture["turn_id"])
     # Cold captures each identify one fresh thread. Whitespace changes in an
     # otherwise valid copy do not create a new native execution.
     thread_id = next(event["thread_id"] for _, event in EVAL["codex_jsonl"](receipt, "receipt")
                      if event["type"] == "thread.started")
-    proof = ("cold", thread_id)
-    return row, proof
+    return row, (thread_id, None)
 
 
 def collect(campaign, captures, baseline):
@@ -66,13 +65,13 @@ def collect(campaign, captures, baseline):
             attempt.update(slot=slots[key], run_id=row["run_id"])
             candidates[key].append((attempt, row, proof))
 
-    # A native turn and run ID can each identify only one slot. Exact copies in
-    # one slot are harmless, but different validated captures need reconciliation.
+    # A native thread and run ID can each identify only one slot. Within a slot,
+    # the exact turn distinguishes a duplicate warm capture from a new attempt.
     owners = defaultdict(set)
     for key, entries in candidates.items():
-        for _, row, proof in entries:
+        for _, row, (thread_id, _) in entries:
             owners[("run", row["run_id"])].add(key)
-            owners[proof].add(key)
+            owners[("thread", thread_id)].add(key)
 
     rows, unresolved = [], []
     for key, slot in slots.items():
@@ -81,10 +80,10 @@ def collect(campaign, captures, baseline):
             unresolved.append({**slot, "status": "missing"})
             continue
         first_attempt, first_row, first_proof = entries[0]
-        collision = any(len(owners[identity]) != 1 for _, row, proof in entries
-                        for identity in (("run", row["run_id"]), proof))
+        collision = any(len(owners[("run", row["run_id"])]) != 1 or len(owners[("thread", thread_id)]) != 1
+                        for _, row, (thread_id, _) in entries)
         if collision or any(row != first_row or proof != first_proof for _, row, proof in entries):
-            reason = "Run ID or native turn reused across slots" if collision else "Different captures for one slot"
+            reason = "Run ID or native thread reused across slots" if collision else "Different captures for one slot"
             unresolved.append({**slot, "status": "conflict"})
             for attempt, _, _ in entries:
                 attempt.update(status="conflict", reason=reason)

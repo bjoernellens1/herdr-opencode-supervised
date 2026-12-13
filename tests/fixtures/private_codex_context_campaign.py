@@ -157,7 +157,7 @@ def serve_trials(schedule, scratch, outside_netns):
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
         Thread(target=provider.serve_forever, daemon=True).start()
         for row in schedule:
-            run = scratch / row["run_id"]
+            run = scratch / "captures" / row["run_id"]
             run.mkdir()
             home = run / "codex-home"
             home.mkdir()
@@ -178,6 +178,7 @@ request_max_retries = 0
 stream_max_retries = 0
 """)
             prompt, answer = row.pop("prompt"), row.pop("answer")
+            run.joinpath("prompt.txt").write_text(prompt, encoding="utf-8")
             receipt, result = run / "native.jsonl", run / "result"
             warm = row["cold_or_warm"] == "warm"
             observed_start = len(observed)
@@ -234,7 +235,8 @@ def orchestrate(codex, limit):
                             "warm uses a fixed synthetic seed and app-server restart; synthetic counters only.\n")
         freeze = repo / "context/eval/freeze_hos_tasks.py"
         scratch, project, campaign = (root / part for part in ("scratch", "project", "campaign"))
-        scratch.mkdir()
+        captures = scratch / "captures"
+        captures.mkdir(parents=True)
         project.mkdir()
         frozen = json.loads(command(sys.executable, "-B", freeze, "prepare", "--repository", repo,
                                     "--protocol", protocol, "--output", campaign, "--supervisor", "codex",
@@ -275,21 +277,25 @@ def orchestrate(codex, limit):
                 "--chdir", "/project", "--", "/usr/bin/python3", "-B", "/fixture.py",
                 "--outside-netns", os.readlink("/proc/self/ns/net")]
         subprocess.run(argv, check=True, timeout=360)
-        evaluator = repo / "scripts/hos-context-eval"
+        collector = repo / "context/eval/collect_codex_campaign.py"
         manifest_args = ("--campaign", manifest, "--campaign-sha256", frozen["manifest_sha256"])
-        receipts, grades = [], []
+        intake_path = root / "intake.json"
+        collect = (sys.executable, "-B", collector, *manifest_args, "--captures", captures, "--output", intake_path)
+        command(*collect)
+        intake = json.loads(intake_path.read_bytes())
+        refusals = [attempt.get("reason", attempt["status"]) for attempt in intake["attempts"]
+                    if attempt["status"] != "imported"]
+        require(intake["imported_slots"] == len(schedule) and not refusals,
+                f"native receipts did not fill their separate scheduled slots: {refusals}")
+        measured_runs = {row["run_id"]: row for row in intake["runs"]}
+        grades = []
         for row in schedule:
             task, run_id = row["task"], row["run_id"]
-            run = scratch / run_id
+            run = captures / run_id
             warm = row["cold_or_warm"] == "warm"
-            extras = ("--rollout", run / "rollout.jsonl") if warm else ()
-            receipt = command(sys.executable, "-B", evaluator, run / "native.jsonl", "--ingest-codex", run / "capture.json",
-                              "--prompt", campaign / "prompts" / f"{task}.txt", "--result", run / "result",
-                              *manifest_args, *extras)
-            measured = json.loads(receipt)
+            measured = measured_runs[run_id]
             require((measured["input_total"], measured["cache_read"], measured["output"]) ==
                     ((44, 2, 7) if warm else (37, 1, 6)), "native importer counted the wrong turn")
-            receipts.append(receipt)
             grade = command(sys.executable, "-B", freeze, "grade", "--repository", repo,
                             "--check", campaign / "checks" / f"{task}.json", "--result", run / "result",
                             "--run-id", run_id, "--reviewer", "pinned-source-checker")
@@ -297,10 +303,10 @@ def orchestrate(codex, limit):
             grades.append(grade)
         strict_campaign = None
         if len(schedule) == len(pairs) * 2:
-            runs, acceptance = root / "runs.jsonl", root / "acceptance.jsonl"
-            runs.write_bytes(b"".join(receipts))
+            acceptance = root / "acceptance.jsonl"
             acceptance.write_bytes(b"".join(grades))
-            report = json.loads(command(sys.executable, "-B", evaluator, runs, *manifest_args, "--acceptance", acceptance))
+            command(*collect, "--acceptance", acceptance)
+            report = json.loads(intake_path.read_bytes())["score"]
             require(all(stratum["pairs"] == frozen["tasks"] and
                         all(arm["accepted"] == frozen["tasks"] and arm["relative_cloud_token_reduction_pct"] == 0
                             for arm in stratum["arms"].values()) for stratum in report["strata"]),

@@ -380,6 +380,19 @@ durable report. Its model input contained the committed conversation and
 the new prompt. The retired report stayed absent, and the fixture released
 its private registrations and leases.
 
+The installed-package variant uses seven read-only HOS assets from the host
+library and verifies their digests against the checkout before and after the
+replay. Herdr 0.1.23 and Pi 1.10.0 preserved the original Pi session and
+private gateway owner across the generation-3 claim. The successor's report
+produced one publication and one acknowledgment despite the replayed ack.
+All three requests used a scripted CPU provider.
+
+```bash
+python3 -B tests/fixtures/private_hos_pi_launcher.py --scoped --inflight-handback \
+  --installed-lib "$HOME/.local/lib/herdr-opencode-supervised" \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
 ### A committed report whose reply is lost during handback
 
 The private native replay held the original worker after SQLite committed

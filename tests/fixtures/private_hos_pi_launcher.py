@@ -57,6 +57,15 @@ RECOVERY_UPDATE = "Reply with only the exact key from my previous turn. Do not i
 RECOVERY_PROMPTS = (INITIAL_LEAD + WORKER_SCOPE + RECOVERY_TASK, RESUME_LEAD + WORKER_SCOPE + RECOVERY_UPDATE)
 CANCEL_HOLD = "Begin a synthetic draft without changing the remembered key."
 CANCEL_PARTIAL = "Synthetic partial draft."
+RUNTIME_ASSETS = {
+    "hos": "scripts/hos",
+    "hos-gateway": "scripts/hos-gateway",
+    "hos-supervisor": "scripts/hos-supervisor",
+    "hos-mcp": "scripts/hos-mcp",
+    "hos_pi_worker.py": "scripts/hos_pi_worker.py",
+    "hos-numbered-read.mjs": "pi-extensions/hos-numbered-read.mjs",
+    "context/managed-chat-opencode.json": "config/opencode.json",
+}
 
 
 def message_text(content):
@@ -80,6 +89,32 @@ def recovery_turn(messages):
 def require(condition, detail):
     if not condition:
         raise RuntimeError(detail)
+
+
+def installed_assets(library, repo):
+    from private_hos_headless_resume import installed_command
+
+    installed_command(library)
+    digests = {}
+    for name, source in RUNTIME_ASSETS.items():
+        path = library / name
+        require(path.is_file() and path.resolve(strict=True) == path, f"invalid installed asset: {name}")
+        data = path.read_bytes()
+        require(data == (repo / source).read_bytes(), f"installed asset differs from the reviewed checkout: {name}")
+        digests[name] = hashlib.sha256(data).hexdigest()
+    return digests
+
+
+def verify_mounted_installed_assets(expected):
+    require(expected.keys() == RUNTIME_ASSETS.keys(), "installed runtime pin is incomplete")
+    verified = {}
+    for name, digest in expected.items():
+        path = Path(REAL_SUPERVISOR if name == "hos-supervisor" else f"/candidate/lib/{name}")
+        require(os.statvfs(path).f_flag & os.ST_RDONLY,
+                f"installed asset mount must be read-only: {name}")
+        verified[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        require(verified[name] == digest, f"mounted installed asset changed: {name}")
+    return verified
 
 
 def run(*argv, cwd=None, check=True, env=None, data=None, timeout=12):
@@ -670,7 +705,8 @@ def private_gateway(host, physical=False, *, observe_request=None):
             with lane.mutex:
                 if lane.held:
                     lane._release()
-            require(not thread.is_alive() and not lane.held, "Private gateway did not release its owner lease")
+            require(not thread.is_alive() and not lane.held and not host.held("gpu"),
+                    "Private gateway did not release its owner lease")
 
 
 def gateway_call(route, *, method="GET", headers=None):
@@ -1067,10 +1103,12 @@ def check_pi_handover(repo, record, transcript, scratch):
 
 def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False, cancel_recovery=False,
           handover_capture=False, native_scoped=False, inflight_handback=False, inflight_worker_death=False,
-          same_owner_worker_death=False, report_commit_reply_loss=False):
+          same_owner_worker_death=False, report_commit_reply_loss=False, installed_pin=None):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
+    if installed_pin is not None:
+        verify_mounted_installed_assets(installed_pin)
     with tempfile.TemporaryDirectory(prefix="pi-launcher-") as temporary:
         scratch = Path(temporary)
         host = HostFixture(scratch, shared=shared, physical=physical, parent_recovery=parent_recovery,
@@ -1143,10 +1181,19 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                 return {**result, "supervisor_leases_released": True}
             if scoped:
                 try:
-                    return scoped_trial(hos, host, repo, checkout, inflight_handback=inflight_handback,
-                                        inflight_worker_death=inflight_worker_death,
-                                        same_owner_worker_death=same_owner_worker_death,
-                                        report_commit_reply_loss=report_commit_reply_loss)
+                    original_owner = lane.pi_owner() if installed_pin is not None else None
+                    result = scoped_trial(hos, host, repo, checkout, inflight_handback=inflight_handback,
+                                          inflight_worker_death=inflight_worker_death,
+                                          same_owner_worker_death=same_owner_worker_death,
+                                          report_commit_reply_loss=report_commit_reply_loss)
+                    if installed_pin is not None:
+                        require(lane.pi_owner() == original_owner and lane.status()["active"] == 0
+                                and not hos.shared_registry()
+                                and not any(host.held(lease) for lease in (worktree_lease, "agent-gpu", "agent-npu", "npu")),
+                                "installed handback did not drain on the original gateway lease")
+                        result.update(installed_assets_sha256=verify_mounted_installed_assets(installed_pin),
+                                      unchanged_private_gateway_owner=True, private_gateway_drained=True)
+                    return result
                 finally:
                     run(HC, "server", "stop", "--json")
             try:
@@ -1338,6 +1385,9 @@ def main():
     parser.add_argument("--same-owner-worker-death", action="store_true", help="recover an interrupted native Pi turn without handback")
     parser.add_argument("--report-commit-reply-loss", action="store_true",
                         help="transfer ownership between a Pi continuation report commit and its lost reply")
+    parser.add_argument("--installed-lib", type=Path,
+                        help="run the private scoped in-flight handback with verified installed HOS assets")
+    parser.add_argument("--installed-pin", type=json.loads, help=argparse.SUPPRESS)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_recovery and not (args.shared or args.live_shared):
@@ -1354,6 +1404,14 @@ def main():
         parser.error("--same-owner-worker-death requires --scoped and excludes --inflight-handback")
     if args.report_commit_reply_loss and (not args.inflight_handback or args.inflight_worker_death):
         parser.error("--report-commit-reply-loss requires --inflight-handback and excludes --inflight-worker-death")
+    if (args.installed_lib is not None or args.installed_pin is not None) and (
+        not args.inflight_handback or args.inflight_worker_death or args.report_commit_reply_loss
+    ):
+        parser.error("--installed-lib requires the standard --scoped --inflight-handback replay")
+    if args.installed_lib is not None and (not args.installed_lib.is_absolute() or args.outside_netns is not None):
+        parser.error("--installed-lib requires an absolute host path")
+    if args.installed_pin is not None and (args.outside_netns is None or not isinstance(args.installed_pin, dict)):
+        parser.error("invalid private installed runtime pin")
     if args.outside_netns:
         print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared or args.native_scoped,
                                args.operator_default, args.scoped, physical=args.live_shared,
@@ -1362,7 +1420,7 @@ def main():
                                inflight_handback=args.inflight_handback,
                                inflight_worker_death=args.inflight_worker_death,
                                same_owner_worker_death=args.same_owner_worker_death,
-                               report_commit_reply_loss=args.report_commit_reply_loss), indent=2))
+                               report_commit_reply_loss=args.report_commit_reply_loss, installed_pin=args.installed_pin), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -1370,12 +1428,10 @@ def main():
         parser.error("Bubblewrap is required")
     self = Path(__file__).resolve()
     repo = self.parents[2]
-    files = {SELF: self, HC: args.hc.resolve(strict=True), HOS: repo / "scripts/hos", GATEWAY: repo / "scripts/hos-gateway",
-             SUPERVISOR: repo / "scripts/hos-supervisor", MCP: repo / "scripts/hos-mcp",
-             "/candidate/lib/hos_pi_worker.py": repo / "scripts/hos_pi_worker.py",
-             "/candidate/lib/hos-numbered-read.mjs": repo / "pi-extensions/hos-numbered-read.mjs",
-             "/candidate/lib/context/managed-chat-opencode.json": repo / "config/opencode.json",
-             "/package": args.pi_prefix.resolve(strict=True)}
+    files = {SELF: self, HC: args.hc.resolve(strict=True), "/package": args.pi_prefix.resolve(strict=True)}
+    installed_pin = installed_assets(args.installed_lib, repo) if args.installed_lib is not None else None
+    files.update({f"/candidate/lib/{name}": args.installed_lib / name if installed_pin else repo / source
+                  for name, source in RUNTIME_ASSETS.items()})
     if args.handover_capture:
         for name in ("hos-handover-capture", "hos-plan-attribution"):
             files[f"/candidate/lib/{name}"] = repo / "scripts" / name
@@ -1412,6 +1468,8 @@ def main():
         command.append("--scoped")
     if args.inflight_handback:
         command.append("--inflight-handback")
+    if installed_pin is not None:
+        command.extend(("--installed-pin", json.dumps(installed_pin)))
     if args.inflight_worker_death:
         command.append("--inflight-worker-death")
     if args.same_owner_worker_death:

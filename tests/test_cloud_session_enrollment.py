@@ -313,6 +313,14 @@ class CloudSessionEnrollment(SupBase):
     def assert_bound_publication(self, source):
         receipt, native = self.native_capture_fixture(source)
         checkpoint = self.run_cli("handover-read")
+        seed = native.read_bytes()
+        limit = 2 * 1024 * 1024
+        original_native = seed + b" " * (limit - len(seed) - 1) + b"\n"
+        appended = seed.splitlines()[-1] + b'\n{"type":'
+        native.write_bytes(original_native + appended)
+        self.assertIn("bounded regular file", self.capture(receipt, source, expect=2))
+        self.assertEqual(list(self.state.parent.glob(f"{source}-*.jsonl")), [])
+        native.write_bytes(original_native)
         result = self.capture(receipt, source)
         self.assertEqual(result["enrollment"], receipt["id"])
         self.assertEqual(result["generation"], 1)
@@ -337,8 +345,6 @@ class CloudSessionEnrollment(SupBase):
             with self.subTest(artifact_metadata=field):
                 self.assertEqual(getattr(retried_artifact, field), getattr(original_artifact, field))
         self.assertEqual(artifact.read_bytes(), raw)
-        original_native = native.read_bytes()
-        appended = original_native.splitlines()[-1] + b'\n{"type":'
         native.write_bytes(original_native + appended)
         self.assertEqual(self.capture(receipt, source), result)
         native.write_bytes(original_native.replace(b"private synthetic text", b"changed historical text") + appended)

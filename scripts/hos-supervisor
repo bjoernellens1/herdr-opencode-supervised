@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS activations(
     created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(project, signal_id));
 CREATE TABLE IF NOT EXISTS verified_activation_feeds(
     attempt_id TEXT PRIMARY KEY, observation_id INTEGER NOT NULL, account_scope TEXT);
+CREATE TABLE IF NOT EXISTS verified_claude_renewed_failures(
+    signal_id INTEGER PRIMARY KEY, attempt_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS local_bootstraps(
     id TEXT PRIMARY KEY, project TEXT NOT NULL, request_id TEXT NOT NULL,
     previous_holder TEXT, previous_generation INTEGER NOT NULL,
@@ -915,6 +917,23 @@ def recovery_exhaustion(db, project, source, now, *, require_authority=False):
             return exhaustion_for_expired_codex_recovery(db, project, current, now)
         return None
     pin = (current["holder"], current["generation"])
+    if source == "claude":
+        # A failure received during takeover stays linked to that verified activation across long resets.
+        renewed = db.execute("SELECT attempt_id FROM verified_claude_renewed_failures WHERE signal_id=?",
+                             (current["id"],)).fetchone()
+        if renewed is not None:
+            owner = owner_row(db, project)
+            activation = verified_claude_activation(db, project, owner, pin)
+            if (activation is None or activation["id"] != renewed["attempt_id"]
+                    or not is_verified_feed_row(current, source, pin)):
+                return None
+            if owner["generation"] != activation["generation"] and db.execute(
+                    "SELECT 1 FROM activation_rebinds WHERE project=? AND activation_id=? "
+                    "AND generation=? AND terminal=?",
+                    (project, activation["id"], owner["generation"], activation["terminal"]),
+            ).fetchone() is None:
+                return None
+            return current
     if now - current["ts"] < DEFAULT_QUOTA_MAX_AGE:
         if not require_authority:
             return current
@@ -959,6 +978,47 @@ def claude_recovery_matches_session(detail, *exhaustions):
     return all(isinstance(original, dict) and set(original) == {"error", "session_id"}
                and original["error"] in ("rate_limit", "billing_error")
                and original["session_id"] == recovered["session_id"] for original in originals)
+
+
+def verified_claude_activation(db, project, owner, pin):
+    if owner is None or owner["state"] not in ("active", "managed_handback_pending"):
+        return None
+    generation = owner["generation"]
+    activation = db.execute(
+        "SELECT a.* FROM activations a JOIN verified_activation_feeds f ON f.attempt_id=a.id "
+        "WHERE a.project=? AND a.state='active' AND a.source='claude' AND a.cloud_holder=? "
+        "AND a.cloud_generation=? AND a.local_holder=? AND (a.generation=? OR EXISTS ("
+        "SELECT 1 FROM managed_handbacks h WHERE h.project=a.project AND h.generation=? "
+        "AND h.state='aborted' AND h.activation_id=a.id AND h.local_holder=a.local_holder "
+        "AND h.cloud_holder=a.cloud_holder))",
+        (project, *pin, owner["holder"], generation, generation - 1),
+    ).fetchone()
+    if activation is None:
+        return None
+    if owner["state"] == "managed_handback_pending":
+        staged = handback_row(db, "managed_handbacks", project, generation)
+        if (staged is None or (staged["state"], staged["activation_id"], staged["cloud_holder"]) !=
+                ("pending", activation["id"], pin[0]) or owner["pending_holder"] != pin[0]):
+            return None
+    return activation
+
+
+def claude_reexhaustion_activation(db, project, owner, pin, detail, dedupe, now):
+    activation = verified_claude_activation(db, project, owner, pin)
+    if activation is None:
+        return None
+    recovered = activation_feed_row(db, project, "claude", now)
+    if (recovered is None or recovered["kind"] != "quota_recovered"
+            or not claude_recovery_matches_session(recovered["detail"], detail)):
+        return None
+    failure = handover_json(detail)
+    if dedupe != f'{failure["session_id"]}|{failure["error"]}':
+        return None
+    try:
+        require_handback_recovery(db, activation, recovered["id"], now, require_fresh=False)
+    except Conflict:
+        return None
+    return activation["id"]
 
 
 def cmd_signal(args):
@@ -1006,6 +1066,7 @@ def cmd_signal(args):
     dedupe = args.dedupe or uuid.uuid4().hex
     storage_key = dedupe
     supersedes_recovery = None
+    claude_renewal = None
     db = connect(args.project)
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -1033,9 +1094,13 @@ def cmd_signal(args):
         elif expected_pin != (None, None) and (
             row is None or (row["holder"], row["generation"], row["state"]) != (*expected_pin, "active")
         ):
-            db.rollback()
-            print(json.dumps({"stale": True}))
-            return EXIT_OK
+            # The verified Claude session may fail again while waiting for handback.
+            if args.source == "claude":
+                claude_renewal = claude_reexhaustion_activation(db, args.project, row, pin, detail, dedupe, time.time())
+            if claude_renewal is None:
+                db.rollback()
+                print(json.dumps({"stale": True}))
+                return EXIT_OK
         if account_scope is not None:
             other_scope = db.execute(
                 "SELECT 1 FROM quota_account_evidence q JOIN signals s ON s.id=q.signal_id "
@@ -1103,6 +1168,8 @@ def cmd_signal(args):
             record.update(natural_key=dedupe, recovery_id=recovery_id)
         if (exhaustion and pinned) or args.expect_unmanaged:
             db.execute("INSERT INTO quota_owner_pins VALUES (?,?,?,?)", (cur.lastrowid, *pin, dedupe))
+        if claude_renewal is not None:
+            db.execute("INSERT INTO verified_claude_renewed_failures VALUES (?,?)", (cur.lastrowid, claude_renewal))
         if account_scope is not None:
             db.execute("INSERT INTO quota_account_evidence(signal_id, scope) VALUES (?,?)",
                        (cur.lastrowid, account_scope))

@@ -90,9 +90,12 @@ HOS_SUPERVISOR_PROJECT=project-name HOS_SUPERVISOR_ID=claude:owner HOS_SUPERVISO
 The overlay passes `--pinned` for both hooks. A missing, incomplete or invalid
 pin produces a short diagnostic and no quota write. The session keeps its
 original holder and generation through takeover. The ledger refuses new
-exhaustion from a retired holder and allows the original observer to recover
-only the matching current episode. This ties evidence to the HOS holder
-selected at launch. Account authentication remains the Claude client's responsibility.
+exhaustion from a retired holder outside the verified handback flow. During
+that flow, a new failure from the native session selected for the exact local
+activation replaces its currently matched recovery. The same pinned session
+can then recover the new episode. If an approved abort advanced the local
+generation, recovery requires the audited rebind of the original local
+launch. Account authentication remains the Claude client's responsibility.
 
 The bundled overlay passed this private interactive fixture with Claude Code
 2.1.345 and a scripted loopback provider.
@@ -479,6 +482,21 @@ used five loopback requests.
 
 ```bash
 python3 -B tests/fixtures/private_claude_handover.py --quota-handback \
+  --claude /absolute/path/to/claude
+```
+
+A second 429 from that exact native Claude session invalidates the previously
+staged recovery. The pending handback still needs an approved abort before a
+fresh stage. The repeat-exhaustion replay aborts, verifies rebind against the
+original stand-in local launch, and ages the private quota episode by three
+days. A successful turn in the same Claude session then records a fresh
+recovery linked to the second failure. The controller refuses the first
+recovery at restage, claims generation 4 using the fresh observation, and
+preserves the checkpoint and pending report. The replay used seven scripted
+loopback requests. It uses no authenticated provider or local model.
+
+```bash
+python3 -B tests/fixtures/private_claude_handover.py --quota-repeat-exhaustion \
   --claude /absolute/path/to/claude
 ```
 

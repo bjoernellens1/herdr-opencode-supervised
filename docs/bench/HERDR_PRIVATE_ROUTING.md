@@ -716,6 +716,28 @@ The probe uses a known host key and stages only the native binary and a
 synthetic terminal probe. Continuous production sampling and per-worker
 resource attribution remain open.
 
+### Memory for a scoped remote worker
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --linux-ssh --linux-worker-scope-memory \
+  --hc /absolute/path/to/hc --ssh-host approved-linux-alias
+```
+
+On 2026-12-13, the authenticated two-host Linux fixture launched one
+revision-pinned CPU worker in a transient systemd user scope. The destination
+bound the approved spawn and exact Herdr terminal to the host boot ID, PID
+start time, scope invocation and cgroup inode. The worker completed during
+the transport cut and replayed its report after reconnect to the original
+parent. The destination refused a changed memory binding and returned
+7,557,120 bytes of aggregate `memory.current` for the pinned cgroup.
+
+The source retained one report and one acknowledgment. The destination
+checkout stayed clean, the worker scope unloaded, and the private cores and
+scratch were removed. This measures a scoped worker through an explicit
+destination-local probe. Production worker display and continuous sampling
+remain open.
+
 ### Preserve a partial edit through a transport cut
 
 ```bash

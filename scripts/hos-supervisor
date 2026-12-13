@@ -2668,6 +2668,11 @@ def transcript_capture_binding(raw, ref, project, checkpoint, source_sha256=None
         if not handover_branch(branch):
             return "conflicting"
         fields.add("branch")
+    if source == "opencode" and "worker_branch" in header:
+        worker_branch = header["worker_branch"]
+        if legacy_opencode or (worker_branch is not None and not handover_branch(worker_branch)):
+            return "conflicting"
+        fields.add("worker_branch")
     expected = {"name": header.get("assignment"), "task": ref["task"], "source": source, "session": session}
     if (any(header.get(key) != value for key, value in native_header.items())
             or header.get("project") != project or header.get("task") != ref["task"]

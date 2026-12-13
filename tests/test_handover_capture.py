@@ -263,6 +263,49 @@ class NativeHandoverCapture(unittest.TestCase):
         self.git("-C", str(self.worktree), "checkout", "--detach", "-q", self.git("rev-parse", "HEAD").strip())
         self.assertIn("revision does not match", self.capture(expect=2))
 
+    def test_opencode_capture_refuses_a_same_revision_branch_alias(self):
+        self.write_record(transcript_branch="refs/heads/approved")
+        self.git("-C", str(self.worktree), "switch", "-q", "-c", "alias")
+        self.assertIn("branch does not match", self.capture(expect=2))
+
+    def test_opencode_capture_records_worker_branch_for_revision_matched_checkpoints(self):
+        self.write_record(transcript_branch=None)
+        detached = self.capture()
+        self.git("-C", str(self.worktree), "switch", "-q", "-c", "approved")
+        self.write_record(transcript_branch="refs/heads/approved")
+        approved = self.capture()
+        self.assertNotEqual(detached["evidence"], approved["evidence"])
+        self.assertIsNone(json.loads((self.artifacts / detached["evidence"]["path"]).read_bytes().splitlines()[0])["worker_branch"])
+        self.assertEqual(json.loads((self.artifacts / approved["evidence"]["path"]).read_bytes().splitlines()[0])["worker_branch"],
+                         "refs/heads/approved")
+        (self.artifacts / "PLAN.md").write_text(self.plan)
+        checkpoint = {
+            "repository": "team/hos", "revision": self.git("rev-parse", "HEAD").strip(),
+            "branch": "refs/heads/approved",
+            "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(self.plan.encode()).hexdigest()},
+            "tasks": [{"id": TASK, "title": "Verify proof", "state": "active", "acceptance": ["Verify native capture."]}],
+            "pending_decisions": [], "assignments": [approved["assignment"]],
+            "evidence": [approved["evidence"], detached["evidence"]],
+        }
+        self.supervisor("init", "--holder", "codex")
+
+        def verify(sequence, *, branch=None):
+            payload = dict(checkpoint)
+            if branch:
+                payload["branch"] = branch
+            else:
+                payload.pop("branch")
+            args = ("--checkout", str(self.worktree)) if branch else ()
+            self.supervisor("handover-save", "--holder", "codex", "--generation", "1",
+                            "--expect-sequence", str(sequence), *args, data=payload)
+            evidence = self.supervisor("handover-context", "--artifact-root", str(self.artifacts))["verification"]["evidence"]
+            return [evidence[result["evidence"]["id"]]["status"] for result in (approved, detached)]
+
+        self.assertEqual(verify(0, branch="refs/heads/approved"), ["verified", "verified"])
+        self.git("-C", str(self.worktree), "switch", "-q", "-c", "alias")
+        self.assertEqual(verify(1, branch="refs/heads/alias"), ["verified", "verified"])
+        self.assertEqual(verify(2), ["verified", "verified"])
+
     def test_missing_and_ambiguous_evidence_is_not_guessed(self):
         self.write_record(session=None)
         self.assertIn("no recorded OpenCode session", self.capture(expect=2))

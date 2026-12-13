@@ -3688,6 +3688,8 @@ def lease_hold(args):
         update_record(args.name, expected_pi_turn=turn, **fields)
 
     transcript_revision = rec.get("transcript_revision")
+    transcript_branch = rec.get("transcript_branch")
+    branch_pinned = "transcript_branch" in rec
     pi_anchor = pi_capture = None
 
     def checkout_revision():
@@ -3696,6 +3698,15 @@ def lease_hold(args):
         except (OSError, sp.SubprocessError):
             return None
         return revision if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision) else None
+
+    def checkout_branch():
+        try:
+            branch = git(ns.worktree, "symbolic-ref", "--quiet", "--no-recurse", "HEAD", clean_env=True)
+        except sp.CalledProcessError as error:
+            return None if error.returncode == 1 else ""
+        except (OSError, UnicodeError, sp.SubprocessError):
+            return ""
+        return branch if branch.startswith("refs/heads/") else ""
 
     def attest_pi(spec, *, completed):
         # Called while the worker still owns the checkout lock. A continuation
@@ -3721,19 +3732,29 @@ def lease_hold(args):
             return
 
     def track(state, **fields):
-        nonlocal transcript_revision
+        nonlocal transcript_revision, transcript_branch, branch_pinned
         if state == "running" and harness == "opencode":
             current = checkout_revision()
-            if not ns.resume_session and not Path(ns.log).exists():
-                transcript_revision = current
-            elif current != transcript_revision:
+            fresh = not ns.resume_session and not Path(ns.log).exists()
+            branch_pinned = branch_pinned or fresh
+            branch = checkout_branch() if branch_pinned else None
+            if fresh:
+                transcript_revision = current if branch != "" else None
+                transcript_branch = branch or None
+            elif current != transcript_revision or (branch_pinned and branch != transcript_branch):
                 transcript_revision = None
+                transcript_branch = None
             fields["transcript_revision"] = transcript_revision
+            if branch_pinned:
+                fields["transcript_branch"] = transcript_branch
         update(state=state, **fields)
 
     def finish(**fields):
-        if harness == "opencode" and transcript_revision and checkout_revision() != transcript_revision:
+        if (harness == "opencode" and transcript_revision and
+                (checkout_revision() != transcript_revision or (branch_pinned and checkout_branch() != transcript_branch))):
             fields["transcript_revision"] = None
+            if branch_pinned:
+                fields["transcript_branch"] = None
         update(finished=time.time(), **fields)
 
     try:

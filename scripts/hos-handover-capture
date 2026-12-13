@@ -397,6 +397,7 @@ def export(args):
     if source != "pi" and not isinstance(path, str):
         raise ValueError("assignment has no recorded native log")
     binding = {"project": args.project, "task": task, "assignment": name}
+    opencode_branch_pinned = False
     if source in ("codex", "claude"):
         revision = record.get("revision")
         if stored_project != args.project or record.get("task") != task:
@@ -419,15 +420,24 @@ def export(args):
         if revision is not None and (not STORE["handover_match"](revision, STORE["HANDOVER_REVISION"])
                                      or git_revision(worktree) != revision):
             raise ValueError("OpenCode transcript revision does not match its current worktree")
+        opencode_branch_pinned = revision is not None and "transcript_branch" in record
+        branch = record.get("transcript_branch")
+        if opencode_branch_pinned and ((branch is not None and not STORE["handover_branch"](branch))
+                                       or STORE["cloud_git_branch"](worktree) != branch):
+            raise ValueError("OpenCode transcript branch does not match its current worktree")
         raw = native_log(state, name, Path(path))
         count = matching_metadata(raw, session)["assistant_events"]
         header = {"type": "session", "sessionID": session}
         if revision is not None:
             header["revision"] = revision
+        if opencode_branch_pinned:
+            header["worker_branch"] = branch
         marker = {"type": "text", "sessionID": session}
         source_sha256 = hashlib.sha256(raw).hexdigest()
     if revision is not None and git_revision(worktree) != revision:
         raise ValueError("native assignment worktree revision changed during capture")
+    if opencode_branch_pinned and STORE["cloud_git_branch"](worktree) != branch:
+        raise ValueError("OpenCode assignment worktree branch changed during capture")
     if source == "pi":
         info = worktree.stat()
         if record["pi_transcript"]["checkout"] != [info.st_dev, info.st_ino]:

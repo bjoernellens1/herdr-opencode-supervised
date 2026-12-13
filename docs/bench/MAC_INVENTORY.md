@@ -356,6 +356,12 @@ PID during generation. This verifies ANE participation for the short
 smoke. Sustained serving, broader task acceptance, compiled context
 occupancy and coexistence remain open.
 
+The original Qwen3.5-2B control also passed after all its files were
+reverified. It returned `Paris.` with 16 token IDs in 9.804 seconds
+including compilation and loading. Native pressure stayed normal
+through cleanup. This control requested CPU and ANE compute units.
+The two sizes used different smoke prompts.
+
 The checksum-verified oMLX 0.8.6rc1 read-only preview then reported 47%
 system-wide memory free, warning pressure, and a one-byte safe-tier
 ceiling under the dynamic limit. The Qwen3.8 model estimate was

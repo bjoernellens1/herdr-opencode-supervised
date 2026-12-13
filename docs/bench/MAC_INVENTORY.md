@@ -249,8 +249,75 @@ test discovery:
 python3 -B -m unittest discover -s tests -p test_mac_mlkv_smoke.py -v
 ```
 
-The fixture's live macOS pressure handling, Seatbelt enforcement, native
-Swift build, model execution and ANE placement remain unverified.
+### Matched ANE observer benchmark
+
+[The frozen HOS cases](mac-ane-cases.json) cover source provenance,
+delivery failures, causal uncertainty, conflicting reports, authorized
+routing and escalation. Freeze the prompts on the scoring host and
+transfer the output without its answer key to the Mac.
+
+```sh
+python3 -B docs/bench/mac-ane-bench.py freeze \
+  --cases docs/bench/mac-ane-cases.json > observer-prompts.json
+```
+
+Build [the paired Swift adapter](mac-ane-bench.swift) as `hos-ane-bench`
+from the same CoreMLLLM pin and offline cache. Add an executable product
+named `hos-ane-bench` for `HOSANEBench`. The target uses the same
+CoreMLLLM and Tokenizers dependencies as the smoke target. Copy the
+adapter to `Sources/HOSANEBench/main.swift`. The native runner compiles
+the four pinned Core ML chunks per batch. It loads one model at a time
+and uses the pinned tokenizer's non-thinking chat template, greedy
+decoding and a 48-token generation cap. Both pinned generators reset
+their inference state at the start of every case. Two six-case batches
+reverse the model order.
+
+```sh
+python3 -B docs/bench/mac-ane-bench.py run \
+  --prompts observer-prompts.json --runner "$runner" \
+  --model-08b "$model_08b" --tokenizer-08b "$tokenizer_08b" \
+  --model-2b "$model_2b" --tokenizer-2b "$tokenizer_2b" \
+  --output "$new_receipt_directory"
+```
+
+Score `campaign.json` on the scoring host.
+
+```sh
+python3 -B docs/bench/mac-ane-bench.py score \
+  --cases docs/bench/mac-ane-cases.json --campaign "$campaign"
+```
+
+Acceptance requires one bare JSON object with the correct state, source
+line and escalation flag. First-token latency and turn time come from the
+same native monotonic clock. Occupied time includes each batch's Core ML
+compile and model load, and excludes staging the pinned input files.
+Process RSS is a sampled host measurement. System memory and swap samples
+describe whole-machine headroom. The benchmark records no per-device
+energy attribution.
+
+On the M5 Pro, both pinned models completed all 12 cases at normal
+memory pressure. The per-case prompt token counts matched at 147–183
+tokens. A separate reviewer graded shuffled answers without model labels
+or timing and agreed with every acceptance decision.
+
+| Observable | Qwen3.5-0.8B MLKV | Qwen3.5-2B |
+| --- | ---: | ---: |
+| Accepted cases | 3/12 | 1/12 |
+| Valid case schema | 8/12 | 5/12 |
+| Required escalations proposed in valid answers | 1/6 | 0/6 |
+| Median time to first token | 2.44 s | 5.90 s |
+| Median turn time | 2.85 s | 7.00 s |
+| Occupied time per accepted case | 15.26 s | 100.24 s |
+| Peak sampled process RSS | 537 MiB | 1,101 MiB |
+| Minimum reported system memory free | 72% | 62% |
+| Sampled swap growth | 0 | 0 |
+
+Both models recommended continuing on the case where the newest guard
+reported warning. Nine responses used code fences and each also missed
+at least one required answer field. Keep both models as benchmark
+candidates. A production observer needs materially stronger authority,
+provenance and escalation decisions. Thinking mode, other conversions,
+compiled context utilization and simultaneous GPU load remain open.
 
 ## Next acceptance gates
 
@@ -368,4 +435,29 @@ ceiling under the dynamic limit. The Qwen3.8 model estimate was
 11,391,895,840 bytes. Two subsequent previews at normal pressure after
 the ANE smokes reported 80% free and safe-tier ceilings of
 10,303,963,976 and 10,397,844,296 bytes. Each preview detached its
-private disk image. The GPU smoke remains pending.
+private disk image.
+
+### Private 13 GiB oMLX override
+
+The pinned oMLX 0.8.6rc1 runtime accepted
+`--memory-guard-gb 13` as a custom 13 GiB ceiling. The tests used
+Apple's default Metal limits, one inference slot, the 65,536-token
+configuration, and speculation off. The pinned Qwen3.8 35B 2-bit model
+passed all nine file digest checks before loading.
+
+| Smoke at the custom ceiling | Automatic tool | Named tool | Plain text |
+| --- | ---: | ---: | ---: |
+| Prompt tokens | 367 | 367 | 45 |
+| Returned tokens | 128 | 128 | 2 |
+| Request wall time including load | 8.17 s | 6.06 s | 5.08 s |
+| Native MLX allocation peak | 10.80 GiB | 10.80 GiB | 10.27 GiB |
+| Minimum reported host memory free | 27% | 31% | 29% |
+| Peak sampled swap growth | 21.25 MiB | 0 MiB | 0.50 MiB |
+
+Both tool requests returned the same repetitive text up to their
+token cap and produced zero tool calls. The plain text request
+returned `LIME` and stopped normally. All three receipts sampled GPU
+submission from the owned server and verified listener closure.
+These runs verified model loading and short text generation. Tool
+reliability, agent task acceptance and long-context occupancy remain
+open.

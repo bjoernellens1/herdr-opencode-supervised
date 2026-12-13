@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.machinery
@@ -83,6 +84,8 @@ class Lane:
     def __init__(self, path, port):
         self.hos = SimpleNamespace(METRICS=path, PORTS={'gpu': port})
         self.active = 0
+        self.mutex = threading.Lock()
+        self.failed_opencode_attempts = set()
     def begin(self, _):
         self.active += 1
         return True
@@ -126,6 +129,42 @@ def fixture(mode, deadlines, status, expected_phase):
                     client.close()
                     proxy.shutdown()
                     upstream.shutdown()
+
+@contextlib.contextmanager
+def shared_opencode_probe(check, *, upstream_handler=Upstream, gateway_handler=gw.Handler):
+    with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as lifetime:
+        upstream = lifetime.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), upstream_handler))
+        lane = gw.Lane(SimpleNamespace(METRICS=pathlib.Path(tmp) / "metrics.jsonl",
+                                      PORTS={"gpu": upstream.server_port}, preempt_requested=lambda _: False,
+                                      shared_opencode_attempt=check), "gpu")
+        lane.owner_running = lambda: True  # Private provider standing in for an existing owner.
+        admissions = []
+        original_begin = lane.begin
+
+        def begin(model):
+            admissions.append(model)
+            return original_begin(model)
+
+        lane.begin = begin
+        handler = type("SharedOpenCodeProbe", (gateway_handler,), {"lane": lane})
+        proxy = lifetime.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), handler))
+        for server in (proxy, upstream):
+            server.daemon_threads = True
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+            thread.start()
+            lifetime.callback(thread.join, 2)
+            lifetime.callback(server.shutdown)
+
+        def post(client, mode, token, **extra_headers):
+            client.request("POST", "/v1/chat/completions", body=mode, headers={
+                "X-HOS-OpenCode-Worker": "scoped-worker", "X-HOS-OpenCode-Attempt": token, **extra_headers})
+            return client.getresponse()
+
+        def client():
+            return contextlib.closing(http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=2))
+
+        yield client, post, admissions
+
 
 class WatchdogTests(unittest.TestCase):
     def test_request_deadlines(self):
@@ -305,6 +344,117 @@ class WatchdogTests(unittest.TestCase):
                 self.assertEqual(post("finished-stream", "fresh")[0], 200)
                 self.assertEqual(failed, {"lost": True, "unfinished": True, "fresh": False})
                 self.assertEqual(len(admissions), 4)
+
+    def test_shared_opencode_retry_stays_fenced_when_registry_write_fails(self):
+        old, fresh = "a" * 32, "b" * 32
+        registered = {old: False}
+        failed_writes = []
+
+        def check(name, token, *, mark_failed=False):
+            self.assertEqual(name, "scoped-worker")
+            if mark_failed:
+                failed_writes.append(token)
+                raise OSError(errno.ENOSPC, "scripted registry write failure")
+            return registered[token]
+
+        with shared_opencode_probe(check) as (client, post, admissions):
+            delivery = None
+            with client() as conn, contextlib.suppress(http.client.RemoteDisconnected):
+                response = post(conn, "device-lost", old)
+                delivery = response.status, json.loads(response.read())["error"]["code"]
+            self.assertTrue(failed_writes)
+            self.assertFalse(registered[old])
+            with client() as conn:
+                retry = post(conn, "finished-stream", old)
+                self.assertEqual((retry.status, retry.getheader("X-Should-Retry")), (503, "false"))
+                self.assertEqual(json.loads(retry.read())["error"]["code"], "opencode_attempt_failed")
+            self.assertEqual(len(admissions), 1)
+            registered.clear()
+            registered[fresh] = False
+            with client() as conn:
+                followup = post(conn, "finished-stream", fresh)
+                self.assertEqual(followup.status, 200)
+                self.assertIn(b"finish_reason", followup.read())
+            self.assertEqual(len(admissions), 2)
+            self.assertEqual(delivery, (503, "device_lost"))
+
+    def test_shared_opencode_done_without_finish_fences_before_http_closes(self):
+        token = "c" * 32
+        sent_done, release_http = threading.Event(), threading.Event()
+        failed = {}
+
+        class HeldHTTP(Upstream):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.send_frame(b"data: [DONE]\n\n")
+                sent_done.set()
+                if release_http.wait(4):
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+
+        def check(name, token, *, mark_failed=False):
+            if mark_failed:
+                failed[name, token] = True
+            return failed.get((name, token), False)
+
+        with shared_opencode_probe(check, upstream_handler=HeldHTTP) as (client, post, admissions):
+            with client() as first, client() as retry:
+                try:
+                    interrupted = post(first, "early-done", token)
+                    self.assertEqual(interrupted.status, 200)
+                    self.assertEqual(interrupted.read(len(b"data: [DONE]\n\n")), b"data: [DONE]\n\n")
+                    self.assertTrue(sent_done.wait(1))
+                    refused = post(retry, "retry", token)
+                    self.assertEqual((refused.status, refused.getheader("X-Should-Retry")), (503, "false"))
+                    self.assertEqual(json.loads(refused.read())["error"]["code"], "opencode_attempt_failed")
+                    self.assertEqual(len(admissions), 1)
+                finally:
+                    release_http.set()
+
+    def test_downstream_final_write_error_does_not_retire_shared_opencode_attempt(self):
+        token = "d" * 32
+        marked = []
+
+        class BreakFinalChunk:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __getattr__(self, name):
+                return getattr(self.stream, name)
+
+            def write(self, data):
+                if data == b"0\r\n\r\n":
+                    raise BrokenPipeError("scripted downstream disconnect")
+                return self.stream.write(data)
+
+        class DownstreamDisconnect(gw.Handler):
+            def do_POST(self):
+                if self.headers.get("X-Test-Abandon-Response") == "1":
+                    self.wfile = BreakFinalChunk(self.wfile)
+                super().do_POST()
+
+        def check(name, token, *, mark_failed=False):
+            if mark_failed:
+                marked.append((name, token))
+            return (name, token) in marked
+
+        with shared_opencode_probe(check, gateway_handler=DownstreamDisconnect) as (client, post, admissions):
+            with client() as conn:
+                disconnected = post(conn, "finished-stream", token, **{"X-Test-Abandon-Response": "1"})
+                self.assertEqual(disconnected.status, 200)
+                with self.assertRaises(http.client.IncompleteRead) as closed:
+                    disconnected.read()
+                self.assertIn(b'"finish_reason":"stop"', closed.exception.partial)
+            with client() as conn:
+                next_request = post(conn, "finished-stream", token)
+                self.assertEqual(next_request.status, 200)
+                self.assertIn(b"finish_reason", next_request.read())
+            self.assertEqual(len(admissions), 2)
+            self.assertEqual(marked, [])
 
     def test_native_device_loss_keeps_shared_lease_and_reports_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as owner:

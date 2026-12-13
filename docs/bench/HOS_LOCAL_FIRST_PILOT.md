@@ -75,12 +75,26 @@ python3 -B docs/bench/hos-local-first-e1.py --approved-managed-window \
   --request-id "$approved_request_id"
 ```
 
-Check the source revision, prompt and index digests across both receipts and
-confirm both checkouts match their staged baselines. Create opaque review
-IDs for the visible answers, record their hashes, and hide the arm names and
-receipts from the reviewer. Record the independent verdicts against the
-frozen rubric before unblinding timing, model and token counts. The
-provider-free and scripted controls qualify the tooling only.
+Prepare the review packet offline after both measured captures finish.
+
+```bash
+python3 -B docs/bench/hos-local-first-e1-review.py \
+  --cloud-capture "$cloud_capture" --local-capture "$local_capture" \
+  --local-checkout "$local_checkout" --output "$review_packet"
+```
+
+The verifier matches the frozen revision, prompt and index across receipts,
+checks the clean local checkout and the cloud receipt's recorded checkout
+check, and matches both answers to native evidence. It requires a completed
+live cloud turn and native local gateway requests. The review copies omit
+absolute checkout prefixes from citations and use random filenames.
+
+Share only `review/` and the frozen rubric, and check the answers for any
+self-identifying wording before sharing. Keep `operator-key.json` private.
+It maps the review IDs to their captures and records the original and review
+copy digests. Record the independent verdicts before unblinding model,
+timing and token counts. The provider-free and scripted controls qualify the
+tooling only.
 
 ## Run and score
 

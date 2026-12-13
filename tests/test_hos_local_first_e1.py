@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 
 DRIVER = runpy.run_path(str(Path(__file__).resolve().parents[1] / "docs/bench/hos-local-first-e1.py"))
+REVIEW = runpy.run_path(str(Path(__file__).resolve().parents[1] / "docs/bench/hos-local-first-e1-review.py"))
 SID = "ses_1234567890AB"
 ROOT = Path("/private/public-e1")
 PROMPT = b"Read the approved evidence.\n"
@@ -131,3 +132,77 @@ class LocalFirstE1Tests(unittest.TestCase):
                                  {"native_requests": 2, "local_prompt_tokens": None,
                                   "local_generated_tokens": None, "cached_prompt_tokens": None,
                                   "reasoning_tokens": None, "gateway_session_digest_verified": False})
+
+
+class LocalFirstE1ReviewTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        self.cloud, self.local, self.output = root / "cloud", root / "local", root / "packet"
+        self.cloud.mkdir()
+        self.local.mkdir()
+        prompt = (b"Trace an asynchronous HOS assignment from CLI creation through the Herdr terminal, lease acquisition "
+                  b"and terminal-state persistence. Give a compact trace with exact source lines. Make no edits.\n")
+        sha = DRIVER["sha"]
+        common = dict(source_revision=DRIVER["REVISION"], prompt_sha256=sha(prompt), source_index_sha256="b" * 64,
+                      checkout_unchanged=True)
+        self.enterContext(patch.dict(REVIEW["DRIVER"], frozen_checkout=lambda _: common["source_index_sha256"]))
+        cloud_answer = b"See /scratch/checkout/scripts/hos:12."
+        native = b"\n".join(json.dumps(event).encode() for event in (
+            {"type": "thread.started", "thread_id": "some-thread"},
+            {"type": "turn.started"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": cloud_answer.decode()}},
+            {"type": "turn.completed", "usage": {"input_tokens": 2, "cached_input_tokens": 0, "output_tokens": 1}},
+        ))
+        self.cloud_receipt = dict(common, schema_version=1, arm="cloud-first", task="E1", mode="live", completed=True,
+                                  provider_retry_policy="native-default", provider_requests=None,
+                                  sparse_patterns=["/*", "!/PLAN.md", "!/docs/bench/"],
+                                  enrollment_session_matched=True, permission_preflight=True, native_turns=1, exit_code=0,
+                                  native_usage=REVIEW["EVAL"]["codex_receipt"](native, cloud_answer)[0],
+                                  native_receipt_sha256=sha(native), visible_result_sha256=sha(cloud_answer))
+        (self.cloud / "prompt.txt").write_bytes(prompt)
+        (self.cloud / "result").write_bytes(cloud_answer)
+        (self.cloud / "native.jsonl").write_bytes(native)
+        snapshot = example_export()
+        snapshot["messages"][0]["text"] = prompt.decode().rstrip()
+        local_answer = f"Read {ROOT}/scripts/hos:34."
+        snapshot["messages"][-2]["content"][-1]["text"] = local_answer
+        (self.local / "native-export.json").write_text(json.dumps(snapshot))
+        (self.local / "answer.txt").write_text(local_answer)
+        local_receipt = dict(common, state="ready_for_blind_grading", activation_native_session_match=True,
+                             normal_idle_cleanup_verified=True, native_turn=0, native_core="core",
+                             native_terminal="terminal", activation_id="activation", gpu_invocation="gpu",
+                             gateway_invocation="gateway", profile_sha256="a" * 64, native_requests=1,
+                             native_request_ids=["r1"], gateway_session_digest_verified=False,
+                             local_prompt_tokens=None, local_generated_tokens=None, cached_prompt_tokens=None,
+                             reasoning_tokens=None, native_session=SID, native_prompt_sha256=sha(prompt.rstrip()),
+                             visible_result_sha256=sha(local_answer.encode()))
+        (self.local / "receipt.json").write_text(json.dumps(local_receipt))
+
+    def prepare(self):
+        (self.cloud / "receipt.json").write_text(json.dumps(self.cloud_receipt))
+        REVIEW["prepare"](self.cloud, self.local, ROOT, self.output)
+
+    def test_only_opaque_answers_in_review_directory(self):
+        self.prepare()
+        key_path = self.output / "operator-key.json"
+        self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
+        key = json.loads(key_path.read_text())
+        copies = {path.name: path.read_bytes() for path in (self.output / "review").iterdir()}
+        self.assertEqual(copies.keys(), key.keys())
+        self.assertEqual(set(copies.values()), {b"See scripts/hos:12.", b"Read scripts/hos:34."})
+        self.assertEqual({row["arm"] for row in key.values()}, {"cloud-first", "local-first"})
+        for alias, answer in copies.items():
+            self.assertRegex(alias, r"^[a-f0-9]{32}\.txt$")
+            self.assertEqual(key[alias]["review_copy_sha256"], DRIVER["sha"](answer))
+
+    def test_refuses_scripted_capture_and_changed_answer(self):
+        self.cloud_receipt["mode"] = "scripted"
+        with self.assertRaisesRegex(RuntimeError, "completed live"):
+            self.prepare()
+        self.cloud_receipt["mode"] = "live"
+        (self.local / "answer.txt").write_text("Altered local result")
+        with self.assertRaisesRegex(RuntimeError, "differs from its native export"):
+            self.prepare()
+        self.assertFalse(self.output.exists())

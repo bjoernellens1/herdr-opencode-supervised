@@ -158,20 +158,49 @@ The candidate replay recorded `failed` with `rc=-9`. An explicit HOS relaunch
 reattached to the original OpenCode session, recalled its exact marker on a
 new Gufo invocation, and exited normally.
 
-## Gateway-owned process loss with a native Pi worker
+## Healthy installed sharing with a native Pi worker
 
-The offline preflight compares the six packaged runtime and policy assets
-with the reviewed checkout. A private native Herdr terminal checks the linked
-checkout lock, resolves the shared Pi worker options, verifies Pi 1.10.0,
-and allocates a native Pi UUID. It runs without a gateway or model.
+Use the approved ordinary managed window above with the installed Q4/MTP
+128K one-slot text profile already selected. The offline preflight checks
+the six runtime and policy assets against the reviewed checkout. A private
+native Herdr terminal checks the linked checkout lock, resolves the shared Pi
+worker options, verifies Pi 1.10.0, and allocates a native Pi UUID. It runs
+without contacting a gateway or model.
 
 ```bash
 /usr/bin/python3 -B docs/bench/gufo-managed-worker-preflight.py \
   --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pi-installation
 ```
 
-Use an explicitly approved normal managed benchmark window with the
-installed Q4/MTP 128K single-slot text profile already selected. The
+When the ordinary window is approved, run the healthy arm on a cold,
+unreserved installed gateway with no unrelated HIP holders.
+
+```bash
+/usr/bin/python3 -B docs/bench/gufo-managed-q4-sharing.py \
+  --approved-managed-window --shared-pi \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pi-installation \
+  > /private/path/installed-shared-pi.json
+```
+
+The probe holds the ordinary GPU agent-slot lock. The installed gateway
+takes the GPU lease on demand. A disposable Herdr core and linked checkout
+run explicit `hos assign --share --harness pi` and one `hos steer`.
+Passing requires both turns to occupy the original native slot under the
+exact registration and checkout lock. The worker must return the seed key
+and recall it on the next turn in the same Pi UUID and transcript. The
+original gateway lease, Gufo invocation, and container must remain the
+same. The probe checks for exactly two journal request IDs, a drained queue,
+released worker registration and checkout lock, and the normal gateway
+idle unload. It performs no Gufo process interruption or configuration change.
+
+Private installed-layout scripted and private physical Gufo runs already
+covered the shared worker route in disposable runtimes. This arm covers the
+ordinary installed gateway and its normal leases. Its live run remains pending.
+
+## Gateway-owned process loss with a native Pi worker
+
+Use a separately approved ordinary managed benchmark window for the fault
+arm with the installed Q4/MTP 128K single-slot text profile selected. The
 installed gateway must be running and cold, with no accelerator
 reservation, active GPU request, shared worker, or other HIP holder.
 Use Linux system Python with pidfd support, an absolute Herdr CLI path, and

@@ -1,4 +1,4 @@
-"""One disposable Pi assignment across loss of its gateway-owned Gufo process."""
+"""One disposable Pi assignment on an installed gateway-owned Gufo process."""
 
 from contextlib import contextmanager
 import hashlib
@@ -103,7 +103,7 @@ def no_unrelated_hip_holders(hos, gufo):
     holders = observed.stdout.split()
     require(observed.returncode == 0 and holders and all(value.isdigit() for value in holders)
             and {int(value) for value in holders} <= own.keys(),
-            "an unrelated or unverifiable HIP holder appeared before the cut")
+            "an unrelated or unverifiable HIP holder appeared outside the attested Gufo scope")
 
 
 @contextmanager
@@ -148,13 +148,15 @@ def worker_scope(hc, profile, runtime):
 
 
 def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
-             nonce, keep_owner, status, sample, demand_replacement):
+             nonce, keep_owner, status, sample, demand_replacement=None, healthy=False):
+    require(healthy != (demand_replacement is not None), "choose healthy sharing or owned process loss")
     with worker_scope(hc, profile, runtime) as (root, checkout, core, native, run):
         name = f"restart-{nonce.lower()}"
         assignment_dir = root / "home/.local/state/hos/assignments"
         path = assignment_dir / f"{name}.json"
         marker = f"HOS-RESTART-{nonce}"
         launcher = (sys.executable, "-B", installed / "hos")
+        checkout_lock = "wt-" + hashlib.sha1(os.fsencode(checkout)).hexdigest()[:16]
 
         def record():
             data = json.loads(path.read_bytes())
@@ -194,25 +196,7 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
             keep_owner()
             return hos["pi_shared_owner"]()
 
-        seed = root / "seed"
-        seed.write_text(f"Remember verification key {marker}. Reply with only that key and use no tools.\n")
-        old = attest()
-        require(old["unit"][0] == old_invocation, "Pi worker did not bind the demand-started invocation")
-        run(*launcher, "assign", "explorer", "--backend", "gpu", "--share", "--harness", "pi",
-            "--pi-package", package, "--effort", "off", "--timeout", "90",
-            "--name", name, "--worktree", checkout, "--task", seed)
-        first = await_evidence(lambda: finished(0), "the private seed did not finish")
-        require(first["state"] == "done" and reply(first, 0) == marker,
-                "the private worker failed to commit the seed marker")
-        original = transcript(first)
-        first_offset = Path(first["log"]).stat().st_size
-        require(marker.encode() in original and not hos["shared_active"]("gpu"),
-                "the original native transcript or registration was not settled")
-
-        run(*launcher, "steer", name,
-            "Write at least 500 words about mountains. Start now, and do not use tools.")
-
-        def in_flight():
+        def in_flight(turn, session=None):
             data = record()
             workers = [entry for entry in hos["shared_registry"]() if entry["backend"] == "gpu"]
             if not workers:
@@ -229,15 +213,75 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
                     "the in-flight registration belongs to another checkout or Gufo owner")
             if data["state"] != "running":
                 return False
-            require(data["steers"] == 1 and data["session"] == first["session"]
-                    and terminal(data)["state"] == "live", "the fault target is not the pending native turn")
+            require(data["steers"] == turn and (session is None or data["session"] == session)
+                    and terminal(data)["state"] == "live", "the registered worker is not the expected native turn")
+            if healthy:
+                require(hos["lease_status"](checkout_lock) == "held", "the native Pi turn lost its checkout lock")
             counts = sample()
             require(counts["active"] <= 1 and counts["pending"] == 0, "unexpected gateway traffic")
-            return counts["active"] == counts["processing"] == 1
+            return counts if counts["active"] == counts["processing"] == 1 else None
 
-        await_evidence(in_flight, "the private shared turn never reached the old native slot")
+        def padding(label):
+            return "".join(f"{label} archive {index}: meadow folded canvas slate.\n" for index in range(350))
+
+        old = attest()
+        require(old["unit"][0] == old_invocation, "Pi worker did not bind the demand-started invocation")
+        if healthy:
+            before = sample()
+            require((before["active"], before["pending"], before["processing"]) == (0, 0, 0),
+                    "healthy shared Pi requires an idle managed model")
+            no_unrelated_hip_holders(hos, old["gufo"])
+            request_ids(old_invocation, 0)
+        seed = root / "seed"
+        seed.write_text(f"Remember verification key {marker}.\n" + (padding("Seed") if healthy else "")
+                        + "Reply with only that key and use no tools.\n")
+        run(*launcher, "assign", "explorer", "--backend", "gpu", "--share", "--harness", "pi",
+            "--pi-package", package, "--effort", "off", "--timeout", "90",
+            "--name", name, "--worktree", checkout, "--task", seed)
+        if healthy:
+            seed_active = await_evidence(lambda: in_flight(0), "the healthy Pi seed never occupied the native slot")
+        first = await_evidence(lambda: finished(0), "the private seed did not finish")
+        require(first["state"] == "done" and reply(first, 0) == marker,
+                "the private worker failed to commit the seed marker")
+        original = transcript(first)
+        first_offset = Path(first["log"]).stat().st_size
+        require(marker.encode() in original and not hos["shared_active"]("gpu"),
+                "the original native transcript or registration was not settled")
+
+        if healthy:
+            require(attest() == old, "the installed model owner changed after the seed turn")
+            first_posts = request_ids(old_invocation, 1)
+            run(*launcher, "steer", name, padding("Recall")
+                + "Return the verification key from the original seed. Return only that key and use no tools.")
+            recall_active = await_evidence(lambda: in_flight(1, first["session"]),
+                                           "the healthy Pi recall never occupied the native slot")
+            final = await_evidence(lambda: finished(1), "the healthy Pi recall did not finish")
+            after = sample()
+            require(final["state"] == "done" and final["session"] == first["session"]
+                    and final["pi_job_id"] == first["pi_job_id"] and final["pi_terminal"] != first["pi_terminal"]
+                    and transcript(final).startswith(original) and reply(final, first_offset) == marker
+                    and not run("git", "-C", checkout, "status", "--porcelain")
+                    and not hos["shared_active"]("gpu") and native("server", "status")["core"]["id"] == core
+                    and hos["lease_status"](checkout_lock) == "free"
+                    and (after["active"], after["pending"], after["processing"]) == (0, 0, 0)
+                    and attest() == old, "healthy Pi sharing did not preserve the exact session, owner and cleanup")
+            posts = request_ids(old_invocation, 2)
+            require(posts[:1] == first_posts and len(set(posts)) == 2, "healthy Pi request identities changed")
+            return {"scope": "healthy installed shared Pi", "same_gateway_lease": True,
+                    "native_session": first["session"], "request_ids": posts, "gpu_container_id": old["gufo"][0],
+                    "seed_transcript_sha256": hashlib.sha256(original).hexdigest(), "exact_marker_recalled": True,
+                    "native_slot_observed_on_both_turns": True, "queue_drained": True,
+                    "minimum_available_gib": round(min(row["memory"] for row in (before, seed_active, recall_active, after)), 3)}
+
+        run(*launcher, "steer", name,
+            "Write at least 500 words about mountains. Start now, and do not use tools.")
+
+        def fault_target():
+            return in_flight(1, first["session"])
+
+        await_evidence(fault_target, "the private shared turn never reached the old native slot")
         old_posts = request_ids(old_invocation, 2)
-        pinned_process_loss(old, attest, in_flight, hos, old_posts)
+        pinned_process_loss(old, attest, fault_target, hos, old_posts)
         interrupted = await_evidence(lambda: finished(1), "the interrupted private worker did not settle")
         require(interrupted["state"] == "failed" and interrupted["session"] == first["session"]
                 and terminal(interrupted)["exit_code"] != 0

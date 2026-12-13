@@ -81,7 +81,7 @@ class LinkedQuota:
                 self.session, payload = self.hook["poll_scoped_codex"](connection, count(1), self.scope, self.session)
         except self.hook["CodexAccountError"] as exc:
             raise RuntimeError(f"private Codex account attestation failed: {exc}") from None
-        require(self.hook["fresh_scoped_windows"](payload, time.time())
+        require(self.hook["scoped_observation_deadline"](payload, time.time()) is not None
                 and payload["result"]["ordinaryUsageAllowed"] is True,
                 "same-account quota is unavailable for the synthetic exhaustion episode")
         return self.hook["codex_snapshot"](payload)

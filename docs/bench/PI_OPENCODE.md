@@ -243,6 +243,27 @@ leases release. One subsequent `hos steer` returns the exact key from a new
 terminal using the original assignment, checkout, Pi UUID, and transcript.
 The provider receives exactly three requests.
 
+### Gateway stream completion
+
+```bash
+HOS_TEST_PI_PACKAGE=/absolute/path/to/pi-installation \
+  python3 -B -m unittest discover -s tests -p test_shared_gateway_lifecycle.py -k terminal
+```
+
+This private CPU test uses the real HOS gateway handler, a scripted
+loopback upstream, and the pinned Pi 1.10.0 package. Both Pi gateway
+routes pass complete `Content-Length` and chunked responses. The gateway
+streams partial text promptly and releases the finish event, usage, and
+`[DONE]` in order after the upstream body completes and the watchdog
+clears. Chunked responses require valid chunk delimiters and a complete
+final trailer block. Truncated responses and watchdog timeouts withhold
+the success events. A provider error still reaches the client.
+
+On the previous gateway, native Pi reported success after a complete
+SSE ending arrived inside a truncated HTTP body. With the new check, the
+same response commits an assistant error. A separately requested turn
+then completes through the private gateway on the same Pi UUID.
+
 ## Managed launcher check
 
 ```bash

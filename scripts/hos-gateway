@@ -540,16 +540,53 @@ class SSEProgress:
             self.prefill_tokens = processed - cache
             self.prompt_time_ms = elapsed
 
+class PiHTTPResponse(http.client.HTTPResponse):
+    """Require complete chunk framing before Pi can receive its final SSE event."""
+
+    MAX_LINE = 65536
+    CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]+)(?:[ \t]*;[^\r\n]*)?")
+    TRAILER = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\r\n]*")
+
+    def chunk_line(self):
+        line = self.fp.readline(self.MAX_LINE + 1)
+        if len(line) > self.MAX_LINE:
+            raise http.client.LineTooLong("Pi HTTP chunk or trailer line")
+        if not line.endswith(b"\r\n"):
+            raise http.client.IncompleteRead(b"")
+        return line[:-2]
+
+    def _read_next_chunk_size(self):
+        match = self.CHUNK_SIZE.fullmatch(self.chunk_line())
+        if match is None:
+            raise http.client.IncompleteRead(b"")
+        return int(match[1], 16)
+
+    def _read_and_discard_trailer(self):
+        while line := self.chunk_line():
+            if not self.TRAILER.fullmatch(line):
+                raise http.client.IncompleteRead(b"")
+
+    def _get_chunk_left(self):
+        if self.chunk_left == 0:
+            # The standard reader discards these two bytes without checking them.
+            if self._safe_read(2) != b"\r\n":
+                raise http.client.IncompleteRead(b"")
+            self.chunk_left = None
+        return super()._get_chunk_left()
+
+
 class PiSSEStream:
-    """Keep terminal Gufo events private until the exact [DONE] event arrives."""
+    """Buffer Pi's terminal events until the upstream HTTP response completes."""
 
     MAX_EVENT = 1 << 20
     EVENT_END = re.compile(rb"\r?\n\r?\n")
+    FINISH_REASONS = {"stop", "end", "length", "tool_calls", "function_call", "content_filter", "network_error"}
 
     def __init__(self):
         self.pending = bytearray()
         self.finish = bytearray()
         self.completed = False
+        self.failed = False
 
     def feed(self, chunk):
         search = max(0, len(self.pending) - 3)
@@ -569,15 +606,22 @@ class PiSSEStream:
         return output
 
     def forward(self, event, output):
-        lines = (line.removeprefix(b"\xef\xbb\xbf") for line in event.splitlines())
+        if self.failed:
+            return
+        lines = [line.removeprefix(b"\xef\xbb\xbf") for line in event.splitlines()]
         payload = b"\n".join(line[5:].removeprefix(b" ") for line in lines
                             if line.startswith(b"data:")).strip()
+        if self.completed:
+            if payload:
+                raise http.client.HTTPException("unexpected Pi SSE data after [DONE]")
+            return
         if payload == b"[DONE]":
-            output.extend(self.finish)
-            self.finish.clear()
-            output.extend(event)
+            if not self.finish:
+                raise http.client.HTTPException("Pi SSE stream ended without a finish reason")
+            self.buffer_finish(event)
             self.completed = True
             return
+        terminal = False
         if payload:
             try:
                 frame = json.loads(payload)
@@ -585,17 +629,35 @@ class PiSSEStream:
                 raise http.client.HTTPException("invalid Pi SSE event") from exc
             if not isinstance(frame, dict):
                 raise http.client.HTTPException("invalid Pi SSE event")
+            if frame.get("error") is not None or any(line.startswith(b"event:") and line[6:].strip() == b"error"
+                                                     for line in lines):
+                self.failed = True
+                output.extend(event)
+                return
             choices = frame.get("choices")
-            terminal = isinstance(choices, list) and any(
-                isinstance(choice, dict) and choice.get("finish_reason") is not None for choice in choices)
-        else:
-            terminal = False
-        if not self.completed and (terminal or self.finish):
-            if len(self.finish) + len(event) > self.MAX_EVENT:
-                raise http.client.HTTPException("oversized Pi SSE finish")
-            self.finish.extend(event)
+            reasons = ([choice["finish_reason"] for choice in choices
+                        if isinstance(choice, dict) and choice.get("finish_reason") is not None]
+                       if isinstance(choices, list) else [])
+            if reasons:
+                if (len(reasons) != 1 or not isinstance(reasons[0], str)
+                        or reasons[0] not in self.FINISH_REASONS or self.finish):
+                    raise http.client.HTTPException("invalid Pi SSE finish reason")
+                terminal = True
+        if terminal or self.finish:
+            self.buffer_finish(event)
         else:
             output.extend(event)
+
+    def buffer_finish(self, event):
+        if len(self.finish) + len(event) > self.MAX_EVENT:
+            raise http.client.HTTPException("oversized Pi SSE finish")
+        self.finish.extend(event)
+
+    def take_finish(self):
+        if not self.completed or self.pending.strip() or self.failed:
+            return None
+        finish, self.finish = self.finish, bytearray()
+        return finish or None
 
 
 class _WatchdogAborted(Exception):
@@ -875,6 +937,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 conn = http.client.HTTPConnection("127.0.0.1", lane.hos.PORTS[lane.backend], timeout=timeout)
             if pi_registration is not None or pi_chat:
+                conn.response_class = PiHTTPResponse
                 if conn.sock is None:
                     conn.connect()
                 try:
@@ -931,11 +994,17 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if phase is not None:
                     raise _WatchdogAborted(phase)
-            if pi_stream is not None and not pi_stream.completed:
-                # EOF can end a close-delimited upstream response after the model
-                # dies. Leave the downstream chunked response incomplete in that case.
-                self.close_connection = True
-                return
+            if pi_stream is not None:
+                terminal = pi_stream.take_finish()
+                if terminal is None:
+                    # A dropped close-delimited response can reach EOF without finishing.
+                    self.close_connection = True
+                    return
+                # Pi's SDK exits on [DONE], before it can verify downstream HTTP framing.
+                # Release the terminal events only after upstream framing and the watchdog pass.
+                tail += terminal
+                del tail[:-262144]
+                self.wfile.write(b"%x\r\n" % len(terminal) + terminal + b"\r\n")
             self.wfile.write(b"0\r\n\r\n")
             conn.close()
             if data:

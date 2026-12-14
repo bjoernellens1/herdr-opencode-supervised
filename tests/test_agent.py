@@ -112,7 +112,7 @@ class Agent(unittest.TestCase):
     def test_strict_auto_foreground_uses_pi_gateway_on_gpu(self):
         settings = {"HOS_WORKER_HARNESS_POLICY": "pi-only", "HOS_PI_PACKAGE": "/opt/pi"}
         args = argparse.Namespace(dir=self.tmp.name, backend="auto", role="explorer", name="pi-chat",
-                                  npu_profile=None, opencode=None, harness=None)
+                                  npu_profile=None, opencode=None, harness=None, exit_after_idle=0)
         with patch.object(hos, "host_env", return_value=settings), \
              patch.object(hos, "pi_driver") as driver, \
              patch.object(hos.Path, "resolve", lambda path, **_: path), \
@@ -122,6 +122,26 @@ class Agent(unittest.TestCase):
         driver.return_value.package_cli.assert_called_once_with(Path("/opt/pi"))
         self.assertEqual(start.call_args.args[1:4], ("pi-chat", "explorer", Path("/opt/pi")))
         opencode.assert_not_called()
+
+    def test_auto_closing_pi_worker_template_is_rejected_before_launch(self):
+        for policy, harness in (("pi-only", None), ("mixed", "pi")):
+            with self.subTest(policy=policy):
+                settings = {"HOS_WORKER_HARNESS_POLICY": policy, "HOS_PI_PACKAGE": "/opt/pi"}
+                args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role="implementer", name=None,
+                                          npu_profile=None, opencode=None, harness=harness, pi_package="/opt/pi",
+                                          exit_after_idle=300)
+                with patch.object(hos, "host_env", return_value=settings), \
+                     patch.object(hos, "assignment_operator") as register, \
+                     patch.object(hos, "acquire") as acquire, \
+                     patch.object(hos.Path, "resolve", lambda path, **_: path), \
+                     patch.object(hos, "pi_driver") as driver, \
+                     patch.object(hos, "run_pi_interactive", return_value=0) as start:
+                    with self.assertRaisesRegex(ValueError, "hos assign.*--harness pi.*--pi-writable-file"):
+                        hos.agent(args)
+                register.assert_not_called()
+                acquire.assert_not_called()
+                driver.assert_not_called()
+                start.assert_not_called()
 
     def test_managed_chat_config_limits_provider_models_and_role(self):
         for backend, model, role, port in (

@@ -193,10 +193,12 @@ back to `mixed` and restart the gateway to restore mixed routing.
 - `hos assign` and `hos worker` use Pi for GPU, NPU and automatic routing. For
   writes, declare each existing path with `--pi-writable-file`. Shared admission
   requires `--share` and a compatible gateway-owned GPU invocation.
-- `hos chat` and the standard Herdr foreground templates open a tool-free Pi
-  conversation on the active supported GPU profile. Use `hos assign` to give Pi
-  access to files or tests in an approved linked worktree. Managed Agent Chat
-  keeps its separate project-owner approval and exact Send and Stop controls.
+- `hos chat` and the `local-chat` Herdr template open a tool-free Pi conversation
+  on the active supported GPU profile. Legacy auto-closing worker templates such
+  as `hc run implementer <task>` are rejected before launch if they select Pi.
+  Use `hos assign --harness pi` or an approved managed Pi spawn for worktree tasks.
+  Managed Agent Chat keeps its separate project-owner approval and exact Send
+  and Stop controls.
 - The local Pi supervisor requires the qualified Q8/MTP 256K one-slot text
   profile. It reports ready only after the actual Pi session and tool bridge are
   live. Automatic failover has no eligible local supervisor on a Q4-only host.

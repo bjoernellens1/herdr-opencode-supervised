@@ -2454,6 +2454,11 @@ def agent(args):
                 or getattr(args, "exit_after_idle", None) != 0):
             raise ValueError("Pi supervisor requires an explicit persistent Q8 GPU activation")
     elif pi_interactive:
+        # Herdr worker templates set a positive idle cutoff and expect tool execution.
+        if (getattr(args, "exit_after_idle", None) or 0) > 0:
+            raise ValueError("Pi foreground sessions are text-only. For worker tasks use `hos assign --harness pi` "
+                             "with `--pi-writable-file` for each approved existing write target, or an approved "
+                             "managed Pi spawn. Use `hos chat` for conversation.")
         if backend != "gpu" or not pi_package or args.opencode or args.npu_profile:
             raise ValueError("Interactive Pi requires GPU and a pinned Pi package. Use hos worker for the NPU.")
     elif harness == "pi":

@@ -24,8 +24,11 @@ class CloudResumeTools(unittest.TestCase):
         self.nonce = "a" * 32
         self.revision = "b" * 40
         self.checkout = str(Path.cwd())
+        profile = self.root / "host.env"
+        profile.write_text("HOS_WORKER_HARNESS_POLICY=mixed\n")
         self.env = {"HOS_SUPERVISOR_PROJECT": "fixture", "HOS_SUPERVISOR_ID": "claude:private",
                     "HOS_SUPERVISOR_GEN": "3", "HOS_SUPERVISOR_STATE_DIR": str(self.root / "state"),
+                    "HOS_HOST_ENV": str(profile),
                     "HOS_MCP_CLOUD_RESUME_NONCE": self.nonce, "HOS_MCP_CLOUD_RESUME_MANIFEST": str(self.manifest_path)}
         self.receipt = {"project": "fixture", "holder": "claude:private", "provider": "claude", "generation": 3,
                         "checkpoint_sequence": 4, "attempt": "1" * 32, "nonce": self.nonce,

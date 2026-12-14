@@ -652,6 +652,15 @@ the private Splash processes have exited before detaching the image and
 releasing both leases. Rollback removes the private job definition and
 profile. The original weights and private service logs are retained.
 
+Add `--idle-seconds 300` to `prepare` to enable the pinned oMLX runtime's
+per-model idle eviction. The option accepts whole seconds from 1 to 86,400
+and is disabled by default. To change it, stop and roll back the old profile
+before preparing a new one. The native engine checks the period after requests
+release their leases, including streamed requests. An idle unload leaves the
+loopback service and both accelerator leases in place. The next request loads
+the model again. The native memory enforcer checks loaded idle models about
+every 10 seconds, so the eviction time is approximate.
+
 The ready status supplies the PID and port used by the private Pi and native
 Herdr qualification fixtures. Look in the state directory's
 `service-error.log` if startup is refused. Unresolved process or mount

@@ -68,7 +68,8 @@ class InstallRoundTrip(unittest.TestCase):
         scripts = ("hos hos-supervisor hos-activate hos-quota-hook gpu-server npu-server hos-mirror hos-dash "
                    "hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval "
                    "hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution "
-                   "hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py hos-pi-acp hos-native-report "
+                   "hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py hos-pi-acp "
+                   "hos-pi-supervisor-bridge hos-native-report "
                    "hos-remote-scope "
                    "hos_pi_worker.py hos_gpu_activity.py hos_xdna_activity.py hos_overlap_measure.py")
         for n in scripts.split():
@@ -84,6 +85,7 @@ class InstallRoundTrip(unittest.TestCase):
         extension = repo / "pi-extensions/hos-numbered-read.mjs"
         extension.parent.mkdir()
         extension.write_text("// fixture Pi extension\n")
+        (extension.parent / "hos-supervisor.mjs").write_text("// fixture Pi supervisor extension\n")
         (repo / "context" / "extensions.json").write_text('{"ext": "repo"}')
         (repo / "context" / "claude-mem.json").write_text('{"mem": "repo"}')
         (repo / "config" / "opencode.json").write_text('{"models": "release"}')
@@ -418,16 +420,18 @@ cat <<'STATUS'"""))
             self.assertEqual(os.readlink(bindir / n), str(lib / n))
         driver = repo / "scripts" / "hos_pi_worker.py"
         self.assertEqual((lib / driver.name).read_bytes(), driver.read_bytes())
-        for name in ("hos-pi-acp", "hos-native-report", "hos-remote-scope"):
+        for name in ("hos-pi-acp", "hos-pi-supervisor-bridge", "hos-native-report", "hos-remote-scope"):
             self.assertEqual((lib / name).read_bytes(), (repo / "scripts" / name).read_bytes())
             self.assertTrue(os.access(lib / name, os.X_OK))
-        extension = repo / "pi-extensions/hos-numbered-read.mjs"
-        self.assertEqual((lib / extension.name).read_bytes(), extension.read_bytes())
+        for name in ("hos-numbered-read.mjs", "hos-supervisor.mjs"):
+            extension = repo / "pi-extensions" / name
+            self.assertEqual((lib / extension.name).read_bytes(), extension.read_bytes())
         self.assertEqual((lib / "context" / "extensions.json").read_text(), '{"ext": "repo"}')
         self.assertEqual((lib / "context" / "claude-mem.json").read_text(), '{"mem": "repo"}')
         m = next((self.tmp / "state" / "repair-backups").iterdir()) / "manifest.txt"
         for rel in ("lib/hos-activate\t", "bin/hos-activate\t", "lib/hos-context\t", "lib/hos-context-eval\t",
-                    "lib/hos_pi_worker.py\t", "lib/hos-numbered-read.mjs\t", "lib/hos-remote-scope\t",
+                    "lib/hos_pi_worker.py\t", "lib/hos-numbered-read.mjs\t", "lib/hos-supervisor.mjs\t",
+                    "lib/hos-pi-supervisor-bridge\t", "lib/hos-remote-scope\t",
                     "bin/hos-context\t", "bin/hos-context-eval\t",
                     "context/extensions.json\t", "context/claude-mem.json\t", "context/release-extensions.json\t"):
             self.assertIn(rel, m.read_text(), rel)

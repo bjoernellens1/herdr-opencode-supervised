@@ -46,11 +46,12 @@ class InstallShTest(unittest.TestCase):
         self.assertTrue(os.access(home / LIB / "hos", os.X_OK))
         driver = ROOT / "scripts/hos_pi_worker.py"
         self.assertEqual((home / LIB / driver.name).read_bytes(), driver.read_bytes())
-        for name in ("hos-pi-acp", "hos-native-report", "hos-remote-scope"):
+        for name in ("hos-pi-acp", "hos-pi-supervisor-bridge", "hos-native-report", "hos-remote-scope"):
             self.assertEqual((home / LIB / name).read_bytes(), (ROOT / "scripts" / name).read_bytes())
             self.assertTrue(os.access(home / LIB / name, os.X_OK))
-        extension = ROOT / "pi-extensions/hos-numbered-read.mjs"
-        self.assertEqual((home / LIB / extension.name).read_bytes(), extension.read_bytes())
+        for name in ("hos-numbered-read.mjs", "hos-supervisor.mjs"):
+            extension = ROOT / "pi-extensions" / name
+            self.assertEqual((home / LIB / extension.name).read_bytes(), extension.read_bytes())
         profiler_sources = [ROOT / "scripts" / f"hos_rocp_{name}.py"
                             for name in ("session", "unit", "activity", "lifecycle", "clock")]
         profiler_sources.append(ROOT / "docs/bench/gufo-profiler-clock.py")

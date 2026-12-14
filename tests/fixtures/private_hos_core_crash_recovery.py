@@ -61,6 +61,8 @@ import time
 
 if {survive_holder!r}:
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    if {scoped!r}:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
 locks = [open(path, "a") for path in {list(map(str, locks))!r}]
 for lock in locks:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -148,7 +150,8 @@ def seal_checkpoint(checkout, revision, ctl):
     ctl("ack", "fixture-acknowledged", *pin)
 
 
-def probe(hc, outside_netns, outside_pidns, *, holder_loss=False, scoped_root=None, exit_receipt_crash=False):
+def probe(hc, outside_netns, outside_pidns, *, holder_loss=False, scoped_root=None, exit_receipt_crash=False,
+          stock_opencode=False):
     scoped = scoped_root is not None
     fail_unless(outside_netns != os.readlink("/proc/self/ns/net")
                 and (outside_pidns == os.readlink("/proc/self/ns/pid")) == scoped
@@ -179,7 +182,8 @@ def probe(hc, outside_netns, outside_pidns, *, holder_loss=False, scoped_root=No
             return json.loads(run(hc, "--json", *args))
 
         def ctl(*args, data=None, expect=0):
-            output = run(sys.executable, "-B", str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, *args,
+            controller_script = INSTALLED_ACTIVATION.with_name("hos-supervisor") if stock_opencode else SCRIPTS / "hos-supervisor"
+            output = run(sys.executable, "-B", str(controller_script), "--project", PROJECT, *args,
                          data=data, expect=expect)
             return json.loads(output) if output else None
 
@@ -208,24 +212,44 @@ def probe(hc, outside_netns, outside_pidns, *, holder_loss=False, scoped_root=No
                     == ("fixture-pending", None, None),
                     "the original acknowledged and pending reports were not distinct")
         event = {"hook_event_name": "StopFailure", "session_id": "private-crash-fixture", "error": "rate_limit"}
-        run(sys.executable, "-B", str(SCRIPTS / "hos-quota-hook"), "claude", "--pinned", data=json.dumps(event))
+        quota = INSTALLED_ACTIVATION.with_name("hos-quota-hook") if stock_opencode else SCRIPTS / "hos-quota-hook"
+        run(sys.executable, "-B", str(quota), "claude", "--pinned", data=json.dumps(event))
         exhausted, = ctl("signals", "--source", "claude")
         fail_unless(exhausted["kind"] == "quota_exhausted", "pinned quota event was not recorded")
 
         version = run(hc, "-V").strip()
         if holder_loss:
             fail_unless(version == "hc 0.1.23", "holder-loss evidence requires the pinned Herdr-core 0.1.23 CLI")
+        activation = INSTALLED_ACTIVATION if scoped else ACTIVATION
+        if stock_opencode:
+            from private_hos_stock_holder_candidate import (
+                OPENCODE, observe_stock, setup_stock, stock_launcher_command, terminate_exact,
+            )
+
+            fail_unless(run(str(OPENCODE), "--version").strip() == "opencode v2.5.1",
+                        "holder loss requires the reviewed stock OpenCode 2.5.1 binary")
+            gateway, marker = setup_stock(root, checkout, env, stack, activation, live_start)
+            runtime = Path(env["XDG_RUNTIME_DIR"]) / "hos"
+            worktree_key = hashlib.sha1(os.fsencode(checkout), usedforsecurity=False).hexdigest()[:16]
+            locks = [runtime / "agent-gpu.lock", runtime / f"wt-{worktree_key}.lock"]
+            command = stock_launcher_command(activation)
         native("server", "start")
         stack.callback(native, "server", "stop")
         fail_unless(Path(env["HC_SOCKET"]).is_socket(), "Herdr did not bind the private socket")
-        candidate, marker, finish, locks = install_candidate(root, checkout, env, survive_holder=holder_loss, scoped=scoped)
-        activation = INSTALLED_ACTIVATION if scoped else ACTIVATION
-        watch = (*launcher_command(candidate, activation), "--project", PROJECT, "watch", "--source", "claude",
+        if not stock_opencode:
+            candidate, marker, finish, locks = install_candidate(root, checkout, env, survive_holder=holder_loss, scoped=scoped)
+            command = launcher_command(candidate, activation)
+        watch = (*command, "--project", PROJECT, "watch", "--source", "claude",
                  "--cloud-holder", CLOUD, "--generation", "1", "--local-holder", LOCAL,
                  "--worktree", str(checkout), "--revision", revision, "--wait", "20",
                  "--watch-timeout", "20", "--poll-interval", "1", *(("--linux-scope",) if scoped else ()))
         with subprocess.Popen(watch, cwd=repository, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launcher:
             try:
+                if stock_opencode:
+                    output, errors = launcher.communicate(timeout=29)
+                    fail_unless(launcher.returncode == -signal.SIGKILL and output,
+                                "installed stock OpenCode did not reach ready before the cut: "
+                                + errors.decode(errors="replace")[-800:])
                 wait_for(lambda: marker.is_file() and marker.stat().st_size > 0, "native candidate did not start")
                 attempt = ctl("activation-status")
                 path = state / "launches" / (attempt["id"] + ".json")
@@ -241,17 +265,29 @@ def probe(hc, outside_netns, outside_pidns, *, holder_loss=False, scoped_root=No
                 terminal = native("get", address)
                 before = native("server", "status")
                 marker_before = marker.read_bytes()
-                marker_data = json.loads(marker_before)
+                marker_data = ({"pid": terminal["pid"], "cwd": str(checkout)} if stock_opencode else json.loads(marker_before))
                 fail_unless(attempt["state"] == "reserved" and attempt["signal_id"] == exhausted["id"]
                             and intent["verified_feed"] is True and intent["core"] == before["core"]["id"]
                             and terminal["argv"] == intent["argv"] and terminal["labels"]["hos-activation"] == attempt["id"]
                             and terminal["state"] == "live" and all(map(lock_held, locks))
                             and (marker_data["pid"], marker_data["cwd"]) == (terminal["pid"], str(checkout)),
                             "the pending activation was not bound to the exact live native candidate")
-                launcher.kill()
-                output, errors = launcher.communicate(timeout=5)
-                fail_unless(launcher.returncode == -signal.SIGKILL and not output and not errors,
-                            "launcher did not die before its final reply")
+                if stock_opencode:
+                    fail_unless(json.loads(output) == {"attempt": attempt["id"], "terminal": address,
+                                                        "fault": "after_native_ready_before_activation_commit"},
+                                "the installed launcher died at another boundary")
+                    child, stock_proof = observe_stock(root, checkout, env, native, ctl, attempt, terminal,
+                                                       gateway, marker, wait_for, live_start)
+                    fail_unless(all(map(lock_held, locks)), "the stock OpenCode turn released its activation locks")
+                    (root / "candidate-started.json").write_text(json.dumps(marker_data))
+                    (root / "descendant.json").write_text(json.dumps({
+                        key: child[key] for key in ("descendant", "descendant_start")
+                    }))
+                else:
+                    launcher.kill()
+                    output, errors = launcher.communicate(timeout=5)
+                    fail_unless(launcher.returncode == -signal.SIGKILL and not output and not errors,
+                                "launcher did not die before its final reply")
             finally:
                 if launcher.poll() is None:
                     launcher.kill()
@@ -285,7 +321,7 @@ def probe(hc, outside_netns, outside_pidns, *, holder_loss=False, scoped_root=No
                         and live_start(original_pid) == core_start and no_holder["holder"] is None
                         and same_terminal(historical) and historical["reason"] == "holder_lost"
                         and historical["exit_code"] is None and historical["signal"] is None
-                        and live_start(worker_pid) == worker_start and all(map(lock_held, locks)),
+                        and (stock_opencode or live_start(worker_pid) == worker_start and all(map(lock_held, locks))),
                         "holder loss did not preserve the exact historical terminal and live candidate proof")
         else:
             os.kill(original_pid, signal.SIGKILL)
@@ -303,6 +339,32 @@ def probe(hc, outside_netns, outside_pidns, *, holder_loss=False, scoped_root=No
         reconcile = (sys.executable, "-B", str(activation), "--project", PROJECT,
                      "reconcile", "--attempt", attempt["id"], "--wait", "0")
         if scoped:
+            if stock_opencode:
+                early = json.loads(run(*reconcile))
+                fail_unless(early["state"] == "needs_reconciliation" and early["terminal"] == address
+                            and not path.with_suffix(".scope-exit.json").exists(),
+                            "stock holder loss supplied exit proof before an anchored observation")
+                witness = json.loads(path.with_suffix(".scope.json").read_bytes())
+                terminate_exact(worker_pid, worker_start, witness["cgroup"], live_start)
+                terminate_exact(child["pid"], child["start"], witness["cgroup"], live_start)
+                wait_for(lambda: not live_start(worker_pid) and not live_start(child["pid"]),
+                         "the exact installed candidate processes did not release their scope")
+                members = Path("/sys/fs/cgroup") / witness["cgroup"].lstrip("/") / "cgroup.procs"
+                wait_for(lambda: members.is_file() and members.read_text().split() == [str(child["descendant"])],
+                         "the enrolled scope did not retain only the detached fixture control")
+                fail_unless(not any(map(lock_held, locks)) and not gateway.errors, "the native candidate did not release its locks")
+                marker_data.update({key: child[key] for key in ("descendant", "descendant_start")})
+                with subprocess.Popen(["/usr/bin/sleep", "20"], start_new_session=True, env=env) as control:
+                    try:
+                        evidence = scoped_outcome(root, intent, path, historical, before, native, ctl, custody, pending,
+                                                  context_before, reports_before, marker_data, control, reconcile, run,
+                                                  exit_receipt_crash=exit_receipt_crash)
+                    finally:
+                        if control.poll() is None:
+                            control.terminate()
+                fail_unless(len(gateway.posts) == stock_proof["scripted_model_requests"] and not gateway.errors,
+                            "recovery launched an extra stock OpenCode request")
+                return {**evidence, **stock_proof, "model_requests": len(gateway.posts)}
             (root / "detach").touch()
             descendant_marker = root / "descendant.json"
 
@@ -570,7 +632,7 @@ sys.exit(main(sys.argv[3:]))
     return ["-c", wrapper, str(INSTALLED_ACTIVATION), attempt]
 
 
-def run_scoped(bwrap, base, temporary, launcher, *, exit_receipt_crash):
+def run_scoped(bwrap, base, temporary, launcher, *, exit_receipt_crash, stock_opencode=None):
     root = Path(temporary) / "fixture"
     root.mkdir(mode=0o700)
     runtime = Path("/run/user") / str(os.getuid())
@@ -585,10 +647,13 @@ def run_scoped(bwrap, base, temporary, launcher, *, exit_receipt_crash):
              "--scoped-holder-loss", "--scoped-root", str(root)]
     if exit_receipt_crash:
         inner.append("--exit-receipt-crash")
+    if stock_opencode is not None:
+        base += ["--ro-bind", str(stock_opencode), "/opencode"]
+        inner += ["--stock-opencode", "/opencode"]
     with subprocess.Popen([bwrap, *base, "--", "/usr/bin/python3", "-B", *inner]) as run:
         try:
             request = root / "cancel.json"
-            deadline = time.monotonic() + 42
+            deadline = time.monotonic() + (65 if stock_opencode else 42)
             while run.poll() is None and not request.exists() and time.monotonic() < deadline:
                 time.sleep(.025)
             if run.poll() is not None:
@@ -632,6 +697,7 @@ def main():
     parser.add_argument("--exit-receipt-crash", action="store_true",
                         help="kill the scoped reconciler after recording exit and before changing ownership")
     parser.add_argument("--installed-launcher", type=Path)
+    parser.add_argument("--stock-opencode", type=Path, help="verify real native startup and one scripted inference turn")
     parser.add_argument("--scoped-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--outside-pidns", help=argparse.SUPPRESS)
@@ -640,6 +706,10 @@ def main():
         parser.error("use an absolute path to the installed Herdr-core executable")
     if args.exit_receipt_crash and not args.scoped_holder_loss:
         parser.error("--exit-receipt-crash requires --scoped-holder-loss")
+    if args.stock_opencode is not None and (
+            not args.exit_receipt_crash or not args.stock_opencode.is_absolute()
+            or not args.stock_opencode.is_file() or not os.access(args.stock_opencode, os.X_OK)):
+        parser.error("--stock-opencode requires --scoped-holder-loss --exit-receipt-crash and an absolute executable")
     if args.outside_netns or args.outside_pidns:
         if not (args.outside_netns and args.outside_pidns):
             parser.error("the fixture must verify both private namespaces")
@@ -647,7 +717,8 @@ def main():
             parser.error("the scoped fixture requires private shared scratch")
         print(json.dumps(probe(str(args.hc), args.outside_netns, args.outside_pidns,
                                holder_loss=args.holder_loss or args.scoped_holder_loss,
-                               scoped_root=args.scoped_root, exit_receipt_crash=args.exit_receipt_crash), indent=2))
+                               scoped_root=args.scoped_root, exit_receipt_crash=args.exit_receipt_crash,
+                               stock_opencode=args.stock_opencode is not None), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap:
@@ -669,7 +740,8 @@ def main():
             launcher = launcher.resolve(strict=True)
             if launcher.name != "hos-activate" or not launcher.with_name("hos").is_file():
                 parser.error("use the installed hos-activate binary and its matching runtime directory")
-            return run_scoped(bwrap, base, temporary, launcher, exit_receipt_crash=args.exit_receipt_crash)
+            return run_scoped(bwrap, base, temporary, launcher, exit_receipt_crash=args.exit_receipt_crash,
+                              stock_opencode=args.stock_opencode.resolve(strict=True) if args.stock_opencode else None)
         command = [bwrap, "--unshare-pid", *base, "--", "/usr/bin/python3", "-B", str(fixture),
                    "--hc", "/hc", "--outside-netns", os.readlink("/proc/self/ns/net"),
                    "--outside-pidns", os.readlink("/proc/self/ns/pid")]

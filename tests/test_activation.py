@@ -17,6 +17,7 @@ from test_supervisor import SupBase
 RECOVERY_CHILD = Path(__file__).with_name("fixtures") / "recovery_process.py"
 QUOTA_HOOK = Path(__file__).resolve().parents[1] / "scripts" / "hos-quota-hook"
 SCOPE_DIGEST = "b" * 64
+MANAGED_LAUNCH_PIN = {"core": "a" * 32, "intent_sha256": "e" * 64}
 
 
 class ActivationController(SupBase):
@@ -51,6 +52,14 @@ class ActivationController(SupBase):
     def cancellation_pin(self, attempt):
         pin = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
         return dict(pin, core="a" * 32, terminal="t9", pid=1042, created_ms=123456, intent_sha256="e" * 64)
+
+    def managed_attempt(self, key):
+        return self.request("activation-reserve", "--signal-id", str(self.signal(key)),
+                            "--launch-pin", json.dumps(MANAGED_LAUNCH_PIN))["attempt"]
+
+    def launch_identity(self, attempt):
+        pin = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        return {**pin, **MANAGED_LAUNCH_PIN}
 
     def verify_owner(self, holder, generation, state="active", pending=None):
         owner = self.call("owner")
@@ -262,6 +271,175 @@ class ActivationController(SupBase):
         self.verify_owner("local-supervisor", 2)
         self.call("check", "--holder", "local-supervisor", "--generation", "2")
         self.call("check", "--holder", "codex:default", "--generation", "1", expect=3)
+
+    def test_managed_launch_grants_once_and_only_settles_exact_ready(self):
+        attempt = self.managed_attempt("managed-ready")
+        pin = self.launch_identity(attempt)
+        status = ("activation-launch-status", "--attempt", attempt["id"])
+        grant = ("activation-launch-grant", "--receipt", json.dumps(pin))
+        self.assertEqual(self.call(*status), dict(pin, state="prepared", submission_id=None))
+        self.call("activation-finalize", "--receipt", self.outcome(attempt, "ready", "t9"), expect=4)
+        self.call("activation-finalize", "--receipt", self.outcome(attempt, "absent"), expect=4)
+        self.call("activation-finalize", "--receipt", self.outcome(attempt, "unknown", "t9"), expect=4)
+        self.call("activation-launch-grant", "--receipt", json.dumps(dict(pin, intent_sha256="0" * 64)), expect=4)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.call(*grant), range(4)))
+        launch, = (result["launch"] for result in results if result["granted"])
+        self.assertRegex(launch["submission_id"], r"^[a-f0-9]{32}$")
+        self.assertEqual(launch, dict(pin, state="submitted", submission_id=launch["submission_id"]))
+        self.assertEqual([result["launch"] for result in results], [launch] * 4)
+        self.assertEqual(self.call(*status), launch)
+        self.call("activation-finalize", "--receipt", self.outcome(attempt, "unknown", "t9"), expect=4)
+        unobserved = self.call("activation-finalize", "--receipt", self.outcome(attempt, "unknown"))
+        self.assertIsNone(unobserved["terminal"])
+        self.verify_owner("codex:default", 2, "activation_pending", "local-supervisor")
+        ready = dict(pin, submission_id=launch["submission_id"], outcome="ready", terminal="t9", observed_terminal="t9")
+        command = "activation-launch-finalize"
+        unknown = dict(ready, outcome="unknown")
+        self.call(command, "--receipt", json.dumps(dict(unknown, terminal=None, observed_terminal=None)), expect=4)
+        self.call(command, "--receipt", json.dumps(dict(unknown, observed_terminal="t8")), expect=2)
+        self.call(command, "--receipt", json.dumps(dict(unknown, submission_id="0" * 32)), expect=4)
+        observed = self.call(command, "--receipt", json.dumps(unknown))
+        self.assertEqual((observed["state"], observed["terminal"]), ("needs_reconciliation", "t9"))
+        self.assertEqual(self.call(*status), launch)
+        self.assertEqual(self.call("activation-finalize", "--receipt", self.outcome(attempt, "unknown")), observed)
+        self.assertEqual(self.call("activation-finalize", "--receipt", self.outcome(attempt, "unknown", "t9")), observed)
+        self.call("activation-finalize", "--receipt", self.outcome(attempt, "unknown", "t8"), expect=4)
+        self.call(command, "--receipt", json.dumps(dict(ready, observed_terminal="t8")), expect=2)
+        self.call(command, "--receipt", json.dumps(dict(ready, submission_id="0" * 32)), expect=4)
+        self.call(command, "--receipt", json.dumps(dict(ready, observed_terminal="t8", terminal="t8")), expect=4)
+        finalized = self.call(command, "--receipt", json.dumps(ready))
+        self.assertEqual((finalized["state"], finalized["terminal"]), ("active", "t9"))
+        self.verify_owner("local-supervisor", 2)
+        self.assertEqual(self.call(*status), dict(launch, state="ready"))
+        journal = self.call("journal", "--tail", "100")
+        self.assertEqual(self.call(command, "--receipt", json.dumps(ready)), finalized)
+        self.assertEqual(self.call(*grant), {"granted": False, "launch": dict(launch, state="ready")})
+        self.assertEqual(self.call("journal", "--tail", "100"), journal)
+
+    def test_prepared_managed_bootstrap_can_roll_back_without_submission(self):
+        self.project = "managed-bootstrap"
+        self.env["HOS_SUPERVISOR_POLICY"] = "local-first"
+        reserve = ("bootstrap-reserve", "--request-id", "managed-fresh", "--generation", "0",
+                   "--local-holder", "local-supervisor", "--worktree", "/private/worktree",
+                   "--revision", "a" * 40, "--backend", "gpu", "--profile", "q8",
+                   "--lanes", json.dumps({"gpu": self.gpu}), "--approve")
+        attempt = self.call(*reserve, "--launch-pin", json.dumps(MANAGED_LAUNCH_PIN))["attempt"]
+        pin = self.launch_identity(attempt)
+        self.call(*reserve, "--launch-pin", json.dumps(dict(MANAGED_LAUNCH_PIN, core="0" * 32)), expect=4)
+        self.call("activation-cancel-reserve", "--receipt", json.dumps(self.cancellation_pin(attempt)), expect=4)
+        finalize = "activation-launch-finalize"
+        absent = dict(pin, submission_id=None, outcome="absent", terminal=None, observed_terminal=None)
+        unknown = self.call(finalize, "--receipt", json.dumps(dict(absent, outcome="unknown")))
+        self.assertEqual((unknown["state"], unknown["terminal"]), ("needs_reconciliation", None))
+        self.assertEqual(self.call("activation-launch-status", "--attempt", attempt["id"]),
+                         dict(pin, state="prepared", submission_id=None))
+        self.call(finalize, "--receipt", json.dumps(dict(absent, observed_terminal="t9")), expect=4)
+        rolled_back = self.call(finalize, "--receipt", json.dumps(absent))
+        self.assertEqual((rolled_back["trigger"], rolled_back["state"]), ("bootstrap", "rolled_back"))
+        self.verify_owner(None, 2, "unowned")
+        self.assertEqual(self.call("activation-launch-grant", "--receipt", json.dumps(pin)),
+                         {"granted": False, "launch": dict(pin, state="absent", submission_id=None)})
+        self.assertEqual(self.call(finalize, "--receipt", json.dumps(absent)), rolled_back)
+
+    def test_existing_unmanaged_attempt_keeps_legacy_finalize_after_migration(self):
+        exhausted = self.signal("unmanaged-launch-upgrade")
+        attempt = self.reserve(exhausted)["attempt"]
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("DROP TABLE activation_launches")
+        self.assertIsNone(self.call("activation-launch-status", "--attempt", attempt["id"]))
+        prior = self.request("activation-reserve", "--signal-id", str(exhausted),
+                             "--launch-pin", json.dumps(MANAGED_LAUNCH_PIN))
+        self.assertEqual(prior, {"status": "already_attempted", "attempt": attempt})
+        self.assertIsNone(self.call("activation-launch-status", "--attempt", attempt["id"]))
+        self.assertEqual(self.call("activation-finalize", "--receipt",
+                                   self.outcome(attempt, "ready", "terminal-1"))["state"], "active")
+
+    def test_managed_grant_and_prepared_rollback_have_one_winner(self):
+        attempt = self.managed_attempt("grant-rollback-race")
+        pin = self.launch_identity(attempt)
+        gate = Barrier(2)
+
+        def finish(command, receipt):
+            gate.wait(timeout=5)
+            return self.sup("--project", self.project, command, "--receipt", json.dumps(receipt), expect=None)
+
+        absent = dict(pin, submission_id=None, outcome="absent", terminal=None, observed_terminal=None)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            granting = pool.submit(finish, "activation-launch-grant", pin)
+            finalizing = pool.submit(finish, "activation-launch-finalize", absent)
+            granted, finalized = granting.result(), finalizing.result()
+        self.assertEqual(granted.returncode, 0, granted)
+        if json.loads(granted.stdout)["granted"]:
+            self.assertEqual(finalized.returncode, 4, finalized)
+            self.verify_owner("codex:default", 2, "activation_pending", "local-supervisor")
+        else:
+            self.assertEqual(finalized.returncode, 0, finalized)
+            self.verify_owner("codex:default", 3)
+
+    def test_database_fences_legacy_owner_updates_before_and_after_grant(self):
+        attempt = self.managed_attempt("downgrade-after-lost-grant")
+        pin = self.launch_identity(attempt)
+        status = ("activation-launch-status", "--attempt", attempt["id"])
+        grant = ("activation-launch-grant", "--receipt", json.dumps(pin))
+        for phase in ("prepared", "submitted"):
+            with self.subTest(phase=phase):
+                if phase == "submitted":
+                    self.sup("--project", self.project, *grant)
+                expected = self.call(*status)
+                self.assertEqual(expected["state"], phase)
+                with closing(sqlite3.connect(self.state / "supervisor.db")) as db:
+                    for holder, generation in (("local-supervisor", 2), ("codex:default", 3)):
+                        with self.assertRaisesRegex(sqlite3.IntegrityError, "managed activation must settle"), db:
+                            db.execute("UPDATE owner SET holder=?, generation=?, state='active', pending_holder=NULL, "
+                                       "updated=? WHERE project=?", (holder, generation, time.time(), self.project))
+                    with db:
+                        db.execute("UPDATE owner SET updated=? WHERE project=?", (time.time(), self.project))
+                self.verify_owner("codex:default", 2, "activation_pending", "local-supervisor")
+                self.assertEqual(self.call(*status), expected)
+        self.assertEqual(self.call(*grant), {"granted": False, "launch": expected})
+
+    def test_managed_ready_obeys_quota_evidence_and_recovers_exact_absent(self):
+        attempt = self.managed_attempt("managed-stale-ready")
+        pin = self.launch_identity(attempt)
+        grant = ("activation-launch-grant", "--receipt", json.dumps(pin))
+        launch = self.call(*grant)["launch"]
+        self.signal("managed-recovered", kind="quota_recovered")
+        native = dict(pin, submission_id=launch["submission_id"], observed_terminal="t9")
+        finalize = "activation-launch-finalize"
+        result = self.call(finalize, "--receipt", json.dumps(dict(native, outcome="ready", terminal="t9")))
+        self.assertEqual((result["state"], result["reason"], result["terminal"]),
+                         ("needs_reconciliation", "quota_signal_changed", "t9"))
+        self.assertEqual(self.call(*grant), {"granted": False, "launch": launch})
+        self.verify_owner("codex:default", 2, "activation_pending", "local-supervisor")
+        absent = dict(native, outcome="absent", terminal=None)
+        for observed in (None, "t8"):
+            self.call(finalize, "--receipt", json.dumps(dict(absent, observed_terminal=observed)), expect=4)
+        self.assertEqual(self.call(finalize, "--receipt", json.dumps(absent))["state"], "rolled_back")
+        self.verify_owner("codex:default", 3)
+
+    def test_managed_cancellation_settles_submission_atomically(self):
+        attempt = self.managed_attempt("managed-cancel")
+        pin = self.launch_identity(attempt)
+        launch = self.call("activation-launch-grant", "--receipt", json.dumps(pin))["launch"]
+        cancel = self.cancellation_pin(attempt)
+        reserve = "activation-cancel-reserve"
+        self.call(reserve, "--receipt", json.dumps(dict(cancel, core="0" * 32)), expect=4)
+        reservation = self.call(reserve, "--receipt", json.dumps(cancel))["cancellation"]
+        absent = dict(pin, submission_id=launch["submission_id"], outcome="absent", terminal=None, observed_terminal="t9")
+        finalize = ("activation-launch-finalize", "--receipt", json.dumps(absent))
+        self.call(*finalize, expect=4)
+        resolve = ("activation-cancel-resolve", "--receipt",
+                   json.dumps(dict(cancel, cancel_id=reservation["cancel_id"], exit_sha256="f" * 64)))
+        rolled_back = self.call(*resolve)
+        self.assertEqual(rolled_back["state"], "rolled_back")
+        self.assertEqual(self.call("activation-launch-status", "--attempt", attempt["id"]), dict(launch, state="absent"))
+        self.assertEqual(self.call("activation-cancel-status", "--attempt", attempt["id"]), dict(reservation, state="resolved"))
+        journal = self.call("journal", "--tail", "100")
+        self.assertEqual(self.call(*resolve), rolled_back)
+        self.assertEqual(self.call(*finalize), rolled_back)
+        self.assertEqual(self.call("journal", "--tail", "100"), journal)
+        self.verify_owner("codex:default", 3)
 
     def test_exact_cancellation_grant_fences_ready_and_absent_and_replays_resolution(self):
         attempt = self.reserve(self.signal("cancel"))["attempt"]

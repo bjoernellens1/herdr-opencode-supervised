@@ -823,3 +823,14 @@ same Pi transcript. The original attested Codex session acknowledged the
 successor report using a scripted loopback provider. Idle unload released
 both GPU locks while the installed gateway and configuration stayed stable.
 [Benchmark and receipt](bench/GUFO_MANAGED_Q4_SHARING.md#acknowledge-the-physical-report-from-the-original-codex-session)
+
+### Installed remote observation and Herdr connection guards, 2026-12-14
+
+The Linux workstation activated reviewed main
+`6ee59f41054610f7e7d97d28f7f4fa7d6deef89b` after exact CI and the offline
+installer suite passed. All 34 runtime scripts matched. Both host
+configuration digests and the gateway invocation matched their
+pre-activation checks. Both lanes were idle and unreserved. The
+71-entry rollback inventory SHA-256 is
+`5722e25fdff3bcb2595551a5d36295c63a458c31bbd5c6b817925dd914f654bf`.
+[Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49207537007)

@@ -27,6 +27,19 @@ from private_hos_recovery import fail_unless
 PROJECT, LOCAL, CLOUD = "hos-private-f8", "local-qwen4", "claude:private-f8"
 
 
+class S3PiGateway(StaticGateway):
+    def do_GET(self):
+        if self.path != "/observer/pi-chat/status":
+            return super().do_GET()
+        self.server.pi_status_reads += 1
+        raw = b'{"backend":"gpu","context":262144}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
 def s3_inputs(case):
     benchmark = SCRIPTS.parent / "docs/bench/hos-local-first-pilot.py"
     digests = runpy.run_path(str(benchmark))["SOURCE_DIGESTS"]
@@ -91,8 +104,13 @@ def probe(args, policy):
             import private_hos_running_worker_handback as running
 
             project, local = running.PROJECT, running.LOCAL
-        gateway = cleanup.enter_context(ThreadingHTTPServer(("127.0.0.1", 18090), StaticGateway))
+        pi = args.s3_pi_prefix
+        if pi:
+            pi_package = runpy.run_path(str(SCRIPTS / "hos_pi_worker.py"))
+            pi_package["package_cli"](pi)
+        gateway = cleanup.enter_context(ThreadingHTTPServer(("127.0.0.1", 18090), S3PiGateway if pi else StaticGateway))
         gateway.posts = []
+        gateway.pi_status_reads = 0
         worker = threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": .02})
         worker.start()
         cleanup.callback(worker.join)
@@ -101,10 +119,17 @@ def probe(args, policy):
         del env["OPENCODE_CONFIG_CONTENT"]  # Exercise the actual HOS role overlay.
         bin_dir = root / "bin"
         bin_dir.mkdir()
-        (bin_dir / "opencode").symlink_to(args.opencode)
+        if not pi:
+            (bin_dir / "opencode").symlink_to(args.opencode)
         env.update(PATH=f"{bin_dir}:{env['PATH']}", HOS_HC=args.hc, HOS_SUPERVISOR_POLICY=policy,
                    HOS_SUPERVISOR_STATE_DIR=str(root / "supervisor"), HOS_HOST_ENV=str(root / "host.env"))
-        (root / "host.env").write_text("HOS_GPU_QUANTIZATION=q8\nHOS_FAILOVER_GPU_QUALIFIED=1\n")
+        profile = "HOS_GPU_QUANTIZATION=q8\nHOS_FAILOVER_GPU_QUALIFIED=1\n"
+        if pi:
+            profile += ("HOS_WORKER_HARNESS_POLICY=pi-only\nHOS_GPU_CONTEXT=262144\nHOS_GPU_SESSIONS=1\n"
+                        "GUFO_SPECULATIVE=mtp\nHOS_GPU_VISION=0\n"
+                        "GUFO_MODEL_REL=Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf\n"
+                        f"HOS_PI_PACKAGE={pi}\n")
+        (root / "host.env").write_text(profile)
         repo, checkout = root / "repo", root / "worktree"
         repo.mkdir()
         inputs = s3_inputs(args.s3_case) if args.s3_case else None
@@ -164,9 +189,25 @@ def probe(args, policy):
                     ("bootstrap", "active", 1, revision, str(checkout), "gpu", "q8"), "native bootstrap did not commit G1")
         terminal = attempt["terminal"]
         row = native("get", terminal)
+        if pi:
+            ready_path = (Path(env["XDG_RUNTIME_DIR"]) / "hos/pi-supervisors" / attempt["id"] / "session/ready.json")
+            ready = json.loads(ready_path.read_bytes())
+            expected_ready = {"id": attempt["id"], "project": project, "terminal": terminal,
+                              "local_holder": local, "generation": 1, "harness": "pi", "backend": "gpu", "profile": "q8"}
+            native_session = Path(ready["session_file"])
+            native_ready = (row["state"] == "live" and row["reported"] is True
+                            and row["status"] == {"app": "pi", "state": "idle"}
+                            and all(ready.get(key) == value for key, value in expected_ready.items())
+                            and pi_package["native_uuid"](ready["session_id"])
+                            and native_session.parent == Path("sessions")
+                            and native_session.name.endswith(f"_{ready['session_id']}.jsonl")
+                            and not (ready_path.parent / native_session).exists()
+                            and gateway.pi_status_reads > 0)
+        else:
+            native_ready = marker_ready(row)
         fail_unless(repeated.get("status") == "already_attempted" and repeated["attempt"]["id"] == attempt["id"]
                     and row["labels"].get("hos-activation") == attempt["id"] and row["cwd"] == str(checkout)
-                    and marker_ready(row) and row["status"]["state"] == "idle"
+                    and native_ready and row["status"]["state"] == "idle"
                     and launcher.owns_agent_slot(hos, "gpu", row["pid"]), "native candidate or approval retry failed attestation")
         controller("check", "--holder", local, "--generation", "1")
         controller("check", "--holder", local, "--generation", "0", expect=3)
@@ -196,7 +237,9 @@ def probe(args, policy):
                     and journal.count("proactive_handback_aborted") == aborts
                     and journal.count("proactive_handback_claimed") == transfers,
                     "the native bootstrap did not produce the expected proactive transition history")
-        return {"policy": policy, "hc": run(args.hc, "-V").strip(), "opencode": run(args.opencode, "--version").strip(),
+        harness = ({"harness": "pi", "pi_status_reads": gateway.pi_status_reads,
+                    "pi_version": pi_package["VERSION"]} if pi else {"opencode": run(args.opencode, "--version").strip()})
+        return {"policy": policy, "hc": run(args.hc, "-V").strip(), **harness,
                 "native_bootstrap_generation": 1, "native_scope_verified": True,
                 "bootstrap_retry_same_attempt": True, "same_native_terminal": True, "quota_signals": 0,
                 "inference_requests": 0, **outcome}
@@ -286,13 +329,19 @@ def transfer(policy, checkout, revision, terminal, attempt, env, controller, cas
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hc", required=True)
-    parser.add_argument("--opencode", required=True)
+    parser.add_argument("--opencode")
+    parser.add_argument("--s3-pi-prefix", type=Path, help="rehearse S3 with the pinned strict Pi supervisor")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--s3-case", type=Path, help="use the prepared S3 benchmark inputs in a local-first handback")
     scenario.add_argument("--running-worker", action="store_true", help="exercise native abort and rebind with a live scoped worker")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if not all(Path(exe).is_absolute() for exe in (args.hc, args.opencode)):
+    if args.s3_pi_prefix:
+        if not args.s3_case or args.opencode or not args.s3_pi_prefix.is_absolute():
+            parser.error("--s3-pi-prefix requires an absolute Pi package, --s3-case and no --opencode")
+    elif not args.opencode:
+        parser.error("--opencode is required for the existing OpenCode fixtures")
+    if not Path(args.hc).is_absolute() or (args.opencode and not Path(args.opencode).is_absolute()):
         parser.error("use absolute installed executable paths")
     if args.outside_netns is None:
         bwrap = shutil.which("bwrap")
@@ -305,10 +354,15 @@ def main():
             case_args = ["--s3-case", "/tmp/frozen-s3"]
         elif args.running_worker:
             case_args = ["--running-worker"]
+        if args.s3_pi_prefix:
+            case_bind.extend(("--ro-bind", str(args.s3_pi_prefix.resolve(strict=True)), "/tmp/s3-pi"))
+            harness = ["--s3-pi-prefix", "/tmp/s3-pi"]
+        else:
+            harness = ["--opencode", args.opencode]
         return subprocess.run([bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                                "--tmpfs", "/run/user", *case_bind, "--", sys.executable, str(Path(__file__).resolve()),
-                               "--hc", args.hc, "--opencode", args.opencode,
+                               "--hc", args.hc, *harness,
                                "--outside-netns", os.readlink("/proc/self/ns/net"), *case_args], timeout=85).returncode
     if (args.outside_netns == os.readlink("/proc/self/ns/net") or {name for _, name in socket.if_nameindex()} != {"lo"}
             or any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel"))):

@@ -392,11 +392,44 @@ class RemoteResourceSnapshot(unittest.TestCase):
         self.assertIn("remote: peer/t1 worker (live, idle)", lines)
         self.assertNotIn("private-custom-command", lines)
 
-    def test_read_only_overview_still_uses_only_terminal_list(self):
-        with self.private_rpc(lambda *_: {"result": {"machines": [registered_peer()], "terminals": []}}) as requests:
-            peer, = hos.remote_overview()["peers"]
+    def passive_overview(self):
+        stdout = io.StringIO()
+        with patch.object(sys, "argv", ["hos", "status", "--remote-json"]), patch.object(os, "umask"), \
+                patch.object(hos.signal, "signal"), redirect_stdout(stdout):
+            self.assertEqual(hos.main(), 0)
+        return json.loads(stdout.getvalue())
+
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "native credentials require Linux or Darwin")
+    def test_read_only_overview_uses_one_request_on_owned_socket(self):
+        snapshot = {"machines": [registered_peer()], "terminals": [terminal("peer/t1")]}
+        with self.private_rpc(lambda *_: {"result": snapshot}) as requests, \
+                patch.object(hos, "remote_managed_actions"):
+            overview = self.passive_overview()
+        self.assertEqual(overview["peer_inventory"], "observed")
+        peer, = overview["peers"]
+        self.assertEqual((peer["core"], peer["connection"], peer["worker_inventory"]), (CORE, "connected", "observed"))
+        self.assertEqual(peer["workers"], [{"address": "peer/t1", "state": "live", "activity": "idle",
+                                           "managed": None, "name": "worker"}])
         self.assertIsNone(peer["resources"])
-        self.assertEqual([row["method"] for row in requests], ["terminal.list"])
+        self.assertEqual(requests, [{"jsonrpc": "2.0", "id": 1, "method": "terminal.list", "params": {}}])
+
+    def test_read_only_overview_withholds_inventory_before_any_rpc_when_authentication_fails(self):
+        unavailable = {"source": "herdr", "peer_inventory": "unavailable", "peers": []}
+        for mismatch in ("effective UID", "changed socket inode"):
+            with self.subTest(mismatch=mismatch), self.private_rpc(lambda *_: self.fail("untrusted socket queried")) as requests, \
+                    socket.socket(socket.AF_UNIX) as replacement:
+                def peer_uid(_connection):
+                    if mismatch == "effective UID":
+                        return os.geteuid() + 1
+                    path = hos.herdr_status_socket()
+                    path.rename(path.with_suffix(".old"))
+                    replacement.bind(str(path))
+                    replacement.listen()
+                    return os.geteuid()
+
+                with patch.object(hos, "herdr_peer_uid", side_effect=peer_uid):
+                    self.assertEqual(self.passive_overview(), unavailable)
+            self.assertEqual(requests, [])
 
     def test_human_status_only_uses_memory_for_the_same_unique_connected_route(self):
         memory = {"peer": "peer", "core": CORE, "route": ("private-custom-command", True, "private-mac"),

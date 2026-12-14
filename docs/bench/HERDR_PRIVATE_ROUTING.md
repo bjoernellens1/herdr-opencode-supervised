@@ -1006,6 +1006,19 @@ python3 -B tests/fixtures/private_hc_authenticated_partition.py \
   --hc /absolute/path/to/hc --ssh-host approved-linux-alias
 ```
 
+The ordinary passive status and dashboard inventory authenticate the
+local Herdr socket owner, inode and peer UID before sending one
+`terminal.list` request. The fixture exclusively queries an existing core.
+On the physical Linux pair, the verified host total was 134,820,212,736
+bytes. One configured refresh published one scoped worker receipt. Each
+invalid pin withheld its own reading. The temporary SSH cut withheld
+both readings, and reconnect restored both for the same core and worker.
+After removing the private configuration, refreshes showed inventory
+only. The worker's original report and acknowledgment remained durable,
+and the private worker scope, cores and transport were removed. The
+private native receipt SHA-256 is
+`dc51ecd1976238b2a78b2dbdd09f63f728fa5300f1e8dbe028a01ab9e6e1ef82`.
+
 ### Preserve a partial edit through a transport cut
 
 ```bash

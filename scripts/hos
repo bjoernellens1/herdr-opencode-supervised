@@ -4003,12 +4003,9 @@ def herdr_status_call(connection, method, params, deadline, *, request_id=1, max
 
 
 def herdr_status_snapshot():
-    """Read an existing core without using the CLI's autostart path."""
+    """Read the authenticated local core without using the CLI's autostart path."""
     try:
-        deadline = time.monotonic() + 3.5
-        with socket.socket(socket.AF_UNIX) as connection:
-            connection.settimeout(3.5)
-            connection.connect(str(herdr_status_socket()))
+        with authenticated_herdr_connection(3.5) as (connection, deadline):
             result = herdr_status_call(connection, "terminal.list", {}, deadline)
         if result is not None and isinstance(result.get("machines"), list):
             return result

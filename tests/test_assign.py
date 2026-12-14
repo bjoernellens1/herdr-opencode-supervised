@@ -600,6 +600,24 @@ class PiHeadless(Base):
                     self.assertEqual(args.pi_writable_file, ["editable.txt"])
                     owner.assert_not_called()
 
+    def test_write_capable_pi_roles_must_declare_write_scope_or_read_only(self):
+        settings = self.q4 | {"HOS_WORKER_HARNESS_POLICY": "pi-only"}
+        for command, role, backend in (("assign", "documenter", "npu"), ("assign", "light-editor", "auto"),
+                                       ("worker", "tester", "gpu"), ("worker", "implementer", "gpu")):
+            role_args = [role] if command == "assign" else ["--role", role]
+            command_args = ["hos", command, *role_args, "--backend", backend,
+                            "--worktree", str(self.worktree), "--task", str(self.task)]
+            with (self.subTest(command=command, role=role), patch.object(hos, "host_env", return_value=settings),
+                  patch.object(signal, "signal"), patch.object(hos, command) as launch):
+                stderr = io.StringIO()
+                with patch.object(sys, "argv", command_args), contextlib.redirect_stderr(stderr):
+                    self.assertEqual(hos.main(), 1)
+                self.assertIn(f"BLOCKED: Pi {role} requires --pi-writable-file", stderr.getvalue())
+                launch.assert_not_called()
+                with patch.object(sys, "argv", [*command_args, "--pi-read-only"]):
+                    hos.main()
+                self.assertTrue(launch.call_args.args[0].pi_read_only)
+
     def test_pi_only_refuses_open_code_and_environment_only_sharing_before_launch(self):
         for command in ("worker", "assign"):
             role = ["explorer"] if command == "assign" else ["--role", "explorer"]

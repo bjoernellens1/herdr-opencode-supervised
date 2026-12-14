@@ -824,7 +824,15 @@ def configure(control, spec):
     policy = role_policy(spec.role)
     config = control / "pi"
     config.mkdir(mode=0o700)
-    (control / "role.txt").write_text(policy["system"])
+    role_prompt = policy["system"]
+    if spec.role in WRITE_ROLES:
+        scope = json.dumps([path.as_posix() for path in spec.writable_files])
+        role_prompt += (f"\n\nYou may edit only the paths in this list {scope}. "
+                        "If a required edit is outside this scope or is refused by the sandbox, "
+                        "stop and start your final report with BLOCKED: followed by the file and reason. "
+                        "Do not retry the denied edit "
+                        "or try to write it through another tool.")
+    (control / "role.txt").write_text(role_prompt)
     (control / "hos-numbered-read.mjs").write_bytes(numbered_read_extension())
     (control / "shell").write_text(SHELL_GUARD)
     (control / "shell").chmod(0o500)
@@ -1235,6 +1243,22 @@ def unexecuted_tool_text(text):
     return False
 
 
+class PiWriteBlocked(Exception):
+    """The native edit or write tool hit a filesystem permission boundary."""
+
+
+def denied_write(row):
+    if row.get("toolName") not in {"edit", "write"} or row.get("isError") is not True:
+        return False
+    result = row.get("result")
+    content = result.get("content") if isinstance(result, dict) else None
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and isinstance(part.get("text"), str)
+        and re.match(r"^(?:EACCES|EPERM|EROFS):", part["text"].lstrip())
+        for part in content
+    )
+
+
 def normalized_output(lines, stream, session_id):
     error = False
     reported = False
@@ -1255,6 +1279,9 @@ def normalized_output(lines, stream, session_id):
             emit("Pi is running the assignment.", "pi_progress")
         elif kind == "tool_execution_start" and row.get("toolName") in (*BASE_TOOLS, "edit", "write"):
             emit("Pi is running " + row["toolName"] + ".", "pi_progress")
+        elif kind == "tool_execution_end" and denied_write(row):
+            emit("BLOCKED: Pi's write or edit tool was denied access. Check the assignment's approved writable files.")
+            raise PiWriteBlocked
         if kind != "message_end":
             continue
         message = row.get("message", {})
@@ -1270,6 +1297,7 @@ def normalized_output(lines, stream, session_id):
             continue
         if stop != "toolUse":
             reported = any(text.strip() for text in parts)
+            error |= "\n".join(parts).lstrip().startswith("BLOCKED:")
         for text in parts:
             emit(text)
     if not reported and not error:
@@ -1376,6 +1404,9 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
             try:
                 error = normalized_output(pi_event_lines(child, deadline, timeout), stdout, session_id)
                 status = child.wait(timeout=max(0, deadline - time.monotonic()))
+            except PiWriteBlocked:
+                error = True
+                status = 1
             except sp.TimeoutExpired:
                 error = True
                 status = 124

@@ -6509,8 +6509,11 @@ def main():
                                    "and does not fall back. In mixed mode, HOS_GPU_WORKER_HARNESS=pi prefers Pi on eligible "
                                    "Q4/MTP jobs, including --share with an already-owned compatible gateway lane")
         headless.add_argument("--pi-package", help="absolute npm prefix for pinned Pi 1.10.0")
-        headless.add_argument("--pi-writable-file", action="append",
-                              help="existing file relative to the worktree that Pi may edit (repeatable)")
+        scope = headless.add_mutually_exclusive_group()
+        scope.add_argument("--pi-writable-file", action="append",
+                           help="existing file relative to the worktree that Pi may edit (repeatable)")
+        scope.add_argument("--pi-read-only", action="store_true",
+                           help="explicitly run a Pi write-capable role without permission to edit files")
         headless.add_argument("--pi-image", action="append",
                               help="existing PNG relative to the worktree for an explicit standalone Pi vision job (up to 3)")
     g = subs.add_parser("agents", help="List assignments with their lease state"); g.add_argument("--json", action="store_true")
@@ -6612,7 +6615,16 @@ def main():
         if args.cmd in {"worker", "assign"}:
             if not 1 <= args.timeout <= 1800:
                 raise ValueError("Worker timeout must be between 1 and 1800 seconds.")
+            if args.pi_read_only and args.harness is None:
+                args.harness = "pi"
             select_new_worker_harness(args)
+            if args.pi_read_only and args.harness != "pi":
+                raise ValueError("--pi-read-only requires the Pi harness")
+            if (args.harness == "pi" and args.role not in PI_READ_ONLY_ROLES
+                    and not args.pi_writable_file and not args.pi_read_only):
+                print(f"BLOCKED: Pi {args.role} requires --pi-writable-file for each existing file it should edit. "
+                      "Use --pi-read-only for an intentionally read-only job.", file=sys.stderr)
+                return 1
         if args.cmd == "status" and args.remote_resources:
             snapshot = remote_resource_snapshot(*args.remote_resources, **remote_sample_options)
             print(json.dumps(snapshot, indent=2))

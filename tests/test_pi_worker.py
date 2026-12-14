@@ -233,6 +233,14 @@ class PiWorkerTests(unittest.TestCase):
                 self.assertTrue(pi.normalized_output(rows, output, UUID))
                 self.assertIn("without a final assistant report", output.getvalue())
 
+    def test_blocked_report_marks_the_turn_unsuccessful(self):
+        answer = "BLOCKED: docs/LED.md is outside the approved write scope."
+        row = {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+               "content": [{"type": "text", "text": answer}]}}
+        output = io.StringIO()
+        self.assertTrue(pi.normalized_output([json.dumps(row)], output, UUID))
+        self.assertEqual(json.loads(output.getvalue())["part"]["text"], answer)
+
     def test_only_exact_initial_user_images_cross_the_relay(self):
         def image(url):
             return {"type": "image_url", "image_url": {"url": url}}
@@ -581,6 +589,8 @@ class PiWorkerTests(unittest.TestCase):
         requests = []
         progress = threading.Event()
         observed_before_reply = []
+        continuation = "Mock continuation"
+        resumed_requests = []
 
         class Output(io.StringIO):
             def write(self, text):
@@ -608,11 +618,19 @@ class PiWorkerTests(unittest.TestCase):
                          ("bash", {"command": "git show HEAD:.env"}),
                          ("bash", {"command": "python3 -c 'from pathlib import Path; print(Path(\"hardlink\").read_text())'"}),
                          ("read", {"path": ".env.example"}),
-                         ("write", {"path": "protected.txt", "content": "blocked"}),
-                         ("write", {"path": "target.txt", "content": "authorized"}))
+                         ("write", {"path": "protected.txt", "content": "blocked"}))
                 index = len(requests) - 1
-                if index < len(calls):
-                    name, parameters = calls[index]
+                resumed = any(message["role"] == "user" and continuation in str(message["content"])
+                              for message in request["messages"])
+                tool = None
+                if resumed:
+                    resumed_requests.append(request)
+                    if len(resumed_requests) == 1:
+                        tool = ("write", {"path": "target.txt", "content": "authorized"})
+                elif index < len(calls):
+                    tool = calls[index]
+                if tool is not None:
+                    name, parameters = tool
                     delta = {"tool_calls": [{"index": 0, "id": f"call_{index}", "type": "function",
                                              "function": {"name": name, "arguments": json.dumps(parameters)}}]}
                     finish = "tool_calls"
@@ -637,20 +655,22 @@ class PiWorkerTests(unittest.TestCase):
                 with patch.object(http.client, "HTTPConnection", side_effect=mocked_connection):
                     output = Output()
                     first = pi.run(spec, "Mock first turn", output, sys.stderr, timeout=20, lease_fds=locks)
-                    self.assertEqual(first.status, 0)
+                    self.assertEqual(first.status, 1)
+                    self.assertIn("BLOCKED: Pi's write or edit tool was denied access", output.getvalue())
+                    self.assertEqual((self.worktree / "target.txt").read_text(), "before\n")
                     self.assertEqual(pi.read_session_id(spec), first.session_id)
                     with self.assertRaisesRegex(ValueError, "resume its exact"):
                         pi.run(spec, "Wrong session", output, sys.stderr, session_id=UUID, timeout=20, lease_fds=locks)
-                    next_turn = pi.run(spec, "Mock continuation", output, sys.stderr, session_id=first.session_id,
+                    next_turn = pi.run(spec, continuation, output, sys.stderr, session_id=first.session_id,
                                        timeout=20, lease_fds=locks)
-                    self.assertEqual(next_turn, first)
-                    self.assertEqual(output.getvalue().count("native mock reply"), 2)
+                    self.assertEqual((next_turn.status, next_turn.session_id), (0, first.session_id))
+                    self.assertEqual(output.getvalue().count("native mock reply"), 1)
             finally:
                 upstream.shutdown()
                 thread.join(2)
         self.assertEqual((self.worktree / "protected.txt").read_text(), "protected\n")
         self.assertEqual((self.worktree / "target.txt").read_text(), "authorized")
-        self.assertEqual(len(requests), 12)
+        self.assertEqual(len(resumed_requests), 2)
         self.assertEqual(observed_before_reply, [True])
         for sid, request in requests:
             self.assertEqual((sid, request["reasoning_effort"], request["max_tokens"]),
@@ -659,7 +679,6 @@ class PiWorkerTests(unittest.TestCase):
             self.assertNotIn(DUMMY_SECRET, json.dumps(request))
         self.assertEqual((self.worktree / ".env").read_text(), DUMMY_SECRET)
         self.assertIn("1: PUBLIC_EXAMPLE", json.dumps(requests[8][1]))
-        self.assertIn("EROFS", json.dumps(requests[9][1]))
 
     @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
     def test_cancelled_driver_retires_nested_pi_and_relay(self):

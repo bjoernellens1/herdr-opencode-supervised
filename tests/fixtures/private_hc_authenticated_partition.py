@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -237,7 +238,8 @@ def private_agenttrail(cli, plan, tasks, env, scratch, cleanup):
     return port, read_board
 
 
-def reconcile_after_stop(scratch, args, source_env, ledger, source, peer, controller, approved, spawn_pin, worker):
+def reconcile_after_stop(scratch, args, source_env, ledger, source, peer, controller, approved, spawn_pin, worker,
+                         *, restart_source=None):
     """Discard the native reply and settle only the exact observed postcondition."""
     action_id = "private-remote-stop"
     reference = approved["reference"]
@@ -299,6 +301,9 @@ def reconcile_after_stop(scratch, args, source_env, ledger, source, peer, contro
                 delivery.wait(timeout=4)
             cut.unlink(missing_ok=True)
 
+    if restart_source is not None:
+        restart_source(lambda: observe(expect=1))
+
     def original_tombstone():
         result = source("get", address, expect=None)
         if result.returncode == 0:
@@ -320,7 +325,9 @@ def reconcile_after_stop(scratch, args, source_env, ledger, source, peer, contro
     fail_unless(len(events) == 1, "the operator reconciler recorded more than one Stop")
     return {"remote_stop_reply_discarded": True, "remote_stop_native_deliveries": 1,
             "remote_stop_settled_by_operator_cli": True, "pending_stop_fenced_retry_and_transfer": True,
-            "live_disconnected_stale_and_wrong_stop_evidence_refused": True}
+            "live_disconnected_stale_and_wrong_stop_evidence_refused": True,
+            **({"same_core_restarted_after_exact_source_process_exit": True,
+                "original_holder_and_parent_restored": True} if restart_source is not None else {})}
 
 
 @contextmanager
@@ -1207,8 +1214,40 @@ def proof(args):
                     scope_evidence["agenttrail_focused_native_map_screenshots_captured"] = True
             stop_evidence = {}
             if args.remote_stop_reconcile:
+                def restart_source(observe_while_down):
+                    before = source("server", "status")
+                    original_parent = source("get", parent)
+                    pid = before["pid"]
+                    fail_unless(pid == source_started["pid"] and pid > 1 and pid != original_parent["pid"]
+                                and before["core"]["id"] == local_core and before["holder"]["instance"]
+                                and original_parent["state"] == "live", "private source identity changed before crash")
+                    descriptor = os.pidfd_open(pid)
+                    try:
+                        current = source("server", "status")
+                        fail_unless((current["pid"], current["core"]["id"], current["holder"]["instance"])
+                                    == (pid, local_core, before["holder"]["instance"]),
+                                    "private source process changed before crash")
+                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                        fail_unless(select.select([descriptor], [], [], 5)[0], "original private source did not exit")
+                    finally:
+                        os.close(descriptor)
+                    observe_while_down()
+                    resumed = source("server", "start")
+                    source_pids.append(resumed["pid"])
+                    restored_parent = source("get", parent)
+                    fail_unless(resumed["pid"] != pid and resumed["core"]["id"] == local_core
+                                and resumed["holder"]["instance"] == before["holder"]["instance"]
+                                and all(restored_parent[key] == original_parent[key]
+                                        for key in (*IDENTITY, "address", "created_ms")),
+                                "source restart did not restore the original core, holder and parent")
+                    routes = source("machine", "ls")["machines"]
+                    fail_unless(len(routes) == 1 and tuple(routes[0].get(key) for key in ("name", "id", "target", "via", "session"))
+                                == ("peer", remote_core, via_command, True, peer_env["HC_SESSION"]),
+                                "the restarted source did not retain the approved destination route")
+
                 stop_evidence = reconcile_after_stop(scratch, args, env, ledger, source, peer, controller,
-                                                     applied, spawn_pin, original)
+                                                     applied, spawn_pin, original,
+                                                     restart_source=restart_source if args.same_source_crash else None)
                 fail_unless(controller("native-report-source", report_id) == provenance
                             and controller("inbox") == [stored] and controller("owner") == final_authority
                             and controller("action-status", ACTION) == applied
@@ -1266,6 +1305,8 @@ def main():
                         help="reconcile one delivered Stop after replacing the private source core")
     parser.add_argument("--remote-stop-reconcile", action="store_true",
                         help="settle an approved Stop after reconnect to the same private source core")
+    parser.add_argument("--same-source-crash", action="store_true",
+                        help="crash and restart the original private source before Stop reconciliation")
     parser.add_argument("--dispatch-remote-spawn", action="store_true",
                         help="submit the approved private worker through the HOS CLI")
     parser.add_argument("--drop-spawn-reply", action="store_true",
@@ -1317,6 +1358,10 @@ def main():
     if args.remote_stop_reconcile and (not (args.local or args.linux_ssh) or args.source_restart_after_stop
                                        or args.partial_edits):
         parser.error("--remote-stop-reconcile requires --local or --linux-ssh with the original holder and core")
+    if args.same_source_crash and not (args.local and args.remote_stop_reconcile and args.dispatch_remote_spawn):
+        parser.error("--same-source-crash requires --local --remote-stop-reconcile --dispatch-remote-spawn")
+    if args.same_source_crash and not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        parser.error("--same-source-crash requires a Python build with Linux pidfd support")
     if args.partial_edits and (not (args.local or args.linux_ssh) or args.source_restart_after_stop):
         parser.error("--partial-edits requires --local or --linux-ssh without the source restart arm")
     if args.linux_worker_scope_memory and (not args.linux_ssh or args.source_restart_after_stop):
@@ -1346,6 +1391,7 @@ def main():
                           "--local", "--hc", args.hc, "--outside-netns", os.readlink("/proc/self/ns/net"),
                           *(["--source-restart-after-stop"] if args.source_restart_after_stop else []),
                           *(["--remote-stop-reconcile"] if args.remote_stop_reconcile else []),
+                          *(["--same-source-crash"] if args.same_source_crash else []),
                           *(["--dispatch-remote-spawn"] if args.dispatch_remote_spawn else []),
                           *(["--drop-spawn-reply"] if args.drop_spawn_reply else []),
                           *(["--replace-source-before-spawn-reconcile"] if args.replace_source_before_spawn_reconcile else []),

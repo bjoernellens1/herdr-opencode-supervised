@@ -5,8 +5,9 @@ import os
 from pathlib import Path
 import runpy
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,6 +94,86 @@ class MacPiContinuationTest(unittest.TestCase):
         mismatched = {**answer, "message": {**answer["message"], "provider": "unknown"}}
         self.assertFalse(FIXTURE["parse_turn"](lines(*results, mismatched), ["read", "edit"])["native_metadata_passed"])
         self.assertFalse(FIXTURE["parse_turn"](lines(*results, answer), ["read"])["native_metadata_passed"])
+
+    def test_optional_ls_preserves_required_read_and_fails_on_any_tool_error(self):
+        usage = {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2}
+        answer = {"type": "message_end", "message": {"role": "assistant", "provider": "hos", "model": FIXTURE["MODEL"],
+                  "api": "openai-completions", "usage": usage, "stopReason": "stop",
+                  "content": [{"type": "text", "text": "yes no yes no no"}]}}
+        read = {"type": "tool_execution_end", "toolName": "read", "isError": False}
+        ls = {"type": "tool_execution_end", "toolName": "ls", "isError": False}
+        parse = FIXTURE["parse_turn"]
+        for events, passed in (((ls, read), True), ((read,), True), ((ls,), False), (({**ls, "isError": True}, read), False)):
+            with self.subTest(events=events):
+                turn = parse(lines(*events, answer), ("read",), allowed_tools=("read", "ls"))
+                self.assertEqual(turn["native_metadata_passed"], passed)
+
+    def test_review_checks_exact_file_and_result_covering_requested_lines(self):
+        target = self.workspace / "hos-plan-attribution"
+        source = ("\n".join(f"  row {number}" for number in range(1, 60)) + "\n").encode()
+        selected = "\n".join(source.decode().split("\n")[13:55])
+        selected += "\n\n[5 more lines in file. Use offset=56 to continue.]"
+
+        def call(token, path, text, failed=False):
+            return ({"type": "tool_execution_start", "toolName": "read", "toolCallId": token,
+                     "args": {"path": str(path), "offset": 14, "limit": 42}},
+                    {"type": "tool_execution_end", "toolName": "read", "toolCallId": token, "isError": failed,
+                     "result": {"content": [{"type": "text", "text": text}]}})
+
+        trace = FIXTURE["review_reads"](lines(*call("1", target.name, selected), *call("2", ".", "EISDIR: directory", True),
+                                             *call("3", "..", "EPERM: protected", True),
+                                             *call("4", target.parent / "other", selected),
+                                             *call("5", target, selected.replace("  row 35", "row 35"))), target, source)
+        self.assertEqual(trace["read_errors"], {"directory": 1, "protected": 1, "other": 0})
+        self.assertEqual(trace["paired_tool_calls"], 5)
+        self.assertEqual(trace["unpaired_tool_calls"], 0)
+        self.assertEqual(trace["verified_reads"], [{"first_line": 14, "last_line": 55,
+                                                    "result_sha256": FIXTURE["sha"](selected.encode())}])
+
+    def test_frozen_review_runs_both_arms_with_same_workspace_and_strict_receipts(self):
+        evidence = self.root / "evidence"
+        evidence.mkdir()
+        created = []
+
+        def fake_arm(base, runtime, original, port, editable, *, review_discovery):
+            self.assertFalse(editable)
+            self.assertEqual(original, b"immutable")
+            base.mkdir()
+            workspace = base / "source"
+            target = workspace / "hos-plan-attribution"
+            created.append((base, workspace, review_discovery))
+
+            def turn(prompt, label, directory, *, required_tools):
+                self.assertEqual(prompt, FIXTURE["REVIEW"])
+                self.assertEqual(required_tools, ("read",))
+                (directory / f"{label}.native.jsonl").write_bytes(label.encode())
+                return {"exit": 0, "answer": "yes no yes no no" if review_discovery else "yes no no no no",
+                        "native_metadata_passed": True, "native_usage": [{"input": 1, "output": 1}]}
+
+            return SimpleNamespace(workspace=workspace, target=target, sessions=base / "sessions",
+                                   tools=["read", "ls"] if review_discovery else ["read"],
+                                   verify_sandbox=Mock(), versions=Mock(), turn=turn, source=lambda: original)
+
+        namespace = FIXTURE["compare_review_tools"].__globals__
+        native = Mock(side_effect=({"id": "stock", "bytes": b"stock"}, {"id": "candidate", "bytes": b"candidate"}))
+        check_listener = Mock()
+        proof = {"verified_reads": [{}], "unpaired_tool_calls": 0}
+        with patch.dict(namespace, PiArm=fake_arm, sample_memory=lambda: {"level": 1},
+                        session_record=native, review_reads=lambda *_: proof), \
+                patch.dict(namespace["SMOKE"], check_listener=check_listener):
+            result = FIXTURE["compare_review_tools"](SimpleNamespace(approved_local_listener=True, listener_pid=123),
+                                                     self.root, b"immutable", evidence, self.root / "canary", 19990, 18990)
+        self.assertEqual(created[0][:2], created[1][:2])
+        self.assertEqual([arm[2] for arm in created], [False, True])
+        self.assertEqual(check_listener.call_count, 2)
+        self.assertTrue(result["review-read"]["measurement_valid"])
+        self.assertFalse(result["review-read"]["accepted"])
+        self.assertTrue(result["review-read-ls"]["accepted"])
+        for label, receipt in result.items():
+            saved = json.loads((evidence / f"{label}.receipt.json").read_bytes())
+            self.assertEqual(saved, receipt)
+            digest = saved.pop("receipt_sha256")
+            self.assertEqual(digest, FIXTURE["sha"](json.dumps(saved, sort_keys=True, separators=(",", ":")).encode()))
 
 
 if __name__ == "__main__":

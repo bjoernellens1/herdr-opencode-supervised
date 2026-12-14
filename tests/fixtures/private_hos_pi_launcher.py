@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import runpy
 import select
@@ -28,6 +29,7 @@ import uuid
 
 HOS = "/candidate/lib/hos"
 STANDALONE_HOS = "/candidate/lib/hos-under-test"
+ACP = "/candidate/lib/hos-acp"
 GATEWAY = "/candidate/lib/hos-gateway"
 SUPERVISOR = "/candidate/lib/hos-supervisor"
 REAL_SUPERVISOR = "/fixture/hos-supervisor"
@@ -195,7 +197,7 @@ class GufoFixture(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def cancel_turn(self, fixture, messages, session):
-        order = ("seed", "held", "recovery")
+        order = ("seed", "recovery", "held") if fixture.public_acp else ("seed", "held", "recovery")
         index = len(fixture.requests)
         require(index < len(order) and all(previous[1] == session for previous in fixture.requests),
                 "unexpected cancellation provider retry or native UUID")
@@ -203,16 +205,22 @@ class GufoFixture(BaseHTTPRequestHandler):
         assistants = [message_text(row["content"]) for row in messages if row["role"] == "assistant"]
         seed, hold, recall = (INITIAL_LEAD + WORKER_SCOPE + SEED, RESUME_LEAD + WORKER_SCOPE + CANCEL_HOLD,
                               RESUME_LEAD + WORKER_SCOPE + UPDATE)
-        expected = (([seed],), ([seed, hold],), ([seed, recall], [seed, hold, recall]))
+        if fixture.public_acp:
+            expected = (([seed],), ([seed, recall],), ([seed, recall, hold],))
+            replies = (([],), (["Saved."],), (["Saved.", ANSWER],))
+        else:
+            expected = (([seed],), ([seed, hold],), ([seed, recall], [seed, hold, recall]))
+            prior = (["Saved."], ["Saved.", CANCEL_PARTIAL])
+            replies = (([],), prior, prior)
         require(users in expected[index] and all(row["role"] in {"system", "user", "assistant"}
                 and not row.get("tool_calls") for row in messages)
-                and (assistants == [] if index == 0 else assistants in (["Saved."], ["Saved.", CANCEL_PARTIAL])),
+                and assistants in replies[index],
                 f"unexpected provider history for {order[index]}")
         fixture.requests.append((order[index], session))
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        if index != 1:
+        if order[index] != "held":
             self.emit("Saved." if index == 0 else ANSWER, "stop")
             self.wfile.write(b"data: [DONE]\n\n")
             return
@@ -556,12 +564,13 @@ class GpuUnitFixture(socketserver.StreamRequestHandler):
 
 
 class HostFixture:
-    def __init__(self, path, shared=False, physical=False, parent_recovery=False, cancel_recovery=False):
+    def __init__(self, path, shared=False, physical=False, parent_recovery=False, cancel_recovery=False, public_acp=False):
         self.shared = shared
         self.physical = physical
         self.parent_recovery = parent_recovery
-        self.cancel_recovery = cancel_recovery
-        self.effort = "none"
+        self.cancel_recovery = cancel_recovery or public_acp
+        self.public_acp = public_acp
+        self.effort = "medium" if public_acp else "none"
         self.capture_authority = None
         self.native_scope = None
         self.provider_reply = None
@@ -649,7 +658,7 @@ def unit_shim(argv):
     return reply["status"]
 
 
-def standalone_cli():
+def standalone_globals():
     hos = runpy.run_path(STANDALONE_HOS)["main"].__globals__
 
     def container_witness(service_group, *, timeout):
@@ -664,7 +673,7 @@ def standalone_cli():
     # Podman/cgroups are outside this namespace. Keep the candidate's systemd,
     # /proc argv, HTTP /props, identity comparison and lock paths intact.
     hos.update(__file__=HOS, overlap_gpu_container=container_witness)
-    return hos["main"]()
+    return hos
 
 
 @contextlib.contextmanager
@@ -1060,6 +1069,148 @@ def cancel_recovery_result(host, checkout, first, transcript, seed_bytes, assign
             "prior_transcript_preserved": True, "exact_recovered_answer": True, "exact_leases_released": True}
 
 
+def public_acp_child():
+    acp = runpy.run_path(ACP)
+
+    def candidate(path):
+        require(path == HOS, "ACP loaded an unexpected HOS command")
+        return standalone_globals()
+
+    # Keep the real ACP and HOS lifecycle, with only the same private service
+    # witness as the standalone fixture's command shim.
+    acp["Agent"].__init__.__globals__["runpy"] = SimpleNamespace(run_path=candidate)
+    return acp["main"]()
+
+
+def public_acp_trial(host, checkout, home):
+    proc_start = runpy.run_path(STANDALONE_HOS)["proc_start"]
+    assignments = home / ".local/state/hos/assignments"
+    responses = queue.Queue()
+
+    def native(address):
+        return json.loads(run(HC, "get", address, "--json").stdout)
+
+    def assignment():
+        record, = assignments.glob("*.json")
+        return json.loads(record.read_text())
+
+    def read_replies(stream):
+        try:
+            for line in stream:
+                responses.put(json.loads(line))
+        except ValueError as exc:
+            responses.put(exc)
+        finally:
+            responses.put(None)
+
+    def send(mid, method, params):
+        process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": mid, "method": method, "params": params}) + "\n")
+        process.stdin.flush()
+
+    def receive(*ids):
+        results, updates = {}, []
+        deadline = time.monotonic() + 15
+        while results.keys() != set(ids):
+            try:
+                reply = responses.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty as exc:
+                raise RuntimeError(f"Timed out waiting for ACP response {ids}: {host.errors}") from exc
+            require(isinstance(reply, dict) and reply.get("jsonrpc") == "2.0", f"Invalid ACP frame: {reply}")
+            if reply.get("method") == "session/update":
+                updates.append(reply["params"])
+            else:
+                mid = reply.get("id")
+                require(mid in ids and mid not in results and "result" in reply,
+                        f"Unexpected ACP response: {reply}; provider errors: {host.errors}")
+                results[mid] = reply["result"]
+        return results, updates
+
+    def prompt(mid, text):
+        send(mid, "session/prompt", scope | {"prompt": [{"type": "text", "text": text}]})
+
+    def expect_text(mid, text):
+        expected = scope | {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}
+        require(receive(mid) == ({mid: {"stopReason": "end_turn"}}, [expected]), "ACP returned unexpected turn text")
+
+    process = subprocess.Popen(["/usr/bin/python3", "-B", SELF, "--public-acp-child"], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, text=True, bufsize=1)
+    reader = threading.Thread(target=read_replies, args=(process.stdout,), daemon=True)
+    reader.start()
+    try:
+        send(1, "initialize", {"protocolVersion": 1})
+        init, updates = receive(1)
+        require(not updates and init[1]["agentInfo"]["name"] == "hos-acp-pi"
+                and init[1]["agentCapabilities"]["loadSession"] is False, "ACP did not select Pi-only capabilities")
+        send(2, "session/new", {"cwd": str(checkout), "_meta": {"role": "explorer"}, "mcpServers": []})
+        created, updates = receive(2)
+        scope = created[2]
+        require(not updates and re.fullmatch(r"acp-pi-[0-9a-f]{32}", scope["sessionId"]), "Invalid native ACP session")
+        prompt(3, SEED)
+        expect_text(3, "Saved.")
+        first = assignment()
+        require(first["state"] == "done" and first["harness"] == "pi" and first["backend"] == "gpu"
+                and first["role"] == "explorer" and first["worktree"] == str(checkout) and not first.get("share")
+                and first["pi_options"]["writable_files"] == [] and first["pi_options"]["package_prefix"] == "/package",
+                "ACP did not use one ordinary standalone read-only GPU assignment")
+        transcript, = (assignments / ".pi" / first["pi_job_id"] / "sessions").iterdir()
+        seed = transcript.read_bytes()
+        pinned = ("name", "worktree", "pi_job_id", "pi_core", "session", "pi_options", "backend")
+        require(json.loads(seed.splitlines()[0])["id"] == first["session"], "ACP seed transcript has a different native UUID")
+
+        prompt(4, UPDATE)
+        expect_text(4, ANSWER)
+        resumed = assignment()
+        continued = transcript.read_bytes()
+        require(all(resumed[key] == first[key] for key in pinned) and resumed["state"] == "done"
+                and resumed["pi_terminal"] != first["pi_terminal"] and resumed["pi_turn"] != first["pi_turn"]
+                and resumed["steers"] == 1 and len(continued) > len(seed) and continued.startswith(seed),
+                "ACP continuation replaced its assignment or native transcript")
+
+        sibling = json.loads(run(HC, "run", "--json", "--bg", "--name", "unrelated-acp-sibling", "--no-parent",
+                                 "--cwd", str(checkout), "--", "/usr/bin/sleep", "60").stdout)["address"]
+        sibling_pid = native(sibling)["pid"]
+        sibling_start = proc_start(sibling_pid)
+        require(sibling_start and native(sibling)["state"] == "live", "ACP sibling identity was unavailable")
+        prompt(5, CANCEL_HOLD)
+        require(host.cancel_held.wait(8), f"ACP Pi turn did not reach the held provider request: {host.errors}")
+        active = assignment()
+        terminal = native(active["pi_terminal"])
+        require(all(active[key] == first[key] for key in pinned) and active["state"] == "running"
+                and active["pi_terminal"] != resumed["pi_terminal"] and active["pi_turn"] != resumed["pi_turn"]
+                and terminal["address"] == active["pi_terminal"] and terminal["state"] == "live"
+                and terminal["pid"] == active["pi_native_pid"] and proc_start(terminal["pid"]) == active["pi_native_start"]
+                and terminal["labels"]["hos-pi-turn"] == active["pi_turn"] and all(host.held(lease) for lease in host.lease_names),
+                "ACP cancellation did not target the exact live leased Pi turn")
+        send(6, "session/cancel", scope)
+        require(receive(5, 6) == ({5: {"stopReason": "cancelled"}, 6: None}, []),
+                "ACP cancellation returned the partial draft or an unexpected result")
+        stopped = assignment()
+        require(host.cancel_closed.wait(4) and stopped["state"] == "cancelled" and stopped["pi_turn"] == active["pi_turn"]
+                and stopped["session"] == first["session"] and native(active["pi_terminal"])["state"] == "finished"
+                and proc_start(terminal["pid"]) != active["pi_native_start"] and native(sibling)["state"] == "live"
+                and native(sibling)["pid"] == sibling_pid and proc_start(sibling_pid) == sibling_start,
+                "ACP cancellation did not stop only its own native turn")
+        require(list(transcript.parent.iterdir()) == [transcript] and transcript.read_bytes().startswith(continued)
+                and host.requests == [(phase, first["session"]) for phase in ("seed", "recovery", "held")]
+                and host.transitions.count("start") == 3 and not host.errors and host.gpu is None
+                and not any(host.held(lease) for lease in (*host.lease_names, "npu", "agent-npu"))
+                and not run("git", "status", "--porcelain", cwd=checkout).stdout, "ACP provider or cleanup evidence differs")
+        process.stdin.close()
+        require(process.wait(timeout=5) == 0, "ACP stdio adapter did not exit cleanly")
+        reader.join(timeout=2)
+        require(not reader.is_alive() and responses.get_nowait() is None, "ACP emitted unexpected trailing output")
+        return {"verified": True, "pi": "1.10.0", "provider": "scripted CPU", "route": "standalone GPU",
+                "provider_requests": len(host.requests), "exact_agent_text": True, "same_native_session": True,
+                "exact_in_flight_cancel": True, "unrelated_private_terminal_survived": True, "exact_leases_released": True}
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        process.stdin.close()
+        reader.join(timeout=2)
+        process.stdout.close()
+
+
 def check_pi_handover(repo, record, transcript, scratch):
     task, project = "native-pi-capture", "private-pi-handover"
     plan = f"- [~] Verify Pi capture {{#{task}}}\n  by: {NAME}\n".encode()
@@ -1107,7 +1258,8 @@ def check_pi_handover(repo, record, transcript, scratch):
 
 def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False, cancel_recovery=False,
           handover_capture=False, native_scoped=False, inflight_handback=False, inflight_worker_death=False,
-          same_owner_worker_death=False, report_commit_reply_loss=False, installed_pin=None, physical_handoff=False):
+          same_owner_worker_death=False, report_commit_reply_loss=False, installed_pin=None, physical_handoff=False,
+          public_acp=False):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "Private CPU-only namespace was not established")
@@ -1116,14 +1268,18 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
     with tempfile.TemporaryDirectory(prefix="pi-launcher-") as temporary:
         scratch = Path(temporary)
         host = HostFixture(scratch, shared=shared, physical=physical, parent_recovery=parent_recovery,
-                           cancel_recovery=cancel_recovery)
+                           cancel_recovery=cancel_recovery, public_acp=public_acp)
         home, bin_dir, repo, checkout = (scratch / part for part in ("home", "bin", "repo", "checkout"))
         for path in (home, bin_dir, repo):
             path.mkdir(mode=0o700)
         env = scratch / "host.env"
         gpu_settings = (f"HOS_MEM_FLOOR_GIB=0\nGUFO_MODEL_REL={host.argv_model}\n"
                         f"HOS_GPU_SESSIONS={host.argv_sessions}\n")
-        env.write_text(gpu_settings + ("HOS_GPU_WORKER_HARNESS=pi\nHOS_PI_PACKAGE=/package\n" if operator_default else ""))
+        if operator_default:
+            gpu_settings += "HOS_GPU_WORKER_HARNESS=pi\nHOS_PI_PACKAGE=/package\n"
+        elif public_acp:
+            gpu_settings += "HOS_WORKER_HARNESS_POLICY=pi-only\nHOS_PI_PACKAGE=/package\n"
+        env.write_text(gpu_settings)
         os.environ.update(HOME=str(home), PATH=f"{bin_dir}:/usr/bin:/bin", XDG_RUNTIME_DIR=str(host.runtime),
                           XDG_CONFIG_HOME=str(home / ".config"), XDG_STATE_HOME=str(home / ".local/state"),
                           XDG_DATA_HOME=str(home / ".local/share"), HOS_HOST_ENV=str(env), HOS_HC=HC,
@@ -1172,6 +1328,11 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                     require(status == 503 and b"registration is absent or stale" in reply,
                             "An unknown registration was admitted by the warm physical route")
             run(HC, "server", "start", "--json")
+            if public_acp:
+                try:
+                    return public_acp_trial(host, checkout, home)
+                finally:
+                    run(HC, "server", "stop", "--json")
             if native_scoped:
                 from private_hos_pi_native_supervisor import trial
 
@@ -1342,7 +1503,7 @@ def drop_committed_continuation_reply(command, barrier):
 
 def main():
     if sys.argv[0] == HOS:
-        return standalone_cli()
+        return standalone_globals()["main"]()
     if sys.argv[0] == SUPERVISOR:
         args = sys.argv[1:]
         command = [REAL_SUPERVISOR, *args]
@@ -1368,6 +1529,8 @@ def main():
         os.execv(REAL_SUPERVISOR, command)
     if sys.argv[1:2] == ["--unit-shim"]:
         return unit_shim(sys.argv[2:])
+    if sys.argv[1:] == ["--public-acp-child"]:
+        return public_acp_child()
     if sys.argv[1:2] == ["--podman-shim"]:
         require(sys.argv[2:] == ["container", "exists", "hos-gufo"], "Unexpected private Podman call")
         return 1
@@ -1379,6 +1542,7 @@ def main():
     modes.add_argument("--scoped", action="store_true", help="exercise supervisor-approved shared Pi delegation")
     modes.add_argument("--live-shared", action="store_true", help="exercise one shared Pi turn on exclusively leased physical Gufo")
     modes.add_argument("--native-scoped", action="store_true", help="verify delegation from a native NPU supervisor on CPU")
+    modes.add_argument("--public-acp", action="store_true", help="replay Pi-only ACP over stdio with a scripted CPU provider")
     parser.add_argument("--operator-default", action="store_true", help="exercise implicit Pi selection in standalone or live shared mode")
     parser.add_argument("--opencode", type=Path, help="absolute OpenCode 2.5.1 binary for --native-scoped")
     parser.add_argument("--parent-recovery", action="store_true", help="verify a private shared Pi worker outlives its native parent")
@@ -1396,7 +1560,7 @@ def main():
     parser.add_argument("--installed-pin", type=json.loads, help=argparse.SUPPRESS)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.operator_default and (args.shared or args.scoped or args.native_scoped or (
+    if args.operator_default and (args.shared or args.scoped or args.native_scoped or args.public_acp or (
         args.live_shared and (args.cancel_recovery or args.handover_capture or args.parent_recovery)
     )):
         parser.error("--operator-default supports the standalone replay or one --live-shared turn")
@@ -1433,7 +1597,7 @@ def main():
                                inflight_worker_death=args.inflight_worker_death,
                                same_owner_worker_death=args.same_owner_worker_death,
                                report_commit_reply_loss=args.report_commit_reply_loss, installed_pin=args.installed_pin,
-                               physical_handoff=args.live_handback), indent=2))
+                               physical_handoff=args.live_handback, public_acp=args.public_acp), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -1448,6 +1612,8 @@ def main():
     if args.handover_capture:
         for name in ("hos-handover-capture", "hos-plan-attribution"):
             files[f"/candidate/lib/{name}"] = repo / "scripts" / name
+    if args.public_acp:
+        files[ACP] = repo / "scripts/hos-acp"
     if not (args.shared or args.scoped or args.live_shared or args.native_scoped):
         files[STANDALONE_HOS] = files[HOS]
         files[HOS] = self
@@ -1493,6 +1659,8 @@ def main():
         command.append("--report-commit-reply-loss")
     if args.native_scoped:
         command.append("--native-scoped")
+    if args.public_acp:
+        command.append("--public-acp")
     if args.operator_default:
         command.append("--operator-default")
     if args.handover_capture:

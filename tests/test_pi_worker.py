@@ -334,14 +334,14 @@ class PiWorkerTests(unittest.TestCase):
     def test_python_dependencies_are_scoped_to_test_roles(self):
         site = self.root / ".local/lib/python3.14/site-packages"
         site.mkdir(parents=True)
-        for name in ("pytest", "_pytest", "pluggy", "pymavlink", "fastcrc", "unrelated"):
+        for name in ("pytest", "_pytest", "pluggy", "sample_client", "sample_client.libs", "unrelated"):
             (site / name).mkdir()
         (site / "packaging").symlink_to(self.worktree, target_is_directory=True)
         (site / "auto-load.pth").write_text("import unrelated\n")
         for role in ("implementer", "tester", "reviewer"):
             control = self.root / role
             control.mkdir()
-            spec = replace(self.spec, role=role)
+            spec = replace(self.spec, role=role, python_packages=("sample_client",) if role != "reviewer" else ())
             with self.subTest(role=role), patch.object(Path, "home", return_value=self.root), \
                     patch.object(pi.sp, "check_output", return_value=str(site) + "\n") as discover:
                 packages = pi.configure(control, spec)
@@ -352,7 +352,8 @@ class PiWorkerTests(unittest.TestCase):
                     self.assertFalse((control / "bin").exists())
                     self.assertNotIn("PYTHONPATH", command)
                     continue
-                self.assertEqual({path.name for path in packages}, {"pytest", "_pytest", "pluggy", "pymavlink", "fastcrc"})
+                self.assertEqual({path.name for path in packages},
+                                 {"pytest", "_pytest", "pluggy", "sample_client", "sample_client.libs"})
                 self.assertTrue((control / "bin/pytest").stat().st_mode & 0o100)
                 for path in packages:
                     index = command.index(str(path))
@@ -364,12 +365,48 @@ class PiWorkerTests(unittest.TestCase):
         with patch.object(Path, "home", return_value=self.root), patch.object(
             pi.sp, "check_output", return_value=str(site) + "\n"
         ):
-            self.assertEqual(pi.test_user_packages(), (site / "pymavlink", site / "fastcrc"))
+            self.assertEqual(pi.test_user_packages(), ())
+            self.assertEqual(pi.test_user_packages(("sample_client",)),
+                             (site / "sample_client", site / "sample_client.libs"))
+            (site / "sample_client").rmdir()
+            (site / "sample_client").symlink_to(self.worktree, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "missing or unsafe: sample_client"):
+                pi.test_user_packages(("sample_client",))
+
+        identity = pi.validate(replace(self.spec, python_packages=("sample_client",)))
+        self.assertEqual(identity["python_packages"], ["sample_client"])
+        self.assertNotIn("python_packages", pi.validate(self.spec))
+        for role, names in (("reviewer", ("sample_client",)), ("documenter", ("sample_client",)),
+                            ("implementer", ("../sample_client",)), ("implementer", ("a.b",)),
+                            ("tester", ("sample_client", "sample_client"))):
+            with self.subTest(role=role, names=names), self.assertRaises(ValueError):
+                pi.validate_python_packages(role, names)
 
     def initialize_repo(self):
         for args in (["init", "-q"], ["add", "."],
                      ["-c", "user.name=Pi fixture", "-c", "user.email=pi@example.invalid", "commit", "-qm", "seed"]):
             sp.run(["git", *args], cwd=self.worktree, check=True, timeout=10)
+
+    @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
+    def test_explicit_python_package_import_failure_precedes_inference(self):
+        dependency = self.root / "sample_client"
+        dependency.mkdir()
+        (dependency / "__init__.py").write_text("import missing_fixture_dependency\n")
+        spec = replace(self.spec, package_prefix=Path(PI_TEST_PACKAGE), python_packages=(dependency.name,))
+        self.initialize_repo()
+        leases = self.locks()
+        for descriptor in leases:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        output = io.StringIO()
+        with patch.object(pi, "test_user_packages", return_value=(dependency,)), \
+                patch.object(pi, "model_relay", side_effect=AssertionError("inference started")):
+            result = pi.run(spec, "Read the sample.", output, io.StringIO(), lease_fds=leases)
+        self.assertEqual(result.status, 1)
+        self.assertIsNone(result.session_id)
+        error = json.loads(output.getvalue())
+        self.assertEqual(error["type"], "pi_failure")
+        self.assertIn("python_dependency:", error["part"]["text"])
+        self.assertIn("sample_client", error["part"]["text"])
 
     @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
     def test_native_assignment_accepts_a_typed_message_while_working(self):

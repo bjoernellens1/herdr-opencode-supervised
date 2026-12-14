@@ -1192,6 +1192,8 @@ def worker_harness(args):
     if harness == "opencode" and (getattr(args, "pi_package", None) is not None
                                   or getattr(args, "pi_writable_file", None)):
         raise ValueError("Pi package and writable files require --harness pi")
+    if harness != "pi" and getattr(args, "pi_python_package", None):
+        raise ValueError("--pi-python-package requires the Pi harness")
     return harness
 
 def pi_q4_text_model(settings):
@@ -1296,7 +1298,13 @@ def pi_worker_scope(args, root, settings, saved=None):
             raise ValueError("Pi writable files must be named existing regular files in the worktree without symlinks")
     if len(set(writable)) != len(writable):
         raise ValueError("Pi writable files must be distinct")
-    return package, writable, images
+    python_packages = (saved.get("python_packages", []) if saved is not None
+                       else getattr(args, "pi_python_package", None) or [])
+    if python_packages:
+        driver = pi_driver()
+        driver.validate_python_packages(args.role, python_packages)
+        driver.test_user_packages(python_packages)
+    return package, writable, images, python_packages
 
 
 def pi_worker_options(args, root, *, backend=None):
@@ -1310,7 +1318,7 @@ def pi_worker_options(args, root, *, backend=None):
         raise ValueError("Pi NPU requires an eligible role, standalone ownership and its profile's reasoning policy")
     settings = host_env()
     saved = getattr(args, "pi_options", None)
-    package, writable, images = pi_worker_scope(args, root, settings, saved)
+    package, writable, images, python_packages = pi_worker_scope(args, root, settings, saved)
     if backend == "npu":
         profile = getattr(args, "npu_profile", None) or DEFAULT_NPU_PROFILE
         native = pi_driver().npu_policy(profile)
@@ -1326,6 +1334,8 @@ def pi_worker_options(args, root, *, backend=None):
         if saved is not None and not shared and "model_relative" not in saved:
             # Older standalone records bind the profile shape but lack a model path.
             saved = saved | {"model_relative": options["model_relative"]}
+    if python_packages:
+        options["python_packages"] = list(python_packages)
     if saved is not None and options != saved:
         raise RuntimeError("The Pi assignment profile changed after launch")
     return options
@@ -1364,7 +1374,8 @@ def pi_job_spec(driver, root, role, job_id, options):
                                image_files=tuple(Path(name) for name in options.get("image_files", ())),
                                backend=driver.PiBackend(options.get("backend", "gpu")),
                                npu_profile=options.get("npu_profile"), npu_model=options.get("npu_model"),
-                               shared=options.get("shared", False))
+                               shared=options.get("shared", False),
+                               python_packages=tuple(options.get("python_packages", ())))
 
 def prepare_pi_job(root, role, job_id, options, *, continuing=False):
     driver = pi_driver()
@@ -1392,6 +1403,8 @@ def pi_worker_command(spec, resume, timeout, fds, registration=None):
         argv.append(f"--writable-file={path}")
     for path in spec.image_files:
         argv.append(f"--image-file={path}")
+    for package in spec.python_packages:
+        argv.append(f"--python-package={package}")
     if resume:
         argv.extend(("--session-id", resume))
     if registration is not None:
@@ -4103,9 +4116,11 @@ def assign(args):
         if args.backend == "auto":
             if getattr(args, "opencode", None):
                 raise ValueError("Pi workers do not accept OpenCode options")
-            package, writable, _ = pi_worker_scope(args, root, host_env())
+            package, writable, _, python_packages = pi_worker_scope(args, root, host_env())
             pi_driver().package_cli(package)
             pi_request = {"package_prefix": str(package), "writable_files": list(writable)}
+            if python_packages:
+                pi_request["python_packages"] = list(python_packages)
         else:
             pi_options = pi_worker_options(args, root)
             prepare_pi_job(root, args.role, pi_job_id, pi_options)
@@ -4174,7 +4189,8 @@ def lease_hold(args):
                             effort=rec.get("effort"), name=rec.get("name") or args.name,
                             harness=harness, pi_options=rec.get("pi_options"), share=rec.get("share", False),
                             pi_job_id=rec.get("pi_job_id"), pi_package=pi_request.get("package_prefix"),
-                            pi_writable_file=pi_request.get("writable_files"))
+                            pi_writable_file=pi_request.get("writable_files"),
+                            pi_python_package=pi_request.get("python_packages"))
     if rec.get("share"):
         os.environ["HOS_SHARE"] = "1"  # this assignment shares its backend with whoever holds the lease
     def update(**fields):
@@ -6645,6 +6661,8 @@ def main():
                                    "and does not fall back. In mixed mode, HOS_GPU_WORKER_HARNESS=pi prefers Pi on eligible "
                                    "Q4/MTP jobs, including --share with an already-owned compatible gateway lane")
         headless.add_argument("--pi-package", help="absolute npm prefix for pinned Pi 1.10.0")
+        headless.add_argument("--pi-python-package", action="append", metavar="IMPORT",
+                              help="allow one top-level host user-site Python package in a Pi test role (repeatable)")
         scope = headless.add_mutually_exclusive_group()
         scope.add_argument("--pi-writable-file", action="append",
                            help="existing file relative to the worktree that Pi may edit (repeatable)")
@@ -6751,7 +6769,7 @@ def main():
         if args.cmd in {"worker", "assign"}:
             if not 1 <= args.timeout <= 1800:
                 raise ValueError("Worker timeout must be between 1 and 1800 seconds.")
-            if args.pi_read_only and args.harness is None:
+            if (args.pi_read_only or args.pi_python_package) and args.harness is None:
                 args.harness = "pi"
             select_new_worker_harness(args)
             if args.pi_read_only and args.harness != "pi":

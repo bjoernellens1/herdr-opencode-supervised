@@ -203,6 +203,7 @@ class PiWorkerSpec:
     image_files: tuple[Path, ...] = ()
     npu_profile: str | None = None
     npu_model: str | None = None
+    python_packages: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -312,6 +313,7 @@ def validate(spec):
     require(not SCRIPTS.is_relative_to(worktree) and worktree.is_dir() and package.is_dir(),
             "Pi requires a workspace separate from its trusted runtime")
     require(not spec.writable_files or spec.role in WRITE_ROLES, "read-only Pi role cannot modify workspace files")
+    validate_python_packages(spec.role, spec.python_packages)
     policy = role_policy(spec.role)
     writes = tuple(Path(item) for item in spec.writable_files)
     images = tuple(Path(item) for item in spec.image_files)
@@ -344,6 +346,8 @@ def validate(spec):
         identity["shared"] = True
     if images:
         identity["image_files"] = list(map(str, images))
+    if spec.python_packages:
+        identity["python_packages"] = list(spec.python_packages)
     return identity
 
 
@@ -855,8 +859,15 @@ def verify_retired_seal(state, name, size, digest, *, may_create):
         os.fsync(state)
 
 
-def test_user_packages():
-    """Find allowlisted testing packages for the sandbox's system Python."""
+def validate_python_packages(role, names):
+    require(not names or role in TEST_ROLES, "Additional Pi Python packages require a testing-capable role")
+    require(isinstance(names, (list, tuple)) and len(names) <= 16
+            and all(isinstance(name, str) and re.fullmatch(r"[a-zA-Z_]\w{0,63}", name, re.ASCII) for name in names)
+            and len(set(names)) == len(names), "Use distinct top-level Pi Python package names, up to 16")
+
+
+def test_user_packages(extra=()):
+    """Find approved testing packages from the sandbox interpreter's user site."""
     home = Path.home().resolve()
     try:
         site = Path(sp.check_output(
@@ -864,15 +875,17 @@ def test_user_packages():
             env={"HOME": str(home)}, text=True, timeout=5,
         ).strip())
         if not site.is_relative_to(home / ".local") or site.resolve(strict=True) != site:
-            return ()
+            raise OSError("noncanonical user site")
     except (OSError, sp.SubprocessError, RuntimeError):
+        require(not extra, "Requested Pi Python packages require a canonical /usr/bin/python3 user site")
         return ()
 
     pytest_dependencies = ("iniconfig", "packaging", "pluggy", "pygments", "py.py")
     if site.parent.name == "python3.10":
         pytest_dependencies += ("exceptiongroup", "tomli", "typing_extensions.py")
-    groups = ((("pytest", "_pytest"), pytest_dependencies), (("pymavlink",), ("fastcrc", "lxml", "lxml.libs")))
-    packages = []
+    groups = [(("pytest", "_pytest"), pytest_dependencies)]
+    groups.extend(((name,), (f"{name}.libs",)) for name in extra)
+    packages = {}
     for required, dependencies in groups:
         selected = {}
         for name in required + dependencies:
@@ -888,8 +901,10 @@ def test_user_packages():
             if expected and info.st_uid == os.getuid():
                 selected[name] = path
         if all(name in selected for name in required):
-            packages.extend(selected.values())
-    return tuple(packages)
+            packages.update(selected)
+    missing = [name for name in extra if name not in packages]
+    require(not missing, "Requested Pi Python packages are missing or unsafe: " + ", ".join(missing))
+    return tuple(packages.values())
 
 
 def configure(control, spec):
@@ -930,7 +945,7 @@ def configure(control, spec):
         model["input"].append("image")
     write_json(config / "models.json", {"providers": {"hos": {"baseUrl": f"http://127.0.0.1:{BRIDGE_PORT}/v1",
                "apiKey": "local-placeholder", "api": "openai-completions", "models": [model]}}})
-    packages = test_user_packages() if spec.role in TEST_ROLES else ()
+    packages = test_user_packages(spec.python_packages) if spec.role in TEST_ROLES else ()
     if any(path.name == "pytest" for path in packages):
         tools = control / "bin"
         tools.mkdir(mode=0o700)
@@ -1502,6 +1517,23 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
         policy = role_policy(spec.role)
         view = control / "work"
         omitted, writable = snapshot_workspace(spec, view, policy, mounts, initial_images=owner is None)
+        if spec.python_packages:
+            probe = sandbox(spec, control, [
+                "/usr/bin/python3", "-I", "-B", "-c",
+                "import importlib, sys\nsys.path.insert(0, '/test-deps')\n"
+                "for name in sys.argv[1:]: importlib.import_module(name)",
+                *spec.python_packages,
+            ], test_packages=test_packages)
+            try:
+                result = sp.run(probe, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=15, check=False)
+                imported = result.returncode == 0
+            except sp.TimeoutExpired:
+                imported = False
+            if not imported:
+                pi_notice(stdout, session_id,
+                          "python_dependency: Pi could not import the requested Python packages in its sandbox: "
+                          + ", ".join(spec.python_packages), "pi_failure")
+                return PiRunResult(1, session_id)
         for alias in git_view(spec.worktree, control / "git", policy, omitted):
             entry = view / alias
             if entry.is_file() or entry.is_symlink():
@@ -1596,6 +1628,7 @@ def main():
     parser.add_argument("--lease-fd", type=int, action="append", default=[])
     parser.add_argument("--writable-file", type=Path, action="append", default=[])
     parser.add_argument("--image-file", type=Path, action="append", default=[])
+    parser.add_argument("--python-package", action="append", default=[])
     parser.add_argument("--session-id")
     parser.add_argument("--shared-worker")
     parser.add_argument("--shared-registration")
@@ -1610,7 +1643,7 @@ def main():
     spec = PiWorkerSpec(args.worktree, args.state_dir, args.package_prefix, args.role, args.context,
                         args.effort, args.output_limit, args.step_limit, tuple(args.writable_file),
                         backend=PiBackend(args.backend), shared=shared, image_files=tuple(args.image_file),
-                        npu_profile=args.npu_profile, npu_model=args.npu_model)
+                        npu_profile=args.npu_profile, npu_model=args.npu_model, python_packages=tuple(args.python_package))
     try:
         prompt = sys.stdin.buffer.read(32001).decode("utf-8")
         result = run(spec, prompt, sys.stdout, sys.stderr, session_id=args.session_id,

@@ -502,6 +502,7 @@ class PiHeadless(Base):
         self.driver.PiWorkerSpec.side_effect = argparse.Namespace
         self.driver.PiBackend.side_effect = real_driver.PiBackend
         self.driver.npu_policy.side_effect = real_driver.npu_policy
+        self.driver.validate_python_packages.side_effect = real_driver.validate_python_packages
         self.driver.read_session_id.return_value = self.native_session
         self.terminals = {}
         self.next_terminal = 1
@@ -909,8 +910,10 @@ class PiHeadless(Base):
                 hos.pi_worker_options(self.args(pi_options=expected), self.worktree)
 
     def test_assignment_uses_normal_leases_and_preserves_exact_native_identity(self):
-        self.out(hos.assign, self.args(pi_writable_file=["editable.txt"]))
+        self.out(hos.assign, self.args(role="implementer", backend="auto", pi_writable_file=["editable.txt"],
+                                      pi_python_package=["sample_client"]))
         initial = hos.load_record("pi1")
+        self.assertEqual(initial["pi_request"]["python_packages"], ["sample_client"])
         calls = []
 
         def pi_run(argv, **kwargs):
@@ -943,6 +946,9 @@ class PiHeadless(Base):
             self.out(hold)
             opencode.assert_not_called()
         first, second = [call[0] for call in calls]
+        self.assertIn("--python-package=sample_client", first)
+        self.assertIn("--python-package=sample_client", second)
+        self.assertEqual(hos.load_record("pi1")["pi_options"]["python_packages"], ["sample_client"])
         self.assertIn("Pi answer", first_report)
         self.assertNotIn("--session-id", first)
         self.assertEqual(second[second.index("--session-id") + 1], self.native_session)
@@ -968,6 +974,15 @@ class PiHeadless(Base):
         finished = hos.load_record("pi1")
         self.assertEqual((finished["state"], finished["error"]), ("failed", failure))
         self.assertEqual(hos.lease_status("gpu"), "free")
+
+    def test_auto_pi_rejects_missing_python_package_before_dispatch(self):
+        args = self.args(role="implementer", backend="auto", pi_writable_file=["editable.txt"],
+                         pi_python_package=["missing_package"])
+        self.driver.test_user_packages.side_effect = ValueError("requested package is missing")
+        with self.assertRaisesRegex(ValueError, "requested package is missing"):
+            hos.assign(args)
+        self.assertFalse(self.terminals)
+        self.assertFalse(hos.record_path("pi1").exists())
 
     def test_refuses_missing_or_changed_native_session_before_stopping_worker(self):
         self.out(hos.assign, self.args())

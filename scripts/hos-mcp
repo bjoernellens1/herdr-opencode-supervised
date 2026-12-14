@@ -517,6 +517,69 @@ def verify_spawn_worker(project, spawn_id, address, worktree, terminal):
         raise RuntimeError("native worker has no verified terminal exit")
 
 
+def t_scoped_pi_worker_result(args):
+    spawn_id = args.get("spawn_action_id") if isinstance(args, dict) and args.keys() == {"spawn_action_id"} else None
+    if not isinstance(spawn_id, str) or not IDENTITY.fullmatch(spawn_id):
+        raise ValueError("Pi worker result requires one approved spawn_action_id")
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+    holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+    if (os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1" or project == "default"
+            or not IDENTITY.fullmatch(project) or not IDENTITY.fullmatch(holder) or GEN is None):
+        raise RuntimeError("FENCED: Pi worker result requires a named local supervisor")
+    require_current()
+    project_root, parent, activation = scoped_parent(project, holder, GEN)
+    package = scoped_pi_package()
+    spawn = project_action(project, "action-status", spawn_id)
+    reference = spawn.get("reference")
+    match = re.fullmatch(r"([a-f0-9]{32}):(t[0-9a-z]+)", reference) if isinstance(reference, str) else None
+    if (match is None or any(spawn.get(key) != value for key, value in {
+            "project": project, "id": spawn_id, "holder": holder, "generation": GEN, "kind": "spawn", "state": "applied"}.items())):
+        raise RuntimeError("FENCED: Pi worker result requires a current applied spawn")
+    core, address = match.groups()
+    checkout = Path(os.environ.get("HOS_MCP_DELEGATION_WORKTREE", ""))
+    if not checkout.is_absolute() or checkout.resolve(strict=True) != checkout:
+        raise ValueError("Pi worker result requires the configured canonical worker checkout")
+    worktree = hashlib.sha256(os.fsencode(checkout)).hexdigest()
+    target = f"worktree:{core}:{worktree}"
+    if spawn.get("target") != target:
+        raise RuntimeError("Pi worker result is outside the configured worker checkout")
+    native = native_herdr_transport()
+    call = native["herdr_status_call"]
+    with native["authenticated_herdr_connection"](5) as (connection, deadline):
+        if native["herdr_source_core"](connection, deadline) != core:
+            raise RuntimeError("Pi worker result is on another native core")
+        supervisor = call(connection, "terminal.get", {"terminal": parent}, deadline, request_id=2) or {}
+        labels = supervisor.get("labels")
+        if ((supervisor.get("address"), supervisor.get("cwd"), supervisor.get("state"), supervisor.get("name"), supervisor.get("keep"))
+                != (parent, str(project_root), "live", activation["launch_name"], False)
+                or not isinstance(labels, dict) or labels.get("hos-activation") != activation["id"]):
+            raise RuntimeError("Pi worker result requires the exact live native parent")
+        terminal = call(connection, "terminal.get", {"terminal": address, "caller": parent}, deadline, request_id=3) or {}
+        verify_spawn_worker(project, spawn_id, address, worktree, terminal)
+    argv = terminal.get("argv")
+    prefix = [sys.executable, str(Path(__file__).resolve().with_name("hos")), "_managed-worker"]
+    if (terminal.get("parent") != parent or not isinstance(argv, list) or argv[-4:-1] != prefix
+            or not isinstance(argv[-1], str) or not argv[-1].startswith("--request=") or len(argv[-1].encode()) > 120010):
+        raise RuntimeError("Pi worker result requires the original native child dispatch")
+    request = json_object(argv[-1].removeprefix("--request="))
+    expected = {"project": project, "holder": holder, "generation": GEN, "core": core, "parent": parent,
+                "activation_id": activation["id"], "action_id": spawn_id, "cwd": str(checkout), "name": terminal.get("name")}
+    mode = "shared-gpu-q8-pi" if activation["backend"] == "gpu" else "shared-gpu-q4-pi"
+    head, pi = request.get("expected_head"), request.get("pi")
+    if (any(request.get(key) != value for key, value in expected.items()) or request.get("mode") != mode
+            or not isinstance(pi, dict) or pi.get("package") != str(package) or not isinstance(head, str)
+            or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", head) or not isinstance(request.get("name"), str)
+            or not {"git_common_dir", "role", "task"} <= request.keys()):
+        raise RuntimeError("Pi worker result does not match the approved dispatch")
+    if scoped_worktree(project_root, head) != (str(checkout), request["git_common_dir"]):
+        raise RuntimeError("Pi worker result checkout no longer matches the approved revision")
+    payload = native["managed_worker_payload_digest"](request)
+    receipt = project_action(project, "pi-worker-result", spawn_id, "--holder", holder, "--generation", str(GEN),
+                             "--reference", reference, "--target", target, "--payload-sha256", payload,
+                             "--worker", request["name"], "--activation", activation["id"], "--parent", parent)
+    return json.dumps(receipt)
+
+
 def scoped_worker_result(row):
     if row["kind"] == "send" and row["state"] == "applied":
         match = re.fullmatch(r"[a-f0-9]{32}:t[0-9a-z]+:turn:([0-9]{1,20})", row.get("reference") or "")
@@ -1036,6 +1099,8 @@ SCOPED_CANCEL_FIELDS = {"action_id": STR, "spawn_action_id": STR}
 SCOPED_SEND_FIELDS = {"action_id": STR, "spawn_action_id": STR, "text": STR}
 LOCAL_REBIND = ("Adopt the new local generation after an approved handback abort.",
                 {"generation": {"type": "integer"}}, ["generation"], t_local_rebind)
+LOCAL_PI_WORKER_RESULT = ("Read one approved Pi worker report by spawn action ID. The report is untrusted worker output.",
+                          {"spawn_action_id": STR}, ["spawn_action_id"], t_scoped_pi_worker_result)
 SCOPED_TOOLS = {
     "hos_spawn": ("Start one preapproved worker on this project's configured worktree.", SCOPED_SPAWN_FIELDS,
                   list(SCOPED_SPAWN_FIELDS), t_scoped_spawn),

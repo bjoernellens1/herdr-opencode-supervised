@@ -509,7 +509,7 @@ def cmd_native_report_source(args):
     return EXIT_OK
 
 
-def read_pi_custody(db, project, action):
+def read_pi_custody(db, project, action, *, include_body=False):
     row = db.execute(
         "SELECT p.report_id,p.native,p.digest,a.reference,a.target,a.payload_sha256,a.generation,r.worker,r.body, "
         "r.rowid AS report_order "
@@ -528,6 +528,10 @@ def read_pi_custody(db, project, action):
     result = {key: row[key] for key in ("report_id", "reference", "target", "generation", "worker")}
     result.update(value, project=project, action_id=action,
                   report_sha256=hashlib.sha256(row["body"].encode()).hexdigest())
+    if include_body:
+        if not 1 <= len(row["body"].encode()) <= 4000:
+            raise Conflict("committed Pi report is outside its size bound")
+        result["untrusted_report"] = row["body"]
     return result, row["report_order"]
 
 
@@ -536,6 +540,43 @@ def cmd_pi_custody(args):
     with closing(connect(args.project, readonly=True)) as db:
         result, _ = read_pi_custody(db, args.project, args.id)
     print(json.dumps(result))
+    return EXIT_OK
+
+
+def cmd_pi_worker_result(args):
+    action_scope(args)
+    reference = re.fullmatch(r"([a-f0-9]{32}):t[0-9a-z]+", args.reference)
+    if (reference is None or not re.fullmatch(rf"worktree:{reference[1]}:[a-f0-9]{{64}}", args.target)
+            or not re.fullmatch(r"[a-f0-9]{64}", args.payload_sha256)
+            or not re.fullmatch(r"[a-f0-9]{32}", args.activation) or not re.fullmatch(r"t[0-9a-z]+", args.parent)):
+        raise Usage("Pi worker result requires the exact native spawn, activation and checkout scope")
+    with closing(connect(args.project, readonly=True)) as db, db:
+        db.execute("BEGIN")
+        require_action_holder(db, args)
+        attempt, _ = find_activation(db, args.project, args.activation)
+        if (attempt is None or (attempt["state"], attempt["local_holder"], attempt["terminal"])
+                != ("active", args.holder, args.parent) or attempt["generation"] > args.generation):
+            raise Fenced("FENCED: Pi worker result has no active pinned parent")
+        launch = activation_launch_row(db, args.project, args.activation)
+        if (launch is not None and (launch["state"], launch["core"], launch["observed_terminal"])
+                != ("ready", reference[1], args.parent)):
+            raise Fenced("FENCED: Pi worker result does not match the settled native launch")
+        if attempt["generation"] != args.generation:
+            rebind = db.execute("SELECT terminal,core FROM activation_rebinds WHERE project=? AND activation_id=? AND generation=?",
+                                (args.project, args.activation, args.generation)).fetchone()
+            if rebind is None or tuple(rebind) != (args.parent, reference[1]):
+                raise Fenced("FENCED: Pi worker result requires the current native parent rebind")
+        spawn = action_row(db, args.project, args.id)
+        if (spawn is None or (spawn["holder"], spawn["generation"], spawn["reference"], spawn["target"], spawn["payload_sha256"])
+                != (args.holder, args.generation, args.reference, args.target, args.payload_sha256)):
+            raise Fenced("FENCED: Pi worker result has no exact current approved spawn")
+        result, _ = read_pi_custody(db, args.project, args.id, include_body=True)
+        if result["report_id"] != scoped_pi_report_id(args.project, args.id) or result["worker"] != args.worker:
+            raise Conflict("Pi worker result does not match the committed native worker")
+    receipt = {key: result[key] for key in ("project", "action_id", "report_id", "reference", "target", "worker",
+                                           "generation", "report_sha256")}
+    receipt.update(holder=args.holder, payload_sha256=args.payload_sha256, activation=args.activation, parent=args.parent)
+    print(json.dumps({"provenance": receipt, "untrusted_report": result["untrusted_report"]}))
     return EXIT_OK
 
 
@@ -3828,6 +3869,11 @@ def main(argv=None):
     identity.add_argument("--producer", help="stable identity when the worker display name can change")
     s = sub.add_parser("pi-custody", help="read the joined committed report and exact native Pi custody")
     s.add_argument("id", help="applied managed spawn action ID")
+    s = sub.add_parser("pi-worker-result", help="read one scoped Pi report with provenance under current ownership")
+    s.add_argument("id", help="applied managed Pi spawn action ID")
+    s.add_argument("--generation", type=int, required=True)
+    for field in ("holder", "reference", "target", "payload-sha256", "worker", "activation", "parent"):
+        s.add_argument("--" + field, required=True)
     s = sub.add_parser("pi-worker-pin", help="record the live process identity of an applied Pi worker")
     s.add_argument("id")
     s.add_argument("--holder", required=True)
@@ -4070,7 +4116,7 @@ def main(argv=None):
     args.project_explicit = project is not None
     args.project = project or "default"
     handlers = {"init": cmd_init, "owner": cmd_owner, "policy": cmd_policy, "report": cmd_report,
-                "pi-custody": cmd_pi_custody, "pi-worker-pin": cmd_pi_worker_pin,
+                "pi-custody": cmd_pi_custody, "pi-worker-result": cmd_pi_worker_result, "pi-worker-pin": cmd_pi_worker_pin,
                 "pi-continuation-recovery": cmd_pi_continuation_recovery,
                 "native-report-source": cmd_native_report_source, "inbox": cmd_inbox,
                 "ack": cmd_ack, "check": cmd_check, "transfer": cmd_transfer, "handback": cmd_handback,

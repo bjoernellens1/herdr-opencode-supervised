@@ -58,6 +58,7 @@ class Scope:
                 raise RuntimeError("Pi lifecycle requires the configured worker checkout and Pi package")
             for name in LIFECYCLE:
                 self.tools[name] = self.definition(mcp["SCOPED_TOOLS"][name])
+            self.tools["hos_worker_result"] = self.definition(mcp["LOCAL_PI_WORKER_RESULT"])
             description, properties, required, handler = mcp["SCOPED_TOOLS"]["hos_spawn"]
             properties = {**properties, **mcp["SCOPED_PI_FIELDS"], "harness": {"type": "string", "enum": ["pi"]}}
             self.tools["hos_spawn"] = self.definition((description, properties, [*required, "harness"], handler))

@@ -482,6 +482,20 @@ Claude session recorded the first exhaustion in that episode. A CPU
 regression refused wrong-session and malformed recovery at the ledger and
 refused a stored wrong-session recovery at stage and claim.
 
+When the cloud generation already has a verified Claude session
+enrollment, its native quota evidence must come from that enrolled
+session. The controller checks this binding before accepting pinned
+signals, authorizing verified activation and applying handback. An
+unrelated thread under the same holder cannot supply either half of the
+quota transition. Existing flows without enrollment retain the prior
+session policy.
+
+In a private Claude 2.1.345 replay, native SessionStart enrolled one
+thread. A same-holder event from a different thread left the signal
+ledger unchanged. The enrolled thread supplied the scripted quota
+failure and recovery. The approved handback reached generation 3 and
+preserved the pending report. The replay used six loopback requests.
+
 The private Claude quota handback replay uses interactive Claude Code 2.1.345,
 a scripted loopback provider, and a stand-in local terminal receipt. A native
 `StopFailure` hook records the scripted 429 and supplies the verified feed for

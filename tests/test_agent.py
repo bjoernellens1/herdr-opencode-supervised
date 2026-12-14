@@ -335,17 +335,118 @@ class Agent(unittest.TestCase):
             hos.agents(argparse.Namespace(json=False))
         self.assertIn("working", buf.getvalue()); self.assertIn("supervisor", buf.getvalue())
 
-    def test_steer_and_cancel_use_hc_for_interactive_agents(self):
-        hos.save_record({"name": "impl-3", "role": "implementer", "backend": "gpu", "worktree": "/x", "state": "running",
-                         "created": 1.0, "steers": 0, "pid": os.getpid(), "start": hos.proc_start(os.getpid()),
-                         "session": None, "log": "/x", "interactive": True})
-        calls = []
-        with patch.object(hos, "hc", side_effect=lambda *a, **k: calls.append(a)):
-            hos.steer(argparse.Namespace(name="impl-3", text="keep the API"))
-            hos.cancel(argparse.Namespace(name="impl-3"))
-        self.assertEqual(calls, [("send", "impl-3", "keep the API"), ("kill", "impl-3")])
-        rec = hos.load_record("impl-3")
-        self.assertEqual((rec["state"], rec["steers"]), ("cancelled", 1))
+    def test_foreground_registration_pins_the_exact_native_process_ancestor(self):
+        pid = os.getpid()
+        core, parent_sock = "a" * 32, str(Path(self.tmp.name) / "fixture.sock")
+        terminal = {"address": "t9", "pid": pid, "created_ms": 4500, "state": "live"}
+        conn = object()
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HC_TERMINAL_SOCKET": parent_sock}, clear=True), \
+                patch.object(hos, "authenticated_herdr_connection", return_value=contextlib.nullcontext((conn, 30))) as opened, \
+                patch.object(hos, "herdr_source_core", return_value=core) as source, \
+                patch.object(hos, "herdr_status_call", return_value=terminal) as request, \
+                patch.object(hos.sp, "Popen", return_value=SimpleNamespace(pid=pid)):
+            hos.start_foreground("foreground", "reviewer", "gpu", Path(self.tmp.name), ["worker"], {})
+        pin = hos.load_record("foreground")["foreground_terminal"]
+        opened.assert_called_once_with(5, path=parent_sock)
+        source.assert_called_once_with(conn, 30)
+        request.assert_called_once_with(conn, "terminal.get", {"terminal": "t9"}, 30, request_id=2)
+        self.assertEqual(pin, {"core": core, "terminal": "t9", "pid": pid, "created_ms": 4500,
+                               "start": hos.proc_start(pid, live=True)})
+
+    def interactive_record(self, *, pinned=True):
+        rec = {"name": "impl-3", "role": "implementer", "backend": "gpu", "worktree": "/x", "state": "running",
+               "created": 1.0, "steers": 0, "pid": 101, "start": "401", "session": None, "log": "/x", "interactive": True}
+        if pinned:
+            rec["foreground_terminal"] = {"core": "a" * 32, "terminal": "t9", "pid": 100, "created_ms": 4500, "start": "400"}
+        hos.save_record(rec)
+        return rec
+
+    def test_steer_and_cancel_use_attested_native_connection_for_interactive_agents(self):
+        rec = self.interactive_record()
+        conn, target = object(), {"terminal": "t9"}
+        live = {"address": "t9", "pid": 100, "created_ms": 4500, "state": "live"}
+        exited = {**live, "state": "finished", "reason": "killed"}
+        with patch.dict(os.environ, {}, clear=True), patch.object(hos, "hc") as cli, \
+                patch.object(hos, "authenticated_herdr_connection", return_value=contextlib.nullcontext((conn, 30))), \
+                patch.object(hos, "herdr_source_core", return_value="a" * 32) as source, \
+                patch.object(hos, "herdr_status_call", side_effect=[live, {"turn": 0}, live, exited, exited]) as request, \
+                patch.object(hos, "proc_start", side_effect=["401", "401", None, None]), \
+                patch.object(hos, "foreground_ancestry", return_value=True) as ancestry:
+            hos.steer(argparse.Namespace(name=rec["name"], text="keep the API"))
+            hos.cancel(argparse.Namespace(name=rec["name"]))
+        self.assertEqual([call.args[:3] for call in request.call_args_list], [
+            (conn, "terminal.get", target), (conn, "terminal.send", dict(target, text="keep the API")),
+            (conn, "terminal.get", target), (conn, "terminal.kill", target), (conn, "terminal.get", target),
+        ])
+        self.assertEqual([call.args for call in source.call_args_list], [(conn, 30), (conn, 30)])
+        self.assertEqual([call.args for call in ancestry.call_args_list], [(101, 100, "400"), (101, 100, "400")])
+        cli.assert_not_called()
+        saved = hos.load_record(rec["name"])
+        self.assertEqual((saved["state"], saved["steers"]), ("cancelled", 1))
+
+    def test_unpinned_foreground_assignments_never_use_display_names_to_mutate(self):
+        rec = self.interactive_record(pinned=False)
+        with patch.object(hos, "authenticated_herdr_connection") as opened, patch.object(hos, "hc") as cli:
+            with self.assertRaisesRegex(RuntimeError, "no verified Herdr terminal"):
+                hos.steer(argparse.Namespace(name=rec["name"], text="do not send"))
+            with self.assertRaisesRegex(RuntimeError, "no verified Herdr terminal"):
+                hos.cancel(argparse.Namespace(name=rec["name"]))
+        opened.assert_not_called()
+        cli.assert_not_called()
+        self.assertEqual(hos.load_record(rec["name"]), rec)
+
+    def test_wrong_core_or_stale_interactive_process_is_refused_before_mutation(self):
+        rec = self.interactive_record()
+        live = {"address": "t9", "pid": 100, "created_ms": 4500, "state": "live"}
+        for core, row, ancestry, reads in (("b" * 32, live, True, 0), ("a" * 32, None, True, 1),
+                                           ("a" * 32, dict(live, created_ms=4501), True, 1),
+                                           ("a" * 32, dict(live, pid=102), True, 1), ("a" * 32, live, False, 1)):
+            with self.subTest(core=core, row=row, ancestry=ancestry), \
+                    patch.object(hos, "authenticated_herdr_connection", return_value=contextlib.nullcontext((object(), 30))), \
+                    patch.object(hos, "herdr_source_core", return_value=core), \
+                    patch.object(hos, "herdr_status_call", return_value=row) as request, \
+                    patch.object(hos, "proc_start", return_value="401"), \
+                    patch.object(hos, "foreground_ancestry", return_value=ancestry), patch.object(hos, "hc") as cli:
+                with self.assertRaises(RuntimeError):
+                    hos.cancel(argparse.Namespace(name=rec["name"]))
+                self.assertEqual([call.args[1] for call in request.call_args_list], ["terminal.get"] * reads)
+                cli.assert_not_called()
+                self.assertEqual(hos.load_record(rec["name"]), rec)
+
+    def test_interactive_mutation_requires_a_submission_receipt_or_verified_exit(self):
+        rec = self.interactive_record()
+        live = {"address": "t9", "pid": 100, "created_ms": 4500, "state": "live"}
+        for text, responses, diagnostic in (("update", [live, {"turn": False}], "confirm the interactive Send"),
+                                             (None, [live, None], "confirm the interactive Stop"),
+                                             (None, [live, live, live], "verify exit")):
+            with self.subTest(text=text, responses=responses), \
+                    patch.object(hos, "authenticated_herdr_connection", return_value=contextlib.nullcontext((object(), 30))), \
+                    patch.object(hos, "herdr_source_core", return_value="a" * 32), \
+                    patch.object(hos, "herdr_status_call", side_effect=responses), \
+                    patch.object(hos, "proc_start", return_value="401"), \
+                    patch.object(hos, "foreground_ancestry", return_value=True):
+                with self.assertRaisesRegex(RuntimeError, diagnostic):
+                    if text is None:
+                        hos.cancel(argparse.Namespace(name=rec["name"]))
+                    else:
+                        hos.steer(argparse.Namespace(name=rec["name"], text=text))
+                self.assertEqual(hos.load_record(rec["name"]), rec)
+
+    def test_interactive_stop_reconciles_exact_finished_terminal_without_another_kill(self):
+        rec = self.interactive_record()
+        conn = object()
+        terminal = {"address": "t9", "pid": 100, "created_ms": 4500, "state": "finished", "reason": "holder_lost"}
+        with patch.object(hos, "authenticated_herdr_connection", return_value=contextlib.nullcontext((conn, 30))), \
+                patch.object(hos, "herdr_source_core", return_value="a" * 32), \
+                patch.object(hos, "herdr_status_call", return_value=terminal) as request, \
+                patch.object(hos, "proc_start", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "verify exit"):
+                hos.cancel(argparse.Namespace(name=rec["name"]))
+            self.assertEqual(hos.load_record(rec["name"]), rec)
+            terminal["reason"] = "killed"
+            hos.cancel(argparse.Namespace(name=rec["name"]))
+        self.assertEqual([call.args[:3] for call in request.call_args_list], [(conn, "terminal.get", {"terminal": "t9"})] * 2)
+        self.assertEqual(hos.load_record(rec["name"])["state"], "cancelled")
 
 class ExitAndReport(unittest.TestCase):
     def setUp(self):

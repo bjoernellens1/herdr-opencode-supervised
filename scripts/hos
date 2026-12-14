@@ -3547,11 +3547,14 @@ def start_foreground(name, role, backend, root, command, env, *, chat_fds=None, 
     chat = chat_fds is not None
     with assignment_operator(name):
         require_foreground_name(name)
+        native = foreground_terminal_pin() if not chat else None
         child = sp.Popen(command, env=env, **({"pass_fds": tuple(chat_fds)} if chat else {"cwd": root}))
         rec = {"name": name, "role": role, "backend": backend, "worktree": str(root), "state": "running",
                "created": time.time(), "steers": 0, "pid": child.pid, "start": proc_start(child.pid),
                "session": None, "log": str(ASSIGNMENTS / (name + ".log")), "foreground": registration}
         rec["chat" if chat else "interactive"] = True
+        if native is not None:
+            rec["foreground_terminal"] = native
         if supervisor is not None:
             rec["supervisor"] = supervisor
         try:
@@ -3612,6 +3615,42 @@ def proc_start(pid, *, live=False):
         return None if live and fields[0] in ("X", "Z") else fields[19]
     except (OSError, IndexError):
         return None
+
+def foreground_ancestry(pid, ancestor, start):
+    for _ in range(64):
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            if fields[0] in ("X", "Z"):
+                return False
+            if pid == ancestor:
+                return fields[19] == start
+            parent = int(fields[1])
+        except (OSError, IndexError, ValueError):
+            return False
+        if parent <= 1 or parent == pid:
+            break
+        pid = parent
+    return False
+
+def foreground_terminal_pin():
+    address = os.environ.get("HC_TERMINAL_ID", "")
+    if not re.fullmatch(r"t[0-9a-z]+", address):
+        return None
+    try:
+        with authenticated_herdr_connection(5, path=os.environ.get("HC_TERMINAL_SOCKET") or None) as (connection, deadline):
+            core = herdr_source_core(connection, deadline)
+            if not isinstance(core, str) or not re.fullmatch(r"[a-f0-9]{32}", core):
+                return None
+            row = herdr_status_call(connection, "terminal.get", {"terminal": address}, deadline, request_id=2) or {}
+            pid, created = row.get("pid"), row.get("created_ms")
+            if (row.get("address"), row.get("state")) != (address, "live") or type(pid) is not int or pid <= 1:
+                return None
+            start = proc_start(pid, live=True)
+            if type(created) is int and created > 0 and start and foreground_ancestry(os.getpid(), pid, start):
+                return {"core": core, "terminal": address, "pid": pid, "created_ms": created, "start": start}
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError, RecursionError):
+        pass  # Starting an interactive agent does not require an operator terminal pin.
+    return None
 
 def holder_alive(rec):
     return bool(rec.get("pid")) and proc_start(rec["pid"]) == rec.get("start")
@@ -4003,8 +4042,8 @@ def herdr_peer_uid(connection):
 
 
 @contextlib.contextmanager
-def authenticated_herdr_connection(timeout):
-    path = herdr_status_socket()
+def authenticated_herdr_connection(timeout, *, path=None):
+    path = herdr_status_socket() if path is None else Path(path)
     if not path.is_absolute():
         raise OSError("Herdr socket requires an absolute path")
     identity = path.lstat()
@@ -5120,10 +5159,71 @@ def cancel(args):
     with assignment_operator(args.name):
         cancel_assignment(load_record(args.name))
 
+def match_foreground_terminal(pin, row):
+    pid = row.get("pid") if isinstance(row, dict) else None
+    if (not isinstance(row, dict) or row.get("address") != pin["terminal"]
+            or type(row.get("created_ms")) is not int or row["created_ms"] != pin["created_ms"]
+            or row.get("state") not in ("live", "finished")
+            or not (type(pid) is int and pid == pin["pid"] or pid is None and row["state"] == "finished")):
+        raise RuntimeError("The native terminal no longer matches the interactive assignment")
+    return row
+
+def foreground_action(rec, *, text=None):
+    if rec["state"] not in LIVE_STATES:
+        raise RuntimeError(f"Interactive assignment {rec['name']!r} is no longer running")
+    pin = rec.get("foreground_terminal")
+    if (not isinstance(pin, dict) or pin.keys() != {"core", "terminal", "pid", "created_ms", "start"}
+            or not all(isinstance(pin[key], str) and re.fullmatch(pattern, pin[key]) for key, pattern in
+                       (("core", r"[a-f0-9]{32}"), ("terminal", r"t[0-9a-z]+"), ("start", r"[0-9]+")))
+            or type(pin["pid"]) is not int or pin["pid"] <= 1
+            or type(pin["created_ms"]) is not int or pin["created_ms"] <= 0):
+        raise RuntimeError("Interactive assignment has no verified Herdr terminal; use its original pane")
+    pid, start = rec.get("pid"), rec.get("start")
+    if type(pid) is not int or pid <= 1 or not isinstance(start, str) or not re.fullmatch(r"[0-9]+", start):
+        raise RuntimeError("Interactive assignment has no verified foreground process identity")
+
+    try:
+        with authenticated_herdr_connection(5) as (connection, deadline):
+            if herdr_source_core(connection, deadline) != pin["core"]:
+                raise RuntimeError("The connected Herdr core differs from the interactive assignment")
+            params = {"terminal": pin["terminal"]}
+            current = match_foreground_terminal(pin, herdr_status_call(connection, "terminal.get", params, deadline, request_id=2))
+            if current["state"] == "live":
+                if (proc_start(pid, live=True) != start or not foreground_ancestry(pid, pin["pid"], pin["start"])):
+                    raise RuntimeError("The foreground process no longer belongs to the interactive terminal")
+                caller = os.environ.get("HC_TERMINAL_ID", "")
+                if re.fullmatch(r"t[0-9a-z]+", caller):
+                    params["caller"] = caller
+                if text is not None:
+                    reply = herdr_status_call(connection, "terminal.send", dict(params, text=text),
+                                              time.monotonic() + 70, request_id=3) or {}
+                    turn = reply.get("turn")
+                    if type(turn) is not int or not 0 <= turn < 2**64:
+                        raise RuntimeError("Herdr did not confirm the interactive Send")
+                    return
+                reply = herdr_status_call(connection, "terminal.kill", params, time.monotonic() + 10, request_id=3)
+                if reply is None:
+                    raise RuntimeError("Herdr did not confirm the interactive Stop")
+                match_foreground_terminal(pin, reply)
+                current = match_foreground_terminal(pin, herdr_status_call(connection, "terminal.get", params,
+                                                                            time.monotonic() + 5, request_id=4))
+            if text is not None:
+                raise RuntimeError("The interactive terminal has already finished")
+            if current["state"] != "finished" or current.get("reason") not in {
+                    "exited", "killed", "signaled", "stopped_by_restart", "server_stop", "host_shutdown"}:
+                raise RuntimeError("Herdr did not verify exit of the interactive terminal")
+    except (TypeError, AttributeError, RecursionError) as exc:
+        raise RuntimeError("Herdr returned malformed evidence for the interactive terminal") from exc
+
+    deadline = time.monotonic() + 3
+    while proc_start(pid, live=True) == start or proc_start(pin["pid"], live=True) == pin["start"]:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("The original interactive process has not exited")
+        time.sleep(0.05)
+
 def cancel_assignment(rec):
     if rec.get("interactive"):
-        # Interactive agents hold no lease: closing the terminal is enough; the gateway unloads the model on its TTL.
-        hc("kill", rec["name"], check=False)
+        foreground_action(rec)
         update_record(rec["name"], state="cancelled", finished=time.time())
         print(f"{rec['name']}: terminal closed (model unloads after the gateway warm TTL)")
         return
@@ -5146,8 +5246,7 @@ def steer(args):
 def steer_assignment(rec, text):
     name = rec["name"]
     if rec.get("interactive"):
-        # Native steering: the text is typed into the live OpenCode session (hc defers it while a human is typing).
-        hc("send", rec["name"], text)
+        foreground_action(rec, text=text)
         update_record(name, steers=rec.get("steers", 0) + 1)
         print(f"{name}: sent to the running session")
         return

@@ -235,6 +235,63 @@ class ResumeLauncherTests(unittest.TestCase):
             self.assertEqual(digests[0], digests[1])
             self.assertNotEqual(digests[0], digests[2])
 
+    def test_one_shot_codex_binds_and_rechecks_profile_and_hook(self):
+        launch = LAUNCH["launch"]
+        executable = self.state / "codex"
+        executable.write_text("private CLI fixture")
+        executable.chmod(0o700)
+        config = self.state / "config.toml"
+        self.assertEqual(LAUNCH["codex_user_config_pin"]({"CODEX_HOME": str(self.state)}), (str(config), None))
+        config.write_text("")
+        args = SimpleNamespace(project="fixture", holder="codex:private", generation=3, attempt="a" * 32,
+                               expect_sequence=4, model="fixture", prompt="Review once")
+        approved = dict(self.approved, holder=args.holder, provider="codex")
+        env = dict(self.env, CODEX_HOME=str(self.state))
+        identity = LAUNCH["executable_identity"](executable)
+        file_pin = (1, 2, b"a" * 32)
+        hook_scope = ("scope", "sha256:fixture", self.state / "hooks.json", file_pin, file_pin)
+        events, digests = [], []
+
+        def reserve(_program, argv, _env):
+            events.append("reserved")
+            digests.append(argv[-1])
+            self.assertNotIn("fixture-model-policy", " ".join(argv))
+            if change == "config":
+                config.write_text("fixture-model-policy=2")
+            return dict(approved, approval_sha256=argv[-3], launch_sha256=argv[-1])
+
+        def native(*_args, **_kwargs):
+            events.append("native")
+            return SimpleNamespace(returncode=75)
+
+        def hook(*_args):
+            events.append("hook")
+            return (*hook_scope[:-1], (1, 2, b"b" * 32)) if change == "hook" else hook_scope
+
+        def command(*_args):
+            if change == "preflight":
+                config.write_text("fixture-model-policy=1")
+            return [executable, "exec", "resume", args.prompt], env, None, hook_scope
+
+        callbacks = {"helper_json": reserve, "resume_preflight": lambda *_args: approved, "codex_command": command,
+                     "codex_hook_scope": hook}
+        with patch.dict(launch.__globals__, callbacks), patch.object(launch.__globals__["subprocess"], "run", native), \
+                LAUNCH["session_guard"](self.state, approved["session"], "codex") as fd:
+            change = "preflight"
+            with self.assertRaisesRegex(ValueError, "changed during launch verification"):
+                launch(args, approved, executable, env, fd, once_identity=identity)
+            self.assertEqual(events, [])
+            for change in ("config", "hook"):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "changed after reserving"):
+                    launch(args, approved, executable, env, fd, once_identity=identity)
+            self.assertEqual(events, ["reserved", "hook", "reserved", "hook"])
+            self.assertNotEqual(digests[0], digests[1])  # Same command under different profiles.
+            change = None
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(launch(args, approved, executable, env, fd, once_identity=identity), 75)
+            self.assertEqual(events[-3:], ["reserved", "hook", "native"])
+            self.assertEqual(digests[1], digests[2])
+
     def test_launch_passes_exact_scope_and_inherits_the_session_lock(self):
         with LAUNCH["session_guard"](self.state, self.approved["session"]) as guard_fd:
             pi = {"action_id": "chosen:pi-1", "worktree": "/private/linked", "package": "/private/pi",

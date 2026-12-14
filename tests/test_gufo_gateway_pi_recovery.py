@@ -72,7 +72,35 @@ class NativeStopTests(unittest.TestCase):
             self.backend.control("/v1/models")
 
 
+
+class PiHipIngressTests(unittest.TestCase):
+    def test_only_the_named_registered_pi_route_contributes_ingress_evidence(self):
+        scope = Mock(hos=Mock(PI_SHARED_CHAT="/observer/pi-shared/v1/chat/completions"), ingress=[])
+        handler = Mock(command="POST", path=scope.hos.PI_SHARED_CHAT,
+                       headers={"X-HOS-Shared-Worker": RUNNER["NAME"], "X-HOS-Shared-Registration": "fixture-token"})
+        RUNNER["Worker"].observe_request(scope, handler, b"{}")
+        self.assertEqual(scope.ingress, [hashlib.sha256(b"{}").hexdigest()])
+        for name in ("X-HOS-Shared-Worker", "X-HOS-Shared-Registration"):
+            with self.subTest(header=name):
+                headers = handler.headers.copy()
+                del headers[name]
+                with self.assertRaisesRegex(RuntimeError, "registered Pi HIP lane"):
+                    RUNNER["Worker"].observe_request(scope, Mock(command="POST", path=handler.path, headers=headers), b"{}")
+        RUNNER["Worker"].observe_request(scope, Mock(command="GET", path="/ready"), None)
+        self.assertEqual(len(scope.ingress), 1)
+
+
 class NativeHipResponseTests(unittest.TestCase):
+    def test_pi_hip_stream_requires_typed_error_and_complete_terminal_framing(self):
+        classify = RUNNER["require_hip_loss_stream"]
+        stream = b'data: {"error":{"code":"device_lost"}}\n\ndata: [DONE]\n\n'
+        classify(stream, {"truncated": False, "sse_done": True})
+        for framing in ({"truncated": True, "sse_done": True}, {"truncated": False, "sse_done": False}):
+            with self.subTest(framing=framing), self.assertRaisesRegex(RuntimeError, "incomplete"):
+                classify(stream, framing)
+        with self.assertRaisesRegex(RuntimeError, "did not contain device_lost"):
+            classify(stream.replace(b"device_lost", b"overloaded"), {"truncated": False, "sse_done": True})
+
     def test_only_a_complete_typed_native_503_qualifies(self):
         classify = RUNNER["require_typed_hip_loss"]
         typed = b'{"error":{"code":"device_lost"}}'

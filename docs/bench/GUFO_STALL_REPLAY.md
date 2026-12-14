@@ -569,3 +569,28 @@ services and all leases released.
 The private receipt SHA-256 is
 `a7a785eba79f2c90472bfca4c26dd6cc9cd37d654e8bbe438efa695576f9e80a`.
 The physical PCI reset and ordinary installed gateway gate remain open.
+
+### Registered Pi continuation after process-local HIP loss
+
+```bash
+hos experiment --exclusive -- /usr/bin/python3 -B docs/bench/gufo-gateway-pi-recovery.py \
+  --live --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pi-installation \
+  --hip-loss-library /absolute/private/libdevice_loss_faults.so \
+  --hip-loss-sha256 <reviewed-helper-sha256> --output /absolute/private/new-receipt
+```
+
+On 2026-12-14, the registered native Pi 1.10.0 worker used real Gufo
+0.41.0 Q4/MTP at 128K with one slot. The reviewed fault helper was armed
+inside the first invocation only. That invocation returned HTTP 200
+with a complete chunked SSE response containing `device_lost` and
+`[DONE]`, then exited 75. The private gateway matched its recorded Pi
+ingress bytes to each request forwarded to Gufo. Pi marked the affected
+turn failed and retained the committed seed transcript.
+
+A reservation refused model replacement. One approved explicit steer
+later recalled the seed on the same Pi session through a distinct Gufo
+invocation. The two invocations saw two and one requests respectively.
+The faulted request was never replayed. The private lane used the
+installed gateway byte-for-byte, kept its original lease across
+replacement, and released all experiment resources afterward. The
+receipt SHA-256 is `c9f9bdd9dff78e710a6452be9f78fea599381617dc7b8b35e4e6ddd1194d0a86`.

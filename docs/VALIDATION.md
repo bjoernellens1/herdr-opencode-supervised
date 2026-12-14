@@ -926,3 +926,27 @@ and released its GPU lease. The supervisor stored and acknowledged the
 acceptance receipt using the installed controller in a private ledger.
 The standalone assignment retains its native transcript and log.
 A worker-originated managed report was outside this assignment path.
+
+### Managed Pi reporting after a resumed Codex session
+
+A resumed Pi dispatch must retain its attested `Pi` launch mode while the
+worker payload names `shared-gpu-q4-pi`. A focused regression reproduced
+a refusal before native dispatch when those values shared one variable.
+The fix retains the launch scope through the second attestation check.
+
+The native CPU replay passed with Codex 0.177.4, Pi 1.10.0 and the real HOS
+ledger. It used the collector excerpt as a bounded read task. Its scripted
+provider returned the expected answer. One approved spawn produced one
+Herdr terminal and one worker-originated report. The original Codex
+thread acknowledged the report under generation 3. Receipt SHA-256
+`a69ef324d2e000e9d63fe9dc5c136b16a9eb3134652e5f2f8fae572afec784b6`.
+The patched installed-gateway replay still requires native inference.
+[Installed physical baseline](bench/GUFO_MANAGED_Q4_SHARING.md#acknowledge-the-physical-report-from-the-original-codex-session)
+
+The existing interrupted-dispatch replay also passed against the current
+ledger. The native worker lost its reply after committing the report.
+The older holder's retry was fenced. The successor retained the original
+Pi transcript inode and acknowledged the committed report once. The
+worker registration and worktree lock released. The scripted provider
+served three requests across the replay. Receipt SHA-256
+`8c28547bbd6dfe49240bca76c1f3a790dd2def13a6deb8d74a5a9f9844c59950`.

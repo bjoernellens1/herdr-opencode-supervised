@@ -14,7 +14,7 @@ import threading
 import time
 
 from private_codex_attested_resume import CLOUD, PROJECT, provider, require, system_hooks
-from private_codex_resume_pi import ACTION, MARKER, NAME, DelegationResponses, PiResume, ordinary_task
+from private_codex_resume_pi import ACTION, NAME, ORDINARY_ANSWER, DelegationResponses, PiResume, ordinary_task
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -160,7 +160,7 @@ def scripted_ordinary(host, hos, *, installed, hc, package, profile, codex):
             handler.send_response(200)
             handler.send_header("Content-Type", "text/event-stream")
             handler.end_headers()
-            handler.emit(MARKER, "stop")
+            handler.emit(ORDINARY_ANSWER, "stop")
             handler.wfile.write(b"data: [DONE]\n\n")
         finally:
             active.clear()

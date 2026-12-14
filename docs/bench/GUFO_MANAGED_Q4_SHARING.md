@@ -266,6 +266,37 @@ released. Minimum sampled available memory was 70.290 GiB with a
 
 CPU coverage also verifies the OpenCode fallback when the owner check fails.
 
+## Scoped Pi handback through the ordinary installed gateway
+
+Use a dedicated managed benchmark window with one Q4/MTP 128K text slot
+and the ordinary installed HOS gateway. The probe creates a private
+Herdr core and controller ledger and uses the installed MCP, supervisor
+and worker entry points. It uses scripted controller authority and no
+cloud provider requests.
+
+```bash
+hos experiment --managed-gateway -- /usr/bin/python3 -B docs/bench/gufo-managed-q4-sharing.py \
+  --approved-managed-window --pi-inflight-handback \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pi-installation
+```
+
+On 2026-12-14, HOS `480c1da` with Pi 1.10.0 and Gufo 0.41.0
+served the seed, retiring turn and successor through the same gateway
+lease and Gufo invocation. Gufo task 2 and its scoped worker registration
+were still active when the approved generation-3 claim committed and
+when the gateway refused a second request from that retired registration.
+The retired turn left a private archive and published no report.
+The successor recalled the exact seed in the original Pi UUID and
+transcript inode. The generation-3 report had one durable acknowledgment.
+The three journal request IDs `r19`, `r69` and `r91` were unchanged
+after idle unload, and both GPU locks released. Minimum sampled available
+memory was 71.451 GiB against a 16 GiB floor. The receipt SHA-256 is
+`e818cb147045892f8a221e6a3742a023fd79ad07bee3ec5651880de0f720f7c2`.
+
+The first attempt returned a seed with extra text and failed the exact
+transcript check after one request. The passing attempt reused the
+qualified seed and recall prompts from the healthy-sharing probe.
+
 ## Gateway-owned process loss with a native Pi worker
 
 Use a separately approved ordinary managed benchmark window for the fault

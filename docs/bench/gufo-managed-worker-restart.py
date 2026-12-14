@@ -77,7 +77,7 @@ def owned_transcript(path, session):
     return (path, info.st_dev, info.st_ino), data, messages
 
 
-def committed_marker(events, marker):
+def committed_marker(events, marker, *, phase="native Pi"):
     require(events.endswith(b"\n"), "missing or incomplete native Pi transcript append")
     assistants = []
     for line in events.splitlines():
@@ -91,8 +91,26 @@ def committed_marker(events, marker):
     require(isinstance(parts, list) and all(isinstance(part, dict) for part in parts),
             "invalid native Pi assistant content")
     text = [part.get("text") for part in parts if part.get("type") == "text"]
-    require(all(isinstance(value, str) for value in text) and "".join(text).strip() == marker,
-            "native Pi transcript is missing the exact assistant marker")
+    require(all(isinstance(value, str) for value in text), "invalid native Pi assistant text")
+    answer = "".join(text).strip()
+    if answer != marker:
+        code_fence = answer.startswith("```")
+        raise RuntimeError(f"{phase} transcript is missing the exact assistant marker "
+                           f"(chars={len(answer)}, lines={len(answer.splitlines())}, marker_offset={answer.find(marker)}, "
+                           f"code_fence={code_fence}, sha256={hashlib.sha256(answer.encode()).hexdigest()})")
+
+
+def marker_padding(label):
+    return "".join(f"{label} archive {index}: meadow folded canvas slate.\n" for index in range(350))
+
+
+def seed_marker_prompt(marker, *, padded):
+    padding = "\n" + marker_padding("Seed") if padded else ""
+    return f"Remember verification key {marker}. {padding}Reply with only that key and use no tools.\n"
+
+
+def recall_marker_prompt():
+    return marker_padding("Recall") + "Return the verification key from the original seed. Return only that key and use no tools."
 
 
 def await_evidence(observe, detail, *, timeout=90):
@@ -148,7 +166,7 @@ def no_unrelated_hip_holders(hos, gufo):
 
 
 @contextmanager
-def worker_scope(hc, profile, runtime, *, opencode_config=None):
+def worker_scope(hc, profile, runtime, *, opencode_config=None, after_stop=None):
     """Separate home, Herdr core, Git worktree and assignments, with real HOS locks."""
     with tempfile.TemporaryDirectory(prefix="hos-restart-") as directory:
         root = Path(directory).resolve()
@@ -156,7 +174,7 @@ def worker_scope(hc, profile, runtime, *, opencode_config=None):
         home.mkdir()
         repo.mkdir()
         sock = root / "hc.sock"
-        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color",
+        env = {"HOME": str(home), "TMPDIR": str(root), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color",
                "HC_SOCKET": str(sock), "HC_SESSION": root.name, "HOS_HC": str(hc),
                "HOS_HOST_ENV": str(profile), "XDG_RUNTIME_DIR": str(runtime),
                "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime / 'bus'}",
@@ -171,9 +189,12 @@ def worker_scope(hc, profile, runtime, *, opencode_config=None):
             for feature in ("AUTOUPDATE", "MODELS_FETCH", "FREE_MODELS", "PROJECT_CONFIG", "CLAUDE_CODE"):
                 env[f"OPENCODE_DISABLE_{feature}"] = "1"
 
-        def run(*argv, cwd=repo):
-            result = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, text=True,
+        def run(*argv, cwd=repo, extra_env=None, data=None, check=True):
+            input_options = {"input": data} if data is not None else {"stdin": subprocess.DEVNULL}
+            result = subprocess.run(argv, cwd=cwd, env={**env, **(extra_env or {})}, text=True, **input_options,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+            if not check:
+                return result
             require(result.returncode == 0, f"private {Path(argv[0]).name} failed: {result.stderr[:400]}")
             return result.stdout.strip()
 
@@ -195,6 +216,8 @@ def worker_scope(hc, profile, runtime, *, opencode_config=None):
             if sock.is_socket():
                 native("server", "stop")
                 await_evidence(lambda: not sock.exists(), "private Herdr socket survived cleanup", timeout=5)
+            if after_stop is not None:
+                after_stop(checkout)
 
 
 def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
@@ -282,9 +305,6 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
             require(counts["active"] <= 1 and counts["pending"] == 0, "unexpected gateway traffic")
             return counts if counts["active"] == counts["processing"] == 1 else None
 
-        def padding(label):
-            return "".join(f"{label} archive {index}: meadow folded canvas slate.\n" for index in range(350))
-
         old = attest()
         require(old["unit"][0] == old_invocation, "Pi worker did not bind the demand-started invocation")
         if healthy:
@@ -294,8 +314,7 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
             no_unrelated_hip_holders(hos, old["gufo"])
             request_ids(old_invocation, 0)
         seed = root / "seed"
-        seed.write_text(f"Remember verification key {marker}. " + ("\n" + padding("Seed") if healthy else "")
-                        + "Reply with only that key and use no tools.\n")
+        seed.write_text(seed_marker_prompt(marker, padded=healthy))
         harness = [] if operator_default else ["--harness", "pi"]
         run(*launcher, "assign", "explorer", "--backend", "gpu", "--share", *harness,
             "--pi-package", package, "--effort", "off", "--timeout", "90",
@@ -317,8 +336,7 @@ def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,
         if healthy:
             require(attest() == old, "the installed model owner changed after the seed turn")
             first_posts = request_ids(old_invocation, 1)
-            run(*launcher, "steer", name, padding("Recall")
-                + "Return the verification key from the original seed. Return only that key and use no tools.")
+            run(*launcher, "steer", name, recall_marker_prompt())
             recall_active = await_evidence(lambda: in_flight(1, first["session"]),
                                            "the healthy Pi recall never occupied the native slot")
             final = await_evidence(lambda: finished(1), "the healthy Pi recall did not finish")

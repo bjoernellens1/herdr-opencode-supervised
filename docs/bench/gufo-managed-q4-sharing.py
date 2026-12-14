@@ -260,19 +260,24 @@ def verify_gpu_process(gpu, invocation, process_env, argv, home, override, relat
 
 
 def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cache=False,
-               process_loss=None, shared_pi=None, opencode_loss=None, operator_default=False):
-    require(sum(bool(mode) for mode in (cancel_pending, process_loss, shared_pi, opencode_loss)) <= 1,
+               process_loss=None, shared_pi=None, opencode_loss=None, operator_default=False, inflight_pi=None):
+    require(sum(bool(mode) for mode in (cancel_pending, process_loss, shared_pi, opencode_loss, inflight_pi)) <= 1,
             "choose one managed sharing benchmark mode")
-    native_pi = process_loss or shared_pi
+    native_pi = process_loss or shared_pi or inflight_pi
     native_worker = native_pi or opencode_loss
     require(not native_worker or not q8_cache, "installed native recovery requires the Q4 benchmark profile")
     require(not operator_default or shared_pi, "operator default requires healthy shared Pi")
     hos = runpy.run_path(str(ROOT / "scripts/hos"))
     inherited_agent_slot = os.environ.pop(hos["MANAGED_GATEWAY_EXPERIMENT_FD"], None)
+    require(not inflight_pi or inherited_agent_slot is not None,
+            "--pi-inflight-handback requires hos experiment --managed-gateway")
     agent_fd = None
     if inherited_agent_slot is not None:
-        require(shared_pi, "hos experiment --managed-gateway requires the healthy --shared-pi arm")
+        require(shared_pi or inflight_pi,
+                "hos experiment --managed-gateway requires the healthy --shared-pi arm or --pi-inflight-handback")
         agent_fd = hos["require_managed_gateway_experiment_fd"](inherited_agent_slot)
+    if inflight_pi:
+        handback = runpy.run_path(str(Path(__file__).with_name("gufo-managed-pi-handback.py")))
     gateway_port = hos["GATEWAY_PORTS"]["gpu"]
     gpu_epoch = hos["gufo_service_epoch"]
     quantization, context = ("q8", 262144) if q8_cache else ("q4", CONTEXT)
@@ -295,10 +300,11 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
 
     initial_gateway = gateway_epoch()
     gateway_env = process_environment(initial_gateway[1])
+    asset_options = {"scoped": True} if inflight_pi else {}
     if native_worker:
         installed = hos["HOME"] / ".local/lib/herdr-opencode-supervised"
         preflight = runpy.run_path(str(Path(__file__).with_name("gufo-managed-worker-preflight.py")))
-        installed_assets = preflight["verify_assets"](installed)
+        installed_assets = preflight["verify_assets"](installed, **asset_options)
         command = Path(f"/proc/{initial_gateway[1]}/cmdline").read_bytes().split(b"\0")
         require(os.fsencode(installed / "hos-gateway") in command,
                 "the running gateway does not use the installed entry point")
@@ -416,11 +422,15 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                         f"metrics_status={m_code}, slots_status={s_code}, slots={slot['slots']}, pending={pending})")
                 counts = {"active": observed["active"], "pending": pending, "processing": slot["processing_slots"],
                           "memory": mem}
-                if cancel_pending and counts["processing"] == 1:
+                if (cancel_pending or inflight_pi) and counts["processing"] == 1:
                     counts["task_id"] = hos["telemetry_json"](slots)[0].get("id_task")
                 return counts
 
-            if native_pi:
+            if inflight_pi:
+                result = handback["exercise"](restart=preflight["RESTART"], hos=hos, installed=installed,
+                                              hc=hc, package=executable, profile=profile, runtime=runtime,
+                                              invocation=invocation, nonce=nonce, keep_owner=keep_owner, sample=sample)
+            elif native_pi:
                 result = preflight["RESTART"]["exercise"](
                     hos=hos, installed=installed, hc=hc, package=executable, profile=profile, runtime=runtime,
                     old_invocation=invocation, nonce=nonce, keep_owner=keep_owner, status=status,
@@ -443,7 +453,7 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                     else:
                         result = measure_pair(sample, lambda marker: marker_request(gateway_port, marker), nonce)
             require(not hos["shared_active"]("gpu"), "shared worker registration remains after the probe")
-            require_idle_unreserved = bool(shared_pi or opencode_loss)
+            require_idle_unreserved = bool(shared_pi or opencode_loss or inflight_pi)
         finally:
             # Release the registration before waiting. The gateway owns the model and unloads through its normal TTL.
             def assert_released():
@@ -457,9 +467,10 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
             idle_check = unreserved_idle if require_idle_unreserved else None
             release(status, gpu_epoch, assert_released, gateway_epoch, initial_gateway, invocation, ttl + 55,
                     idle_check=idle_check)
-        if shared_pi:
-            require(preflight["RESTART"]["request_ids"](invocation, 2) == result["request_ids"],
-                    "healthy Pi request identities changed before idle unload")
+        if shared_pi or inflight_pi:
+            expected_posts = 3 if inflight_pi else 2
+            require(preflight["RESTART"]["request_ids"](invocation, expected_posts) == result["request_ids"],
+                    "installed Pi request identities changed before idle unload")
             result["request_ids_verified_after_unload"] = True
             if agent_fd is not None:
                 result["managed_gateway_experiment_agent_slot"] = True
@@ -478,7 +489,8 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
         result["gpu_and_agent_gpu_leases_released"] = True
     require(hashlib.sha256(profile.read_bytes()).hexdigest() == config_hash, "profile changed during the trial")
     if native_worker:
-        require(preflight["verify_assets"](installed) == installed_assets, "installed native worker assets changed during the trial")
+        require(preflight["verify_assets"](installed, **asset_options) == installed_assets,
+                "installed native worker assets changed during the trial")
         result["installed_asset_sha256"] = installed_assets
     return {**result, "gpu_invocation": invocation, "gateway_invocation": initial_gateway[0],
             "profile_source": "explicit" if override else "installed-default", "profile_sha256": config_hash,
@@ -494,6 +506,8 @@ def main():
     parser.add_argument("--verify-overflow", action="store_true", help="also require 429 from a private one-request queue")
     modes.add_argument("--process-loss", action="store_true", help="cut only the test Gufo process during a native Pi turn")
     modes.add_argument("--shared-pi", action="store_true", help="verify two healthy native Pi turns on one installed invocation")
+    modes.add_argument("--pi-inflight-handback", action="store_true",
+                       help="verify one approved handback during native Pi inference on the installed gateway")
     modes.add_argument("--process-loss-opencode", action="store_true",
                        help="cut only the test Gufo process during a native OpenCode turn")
     parser.add_argument("--operator-default", action="store_true", help="omit --harness in the healthy shared Pi arm")
@@ -512,7 +526,7 @@ def main():
             parser.error("--process-loss-opencode requires absolute --hc and --opencode")
     elif args.opencode is not None:
         parser.error("--opencode requires --process-loss-opencode")
-    elif args.process_loss or args.shared_pi:
+    elif args.process_loss or args.shared_pi or args.pi_inflight_handback:
         if args.verify_overflow or not all(
             path is not None and path.is_absolute() for path in (args.hc, args.pi_prefix)
         ):
@@ -531,10 +545,14 @@ def main():
     try:
         process_loss = (args.hc, args.pi_prefix) if args.process_loss else None
         shared_pi = (args.hc, args.pi_prefix) if args.shared_pi else None
-        opencode_args = {"opencode_loss": (args.hc, args.opencode)} if args.process_loss_opencode else {}
+        extra_mode = {}
+        if args.process_loss_opencode:
+            extra_mode["opencode_loss"] = (args.hc, args.opencode)
+        if args.pi_inflight_handback:
+            extra_mode["inflight_pi"] = (args.hc, args.pi_prefix)
         report = live_probe(args.profile, args.cancel_pending, args.verify_overflow,
                             process_loss=process_loss, shared_pi=shared_pi, operator_default=args.operator_default,
-                            **opencode_args)
+                            **extra_mode)
     except KeyboardInterrupt:
         print("managed Q4 probe interrupted", file=sys.stderr)
         return 130

@@ -32,16 +32,30 @@ def digest(value):
 class NativeRemoteStopReconcile(unittest.TestCase):
     @unittest.skipUnless(NATIVE_HERDR, "set HOS_TEST_HC to the pinned Herdr-core 0.1.23 executable")
     def test_same_source_crash_preserves_the_original_remote_stop(self):
+        receipt = self.run_native("--remote-stop-reconcile", "--same-source-crash")
+        for field in ("same_core_restarted_after_exact_source_process_exit", "original_holder_and_parent_restored",
+                      "remote_stop_settled_by_operator_cli", "pending_stop_fenced_retry_and_transfer"):
+            self.assertIs(receipt[field], True, field)
+
+    @unittest.skipUnless(NATIVE_HERDR, "set HOS_TEST_HC to the pinned Herdr-core 0.1.23 executable")
+    def test_explicit_replacement_reconciles_the_original_remote_stop(self):
+        receipt = self.run_native("--source-restart-after-stop")
+        for field in ("source_core_replaced_while_stop_unresolved", "remote_stop_settled_by_replacement_operator_cli",
+                      "same_destination_stop_reconciled_without_redelivery", "original_source_ledger_and_report_preserved",
+                      "replacement_source_parent_address_isolated"):
+            self.assertIs(receipt[field], True, field)
+
+    def run_native(self, *options):
         fixture = Path(__file__).with_name("fixtures") / "private_hc_authenticated_partition.py"
         result = subprocess.run([sys.executable, "-B", fixture, "--hc", NATIVE_HERDR, "--local", "--dispatch-remote-spawn",
-                                 "--remote-stop-reconcile", "--same-source-crash"], capture_output=True, text=True, timeout=110)
+                                 *options], capture_output=True, text=True, timeout=110)
         self.assertEqual(result.returncode, 0, result.stderr)
         receipt = json.loads(result.stdout)
-        self.assertEqual(receipt["remote_stop_native_deliveries"], 1)
+        self.assertEqual(receipt.get("remote_stop_native_deliveries", receipt.get("stop_native_deliveries")), 1)
         self.assertEqual(receipt["durable_reports"], 1)
-        for field in ("verified", "same_core_restarted_after_exact_source_process_exit", "original_holder_and_parent_restored",
-                      "remote_stop_settled_by_operator_cli", "pending_stop_fenced_retry_and_transfer", "private_teardown_complete"):
+        for field in ("verified", "private_teardown_complete"):
             self.assertIs(receipt[field], True, field)
+        return receipt
 
 
 class RemoteStopReconcile(unittest.TestCase):
@@ -109,10 +123,13 @@ class RemoteStopReconcile(unittest.TestCase):
         self.assertTrue(reserved["granted"])
         return reserved["action"]
 
-    def invoke(self, *, command="reconcile-remote-stop", expect=0, holder=HOLDER, generation="2", pid=PID, created=CREATED):
+    def invoke(self, *, command="reconcile-remote-stop", expect=0, holder=HOLDER, generation="2", pid=PID, created=CREATED,
+               replacement=None):
         args = ["hos", command, PROJECT, STOP, "--spawn-action-id", SPAWN, "--holder", holder,
                 "--generation", generation, "--spawn-pin", str(self.pin_path), "--worker-pid", str(pid),
                 "--worker-created-ms", str(created)]
+        if replacement is not None:
+            args.extend(("--replacement-source-core", replacement))
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", args), redirect_stdout(stdout), redirect_stderr(stderr):
             self.assertEqual(self.main(), expect, stderr.getvalue())
@@ -200,6 +217,35 @@ class RemoteStopReconcile(unittest.TestCase):
         self.assertEqual(self.requests, [])
         self.assertEqual(self.controller("action-status", STOP), approved)
 
+    def test_replacement_source_requires_exact_old_parent_and_original_process(self):
+        pending = self.approve()
+        replacement = "e" * 32
+        self.source = replacement
+        self.machines, self.rows = [self.machine], [self.row]
+        for value in ("alias", SOURCE, DESTINATION):
+            with self.subTest(value=value):
+                self.assertIn("distinct from the original source and destination", self.invoke(replacement=value, expect=1))
+        self.assertEqual(self.requests, [])
+        self.assertIn("original Herdr source core", self.invoke(expect=1))
+        self.assertIn("explicitly selected replacement", self.invoke(replacement="d" * 32, expect=1))
+        for bad_parent in ("t1", "old-host/t1", f"{replacement}/t1", f"{SOURCE}/t2"):
+            self.rows = [{**self.row, "parent": bad_parent}]
+            self.assertIn("matching native terminal", self.invoke(replacement=replacement, expect=1))
+        self.rows = [{**self.row, "parent": f"{SOURCE}/t1", "created_ms": CREATED + 10}]
+        self.assertIn("stopped native worker record", self.invoke(replacement=replacement, expect=1))
+        self.rows = [{**self.row, "parent": f"{SOURCE}/t1"}]
+        self.machines = [{**self.machine, "target": "changed"}]
+        self.assertIn("route is unavailable or changed", self.invoke(replacement=replacement, expect=1))
+        self.assertEqual(self.controller("action-status", STOP), pending)
+        self.machines = [self.machine]
+        receipt = self.invoke(replacement=replacement)
+        self.assertEqual((receipt["state"], receipt["reference"]), ("applied", REFERENCE))
+        self.assertEqual(self.invoke(replacement=replacement), receipt)
+        self.assertEqual(self.controller("action-status", SPAWN), self.applied_spawn)
+        settled = [entry for entry in self.controller("journal") if entry["event"] == "action_applied"
+                   and json.loads(entry["detail"])["id"] == STOP]
+        self.assertEqual(len(settled), 1)
+
     def test_changed_spawn_pin_or_cancel_payload_never_reads_native_inventory(self):
         pending = self.approve(payload={"spawn_action_id": "different", "reference": REFERENCE})
         self.assertIn("recorded Stop does not match", self.invoke(expect=1))
@@ -237,6 +283,7 @@ class RemoteStopReconcile(unittest.TestCase):
                                   "--reference", REFERENCE)
         journal = self.controller("journal")
         self.machines, self.rows = [self.machine], [self.row]
+        self.assertIn("legacy Stop approval lacks an exact process identity", self.invoke(replacement="e" * 32, expect=1))
         self.assertEqual(self.invoke(), receipt)
         self.assertEqual(self.controller("action-status", STOP), receipt)
         self.assertEqual(self.controller("journal"), journal)

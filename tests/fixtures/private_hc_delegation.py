@@ -604,7 +604,7 @@ def stop_across_reconnect(root, source_env, destination_env, native, controller,
 
 def stop_across_source_restart(root, source_env, destination_env, native, collision, screen,
                                controller, pin, applied, remote, spec, *, ledger_path=None,
-                               retire_source=None, reconnect_timeout=7):
+                               retire_source=None, reconnect_timeout=7, operator_stop=None):
     """Replace the source process while the original ledger still holds one unresolved Stop."""
     core, terminal = applied["reference"].split(":")
     via = shlex.join([sys.executable, str(root / "peer-via.py")])
@@ -627,6 +627,13 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
     owned = controller("check", *pin)
     action = "remote-stop-source-restart"
     payload = {"spawn_action_id": ACTION, "reference": applied["reference"]}
+    if operator_stop is not None:
+        prepared = operator_stop("remote-stop-approval", source_env, action)
+        fail_unless(prepared["version"] == 2 and prepared["target"] == f"terminal:{applied['reference']}",
+                    "operator Stop approval did not bind the exact worker")
+        payload.update(version=2, spawn_pin_sha256=applied["payload_sha256"], worker_pid=remote["pid"],
+                       worker_created_ms=remote["created_ms"])
+        fail_unless(prepared["payload_sha256"] == sha(canonical(payload)), "operator Stop approval used a different process pin")
     approval = (action, *pin, "--kind", "cancel", "--target", f"terminal:{applied['reference']}",
                 "--payload-sha256", sha(canonical(payload)))
     controller("action-approve", *approval)
@@ -649,7 +656,7 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
     native(source_env, "kill", f"{core}/{terminal}")
     stopped = wait_for(tombstone, "destination did not keep the exact private Stop outcome")
     fail_unless(stopped["address"] == terminal and stopped["reason"] == "killed"
-                and all(stopped[key] == remote[key] for key in ("pid", "cwd", "labels", "argv")),
+                and all(stopped[key] == remote[key] for key in ("pid", "created_ms", "cwd", "labels", "argv")),
                 "the original Stop did not preserve the approved destination identity")
     require_pending()
     if retire_source is None:
@@ -684,7 +691,7 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
         inventory = native(replacement, "ls", "--all")["terminals"]
         parents = [row.get("parent") for row in inventory if row.get("address") == f"peer/{terminal}"]
         same_destination = (destination_after["core"]["id"], destination_after["pid"]) == (core, destination_before["pid"])
-        routed_fields = ("pid", "cwd", "labels", "argv", "state", "reason")
+        routed_fields = ("pid", "created_ms", "cwd", "labels", "argv", "state", "reason")
         changed = [key for key in routed_fields if observed[key] != stopped[key]]
         expected_parent = f"{spec['source_core']}/{spec['parent']}"
         fail_unless(same_destination and after_stop == stopped and observed["address"] == f"peer/{terminal}"
@@ -698,9 +705,16 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
         controller("action-resolve", action, *pin, "--outcome", "applied", "--reference", f"{core}:{lookalike}", expect=2)
         controller("action-resolve", action, "--holder", pin[1], "--generation", str(int(pin[3]) + 1),
                    "--outcome", "applied", "--reference", applied["reference"], expect=3)
+        if operator_stop is not None:
+            operator_stop("reconcile-remote-stop", replacement, action, expect=1)
+            wrong_core = "0" * 32 if replacement_id != "0" * 32 else "1" * 32
+            operator_stop("reconcile-remote-stop", replacement, action, observer=wrong_core, expect=1)
         require_pending()
         if observed.get("parent") == lookalike and parents == [lookalike]:
             # A bare address on the replacement core supplies no original parent authority.
+            if operator_stop is not None:
+                operator_stop("reconcile-remote-stop", replacement, action, observer=replacement_id, expect=1)
+                require_pending()
             events = sorted(row["event"] for row in controller("journal") if json.loads(row["detail"]).get("id") == action)
             current_ledger = ledger.stat()
             fail_unless(events == ["action_approved", "action_reserved"]
@@ -716,9 +730,12 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
                     "wrong_or_missing_stop_receipt_and_stale_generation_refused": True}
         fail_unless(observed.get("parent") == expected_parent and parents == [expected_parent],
                     "the replacement inventory did not confirm the original core-qualified parent")
-        resolve = ("action-resolve", action, *pin, "--outcome", "applied", "--reference", applied["reference"])
-        settled = controller(*resolve)
-        replayed = controller(*resolve)
+        if operator_stop is None:
+            resolve = ("action-resolve", action, *pin, "--outcome", "applied", "--reference", applied["reference"])
+            settled, replayed = controller(*resolve), controller(*resolve)
+        else:
+            settled = operator_stop("reconcile-remote-stop", replacement, action, observer=replacement_id)
+            replayed = operator_stop("reconcile-remote-stop", replacement, action, observer=replacement_id)
         retry = controller("action-reserve", *approval)
         events = sorted(row["event"] for row in controller("journal") if json.loads(row["detail"]).get("id") == action)
         current_ledger = ledger.stat()
@@ -731,6 +748,7 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
                     "reconciliation did not preserve one source ledger and exactly one committed Stop")
         return {"source_core_replaced_while_stop_unresolved": True, "replacement_source_core": replacement_id,
                 "same_destination_stop_reconciled_without_redelivery": True,
+                **({"remote_stop_settled_by_replacement_operator_cli": True} if operator_stop is not None else {}),
                 "unresolved_stop_fenced_grant_and_transfer": True, "stop_native_deliveries": 1,
                 "original_source_ledger_and_report_preserved": True, "replacement_source_parent_address_isolated": True,
                 "wrong_or_missing_stop_receipt_and_stale_generation_refused": True}

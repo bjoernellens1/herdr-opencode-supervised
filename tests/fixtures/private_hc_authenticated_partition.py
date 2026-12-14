@@ -1267,10 +1267,21 @@ def proof(args):
                 def screen_on(native_env, terminal_id):
                     return native_on(native_env, "read", terminal_id, "--lines", "60")["text"]
 
+                def operator_stop(mode, native_env, action, *, observer=None, expect=0):
+                    command_env = dict(ledger, HC_SOCKET=native_env["HC_SOCKET"], HC_SESSION=native_env["HC_SESSION"])
+                    observe = ("--replacement-source-core", observer) if observer is not None else ()
+                    result = command([SCRIPTS / "hos", mode, PROJECT, action, "--spawn-action-id", ACTION, *PIN,
+                                      "--spawn-pin", spawn_pin, "--worker-pid", str(original["pid"]),
+                                      "--worker-created-ms", str(original["created_ms"]), *observe], command_env, expect=expect)
+                    if expect:
+                        fail_unless(not result.stdout, "a refused replacement produced a Stop receipt")
+                        return None
+                    return json.loads(result.stdout)
+
                 stop_evidence = stop_across_source_restart(
                     scratch, env, peer_env, native_on, collision_on, screen_on, controller, PIN, applied, original, spec,
                     ledger_path=Path(ledger["HOS_SUPERVISOR_STATE_DIR"]) / "supervisor.db", retire_source=retire_source,
-                    reconnect_timeout=18,
+                    reconnect_timeout=18, operator_stop=operator_stop if args.dispatch_remote_spawn else None,
                 )
                 fail_unless(controller("native-report-source", report_id) == provenance
                             and controller("inbox") == [stored] and controller("owner") == authority

@@ -321,3 +321,27 @@ checkpoint reader. The reader refused an unrelated HEAD with an identical Git
 tree and restored the exact read when the approved HEAD returned. Required
 artifact hashes still matched during the unrelated-HEAD check. The provider
 was scripted over private loopback.
+
+## Physical local supervisor with a shared Q8 tester
+
+The private fixture used Herdr 0.1.23, OpenCode 2.5.1 and Gufo 0.41.0
+on Q8/MTP, one 256K text slot, with persistent cache disabled. HOS
+reserved both accelerators for the trial. Native generation-2 activation
+passed admission while Gufo was cold. The private gateway then started
+one attested physical Q8 invocation at its first admitted request. An
+earlier fixture attempt had loaded Q8 before the admission check and
+stopped before the native supervisor activated.
+
+The native supervisor generated the exact approved Spawn in a 6.92 s
+backend request. The shared OpenCode tester generated the one allowed
+`git rev-parse HEAD` call in a 2.14 s backend request, consumed the exact
+checkout revision and finished successfully. Four main requests and two
+auxiliary requests shared one Gufo identity and did not overlap. Retry
+retained one native terminal. The test verifier committed one durable
+report from the native export. It verified the worker registration,
+gateway and GPU process released. Available memory stayed at or above
+60.31 GiB. Ordinary installed Q8 parent routing and worker-authored GPU
+report custody are separate gates.
+
+The private receipt SHA-256 is
+`3f1b046d5a66fe5d3bb5e17fd1455f9fdabdbe3c4adb42f1204058d023ef462f`.

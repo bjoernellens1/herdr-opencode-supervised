@@ -238,6 +238,25 @@ def managed_handback(trial, lane, root, env, native, controller, attempt, contin
     return {**proof, "same_managed_gateway_gpu_invocations": True}
 
 
+def finish_native_trial(native, controller, core, terminal, proof):
+    require(native("server", "status")["core"]["id"] == core, "the private native core changed")
+    native("keys", terminal, "ctrl+x", "q")
+    for _ in range(60):
+        end = native("get", terminal)
+        if end["state"] == "finished":
+            break
+        time.sleep(.15)
+    else:
+        raise RuntimeError("private native terminal did not exit normally")
+    require(end.get("reason") == "exited" and end.get("exit_code") == 0,
+            "private native terminal ended without a successful orderly exit")
+    controller("check", "--holder", CLOUD, "--generation", "1", expect=3)
+    if "handback" in proof:
+        controller("check", "--holder", CLOUD, "--generation", str(proof["handback"]["claimed_generation"]))
+        controller("check", "--holder", LOCAL, "--generation", str(proof["generation"]), expect=3)
+    return {**proof, "native_terminal_exited": True}
+
+
 def native_trial(args, lane):
     with tempfile.TemporaryDirectory(prefix="hos-installed-takeover-") as directory, ExitStack() as cleanup:
         root = Path(directory)
@@ -262,8 +281,9 @@ def native_trial(args, lane):
         run("git", "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid",
             "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture")
         run("git", "worktree", "add", "--detach", str(checkout))
+        native_parent = getattr(args, "native_parent", False)
         handback = args.handback or args.scoped_worker
-        worker_checkout = root / "worker" if args.scoped_worker else None
+        worker_checkout = root / "worker" if args.scoped_worker or native_parent else None
         if worker_checkout is not None:
             run("git", "worktree", "add", "--detach", str(worker_checkout))
             env[DELEGATION_SCOPE] = str(worker_checkout)
@@ -288,7 +308,9 @@ def native_trial(args, lane):
                                  "--source", "codex", "--cloud-holder", CLOUD, "--generation", "1",
                                  "--local-holder", LOCAL, "--worktree", str(checkout), "--wait", "20", timeout=60))
         require(attempt.get("state") == "active" and attempt["generation"] == 2 and attempt["profile"] == "q8"
-                and attempt["backend"] == "gpu", "native launcher did not activate a GPU generation-2 local holder")
+                and attempt["backend"] == "gpu",
+                "native launcher did not activate a GPU generation-2 local holder "
+                f"(status={attempt.get('status')}, state={attempt.get('state')})")
         terminal = attempt["terminal"]
         row = native("get", terminal)
         require(native("server", "status")["core"]["id"] == core and row["labels"]["hos-activation"] == attempt["id"]
@@ -308,6 +330,16 @@ def native_trial(args, lane):
         lane.cold(agent_slot="held")
         metrics = lane.hos["METRICS"]
         boundary = metric_boundary(metrics)
+        if native_parent:
+            worker_proof, _ = run_scoped_worker(
+                args, lane, worker_checkout, env, run, native, controller, attempt, row, core, native_parent=True)
+            successful_posts = gpu_receipts_after(metrics, boundary)
+            require(4 <= successful_posts <= 6, "the gateway did not log both native turns within the expected count")
+            require(lane.verify_running(), "the shared Q8 invocation did not survive native delegation")
+            proof = {"generation": 2, "scoped_worker": worker_proof, "old_cloud_fenced": True,
+                     "successful_gpu_gateway_posts": successful_posts}
+            return finish_native_trial(native, controller, core, terminal, proof)
+
         sent = native("send", "--if", "idle", "--", terminal, prompt_for(marker))
         require(sent.get("started") is True and sent.get("turn") == 0, "native turn 0 did not start exactly once")
         deadline = time.monotonic() + args.turn_seconds
@@ -352,22 +384,7 @@ def native_trial(args, lane):
                 require(proof["handback"]["scoped_worker_report_id"] == proof["scoped_worker"]["report_id"]
                         and proof["handback"]["pending_report_sha256"] == proof["scoped_worker"]["report_sha256"],
                         "the cloud handback did not preserve the exact scoped worker report")
-        require(native("server", "status")["core"]["id"] == core, "the private native core changed")
-        native("keys", terminal, "ctrl+x", "q")
-        for _ in range(60):
-            end = native("get", terminal)
-            if end["state"] == "finished":
-                break
-            time.sleep(.15)
-        else:
-            raise RuntimeError("private native terminal did not exit normally")
-        require(end.get("reason") == "exited" and end.get("exit_code") == 0,
-                "private native terminal ended without a successful orderly exit")
-        controller("check", "--holder", CLOUD, "--generation", "1", expect=3)
-        if handback:
-            controller("check", "--holder", CLOUD, "--generation", str(proof["handback"]["claimed_generation"]))
-            controller("check", "--holder", LOCAL, "--generation", str(proof["generation"]), expect=3)
-        return {**proof, "native_terminal_exited": True}
+        return finish_native_trial(native, controller, core, terminal, proof)
 
 
 def main():

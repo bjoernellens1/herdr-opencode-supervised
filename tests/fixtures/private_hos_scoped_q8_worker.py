@@ -11,8 +11,14 @@ from types import SimpleNamespace
 import uuid
 
 from private_hos_activation import LOCAL, PROJECT, load_launcher
+from native_opencode_readiness import marker_ready
+from private_hos_continuation import contains_json_object
 from private_hos_handback import body, rpc
 from private_hos_recovery import fail_unless
+
+
+SPAWN_TOOL = "hos-scope_hos_spawn"
+PARENT_REPLY = "Approved native shared tester dispatched."
 
 
 def seal(data):
@@ -93,14 +99,53 @@ def worker_report(controller, name, generation, action, reference, marker, visib
     return unacked[0]
 
 
-def run_scoped_worker(args, lane, worktree, env, run, native, controller, attempt, supervisor, core):
+def spawn_prompt(request):
+    return (f"Call exactly one already approved {SPAWN_TOOL} with the following exact JSON arguments. "
+            f"Do not inspect files or call other tools. After the tool succeeds, say exactly {PARENT_REPLY}\n"
+            + json_bytes(request).decode())
+
+
+def verify_parent_spawn(snapshot, sid, checkout, prompt, request, grant):
+    info, messages = snapshot["info"], snapshot["messages"]
+    fail_unless(info["id"] == sid and info["location"]["directory"] == str(checkout)
+                and info["outcome"] == "succeeded"
+                and [row["type"] for row in messages] == ["user", "assistant", "assistant", "idle"]
+                and messages[-1]["outcome"] == "succeeded",
+                "expected one successful native supervisor Spawn turn")
+    user, spawn, answer, _ = messages
+    fail_unless(user["text"].rstrip() == prompt
+                and all(row["agent"] == "hos-local-supervisor" and row["model"]["providerID"] == "hos-gpu"
+                        and row["model"]["id"] == "worker" and type(row["time"].get("completed")) is int
+                        for row in (spawn, answer)),
+                "the exact native supervisor prompt, model or completion differed")
+    tools = [part for part in spawn["content"] if part["type"] == "tool"]
+    fail_unless(spawn["rawFinish"] == "tool_calls" and len(tools) == 1 and tools[0]["name"] == SPAWN_TOOL
+                and all(part["type"] in {"reasoning", "tool"} for part in spawn["content"]),
+                "expected exactly one native supervisor Spawn tool call")
+    state = tools[0]["state"]
+    fail_unless(state["status"] == "completed" and json_bytes(state["input"]) == json_bytes(request)
+                and contains_json_object(state.get("content"), grant),
+                "native supervisor Spawn did not return the exact applied action")
+    visible = "".join(part["text"] for part in answer["content"] if part["type"] == "text").strip()
+    fail_unless(answer["rawFinish"] == "stop" and all(part["type"] in {"reasoning", "text"} for part in answer["content"])
+                and visible == PARENT_REPLY, "native supervisor did not finish its exact Spawn receipt")
+
+
+def run_scoped_worker(args, lane, worktree, env, run, native, controller, attempt, supervisor, core, *, native_parent=False):
     gpu_epoch, gateway = lane.epoch, lane.gateway
 
     def verify_owner():
-        fail_unless(lane.verify_running() and lane.epoch == gpu_epoch and lane.gateway == gateway,
+        nonlocal gpu_epoch
+        running = lane.verify_running()
+        if running and gpu_epoch is None and native_parent:
+            gpu_epoch = lane.epoch
+        if native_parent:
+            lane.verify_single_slot()
+        fail_unless(running and lane.epoch == gpu_epoch and lane.gateway == gateway,
                     "the approved worker did not stay on the supervisor's owned GPU invocation")
 
-    verify_owner()
+    if not native_parent:
+        verify_owner()
     fail_unless(not lane.hos["shared_active"]("gpu"), "the worker arm needs a free shared registry")
     head = run("git", "-C", worktree, "rev-parse", "--verify", "HEAD").strip()
     common = Path(run("git", "-C", worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
@@ -109,8 +154,8 @@ def run_scoped_worker(args, lane, worktree, env, run, native, controller, attemp
                 "the worker checkout must be clean")
     word = uuid.uuid4().hex[:8]
     marker, name, action = f"HOS-SHARED-WORKER-{word.upper()}", f"q8-tester-{word}", f"fixture-q8-spawn-{word}"
-    filler = "".join(f"Archive entry {index:03d} is synthetic padding.\n" for index in range(160))
-    task = (f"{filler}\nRun exactly one foreground shell command, git rev-parse HEAD, in the assigned worktree. "
+    filler = "" if native_parent else "".join(f"Archive entry {index:03d} is synthetic padding.\n" for index in range(160)) + "\n"
+    task = (f"{filler}Run exactly one foreground shell command, git rev-parse HEAD, in the assigned worktree. "
             f"The approved full HEAD is {head}. Use no other tools and do not change files. "
             "If the command fails or the HEAD differs, report BLOCKED. If it matches, return exactly the following "
             f"five plain-text lines without Markdown:\n{done_report(head, marker)}")
@@ -126,7 +171,21 @@ def run_scoped_worker(args, lane, worktree, env, run, native, controller, attemp
              "HOS_SUPERVISOR_GEN": str(generation), "HOS_MCP_LOCAL_SUPERVISOR": "1",
              "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"], "HC_TERMINAL_ID": supervisor["address"]}
     call = ("hos_spawn", request)
-    grant = body(rpc(local, call)[0])
+    deadline = time.monotonic() + args.turn_seconds
+    if native_parent:
+        prompt = spawn_prompt(request)
+        sent = native("send", "--if", "idle", "--", supervisor["address"], prompt)
+        fail_unless(sent.get("started") is True and sent.get("turn") == 0, "native supervisor Spawn did not start its sole turn")
+        while time.monotonic() < deadline:
+            grant = controller("action-status", action)
+            if grant["state"] == "applied":
+                break
+            fail_unless(grant["state"] in {"approved", "reserved"}, "native supervisor did not apply the approved Spawn")
+            time.sleep(.04)
+        else:
+            raise RuntimeError("native supervisor did not dispatch the approved Spawn before the deadline")
+    else:
+        grant = body(rpc(local, call)[0])
     expected_grant = {"id": action, "project": PROJECT, "holder": LOCAL, "generation": generation,
                       "kind": "spawn", "target": target, "payload_sha256": digest, "state": "applied"}
     fail_unless(all(grant.get(key) == value for key, value in expected_grant.items())
@@ -138,7 +197,6 @@ def run_scoped_worker(args, lane, worktree, env, run, native, controller, attemp
     worker_request = dict(payload, project=PROJECT, holder=LOCAL, generation=generation, core=core,
                           action_id=action, parent=supervisor["address"], activation_id=attempt["id"])
     live_registration = False
-    deadline = time.monotonic() + args.turn_seconds
     while time.monotonic() < deadline:
         verify_owner()
         row = native("get", address)
@@ -166,6 +224,21 @@ def run_scoped_worker(args, lane, worktree, env, run, native, controller, attemp
                 and all(current[key] == row[key] for key in ("address", "pid", "argv", "labels", "cwd"))):
             native("keys", address, "ctrl+c")
         raise RuntimeError("approved shared worker did not complete before the benchmark deadline")
+    parent_proof = {}
+    if native_parent:
+        while time.monotonic() < deadline:
+            verify_owner()
+            parent = native("get", supervisor["address"])
+            if marker_ready(parent):
+                break
+            time.sleep(.05)
+        else:
+            raise RuntimeError("native supervisor did not finish its Spawn turn before the deadline")
+        parent_checkout = Path(supervisor["cwd"])
+        parent_sid, parent_export = native_export(args.opencode, parent_checkout, env)
+        verify_parent_spawn(parent_export, parent_sid, parent_checkout, prompt, request, grant)
+        parent_proof = {"native_supervisor_spawn_verified": True, "native_supervisor_turn": sent["turn"],
+                        "native_supervisor_session_sha256": seal(parent_sid.encode())}
     sid, snapshot = native_export(args.opencode, worktree, env)
     visible = verify_worker_export(snapshot, sid, worktree, task, head, marker)
     fail_unless(run("git", "-C", worktree, "rev-parse", "--verify", "HEAD").strip() == head
@@ -188,5 +261,6 @@ def run_scoped_worker(args, lane, worktree, env, run, native, controller, attemp
              "native_worker_report_sha256": seal(visible.encode()), "worker_head_verified": True,
              "durable_spawn_state": "applied", "spawn_replay_kept_one_terminal": True,
              "shared_registration_seen_and_released": True, "same_managed_gateway_gpu_invocations": True,
-             "report_id": report["id"], "report_origin": "fixture-verifier", "report_sha256": seal(report["body"].encode())},
+             "report_id": report["id"], "report_origin": "fixture-verifier", "report_sha256": seal(report["body"].encode()),
+             **parent_proof},
             report)

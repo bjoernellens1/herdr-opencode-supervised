@@ -885,3 +885,30 @@ invocation through idle unload, and both GPU locks released. Minimum
 sampled available memory was 73.526 GiB. The receipt SHA-256 is
 `df70f00da1e52618baf1382022a08a477241ce092789f43d4c9fcfbc16919fde`.
 [Benchmark procedure](bench/GUFO_MANAGED_Q4_SHARING.md)
+
+### Strict Pi supervision rollout, 2026-12-14
+
+The Linux workstation activated `4d13b6fd8c887f3a92f41b91468f161ac3fdf6ad`
+after CI on the exact commit and the installer’s offline suite passed. All
+36 installed runtime scripts and both Pi extensions matched the reviewed
+release. The host and isolated OpenCode configuration digests stayed the
+same. The gateway restarted under a new systemd invocation, `hos doctor`
+passed, and the managed lanes were idle and unreserved before the next
+benchmark. Pi-only routing, Q4/MTP at 128K with one text slot, and the
+300,000 ms Gufo watchdog remain the installed defaults.
+[Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49246291054)
+
+The installer verified the sealed 74-entry rollback inventory with SHA-256
+`d740802fdfe717f5b9b645c3f7a5919fd30792d3a83c6bf2853f00ec939d3d6d`.
+The release includes the Pi supervisor bridge and the original-source fence
+for remote reconciliation. See [runtime rollback](SETUP.md#pi-only-hos-routing) and
+[remote authority evidence](bench/HERDR_PRIVATE_ROUTING.md).
+
+On the MacBook M5 Pro, the pinned Qwen4 GGUF and RadixArk DFlash2 profile
+on oMLX 0.8.6rc1 and Splash 1.8.1 passed both native Pi 1.10.0 tasks at
+8K. The stock file-scoped review took 23.119 seconds from a cold model
+and the exact edit took 2.030 seconds warm. Both had zero tool errors.
+The listener stopped and the Mac accelerator lease released. This
+qualifies the bounded fallback. The selected native oQh run remains
+separate. Receipt SHA-256
+`bb63a4c1cf16e40c7446cafcfff81a2fedd5a93abebf7495fad5c67855ff91ed`.

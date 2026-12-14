@@ -272,8 +272,10 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
             "native Codex acknowledgment requires the in-flight Pi arm and the absolute executable")
     hos = runpy.run_path(str(ROOT / "scripts/hos"))
     inherited_agent_slot = os.environ.pop(hos["MANAGED_GATEWAY_EXPERIMENT_FD"], None)
-    require(not (inflight_pi or claude_pi) or inherited_agent_slot is not None,
-            "Pi handback and ordinary Claude dispatch require hos experiment --managed-gateway")
+    require(not inflight_pi or inherited_agent_slot is not None,
+            "the in-flight Pi handback requires hos experiment --managed-gateway")
+    require(not claude_pi or inherited_agent_slot is not None,
+            "ordinary Claude dispatch requires hos experiment --managed-gateway")
     agent_fd = None
     if inherited_agent_slot is not None:
         require(shared_pi or inflight_pi or claude_pi,

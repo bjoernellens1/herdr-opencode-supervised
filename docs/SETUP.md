@@ -129,10 +129,11 @@ continue through their original harness. Production qualification is tracked
 in [PLAN.md](../PLAN.md#native-pi).
 
 Pi implementers and testers can run `python3 -m pytest` or `pytest` when
-pytest is installed for the host's `/usr/bin/python3`. If it is installed in
-that interpreter's user site, HOS exposes only pytest and its allowlisted
-runtime dependencies as read-only imports and disables automatic plugin
-loading. Workers keep their private home and use the system interpreter.
+pytest is installed for the host's `/usr/bin/python3`. HOS exposes pytest,
+`pymavlink`, and their allowlisted runtime dependencies from that interpreter's
+user site as read-only imports. The sandbox disables pytest's workspace cache
+and disables automatic plugin loading when it provides user-site pytest.
+Workers keep their private home and use the system interpreter.
 
 Explicit standalone Pi also supports the pinned Q8/MTP profile at 256K and
 one slot. Select the [Q8 text profile](GPU_PROFILES.md#q8-candidate)

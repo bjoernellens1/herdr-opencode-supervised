@@ -305,10 +305,10 @@ class PiWorkerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "trusted HOS role policy is missing"):
                 pi.configure(self.root, self.spec)
 
-    def test_pytest_dependencies_are_scoped_to_test_roles(self):
+    def test_python_dependencies_are_scoped_to_test_roles(self):
         site = self.root / ".local/lib/python3.14/site-packages"
         site.mkdir(parents=True)
-        for name in ("pytest", "_pytest", "pluggy", "unrelated"):
+        for name in ("pytest", "_pytest", "pluggy", "pymavlink", "fastcrc", "unrelated"):
             (site / name).mkdir()
         (site / "packaging").symlink_to(self.worktree, target_is_directory=True)
         (site / "auto-load.pth").write_text("import unrelated\n")
@@ -319,20 +319,26 @@ class PiWorkerTests(unittest.TestCase):
             with self.subTest(role=role), patch.object(Path, "home", return_value=self.root), \
                     patch.object(pi.sp, "check_output", return_value=str(site) + "\n") as discover:
                 packages = pi.configure(control, spec)
-                command = pi.sandbox(spec, control, ["/control/shell", "-c", "pytest -q"], pytest_packages=packages)
+                command = pi.sandbox(spec, control, ["/control/shell", "-c", "pytest -q"], test_packages=packages)
                 if role == "reviewer":
                     discover.assert_not_called()
                     self.assertFalse(packages)
                     self.assertFalse((control / "bin").exists())
                     self.assertNotIn("PYTHONPATH", command)
                     continue
-                self.assertEqual({path.name for path in packages}, {"pytest", "_pytest", "pluggy"})
+                self.assertEqual({path.name for path in packages}, {"pytest", "_pytest", "pluggy", "pymavlink", "fastcrc"})
                 self.assertTrue((control / "bin/pytest").stat().st_mode & 0o100)
                 for path in packages:
                     index = command.index(str(path))
-                    self.assertEqual(command[index - 1:index + 2], ["--ro-bind", str(path), "/pytest-deps/" + path.name])
-                self.assertEqual(command[command.index("PYTHONPATH") + 1], "/pytest-deps")
+                    self.assertEqual(command[index - 1:index + 2], ["--ro-bind", str(path), "/test-deps/" + path.name])
+                self.assertEqual(command[command.index("PYTHONPATH") + 1], "/test-deps")
                 self.assertEqual(command[command.index("PYTEST_DISABLE_PLUGIN_AUTOLOAD") + 1], "1")
+                self.assertEqual(command[command.index("PYTEST_ADDOPTS") + 1], "-p no:cacheprovider")
+        (site / "_pytest").rmdir()
+        with patch.object(Path, "home", return_value=self.root), patch.object(
+            pi.sp, "check_output", return_value=str(site) + "\n"
+        ):
+            self.assertEqual(pi.test_user_packages(), (site / "pymavlink", site / "fastcrc"))
 
     def initialize_repo(self):
         for args in (["init", "-q"], ["add", "."],
@@ -438,7 +444,11 @@ class PiWorkerTests(unittest.TestCase):
             self.assertIsNone(target)
             return relay(*args, target=(upstream.server_port, "/v1/chat/completions", {}), **kwargs)
 
-        with patch.object(pi, "model_relay", side_effect=direct_fixture), tempfile.TemporaryFile() as diagnostics:
+        temporary_file = tempfile.TemporaryFile
+
+        with (patch.object(pi, "model_relay", side_effect=direct_fixture),
+              temporary_file() as diagnostics,
+              patch.object(pi.tempfile, "TemporaryFile", wraps=temporary_file) as captures):
             failed = pi.run(spec, "Private interrupted turn", io.StringIO(), diagnostics, timeout=12, lease_fds=leases)
             self.assertEqual(failed.status, 1)
             self.assertIsNotNone(failed.session_id)
@@ -450,6 +460,7 @@ class PiWorkerTests(unittest.TestCase):
             output = io.StringIO()
             resumed = pi.run(spec, "Private explicit continuation", output, diagnostics, session_id=failed.session_id,
                              timeout=12, lease_fds=leases)
+        self.assertEqual(sum(call.kwargs.get("dir") == spec.state_dir for call in captures.call_args_list), 2)
         self.assertEqual((resumed.status, resumed.session_id), (0, failed.session_id))
         self.assertTrue(transcript.read_bytes().startswith(prefix))
         self.assertIn("verified private recall", output.getvalue())

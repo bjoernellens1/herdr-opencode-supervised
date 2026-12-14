@@ -781,8 +781,8 @@ def verify_retired_seal(state, name, size, digest, *, may_create):
         os.fsync(state)
 
 
-def pytest_user_packages():
-    """Find only pytest's runtime packages for the sandbox's system Python."""
+def test_user_packages():
+    """Find allowlisted testing packages for the sandbox's system Python."""
     home = Path.home().resolve()
     try:
         site = Path(sp.check_output(
@@ -794,21 +794,27 @@ def pytest_user_packages():
     except (OSError, sp.SubprocessError, RuntimeError):
         return ()
 
-    names = ("pytest", "_pytest", "iniconfig", "packaging", "pluggy", "pygments", "py.py")
+    pytest_dependencies = ("iniconfig", "packaging", "pluggy", "pygments", "py.py")
     if site.parent.name == "python3.10":
-        names += ("exceptiongroup", "tomli", "typing_extensions.py")
+        pytest_dependencies += ("exceptiongroup", "tomli", "typing_extensions.py")
+    groups = ((("pytest", "_pytest"), pytest_dependencies), (("pymavlink",), ("fastcrc", "lxml", "lxml.libs")))
     packages = []
-    for name in names:
-        path = site / name
-        try:
-            info = path.lstat()
-        except OSError:
-            continue
-        expected = stat.S_ISREG(info.st_mode) and info.st_nlink == 1 if name.endswith(".py") else stat.S_ISDIR(info.st_mode)
-        if expected and info.st_uid == os.getuid():
-            packages.append(path)
-    if not {"pytest", "_pytest"} <= {path.name for path in packages}:
-        return ()
+    for required, dependencies in groups:
+        selected = {}
+        for name in required + dependencies:
+            path = site / name
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if name.endswith(".py"):
+                expected = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            else:
+                expected = stat.S_ISDIR(info.st_mode)
+            if expected and info.st_uid == os.getuid():
+                selected[name] = path
+        if all(name in selected for name in required):
+            packages.extend(selected.values())
     return tuple(packages)
 
 
@@ -832,8 +838,8 @@ def configure(control, spec):
         model["input"].append("image")
     write_json(config / "models.json", {"providers": {"hos": {"baseUrl": f"http://127.0.0.1:{BRIDGE_PORT}/v1",
                "apiKey": "local-placeholder", "api": "openai-completions", "models": [model]}}})
-    packages = pytest_user_packages() if spec.role in TEST_ROLES else ()
-    if packages:
+    packages = test_user_packages() if spec.role in TEST_ROLES else ()
+    if any(path.name == "pytest" for path in packages):
         tools = control / "bin"
         tools.mkdir(mode=0o700)
         launcher = tools / "pytest"
@@ -900,7 +906,7 @@ def snapshot_workspace(spec, view, policy, mounts, *, initial_images=False):
     return omitted, writable
 
 
-def sandbox(spec, control, argv, relay=None, *, writable=None, pytest_packages=()):
+def sandbox(spec, control, argv, relay=None, *, writable=None, test_packages=()):
     args = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled",
             "--die-with-parent", "--new-session", "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
             "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local", "--symlink", "usr/bin", "/bin",
@@ -918,10 +924,14 @@ def sandbox(spec, control, argv, relay=None, *, writable=None, pytest_packages=(
            "PI_CODING_AGENT_DIR": "/agent", "XDG_CACHE_HOME": "/tmp", "XDG_STATE_HOME": "/tmp",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
            "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-    if pytest_packages:
-        for path in pytest_packages:
-            args += ["--ro-bind", str(path), "/pytest-deps/" + path.name]
-        env.update(PATH="/control/bin:/usr/bin:/bin", PYTHONPATH="/pytest-deps", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    if spec.role in TEST_ROLES:
+        env["PYTEST_ADDOPTS"] = "-p no:cacheprovider"
+    if test_packages:
+        for path in test_packages:
+            args += ["--ro-bind", str(path), "/test-deps/" + path.name]
+        env["PYTHONPATH"] = "/test-deps"
+    if (control / "bin/pytest").is_file():
+        env.update(PATH="/control/bin:/usr/bin:/bin", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     if (control / "git").is_dir():
         env.update(GIT_DIR="/control/git", GIT_WORK_TREE="/work")
     for key, value in env.items():
@@ -1296,7 +1306,7 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
             "Pi cannot append without the exact pending continuation and committed transcript")
         control = Path(directory) / "control"
         control.mkdir(mode=0o700)
-        pytest_packages = configure(control, spec)
+        test_packages = configure(control, spec)
         policy = role_policy(spec.role)
         view = control / "work"
         omitted, writable = snapshot_workspace(spec, view, policy, mounts, initial_images=owner is None)
@@ -1328,9 +1338,10 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
                "--extension", "/control/hos-numbered-read.mjs", "--no-skills",
                "--no-mcp", "--no-context-files", "--no-prompt-templates", "--no-themes", *file_arguments, "--", prompt]
         relay = Path(directory) / "model.sock"
+        # Native JSON output can exceed the host /tmp quota before a final report.
         with model_relay(relay, spec, tools, session_id, timeout, target=target, image_digests=image_digests,
-                         require_images=bool(file_arguments)), tempfile.TemporaryFile() as raw:
-            command = sandbox(spec, control, cli, relay, writable=writable, pytest_packages=pytest_packages)
+                         require_images=bool(file_arguments)), tempfile.TemporaryFile(dir=spec.state_dir) as raw:
+            command = sandbox(spec, control, cli, relay, writable=writable, test_packages=test_packages)
             child = sp.Popen(command, stdin=sp.DEVNULL,
                              stdout=raw, stderr=stderr, env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
                              pass_fds=tuple(writable.values()))

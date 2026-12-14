@@ -656,6 +656,32 @@ python3 -B docs/bench/mac-pi-omlx-continuation.py \
   --out /absolute/path/to/new-trial-evidence
 ```
 
+#### Compare read-only review tools
+
+On the M5 Pro, two fresh Pi 1.10.0 reviewers used the same edited
+source, prompt, sandbox, 8K Qwen4 oMLX listener and 384-token generation
+limit. They requested the same seed at temperature zero with thinking
+off. The first arm exposed `read`. The second exposed `read` and `ls`.
+Each arm needed a byte-exact read of the requested source lines, the
+exact five answers and zero tool errors.
+
+| Tools | Tool calls | Errors | Exact answer | Qualification |
+| --- | ---: | ---: | --- | --- |
+| `read` | 2 | 1 | Yes | Failed |
+| `read,ls` | 4 | 2 | Yes | Failed |
+
+Both returned the correct three-space heading classification and
+verified lines 14–55 byte for byte. Each initially tried to read a
+directory. The second arm also tried to list a regular file. Measured
+wall times were 18.591 s and 2.357 s in fixed order with a shared
+listener cache and a cold first arm. The times do not establish a
+tool-set speed difference. All 44 pressure samples were normal, sampled
+swap stayed flat, and the listener and leases released. The paired
+receipt SHA-256 is `fa8a2b10bee033bd09d4be53aa5869d499497b36aefd45e51b51d76599a76e4a`.
+
+Use `--review-discovery` with the native Pi continuation command to
+reproduce the two reviewer arms.
+
 #### Private Mac GPU service
 
 `scripts/hos-mac-gpu` manages the same Qwen4 GGUF and Splash profile in an

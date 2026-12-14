@@ -71,6 +71,13 @@ CREATE TABLE IF NOT EXISTS local_bootstraps(
     local_holder TEXT NOT NULL, generation INTEGER NOT NULL, backend TEXT NOT NULL, profile TEXT NOT NULL,
     worktree TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL, terminal TEXT, reason TEXT,
     created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(project, request_id));
+CREATE TABLE IF NOT EXISTS activation_cancellations(
+    project TEXT NOT NULL, id TEXT NOT NULL, generation INTEGER NOT NULL,
+    local_holder TEXT NOT NULL, backend TEXT NOT NULL, profile TEXT NOT NULL,
+    core TEXT NOT NULL, terminal TEXT NOT NULL, pid INTEGER NOT NULL, created_ms INTEGER NOT NULL,
+    intent_sha256 TEXT NOT NULL, cancel_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, exit_sha256 TEXT,
+    PRIMARY KEY(project, id),
+    CHECK ((state = 'reserved' AND exit_sha256 IS NULL) OR (state = 'resolved' AND exit_sha256 IS NOT NULL)));
 CREATE INDEX IF NOT EXISTS signals_recent ON signals(project, source, ts DESC, id DESC);
 CREATE TABLE IF NOT EXISTS quota_recoveries(
     signal_id INTEGER PRIMARY KEY, exhausted_id INTEGER NOT NULL);
@@ -157,6 +164,8 @@ CODEX_QUOTA_REACHED_TYPES = (
 )
 ACTIVATION_PROFILES = {"gpu": {"q8"}, "npu": {"light", "balanced", "fast", "quality"}}
 ACTIVATION_PENDING = ("reserved", "needs_reconciliation")
+ACTIVATION_IDENTITY = ("id", "project", "generation", "local_holder", "backend", "profile")
+ACTIVATION_CANCEL_PIN = (*ACTIVATION_IDENTITY, "core", "terminal", "pid", "created_ms", "intent_sha256")
 SUPERVISION_POLICIES = {
     "cloud-only": ("cloud", False, False),
     "auto-failover": ("cloud", True, True),
@@ -1404,11 +1413,11 @@ def activation_scope(args):
         raise Usage("activation requires an explicit logical project other than 'default'")
 
 
-def activation_object(raw, label):
+def activation_object(raw, label, *, unique=False):
     if len(raw.encode()) > 4096:
         raise Usage(f"{label} must be at most 4096 bytes")
     try:
-        value = json.loads(raw)
+        value = handover_json(raw) if unique else json.loads(raw)
     except (ValueError, RecursionError):
         value = None
     if not isinstance(value, dict):
@@ -1753,8 +1762,28 @@ def cmd_bootstrap(args):
     return EXIT_OK
 
 
+def activation_previous_owner(db, attempt, table):
+    row = owner_row(db, attempt["project"])
+    previous = attempt["previous_holder"] if table == "local_bootstraps" else attempt["cloud_holder"]
+    if row is None or (row["holder"], row["pending_holder"], row["generation"], row["state"]) != (
+            previous, attempt["local_holder"], attempt["generation"], "activation_pending"):
+        raise Conflict("activation no longer owns the pending generation")
+    return previous
+
+
+def activation_cancellation_row(db, project, attempt_id):
+    return db.execute("SELECT * FROM activation_cancellations WHERE project=? AND id=?", (project, attempt_id)).fetchone()
+
+
 def activate_outcome(db, attempt, table, outcome, terminal, now):
     """Apply a trusted launch observation to the exact pending generation."""
+    project = attempt["project"]
+    cancellation = activation_cancellation_row(db, project, attempt["id"])
+    if cancellation is not None and cancellation["state"] == "reserved":
+        if cancellation["generation"] != attempt["generation"] or terminal not in (None, cancellation["terminal"]):
+            raise Conflict("activation outcome conflicts with its reserved cancellation")
+        if outcome != "unknown":
+            raise Conflict("activation cancellation is pending; reconcile the exact cancellation before finalization")
     final = {"ready": "active", "absent": "rolled_back"}.get(outcome)
     if attempt["state"] not in ACTIVATION_PENDING:
         if attempt["state"] == final and attempt["terminal"] == terminal:
@@ -1763,13 +1792,8 @@ def activate_outcome(db, attempt, table, outcome, terminal, now):
     if attempt["terminal"] is not None and terminal is not None and attempt["terminal"] != terminal:
         raise Conflict("activation already recorded a different candidate terminal")
 
-    project = attempt["project"]
-    row = owner_row(db, project)
     bootstrap = table == "local_bootstraps"
-    previous = attempt["previous_holder"] if bootstrap else attempt["cloud_holder"]
-    if row is None or (row["holder"], row["pending_holder"], row["generation"], row["state"]) != (
-            previous, attempt["local_holder"], attempt["generation"], "activation_pending"):
-        raise Conflict("activation no longer owns the pending generation")
+    previous = activation_previous_owner(db, attempt, table)
 
     reason = None
     if outcome == "unknown":
@@ -1809,7 +1833,7 @@ def activate_outcome(db, attempt, table, outcome, terminal, now):
 def cmd_activation_finalize(args):
     activation_scope(args)
     receipt = activation_object(args.receipt, "receipt")
-    identity_keys = {"id", "project", "generation", "local_holder", "backend", "profile"}
+    identity_keys = set(ACTIVATION_IDENTITY)
     outcome = receipt.get("outcome")
     terminal = receipt.get("terminal")
     if (set(receipt) != identity_keys | {"outcome", "terminal"} or
@@ -1830,6 +1854,99 @@ def cmd_activation_finalize(args):
             raise Conflict("launch receipt does not match the reserved project, generation and lane")
         result = activation_attempt(activate_outcome(db, attempt, table, outcome, terminal, time.time()))
     print(json.dumps(result))
+    return EXIT_OK
+
+
+def activation_cancel_receipt(args, *, resolution=False):
+    activation_scope(args)
+    receipt = activation_object(args.receipt, "activation cancellation receipt", unique=True)
+    fields = (*ACTIVATION_CANCEL_PIN, "cancel_id", "exit_sha256") if resolution else ACTIVATION_CANCEL_PIN
+    if (set(receipt) != set(fields) or receipt["project"] != args.project
+            or any(not isinstance(receipt[key], str) for key in fields if key not in ("generation", "pid", "created_ms"))
+            or any(re.fullmatch(r"[a-f0-9]{32}", receipt[key]) is None for key in ("id", "core"))
+            or not NATIVE_TERMINAL.fullmatch(receipt["terminal"])
+            or not LOCAL_HOLDER.fullmatch(receipt["local_holder"])
+            or not re.fullmatch(r"[a-f0-9]{64}", receipt["intent_sha256"])
+            or type(receipt["generation"]) is not int or not 1 <= receipt["generation"] < 2**63
+            or type(receipt["pid"]) is not int or not 1 < receipt["pid"] < 2**31
+            or type(receipt["created_ms"]) is not int or not 0 < receipt["created_ms"] < 2**63
+            or (resolution and (not re.fullmatch(r"[a-f0-9]{32}", receipt["cancel_id"])
+                                or not re.fullmatch(r"[a-f0-9]{64}", receipt["exit_sha256"])))):
+        raise Usage("invalid activation cancellation receipt")
+    return receipt
+
+
+def activation_cancellation(row):
+    return {key: row[key] for key in (*ACTIVATION_CANCEL_PIN, "cancel_id", "state")}
+
+
+def cancellation_attempt(db, receipt):
+    attempt, table = find_activation(db, receipt["project"], receipt["id"])
+    if attempt is None:
+        raise NotFound("no such activation in this project")
+    if any(receipt[key] != attempt[key] for key in ACTIVATION_IDENTITY) or attempt["terminal"] not in (None, receipt["terminal"]):
+        raise Conflict("cancellation does not match the recorded activation identity")
+    return attempt, table
+
+
+def cmd_activation_cancel_reserve(args):
+    receipt = activation_cancel_receipt(args)
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        attempt, table = cancellation_attempt(db, receipt)
+        if attempt["state"] not in ACTIVATION_PENDING:
+            raise Conflict("cancellation requires an exact pending activation")
+        activation_previous_owner(db, attempt, table)
+        row = activation_cancellation_row(db, args.project, receipt["id"])
+        granted = row is None
+        if granted:
+            cancel_id = uuid.uuid4().hex
+            pin = tuple(receipt[key] for key in ACTIVATION_CANCEL_PIN)
+            db.execute("INSERT INTO activation_cancellations "
+                       "(id, project, generation, local_holder, backend, profile, core, terminal, pid, created_ms, "
+                       "intent_sha256, cancel_id, state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'reserved')",
+                       (*pin, cancel_id))
+            journal(db, args.project, "activation_cancel_reserved", {"id": receipt["id"], "generation": receipt["generation"],
+                                                                    "cancel_id": cancel_id, "terminal": receipt["terminal"]})
+            row = activation_cancellation_row(db, args.project, receipt["id"])
+        elif row["state"] != "reserved" or any(row[key] != receipt[key] for key in ACTIVATION_CANCEL_PIN):
+            raise Conflict("activation cancellation already belongs to a different or resolved pin")
+    print(json.dumps({"granted": granted, "cancellation": activation_cancellation(row)}))
+    return EXIT_OK
+
+
+def cmd_activation_cancel_status(args):
+    activation_scope(args)
+    if not re.fullmatch(r"[a-f0-9]{32}", args.attempt):
+        raise Usage("invalid activation attempt ID")
+    with connect(args.project) as db:
+        row = activation_cancellation_row(db, args.project, args.attempt)
+    print(json.dumps(activation_cancellation(row) if row is not None else None))
+    return EXIT_OK
+
+
+def cmd_activation_cancel_resolve(args):
+    receipt = activation_cancel_receipt(args, resolution=True)
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        attempt, table = cancellation_attempt(db, receipt)
+        row = activation_cancellation_row(db, args.project, receipt["id"])
+        if row is None:
+            raise NotFound("activation has no reserved cancellation")
+        if any(row[key] != receipt[key] for key in (*ACTIVATION_CANCEL_PIN, "cancel_id")):
+            raise Conflict("resolution does not match the exact cancellation pin")
+        if row["state"] == "resolved":
+            if row["exit_sha256"] != receipt["exit_sha256"] or attempt["state"] != "rolled_back" or attempt["terminal"] is not None:
+                raise Conflict("activation cancellation has a different settled receipt")
+        else:
+            if attempt["state"] not in ACTIVATION_PENDING:
+                raise Conflict("cancellation resolution requires the original pending activation")
+            db.execute("UPDATE activation_cancellations SET state='resolved', exit_sha256=? WHERE project=? AND id=?",
+                       (receipt["exit_sha256"], args.project, receipt["id"]))
+            attempt = activate_outcome(db, attempt, table, "absent", None, time.time())
+            journal(db, args.project, "activation_cancel_resolved", {"id": receipt["id"], "cancel_id": receipt["cancel_id"],
+                                                                    "exit_sha256": receipt["exit_sha256"]})
+    print(json.dumps(activation_attempt(attempt)))
     return EXIT_OK
 
 
@@ -3607,6 +3724,12 @@ def main(argv=None):
     s.add_argument("--attempt", help="inspect this activation ID")
     s = sub.add_parser("activation-finalize", help="reconcile a trusted launch outcome")
     s.add_argument("--receipt", required=True, help="identity-bound JSON from the launcher or reconciler")
+    s = sub.add_parser("activation-cancel-reserve", help="reserve one exact native cancellation for a pending activation")
+    s.add_argument("--receipt", required=True, help="exact activation and native terminal identity as JSON")
+    s = sub.add_parser("activation-cancel-status", help="inspect a named activation cancellation")
+    s.add_argument("--attempt", required=True)
+    s = sub.add_parser("activation-cancel-resolve", help="resolve an exact cancellation after verified exit")
+    s.add_argument("--receipt", required=True, help="exact cancellation identity and exit proof digest as JSON")
     for command in ("bootstrap-plan", "bootstrap-reserve"):
         s = sub.add_parser(command, help="inspect or reserve a proactive local supervisor bootstrap")
         s.add_argument("--request-id", required=True, help="stable operator approval identity")
@@ -3752,6 +3875,8 @@ def main(argv=None):
                 "activation-reserve": cmd_activation_reserve, "activation-status": cmd_activation_status,
                 "bootstrap-plan": cmd_bootstrap, "bootstrap-reserve": cmd_bootstrap,
                 "activation-finalize": cmd_activation_finalize, "activation-rebind": cmd_activation_rebind,
+                "activation-cancel-reserve": cmd_activation_cancel_reserve, "activation-cancel-status": cmd_activation_cancel_status,
+                "activation-cancel-resolve": cmd_activation_cancel_resolve,
                 "handover-save": cmd_handover_save, "handover-memory-attach": cmd_handover_memory_attach,
                 "handover-read": cmd_handover_read, "handover-context": cmd_handover_read,
                 "cloud-session-enroll": cmd_cloud_enroll, "cloud-session-bind": cmd_cloud_bind,

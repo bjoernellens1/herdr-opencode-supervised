@@ -29,7 +29,8 @@ UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0
 IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 HEX32 = re.compile(r"[a-f0-9]{32}")
 TERMINAL = re.compile(r"t[0-9a-z]+")
-POST = re.compile(r"\brequest=(r[1-9][0-9]{0,11}) event=received method=POST path=(\S+) body_bytes=[0-9]+\b")
+POST = re.compile(r"\brequest=(r[1-9][0-9]{0,11}) event=received method=POST path=(\S+) body_bytes=([0-9]+)\b")
+GUFO_JOURNAL_SINKS = {("stdout", "gpu-server"), ("journal", "hos-gufo")}
 METRIC = "reported_pi_session_sha256"
 MODEL = ("hos", "hos-qwen4")
 WORKER_LEAD = ("Execute the bounded task below; return a short evidence report. "
@@ -184,14 +185,22 @@ def transcript(raw, session, prompts, tools, *, effort=None):
 
 def invocation_posts(raw, invocation):
     require(matches(HEX32, invocation), "invalid invocation identity")
-    identifiers = set()
+    requests = {}
     for row in jsonl(raw):
         identity(row, {"_SYSTEMD_INVOCATION_ID": invocation, "_SYSTEMD_USER_UNIT": "hos-gpu.service"},
                  "Gufo journal contains another invocation")
-        for request, route in POST.findall(row["MESSAGE"]):
-            require(route == "/v1/chat/completions" and request not in identifiers, "unexpected or repeated Gufo POST")
-            identifiers.add(request)
-    return identifiers
+        for request, route, size in POST.findall(row["MESSAGE"]):
+            sink = (row.get("_TRANSPORT"), row.get("SYSLOG_IDENTIFIER"))
+            require(route == "/v1/chat/completions", "unexpected Gufo POST route")
+            if request not in requests:
+                requests[request] = (size, {sink})
+                continue
+            previous_size, sinks = requests[request]
+            # The unit's stdout and Podman journal mirror the same native receive event.
+            require(size == previous_size and sink not in sinks and sinks | {sink} == GUFO_JOURNAL_SINKS,
+                    "conflicting or repeated Gufo POST")
+            sinks.add(sink)
+    return set(requests)
 
 
 def account(rows, sessions, posts):

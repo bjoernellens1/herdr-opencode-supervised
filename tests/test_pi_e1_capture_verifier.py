@@ -148,6 +148,21 @@ class VerifyPiE1(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "counts do not match|unattributed"):
                     self.verify()
 
+    def test_native_gufo_unit_and_container_mirror_one_received_post(self):
+        record = {"_SYSTEMD_INVOCATION_ID": GATE, "_SYSTEMD_USER_UNIT": "hos-gpu.service",
+                  "MESSAGE": "request=r1 event=received method=POST path=/v1/chat/completions body_bytes=100"}
+        unit = dict(record, _TRANSPORT="stdout", SYSLOG_IDENTIFIER="gpu-server")
+        podman = dict(record, _TRANSPORT="journal", SYSLOG_IDENTIFIER="hos-gufo")
+        original, mirror = json_bytes(unit), json_bytes(podman)
+        self.assertEqual(VERIFY["invocation_posts"](original + mirror, GATE), {"r1"})
+        self.assertEqual(VERIFY["invocation_posts"](mirror + original, GATE), {"r1"})
+        for invalid in (original + original, original + mirror + mirror,
+                        original + mirror.replace(b"body_bytes=100", b"body_bytes=200"),
+                        original + mirror.replace(b"/v1/chat/completions", b"/v1/completions")):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "Gufo POST"):
+                    VERIFY["invocation_posts"](invalid, GATE)
+
     def delegated(self, result_change=None):
         action_id, worker_name = "e1-explore", "e1-explorer"
         task = PROMPT.decode()

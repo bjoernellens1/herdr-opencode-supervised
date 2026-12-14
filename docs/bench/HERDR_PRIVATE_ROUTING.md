@@ -387,6 +387,21 @@ missing or ambiguous native reply, retain the original approval and use
 reconciliation to determine its outcome. The destination launcher provides
 checkout revision checks and model resource admission.
 
+For a peer that has no checkout, include `"checkout": {"head": "<full Git SHA>",
+"require_pytest": true}` in the spawn pin before approving it, and add
+`--source-worktree /absolute/path/to/clean/linked/worktree` to the dispatch.
+The source must be clean at the approved HEAD. HOS transfers the commit and
+its tracked tree through the approved Herdr route, then creates a shallow
+linked worktree at the pinned remote path. This includes local commits that
+haven't been pushed. The peer must have Git and Python, and the optional
+pytest check uses its `python3` interpreter before it accepts the checkout.
+
+The destination may reuse a clean linked worktree at that same revision.
+HOS refuses a different revision or pending changes at the destination.
+Stage task inputs separately through the approved workflow. The snapshot
+has an 8 MiB packed transfer limit and carries one revision. Projects with
+submodules need those checkouts provisioned separately.
+
 ```bash
 python3 -B tests/fixtures/private_hc_authenticated_partition.py \
   --linux-ssh --dispatch-remote-spawn --linux-worker-overview --partial-edits \

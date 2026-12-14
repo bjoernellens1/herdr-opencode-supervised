@@ -1064,6 +1064,16 @@ The fixture uses real Herdr, OpenCode, and the private gateway handler with
 scripted inference and a synthetic cloud holder. Installed Gufo device-loss
 and authenticated provider recovery require their own qualification.
 
+Run the same command with `--repeat` for two successive watchdog failures.
+The private native replay passed one first-output stall and one idle-output
+stall after visible partial output. Each watchdog closed its upstream. The
+fixture rejected one automatic harness retry per failure. Each replacement
+gateway accepted one fresh native turn. The same supervisor, worker,
+applied action and exact pending report survived both recoveries.
+Generation 3 continued that worker once, then acknowledged both reports.
+The checkout stayed at the approved revision. The repeat receipt SHA-256 is
+`d9b0367e15cd9eac22924908a29691dd255c0f8bb7891b596023f48a231dbb49`.
+
 For live worker-session continuity, use the installed Q4/MTP 128K single-slot
 Gufo profile from an exclusive HOS experiment.
 

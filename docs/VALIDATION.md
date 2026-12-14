@@ -847,3 +847,41 @@ A later private installed Codex replay sent one native Pi request on
 physical Gufo and acknowledged its report. A separate Codex replay sent
 the approved OpenCode explorer to physical FastFlowLM Light. Both used
 scripted Codex providers. See [failover verification](FAILOVER.md).
+
+### Pi-only workstation activation, 2026-12-14
+
+The Linux workstation activated `31a71d8123a7edae242d8504eb1202f330b6ed04`
+after both PR checks, CI on the exact merged commit and the offline
+installer suite passed. All 36 installed runtime scripts and both Pi
+extensions match the release. The sealed rollback inventory contains 74
+entries and has inventory digest
+`41bd902c65de624dbf9a393792cd57695b79ff761486389c0dbc64932b4c4480`.
+`hos doctor` passed and both lanes were idle and unreserved after the
+gateway restart. [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49228311331)
+
+The workstation now selects `HOS_WORKER_HARNESS_POLICY=pi-only` with stock
+Pi 1.10.0. Q4/MTP at 128K with one text slot is the standard GPU profile.
+The installed worker entry point refused an explicit OpenCode launch.
+The cutover updated the four matching stock Herdr templates and kept
+the original OpenCode configuration. The installer restores the saved
+runtime and templates. Restore the separately saved `host.env` to revert
+the harness selection. [Pi-only routing](SETUP.md#pi-only-hos-routing)
+
+A private physical benchmark on reviewed PR head `9eb08ca`, whose tree
+matches `31a71d8`, bootstrapped the local supervisor with stock Pi and
+sent one request through its exact native Herdr terminal and isolated
+relay. Gufo Q8/MTP at 256K completed the request in 3.43 seconds at 50.3
+decode tokens/s. The expected marker was recorded on the original Pi
+session, the slot and leases cleared, and available RAM stayed above
+62.43 GiB. The receipt SHA-256 is
+`99b190b9232767b396976b020f0d5b233353b69e38ae33b805e0b52559657e2c`.
+[Reviewed cutover](https://github.com/bjoernellens1/herdr-opencode-supervised/pull/429)
+
+After activation, the ordinary installed gateway passed the implicit Pi
+sharing benchmark with the live strict policy. Both Q4/MTP 128K turns
+used the same native Pi session and gateway lease. The continuation
+recalled the exact marker. The two native request IDs accounted for the
+invocation through idle unload, and both GPU locks released. Minimum
+sampled available memory was 73.526 GiB. The receipt SHA-256 is
+`df70f00da1e52618baf1382022a08a477241ce092789f43d4c9fcfbc16919fde`.
+[Benchmark procedure](bench/GUFO_MANAGED_Q4_SHARING.md)

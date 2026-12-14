@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -38,7 +39,7 @@ class MacGpuLifecycle(unittest.TestCase):
         self.draft = self.root / "draft"
         self.draft.mkdir()
         self.args = SimpleNamespace(image=self.image, splash_archive=self.archive, model_dir=self.model,
-                                    draft_dir=self.draft, port=17929)
+                                    draft_dir=self.draft, port=17929, idle_seconds=None)
         self.weights = self.fake_file(self.draft / "model.safetensors", b"draft")
         draft_config = b"{}"
         self.fake_file(self.draft / "config.json", draft_config)
@@ -67,6 +68,7 @@ class MacGpuLifecycle(unittest.TestCase):
     def test_prepare_pins_private_job_and_is_idempotent(self):
         profile = self.prepare()
         self.assertEqual(self.prepare(), profile)
+        self.assertNotIn("idle_seconds", profile)
         self.assertEqual(profile["adapter"], str(SCRIPT))
         agent = plistlib.loads(self.agent.plist.read_bytes())
         self.assertTrue(agent["Label"].startswith("local.hos.mac-gpu."))
@@ -75,6 +77,8 @@ class MacGpuLifecycle(unittest.TestCase):
         self.assertEqual(agent["ProgramArguments"][1:],
                          ["-I", "-B", str(SCRIPT), "--state", str(self.state), "_serve"])
         self.assertEqual(agent["EnvironmentVariables"], MAC.SYSTEM_ENV)
+        self.assertEqual(self.agent.snapshot(profile, None),
+                         {"state": "stopped", "model": MAC.MODEL, "context": MAC.CONTEXT})
         for file in (self.agent.profile_file, self.agent.plist):
             self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
 
@@ -92,6 +96,74 @@ class MacGpuLifecycle(unittest.TestCase):
         self.fake_file(self.model / "extra.gguf", b"unapproved")
         with self.assertRaisesRegex(ValueError, "exactly the two pinned GGUF"):
             MAC.validate_inputs(profile, hashes=False)
+
+    def test_idle_period_is_bound_to_prepared_profile_job_and_native_model(self):
+        argv = ["--state", str(self.state), "prepare", "--image", str(self.image),
+                "--splash-archive", str(self.archive), "--model-dir", str(self.model),
+                "--draft-dir", str(self.draft), "--idle-seconds", "300"]
+        with patch.object(MAC.platform, "system", return_value="Darwin"), \
+                patch.object(MAC.platform, "machine", return_value="arm64"), \
+                patch.object(MAC.os, "umask"), \
+                patch.object(MAC.LaunchAgent, "job", return_value=None):
+            MAC.main(argv)
+        profile = self.agent.prepared()
+        self.assertEqual(profile["idle_seconds"], 300)
+        self.assertEqual(plistlib.loads(self.agent.plist.read_bytes())["EnvironmentVariables"],
+                         {**MAC.SYSTEM_ENV, MAC.IDLE_ENV: "300"})
+        MAC.write_settings(self.state, self.root / "splash-launcher", self.draft, profile["idle_seconds"])
+        settings = MAC.read_json(self.state / "model_settings.json")
+        self.assertEqual(settings["models"][MAC.MODEL]["ttl_seconds"], 300)
+        self.assertNotIn("is_pinned", settings["models"][MAC.MODEL])
+        self.assertEqual(self.agent.snapshot(profile, None)["idle_seconds"], 300)
+        self.args.idle_seconds = 301
+        with patch.object(self.agent, "job", return_value=None), self.assertRaisesRegex(ValueError, "existing profile differs"):
+            self.agent.prepare(self.args)
+        MAC.write_json(self.agent.profile_file, {**profile, "idle_seconds": 302})
+        with self.assertRaisesRegex(ValueError, "plist does not match"):
+            self.agent.prepared()
+
+    def test_private_profile_rejects_bad_idle_types_bounds_and_unknown_keys(self):
+        profile = self.prepare()
+        for invalid in (True, False, None, "1", 1.0, 0, -1, MAC.MAX_IDLE_SECONDS + 1):
+            with self.subTest(idle_seconds=invalid):
+                MAC.write_json(self.agent.profile_file, {**profile, "idle_seconds": invalid})
+                with self.assertRaisesRegex(ValueError, "invalid private Mac GPU profile"):
+                    self.agent.prepared()
+        MAC.write_json(self.agent.profile_file, {**profile, "ttl_seconds": 1})
+        with self.assertRaisesRegex(ValueError, "invalid private Mac GPU profile"):
+            self.agent.prepared()
+        duplicate = json.dumps(profile)[:-1] + ', "idle_seconds": 1, "idle_seconds": 2}'
+        self.agent.profile_file.write_text(duplicate)
+        with self.assertRaisesRegex(ValueError, "repeats a JSON field"):
+            self.agent.prepared()
+
+    def test_opt_in_ready_receipt_must_keep_the_exact_idle_period(self):
+        self.args.idle_seconds = 1
+        profile = self.prepare()
+        active = {"supervisor_pid": 412, "port": profile["port"], "idle_seconds": 1}
+        MAC.write_json(self.agent.active_file, active)
+        MAC.write_json(self.agent.ready_file, {**active, "pid": 437, "idle_seconds": True})
+        with self.assertRaisesRegex(ValueError, "stale Mac GPU"):
+            self.agent.snapshot(profile, {"pid": 412})
+        MAC.write_json(self.agent.ready_file, {**active, "pid": 437})
+        with patch.object(MAC, "command", return_value=self.output("412\n")), patch.object(MAC, "verify_listener"):
+            self.assertEqual(self.agent.snapshot(profile, {"pid": 412})["idle_seconds"], 1)
+
+    def test_opt_in_service_checks_launchd_idle_period_before_acquiring_a_lease(self):
+        self.args.idle_seconds = 5
+        profile = self.prepare()
+        with patch.object(self.agent, "job", return_value={"pid": os.getpid()}), \
+                patch.dict(os.environ, {MAC.IDLE_ENV: "2"}), patch.object(MAC, "mac_leases") as lease:
+            with self.assertRaisesRegex(ValueError, "launchd did not supply the prepared Mac GPU idle period"):
+                self.agent.serve(profile)
+            lease.assert_not_called()
+        with patch.object(self.agent, "job", return_value={"pid": os.getpid()}), \
+                patch.dict(os.environ, {MAC.IDLE_ENV: "5"}), patch.object(MAC.signal, "signal"), \
+                patch.object(MAC, "memory_pressure", return_value=1), \
+                patch.object(MAC, "mac_leases", return_value=contextlib.nullcontext()), \
+                patch.object(self.agent, "run_model") as run:
+            self.agent.serve(profile)
+            self.assertEqual(run.call_args.args[1]["idle_seconds"], 5)
 
     def test_scrubbed_local_launch_matches_measured_settings(self):
         launcher = self.root / "splash"
@@ -220,6 +292,35 @@ class MacGpuLifecycle(unittest.TestCase):
         self.assertFalse(self.agent.plist.exists())
         self.assertFalse(self.agent.profile_file.exists())
         self.assertEqual(keep.read_bytes(), b"keep")
+
+    def test_stop_waits_for_both_receipts_after_bootout_returns(self):
+        self.prepare()
+        MAC.write_json(self.agent.active_file, {"supervisor_pid": 412})
+        MAC.write_json(self.agent.ready_file, {"pid": 437})
+
+        def finish_teardown(_):
+            if self.agent.ready_file.exists():
+                self.agent.ready_file.unlink()
+            else:
+                self.agent.active_file.unlink()
+
+        with patch.object(self.agent, "job", side_effect=[{"pid": 412}, None]), \
+                patch.object(MAC, "command") as run, \
+                patch.object(MAC.time, "monotonic", side_effect=[100, 109, 113]), \
+                patch.object(MAC.time, "sleep", side_effect=finish_teardown) as sleep:
+            self.agent.stop()
+        self.assertEqual(sleep.call_count, 2)
+        run.assert_called_once_with(MAC.LAUNCHCTL, "bootout", self.agent.target, timeout=MAC.EXIT_SECONDS + 10)
+
+    def test_stop_retains_unresolved_receipt_at_the_exit_budget(self):
+        self.prepare()
+        MAC.write_json(self.agent.active_file, {"supervisor_pid": 412})
+        with patch.object(self.agent, "job", return_value={"pid": 412}), \
+                patch.object(MAC, "command"), \
+                patch.object(MAC.time, "monotonic", side_effect=[100, 100 + MAC.EXIT_SECONDS]):
+            with self.assertRaisesRegex(RuntimeError, "without a clean exit receipt"):
+                self.agent.stop()
+        self.assertEqual(MAC.read_json(self.agent.active_file), {"supervisor_pid": 412})
 
     def test_lease_collision_preserves_other_owner_and_native_cleanup_failure_retains_locks(self):
         native = self.root / "native-mac-accelerator.lease"

@@ -652,6 +652,15 @@ the private Splash processes have exited before detaching the image and
 releasing both leases. Rollback removes the private job definition and
 profile. The original weights and private service logs are retained.
 
+Add `--idle-seconds 300` to `prepare` to enable the pinned oMLX runtime's
+per-model idle eviction. The option accepts whole seconds from 1 to 86,400
+and is disabled by default. To change it, stop and roll back the old profile
+before preparing a new one. The native engine checks the period after requests
+release their leases, including streamed requests. An idle unload leaves the
+loopback service and both accelerator leases in place. The next request loads
+the model again. The native memory enforcer checks loaded idle models about
+every 10 seconds, so the eviction time is approximate.
+
 The ready status supplies the PID and port used by the private Pi and native
 Herdr qualification fixtures. Look in the state directory's
 `service-error.log` if startup is refused. Unresolved process or mount
@@ -669,6 +678,17 @@ scratch-owned process. This qualifies bounded text requests through the
 8K API setting. Sustained context and automatic idle eviction remain
 open. The private Herdr receipt SHA-256 is
 `b364bb48b6bd84e394514f450efd8728424798dec7c73b977ea71398c52700ab`.
+
+On 2026-12-14, the M5 Pro passed native idle eviction using a three-second
+model TTL. The 6,000-token control streamed for 17.14 seconds. The
+model remained loaded past the idle interval while the stream was active.
+The model became unloaded 11.09 seconds after stream completion, with
+both accelerator leases and the original loopback listener still held.
+A subsequent exact marker request opened a distinct completion on that
+same listener and reloaded the existing model. Explicit stop then
+released both leases and rollback removed the private runtime. The
+native status check observes eviction on oMLX's polling cadence. The
+private verification receipt SHA-256 is `be049ae9e6c7071d7ddc7333fad6b8e14d75cd798fe70bf71f8cf8bd1caa1dad`.
 
 #### Matched native oMLX speculation benchmark
 

@@ -49,6 +49,8 @@ START_SECONDS = 240
 EXIT_SECONDS = 65
 SPLASH_ROOT = "splash-1.8.1-arm64-macos26"
 SPLASH_LAUNCHER = "splash-launcher"
+MAX_IDLE_SECONDS = 86400
+IDLE_ENV = "HOS_MAC_GPU_IDLE_SECONDS"
 
 
 class CleanupFailed(RuntimeError):
@@ -84,7 +86,22 @@ def read_json(path):
         raw = stream.read(OUTPUT_LIMIT + 1)
     if len(raw) > OUTPUT_LIMIT:
         raise ValueError(f"{path} exceeds the private document size limit")
-    return json.loads(raw)
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError(f"{path} repeats a JSON field")
+        return fields
+
+    return json.loads(raw, object_pairs_hook=unique_fields)
+
+
+def valid_idle_seconds(value):
+    return type(value) is int and 1 <= value <= MAX_IDLE_SECONDS
+
+
+def idle_fields(profile):
+    return {"idle_seconds": profile["idle_seconds"]} if "idle_seconds" in profile else {}
 
 
 def command(*args, timeout=8, check=True):
@@ -159,7 +176,7 @@ def stage_splash(archive, scratch):
     return launcher
 
 
-def write_settings(scratch, launcher, draft):
+def write_settings(scratch, launcher, draft, idle_seconds=None):
     write_json(scratch / "settings.json", {
         "integrations": {
             "splash_path": str(launcher), "splash_max_concurrent_requests": 1,
@@ -169,12 +186,11 @@ def write_settings(scratch, launcher, draft):
         "sampling": {"max_context_window_policy": CONTEXT},
         "usage": {"usage_history": False},
     })
-    write_json(scratch / "model_settings.json", {
-        "version": 3, "models": {MODEL: {
-            "external_engine": "splash", "dflash_draft_model": str(draft),
-            "max_context_window": CONTEXT, "enable_thinking": False,
-        }},
-    })
+    model = {"external_engine": "splash", "dflash_draft_model": str(draft),
+             "max_context_window": CONTEXT, "enable_thinking": False}
+    if idle_seconds is not None:
+        model["ttl_seconds"] = idle_seconds
+    write_json(scratch / "model_settings.json", {"version": 3, "models": {MODEL: model}})
 
 
 def child_environment(scratch):
@@ -358,9 +374,10 @@ class LaunchAgent:
 
     def prepared(self, *, check_plist=True):
         profile = read_json(self.profile_file)
-        if (not isinstance(profile, dict) or set(profile) != {
+        if (not isinstance(profile, dict) or set(profile) - {"idle_seconds"} != {
                 *INPUT_PATHS, "version", "adapter", "adapter_sha256", "python", "port"}
                 or profile["version"] != 1 or type(profile["port"]) is not int or not 1 <= profile["port"] <= 65535
+                or ("idle_seconds" in profile and not valid_idle_seconds(profile["idle_seconds"]))
                 or any(not isinstance(profile[key], str) or not Path(profile[key]).is_absolute()
                        for key in (*INPUT_PATHS, "adapter", "python"))
                 or not isinstance(profile["adapter_sha256"], str)
@@ -373,12 +390,15 @@ class LaunchAgent:
         return profile
 
     def plist_bytes(self, profile):
+        environment = dict(SYSTEM_ENV)
+        if "idle_seconds" in profile:
+            environment[IDLE_ENV] = str(profile["idle_seconds"])
         return plistlib.dumps({
             "Label": self.label, "ProgramArguments": [
                 profile["python"], "-I", "-B", profile["adapter"], "--state", str(self.state), "_serve"],
             "RunAtLoad": False, "KeepAlive": False, "ExitTimeOut": EXIT_SECONDS,
             "WorkingDirectory": str(self.state), "Umask": 0o077,
-            "EnvironmentVariables": SYSTEM_ENV,
+            "EnvironmentVariables": environment,
             "StandardOutPath": str(self.state / "service.log"),
             "StandardErrorPath": str(self.state / "service-error.log"),
         })
@@ -402,6 +422,10 @@ class LaunchAgent:
         profile = {"version": 1, "port": args.port, "adapter": str(ADAPTER), "adapter_sha256": digest(ADAPTER),
                    "python": str(Path(sys.executable).resolve()),
                    **{key: str(getattr(args, key).resolve(strict=True)) for key in INPUT_PATHS}}
+        if args.idle_seconds is not None:
+            if not valid_idle_seconds(args.idle_seconds):
+                raise ValueError(f"--idle-seconds must be an integer from 1 to {MAX_IDLE_SECONDS}")
+            profile["idle_seconds"] = args.idle_seconds
         validate_inputs(profile, hashes=False)
         if (self.profile_file.exists() or self.profile_file.is_symlink()) and read_json(self.profile_file) != profile:
             raise ValueError("existing profile differs; roll it back explicitly before changing inputs")
@@ -417,22 +441,25 @@ class LaunchAgent:
             raise RuntimeError("the Mac GPU service is running or has unresolved prior state")
 
     def snapshot(self, profile, job):
+        details = {"model": MODEL, "context": CONTEXT, **idle_fields(profile)}
         if job is None:
             self.require_idle(job)
-            return {"state": "stopped", "model": MODEL, "context": CONTEXT}
+            return {"state": "stopped", **details}
         if not self.ready_file.exists():
-            return {"state": "starting" if job["pid"] else "registered", "model": MODEL, "context": CONTEXT}
+            return {"state": "starting" if job["pid"] else "registered", **details}
         active, ready = read_json(self.active_file), read_json(self.ready_file)
-        if (not isinstance(active, dict) or active != {"supervisor_pid": job["pid"], "port": profile["port"]}
-                or not isinstance(ready, dict) or set(ready) != {"supervisor_pid", "port", "pid"}
-                or any(ready[key] != value for key, value in active.items())
+        expected = {"supervisor_pid": job["pid"], "port": profile["port"], **idle_fields(profile)}
+        if (not isinstance(active, dict) or active.keys() != expected.keys()
+                or not isinstance(ready, dict) or set(ready) != {*expected, "pid"}
+                or any(type(record[key]) is not type(value) or record[key] != value
+                       for record in (active, ready) for key, value in expected.items())
                 or type(ready["pid"]) is not int or ready["pid"] <= 1 or job["pid"] is None):
             raise ValueError("stale Mac GPU readiness record")
         parent = command("/bin/ps", "-o", "ppid=", "-p", str(ready["pid"])).stdout.strip()
         if parent != str(job["pid"]):
             raise ValueError("oMLX process does not belong to this launchd service")
         verify_listener(ready["pid"], profile["port"])
-        return {"state": "ready", "model": MODEL, "context": CONTEXT, "port": profile["port"], "pid": ready["pid"]}
+        return {"state": "ready", **details, "port": profile["port"], "pid": ready["pid"]}
 
     def start(self, profile):
         if ADAPTER != Path(profile["adapter"]) or digest(ADAPTER) != profile["adapter_sha256"]:
@@ -478,7 +505,8 @@ class LaunchAgent:
             self.require_idle(job)
             return
         command(LAUNCHCTL, "bootout", self.target, timeout=EXIT_SECONDS + 10)
-        deadline = time.monotonic() + 8
+        # bootout may return before the supervisor finishes native teardown.
+        deadline = time.monotonic() + EXIT_SECONDS
         while self.active_file.exists() or self.ready_file.exists():
             if time.monotonic() >= deadline:
                 raise RuntimeError("launchd job stopped without a clean exit receipt")
@@ -501,12 +529,14 @@ class LaunchAgent:
             raise ValueError("the service entry point requires the exact launchd job")
         if ADAPTER != Path(profile["adapter"]) or digest(ADAPTER) != profile["adapter_sha256"]:
             raise ValueError("adapter bytes changed since preparation")
+        if "idle_seconds" in profile and os.environ.get(IDLE_ENV) != str(profile["idle_seconds"]):
+            raise ValueError("launchd did not supply the prepared Mac GPU idle period")
         if any(path.exists() or path.is_symlink() for path in (self.active_file, self.ready_file)):
             raise RuntimeError("previous Mac GPU run has unresolved state")
         stopping = threading.Event()
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(signum, lambda *_: stopping.set())
-        active = {"supervisor_pid": os.getpid(), "port": profile["port"]}
+        active = {"supervisor_pid": os.getpid(), "port": profile["port"], **idle_fields(profile)}
         write_json(self.active_file, active)
         clean = True
         try:
@@ -539,7 +569,7 @@ class LaunchAgent:
             mounted = True
             if not verify_signature(mount / "oMLX.app", stopping):
                 return
-            write_settings(scratch, launcher, paths["draft_dir"])
+            write_settings(scratch, launcher, paths["draft_dir"], profile.get("idle_seconds"))
             if stopping.is_set():
                 return
             if memory_pressure() != 1:
@@ -595,6 +625,7 @@ def main(argv=None):
     for key in INPUT_PATHS:
         prepare.add_argument(f"--{key.replace('_', '-')}", type=Path, required=True)
     prepare.add_argument("--port", type=int, default=17929)
+    prepare.add_argument("--idle-seconds", type=int, help=f"native model eviction after 1–{MAX_IDLE_SECONDS} idle seconds")
     for action in ("start", "status", "stop", "rollback", "_serve"):
         sub.add_parser(action)
     args = parser.parse_args(argv)

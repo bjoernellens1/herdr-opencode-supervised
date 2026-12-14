@@ -241,12 +241,21 @@ def ordinary_child(root, installed, package, core, outside):
     return probe_handback_resume(outside, pi_dispatch=True, ordinary=ordinary)
 
 
-def sandbox_command(root, installed, hc, worker_asset, claude, profile, runtime, core, *,
-                    entrypoint="private_claude_pi_dispatch.py"):
+def sandbox_command(root, installed, hc, worker_asset, executable, profile, runtime, core, *,
+                    entrypoint="private_claude_pi_dispatch.py", codex_hooks=None):
     bwrap = shutil.which("bwrap")
-    require(bwrap is not None, "ordinary Claude delegation requires Bubblewrap")
-    passwd = root / "claude-passwd"
-    passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}::{root / 'claude-home'}:/bin/sh\n")
+    require(bwrap is not None, "ordinary cloud delegation requires Bubblewrap")
+    provider = "codex" if codex_hooks is not None else "claude"
+    home = root / f"{provider}-home"
+    passwd = root / f"{provider}-passwd"
+    passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}::{home}:/bin/sh\n")
+    cli_mounts, path = [], "/usr/bin:/bin"
+    if codex_hooks is not None:
+        hooks = root / "codex-hooks.json"
+        hooks.write_text(json.dumps(codex_hooks))
+        cli_mounts = ["--ro-bind", str(hooks), "/etc/codex/hooks.json",
+                      "--tmpfs", "/usr/local", "--dir", "/usr/local/bin", "--ro-bind", str(hc), "/usr/local/bin/hc"]
+        path = "/usr/local/bin:" + path
     return [
         bwrap, "--unshare-pid", "--unshare-ipc", "--unshare-net", "--die-with-parent", "--new-session",
         "--clearenv", "--proc", "/proc", "--dev", "/dev", "--dir", "/dev/shm", "--tmpfs", "/tmp",
@@ -254,9 +263,9 @@ def sandbox_command(root, installed, hc, worker_asset, claude, profile, runtime,
         "--symlink", "usr/lib64", "/lib64", "--ro-bind", str(passwd), "/etc/passwd",
         "--bind", str(root), str(root), "--ro-bind", str(installed), str(installed),
         "--ro-bind", str(ROOT), "/benchmark", "--ro-bind", str(hc), str(hc),
-        "--ro-bind", str(worker_asset), str(worker_asset), "--ro-bind", str(claude), "/claude",
-        "--setenv", "HOME", str(root / "claude-home"), "--setenv", "TMPDIR", "/tmp",
-        "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
+        "--ro-bind", str(worker_asset), str(worker_asset), "--ro-bind", str(executable), f"/{provider}", *cli_mounts,
+        "--setenv", "HOME", str(home), "--setenv", "TMPDIR", "/tmp",
+        "--setenv", "PATH", path, "--setenv", "LANG", "C.UTF-8",
         "--setenv", "HC_SOCKET", str(root / "hc.sock"), "--setenv", "HC_SESSION", root.name,
         "--setenv", "HOS_HC", str(hc), "--setenv", "XDG_RUNTIME_DIR", str(runtime),
         # Only pass the path string. The production profile and runtime directory are not mounted.

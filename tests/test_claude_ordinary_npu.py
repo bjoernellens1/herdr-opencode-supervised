@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -7,9 +8,30 @@ from unittest.mock import MagicMock, patch
 
 with patch.object(sys, "path", [str(Path(__file__).parent / "fixtures"), *sys.path]):
     import private_claude_ordinary_npu as fixture
+    import private_codex_ordinary_npu as codex
 
 
 class OrdinaryClaudeNpuTests(unittest.TestCase):
+    def test_codex_slot_identity_cannot_use_claude_authority(self):
+        checkout = Path("/fixture/worker")
+        scope = codex.WORKER_SCOPE
+        request = {"core": "fixture-core", "holder": scope["holder"], "generation": 3,
+                   "profile": "light", "task": fixture.PROMPT}
+        labels = {"hos-project": scope["project"], "hos-action": scope["action"],
+                  "hos-worktree": hashlib.sha256(bytes(checkout)).hexdigest()}
+        worker = {"state": "live", "cwd": str(checkout), "labels": labels}
+
+        def native(*args):
+            if args[0] == "ls":
+                return {"terminals": [{"name": fixture.WORKER, "address": "t1"}]}
+            self.assertEqual(args, ("get", "t1"))
+            return {**worker, "argv": ["--request=" + json.dumps(request)]}
+
+        self.assertEqual(fixture.attested_worker(native, request["core"], checkout, **scope)["labels"], labels)
+        request["holder"] = "claude:private-resume"
+        with self.assertRaisesRegex(RuntimeError, "approved profile or generation"):
+            fixture.attested_worker(native, request["core"], checkout, **scope)
+
     def test_inventory_allows_a_larger_bounded_model_response(self):
         inventory = {"data": [{"id": fixture.MODEL}, {"id": "m" * 10000}]}
         payload = json.dumps(inventory).encode()

@@ -142,16 +142,16 @@ class HeldNpuDispatch(NpuDispatch):
         return address, pid, start, (lease.st_dev, lease.st_ino)
 
 
-def operator_resume(trial, server, original, *, label="npu", turns=TURNS, prompt=PROMPT, answer=COMPLETE):
+def operator_resume(trial, server, original, *, label="npu", turns=TURNS, prompt=PROMPT, answer=COMPLETE, timeout=40):
     server.phase, server.step, server.error = "resume", 0, None
     server.label, server.turns, server.prompt, server.answer = label, turns, prompt, answer
     server.operator_observed = None
     dispatch, approved = server.dispatch, server.operator_scope
     posts = server.posts
     arguments = (*trial.operator_args(approved, prompt=prompt), "--npu-action", ACTION,
-                 "--npu-worktree", str(dispatch.worker), "--npu-opencode", str(OPEN_CODE))
+                 "--npu-worktree", str(dispatch.worker), "--npu-opencode", str(dispatch.opencode))
     command = subprocess.run(arguments, cwd=trial.repo, env=dict(trial.env, TMPDIR=str(trial.launch_temp)),
-                             text=True, capture_output=True, timeout=40)
+                             text=True, capture_output=True, timeout=timeout)
     exited_ns = time.monotonic_ns()
     require(command.returncode == 0 and server.error is None,
             f"native Codex resume failed: {server.error or command.stderr[-1200:]}")
@@ -167,14 +167,19 @@ def operator_resume(trial, server, original, *, label="npu", turns=TURNS, prompt
     return nonce, exited_ns
 
 
-def run(dispatch_type=None, *, restart_supervisor=False):
+def run(dispatch_type=None, *, restart_supervisor=False, ordinary=None):
     os.environ["HOME"] = str(Path.home())
-    RUNTIME.mkdir(mode=0o700)
-    trial = Trial(operator=True)
-    worker = ROOT / "worker"
-    trial.git("worktree", "add", "--detach", worker)
+    if ordinary is None:
+        RUNTIME.mkdir(mode=0o700)
+        trial = Trial(operator=True)
+        worker = ROOT / "worker"
+        trial.git("worktree", "add", "--detach", worker)
+    else:
+        trial = Trial(operator=True, root=ordinary.root, repo=ordinary.root / "repo", scripts=ordinary.installed)
+        worker = ordinary.root / "checkout"
+        trial.git("-C", worker, "checkout", "--detach", trial.checkpoint["revision"])
     with provider(NpuResponses) as server:
-        original, _, approved = trial.prepare_handback(server)
+        original, _, approved = trial.prepare_handback(server, seed_other=ordinary is None)
         with (trial.home / "config.toml").open("a") as stream:
             stream.write('\n[mcp_servers.hos.tools.hos_spawn]\napproval_mode = "approve"\n')
         server.operator_scope, server.launch_temp = approved, trial.launch_temp
@@ -214,7 +219,7 @@ def run(dispatch_type=None, *, restart_supervisor=False):
                     response_released_ns=response_released_ns,
                 )
             else:
-                operator_resume(trial, server, original)
+                operator_resume(trial, server, original, timeout=65 if ordinary is not None else 40)
             original_report, worker_report = trial.controller("inbox")
             require(original_report["id"] == REPORT and original_report["acked_by"] is None
                     and worker_report == dict(server.report, acked_by=CLOUD, acked_generation=3,
@@ -222,11 +227,17 @@ def run(dispatch_type=None, *, restart_supervisor=False):
                     and worker_report["acked_at"] is not None
                     and trial.controller("handover-read")["handover"]["checkpoint"] == trial.checkpoint,
                     "durable report acknowledgment or the approved checkpoint changed unexpectedly")
-            if restart_supervisor:
+            if restart_supervisor or ordinary is not None:
                 acknowledgments = [json.loads(row["detail"]) for row in trial.controller("journal") if row["event"] == "ack"]
                 require(acknowledgments == [{"id": worker_report["id"], "by": CLOUD, "generation": 3}],
-                        "the restarted supervisor did not durably acknowledge the worker report exactly once")
+                        "the supervisor did not durably acknowledge the worker report exactly once")
                 server.worker_proof["worker_report_acknowledgment_events"] = len(acknowledgments)
+            if ordinary is not None:
+                terminals = dispatch.native("ls", "--all", "--json")["terminals"]
+                require([item["address"] for item in terminals] == [server.worker_proof["native_npu_reference"].split(":")[1]],
+                        "ordinary Codex did not leave exactly one approved terminal")
+                server.worker_proof.update(ordinary_npu_report_acknowledgment=True,
+                                           report_acknowledged_generation=3, codex_provider="scripted private loopback")
         return {**server.worker_proof, "codex": trial.version, "same_native_thread": True,
                 "worker_report_acknowledged_generation": 3, "original_report_pending": True,
                 "private_core_and_resume_artifacts_released": True, "codex_requests": server.requests}

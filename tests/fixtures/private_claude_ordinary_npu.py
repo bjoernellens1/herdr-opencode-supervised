@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify one attested Claude assignment through the ordinary installed NPU gateway."""
+"""Verify one attested Claude or Codex assignment through the ordinary installed NPU gateway."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -30,7 +30,8 @@ MODEL = "qwen3.5:4b"
 DEVICE = Path("/dev/accel/accel0")
 ASSETS = {
     **{name: f"scripts/{name}" for name in (
-        "hos", "hos-supervisor", "hos-mcp", "hos-cloud-resume", "hos-cloud-session-hook", "hos-gateway",
+        "hos", "hos-supervisor", "hos-mcp", "hos-cloud-resume", "hos-cloud-session-hook", "hos-handover-capture",
+        "hos-plan-attribution", "hos-gateway",
         "hos-managed-acp-parent.py", "hos-managed-chat-sandbox", "hos-native-report", "hos_xdna_activity.py", "npu-server",
     )},
     "context/managed-chat-opencode.json": "config/opencode.json",
@@ -228,9 +229,9 @@ def request_breakdown(requests, expected_steps):
             "ancillary_retry": shape == [(400, "low"), (200, None)]}
 
 
-def attested_worker(native, core, checkout):
+def attested_worker(native, core, checkout, *, project=ORDINARY_PROJECT, action=ACTION, holder="claude:private-resume"):
     worktree_id = hashlib.sha256(os.fsencode(checkout)).hexdigest()
-    labels = {"hos-project": ORDINARY_PROJECT, "hos-action": ACTION, "hos-worktree": worktree_id}
+    labels = {"hos-project": project, "hos-action": action, "hos-worktree": worktree_id}
     row, = [item for item in native("ls", "--all")["terminals"] if item.get("name") == WORKER]
     terminal = native("get", row["address"])
     require(terminal["state"] == "live" and terminal["cwd"] == str(checkout)
@@ -238,7 +239,7 @@ def attested_worker(native, core, checkout):
             "ordinary NPU is serving a different native child")
     request = json.loads(terminal["argv"][-1].removeprefix("--request="))
     require((request["core"], request["holder"], request["generation"], request["profile"], request["task"])
-            == (core, "claude:private-resume", 3, "light", PROMPT),
+            == (core, holder, 3, "light", PROMPT),
             "ordinary NPU native child lost its approved profile or generation")
     return terminal
 
@@ -257,13 +258,20 @@ def exercise(args, hos, installed, gateway, profile, runtime):
     completions, brackets = 0, 0
     minimum_memory = hos["mem_available_gib"]()
     asset = args.opencode.resolve(strict=True)
+    if args.codex:
+        from private_codex_ordinary_npu import WORKER_SCOPE, sandbox_command as codex_command
+
+        actor = args.codex.resolve(strict=True)
+        supervisor_command, entrypoint, scope = codex_command, "private_codex_ordinary_npu.py", WORKER_SCOPE
+    else:
+        actor = args.claude.resolve(strict=True)
+        supervisor_command, entrypoint, scope = sandbox_command, Path(__file__).name, {}
     lock_name = None
     try:
         with restart["worker_scope"](args.hc.resolve(strict=True), profile, runtime) as (root, checkout, core, native, _run):
             lock_name = "wt-" + hashlib.sha1(os.fsencode(checkout)).hexdigest()[:16]
-            command = sandbox_command(root, installed, args.hc.resolve(strict=True), asset,
-                                      args.claude.resolve(strict=True), profile, runtime, core,
-                                      entrypoint=Path(__file__).name)
+            command = supervisor_command(root, installed, args.hc.resolve(strict=True), asset,
+                                         actor, profile, runtime, core, entrypoint=entrypoint)
             with ThreadPoolExecutor(max_workers=1) as executor:
                 result = executor.submit(subprocess.run, command, capture_output=True, text=True, timeout=100)
                 while not result.done():
@@ -278,7 +286,7 @@ def exercise(args, hos, installed, gateway, profile, runtime):
                                 and hos["lease_status"](lock_name) == "held", "ordinary NPU is missing its bound leases")
                         service = hos["overlap_systemd_invocation"]("npu")
                         require(invocation in (None, service), "ordinary NPU invocation changed")
-                        worker = attested_worker(native, core, checkout)
+                        worker = attested_worker(native, core, checkout, **scope)
                         expected_ref = f"{core}:{worker['address']}"
                         require(reference in (None, expected_ref), "ordinary NPU worker identity changed")
                         reference = expected_ref
@@ -307,11 +315,11 @@ def exercise(args, hos, installed, gateway, profile, runtime):
                         previous = None
                     time.sleep(.045)
                 outcome = result.result()
-            require(outcome.returncode == 0, f"ordinary native Claude dispatch failed: {outcome.stderr.strip()[-900:]}")
+            require(outcome.returncode == 0, f"ordinary native cloud dispatch failed: {outcome.stderr.strip()[-900:]}")
             proof = json.loads(outcome.stdout)
             require(proof["ordinary_npu_report_acknowledgment"] and proof["report_acknowledged_generation"] == 3
                     and reference == proof["native_npu_reference"] and completions > 0,
-                    "ordinary native Claude dispatch lacks a bound report or positive attributed XDNA")
+                    "ordinary native cloud dispatch lacks a bound report or positive attributed XDNA")
     finally:
         restart["await_evidence"](lambda: idle(hos), "ordinary NPU did not idle-unload", timeout=ttl + 45)
         restore_selector(hos, selector, saved, published)
@@ -334,7 +342,10 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--preflight", action="store_true", help="check the installed GPU and NPU lanes are cold")
     mode.add_argument("--approved-ordinary-npu-window", action="store_true")
-    for name in ("claude", "hc", "opencode", "output"):
+    client = parser.add_mutually_exclusive_group()
+    client.add_argument("--claude", type=Path)
+    client.add_argument("--codex", type=Path)
+    for name in ("hc", "opencode", "output"):
         parser.add_argument(f"--{name}", type=Path)
     args = parser.parse_args()
     require(not os.environ.get("HOS_HOST_ENV"), "use the ordinary installed HOS profile")
@@ -357,7 +368,7 @@ def main():
         print(json.dumps({"preflight": True, "gateway": gateway[0]}))
         return
     require(all(path and path.is_absolute() and path.is_file() and os.access(path, os.X_OK)
-                for path in (args.claude, args.hc, args.opencode)) and args.output is not None
+                for path in (args.claude or args.codex, args.hc, args.opencode)) and args.output is not None
             and args.output.is_absolute() and args.output.parent.is_dir() and not args.output.exists(),
             "supply absolute native executable paths and a fresh output")
     runtime = hos["STATE"].parent

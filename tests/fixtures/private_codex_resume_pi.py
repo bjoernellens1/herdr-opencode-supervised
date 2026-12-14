@@ -51,9 +51,14 @@ def ordinary_task():
     padding = runpy.run_path(str(RESTART_PATH))["marker_padding"]("Archive")
     return ("Review the production HOS Gemma collector excerpt below. Decide whether it strips "
             "[Load/bg] diagnostic lines and still refuses a reply if its remaining size differs "
-            "from the runner's declared size. Return only FILTER_AND_CHECK if both statements "
-            "hold, otherwise return NEEDS_FIX. Use no tools and make no edits. Ignore archive padding.\n"
+            "from the runner's declared size. Put FILTER_AND_CHECK on the first line if both statements "
+            "hold, otherwise put NEEDS_FIX on the first line. An optional brief explanation may follow. "
+            "Use no tools and make no edits. Ignore archive padding.\n"
             + padding + "\n" + code)
+
+
+def ordinary_verdict(text):
+    return next((line.strip() for line in text.splitlines() if line.strip()), "")
 
 
 def encoded(value):
@@ -182,6 +187,12 @@ class PiResume(Trial):
         require(len(reports) <= 1, "more than one native Pi report was committed")
         return reports[0] if reports else None
 
+    def report_matches_answer(self, body):
+        if self.ordinary:
+            # The worker's report prepends one provenance header line.
+            return ordinary_verdict(body.partition("\n")[2]) == self.worker_answer
+        return bool(body) and body.splitlines()[-1].strip() == self.worker_answer
+
     def check_result(self, previous, mode, step):
         outputs = [previous] if isinstance(previous, str) else [item["text"] for item in previous if "text" in item]
         if mode == "wrong-thread" or mode == "approved" and step == 1:
@@ -205,7 +216,7 @@ class PiResume(Trial):
         elif tool == "hos_inbox" and "hos_ack" not in previous_tools:
             original, worker = result
             require(original["id"] == REPORT and worker == self.pending_report and worker["acked_by"] is None
-                    and worker["generation"] == 3 and worker["body"].splitlines()[-1].strip() == self.worker_answer,
+                    and worker["generation"] == 3 and self.report_matches_answer(worker["body"]),
                     "resumed inbox did not return the exact pending Pi report")
             self.inbox_report_id = worker["id"]
         elif tool == "hos_ack":
@@ -326,7 +337,8 @@ class PiResume(Trial):
         if self.ordinary:
             restart = runpy.run_path(str(RESTART_PATH))
             identity, data, messages = restart["owned_transcript"](transcript, sid)
-            restart["committed_marker"](messages, self.worker_answer, phase="ordinary Codex delegation")
+            require(ordinary_verdict(restart["committed_answer"](messages)) == self.worker_answer,
+                    "ordinary Codex delegation transcript has the wrong assistant verdict")
             inode = identity[1:]
         else:
             data, info = transcript.read_bytes(), transcript.stat()
@@ -335,7 +347,7 @@ class PiResume(Trial):
                 and custody["evidence"] == [len(data), *inode, sha(data)]
                 and custody["report_sha256"] == sha(report["body"].encode()) and custody["report_id"] == report["id"]
                 and custody["reference"] == action["reference"] and report == self.acknowledged_report
-                and report["body"].splitlines()[-1].strip() == self.worker_answer and self.worker_answer.encode() in data
+                and self.report_matches_answer(report["body"]) and self.worker_answer.encode() in data
                 and self.git("-C", self.worker, "rev-parse", "HEAD") == self.head
                 and not self.git("-C", self.worker, "status", "--porcelain"), "Pi custody or exact lease cleanup failed")
         if self.ordinary:

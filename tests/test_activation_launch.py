@@ -1037,6 +1037,8 @@ class NativeActivation(SupBase):
         self.assertFalse(any(row[0] == "terminal.kill" for row in self.cancel_calls))
         created = self.candidate["created_ms"]
         self.finish("holder_lost")
+        self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+        self.candidate["reason"] = "exited"
         self.cancel_row_changes = {"created_ms": created + 1}
         self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
         self.assertEqual(self.call("owner")["state"], "activation_pending")

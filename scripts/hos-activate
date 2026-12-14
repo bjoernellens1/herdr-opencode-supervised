@@ -755,9 +755,6 @@ def observe(hos, attempt, intent):
         # Even a normal terminal exit can leave a scoped descendant active.
         if scope_requested(intent):
             return "unknown", address
-        if row.get("reason") == "holder_lost":
-            # Only a reserved cancellation can settle this exact tombstone.
-            return "holder_lost", address
         if (row.get("reason") in {"exited", "killed", "signaled", "stopped_by_restart"}
                 and (rec is None or not running_pid(hos, rec))
                 and hos.lease_status("agent-" + attempt["backend"]) == "free"
@@ -848,9 +845,11 @@ def cancelled_terminal(hos, attempt, intent, cancellation):
             return None
         address = cancellation["terminal"]
         row = hos.herdr_status_call(connection, "terminal.get", {"terminal": address}, deadline, request_id=2)
-    if (not isinstance(row, dict) or row.get("address") != address or not matching_terminal(attempt, intent, row)
-            or row.get("state") != "finished"
-            or row.get("reason") not in {"holder_lost", "exited", "killed", "signaled", "stopped_by_restart"}):
+    if not isinstance(row, dict) or row.get("address") != address or not matching_terminal(attempt, intent, row):
+        return None
+    reason = row.get("reason")
+    verified_exit = reason in ("exited", "killed", "signaled", "stopped_by_restart")
+    if row.get("state") != "finished" or not (verified_exit or (reason == "holder_lost" and scope_requested(intent))):
         return None
     expected = cancellation_pin(attempt, intent, row, cancellation["pid"])
     return row if all(cancellation[key] == value for key, value in expected.items()) else None
@@ -975,7 +974,7 @@ def reconcile(hos, attempt, intent, wait, *, cancel=False, cancel_scope=False, l
                     force_once = False
                 cancellation = activation_cancellation(attempt, intent) if outcome != "unknown" else None
                 if cancellation is not None:
-                    if outcome in ("absent", "holder_lost") and not scope_requested(intent):
+                    if outcome == "absent" and not scope_requested(intent):
                         try:
                             settled = reconcile_cancelled_terminal(hos, attempt, intent, cancellation)
                         except (hos.Busy, OSError, RuntimeError, ValueError, sp.SubprocessError):
@@ -983,8 +982,6 @@ def reconcile(hos, attempt, intent, wait, *, cancel=False, cancel_scope=False, l
                         if settled is not None:
                             return settled
                     outcome, address = "unknown", cancellation["terminal"]
-                if outcome == "holder_lost":
-                    outcome = "unknown"
                 if (cancel or cancel_scope) and outcome == "ready":
                     outcome = "unknown"
                 if lock and outcome != "absent" and not watch_allowed(controller(attempt["project"], "policy")):

@@ -61,6 +61,27 @@ python3 -B tests/fixtures/private_hc_authenticated_partition.py \
   --ssh-host approved-linux-alias --agenttrail-cli /path/to/agenttrail/bin/agenttrail.mjs
 ```
 
+### Focused native Map across an authenticated partition
+
+A private Herdr App 0.1.21 window used the reviewed installed Agenttrail
+mod and an isolated X11 display. A real OpenSSH route connected two
+Linux hosts. The fixture separately verified the board's task binding,
+worker reference, memory counter and observation time. The native
+screenshots were inspected at each stage. The selected task displayed
+`peer/t2` at 7.3 MiB while connected. The worker row disappeared during
+the cut and returned at 7.2 MiB with a fresh observation for the same
+worker after reconnect. The other task had no worker attribution.
+
+Add the following options to the two-host replay to capture the focused
+native Map and its separate board receipts. The app and display state
+are temporary. Production peer enrollment remains open.
+
+```bash
+  --dispatch-remote-spawn --herdr-app /path/to/herdr-app \
+  --agenttrail-mod /path/to/installed/agenttrail --display-tools /path/to/private/xvfb/usr \
+  --map-output-dir /path/to/new/private-receipt
+```
+
 ## Reproduce in a separate source worktree
 
 Apply the patch from an Agenttrail checkout at `3785d4e`.

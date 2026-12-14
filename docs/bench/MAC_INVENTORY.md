@@ -380,11 +380,22 @@ runtime diagnostics. Cold load took 15.3 seconds and the full process took
 reply. Memory pressure stayed normal, sampled swap use was 2,830.75 MiB
 before and after, and the runner exited and released the lease.
 
-The process sample captured the ANE compiler validating the graph during
-cold load. Prediction dispatch, full context occupancy, paired task
-acceptance, and energy and residency measurements remain open. The
-native runner log has SHA-256
+The first process sample captured the ANE compiler validating the graph
+during cold load. The native runner log has SHA-256
 `2b310ba682c09708e09e391139933dbc0ff2a21db60bcdcb53f744346f0ba5e6`.
+
+A second leased run used the same binary and graph, with one repeated
+marker prompt and a 64-token cap. Sampling began while the fourth
+decode chunk was loading and covered generation. The exact runner's
+stack linked `CoreMLLLM.streamFromPrompt` and `ChunkedEngine.predictStep`
+to `ANE_ProgramSendRequest`, verifying ANE participation during token
+generation. The run completed in 17.540 seconds at a runtime-reported
+35.73 decode tokens/s. Pressure stayed normal, sampled swap use was
+unchanged, and the runner exited and released the lease. The native
+process sample has SHA-256
+`ccaa87b6ad6b6a3257254f2a6193c4b269ecdb645aa329b9d5fa9561486a1253`.
+Full context occupancy, paired task acceptance, energy, residency, and
+the distribution of work between CPU and ANE remain open.
 
 ## Next acceptance gates
 

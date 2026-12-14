@@ -1,5 +1,6 @@
-import json, os, stat, subprocess, sys, tempfile, unittest
+import json, os, runpy, stat, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
@@ -34,6 +35,10 @@ class Mcp(unittest.TestCase):
         self.assertEqual(len(res), 2)  # the notification gets no reply
         return res[1]["result"]
 
+    def listed_tools(self):
+        reply, = self.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        return {tool["name"]: tool for tool in reply["result"]["tools"]}
+
     def test_lists_tools(self):
         res = self.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[0]["result"]["tools"]
         names = {t["name"] for t in res}
@@ -41,6 +46,47 @@ class Mcp(unittest.TestCase):
                                  "hos_result", "hos_inbox", "hos_handover", "hos_ack", "hos_claim"})
         spawn = next(t for t in res if t["name"] == "hos_spawn")
         self.assertEqual(spawn["inputSchema"]["required"], ["role", "name", "task"])
+
+    def test_strict_discovery_omits_default_spawn_and_keeps_other_tools(self):
+        mixed = self.listed_tools()
+        profile = Path(self.tmp.name) / "host.env"
+        profile.write_text("HOS_WORKER_HARNESS_POLICY=pi-only\n")
+        self.env.update(HOS_HOST_ENV=str(profile), HOS_SUPERVISOR_PROJECT="default")
+        self.assertEqual(self.listed_tools(), {name: tool for name, tool in mixed.items() if name != "hos_spawn"})
+        self.assertFalse(self.log.exists())
+
+    def test_strict_named_discovery_matches_scoped_pi_package_and_requires_harness(self):
+        package = Path(self.tmp.name) / "pi"
+        package.mkdir()
+        profile = Path(self.tmp.name) / "host.env"
+        profile.write_text("HOS_WORKER_HARNESS_POLICY=pi-only\n")
+        self.env.update(HOS_HOST_ENV=str(profile), HOS_SUPERVISOR_PROJECT="named", HOS_SUPERVISOR_ID="codex",
+                        HOS_SUPERVISOR_GEN="1", HOS_PI_PACKAGE=str(package), HOS_MCP_PI_PACKAGE="",
+                        HOS_MCP_NATIVE_NPU_OPENCODE="/opt/opencode")
+        self.assertNotIn("hos_spawn", self.listed_tools())
+        self.env["HOS_MCP_PI_PACKAGE"] = str(package / "missing")
+        self.assertNotIn("hos_spawn", self.listed_tools())
+        self.env["HOS_MCP_PI_PACKAGE"] = str(package)
+        tools = self.listed_tools()
+        schema = tools["hos_spawn"]["inputSchema"]
+        self.assertEqual(set(schema["required"]), {"action_id", "role", "name", "task", "expected_head", "harness"})
+        self.assertEqual(schema["properties"]["harness"]["enum"], ["pi"])
+        self.assertIn("resume_action_id", schema["properties"])
+        self.assertNotIn("native_report", schema["properties"])
+        self.assertIn("hos_cancel", tools)
+        self.assertFalse(self.log.exists())
+
+    def test_strict_resume_discovery_uses_existing_approval_mode(self):
+        handle = runpy.run_path(str(SCRIPTS / "hos-mcp"))["handle"]
+        stubs = {"resume_mode": lambda: True, "resume_environment": lambda: (None, {"provider": "codex"}),
+                 "native_herdr_transport": lambda: {"worker_harness_policy": lambda: "pi-only"}}
+        for mode, expected in (("Pi", True), ("NPU", False)):
+            with self.subTest(mode=mode), patch.dict(os.environ, {"HOS_MCP_PI_PACKAGE": "", "HOS_MCP_LOCAL_SUPERVISOR": "0"}), \
+                    patch.dict(handle.__globals__, stubs | {"resume_delegation_mode": lambda: mode}):
+                reply = handle({"id": 1, "method": "tools/list"})
+                tools = {tool["name"] for tool in reply["tools"]}
+                self.assertEqual("hos_spawn" in tools, expected)
+                self.assertIn("hos_handover", tools)
 
     def test_spawn_uses_template_and_reports_to_parent(self):
         r = self.call("hos_spawn", role="implementer", name="impl", task="do it", cwd="/wt")

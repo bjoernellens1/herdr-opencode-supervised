@@ -481,9 +481,7 @@ def scoped_pi_inputs(args, activation, *, package=None):
     if activation and activation.get("backend") != "npu" and (
             activation.get("backend"), activation.get("profile")) != ("gpu", "q8"):
         raise RuntimeError("Scoped Pi requires an independent Q4 lane or an active qualified Q8 supervisor")
-    package = Path(os.environ.get(SCOPED_PI_PACKAGE, "") if package is None else package)
-    if not package.is_absolute() or package != package.resolve(strict=True) or not package.is_dir():
-        raise ValueError(f"Scoped Pi requires an operator-configured absolute {SCOPED_PI_PACKAGE}")
+    package = scoped_pi_package(package)
     files = args.get("writable_files", [])
     if (not isinstance(files, list) or len(files) > 16 or not all(isinstance(file, str)
             and 0 < len(file.encode()) <= 1024 and "\0" not in file for file in files)):
@@ -494,6 +492,13 @@ def scoped_pi_inputs(args, activation, *, package=None):
             or not isinstance(session, str) or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", session)):
         raise ValueError("Scoped Pi continuation requires the distinct source action and exact native session")
     return {"package": str(package), "writable_files": files, "resume_action_id": prior, "session_id": session}
+
+
+def scoped_pi_package(package=None):
+    path = Path(os.environ.get(SCOPED_PI_PACKAGE, "") if package is None else package)
+    if not path.is_absolute() or path != path.resolve(strict=True) or not path.is_dir():
+        raise ValueError(f"Scoped Pi requires an operator-configured absolute {SCOPED_PI_PACKAGE}")
+    return path
 
 
 def verify_spawn_worker(project, spawn_id, address, worktree, terminal):
@@ -1098,6 +1103,28 @@ def scoped_spawn_tools(tools):
     return dict(tools, hos_spawn=(description, properties, required, handler))
 
 
+def advertised_tools(tools, resuming):
+    if "hos_spawn" not in tools or native_herdr_transport()["worker_harness_policy"]() != "pi-only":
+        return tools
+    description, properties, required, handler = tools["hos_spawn"]
+    visible = dict(tools)
+    del visible["hos_spawn"]
+    if handler is t_spawn:
+        return visible
+    if resuming:
+        # A resumed Pi worker uses its approved package from the delegation manifest.
+        return tools if properties.get("harness", {}).get("enum") == ["pi"] else visible
+    try:
+        scoped_pi_package()
+    except (OSError, ValueError):
+        return visible
+    description, properties, required, handler = SCOPED_TOOLS["hos_spawn"]
+    description += " Specify harness=pi. A separately approved spawn can continue an exact prior action and native session."
+    properties = {**properties, **SCOPED_PI_FIELDS, "harness": {"type": "string", "enum": ["pi"]}}
+    visible["hos_spawn"] = (description, properties, [*required, "harness"], handler)
+    return visible
+
+
 def handle(msg):
     method, mid = msg.get("method"), msg.get("id")
     if method == "initialize":
@@ -1109,7 +1136,7 @@ def handle(msg):
     if method == "tools/list":
         listed = []
         resuming = resume_mode()
-        for name, (description, properties, required, _) in tools.items():
+        for name, (description, properties, required, _) in advertised_tools(tools, resuming).items():
             spec = {"name": name, "description": description,
                     "inputSchema": {"type": "object", "properties": properties, "required": required}}
             if resuming and name in RESUME_READS:

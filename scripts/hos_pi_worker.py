@@ -127,7 +127,9 @@ export default function (pi) {
                 content: content.filter(({ type }) => type === "text") } });
         }
     });
-    pi.on("tool_execution_start", ({ toolName }) => emit({ type: "tool_execution_start", toolName }));
+    pi.on("tool_execution_start", ({ toolName, args }) => emit({
+        type: "tool_execution_start", toolName, args: toolName === "read" ? { path: args?.path } : undefined,
+    }));
     pi.on("tool_execution_end", ({ toolName, isError, result }) => {
         if (isError && (toolName === "edit" || toolName === "write")) {
             emit({ type: "tool_execution_end", toolName, isError, result });
@@ -136,6 +138,45 @@ export default function (pi) {
     pi.on("agent_settled", ({ aborted }, ctx) => {
         emit({ type: "agent_settled", aborted });
         ctx.shutdown();
+    });
+}
+'''
+
+DISCOVERY_BUDGET = r'''
+export default function (pi) {
+    const discovery = new Set(["read", "grep", "find", "ls"]);
+    const pageBytes = PAGE_BYTES;
+    const phaseBytes = 8 * pageBytes;
+    const exhausted = "HOS inspection budget reached. Make the next approved edit with the evidence you " +
+        "have, or report BLOCKED with the specific evidence you still need.";
+    let remaining = phaseBytes;
+
+    pi.on("tool_call", ({ toolName }) => {
+        if (remaining === 0 && discovery.has(toolName)) return { block: true, reason: exhausted };
+    });
+
+    pi.on("tool_result", ({ toolName, content, isError }) => {
+        if (!isError && (toolName === "edit" || toolName === "write")) remaining = phaseBytes;
+        if (isError || !discovery.has(toolName) || content.length !== 1 || content[0].type !== "text") return;
+
+        const [block] = content;
+        const bytes = Buffer.from(block.text);
+        const allowance = Math.min(pageBytes, remaining);
+        remaining -= Math.min(bytes.length, allowance);
+        if (bytes.length <= allowance && remaining > 0) return;
+
+        let text = bytes.subarray(0, allowance).toString("utf8");
+        let notice = exhausted;
+        if (remaining > 0) {
+            const lastBreak = text.lastIndexOf("\n");
+            if (lastBreak >= 0) text = text.slice(0, lastBreak);
+            notice = "HOS shortened this result. Request a smaller range if needed.";
+            const lastLine = /(?:^|\n)(\d+): [^\n]*$/.exec(text);
+            if (toolName === "read" && lastBreak >= 0 && lastLine) {
+                notice += " Continue with read offset=" + (Number(lastLine[1]) + 1) + " and a smaller limit.";
+            }
+        }
+        return { content: [{ type: "text", text: text ? text + "\n\n[" + notice + "]" : notice }] };
     });
 }
 '''
@@ -867,6 +908,12 @@ def configure(control, spec):
                         "stop and start your final report with BLOCKED: followed by the file and reason. "
                         "Do not retry the denied edit "
                         "or try to write it through another tool.")
+    if spec.writable_files:
+        page_bytes = 2048 if spec.backend is PiBackend.NPU else 8192
+        (control / "hos-discovery-budget.mjs").write_text(DISCOVERY_BUDGET.replace("PAGE_BYTES", str(page_bytes)))
+        role_prompt += ("\n\nRead only the ranges needed for the next scoped edit. Make one change at a time "
+                        "and run its targeted check. If the inspection budget runs out, make the next approved "
+                        "edit or explain what is missing in a BLOCKED report.")
     (control / "role.txt").write_text(role_prompt)
     (control / "hos-numbered-read.mjs").write_bytes(numbered_read_extension())
     (control / "shell").write_text(SHELL_GUARD)
@@ -1312,6 +1359,8 @@ def pi_request_failure(stop, detail):
                 "Reduce the amount of source read or use a profile with a larger context.")
     if "HOS Pi step limit reached" in detail:
         return "step_limit: The assignment used its available model requests."
+    if stop == "length":
+        return "output_limit: The model used its output token budget before completing the report."
     if stop == "aborted":
         return "aborted: Pi aborted the turn."
     return "model_error: Pi's model request failed. See the native session for the provider detail."
@@ -1339,7 +1388,15 @@ def normalized_output(lines, stream, session_id, *, require_settled=False):
         if kind == "agent_start":
             emit("Pi is running the assignment.", "pi_progress")
         elif kind == "tool_execution_start" and row.get("toolName") in (*BASE_TOOLS, "edit", "write"):
-            emit("Pi is running " + row["toolName"] + ".", "pi_progress")
+            args = row.get("args")
+            path = args.get("path") if row["toolName"] == "read" and isinstance(args, dict) else None
+            if isinstance(path, str):
+                path = path.removeprefix("/work/").removeprefix("./")
+            if (isinstance(path, str) and re.fullmatch(r"[a-zA-Z0-9._/-]{1,180}", path)
+                    and not path.startswith("/") and ".." not in path.split("/")):
+                emit("Pi is reading " + path + ".", "pi_progress")
+            else:
+                emit("Pi is running " + row["toolName"] + ".", "pi_progress")
         elif kind == "tool_execution_end" and denied_write(row):
             emit("BLOCKED: Pi's write or edit tool was denied access. Check the assignment's approved writable files.")
             raise PiWriteBlocked
@@ -1350,7 +1407,7 @@ def normalized_output(lines, stream, session_id, *, require_settled=False):
             continue
         stop = message.get("stopReason")
         detail = message.get("errorMessage")
-        if stop in {"error", "aborted"} or detail:
+        if stop in {"error", "aborted", "length"} or detail:
             error = True
             request_failure = pi_request_failure(stop, detail)
         parts = [part["text"] for part in message.get("content", [])
@@ -1473,6 +1530,8 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
                "--tools", ",".join(tools), "--offline", "--no-approve", "--no-extensions",
                "--extension", "/control/hos-numbered-read.mjs", "--no-skills",
                "--no-mcp", "--no-context-files", "--no-prompt-templates", "--no-themes"]
+        if spec.writable_files:
+            cli.extend(("--extension", "/control/hos-discovery-budget.mjs"))
         if interactive:
             (control / "hos-terminal-events.mjs").write_text(TUI_EVENTS)
             cli.extend(("--extension", "/control/hos-terminal-events.mjs"))

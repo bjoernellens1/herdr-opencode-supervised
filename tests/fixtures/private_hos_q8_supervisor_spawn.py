@@ -2,7 +2,7 @@
 """Use one reserved private Q8 invocation for a native supervisor and shared tester."""
 
 import argparse
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,6 +35,7 @@ SOCKET = Path("/private-shared-q8.sock")
 ACTIVE = Path("/scratch/gpu-active")
 MODEL_REL = f"fixture/{Q8_SHARD}"
 STATUS = {"/ready", "/v1/models", "/props", "/slots"}
+START = "/fixture/start"
 ARGS = {"action_id", "role", "name", "task", "expected_head"}
 
 
@@ -95,14 +96,26 @@ def scripted_reply(stage, request):
 
 
 class SharedModel:
-    def __init__(self, *, host=None, owned=None):
-        self.host, self.owned = host, owned
+    def __init__(self, ownership, *, host=None):
+        self.ownership, self.host = ownership, host
+        self.owned = None
+        self.started = False
         self.serial = threading.Lock()
         self.records, self.errors = [], []
         self.request = None
         self.processing = False
 
+    def start(self):
+        with self.serial:
+            require(not self.started, "private Q8 start was requested more than once")
+            self.started = True
+            if self.host is not None:
+                self.owned = self.ownership.enter_context(self.host.owned("gpu"))
+        return json_bytes({"started": True})
+
     def status(self, route):
+        require(self.started and (self.host is None or self.owned is not None),
+                "private Q8 status was requested before gateway admission")
         if self.host:
             with closing(http.client.HTTPConnection("127.0.0.1", 18080, timeout=5)) as connection:
                 connection.request("GET", route)
@@ -119,6 +132,8 @@ class SharedModel:
 
     def generate(self, raw):
         with self.serial:
+            require(self.started and (self.host is None or self.owned is not None),
+                    "private Q8 generation was requested before gateway admission")
             stage, request = primary(json_object(raw), self.request)
             seen = [record["stage"] for record in self.records]
             require(len(seen) < 6 and (stage == "auxiliary" and seen.count(stage) < 2 or stage not in seen)
@@ -164,11 +179,13 @@ class RelayRequest(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path not in STATUS:
+        if self.path not in STATUS and self.path != START:
             return self.send_error(404)
         try:
-            self.respond(self.server.model.status(self.path), "application/json")
-        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
+            model = self.server.model
+            body = model.start() if self.path == START else model.status(self.path)
+            self.respond(body, "application/json")
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException, subprocess.SubprocessError) as error:
             self.server.model.errors.append(str(error))
             self.send_error(503)
 
@@ -243,6 +260,13 @@ class CapsuleLane:
 
     def start(self, profile):
         require(profile is None and self.starts == 0, "private gateway tried to start a second invocation")
+        # Charge a cold load once, after native activation checks available RAM.
+        with closing(UnixHTTPConnection(SOCKET)) as relay:
+            relay.timeout = 155
+            relay.request("GET", START)
+            with relay.getresponse() as response:
+                require(response.status == 200 and response.read(64) == json_bytes({"started": True}),
+                        "reserved Q8 startup did not complete")
         self.upstream.enter_context(serve(ThreadingHTTPServer(("127.0.0.1", 18080), CapsuleUpstream)))
         ACTIVE.touch(mode=0o600)
         self.starts += 1
@@ -297,7 +321,7 @@ def capsule(outside):
     return {**proof, "private_gateway_invocation": lane.epoch, "private_gpu_and_agent_leases_released": True}
 
 
-def trial(args, scratch, *, host=None, owner=None):
+def trial(args, scratch, *, host=None):
     socket_path = scratch / "serial-q8.sock"
     capsule_root = scratch / "capsule"
     capsule_root.mkdir(mode=0o700)
@@ -307,9 +331,9 @@ def trial(args, scratch, *, host=None, owner=None):
                     '  if [ -f /scratch/gpu-active ]; then echo active; else echo inactive; fi\n'
                     'else exit 1; fi\n')
     shim.chmod(0o700)
-    model = SharedModel(host=host, owned=owner)
-    with socketserver.ThreadingUnixStreamServer(str(socket_path), RelayRequest) as server, serve(server):
+    with ExitStack() as ownership, socketserver.ThreadingUnixStreamServer(str(socket_path), RelayRequest) as server, serve(server):
         socket_path.chmod(0o600)
+        model = SharedModel(ownership, host=host)
         server.model = model
         command = capsule_command(args.hc, args.opencode, str(capsule_root), Path(__file__).name)
         boundary = command.index("--")
@@ -317,7 +341,7 @@ def trial(args, scratch, *, host=None, owner=None):
         if host is not None:
             mounts.extend(("--setenv", "HOS_FIXTURE_Q8_REL", host.gpu["GUFO_MODEL_REL"]))
         result = subprocess.run([*command[:boundary], *mounts, *command[boundary:]], capture_output=True,
-                                text=True, timeout=225)
+                                text=True, timeout=365 if host is not None else 225)
     require(result.returncode == 0 and not model.errors,
             f"private native shared Q8 failed: {model.errors[:1] or result.stderr[-1100:]}")
     proof = json.loads(result.stdout)
@@ -330,7 +354,7 @@ def trial(args, scratch, *, host=None, owner=None):
                     for left, right in zip(model.records, model.records[1:])),
             "native spawn and tester requests were not both completed serially on the shared invocation")
     if host is not None:
-        require(all(row["identity"] == owner[0] for row in model.records)
+        require(model.owned is not None and all(row["identity"] == model.owned[0] for row in model.records)
                 and len({row["request_id"] for row in model.records}) == len(stages),
                 "the physical GPU requests did not share one verified Q8 invocation")
     return {**proof, "serial_single_invocation_verified": True, "scripted_provider": host is None, "requests": model.records}
@@ -365,8 +389,7 @@ def main():
                     and args.output.parent.is_dir() and not args.output.exists(), "supply an approved Q8 profile and fresh receipt")
             pin = file_pin(args.gpu_profile)
             host = Host(scratch, args.gpu_profile, Path.home() / ".local/lib/fastflowlm-1.0.15/flm", stopped)
-        with (host.owned("gpu") if host else nullcontext(None)) as owner:
-            proof = trial(args, scratch, host=host, owner=owner)
+        proof = trial(args, scratch, host=host)
         if host is not None:
             host.check_cold()
             require(file_pin(args.gpu_profile) == pin, "private Q8 profile changed during the reserved trial")

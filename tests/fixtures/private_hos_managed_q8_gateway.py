@@ -308,7 +308,9 @@ def native_trial(args, lane):
                                  "--source", "codex", "--cloud-holder", CLOUD, "--generation", "1",
                                  "--local-holder", LOCAL, "--worktree", str(checkout), "--wait", "20", timeout=60))
         require(attempt.get("state") == "active" and attempt["generation"] == 2 and attempt["profile"] == "q8"
-                and attempt["backend"] == "gpu", "native launcher did not activate a GPU generation-2 local holder")
+                and attempt["backend"] == "gpu",
+                "native launcher did not activate a GPU generation-2 local holder "
+                f"(status={attempt.get('status')}, state={attempt.get('state')})")
         terminal = attempt["terminal"]
         row = native("get", terminal)
         require(native("server", "status")["core"]["id"] == core and row["labels"]["hos-activation"] == attempt["id"]

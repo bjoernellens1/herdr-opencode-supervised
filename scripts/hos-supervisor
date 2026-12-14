@@ -161,6 +161,7 @@ HANDOVER_CHECKPOINT_BYTES = 32 * 1024
 HANDOVER_ARTIFACT_BYTES = 128 * 1024
 HANDOVER_REPORTS = 50
 CLOUD_HOOK_BYTES = 16 * 1024
+NATIVE_TRANSCRIPT_CAPTURE_BYTES = 2 * 1024 * 1024
 CLOUD_ENROLLMENT_ID = re.compile(r"[a-f0-9]{32}")
 CLOUD_SESSION = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 PI_SESSION = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
@@ -2221,10 +2222,27 @@ def cmd_cloud_bind(args):
     return EXIT_OK
 
 
-def cloud_capture_publication(db, args):
+def cloud_capture_publication(db, args, *, generation=None):
     row = db.execute("SELECT enrollment, publication FROM cloud_capture_publications "
-                     "WHERE project=? AND generation=?", (args.project, args.generation)).fetchone()
+                     "WHERE project=? AND generation=?",
+                     (args.project, args.generation if generation is None else generation)).fetchone()
     return (row["enrollment"], json.loads(row["publication"])) if row is not None else None
+
+
+def captured_prefix(raw, expected_digest):
+    """Recover the approved complete JSONL prefix from an already bounded native read."""
+    digest = bytes.fromhex(expected_digest)
+    if raw.endswith(b"\n") and hashlib.sha256(raw).digest() == digest:
+        return raw
+    observed = hashlib.sha256()
+    start = 0
+    while (newline := raw.find(b"\n", start)) != -1:
+        end = newline + 1
+        observed.update(raw[start:end])
+        if observed.digest() == digest:
+            return raw[:end]
+        start = end
+    raise ValueError("native transcript no longer contains the exact approved capture")
 
 
 def prepare_cloud_capture(args, *, readonly=False):
@@ -2572,22 +2590,53 @@ def cloud_resume_snapshot(args):
                 or not handover_match(original["session"], CLOUD_SESSION)
                 or not handover_path(original["transcript"])):
             raise Conflict("original cloud generation has no bound native session and transcript")
-        return claimed, activation, checkpoint, original
+        try:
+            published = cloud_capture_publication(db, args, generation=original["generation"])
+        except (ValueError, RecursionError):
+            raise Conflict("published capture does not match the enrolled native session") from None
+        return claimed, activation, checkpoint, original, published
 
 
-def resume_transcript_identity(path):
-    directory = open_bound_directory(path.parent)
+def resume_capture_digest(original, expected_assignment, published):
+    if published is None:
+        return None
+    enrollment, publication = published
+    receipt = publication.get("receipt") if isinstance(publication, dict) else None
+    if (enrollment != original["id"] or not isinstance(receipt, dict)
+            or receipt.get("enrollment") != original["id"]
+            or receipt.get("generation") != original["generation"]
+            or receipt.get("checkpoint_sequence") != original["sequence"]
+            or receipt.get("assignment") != expected_assignment
+            or not handover_match(receipt.get("source_sha256"), HANDOVER_DIGEST)):
+        raise Conflict("published capture does not match the enrolled native session")
+    return receipt["source_sha256"]
+
+
+def resume_transcript_identity(path, digest=None):
+    directory = open_bound_directory(path.parent, cloud_directory(path.parent))
     try:
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise Conflict("resume requires the original regular native transcript")
+            if digest is None:
+                return before.st_dev, before.st_ino
+            try:
+                captured_prefix(stream.read(NATIVE_TRANSCRIPT_CAPTURE_BYTES), digest)
+            except ValueError:
+                raise Conflict("native transcript no longer contains the published capture prefix") from None
+
+            def version(info):
+                return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+            after = os.fstat(stream.fileno())
+            named = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            if version(before) != version(after) or version(after) != version(named):
+                raise Conflict("native transcript changed during resume verification")
+            return version(before)
     finally:
         os.close(directory)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise Conflict("resume requires the original regular native transcript")
-        return info.st_dev, info.st_ino
-    finally:
-        os.close(fd)
 
 
 def verified_cloud_resume(args, event=None):
@@ -2597,7 +2646,7 @@ def verified_cloud_resume(args, event=None):
             or not 1 <= args.expect_sequence <= 2**63 - 1):
         raise Usage("cloud resume requires the exact claimed generation, handback attempt and checkpoint sequence")
     snapshot = cloud_resume_snapshot(args)
-    _, activation, row, original = snapshot
+    _, activation, row, original, published = snapshot
     checkpoint, pins = json.loads(row["checkpoint"]), json.loads(original["pins"])
     expected = {"name": pins["assignment"], "task": pins["task"], "source": args.source, "session": original["session"]}
     matching = [assignment for assignment in checkpoint["assignments"]
@@ -2612,14 +2661,15 @@ def verified_cloud_resume(args, event=None):
     if event is not None and (event["session_id"], event["cwd"], event["transcript_path"]) != (
             original["session"], pins["worktree"], str(transcript)):
         raise Conflict("native resume event does not match the enrolled session, checkout and transcript")
+    capture_digest = resume_capture_digest(original, expected, published)
     try:
-        before = resume_transcript_identity(transcript)
+        before = resume_transcript_identity(transcript, capture_digest)
         filesystem, relative = cloud_files(dict(pins, plan_sha256=checkpoint["plan"]["sha256"]),
                                            {"transcript_path": str(transcript), "session_id": original["session"]})
         if (relative != original["transcript"] or any(pins[key] != value for key, value in filesystem.items())
-                or resume_transcript_identity(transcript) != before):
+                or resume_transcript_identity(transcript, capture_digest) != before):
             raise Conflict("original enrollment checkout or transcript identity changed")
-    except OSError:
+    except (OSError, RuntimeError):
         raise Conflict("original native transcript is unavailable") from None
     if cloud_resume_snapshot(args) != snapshot:
         raise Conflict("claimed handback or enrollment changed during resume verification")

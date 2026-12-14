@@ -2,8 +2,14 @@
 
 import hashlib
 import json
+import os
+import runpy
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from test_supervisor import SUP, SupBase
 
@@ -57,10 +63,13 @@ class CloudResumeCheck(SupBase):
         return self.call("handover-save", "--holder", holder, "--generation", str(generation),
                          "--expect-sequence", str(previous), *checkout, data=self.checkpoint)["sequence"]
 
-    def activate(self, provider="claude", *, enroll=True):
+    def activate(self, provider="claude", *, enroll=True, publish=False):
         self.provider, self.cloud = provider, f"{provider}:review"
         assignment = self.checkpoint["assignments"][0]
         assignment["source"] = provider
+        if publish:
+            self.plan.write_text("# Fixture\n\n- [~] Review the pending report {#proof}\n  by: reviewer\n")
+            self.checkpoint["plan"]["sha256"] = hashlib.sha256(self.plan.read_bytes()).hexdigest()
         self.call("init", "--holder", self.cloud)
         self.save(self.cloud, 1, 0)
         if enroll:
@@ -74,11 +83,21 @@ class CloudResumeCheck(SupBase):
             else:
                 self.transcript = self.provider_root / "2026/12/11" / f"rollout-2026-12-11T12-30-13-{self.session}.jsonl"
                 self.transcript.parent.mkdir(parents=True)
-            self.transcript.write_text("Private transcript body")
+            if publish:
+                self.transcript.write_bytes(self.native_transcript("Private original assistant evidence"))
+            else:
+                self.transcript.write_text("Private transcript body")
             self.call("cloud-session-bind", "--holder", self.cloud, "--source", provider, "--generation", "1",
                       "--enrollment", self.enrollment, data={"session_id": self.session, "hook_event_name": "SessionStart",
                                                              "source": "startup", "cwd": str(self.worktree),
                                                              "transcript_path": str(self.transcript)})
+            if publish:
+                self.publication = json.loads(subprocess.check_output(
+                    [sys.executable, "-B", str(SUP.with_name("hos-handover-capture")), "--project", self.project,
+                     "--artifact-root", str(self.repo), "--holder", self.cloud, "--source", provider,
+                     "--generation", "1", "--enrollment", self.enrollment],
+                    env=self.env, text=True, timeout=10,
+                ))
         assignment["session"] = self.session
         signal = ("signal", "--source", provider)
         exhausted = self.call(*signal, "--kind", "quota_exhausted", "--dedupe", "fixture-exhaustion")
@@ -91,6 +110,18 @@ class CloudResumeCheck(SupBase):
                   json.dumps(dict(receipt, outcome="ready", terminal="fixture-local-terminal")))
         self.recovery = self.call(*signal, "--kind", "quota_recovered", "--dedupe", "fixture-recovery",
                                   "--expect-exhausted", str(exhausted["id"]))["id"]
+
+    def native_transcript(self, answer):
+        if self.provider == "codex":
+            header = {"type": "session_meta", "payload": {"id": self.session, "cwd": str(self.worktree),
+                                                         "git": {"commit_hash": self.checkpoint["revision"]}}}
+            response = {"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                                                           "content": [{"type": "output_text", "text": answer}]}}
+        else:
+            identity = {"sessionId": self.session, "cwd": str(self.worktree)}
+            header = {"type": "system", **identity}
+            response = {"type": "assistant", **identity, "message": {"role": "assistant", "content": answer}}
+        return "".join(json.dumps(row) + "\n" for row in (header, response)).encode()
 
     def handback(self, command, generation=2, sequence=2):
         holder = self.cloud if command == "handback-claim" else self.local
@@ -175,6 +206,74 @@ class CloudResumeCheck(SupBase):
         body = self.check(generation=4, sequence=3)
         self.assertEqual((body["original_generation"], body["enrollment"], body["session"]),
                          (1, self.enrollment, self.session))
+
+    def verify_published_capture_resume(self, provider):
+        self.activate(provider, publish=True)
+        original = self.transcript.read_bytes()
+        inode = self.transcript.stat().st_ino
+        self.stage()
+        self.handback("handback-claim")
+        self.assertEqual(self.publication["source_sha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(self.attest()["session"], self.session)
+        altered = self.native_transcript("Private different assistant evidence")
+        self.assertEqual(altered.splitlines()[0], original.splitlines()[0])
+        for invalid in (altered, original[:-1]):
+            with self.subTest(provider=provider, changed_record=invalid is altered):
+                self.transcript.write_bytes(invalid)
+                self.assertEqual(self.transcript.stat().st_ino, inode)
+                for error in (self.check(expect=4), self.attest(expect=4)):
+                    self.assertIn("published capture prefix", error)
+                    self.assertNotIn("Private ", error)
+        appended = self.native_transcript("Private assistant continuation").split(b"\n", 1)[1]
+        self.transcript.write_bytes(original + appended)
+        self.assertEqual(self.attest(), dict(self.check(), nonce=self.nonce))
+
+    def test_published_codex_resume_rejects_rewritten_prefix_and_allows_append(self):
+        self.verify_published_capture_resume("codex")
+
+    def test_published_claude_resume_rejects_rewritten_prefix_and_allows_append(self):
+        self.verify_published_capture_resume("claude")
+
+    def test_published_resume_rejects_capture_for_another_enrollment(self):
+        self.activate("codex", publish=True)
+        self.stage()
+        self.handback("handback-claim")
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE cloud_capture_publications SET enrollment=? WHERE project=? AND generation=1",
+                       ("0" * 32, self.project))
+        self.assertIn("does not match the enrolled native session", self.check(expect=4))
+        self.assertIn("does not match the enrolled native session", self.attest(expect=4))
+
+    def test_legacy_unpublished_resume_does_not_bind_another_generation_capture(self):
+        self.activate()
+        self.stage()
+        self.handback("handback-claim")
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("INSERT INTO cloud_capture_publications(project,generation,enrollment,publication) VALUES (?,?,?,?)",
+                       (self.project, 2, "0" * 32, "{}"))
+        self.assertEqual(self.attest(), dict(self.check(), nonce=self.nonce))
+
+    def test_published_resume_refuses_identical_replacement_during_verification(self):
+        self.activate("codex", publish=True)
+        self.stage()
+        self.handback("handback-claim")
+        verify = runpy.run_path(str(SUP))["verified_cloud_resume"]
+        namespace = verify.__globals__
+        originals = namespace["cloud_files"]
+
+        def verify_then_replace(*args):
+            output = originals(*args)
+            replacement = self.transcript.with_suffix(".replacement")
+            replacement.write_bytes(self.transcript.read_bytes())
+            replacement.replace(self.transcript)
+            return output
+
+        args = SimpleNamespace(project=self.project, holder=self.cloud, source=self.provider, generation=3,
+                               attempt=self.attempt, expect_sequence=2)
+        with patch.dict(os.environ, self.env, clear=True), patch.dict(namespace, {"cloud_files": verify_then_replace}):
+            with self.assertRaisesRegex(namespace["Conflict"], "transcript identity changed"):
+                verify(args)
+        self.assertEqual(self.check()["session"], self.session)
 
     def test_unenrolled_historical_session_is_refused(self):
         self.activate(enroll=False)

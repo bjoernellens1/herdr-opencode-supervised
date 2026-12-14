@@ -161,9 +161,10 @@ class ResumeResponses(FixtureResponses):
 
 
 class Trial:
-    def __init__(self, *, operator=False, interactive=False):
+    def __init__(self, *, operator=False, interactive=False, published_prefix=False):
         self.operator = operator or interactive
         self.interactive = interactive
+        self.published_prefix = published_prefix
         self.repo = ROOT / "checkout"
         self.repo.mkdir()
         self.home = Path.home() / ".codex"
@@ -178,6 +179,8 @@ class Trial:
         require(self.version in ("codex-cli 0.177.1", "codex-cli 0.177.3"),
                 "fixture requires installed Codex 0.177.1 or 0.177.3")
         plan = b"# Fixture\n\n- [~] Review the pending report {#review}\n"
+        if self.published_prefix:
+            plan += f"  by: {OWNER}\n".encode()
         (self.repo / "PLAN.md").write_bytes(plan)
         self.git("init", "-q")
         self.git("add", "PLAN.md")
@@ -269,13 +272,17 @@ class Trial:
 
     def handback(self, session, server, *, quota=None, worker=None):
         _, activation, sequence = self.claim_handback(session, server, quota=quota, worker=worker)
-        return self.controller("cloud-session-resume-check", "--holder", CLOUD, "--source", "codex", "--generation", "3",
-                               "--expect-sequence", str(sequence), "--attempt", activation, "--approve")
+        return self.resume_check(activation, sequence)
 
-    def resume(self, server, selected, approved, *, fenced=False):
+    def resume_check(self, activation, sequence, *, expected=0):
+        return self.controller("cloud-session-resume-check", "--holder", CLOUD, "--source", "codex", "--generation", "3",
+                               "--expect-sequence", str(sequence), "--attempt", activation, "--approve",
+                               expected=expected)
+
+    def resume(self, server, selected, approved, *, fenced=False, label=None):
         session, rollout, inode = selected
         nonce = uuid.uuid4().hex
-        manifest = self.manifest("wrong-launch" if fenced else "approved-launch",
+        manifest = self.manifest(label or ("wrong-launch" if fenced else "approved-launch"),
                                  {**{key: value for key, value in approved.items() if key != "original_generation"}, "nonce": nonce})
         flags = self.command(sys.executable, "-I", "-B", str(SCRIPTS / "hos-cloud-session-hook"),
                              "--resume-manifest", str(manifest), "--codex-resume-settings")
@@ -460,6 +467,14 @@ stream_max_retries = 0
                                                     "worktree": str(self.repo), "evidence_root": str(evidence),
                                                     "enrollment": enrolled["id"]})
         original = self.seed(manifest)
+        if self.published_prefix:
+            publication = json.loads(self.command(
+                sys.executable, "-B", str(SCRIPTS / "hos-handover-capture"), "--project", PROJECT,
+                "--artifact-root", str(evidence), "--holder", CLOUD, "--generation", "1",
+                "--source", "codex", "--enrollment", enrolled["id"],
+            ))
+            require(publication["source_sha256"] == hashlib.sha256(original[1].read_bytes()).hexdigest(),
+                    "the native source capture did not publish the exact rollout")
         other = self.seed()
         require(original[0] != other[0] and server.requests == 2 and self.enroll() == dict(enrolled, session=original[0], path_bound=True),
                 "the startup hook did not durably bind exactly one original native thread")
@@ -467,13 +482,45 @@ stream_max_retries = 0
         require(approved["enrollment"] == enrolled["id"] and approved["session"] == original[0], "incorrect original enrollment selected")
         return original, other, approved
 
+    def verify_published_prefix(self, server, original, approved):
+        _, rollout, inode = original
+        saved = rollout.read_bytes()
+        lines = saved.splitlines(keepends=True)
+        for line_number, raw in enumerate(lines[1:], 1):
+            row = json.loads(raw)
+            payload = row.get("payload", {})
+            if row["type"] == "response_item" and payload.get("role") == "assistant":
+                for block in payload.get("content", []):
+                    if block.get("text") == CODEX_ANSWER:
+                        block["text"] += " Altered private fixture history."
+                        lines[line_number] = (json.dumps(row) + "\n").encode()
+                        break
+                else:
+                    continue
+                break
+        altered = b"".join(lines)
+        require(altered != saved and lines[0] == saved.splitlines(keepends=True)[0],
+                "fixture could not change one assistant record under the original header")
+        try:
+            rollout.write_bytes(altered)
+            require(rollout.stat().st_ino == inode, "fixture did not preserve the original rollout inode")
+            self.resume_check(approved["attempt"], approved["checkpoint_sequence"], expected=4)
+            self.refuse_operator(server, approved, error="hos-supervisor refused")
+            self.resume(server, original, approved, fenced=True, label="altered-prefix-launch")
+        finally:
+            rollout.write_bytes(saved)
+        return saved
+
     def probe(self, server):
         original, other, approved = self.prepare_handback(server)
+        previous = self.verify_published_prefix(server, original, approved) if self.published_prefix else None
         wrong_nonce = self.resume(server, other, approved, fenced=True)
         right_nonce = self.run_operator(server, original, approved) if self.operator else self.resume(server, original, approved)
         report, = self.controller("inbox")
+        expected_requests = 14 if self.published_prefix else 10
         require((report["id"], report["acked_by"], report["acked_generation"]) == (REPORT, CLOUD, 3)
-                and self.controller("inbox", "--unacked") == [] and right_nonce != wrong_nonce and server.requests == 10
+                and self.controller("inbox", "--unacked") == [] and right_nonce != wrong_nonce
+                and server.requests == expected_requests
                 and server.title_requests == int(self.interactive) and server.posts == server.requests + server.title_requests
                 and self.controller("handover-read")["handover"]["checkpoint"] == self.checkpoint,
                 "Codex protected handback did not preserve the exact checkpoint and report acknowledgment")
@@ -483,6 +530,13 @@ stream_max_retries = 0
                            "unrelated_server_and_duplicate_hook_refused": True, "approval_and_hook_configuration_unchanged": True,
                            "private_launch_directory_cleaned": True, "operator_post_exit": server.operator_exit}
                           if self.operator else {})
+        if self.published_prefix:
+            appended = original[1].read_bytes()
+            check = self.resume_check(approved["attempt"], approved["checkpoint_sequence"])
+            require(appended.startswith(previous) and len(appended) > len(previous) and check == approved,
+                    "the actual native append did not preserve the published prefix and approved scope")
+            operator_proof.update(altered_prefix_preflight_refused=True, altered_native_resume_hook_refused=True,
+                                  exact_restored_prefix_and_native_append_verified=True)
         return {"codex": self.version, "original_native_startup_enrolled": True, "same_thread_and_rollout_resumed": True,
                 "existing_wrong_thread_fenced_from_all_three_tools": True, "independent_launch_nonces": True,
                 "resume_hook_wrote_private_receipt": True, "read_only_tools_and_explicit_ack_completed": True,
@@ -498,11 +552,14 @@ def main():
     modes.add_argument("--operator-pi", action="store_true", help="verify one approved Pi dispatch through native Codex")
     modes.add_argument("--operator-npu", action="store_true", help="verify one approved native NPU dispatch through Codex")
     modes.add_argument("--operator-npu-restart", action="store_true", help="verify native NPU report recovery across two Codex launches")
+    parser.add_argument("--published-prefix", action="store_true", help="exercise the published transcript guard with --operator")
     parser.add_argument("--hc", type=Path, help="absolute native Herdr CLI path for a worker dispatch")
     parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi package prefix for --operator-pi")
     parser.add_argument("--opencode", type=Path, help="absolute OpenCode 2.5.1 binary for --operator-npu")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.published_prefix and not args.operator:
+        parser.error("--published-prefix requires --operator")
     if args.outside_netns:
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and Path.home() == ROOT / "fixture-home" and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
@@ -518,7 +575,8 @@ def main():
             print(json.dumps(run(restart_supervisor=args.operator_npu_restart), indent=2))
             return 0
         with provider(ResumeResponses) as server:
-            print(json.dumps(Trial(operator=args.operator, interactive=args.operator_interactive).probe(server), indent=2))
+            print(json.dumps(Trial(operator=args.operator, interactive=args.operator_interactive,
+                                   published_prefix=args.published_prefix).probe(server), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap or not args.codex.is_absolute():
@@ -537,6 +595,8 @@ def main():
                 f"/hos/tests/fixtures/{Path(__file__).name}", "--codex", "/codex", "--outside-netns", os.readlink("/proc/self/ns/net")]
         if args.operator:
             argv.append("--operator")
+        if args.published_prefix:
+            argv.append("--published-prefix")
         if args.operator_interactive:
             argv.append("--operator-interactive")
         if args.operator_pi:

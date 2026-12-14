@@ -12,6 +12,7 @@ from socketserver import ThreadingUnixStreamServer
 import stat
 import subprocess
 import tempfile
+import termios
 import threading
 import time
 import unittest
@@ -29,6 +30,7 @@ SCOPE = {
 IDLE = b"\x1b]7501;state=idle:app=pi\x1b\\"
 FAKE = "\x1b]7501;state=done:app=fixture-model\x1b\\"
 SESSION = "019b0000-0000-7000-8000-000000000001"
+MULTILINE = "first line\n" + "é" * 3250 + "\nlast line\n"
 
 
 def wait_for(predicate, seconds=10):
@@ -62,12 +64,12 @@ class FixtureModel(BaseHTTPRequestHandler):
             users = [message["content"] for message in row["messages"] if message["role"] == "user"]
             users = ["".join(block["text"] for block in value) if isinstance(value, list) else value for value in users]
             prompt = users[-1]
-            assert prompt in ("first prompt", "hold prompt", "second prompt")
+            assert prompt in ("first prompt", "hold prompt", "second prompt", MULTILINE)
             self.server.prompts.append(tuple(users))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            delta = {"content": {"first prompt": "first answer " + FAKE,
+            delta = {"content": {"first prompt": "first answer " + FAKE, MULTILINE: "first answer " + FAKE,
                                  "hold prompt": "hold answer", "second prompt": "second answer"}[prompt]}
             event = {"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 1,
                      "model": "hos-qwen4", "choices": [{"index": 0, "delta": delta,
@@ -126,6 +128,37 @@ class PiSupervisor(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertNotIn(IDLE, result.stdout)
 
+    def test_fragmented_paste_waits_for_enter_and_bounds_the_entire_prompt(self):
+        terminal_input = runpy.run_path(str(LAUNCHER))["TerminalInput"]
+        source = terminal_input(-1, 24, 127, 21, 4)
+        begin, end = source.BEGIN, source.END
+        self.assertEqual(source.feed(begin[:1]), [])
+        self.assertEqual(source.feed(begin[1:] + b"one\ntwo\n" + end[:3]), [])
+        self.assertEqual(source.feed(end[3:]), [])
+        self.assertEqual(source.feed(b"\r"), [b"one\ntwo\n"])
+        with patch("builtins.print") as diagnostic:
+            self.assertEqual(source.feed(begin + b"A" * 15 + b"\n" + b"B" * 15 + end + b"\r"), [])
+        diagnostic.assert_called_once()
+        self.assertEqual(source.feed(b"valid\r"), [b"valid"])
+        self.assertEqual(source.feed(begin + b"interrupted\n"), [])
+        source.discard()
+        with patch("builtins.print"):
+            self.assertEqual(source.feed(b"private tail\n" + end + b"\r"), [])
+        self.assertEqual(source.feed(b"after interrupt\r"), [b"after interrupt"])
+
+    def test_ctrl_c_discards_a_paste_whose_opening_bracket_is_still_queued(self):
+        terminal_input = runpy.run_path(str(LAUNCHER))["TerminalInput"]
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        source = terminal_input(reader, 24, 127, 21, 4)
+        os.write(writer, source.BEGIN[:3])
+        source.interrupt()
+        with patch("builtins.print") as diagnostic:
+            self.assertEqual(source.feed(source.BEGIN[3:] + b"abandoned\ntext" + source.END + b"\r"), [])
+        diagnostic.assert_called_once()
+        self.assertEqual(source.feed(b"fresh input\r"), [b"fresh input"])
+
     def test_stock_pi_private_session_and_interrupt(self):
         prefix = os.environ.get("HOS_TEST_PI_PREFIX")
         if not prefix:
@@ -147,7 +180,7 @@ class PiSupervisor(unittest.TestCase):
                     bridge_process.terminate()
                     bridge_process.wait(timeout=5)
 
-    def test_stock_pi_text_only_on_canonical_pty(self):
+    def test_stock_pi_text_only_on_pty_preserves_a_multiline_paste(self):
         prefix = os.environ.get("HOS_TEST_PI_PREFIX")
         if not prefix:
             self.skipTest("set HOS_TEST_PI_PREFIX to the pinned Pi 1.10.0 npm directory")
@@ -174,19 +207,24 @@ class PiSupervisor(unittest.TestCase):
                     self.assertIsNone(process.poll(), stderr.read_text())
                     self.assertEqual(provider.prompts, [])
                     self.assertFalse((state / "ready.json").exists())
-                    os.write(master, b"first prompt\r")
+                    self.assertIn(b"\x1b[?2004h", stdout.read_bytes())
+                    self.assertTrue(termios.tcgetattr(slave)[3] & termios.NOFLSH)
+                    os.write(master, b"\x1b[200~" + MULTILINE.encode() + b"\x1b[201~")
+                    self.assertEqual(provider.prompts, [])
+                    os.write(master, b"\r")
                     wait_for(lambda: stdout.read_bytes().count(IDLE) >= 2)
                     transcript, = list((state / "sessions").iterdir())
                     prefix = transcript.read_bytes()
                     self.assertEqual(json.loads(prefix.splitlines()[0])["id"], SESSION)
                     os.write(master, b"second prompt\r")
                     wait_for(lambda: stdout.read_bytes().count(IDLE) >= 3)
-                    self.assertEqual(provider.prompts, [("first prompt",), ("first prompt", "second prompt")])
+                    self.assertEqual(provider.prompts, [(MULTILINE,), (MULTILINE, "second prompt")])
                     self.assertEqual(provider.errors, [])
                     self.assertTrue(transcript.read_bytes().startswith(prefix))
                     self.assertIn(b"second answer", stdout.read_bytes())
                     os.write(master, b"\x04")
                     self.assertEqual(process.wait(timeout=10), 0, stderr.read_text())
+                    self.assertIn(b"\x1b[?2004l", stdout.read_bytes())
                 finally:
                     if process.poll() is None:
                         process.terminate()

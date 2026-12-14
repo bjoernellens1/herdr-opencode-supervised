@@ -174,11 +174,13 @@ for line in commands:
     receipt = {'project': spec['project'], 'action': spec['action'], 'head': spec['revision'], 'sha256': sha(result),
                'core': spec['destination_core'], 'terminal': terminal['address']}
     if model_pin := spec.get('mac_omlx'):
-        probe_source = Path(__file__).with_name('private_hc_mac_model_probe.py').read_bytes()
+        probe_path = Path(__file__).with_name('private_hc_mac_model_probe.py')
+        probe_source = probe_path.read_bytes()
         if sha(probe_source) != spec['mac_omlx_probe_sha256']:
             raise RuntimeError('the private Mac oMLX probe changed after approval')
+        pi_args = [str(probe_path.parent), json.dumps(spec['mac_pi'])] if 'mac_pi' in spec else []
         receipt['mac_omlx'] = json.loads(sp.check_output(
-            [sys.executable, '-I', '-B', '-', str(model_pin['listener_pid']), str(model_pin['listener_port'])],
+            [sys.executable, '-I', '-B', '-', str(model_pin['listener_pid']), str(model_pin['listener_port']), *pi_args],
             input=probe_source, timeout=spec['mac_omlx_timeout'],
         ))
         verify_checkout()

@@ -67,6 +67,21 @@ class MacRemoteModelProbe(unittest.TestCase):
             with self.subTest(drift=drift), self.assertRaises(ValueError):
                 PROBE.verify_witness(pin, {**witness, **drift})
 
+    def test_pi_report_binds_source_session_and_accounting(self):
+        pin = PROBE.listener_pin(self.pid, self.port)
+        source, edited = "a" * 64, "b" * 64
+        row = {"input": 10, "output": 5, "cacheRead": 7, "cacheWrite": 0, "totalTokens": 22}
+        witness = {**pin, "model": PROBE.MODEL, "context_tokens": 8192, "pi_version": "1.10.0",
+                   "source_sha256": source, "edited_sha256": edited, "checks": list(PROBE.PI_CHECKS),
+                   "session_id": "019f5418-dda2-7cc1-bb2a-3f6051591b8d", "session_sha256": "1" * 64,
+                   "native_sha256": "2" * 64, "usage": [row, row]}
+        self.assertEqual(PROBE.verify_pi_witness(pin, witness, source, edited), witness)
+        for drift in ({"edited_sha256": source}, {"checks": []}, {"session_id": "not-native"},
+                      {"native_sha256": "m" * 64}, {"usage": [row, {**row, "totalTokens": 23}]},
+                      {"usage": [row, {**row, "cacheRead": 8192, "totalTokens": 8207}]}):
+            with self.subTest(drift=drift), self.assertRaises(ValueError):
+                PROBE.verify_pi_witness(pin, {**witness, **drift}, source, edited)
+
     def test_cli_rejects_provider_probe_outside_explicit_darwin_arm(self):
         base = [sys.executable, "-B", str(FIXTURES / "private_hc_authenticated_partition.py"), "--hc", "/no-hc"]
         for flags, error in ((["--local", "--ssh-timeout", "30"], "only supported on the Darwin SSH arm"),
@@ -75,7 +90,8 @@ class MacRemoteModelProbe(unittest.TestCase):
                              (["--linux-ssh", "--dispatch-remote-spawn", "--mac-omlx-listener", "19101", "19102"],
                               "requires the Darwin SSH arm"),
                              (["--dispatch-remote-spawn", "--mac-omlx-listener", "19101", "65536"],
-                              "requires a positive listener PID and a numeric TCP port")):
+                              "requires a positive listener PID and a numeric TCP port"),
+                             (["--mac-pi-runtime", "/private/runtime"], "requires an absolute Mac path and --mac-omlx-listener")):
             with self.subTest(flags=flags):
                 rejected = subprocess.run([*base, *flags], capture_output=True, text=True, timeout=4)
                 self.assertEqual(rejected.returncode, 2, rejected.stderr)

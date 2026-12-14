@@ -349,8 +349,8 @@ for diagnostics. The strict acceptance rubric still requires a bare response.
 | JSON wrapped in a code fence | 2/12 | 7/12 |
 
 Both models recommended continuing when the newest guard reported warning.
-Observer promotion remains open. The campaign has one result per case per
-model. Energy per accepted case and incremental whole-system residency
+The campaign has one result per case per model. Energy per accepted case and
+incremental whole-system residency
 remain unmeasured. Use batch-aligned samples and an idle baseline during a
 repeat that also measures timing variability. The pinned Gemma 4 E2B main
 graph passed its native marker smoke. Full 2K occupancy and the paired
@@ -362,6 +362,13 @@ qualification gates. [LFM load check](#lfm-core-ml-load-check)
 
 The scored native `campaign.json` has SHA-256
 `785fac4d7a9ac13ddbfe803358c9efceadeb1066f74db8f50118248c2c8dad3b`.
+
+Keep the pinned 0.8B model for supervised, on-demand Core ML diagnostics.
+It led the 2B model on this matched suite, but both would have continued
+under a warning guard. The Gemma marker established native prediction and
+the first scored observer case failed. LFM failed before prediction.
+Autonomous observer delivery stays disabled. Use the existing native guard
+for admission and run the diagnostic lane sequentially with oMLX.
 
 ### Gemma 4 E2B native Core ML smoke
 
@@ -1207,3 +1214,38 @@ configured peer for managed dispatch and report acknowledgment. The
 collector repair recovers the saved Gemma reply without changing its
 score. The reply failed the bare-JSON rubric, leaving one scored case
 and eleven unrun.
+
+### Managed Mac Pi edit and durable report, 2026-12-14
+
+The physical Strix source and M5 Pro destination used disposable Herdr
+0.1.23 cores over the pinned SSH identity. HOS approved and dispatched one
+worker to an exact disposable revision carrying the frozen attribution
+source. Stock Pi 1.10.0 completed the existing bounded parser edit against
+the owned one-slot 8K Qwen4 GGUF/DFlash2 oMLX listener. The read and edit
+tools and all five independent parser assertions passed. Three native
+model calls were recorded, with 1,694 tokens in the largest call.
+
+The original worker completed while the native route was disconnected,
+and replayed its callback once after reconnecting. The source verifier
+bound the Pi session and transcript digests to one durable report and
+acknowledged it under the original generation. The checkout stayed clean.
+Both private cores exited. The Mac adapter stopped the listener, detached
+the image, removed the private job, released both accelerator leases,
+and left macOS at normal pressure. No persistent Herdr machine profile was
+needed. Use this 8K profile for bounded native Mac coding. Production peer
+enrollment and automated observation remain separately scoped.
+
+To reproduce the explicitly scoped proof, start the private Mac service
+with `hos-mac-gpu` and use the exact PID and port from its ready receipt.
+Run the existing destination approval fixture from the Strix host.
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --hc "$source_hc" --ssh-host "$mac_host" --ssh-host-key-alias "$mac_host_key_alias" \
+  --remote-hc "$mac_hc" --ssh-timeout 30 --dispatch-remote-spawn \
+  --mac-omlx-listener "$listener_pid" "$listener_port" --mac-pi-runtime "$mac_pi_runtime"
+```
+
+Stop and roll back the private service after the replay. The physical
+verification receipt SHA-256 is
+`08f8e1f08e444a4be29621d08ef3617236a9f70135fbfbf3de878cad8bca30e2`.

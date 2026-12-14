@@ -58,6 +58,7 @@ class Lane:
         self.mutex = threading.Lock()
         self.stack = None          # ExitStack holding the lease while the model is resident
         self.profile = None        # NPU profile currently loaded
+        self.retiring = False      # Recovery has yet to confirm that the old unit stopped.
         self.active = 0
         self.passthrough_active = 0  # in-flight requests proxied to another owner's server (shared mode)
         self.pi_epoch = None       # An individual gateway-owned GPU lease, separate from a Gufo invocation.
@@ -125,8 +126,14 @@ class Lane:
             # Refuse even a warm-model request once an experiment is draining this lane (passthrough included).
             if hos.preempt_requested(self.backend):
                 raise Unavailable("accelerator reserved for an experiment")
+            if self.retiring:
+                raise Unavailable("model cleanup is pending", retry=5)
             if self.held and want != self.profile:
-                if self.active or not self._release():
+                try:
+                    released = not self.active and self._release()
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    raise Unavailable("model cleanup could not be verified", retry=5) from exc
+                if not released:
                     raise Unavailable(f"npu busy with profile {self.profile}", retry=10)
             if not self.held:
                 if self.owner_running():
@@ -145,6 +152,8 @@ class Lane:
     def require_pi_owner(self):
         if self.hos.preempt_requested(self.backend):
             raise Unavailable("accelerator reserved for an experiment")
+        if self.retiring:
+            raise Unavailable("model cleanup is pending", retry=5)
         if self.backend != "gpu" or not self.held or self.pi_epoch is None or self.hos.lease_status("gpu") != "held":
             raise Unavailable("shared Pi requires an already-owned gateway GPU lane")
 
@@ -288,22 +297,25 @@ class Lane:
                 self.hos.acquire(release, ["model-start"])
             except self.hos.Busy:
                 return False
-            if not self.hos.preempt_requested(self.backend) and self.hos.shared_active(self.backend):
+            if (not self.retiring and not self.hos.preempt_requested(self.backend)
+                    and self.hos.shared_active(self.backend)):
                 return False
-            try:
-                self.hos.stop(self.backend)
-            finally:
-                stack, self.stack, self.profile = self.stack, None, None
-                self.pi_epoch = None
-                if stack:
-                    stack.close()
+            # A stop can fail while systemd or Podman still owns live resources.
+            # Keep the lease, and refuse fresh requests until cleanup is verified.
+            self.retiring = True
+            self.hos.stop(self.backend)
+            stack, self.stack, self.profile = self.stack, None, None
+            self.pi_epoch = None
+            self.retiring = False
+            if stack:
+                stack.close()
             return True
 
     def status(self):
         """Order drain observations after any request already entering the lane."""
         with self.mutex:
             return {"backend": self.backend, "held": self.held, "active": self.active,
-                    "profile": self.profile, "passthrough_active": self.passthrough_active,
+                    "profile": self.profile, "retiring": self.retiring, "passthrough_active": self.passthrough_active,
                     "passthrough": self.passthrough_active > 0}
 
     def end(self, passthrough=False):
@@ -324,7 +336,7 @@ class Lane:
                     self.failed_opencode_attempts.intersection_update(live)
             if not self.held or self.active:
                 return False
-            if self.hos.preempt_requested(self.backend) or self.clock() - self.last >= self.ttl:
+            if self.retiring or self.hos.preempt_requested(self.backend) or self.clock() - self.last >= self.ttl:
                 self._release()
                 return True
         return False

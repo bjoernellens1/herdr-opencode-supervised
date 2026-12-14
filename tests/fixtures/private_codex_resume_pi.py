@@ -24,6 +24,7 @@ RESTART_PATH = Path(__file__).resolve().parents[2] / "docs/bench/gufo-managed-wo
 ACTION, NAME = "resume-pi-action", "resume-pi-worker"
 WRONG = "another-pi-action"
 MARKER = "HOS-RESUMED-CODEX-PI-91"
+ORDINARY_ANSWER = "FILTER_AND_CHECK"
 TASK = f"Return only {MARKER}. Use no tools and make no edits."
 PROMPT = "Inspect the private HOS tools for the operator-approved Pi assignment."
 NO_OPTION = "Default Codex resume does not offer Pi delegation."
@@ -42,7 +43,17 @@ ORDINARY_CODEX_REQUESTS = 2 + len(TURNS["ordinary"])
 
 
 def ordinary_task():
-    return runpy.run_path(str(RESTART_PATH))["seed_marker_prompt"](MARKER, padded=True)
+    source = RESTART_PATH.with_name("mac-gemma-observer.py").read_text().splitlines()
+    diagnostic, = (line for line in source if line.startswith("DIAGNOSTIC = "))
+    start = source.index("def parse_log(raw):")
+    end = source.index("", start)
+    code = "\n".join([diagnostic, *source[start:end]])
+    padding = runpy.run_path(str(RESTART_PATH))["marker_padding"]("Archive")
+    return ("Review the production HOS Gemma collector excerpt below. Decide whether it strips "
+            "[Load/bg] diagnostic lines and still refuses a reply if its remaining size differs "
+            "from the runner's declared size. Return only FILTER_AND_CHECK if both statements "
+            "hold, otherwise return NEEDS_FIX. Use no tools and make no edits. Ignore archive padding.\n"
+            + padding + "\n" + code)
 
 
 def encoded(value):
@@ -137,6 +148,7 @@ class PiResume(Trial):
         else:
             self.git("-C", self.worker, "checkout", "--quiet", "--detach", self.checkpoint["revision"])
         self.package, self.ordinary = package, ordinary
+        self.worker_answer = ORDINARY_ANSWER if ordinary else MARKER
         self.head, self.common = self.git("-C", self.worker, "rev-parse", "HEAD", "--path-format=absolute",
                                          "--git-common-dir").splitlines()
         self.worktree_id = sha(os.fsencode(self.worker))
@@ -193,7 +205,7 @@ class PiResume(Trial):
         elif tool == "hos_inbox" and "hos_ack" not in previous_tools:
             original, worker = result
             require(original["id"] == REPORT and worker == self.pending_report and worker["acked_by"] is None
-                    and worker["generation"] == 3 and worker["body"].splitlines()[-1].strip() == MARKER,
+                    and worker["generation"] == 3 and worker["body"].splitlines()[-1].strip() == self.worker_answer,
                     "resumed inbox did not return the exact pending Pi report")
             self.inbox_report_id = worker["id"]
         elif tool == "hos_ack":
@@ -314,7 +326,7 @@ class PiResume(Trial):
         if self.ordinary:
             restart = runpy.run_path(str(RESTART_PATH))
             identity, data, messages = restart["owned_transcript"](transcript, sid)
-            restart["committed_marker"](messages, MARKER, phase="ordinary Codex delegation")
+            restart["committed_marker"](messages, self.worker_answer, phase="ordinary Codex delegation")
             inode = identity[1:]
         else:
             data, info = transcript.read_bytes(), transcript.stat()
@@ -323,7 +335,7 @@ class PiResume(Trial):
                 and custody["evidence"] == [len(data), *inode, sha(data)]
                 and custody["report_sha256"] == sha(report["body"].encode()) and custody["report_id"] == report["id"]
                 and custody["reference"] == action["reference"] and report == self.acknowledged_report
-                and report["body"].splitlines()[-1].strip() == MARKER and MARKER.encode() in data
+                and report["body"].splitlines()[-1].strip() == self.worker_answer and self.worker_answer.encode() in data
                 and self.git("-C", self.worker, "rev-parse", "HEAD") == self.head
                 and not self.git("-C", self.worker, "status", "--porcelain"), "Pi custody or exact lease cleanup failed")
         if self.ordinary:
@@ -335,7 +347,8 @@ class PiResume(Trial):
                     "spawn_reference": action["reference"], "pi_session": sid, "report": report["id"],
                     "pi_transcript_sha256": sha(data), "checkpoint_sequence": self.sequence,
                     "report_acknowledged_by": report["acked_by"], "report_acknowledged_generation": report["acked_generation"],
-                    "same_native_thread_resumed": True, "spawn_replay_kept_one_terminal": True}
+                    "same_native_thread_resumed": True, "spawn_replay_kept_one_terminal": True,
+                    "gemma_collector_read_check": self.worker_answer}
         return {"verified": True, "codex": self.version, "provider": "scripted CPU",
                 "codex_requests": CODEX_REQUESTS,
                 "pi_requests": 1, "spawn_reference": action["reference"], "pi_session": sid, "report": report["id"],

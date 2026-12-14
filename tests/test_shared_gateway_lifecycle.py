@@ -365,7 +365,8 @@ class SharedLifecycle(unittest.TestCase):
                     with (self.subTest(path=path, framing=framing, complete=complete),
                           self.fixture(watchdog_enabled=False) as (fixture, stack)):
                         headers = self.register_pi(fixture, stack)
-                        fixture.hos.pi_gpu_settings = lambda: None
+                        fixture.hos.pi_chat_gpu_profile = lambda _: ("approved-q4", 131072)
+                        fixture.hos.attest_pi_gpu_profile = lambda *_: fixture.hos.pi_shared_gpu_identity()
                         script = fixture.scripts["slow"]
                         length = len(delta) + len(terminal) + (0 if complete else 1)
                         script.feed("headers" if framing == "chunked" else length, delta)
@@ -384,6 +385,32 @@ class SharedLifecycle(unittest.TestCase):
                         self.assertEqual(fixture.receipts, [PROMPTS["slow"]])
                         counts = [(row["prompt_tokens"], row["completion_tokens"]) for row in fixture.metrics()]
                         self.assertEqual(counts, [(12, 9)] if complete else [])
+
+    def test_pi_chat_requires_the_pinned_context_before_admission(self):
+        with self.fixture(watchdog_enabled=False) as (fixture, stack):
+            self.register_pi(fixture, stack)
+            fixture.hos.pi_chat_gpu_profile = lambda _: ("approved-q8", 262144)
+            attestations = []
+
+            def attest(relative, context):
+                attestations.append((relative, context))
+                return fixture.hos.pi_shared_gpu_identity()
+
+            fixture.hos.attest_pi_gpu_profile = attest
+            with fixture.request(stack, "slow", path=gw.PI_MANAGED_CHAT_POST,
+                                 headers={"X-HOS-Pi-Context": "131072"}).getresponse() as response:
+                self.assertEqual(response.status, 503)
+                self.assertIn(b"context does not match", response.read())
+            self.assertEqual(fixture.receipts, [])
+            self.assertEqual(attestations, [])
+            self.assertEqual(fixture.lane.status()["active"], 0)
+            fixture.scripts["slow"].feed("headers", TERMINAL + USAGE + DONE, "finish")
+            with fixture.request(stack, "slow", path=gw.PI_MANAGED_CHAT_POST,
+                                 headers={"X-HOS-Pi-Context": "262144"}).getresponse() as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), TERMINAL + USAGE + DONE)
+            self.assertEqual(attestations, [("approved-q8", 262144)])
+            self.assertEqual(fixture.receipts, [PROMPTS["slow"]])
 
     def test_scoped_pi_rejects_missing_malformed_and_repeated_terminal_events(self):
         for tail in (DONE, TERMINAL.replace(b'"stop"', b'""') + DONE,

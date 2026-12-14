@@ -141,11 +141,12 @@ def route_config(environ):
 class GatewayRelay(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, path, port, model_id, session_path=None, *, authorize_post=None):
+    def __init__(self, path, port, model_id, session_path=None, *, authorize_post=None, pi_context=131072):
         self.port = port
         self.model_id = model_id
         self.session_path = session_path
         self.authorize_post = authorize_post
+        self.pi_context = pi_context
         self.slots = threading.BoundedSemaphore(8)
         super().__init__(path, GatewayRequest)
 
@@ -246,6 +247,7 @@ class GatewayRequest(BaseHTTPRequestHandler):
                     return self.send_error(403)
                 headers = {key: value for key, value in headers.items() if key.lower() in {"accept", "content-type"}}
                 headers["X-Session-Id"] = native_session
+                headers["X-HOS-Pi-Context"] = str(self.server.pi_context)
                 path = PI_MANAGED_CHAT_POST
             headers["X-HOS-Managed-Chat"] = "1"
         started = False
@@ -283,6 +285,15 @@ class GatewayRequest(BaseHTTPRequestHandler):
                     self.send_error(502)
 
 
+def pi_context(config):
+    route = json.loads(config)
+    provider, model = route["model"].split("/", 1)
+    context = route["providers"][provider]["models"][model]["limit"]["context"]
+    if type(context) is not int or context not in (131072, 262144):
+        raise ValueError("Managed Pi Chat requires a pinned 128K or 256K context")
+    return context
+
+
 def sandbox_command(checkout, state, executable, relay, port, config, harness="opencode", *, native_report=None):
     args = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled",
             "--new-session", "--die-with-parent", "--clearenv", "--ro-bind", "/usr", "/usr",
@@ -309,7 +320,7 @@ def sandbox_command(checkout, state, executable, relay, port, config, harness="o
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
                 raise ValueError("Managed Pi Chat requires owner-only profile and session directories")
         model = {"id": "hos-qwen4", "name": "hos-qwen4", "reasoning": False, "input": ["text"],
-                 "contextWindow": 131072, "maxTokens": 4096}
+                 "contextWindow": pi_context(config), "maxTokens": 4096}
         values = {"models.json": {"providers": {"hos": {"baseUrl": f"http://127.0.0.1:{port}/v1",
                                                          "apiKey": "local-unused", "api": "openai-completions",
                                                          "models": [model]}}},
@@ -376,7 +387,8 @@ def main():
             socket_path = Path(directory) / "gateway.sock"
             command = sandbox_command(checkout, state, executable, socket_path, port, config, harness)
             session_path = state / "pi-acp/native-session" if harness == "pi" else None
-            with GatewayRelay(str(socket_path), port, model, session_path) as relay:
+            context = pi_context(config) if harness == "pi" else 131072
+            with GatewayRelay(str(socket_path), port, model, session_path, pi_context=context) as relay:
                 thread = threading.Thread(target=relay.serve_forever, daemon=True)
                 thread.start()
                 try:

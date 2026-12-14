@@ -532,6 +532,13 @@ def pi_shared_gpu_profile():
     """Attest the running GPU unit independently of the gateway admission state."""
     return attest_pi_gpu_profile(pi_gpu_settings(), 131072)
 
+def pi_chat_gpu_profile(settings):
+    """Return the exact one-slot text model and context for native managed Pi."""
+    relative = pi_q4_text_model(settings)
+    if relative is None:
+        relative = pi_q8_text_model(settings)
+    return relative, gpu_context(settings)
+
 def attest_pi_gpu_profile(relative, context, *, projector=None):
     identity = pi_shared_gpu_identity()
     argv = os.fsdecode(Path(f"/proc/{identity['unit'][1]}/cmdline").read_bytes()).rstrip("\0").split("\0")
@@ -2223,13 +2230,17 @@ def managed_chat_launch(root, backend, model, role, cli, overlay, *, harness="op
             "--model", model, "--agent", "hos-" + role, "--harness", harness, "--hc", str(hc_path)], env
 
 
-def verify_managed_chat_gateway(backend, harness="opencode"):
+def verify_managed_chat_gateway(backend, harness="opencode", *, expected_context=None):
     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", GATEWAY_PORTS[backend], timeout=3)) as connection:
         connection.request("GET", PI_MANAGED_CHAT_STATUS if harness == "pi" else "/hos/status")
         response = connection.getresponse()
         body = response.read(8193)
-        if response.status != 200 or len(body) > 8192 or managed_object(body).get("backend") != backend:
+        if response.status != 200 or len(body) > 8192:
             raise RuntimeError("Managed Agent Chat could not verify the selected HOS gateway lane")
+        status = managed_object(body)
+        if (status.get("backend") != backend or
+                (expected_context is not None and status.get("context", 131072) != expected_context)):
+            raise RuntimeError("Managed Agent Chat could not verify the selected HOS gateway profile")
 
 
 def local_gpu_npu_opencode(settings, profile, strict, root, delegation):
@@ -2373,7 +2384,11 @@ def agent(args):
             command, env = managed_chat_launch(root, backend, model, role, cli, overlay, harness=harness)
         ensure_gateway(backend)
         if managed_chat:
-            verify_managed_chat_gateway(backend, harness)
+            if harness == "pi":
+                _, context = pi_chat_gpu_profile(settings)
+                verify_managed_chat_gateway(backend, harness, expected_context=context)
+            else:
+                verify_managed_chat_gateway(backend, harness)
         child, registration = start_foreground(name, role, backend, root, command, env,
                                                supervisor=pin if local_supervisor else None)
         print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)

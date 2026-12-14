@@ -278,6 +278,9 @@ Reference: [evidence and runtime notes](docs/bench/HERDR_PRIVATE_ROUTING.md).
 - [x] Verify revision-pinned Mac worker dispatch and acknowledgment {#remote-delegation}
   by: codex
   tech: An approved private Strix-to-Mac Herdr route dispatched one stock Pi worker at a pinned revision and committed its original report after reconnect. The persistent Strix app still needs an enrolled peer for that use. See docs/bench/MAC_INVENTORY.md.
+- [~] Transfer the approved Git snapshot before a remote worker starts {#remote-source-transfer}
+  by: codex
+  tech: The remote dispatcher can stage a clean committed snapshot, verify the linked checkout and check for pytest. Verified with Git and a controlled Herdr dispatch. OpenMBot's managed MacBook launch remains to be verified.
 - [~] Qualify cross-machine authority and failure handling before distributed automatic supervision {#remote-authority}
   by: cloud-sharing
   tech: The native two-host partition run fenced the old holder and acknowledged one report through a single authoritative ledger. Deferred: distributed automatic takeover needs successor-controller ownership and reconnection evidence. See docs/bench/HERDR_PRIVATE_ROUTING.md.

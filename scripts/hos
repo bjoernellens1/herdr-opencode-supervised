@@ -4429,7 +4429,7 @@ def connected_resource_route(snapshot, alias, core):
     return target, via, session
 
 
-def read_remote_route_pin(path, *, extra_fields=frozenset(), private=False):
+def read_remote_route_pin(path, *, extra_fields=frozenset(), optional_fields=frozenset(), private=False):
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
     if private:
         if not Path(path).is_absolute():
@@ -4456,8 +4456,8 @@ def read_remote_route_pin(path, *, extra_fields=frozenset(), private=False):
         pin = json.loads(raw, object_pairs_hook=unique_fields)
     except RecursionError as exc:
         raise ValueError("remote route pin is too deeply nested") from exc
-    fields = {"source_core", "peer", "core", "route"}
-    if not isinstance(pin, dict) or pin.keys() != fields | extra_fields:
+    fields = {"source_core", "peer", "core", "route"} | extra_fields
+    if not isinstance(pin, dict) or not fields <= pin.keys() <= fields | optional_fields:
         raise ValueError("remote pin does not contain the exact required fields")
     patterns = {"source_core": r"[a-f0-9]{32}", "peer": r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}",
                 "core": r"[a-f0-9]{32}"}
@@ -4472,7 +4472,7 @@ def read_remote_route_pin(path, *, extra_fields=frozenset(), private=False):
 
 
 def read_remote_spawn_pin(path):
-    pin = read_remote_route_pin(path, extra_fields={"parent", "cwd", "name", "argv"})
+    pin = read_remote_route_pin(path, extra_fields={"parent", "cwd", "name", "argv"}, optional_fields={"checkout"})
     parent, cwd, name, argv = (pin[key] for key in ("parent", "cwd", "name", "argv"))
     if (not isinstance(parent, str) or not re.fullmatch(r"t[0-9a-z]+", parent)
             or not isinstance(name, str) or not NAME_RE.fullmatch(name)
@@ -4483,7 +4483,114 @@ def read_remote_spawn_pin(path):
         raise ValueError("remote spawn pin requires an exact parent, checkout, name and command")
     # Reject surrogate code points that a Unix path cannot represent as UTF-8.
     cwd.encode()
+    if "checkout" in pin:
+        checkout = pin["checkout"]
+        if (not isinstance(checkout, dict) or checkout.keys() != {"head", "require_pytest"}
+                or not isinstance(checkout["head"], str)
+                or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", checkout["head"])
+                or type(checkout["require_pytest"]) is not bool):
+            raise ValueError("remote checkout requires an exact Git HEAD and a pytest policy")
     return pin, hashlib.sha256(json.dumps(pin, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+REMOTE_CHECKOUT_LIMIT = 8 * 1024 * 1024
+REMOTE_CHECKOUT_STAGE = r"""
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+cwd, head, digest, require_pytest = sys.argv[1:]
+cwd = Path(cwd)
+data = sys.stdin.buffer.read(8 * 1024 * 1024 + 1)
+if len(data) > 8 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
+    raise SystemExit("Remote checkout transport checksum failed.")
+if require_pytest == "1":
+    result = subprocess.run([sys.executable, "-c", "import pytest"], capture_output=True, timeout=10)
+    if result.returncode:
+        raise SystemExit("Remote Python cannot import pytest.")
+env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1")
+
+def git(root, *args, data=None):
+    return subprocess.run(["git", "-C", str(root), *args], input=data, capture_output=True,
+                          env=env, check=True, timeout=30).stdout
+
+def matches(root):
+    return ((root / ".git").is_file()
+            and git(root, "rev-parse", "--show-toplevel").decode().strip() == str(root)
+            and git(root, "rev-parse", "HEAD").decode().strip() == head
+            and not git(root, "status", "--porcelain", "--untracked-files=all"))
+
+if not cwd.is_absolute() or cwd.parent.resolve() != cwd.parent or cwd.is_symlink():
+    raise SystemExit("Remote checkout path must be canonical and free of symlinks.")
+cwd.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+if cwd.exists():
+    if not matches(cwd):
+        raise SystemExit("Existing remote checkout has a different revision or local changes.")
+else:
+    admin = cwd.with_name("." + cwd.name + ".hos-git")
+    with tempfile.TemporaryDirectory(prefix=".hos-checkout-", dir=cwd.parent) as prepared:
+        stage = Path(prepared)
+        git(stage, "init", "--bare", "--template=", "--object-format=" + ("sha256" if len(head) == 64 else "sha1"))
+        git(stage, "index-pack", "--stdin", data=data)
+        (stage / "shallow").write_text(head + "\n")
+        git(stage, "rev-parse", "--verify", head + "^{commit}")
+        # Reserve both final paths before releasing the checkout to the dispatcher.
+        admin.mkdir(mode=0o700)
+        cwd.mkdir(mode=0o700)
+        os.replace(stage, admin)
+        git(admin, "worktree", "add", "--detach", str(cwd), head)
+        if not matches(cwd):
+            raise SystemExit("Staged remote checkout failed revision verification.")
+print(head)
+"""
+
+
+def pack_remote_checkout(source, head):
+    root = check_worktree(source)
+    if git(root, "rev-parse", "HEAD", clean_env=True) != head or git(
+        root, "status", "--porcelain", "--untracked-files=all", clean_env=True
+    ):
+        raise ValueError("remote source requires a clean checkout at the approved Git HEAD")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_NO_REPLACE_OBJECTS="1")
+    commands = ["git", "-C", str(root)]
+    records = sp.check_output(commands + ["ls-tree", "-r", "-t", "-z", head], env=env, timeout=30)
+    objects = {head.encode(), git(root, "rev-parse", head + "^{tree}", clean_env=True).encode()}
+    for row in records.split(b"\0"):
+        if row:
+            _, kind, oid = row.partition(b"\t")[0].split()
+            if kind == b"commit":
+                raise ValueError("remote source transfer requires submodules to be provisioned separately")
+            objects.add(oid)
+    with tempfile.TemporaryFile() as output:
+        sp.run(commands + ["pack-objects", "--stdout"], input=b"\n".join(sorted(objects)) + b"\n",
+               stdout=output, env=env, check=True, timeout=60)
+        output.seek(0)
+        pack = output.read(REMOTE_CHECKOUT_LIMIT + 1)
+    if len(pack) > REMOTE_CHECKOUT_LIMIT:
+        raise ValueError("remote checkout exceeds the native Herdr 8 MiB transfer limit")
+    return pack
+
+
+def prepare_remote_checkout(connection, deadline, pin, pack):
+    checkout = pin["checkout"]
+    command = ["python3", "-c", REMOTE_CHECKOUT_STAGE, pin["cwd"], checkout["head"],
+               hashlib.sha256(pack).hexdigest(), str(int(checkout["require_pytest"]))]
+    result = herdr_status_call(connection, "machine.exec", {
+        "on": pin["core"], "argv": command, "input": base64.b64encode(pack).decode(), "timeout": 90,
+    }, deadline, request_id=3, maximum=16384)
+    if (result is None or result.get("code") != 0 or result.get("timed_out") is not False
+            or result.get("truncated") is not False):
+        stderr = base64.b64decode(result.get("stderr", "")) if result else b""
+        if b"Remote Python cannot import pytest." in stderr:
+            raise RuntimeError("remote Python cannot import pytest; the worker did not launch")
+        raise RuntimeError("remote source transfer or checkout verification failed")
+    if base64.b64decode(result.get("stdout", "")) != checkout["head"].encode() + b"\n":
+        raise RuntimeError("the remote peer did not attest the approved Git HEAD")
 
 
 def read_private_dashboard_json(path):
@@ -4629,6 +4736,10 @@ def dispatch_remote_spawn(args):
         return
     if state != "approved":
         raise RuntimeError("remote dispatch is pending; reconcile the approved action before a new launch")
+    source = getattr(args, "source_worktree", None)
+    if bool(source) != ("checkout" in pin):
+        raise ValueError("--source-worktree and the approved checkout pin must be supplied together")
+    pack = pack_remote_checkout(source, pin["checkout"]["head"]) if source else None
     with authenticated_herdr_connection(6) as (connection, deadline):
         remote_spawn_preflight(connection, deadline, pin, args.project, args.action_id)
     reservation = managed_controller(request, "action-reserve", args.action_id, *holder,
@@ -4647,6 +4758,10 @@ def dispatch_remote_spawn(args):
               "argv": pin["argv"], "labels": labels, "no_notify": True}
     submitted = False
     try:
+        if pack is not None:
+            with authenticated_herdr_connection(95) as (connection, deadline):
+                remote_spawn_preflight(connection, deadline, pin, args.project, args.action_id)
+                prepare_remote_checkout(connection, deadline, pin, pack)
         with authenticated_herdr_connection(10) as (connection, deadline):
             remote_spawn_preflight(connection, deadline, pin, args.project, args.action_id)
             submitted = True
@@ -4664,7 +4779,7 @@ def dispatch_remote_spawn(args):
         managed_controller(request, "action-resolve", args.action_id, *holder, "--outcome", outcome)
         if submitted:
             raise RuntimeError("remote dispatch outcome is uncertain; reconcile the original approval") from exc
-        raise RuntimeError("remote dispatch stopped before delivery; review the route before approving again") from exc
+        raise RuntimeError(f"remote dispatch stopped before delivery: {exc}") from exc
 
     receipt = managed_controller(request, "action-resolve", args.action_id, *holder,
                                  "--outcome", "applied", "--reference", reference)
@@ -6439,6 +6554,7 @@ def main():
     dispatch.add_argument("--holder", required=True)
     dispatch.add_argument("--generation", type=int, required=True)
     dispatch.add_argument("--pin-file", type=Path, required=True)
+    dispatch.add_argument("--source-worktree", type=Path, help="transfer the clean snapshot approved in the checkout pin")
     reconcile = subs.add_parser("reconcile-remote-spawn", help="settle an approved pending spawn from exact Herdr inventory")
     reconcile.add_argument("project")
     reconcile.add_argument("action_id")

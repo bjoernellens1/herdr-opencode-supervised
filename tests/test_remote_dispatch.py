@@ -1,11 +1,13 @@
 """Verify approved remote dispatch with deterministic controller and native replies."""
 
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import base64
 import hashlib
 import io
 import json
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -43,6 +45,7 @@ class RemoteDispatch(unittest.TestCase):
                        "parent": "t1", "name": self.pin["name"], "cwd": CHECKOUT, "argv": self.pin["argv"], "labels": LABELS}
         self.native_reply = {"address": "peer/t2"}
         self.native_error = None
+        self.checkout_error = False
         self.duplicate_worker = False
         self.route_lost = False
         self.change_after_grant = None
@@ -112,6 +115,16 @@ class RemoteDispatch(unittest.TestCase):
                 if self.duplicate_worker:
                     rows.append({**self.worker, "labels": {}})
             return {"machines": machines, "terminals": rows}
+        if method == "machine.exec":
+            self.assertEqual(self.record["state"], "reserved")
+            self.assertIs(connection, self.last_inventory_connection)
+            self.assertEqual(params["on"], DESTINATION)
+            self.assertEqual(base64.b64decode(params["input"]), b"sealed source")
+            self.assertIn(CHECKOUT, params["argv"])
+            if self.checkout_error:
+                return {"code": 1, "stderr": base64.b64encode(b"Remote Python cannot import pytest.").decode()}
+            return {"code": 0, "timed_out": False, "truncated": False,
+                    "stdout": base64.b64encode(b"2" * 40 + b"\n").decode()}
         self.assertEqual(method, "terminal.run")
         self.assertEqual(self.record["state"], "reserved")
         self.assertIs(connection, self.last_inventory_connection)
@@ -120,10 +133,12 @@ class RemoteDispatch(unittest.TestCase):
             raise self.native_error
         return self.native_reply
 
-    def invoke(self, *, expect=0, command="dispatch-remote-spawn", replacement_source=None):
+    def invoke(self, *, expect=0, command="dispatch-remote-spawn", replacement_source=None, source=None):
         argv = ["hos", command, PROJECT, ACTION, *HOLDER_ARGS, "--pin-file", str(self.pin_path)]
         if replacement_source is not None:
             argv.extend(("--replacement-source-core", replacement_source))
+        if source is not None:
+            argv.extend(("--source-worktree", source))
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", argv), redirect_stdout(stdout), redirect_stderr(stderr):
             self.assertEqual(self.main(), expect, stderr.getvalue())
@@ -149,6 +164,62 @@ class RemoteDispatch(unittest.TestCase):
         self.assertIn(("terminal.list", "reserved"), self.events[reserve + 1:launch])
         self.assertIn(("terminal.list", "reserved"), self.events[launch + 1:])
         self.assertEqual(sum(event[0] == "action-reserve" for event in self.events), 1)
+
+    def test_pinned_source_transfer_precedes_spawn(self):
+        self.pin["checkout"] = {"head": "2" * 40, "require_pytest": True}
+        canonical = json.dumps(self.pin, sort_keys=True, separators=(",", ":")).encode()
+        self.pin_path.write_bytes(canonical)
+        self.approval["payload_sha256"] = hashlib.sha256(canonical).hexdigest()
+        self.record = dict(self.approval, state="approved", reference=None)
+        namespace = self.main.__globals__
+        with patch.dict(namespace, pack_remote_checkout=lambda *_: b"sealed source"):
+            self.checkout_error = True
+            self.assertIn("cannot import pytest", self.invoke(source="/source", expect=1))
+            self.assertEqual(self.outcomes(), ["absent"])
+            self.assertFalse(self.run_params)
+            self.record = dict(self.approval, state="approved", reference=None)
+            self.checkout_error = False
+            self.events.clear()
+            self.invoke(source="/source")
+        self.assertLess(self.events.index(("machine.exec", "reserved")),
+                        self.events.index(("terminal.run", "reserved")))
+
+    def test_transfer_preserves_exact_head_without_untracked_files_or_history(self):
+        namespace = self.main.__globals__
+        root = self.pin_path.parent
+        repository, source, destination = (root / name for name in ("repo", "source", "remote/checkout"))
+        repository.mkdir()
+
+        def git(path, *args):
+            return subprocess.check_output(["git", "-C", str(path), *args], stderr=subprocess.PIPE).decode().strip()
+
+        git(repository, "init", "-q")
+        evidence = repository / "evidence.txt"
+        for value in ("history only\n", "approved snapshot\n"):
+            evidence.write_text(value)
+            git(repository, "add", "evidence.txt")
+            git(repository, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "seed")
+        head = git(repository, "rev-parse", "HEAD")
+        git(repository, "worktree", "add", "--detach", str(source), head)
+        untracked = source / "local-only.txt"
+        untracked.write_text("private")
+        with self.assertRaisesRegex(ValueError, "clean checkout"):
+            namespace["pack_remote_checkout"](source, head)
+        untracked.unlink()
+        packed = namespace["pack_remote_checkout"](source, head)
+        command = [sys.executable, "-c", namespace["REMOTE_CHECKOUT_STAGE"], str(destination), head,
+                   hashlib.sha256(packed).hexdigest(), "0"]
+        for _ in range(2):
+            result = subprocess.run(command, input=packed, capture_output=True, timeout=15)
+            self.assertEqual((result.returncode, result.stdout), (0, head.encode() + b"\n"), result.stderr)
+        self.assertEqual(git(destination, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(destination, "rev-list", "--count", "HEAD"), "1")
+        self.assertTrue((destination / ".git").is_file())
+        self.assertEqual((destination / "evidence.txt").read_text(), "approved snapshot\n")
+        (destination / "evidence.txt").write_text("remote change\n")
+        result = subprocess.run(command, input=packed, capture_output=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((destination / "evidence.txt").read_text(), "remote change\n")
 
     def test_stale_mismatched_pending_and_initial_route_failure_never_dispatch(self):
         self.owner["generation"] = 2

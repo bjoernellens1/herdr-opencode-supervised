@@ -16,6 +16,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -56,6 +57,25 @@ def native_accessibility_preference_only(before, after):
     if not tui and "tui" not in previous:
         del current["tui"]
     return previous == current
+
+
+def once_launches():
+    database = (ROOT / "supervisor/supervisor.db").as_uri() + "?mode=ro"
+    try:
+        with contextlib.closing(sqlite3.connect(database, uri=True)) as db:
+            rows = db.execute(
+                "SELECT generation, holder, provider, attempt, checkpoint_sequence, enrollment, session,"
+                " approval_sha256, launch_sha256 FROM cloud_resume_launches WHERE project=? ORDER BY generation",
+                (PROJECT,),
+            ).fetchall()
+            journal = db.execute("SELECT COUNT(*) FROM journal WHERE project=? AND event='cloud_resume_launch_reserved'",
+                                 (PROJECT,)).fetchone()[0]
+    except sqlite3.Error as error:
+        raise RuntimeError("the private launcher reservation ledger is unavailable") from error
+    require(len(rows) == journal and all(re.fullmatch(r"[a-f0-9]{64}", digest)
+                                         for row in rows for digest in row[-2:]),
+            "each one-shot launch needs one committed reservation journal event and two scope digests")
+    return rows
 
 
 class ResumeResponses(FixtureResponses):
@@ -130,6 +150,13 @@ class ResumeResponses(FixtureResponses):
         self.wfile.write(data)
 
     def operator_receipt(self, server):
+        if getattr(server, "once", False):
+            scope = server.operator_scope
+            expected = tuple(scope[key] for key in ("generation", "holder", "provider", "attempt",
+                                                    "checkpoint_sequence", "enrollment", "session"))
+            reserved = once_launches()
+            require(reserved and reserved[-1][:-2] == expected,
+                    "native provider arrived before the exact committed reservation")
         (receipt,) = list(server.launch_temp.glob("hos-codex-resume-*/resume-attestation.json"))
         directory, info = receipt.parent.lstat(), receipt.lstat()
         require(stat.S_ISDIR(directory.st_mode) and stat.S_IMODE(directory.st_mode) == 0o700
@@ -168,10 +195,11 @@ class ResumeResponses(FixtureResponses):
 
 
 class Trial:
-    def __init__(self, *, operator=False, interactive=False, published_prefix=False):
+    def __init__(self, *, operator=False, interactive=False, published_prefix=False, once=False):
         self.operator = operator or interactive
         self.interactive = interactive
         self.published_prefix = published_prefix
+        self.once = once
         self.repo = ROOT / "checkout"
         self.repo.mkdir()
         self.home = Path.home() / ".codex"
@@ -333,6 +361,8 @@ class Trial:
                 "--holder", CLOUD, "--generation", str(approved["generation"]), "--expect-sequence", str(approved["checkpoint_sequence"]),
                 "--attempt", attempt or approved["attempt"], "--approve", "--artifact-root", str(self.repo),
                 "--model", CODEX_MODEL)
+        if self.once:
+            command = (*command, "--once")
         return command if prompt is None else (*command, "--prompt", prompt)
 
     def refuse_operator(self, server, approved, *, error, report_id=REPORT, **changes):
@@ -445,12 +475,27 @@ class Trial:
                 and exit_receipt["user_hook_still_absent"]):
             print(json.dumps({"operator_post_exit": exit_receipt}, indent=2), file=sys.stderr, flush=True)
             raise RuntimeError("Codex operator post-exit observations require review")
+        if self.once:
+            self.refuse_once_replays(server, approved, rollout)
         return nonce
+
+    def refuse_once_replays(self, server, approved, rollout):
+        posts, original, reserved = server.posts, rollout.read_bytes(), once_launches()
+        for prompt in (PROMPT, "Example replacement text for the refused operator retry"):
+            result = subprocess.run(self.operator_args(approved, prompt=prompt), cwd=self.repo,
+                                    env=dict(self.env, TMPDIR=str(self.launch_temp)), text=True,
+                                    capture_output=True, timeout=16)
+            require(result.returncode == 1 and not result.stdout
+                    and "No automatic retry for one-shot cloud resume." in result.stderr
+                    and posts == server.posts and rollout.read_bytes() == original and once_launches() == reserved
+                    and not list(self.launch_temp.glob("hos-codex-resume-*")),
+                    "a new launcher process replayed or replaced the consumed one-shot launch")
 
     def prepare_handback(self, server):
         server.phase, server.checkpoint = "seed", self.checkpoint
         server.posts, server.operator_scope, server.operator_observed = 0, None, None
         server.allow_title, server.title_requests = self.interactive, 0
+        server.once = self.once
         (self.home / "config.toml").write_text(f'''
 model = "{CODEX_MODEL}"
 model_provider = "private_fixture"
@@ -583,6 +628,11 @@ stream_max_retries = 0
                                   exact_restored_prefix_and_native_append_verified=True)
         if repeat:
             operator_proof.update(self.repeat_handback(server, original, other, approved))
+        if self.once:
+            require([row[0] for row in once_launches()] == [3, 5], "the two one-shot claims did not retain both launch reservations")
+            operator_proof.update(one_shot_reserved_before_native_provider=True,
+                                  one_shot_duplicate_and_changed_prompt_blocked_after_launcher_exit=True,
+                                  one_shot_reserved_generations=[3, 5])
         return {"codex": self.version, "original_native_startup_enrolled": True, "same_thread_and_rollout_resumed": True,
                 "existing_wrong_thread_fenced_from_all_three_tools": True, "independent_launch_nonces": True,
                 "resume_hook_wrote_private_receipt": True, "read_only_tools_and_explicit_ack_completed": True,
@@ -600,6 +650,7 @@ def main():
     modes.add_argument("--operator-npu-restart", action="store_true", help="verify native NPU report recovery across two Codex launches")
     parser.add_argument("--published-prefix", action="store_true", help="exercise the published transcript guard with --operator")
     parser.add_argument("--repeat-handback", action="store_true", help="exercise an additional claimed handback and native resume")
+    parser.add_argument("--one-shot", action="store_true", help="require one durable launcher reservation per native handback")
     parser.add_argument("--hc", type=Path, help="absolute native Herdr CLI path for a worker dispatch")
     parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi package prefix for --operator-pi")
     parser.add_argument("--opencode", type=Path, help="absolute OpenCode 2.5.1 binary for --operator-npu")
@@ -609,6 +660,8 @@ def main():
         parser.error("--published-prefix requires --operator")
     if args.repeat_handback and not args.published_prefix:
         parser.error("--repeat-handback requires --published-prefix")
+    if args.one_shot and not args.repeat_handback:
+        parser.error("--one-shot requires --repeat-handback")
     if args.outside_netns:
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and Path.home() == ROOT / "fixture-home" and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
@@ -625,7 +678,8 @@ def main():
             return 0
         with provider(ResumeResponses) as server:
             print(json.dumps(Trial(operator=args.operator, interactive=args.operator_interactive,
-                                   published_prefix=args.published_prefix).probe(server, repeat=args.repeat_handback), indent=2))
+                                   published_prefix=args.published_prefix, once=args.one_shot)
+                             .probe(server, repeat=args.repeat_handback), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap or not args.codex.is_absolute():
@@ -648,6 +702,8 @@ def main():
             argv.append("--published-prefix")
         if args.repeat_handback:
             argv.append("--repeat-handback")
+        if args.one_shot:
+            argv.append("--one-shot")
         if args.operator_interactive:
             argv.append("--operator-interactive")
         if args.operator_pi:

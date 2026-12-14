@@ -218,8 +218,15 @@ For the separately approved measured run, use `--live --approve-live` in
 place of `--scripted`, supply a fresh output directory, and pass the approved
 identity as `--auth-file "$approved_auth_file" --auth-sha256 "$approved_auth_sha256"`.
 The runner binds that identity read-only to the private Codex home. Its
-read-only model sandbox cannot access the identity or controller state. Only
-the scripted arm has been rehearsed.
+read-only model sandbox cannot access the identity or controller state.
+
+On December 14, the authenticated cloud-first arm completed one enrolled
+native Codex turn in 50.916 seconds. It recorded 232,591 input tokens,
+including 198,784 cached, and 1,931 output tokens. The before and after case
+snapshots matched byte for byte. The frozen checkout, dirty patch,
+interrupted assignment and pending report were preserved. The answer stays
+in the private capture until matched scoring. The receipt SHA-256 is
+`d9f9d1b441f6cfa24727f4711c205e57f8b4d65c6b144984582a61bd2c3bfb27`.
 
 ## Private CPU rehearsal
 

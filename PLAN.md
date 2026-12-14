@@ -2,7 +2,7 @@
 
 HOS only. No SceneWeave work. Follow [AGENTS.md](AGENTS.md): deliver the smallest useful working path, then improve demonstrated bottlenecks. Herdr-core remains the orchestration foundation; reuse existing HOS, native sessions and context tools.
 
-**2026-12-14 delivery reset.** This is the live task register for Agenttrail, not a test log. All existing task IDs, states and assignments are retained. The [complete prior plan and evidence snapshot](https://github.com/bjoernellens1/herdr-opencode-supervised/blob/997157fc59f545ebccc5f417ea21b75eba8836f9/PLAN.md) preserves historical acceptance criteria, trials and decisions; [VALIDATION.md](docs/VALIDATION.md), the specialist docs and benchmark reports retain evidence. Do not rerun an already accepted qualification unless a relevant dependency, behavior, defect or deployment claim requires it. A completed checkbox is scoped evidence, not a guarantee of every variant.
+**2026-12-14 delivery reset.** This is the live task register for Agenttrail, not a test log. All existing task IDs, states and assignments are retained. The [complete prior plan and evidence snapshot](https://github.com/bjoernellens1/herdr-opencode-supervised/blob/de968506682989c6b07ee49a27dd767cfb2677fc/PLAN.md) preserves historical acceptance criteria, trials and decisions; [VALIDATION.md](docs/VALIDATION.md), the specialist docs and benchmark reports retain evidence. Do not rerun an already accepted qualification unless a relevant dependency, behavior, defect or deployment claim requires it. A completed checkbox is scoped evidence, not a guarantee of every variant.
 
 **Current defaults:** installed baseline is Pi-only with Q4/MTP, 128K, one GPU slot, as recorded in VALIDATION.md; verify actual host state before deployment. Q8/MTP 256K is opt-in. The 48-trial finalist campaign does not justify replacing the standard Q4 model. 512K is a one-slot experimental profile, not a daily-use target; two-slot 512K and 1M are retired. Cloud agents own current HOS development and verification; local model runs remain benchmark/qualification subjects until the operator changes that policy.
 
@@ -250,7 +250,7 @@ Reference: [evidence and runtime notes](docs/bench/MAC_INVENTORY.md).
   by: codex
 - [~] Qualify the Mac GPU profile and retain Qwen3.8-35B-A3B Distill MLX 2-bit as the measured baseline {#mac-gpu}
   by: cloud-gpu-gate
-  tech: The 8K Qwen4 GGUF/DFlash2 fallback passed both stock Pi tasks. Native oMLX 0.8.6rc2 oQ2.5h attached DFlash2 at 4K, then hit critical memory pressure before output. Qualify the bounded lower-residency control separately. Preserve the measured Qwen3.8 Distill reference. See docs/bench/MAC_INVENTORY.md.
+  tech: The 8K Qwen4 GGUF/DFlash2 fallback passed both stock Pi tasks. Native 4K oQ2.5h/DFlash2 passed direct decode and API tools with a 2-bit draft. Both stock Pi tasks hit their output limit before a tool call. Use the verified 8K GGUF/DFlash2 profile for Pi. Preserve the measured Qwen3.8 Distill reference. See docs/bench/MAC_INVENTORY.md.
 - [x] Test Qwen4-35B-A3B first as the next Mac GPU candidate {#mac-gpu-alternatives}
 - [~] Qualify public Core ML ANE-oriented runtime and a persistent secondary model {#mac-ane-runtime}
   tech: Use a pinned existing public Core ML runtime and an already working small model; demonstrate one reusable bounded observation turn. Record actual ANE/CPU placement, not inferred exclusivity. Prefer a simple on-demand service if persistent residency is not feasible. See docs/bench/MAC_INVENTORY.md.

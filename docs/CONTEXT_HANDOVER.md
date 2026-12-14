@@ -1,5 +1,7 @@
 # Local agent handover — native context pack
 
+> Delivery policy: [AGENTS.md](../AGENTS.md) defines the normal development gate. The procedures below are feature-specific reference protocols and historical evidence, not a mandatory rerun list. Reuse relevant recorded results, recheck changed behavior, and use the full comparison protocol only when the corresponding quantitative claim is needed. Keep evidence and unresolved limitations intact.
+
 Owner objective: preserve Herdr-core as orchestration, add native shared knowledge and automatic handover, spend no paid model tokens on background memory processing, protect local research workloads. HOS-specific code, tests, extension manifest, local Claude-Mem settings helper and evaluation tool are provided in this branch. Native third-party packages, hooks, UI mods and hardware/runtime acceptance remain host work.
 
 ## Work order

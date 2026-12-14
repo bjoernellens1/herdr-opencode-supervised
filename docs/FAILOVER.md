@@ -512,6 +512,21 @@ python3 -B tests/fixtures/private_claude_handover.py --quota-repeat-exhaustion \
   --claude /absolute/path/to/claude
 ```
 
+For verified Codex quota, the watcher continues to check the original
+account during the exact local takeover and staged handback. A newer
+matching exhaustion invalidates the selected recovery and leaves ownership
+where it is. Use an approved abort before restaging with a fresh linked
+recovery. Stage and claim also recheck the earliest verified provider reset
+from the recovery observation. The older signal age rule still applies
+when a recovery has no verified reset deadline.
+
+A scripted Codex App Server replay rejected an older quota window, recorded
+renewed exhaustion, and refused the stale claim. The same account supplied
+fresh recovery. An approved abort and restage then claimed generation 4
+and preserved the original pending report. Clock controls crossed the
+verified reset before the operation and before commit. Both boundaries
+refused stage and claim without changing ownership or the journal.
+
 When continuation requires a named Git branch, include its full ref in the checkpoint
 as `"branch": "refs/heads/topic"` and pass `--checkout /absolute/worktree` to
 `handover-save`. The checkout must match the saved branch and full commit. The

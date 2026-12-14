@@ -764,3 +764,14 @@ implicit-selection comparison remains open.
 The installed remote overview preserves native rows while withholding HOS
 assignment attribution from aliases that share one core ID. The regression
 covers a connected or unreachable duplicate alias and a separate unique peer.
+
+### Dashboard and scoped recovery activation, 2026-12-14
+
+The Linux workstation activated reviewed main
+`7f4ee1ebd91ee4fe3c9748203a58746fd57de7d6`. The offline suite and main CI
+passed. Installed bytes matched all 34 runtime scripts, and both host
+configuration files matched their saved checksums. The gateway retained the
+same invocation and both accelerator lanes were idle and unreserved. The
+71-entry rollback inventory verified. Its SHA-256 is
+`ece1e86a49d66ad9a84e49c2b7916dba0a1ba401c666a26da3b1710f5e2fd404`.
+[Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49184252999)

@@ -757,8 +757,32 @@ starts verified suspension and returned to a clean state.
 
 The private [lifecycle fixture](mac-omlx-child-recovery.py) provides the
 `--approved-private-supervisor-suspend` arm. It verifies executable and
-process birth before stopping or continuing the exact supervisor. Whole-host
-sleep and loss of the supervisor process remain separate acceptance checks.
+process birth before stopping or continuing the exact supervisor.
+Whole-host sleep remains open.
+
+#### Reconcile a retired oMLX supervisor
+
+The adapter records a ready-generation receipt that binds the private
+launchd run, native process identities, signed-image mount, scratch
+directory and both accelerator leases. `reconcile` previews that
+generation. `reconcile --generation UUID` requires the exact idle
+registration and two clean observations of its processes and listener
+before cleanup. The operator can then start the same registration explicitly.
+
+On the M5 Pro, the supervisor-loss fixture received an exact marker from a
+private Qwen4 listener before interrupting the verified launchd supervisor.
+The listener survived. Preview and apply refused cleanup and retained
+both lease identities. The fixture separately retired that exact
+disposable listener and confirmed Splash had exited. Explicit reconciliation
+detached the signed mount and cleared the old leases and scratch.
+One subsequent start created a second native run and a different listener.
+Both marker requests used 45 input and three output tokens. Rollback
+released the service and the temporary image was removed.
+
+The first candidate hit a transient process state during initial startup.
+The successful candidate waits for the first ready receipt after its
+explicit kickstart, then uses the full process and health checks. Whole-host
+sleep, reboot and incomplete pre-readiness receipts retain separate gates.
 
 #### Matched native oMLX speculation benchmark
 

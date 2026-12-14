@@ -69,6 +69,40 @@ class MacGpuLifecycle(unittest.TestCase):
     def identity(pid, _name):
         return (pid, 412 if pid == 437 else 1, "birth")
 
+    def recovery_fixture(self):
+        profile = self.prepare()
+        generation = "38b62135-ef43-4af4-989f-e3686f8279b0"
+        scratch = self.state / "run-pinned"
+        scratch.mkdir(mode=0o700)
+        (scratch / "image").mkdir(mode=0o700)
+        native = self.root / "native-mac-accelerator.lease"
+        lease = patch.object(MAC, "benchmark_lease", return_value=native)
+        lease.start()
+        self.addCleanup(lease.stop)
+        active = {"supervisor_pid": 412, "port": profile["port"]}
+        MAC.write_json(self.agent.active_file, active)
+        MAC.write_json(self.agent.ready_file, {**active, "pid": 437})
+        born = "2026-12-14T01:53:13"
+        processes = [
+            {"pid": 412, "parent": 1, "born": born, "executable": "/pinned/python"},
+            {"pid": 437, "parent": 412, "born": born, "executable": str(scratch / "image" / MAC.OMLX_EXECUTABLE)},
+        ]
+        with patch.object(MAC, "process_stamp", side_effect=processes), \
+                patch.object(MAC, "image_attachment", return_value="/dev/disk99s1"), \
+                patch.object(self.agent, "job", return_value={"pid": 412, "runs": 1}), \
+                self.assertRaises(MAC.CleanupFailed), MAC.mac_leases(self.model, generation=generation) as claims:
+            self.agent.record_ready_generation(profile, active, scratch, 437, generation, claims)
+            raise MAC.CleanupFailed("fixture retains the verified generation")
+        return profile, generation, scratch
+
+    @contextlib.contextmanager
+    def dead_generation(self, *, pids=True, workers=None, socket_closed=True, runs=1):
+        with patch.object(self.agent, "job", return_value={"pid": None, "runs": runs}), \
+                patch.object(MAC, "pid_is_absent", return_value=pids), \
+                patch.object(MAC, "live_runtime_processes", return_value=workers or []), \
+                patch.object(MAC, "listener_is_absent", return_value=socket_closed), patch.object(MAC.time, "sleep"):
+            yield
+
     def test_prepare_pins_private_job_and_is_idempotent(self):
         profile = self.prepare()
         self.assertEqual(self.prepare(), profile)
@@ -308,18 +342,62 @@ class MacGpuLifecycle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "model identity"):
                 MAC.verify_listener(412, port)
 
-    def test_start_registers_only_private_job_and_running_start_is_idempotent(self):
+    def test_running_start_is_idempotent(self):
         profile = self.prepare()
-        with patch.object(self.agent, "job", side_effect=[None, {"pid": None}, {"pid": 412}]), \
-                patch.object(self.agent, "snapshot", return_value={"state": "ready"}), patch.object(MAC, "command") as run:
-            self.assertEqual(self.agent.start(profile), {"state": "ready"})
-            self.assertEqual([call.args for call in run.call_args_list], [
-                (MAC.LAUNCHCTL, "bootstrap", self.agent.domain, str(self.agent.plist)),
-                (MAC.LAUNCHCTL, "kickstart", self.agent.target)])
         with patch.object(self.agent, "job", return_value={"pid": 412}), \
                 patch.object(self.agent, "snapshot", return_value={"state": "ready"}), patch.object(MAC, "command") as run:
             self.assertEqual(self.agent.start(profile), {"state": "ready"})
             run.assert_not_called()
+
+    def test_explicit_kickstart_waits_for_receipt_and_retries_native_io_wait(self):
+        profile = self.prepare()
+        active = {"supervisor_pid": 412, "port": profile["port"]}
+        process_reads = []
+        sleeps = []
+
+        def run(*args, **kwargs):
+            if args[0] != "/bin/ps":
+                return self.output()
+            self.assertTrue(self.agent.ready_file.is_file())
+            pid = int(args[args.index("-p") + 1])
+            process_reads.append(pid)
+            state = "U" if len(process_reads) == 1 else "S"
+            parent = 412 if pid == 437 else 1
+            return self.output(f"{pid} {parent} {os.getuid()} {state} Mon Dec 14 01:53:13 2026\n")
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 1:
+                MAC.write_json(self.agent.active_file, active)
+                MAC.write_json(self.agent.ready_file, {**active, "pid": 437})
+
+        running = {"pid": 412}
+        with patch.object(self.agent, "job", side_effect=[None, {"pid": None}, *[running] * 4]), \
+                patch.object(MAC, "command", side_effect=run) as command, \
+                patch.object(MAC.time, "sleep", side_effect=sleep), patch.object(MAC, "verify_listener") as probe:
+            self.assertEqual(self.agent.start(profile)["pid"], 437)
+        self.assertEqual(sleeps, [0.25, 0.25])
+        self.assertEqual(process_reads, [412, 412, 437, 412, 437])
+        probe.assert_called_once_with(437, profile["port"])
+        self.assertEqual([call.args for call in command.call_args_list if call.args[0] == MAC.LAUNCHCTL], [
+            (MAC.LAUNCHCTL, "bootstrap", self.agent.domain, str(self.agent.plist)),
+            (MAC.LAUNCHCTL, "kickstart", self.agent.target)])
+
+    def test_existing_unverified_job_does_not_get_startup_wait_or_launchd_mutation(self):
+        profile = self.prepare()
+        running = {"pid": 412}
+        for state, error in (("U", "not runnable"), ("T+", "suspended")):
+            with self.subTest(state=state), patch.object(self.agent, "job", return_value=running), \
+                    patch.object(MAC, "command", return_value=self.output(
+                        f"412 1 {os.getuid()} {state} Mon Dec 14 01:53:13 2026\n")) as command, \
+                    patch.object(MAC.time, "sleep") as sleep, patch.object(MAC, "verify_listener") as probe:
+                with self.assertRaisesRegex(ValueError, error):
+                    self.agent.start(profile)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.agent.snapshot(profile, running)
+                self.assertEqual([call.args[0] for call in command.call_args_list], ["/bin/ps", "/bin/ps"])
+                sleep.assert_not_called()
+                probe.assert_not_called()
 
     def test_start_failure_boots_out_only_new_service(self):
         profile = self.prepare()
@@ -388,6 +466,185 @@ class MacGpuLifecycle(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "without a clean exit receipt"):
                 self.agent.stop()
         self.assertEqual(MAC.read_json(self.agent.active_file), {"supervisor_pid": 412})
+
+    def test_exact_ready_generation_previews_then_detaches_and_releases_only_its_resources(self):
+        profile, generation, scratch = self.recovery_fixture()
+        evidence = self.agent.recovery_file.read_bytes()
+        native, compat = MAC.lease_paths(self.model)
+        unrelated = self.state / "unrelated.txt"
+        unrelated.write_bytes(b"keep")
+        attached = True
+
+        def detach(*args, **kwargs):
+            nonlocal attached
+            self.assertEqual(args, (MAC.HDIUTIL, "detach", str(scratch / "image")))
+            attached = False
+
+        def mount(*_):
+            return "/dev/disk99s1" if attached else None
+
+        with self.dead_generation(), patch.object(MAC, "image_attachment", side_effect=mount), \
+                patch.object(MAC, "command", side_effect=detach) as effects:
+            self.assertEqual(self.agent.reconcile(profile, None), {"state": "reconcilable", "generation": generation})
+            effects.assert_not_called()
+            self.assertEqual(self.agent.recovery_file.read_bytes(), evidence)
+            self.assertTrue(scratch.is_dir() and native.is_dir() and compat.is_dir())
+            self.assertEqual(self.agent.reconcile(profile, generation), {"state": "reconciled", "generation": generation})
+            effects.assert_called_once()
+        self.assertFalse(any(path.exists() for path in (scratch, native, compat, *self.agent.run_records())))
+        self.assertTrue(self.agent.profile_file.exists() and self.agent.plist.exists())
+        self.assertEqual(unrelated.read_bytes(), b"keep")
+
+    def test_reconciliation_refuses_live_mismatched_or_unapproved_generations_without_mutation(self):
+        profile, generation, scratch = self.recovery_fixture()
+        evidence = self.agent.recovery_file.read_bytes()
+        native, compat = MAC.lease_paths(self.model)
+        for condition, reason in (({"pids": False}, "not been proven absent"), ({"workers": [243]}, "runtime process"),
+                                  ({"socket_closed": False}, "private-port listener"), ({"runs": 2}, "live, absent or replaced")):
+            with self.subTest(condition=condition), self.dead_generation(**condition), \
+                    patch.object(MAC, "image_attachment", return_value="/dev/disk99s1"), \
+                    patch.object(MAC, "command") as effects, patch.object(MAC.os, "kill") as signals:
+                preview = self.agent.reconcile(profile, None)
+                self.assertEqual(preview["state"], "blocked")
+                self.assertIn(reason, preview["reason"])
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.agent.reconcile(profile, generation)
+                effects.assert_not_called()
+                signals.assert_not_called()
+            self.assertEqual(evidence, self.agent.recovery_file.read_bytes())
+            self.assertTrue(scratch.is_dir() and native.is_dir() and compat.is_dir())
+        with patch.object(MAC, "image_attachment") as inspect:
+            with self.assertRaisesRegex(ValueError, "explicitly approved"):
+                self.agent.reconcile(profile, "da0d603a-93bd-4a2d-b2af-caf8ae047ff6")
+        inspect.assert_not_called()
+
+    def test_partial_initial_receipt_or_unmarked_lease_never_authorizes_cleanup(self):
+        profile, generation, scratch = self.recovery_fixture()
+        native, compat = MAC.lease_paths(self.model)
+        (native / "owner.json").unlink()
+        with self.dead_generation(), patch.object(MAC, "image_attachment", return_value="/dev/disk99s1"), \
+                patch.object(MAC, "command") as effects:
+            self.assertEqual(self.agent.reconcile(profile, None)["state"], "blocked")
+            with self.assertRaises(OSError):
+                self.agent.reconcile(profile, generation)
+            self.agent.ready_file.unlink()
+            self.assertEqual(self.agent.reconcile(profile, None)["state"], "blocked")
+            with self.assertRaises(OSError):
+                self.agent.reconcile(profile, generation)
+            effects.assert_not_called()
+        self.assertTrue(scratch.is_dir() and native.is_dir() and compat.is_dir())
+
+    def test_exact_generation_does_not_detach_a_replaced_device_or_delete_rebound_scratch(self):
+        profile, generation, scratch = self.recovery_fixture()
+        native, compat = MAC.lease_paths(self.model)
+        with self.dead_generation(), patch.object(MAC, "image_attachment", return_value="/dev/disk100s1"), \
+                patch.object(MAC, "command") as effects:
+            with self.assertRaisesRegex(ValueError, "changed device"):
+                self.agent.reconcile(profile, generation)
+            effects.assert_not_called()
+        previous = scratch.with_name("preserved-run")
+        scratch.rename(previous)
+        scratch.mkdir(mode=0o700)
+        with self.dead_generation(), patch.object(MAC, "image_attachment") as inspect:
+            with self.assertRaisesRegex(ValueError, "changed identity"):
+                self.agent.reconcile(profile, generation)
+            inspect.assert_not_called()
+        self.assertTrue(native.is_dir() and compat.is_dir() and scratch.is_dir() and previous.is_dir())
+
+    def test_explicit_cleanup_can_resume_after_its_own_scratch_and_one_lease_are_gone(self):
+        profile, generation, scratch = self.recovery_fixture()
+        record = MAC.read_json(self.agent.recovery_file)
+        native, compat = MAC.lease_paths(self.model)
+        record["phase"] = "reconciling"
+        MAC.write_json(self.agent.recovery_file, record)
+        (scratch / "image").rmdir()
+        scratch.rmdir()
+        MAC.release_lease(record["leases"][1])
+        with self.dead_generation(), patch.object(MAC, "image_attachment", return_value=None), \
+                patch.object(MAC, "command") as effects:
+            self.assertEqual(self.agent.reconcile(profile, generation)["state"], "reconciled")
+        effects.assert_not_called()
+        self.assertFalse(any(path.exists() for path in (native, compat, *self.agent.run_records())))
+
+    def test_conflicting_native_launch_invalidates_stale_journal_and_keeps_old_ownership(self):
+        profile, generation, scratch = self.recovery_fixture()
+        native, compat = MAC.lease_paths(self.model)
+        with patch.object(self.agent, "job", return_value={"pid": os.getpid()}), patch.object(self.agent, "run_model") as run:
+            with self.assertRaisesRegex(RuntimeError, "previous Mac GPU run has unresolved state"):
+                self.agent.serve(profile)
+        run.assert_not_called()
+        self.assertEqual(MAC.read_json(self.agent.recovery_file)["phase"], "conflict")
+        with self.dead_generation():
+            with self.assertRaisesRegex(ValueError, "receipt is incomplete or changed"):
+                self.agent.reconcile(profile, generation)
+        self.assertTrue(scratch.is_dir() and native.is_dir() and compat.is_dir())
+
+    def test_failed_claim_only_recovers_its_own_empty_lock_directory(self):
+        native = self.root / "native-mac-accelerator.lease"
+        renamed = self.root / "old-lock"
+        generation = "38b62135-ef43-4af4-989f-e3686f8279b0"
+        with patch.object(MAC, "benchmark_lease", return_value=native), \
+                patch.object(MAC, "write_json", side_effect=OSError("cannot write marker")):
+            with self.assertRaisesRegex(OSError, "cannot write marker"), MAC.mac_leases(self.model, generation=generation):
+                self.fail("unowned lock should not admit a worker")
+        self.assertFalse(native.exists())
+
+        def replaced(*_args, **_kwargs):
+            native.rename(renamed)
+            native.mkdir(mode=0o700)
+            raise OSError("cannot write marker")
+
+        with patch.object(MAC, "benchmark_lease", return_value=native), patch.object(MAC, "write_json", side_effect=replaced):
+            with self.assertRaisesRegex(MAC.CleanupFailed, "failed Mac accelerator claim"), \
+                    MAC.mac_leases(self.model, generation=generation):
+                self.fail("replacement lock should not admit a worker")
+        self.assertTrue(native.is_dir() and renamed.is_dir())
+
+    def test_unproven_native_or_lease_teardown_preserves_the_complete_ready_journal(self):
+        for result in ("native-failure", "lease-failure"):
+            with self.subTest(result=result):
+                profile = self.prepare()
+                native = self.root / f"{result}.lease"
+                compat = self.model.parent / ".qwen4-ane-coexistence-lock"
+                expected_blobs = {}
+
+                def leave_receipt(profile, active, stopping, generation, leases):
+                    scratch = self.state / f"run-{result}"
+                    scratch.mkdir(mode=0o700)
+                    (scratch / "image").mkdir(mode=0o700)
+                    self.agent.record_ready_generation(profile, active, scratch, 437, generation, leases)
+                    MAC.write_json(self.agent.ready_file, {**active, "pid": 437})
+                    for path in self.agent.run_records():
+                        expected_blobs[path] = path.read_bytes()
+                    if result == "native-failure":
+                        raise MAC.CleanupFailed("unable to prove the native runtime exited")
+                    token = MAC.read_json(compat / "owner.json")
+                    MAC.write_json(compat / "owner.json", {**token, "token": "da0d603a-93bd-4a2d-b2af-caf8ae047ff6"})
+
+                def stamp(pid, _name):
+                    executable = "/pinned/python" if pid != 437 else str(
+                        self.state / f"run-{result}" / "image" / MAC.OMLX_EXECUTABLE)
+                    return {"pid": pid, "parent": 1 if pid != 437 else os.getpid(),
+                            "born": "2026-12-14T01:53:13", "executable": executable}
+
+                def job(*, with_runs=False):
+                    return {"pid": os.getpid(), "runs": 1} if with_runs else {"pid": os.getpid()}
+
+                with patch.object(self.agent, "job", side_effect=job), patch.object(MAC.signal, "signal"), \
+                        patch.object(MAC, "memory_pressure", return_value=1), \
+                        patch.object(MAC, "benchmark_lease", return_value=native), \
+                        patch.object(MAC, "process_stamp", side_effect=stamp), \
+                        patch.object(MAC, "image_attachment", return_value="/dev/disk99s1"), \
+                        patch.object(self.agent, "run_model", side_effect=leave_receipt), \
+                        self.assertRaises(MAC.CleanupFailed):
+                    self.agent.serve(profile)
+                self.assertEqual(len(expected_blobs), 3)
+                self.assertEqual({path: path.read_bytes() for path in expected_blobs}, expected_blobs)
+                self.assertTrue(native.is_dir() and compat.is_dir())
+                for path in expected_blobs:
+                    path.unlink()
+                (compat / "owner.json").unlink()
+                compat.rmdir()
 
     def test_lease_collision_preserves_other_owner_and_native_cleanup_failure_retains_locks(self):
         native = self.root / "native-mac-accelerator.lease"

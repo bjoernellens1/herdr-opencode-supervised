@@ -97,6 +97,19 @@ def process(pid):
     return Process(*(int(item) for item in fields[:3]), born, fields[8], executable_path(pid))
 
 
+def present_pid(pid):
+    observed = run_command(PS, "-p", str(pid), "-o", "pid=", timeout=4, check=False)
+    if observed.returncode == 1 and not observed.stdout.strip() and not observed.stderr.strip():
+        return False
+    require(observed.returncode == 0 and observed.stdout.strip() == str(pid),
+            "native process inventory is unavailable")
+    return True
+
+
+def observed_process(pid):
+    return process(pid) if present_pid(pid) else None
+
+
 def is_stopped(pid):
     observed = run_command(PS, "-p", str(pid), "-o", "stat=", timeout=4).stdout.strip()
     require(re.fullmatch(r"[A-Za-z][A-Za-z0-9+<>-]*", observed), "native process state is unavailable")
@@ -333,6 +346,92 @@ class Fixture:
                       original_job_ready_after_continue=True, launchd_runs=runs, model_requests=0,
                       stop_released_listener_and_leases=True)
 
+    def wait_for_dead_supervisor(self, supervisor):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            job = self.agent.job()
+            require(job is not None and job["pid"] in (None, supervisor.pid),
+                    "the disposable launchd registration changed during the fault")
+            if job["pid"] is None and not present_pid(supervisor.pid):
+                return
+            time.sleep(.15)
+        raise RuntimeError("launchd did not observe the original supervisor exit")
+
+    def retire_disposable_orphan(self, child, scratch, leases):
+        actual = observed_process(child.pid)
+        if actual is None:
+            return
+        expected = Process(child.pid, 1, child.uid, child.born, child.command, child.executable)
+        require(actual == expected and self.agent.job() == {"pid": None} and self.lease_identity() == leases,
+                "the surviving listener is not the exact adopted disposable child")
+        verify_image(scratch / "image", self.args.image)
+        self.probe["verify_listener"](child.pid, self.port)
+        require(process(child.pid) == expected, "the native orphan changed at the final observation")
+        # This is the fixture's previously owned disposable child. The adapter only reconciles after it exits.
+        os.kill(child.pid, signal.SIGTERM)
+        self.wait_for_private_runtime_exit(child, scratch)
+
+    def wait_for_private_runtime_exit(self, child, scratch):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if not present_pid(child.pid) and not self.adapter["live_runtime_processes"](scratch, child.pid):
+                self.require_listener_closed()
+                return
+            time.sleep(.2)
+        raise RuntimeError("the disposable leaf or detached Splash remained after scoped teardown")
+
+    def qualify_dead_supervisor(self, report, pins):
+        status = self.cli("start")
+        first = self.runtime(status, pins)
+        supervisor, child, scratch = first
+        leases = self.lease_identity()
+        runs = self.run_count()
+        require(len(leases) == 2 and runs == 1 and not self.loaded(),
+                "the disposable launch must start unloaded and own both accelerator leases")
+        report["first_marker"] = self.completion(child)
+        recovery_record = self.state / "recovery.json"
+        recovery_bytes = recovery_record.read_bytes()
+        generation = json.loads(recovery_bytes)["generation"]
+        require(isinstance(generation, str) and generation, "ready generation receipt is missing")
+        live_preview = self.cli("reconcile")
+        require(live_preview.get("generation") == generation and live_preview.get("state") == "blocked",
+                "reconciliation did not recognize and preserve the live private generation")
+        require(self.runtime(status, pins) == first, "native ownership changed before supervisor loss")
+        self.supervisor_signal(supervisor, signal.SIGKILL)
+        self.wait_for_dead_supervisor(supervisor)
+        require(self.run_count() == runs and self.lease_identity() == leases
+                and recovery_record.read_bytes() == recovery_bytes,
+                "supervisor death changed the original run or lease receipt")
+        survivor = observed_process(child.pid)
+        preview = self.cli("reconcile")
+        require(preview["generation"] == generation and self.lease_identity() == leases
+                and recovery_record.read_bytes() == recovery_bytes, "preview changed durable custody")
+        if survivor is not None:
+            require(preview["state"] == "blocked", "a surviving native listener was offered for reconciliation")
+            blocked = self.adapter_command("reconcile", "--generation", generation, timeout=15, check=False)
+            require(blocked.returncode != 0 and self.lease_identity() == leases
+                    and recovery_record.read_bytes() == recovery_bytes, "apply touched a surviving orphan")
+            self.retire_disposable_orphan(child, scratch, leases)
+        else:
+            self.wait_for_private_runtime_exit(child, scratch)
+        require(self.cli("reconcile") == {"state": "reconcilable", "generation": generation},
+                "the exact stale generation did not become reconcilable")
+        reconciled = self.cli("reconcile", "--generation", generation)
+        require(reconciled.get("state") == "reconciled" and reconciled.get("generation") == generation,
+                "reconciliation did not settle the exact approved generation")
+        self.resources_gone(first)
+        require(self.agent.job() == {"pid": None} and self.run_count() == runs and not recovery_record.exists(),
+                "reconciliation did not preserve the idle native registration")
+        second = self.runtime(self.cli("start"), pins)
+        require(self.run_count() == runs + 1 and {supervisor.pid, child.pid}.isdisjoint({second[0].pid, second[1].pid})
+                and not self.loaded(), "explicit restart did not obtain one new unloaded native run")
+        report["restarted_marker"] = self.completion(second[1])
+        self.cli("stop")
+        self.resources_gone(second)
+        report.update(exact_supervisor_loss=True, orphan_survived=survivor is not None,
+                      passive_reconciliation_verified=True, original_leases_preserved_before_apply=True,
+                      launchd_runs_before_explicit_restart=runs, launchd_runs_after_explicit_restart=runs + 1)
+
     def qualify(self, report, pins):
         first_status = self.cli("start")
         first = self.runtime(first_status, pins)
@@ -390,6 +489,7 @@ def main():
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--approved-private-child-loss", action="store_true")
     modes.add_argument("--approved-private-supervisor-suspend", action="store_true")
+    modes.add_argument("--approved-private-supervisor-loss", action="store_true")
     for name in ("adapter", "probe", "state", "out", *INPUT_FILES):
         parser.add_argument(f"--{name.replace('_', '-')}", type=Path, required=True)
     parser.add_argument("--adapter-sha256", required=True)
@@ -421,6 +521,8 @@ def main():
         report["prepared_plist_sha256"] = hashlib.sha256(pins[1]).hexdigest()
         if args.approved_private_supervisor_suspend:
             fixture.qualify_suspended_supervisor(report, pins)
+        elif args.approved_private_supervisor_loss:
+            fixture.qualify_dead_supervisor(report, pins)
         else:
             fixture.qualify(report, pins)
         report["accepted"] = True

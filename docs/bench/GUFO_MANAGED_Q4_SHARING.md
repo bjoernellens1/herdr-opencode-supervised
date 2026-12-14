@@ -297,6 +297,31 @@ The first attempt returned a seed with extra text and failed the exact
 transcript check after one request. The passing attempt reused the
 qualified seed and recall prompts from the healthy-sharing probe.
 
+### Acknowledge the physical report from the original Codex session
+
+```bash
+hos experiment --managed-gateway -- /usr/bin/python3 -B docs/bench/gufo-managed-q4-sharing.py \
+  --approved-managed-window --pi-codex-ack /absolute/path/to/codex \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pi-installation
+```
+
+On 2026-12-14, the composed 128K single-slot Q4/MTP run passed on
+installed HOS `4e515a1`, Gufo 0.41.0, Pi 1.10.0 and native Codex
+0.177.4. The retiring worker and Gufo task 2 were active across the
+approved generation-3 claim. The checkpoint preserved a pending operator
+decision and both assignments. The retired registration and report were
+fenced. The physical successor recalled the seed in the same Pi UUID
+and transcript inode.
+
+The installed one-shot launcher resumed the original Codex thread and
+appended to the same rollout inode, attested the exact checkpoint, and
+acknowledged one successor report in the same SQLite ledger. The original
+seed report stayed pending. Codex used five scripted responses confined
+to private loopback. Native Gufo journal IDs `r19`, `r45` and `r67`
+matched after ordinary idle unload. Both GPU locks released, with
+73.680 GiB minimum sampled available memory. The receipt SHA-256 is
+`6f7cf8bc4eb8a6535df12a7f55725534b15fc944c745c32e0b595fc774a0cff7`.
+
 ## Gateway-owned process loss with a native Pi worker
 
 Use a separately approved ordinary managed benchmark window for the fault

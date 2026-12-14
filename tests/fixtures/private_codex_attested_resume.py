@@ -59,17 +59,17 @@ def native_accessibility_preference_only(before, after):
     return previous == current
 
 
-def once_launches():
-    database = (ROOT / "supervisor/supervisor.db").as_uri() + "?mode=ro"
+def once_launches(state=None, project=PROJECT):
+    database = ((state or ROOT / "supervisor") / "supervisor.db").as_uri() + "?mode=ro"
     try:
         with contextlib.closing(sqlite3.connect(database, uri=True)) as db:
             rows = db.execute(
                 "SELECT generation, holder, provider, attempt, checkpoint_sequence, enrollment, session,"
                 " approval_sha256, launch_sha256 FROM cloud_resume_launches WHERE project=? ORDER BY generation",
-                (PROJECT,),
+                (project,),
             ).fetchall()
             journal = db.execute("SELECT COUNT(*) FROM journal WHERE project=? AND event='cloud_resume_launch_reserved'",
-                                 (PROJECT,)).fetchone()[0]
+                                 (project,)).fetchone()[0]
     except sqlite3.Error as error:
         raise RuntimeError("the private launcher reservation ledger is unavailable") from error
     require(len(rows) == journal and all(re.fullmatch(r"[a-f0-9]{64}", digest)
@@ -154,7 +154,7 @@ class ResumeResponses(FixtureResponses):
             scope = server.operator_scope
             expected = tuple(scope[key] for key in ("generation", "holder", "provider", "attempt",
                                                     "checkpoint_sequence", "enrollment", "session"))
-            reserved = once_launches()
+            reserved = once_launches(getattr(server, "supervisor_state", None), scope["project"])
             require(reserved and reserved[-1][:-2] == expected,
                     "native provider arrived before the exact committed reservation")
         (receipt,) = list(server.launch_temp.glob("hos-codex-resume-*/resume-attestation.json"))

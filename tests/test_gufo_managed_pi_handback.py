@@ -1,9 +1,13 @@
 """CPU checks for the installed Pi handback acceptance boundary."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import runpy
+import sqlite3
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -12,9 +16,65 @@ BENCH = Path(__file__).resolve().parents[1] / "docs/bench"
 HANDOFF = runpy.run_path(str(BENCH / "gufo-managed-pi-handback.py"))
 SHARING = runpy.run_path(str(BENCH / "gufo-managed-q4-sharing.py"))
 RESTART = runpy.run_path(str(BENCH / "gufo-managed-worker-restart.py"))
+CODEX_ACK = runpy.run_path(str(BENCH / "gufo-managed-codex-ack.py"))
 
 
 class PhysicalHandbackGate(unittest.TestCase):
+    def test_codex_ack_cli_selects_only_the_existing_scoped_inflight_arm(self):
+        codex, hc, pi = Path("/private/codex"), Path("/private/hc"), Path("/private/pi")
+        flags = ["probe", "--approved-managed-window", "--pi-codex-ack", str(codex), "--hc", str(hc), "--pi-prefix", str(pi)]
+        probe = Mock(return_value={"passed": True})
+        with patch.dict(SHARING["main"].__globals__, live_probe=probe), patch.object(SHARING["sys"], "argv", flags), \
+                patch.object(SHARING["signal"], "signal"), patch("builtins.print"):
+            self.assertEqual(SHARING["main"](), 0)
+        probe.assert_called_once_with(None, False, False, process_loss=None, shared_pi=None, operator_default=False,
+                                      inflight_pi=(hc, pi), codex_ack=codex)
+
+    def test_codex_ack_rejects_replaced_native_seed_before_controller_or_launcher(self):
+        root = Path(__file__).parent
+        path = root / Path(__file__).name
+        info = path.stat()
+        command = Mock()
+        request = {"seed": {"rollout": str(path), "inode": [info.st_dev, info.st_ino], "bytes": info.st_size,
+                            "sha256": "0" * 64}}
+        with self.assertRaisesRegex(RuntimeError, "original native Codex rollout changed"):
+            CODEX_ACK["acknowledge"](root, root, root, SimpleNamespace(), request, command, "fixture", "reply", Mock())
+        command.assert_not_called()
+
+    def test_codex_ack_requires_official_one_shot_and_same_ledger_continuation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "rollout.jsonl"
+            original = b'{"type":"session_meta"}\n'
+            path.write_bytes(original)
+            info = path.stat()
+            seed = {"rollout": str(path), "inode": [info.st_dev, info.st_ino], "bytes": len(original),
+                    "sha256": hashlib.sha256(original).hexdigest(), "session": "session", "scripted_requests": 1}
+            request = {"seed": seed, "holder": "codex:private", "attempt": "attempt", "sequence": 2,
+                       "project": "test", "enrollment": "enrollment", "pending_reports": [{"id": "seed"}, {"id": "pi"}]}
+            server = SimpleNamespace(error=None)
+
+            def command(*argv):
+                if "cloud-session-resume-check" in argv:
+                    return json.dumps({"session": "session", "enrollment": "enrollment"})
+                self.assertIn(root / "hos-cloud-resume", argv)
+                self.assertIn("--once", argv)
+                self.assertIn("--approve", argv)
+                server.posts = server.requests = server.step = 4
+                server.operator_observed = ("scoped", "receipt")
+                path.write_bytes(original + b'{"type":"resumed"}\n')
+                return '\n'.join(map(json.dumps, [{"thread_id": "session"}, {"item": {"text": "acknowledged"}}]))
+
+            with sqlite3.connect(root / "supervisor.db") as db:
+                db.execute("CREATE TABLE cloud_session_continuations (project, generation, attempt, checkpoint_sequence,"
+                           " enrollment, original_generation)")
+                db.execute("INSERT INTO cloud_session_continuations VALUES ('test', 3, 'attempt', 2, 'enrollment', 1)")
+            launches = Mock(return_value=[(3, "codex:private", "codex", "attempt", 2, "enrollment", "session", "a", "b")])
+            result = CODEX_ACK["acknowledge"](root, root, root, server, request, command, "fixture", "acknowledged", launches)
+            self.assertEqual(result["native_codex_acknowledged_report"], "pi")
+            self.assertEqual(result["native_codex_scripted_requests"], 5)
+            launches.assert_called_once_with(root, "test")
+
     def test_seed_diagnostic_keeps_exact_matching_and_hides_the_response(self):
         marker = "HOS-RESTART-1234ABCD"
         prompt = RESTART["seed_marker_prompt"](marker, padded=True)

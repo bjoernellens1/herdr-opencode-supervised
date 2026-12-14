@@ -241,10 +241,17 @@ Q4 lane. The fixture supplies `--share` and verifies that HOS records Pi,
 then checks the same two turns, session continuity and cleanup.
 
 ```bash
-/usr/bin/python3 -B docs/bench/gufo-managed-q4-sharing.py \
+hos experiment --managed-gateway -- /usr/bin/python3 -B docs/bench/gufo-managed-q4-sharing.py \
   --approved-managed-window --shared-pi --operator-default \
   --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pi-installation
 ```
+
+The wrapper holds the normal GPU agent-slot lease until the driver exits.
+The installed gateway owns the GPU lease and unloads through its normal idle
+timeout. Use a dedicated managed window. The driver validates the inherited
+descriptor and verifies that only the two expected inference requests reached
+the managed invocation. It records `managed_gateway_experiment_agent_slot`
+when the wrapper supplied the lease.
 
 CPU coverage verifies both public entry points and the OpenCode fallback
 when the owner check fails. The installed implicit-selection run remains

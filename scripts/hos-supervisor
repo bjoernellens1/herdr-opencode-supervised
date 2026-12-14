@@ -80,6 +80,18 @@ CREATE TABLE IF NOT EXISTS activation_launches(
         OR (state = 'submitted' AND submission_id IS NOT NULL AND observed_terminal IS NULL)
         OR (state = 'ready' AND submission_id IS NOT NULL AND observed_terminal IS NOT NULL)
         OR (state = 'absent' AND (submission_id IS NULL) = (observed_terminal IS NULL))));
+CREATE TRIGGER IF NOT EXISTS activation_launch_fences_owner_update
+BEFORE UPDATE ON owner
+WHEN OLD.state = 'activation_pending'
+ AND (NEW.project IS NOT OLD.project OR NEW.holder IS NOT OLD.holder
+      OR NEW.generation IS NOT OLD.generation OR NEW.state IS NOT OLD.state
+      OR NEW.pending_holder IS NOT OLD.pending_holder)
+ AND EXISTS (SELECT 1 FROM activation_launches
+             WHERE project = OLD.project AND generation = OLD.generation
+               AND local_holder = OLD.pending_holder AND state IN ('prepared', 'submitted'))
+BEGIN
+    SELECT RAISE(ABORT, 'managed activation must settle before its pending owner can change');
+END;
 CREATE TABLE IF NOT EXISTS activation_cancellations(
     project TEXT NOT NULL, id TEXT NOT NULL, generation INTEGER NOT NULL,
     local_holder TEXT NOT NULL, backend TEXT NOT NULL, profile TEXT NOT NULL,
@@ -1904,7 +1916,7 @@ def cmd_activation_finalize(args):
         if launch is not None:
             if outcome != "unknown":
                 raise Conflict("managed activation requires an exact launch finalization receipt")
-            if terminal is not None and (launch["state"] != "submitted" or not NATIVE_TERMINAL.fullmatch(terminal)):
+            if terminal is not None and terminal != attempt["terminal"]:
                 raise Conflict("unknown observation does not match the managed launch terminal")
         result = activation_attempt(activate_outcome(db, attempt, table, outcome, terminal, time.time()))
     print(json.dumps(result))
@@ -1927,9 +1939,10 @@ def activation_launch_receipt(args, *, finalizing=False):
         submission = receipt["submission_id"]
         if ((submission is not None and not handover_match(submission, native_id))
                 or any(value is not None and not handover_match(value, NATIVE_TERMINAL) for value in (terminal, observed))
-                or outcome not in ("ready", "absent")
+                or outcome not in ("ready", "absent", "unknown")
                 or (outcome == "ready" and (terminal is None or terminal != observed))
-                or (outcome == "absent" and terminal is not None)):
+                or (outcome == "absent" and terminal is not None)
+                or (outcome == "unknown" and terminal != observed)):
             raise Usage("invalid activation launch outcome")
     return receipt
 
@@ -1982,9 +1995,12 @@ def cmd_activation_launch_grant(args):
     return EXIT_OK
 
 
-def settle_activation_launch(db, launch, outcome, observed):
+def set_activation_launch_outcome(db, launch, outcome, observed):
     db.execute("UPDATE activation_launches SET state=?, observed_terminal=? WHERE project=? AND id=?",
                (outcome, observed, launch["project"], launch["id"]))
+
+
+def journal_activation_launch_outcome(db, launch, outcome, observed):
     journal(db, launch["project"], "activation_launch_settled",
             {"id": launch["id"], "submission_id": launch["submission_id"], "outcome": outcome, "observed_terminal": observed})
 
@@ -1992,7 +2008,7 @@ def settle_activation_launch(db, launch, outcome, observed):
 def cmd_activation_launch_finalize(args):
     receipt = activation_launch_receipt(args, finalizing=True)
     outcome, terminal, observed = (receipt[key] for key in ("outcome", "terminal", "observed_terminal"))
-    final = "active" if outcome == "ready" else "rolled_back"
+    final = {"ready": "active", "absent": "rolled_back"}.get(outcome)
     with connect(args.project) as db:
         db.execute("BEGIN IMMEDIATE")
         attempt, table, launch = matching_activation_launch(db, receipt)
@@ -2003,15 +2019,20 @@ def cmd_activation_launch_finalize(args):
                 raise Conflict("activation launch has a different settled receipt")
         else:
             if launch["state"] == "prepared":
-                if outcome != "absent" or observed is not None or attempt["terminal"] is not None:
-                    raise Conflict("prepared launch can only settle absent without a native terminal")
+                if outcome == "ready" or observed is not None or attempt["terminal"] is not None:
+                    raise Conflict("prepared launch cannot have a native terminal")
             elif observed is None or attempt["terminal"] not in (None, observed):
                 raise Conflict("submitted launch requires evidence for its exact native terminal")
             if outcome == "ready":
                 require_policy_transition("local_bootstrap" if table == "local_bootstraps" else "quota_activation")
+            # The durable owner trigger also protects the pending generation from older controllers.
+            if final is not None:
+                set_activation_launch_outcome(db, launch, outcome, observed)
             attempt = activate_outcome(db, attempt, table, outcome, terminal, time.time())
             if attempt["state"] == final:
-                settle_activation_launch(db, launch, outcome, observed)
+                journal_activation_launch_outcome(db, launch, outcome, observed)
+            elif final is not None:
+                set_activation_launch_outcome(db, launch, launch["state"], launch["observed_terminal"])
     print(json.dumps(activation_attempt(attempt)))
     return EXIT_OK
 
@@ -2114,9 +2135,11 @@ def cmd_activation_cancel_resolve(args):
             launch = cancellation_launch(db, receipt, "submitted")
             db.execute("UPDATE activation_cancellations SET state='resolved', exit_sha256=? WHERE project=? AND id=?",
                        (receipt["exit_sha256"], args.project, receipt["id"]))
+            if launch is not None:
+                set_activation_launch_outcome(db, launch, "absent", receipt["terminal"])
             attempt = activate_outcome(db, attempt, table, "absent", None, time.time())
             if launch is not None:
-                settle_activation_launch(db, launch, "absent", receipt["terminal"])
+                journal_activation_launch_outcome(db, launch, "absent", receipt["terminal"])
             journal(db, args.project, "activation_cancel_resolved", {"id": receipt["id"], "cancel_id": receipt["cancel_id"],
                                                                     "exit_sha256": receipt["exit_sha256"]})
     print(json.dumps(activation_attempt(attempt)))

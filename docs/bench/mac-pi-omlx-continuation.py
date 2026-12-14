@@ -20,6 +20,8 @@ import uuid
 SMOKE = runpy.run_path(str(Path(__file__).with_name("mac-pi-omlx-smoke.py")))
 MODEL = SMOKE["MODEL"]
 CONTEXT = SMOKE["CONTEXT"]
+REVIEW_SEED = 20261213
+REVIEW_ANSWER = ["yes", "no", "yes", "no", "no"]
 SOURCE = "hos-plan-attribution"
 SOURCE_SHA256 = SMOKE["SOURCE_SHA256"]
 PRIVATE_LIMIT = 1024 * 1024
@@ -152,12 +154,13 @@ def session_record(sessions, workspace, prompt, previous=None):
     return {"path": path, "id": sid, "identity": identity, "bytes": data}
 
 
-def parse_turn(stdout, expected_tools):
+def parse_turn(stdout, expected_tools, *, allowed_tools=None):
     rows = [json.loads(line) for line in stdout.splitlines() if line.startswith(b"{")]
     messages = [row["message"] for row in rows if row.get("type") == "message_end"
                 and row.get("message", {}).get("role") == "assistant"]
     tools = [(row.get("toolName"), row.get("isError")) for row in rows if row.get("type") == "tool_execution_end"]
-    allowed = all(name in expected_tools and error is False for name, error in tools)
+    allowed_tools = expected_tools if allowed_tools is None else allowed_tools
+    allowed = all(name in allowed_tools and error is False for name, error in tools)
     tools_used = all(any(name == tool for name, _ in tools) for tool in expected_tools)
     finish = [row.get("stopReason") for row in messages]
     usage = [row.get("usage") for row in messages]
@@ -175,8 +178,58 @@ def parse_turn(stdout, expected_tools):
             "native_metadata_passed": bool(allowed and tools_used and native and finish[-1] == "stop")}
 
 
+def review_reads(stdout, target, source):
+    rows = [json.loads(line) for line in stdout.splitlines() if line.startswith(b"{")]
+    pending = {}
+    seen = set()
+    errors = {"directory": 0, "protected": 0, "other": 0}
+    verified = []
+    lines = source.decode("utf-8").split("\n")
+    for row in rows:
+        event = row.get("type")
+        if event not in {"tool_execution_start", "tool_execution_end"}:
+            continue
+        token = row.get("toolCallId")
+        require(isinstance(token, str) and token, "missing native review tool call identity")
+        if event == "tool_execution_start":
+            require(token not in seen, "duplicate native review tool call")
+            seen.add(token)
+            pending[token] = row
+            continue
+        start = pending.pop(token, None)
+        name, failed = row.get("toolName"), row.get("isError")
+        require(start is not None and name == start.get("toolName") and type(failed) is bool,
+                "mismatched native review tool result")
+        if name != "read":
+            continue
+        text = text_content(row.get("result") or {})
+        if failed:
+            errno = text.partition(":")[0]
+            reason = {"EISDIR": "directory", "EPERM": "protected", "EACCES": "protected"}.get(errno, "other")
+            errors[reason] += 1
+            continue
+        arguments = start.get("args")
+        require(isinstance(arguments, dict) and isinstance(arguments.get("path"), str),
+                "successful review read lacks its exact input")
+        path = Path(os.path.normpath(target.parent / arguments["path"]))
+        offset, limit = arguments.get("offset", 1), arguments.get("limit")
+        if path != target or type(offset) is not int or (limit is not None and (type(limit) is not int or limit < 1)):
+            continue
+        first = max(0, offset - 1)
+        end = len(lines) if limit is None else min(len(lines), first + limit)
+        if first > 13 or end < 55:
+            continue
+        content = "\n".join(lines[first:end])
+        if end < len(lines):
+            content += f"\n\n[{len(lines) - end} more lines in file. Use offset={end + 1} to continue.]"
+        if text == content:
+            verified.append({"first_line": first + 1, "last_line": end, "result_sha256": sha(text.encode())})
+    return {"read_errors": errors, "verified_reads": verified, "paired_tool_calls": len(seen) - len(pending),
+            "unpaired_tool_calls": len(pending)}
+
+
 class PiArm:
-    def __init__(self, base, runtime, original, port, editable):
+    def __init__(self, base, runtime, original, port, editable, *, review_discovery=None):
         self.workspace = base / "source"
         self.state = base / "state"
         self.sessions = self.state / "sessions"
@@ -184,6 +237,8 @@ class PiArm:
         self.node = runtime / SMOKE["NODE"]
         self.cli = runtime / SMOKE["PACKAGE"]
         self.tools = ["read", "edit"] if editable else ["read"]
+        if review_discovery:
+            self.tools.append("ls")
         self.port = port
         for path in (self.workspace, self.sessions, self.state / "pi", self.state / "home", self.state / "tmp"):
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -191,6 +246,8 @@ class PiArm:
         model = {"id": MODEL, "name": MODEL, "reasoning": False, "input": ["text"],
                  "contextWindow": CONTEXT, "maxTokens": 384, "samplingParams": {"temperature": 0},
                  "compat": {"maxTokensField": "max_tokens", "supportsDeveloperRole": False, "supportsStore": False}}
+        if review_discovery is not None:
+            model["samplingParams"]["seed"] = REVIEW_SEED
         (self.state / "pi/models.json").write_text(json.dumps({
             "providers": {"hos": {"baseUrl": f"http://127.0.0.1:{port}/v1", "apiKey": "local-placeholder",
                                   "api": "openai-completions", "models": [model]}}
@@ -227,7 +284,7 @@ class PiArm:
         require(set(self.workspace.iterdir()) == {self.target}, "Pi changed files outside the approved source")
         return read_private(self.target)[0]
 
-    def turn(self, prompt, label, evidence, previous=None):
+    def turn(self, prompt, label, evidence, previous=None, *, required_tools=None):
         selector = ["--session", previous["path"]] if previous is not None else []
         args = [self.node, self.cli, "--mode", "json", "--provider", "hos", "--model", MODEL,
                 "--thinking", "off", "--session-dir", self.sessions, *selector,
@@ -241,7 +298,8 @@ class PiArm:
         wall = round(time.monotonic() - started, 3)
         (evidence / f"{label}.native.jsonl").write_bytes(stdout)
         (evidence / f"{label}.stderr").write_bytes(stderr)
-        return {"exit": code, "wall_seconds": wall, **parse_turn(stdout, self.tools)}
+        return {"exit": code, "wall_seconds": wall,
+                **parse_turn(stdout, self.tools if required_tools is None else required_tools, allowed_tools=self.tools)}
 
 
 def sample_memory():
@@ -252,6 +310,49 @@ def sample_memory():
     used = re.search(r"used\s*=\s*([0-9.]+)([MG])", swap)
     require(pressure in {"1", "2", "4"} and used is not None, "Mac memory/swap telemetry is unavailable")
     return {"level": int(pressure), "swap_mib": float(used[1]) * (1024 if used[2] == "G" else 1)}
+
+
+def compare_review_tools(args, runtime, final, evidence, canary, foreign_port, port):
+    results = {}
+    seen_sessions = set()
+    base = evidence / "reviewer"
+    for label, discovery in (("review-read", False), ("review-read-ls", True)):
+        arm = PiArm(base, runtime, final, port, False, review_discovery=discovery)
+        receipt = {"accepted": False, "started": False, "allowed_tools": arm.tools, "required_tools": ["read"],
+                   "source_sha256": sha(final), "prompt_sha256": sha(REVIEW.encode())}
+        trace = evidence / f"{label}.native.jsonl"
+        try:
+            arm.verify_sandbox(canary, foreign_port)
+            arm.versions()
+            receipt["isolation_preflight"] = "passed"
+            if not args.approved_local_listener:
+                receipt["accepted"] = True
+            else:
+                SMOKE["check_listener"](port, args.listener_pid)
+                require(sample_memory()["level"] < 4, "Mac memory guard tripped before reviewer launch")
+                receipt["started"] = True
+                receipt.update(arm.turn(REVIEW, label, evidence, required_tools=("read",)))
+                receipt.update(review_reads(trace.read_bytes(), arm.target, final))
+                native = session_record(arm.sessions, arm.workspace, REVIEW)
+                require(native["id"] not in seen_sessions, "reviewer reused another trial's native Pi session")
+                seen_sessions.add(native["id"])
+                receipt.update(session_id=native["id"], transcript_bytes=len(native["bytes"]),
+                               transcript_sha256=sha(native["bytes"]))
+                require(arm.source() == final, "read-only reviewer source changed")
+                receipt["measurement_valid"] = bool(receipt["native_usage"] and receipt["unpaired_tool_calls"] == 0)
+                receipt["accepted"] = bool(receipt["measurement_valid"] and receipt["exit"] == 0
+                                           and receipt["native_metadata_passed"] and receipt["answer"].split() == REVIEW_ANSWER
+                                           and receipt["verified_reads"])
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, sp.SubprocessError) as exc:
+            receipt["failure"] = str(exc)
+        finally:
+            if trace.is_file():
+                receipt["trace_sha256"] = sha(trace.read_bytes())
+            base.rename(evidence / f"{label}-state")
+            receipt["receipt_sha256"] = sha(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode())
+            (evidence / f"{label}.receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        results[label] = receipt
+    return results
 
 
 def run(args, runtime, original, evidence):
@@ -266,6 +367,11 @@ def run(args, runtime, original, evidence):
     memory = []
     memory_errors = []
     sampler = None
+    discovery = args.review_discovery
+    if discovery:
+        result.update(review_discovery=True, temperature=0, seed=REVIEW_SEED, reasoning="off",
+                      max_output_tokens_per_request=384, turn_timeout_seconds=58,
+                      order=["review-read", "review-read-ls"], shared_listener_cache=True)
 
     def monitor():
         try:
@@ -284,27 +390,37 @@ def run(args, runtime, original, evidence):
             control.listen(2)
             port = control.getsockname()[1]
         conflict = foreign.getsockname()[1]
-        edit = PiArm(evidence / "implementer", runtime, original, port, True)
-        review = PiArm(evidence / "reviewer", runtime, final, port, False)
         try:
-            edit.verify_sandbox(canary, conflict)
-            edit.versions()
-            review.verify_sandbox(canary, conflict)
-            result["isolation_preflight"] = "passed"
+            if not discovery:
+                edit = PiArm(evidence / "implementer", runtime, original, port, True)
+                review = PiArm(evidence / "reviewer", runtime, final, port, False)
+                edit.verify_sandbox(canary, conflict)
+                edit.versions()
+                review.verify_sandbox(canary, conflict)
+                result["isolation_preflight"] = "passed"
             if not live:
                 result["approved_cases"] = functional_checks(original, first, continued=False) + functional_checks(
                     original, final, continued=True)
-                result["accepted"] = True
+                if discovery:
+                    result["turns"] = compare_review_tools(args, runtime, final, evidence, canary, conflict, port)
+                result["accepted"] = all(turn["accepted"] for turn in result["turns"].values())
                 return result
             SMOKE["check_listener"](port, args.listener_pid)
             memory.append(sample_memory())
             require(memory[0]["level"] == 1, "Mac Pi benchmark requires normal starting pressure")
             sampler = threading.Thread(target=monitor)
             sampler.start()
+            if discovery:
+                functional_checks(original, final, continued=True)
+                result["turns"] = compare_review_tools(args, runtime, final, evidence, canary, conflict, port)
+                control, candidate = (result["turns"][label] for label in result["order"])
+                SMOKE["check_listener"](port, args.listener_pid)
+                result["accepted"] = bool(control.get("measurement_valid") and candidate["accepted"])
+                return result
             for label, arm, prompt, expected_answer in (
                 ("edit", edit, FIRST, ["EDITED"]),
                 ("continue", edit, CONTINUE, ["CONTINUED"]),
-                ("review", review, REVIEW, ["yes", "no", "yes", "no", "no"]),
+                ("review", review, REVIEW, REVIEW_ANSWER),
             ):
                 SMOKE["check_listener"](port, args.listener_pid)
                 previous = edit_session if label == "continue" else None
@@ -360,6 +476,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check-only", action="store_true")
     mode.add_argument("--approved-local-listener", action="store_true")
+    parser.add_argument("--review-discovery", action="store_true", help="compare two fresh read-only reviews using read and read,ls")
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--source", type=Path, default=SMOKE["FROZEN_SOURCE"])
     parser.add_argument("--port", type=int)

@@ -1014,3 +1014,29 @@ approved launch. The child retained its PID and parent across a private
 SSH cut and returned one callback after reconnect. The fixture removed
 both private cores and scratch directories. The private evidence receipt
 has SHA-256 `fa4a7c4bbf87578e81d99ab6056cf09c0893cdd82b69e75fe0923ab3ee4e672f`.
+
+#### Managed Mac-to-Strix dispatch
+
+The optional managed arm stages the reviewed `scripts/hos` and
+`scripts/hos-supervisor` alongside the native Mac fixture. The destination
+creates a disposable linked checkout of the exact approved revision. The
+private clone borrows objects from the reviewed local Git repository and
+does not copy its history packs. The fixture accepts an explicitly
+validated destination scratch root when the ordinary temporary volume
+cannot hold a checkout.
+
+```bash
+python3 -B tests/fixtures/private_hc_mac_to_strix.py \
+  --source-hc /absolute/mac/hc --destination-hc /absolute/strix/hc \
+  --ssh-host approved-strix-alias --managed-repository /absolute/strix/repo \
+  --managed-revision FULL_REVIEWED_COMMIT --destination-scratch-root /dev/shm
+```
+
+On 2026-12-14, the physical Mac source and Strix worker passed against
+reviewed main `da2c6d3cd34dd98af140a2e68279f6dafad8db2f`.
+The original approval produced one native child on the exact clean
+revision. A changed pin was refused. Dispatch retry and reconciliation
+returned the original receipt. One native callback reached the Mac
+parent, and there was one provenance-bound report and one durable
+acknowledgment. Both private cores and scratch were removed. The worker
+was scripted. The private evidence receipt SHA-256 is `62814d36ead102f8445da9a763731b17cc31c1ffed2c9350dfa761884b87df6b`.

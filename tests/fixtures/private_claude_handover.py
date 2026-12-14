@@ -665,18 +665,22 @@ def probe(outside_netns):
 
 
 def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_refusal=False, pi_dispatch=False,
-                          physical_pi=False, npu_dispatch=False, npu_dispatch_type=None, lose_ack_reply=False, once=False):
+                          physical_pi=False, npu_dispatch=False, npu_dispatch_type=None, lose_ack_reply=False, once=False,
+                          ordinary_pi=None):
     require_private_runtime(outside_netns)
+    require(ordinary_pi is None or pi_dispatch and not physical_pi, "ordinary Claude dispatch needs one Pi worker")
     native_dispatch = pi_dispatch or npu_dispatch
     operator = operator or pi_refusal or native_dispatch
     attested = attested or operator
-    home, repo = Path.home(), Path("/scratch/resume-checkout")
+    root = Path("/scratch") if ordinary_pi is None else ordinary_pi.root
+    home, repo = Path.home(), root / ("resume-checkout" if ordinary_pi is None else "repo")
     home.mkdir()
-    repo.mkdir()
+    if ordinary_pi is None:
+        repo.mkdir()
     project, cloud, local = "native-claude-handback", "claude:private-resume", "fixture-local"
-    scripts = Path("/candidate/lib") if pi_dispatch else SCRIPTS
+    scripts = ordinary_pi.installed if ordinary_pi else Path("/candidate/lib") if pi_dispatch else SCRIPTS
     env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-           "HOS_SUPERVISOR_STATE_DIR": "/scratch/supervisor", "HOS_SUPERVISOR_AUTO_FAILOVER": "1",
+           "HOS_SUPERVISOR_STATE_DIR": str(root / "supervisor"), "HOS_SUPERVISOR_AUTO_FAILOVER": "1",
            "HOS_SUPERVISOR_PROJECT": project, "HOS_HANDOVER_ARTIFACT_ROOT": str(repo)}
     if npu_dispatch:
         from private_claude_npu_dispatch import OPEN_CODE, NpuDispatch, private_npu_env
@@ -685,7 +689,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
 
     def run(*argv, data=None, expected=0, command_env=env):
         result = subprocess.run(argv, text=True, capture_output=True, input=data,
-                                timeout=55 if physical_pi else 45 if native_dispatch else 18,
+                                timeout=65 if ordinary_pi else 55 if physical_pi else 45 if native_dispatch else 18,
                                 cwd=repo, env=command_env)
         require(result.returncode == expected,
                 f"private command expected exit {expected}, got {result.returncode}: "
@@ -725,14 +729,18 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
     revision = git("rev-parse", "HEAD")
     worker_flags = ()
     if pi_dispatch or pi_refusal:
-        pi_action, pi_worker, pi_package = "fixture-approved-pi", Path("/scratch/pi-worker"), Path("/scratch/pi-package")
-        if pi_dispatch:
+        pi_action, pi_worker, pi_package = "fixture-approved-pi", root / "pi-worker", root / "pi-package"
+        if ordinary_pi:
+            pi_worker, pi_package, PI_TASK = root / "checkout", ordinary_pi.package, ordinary_pi.task
+            git("-C", str(pi_worker), "checkout", "--detach", revision)
+        elif pi_dispatch:
             from private_claude_pi_dispatch import PACKAGE, TASK as PI_TASK, PiDispatch
             pi_package = PACKAGE
         else:
             # The wrong action is rejected before the adapter resolves a core or opens a Pi package.
             pi_package.mkdir(mode=0o700)
-        git("worktree", "add", "--detach", str(pi_worker), revision)
+        if ordinary_pi is None:
+            git("worktree", "add", "--detach", str(pi_worker), revision)
         worker_flags = ("--pi-action", pi_action, "--pi-worktree", str(pi_worker), "--pi-package", str(pi_package))
     if npu_dispatch:
         npu_action, npu_worker = "fixture-approved-npu", Path("/scratch/worker")
@@ -750,7 +758,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
     }
 
     def private_manifest(name, contents):
-        private_dir = Path("/scratch", name)
+        private_dir = root / name
         private_dir.mkdir(mode=0o700)
         manifest = private_dir / "launch.json"
         with os.fdopen(os.open(manifest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
@@ -798,10 +806,10 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         supervisor("handover-save", "--holder", cloud, "--generation", "1", "--expect-sequence", "0",
                    data=json.dumps(checkpoint))
         previous_sequence = 1
-        provider_root = home / ".claude" / "projects" / "-scratch-resume-checkout"
+        provider_root = home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(repo))
         provider_root.mkdir(parents=True)
         original = original_enrollment()
-        evidence = Path("/scratch/initial-evidence")
+        evidence = root / "initial-evidence"
         evidence.mkdir(mode=0o700)
         manifest = private_manifest("initial-launch", {
             "project": project, "holder": cloud, "provider": "claude", "generation": 1,
@@ -822,9 +830,10 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         stack.callback(provider.shutdown)
         claude_env = {**env, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{provider.server_port}",
                       "ANTHROPIC_API_KEY": "synthetic-private-fixture-key", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                      "CLAUDE_CODE_MAX_RETRIES": "0", "API_TIMEOUT_MS": "25000" if native_dispatch else "5000"}
+                      "CLAUDE_CODE_MAX_RETRIES": "0",
+                      "API_TIMEOUT_MS": "45000" if ordinary_pi else "25000" if native_dispatch else "5000"}
         if operator:
-            launch_root = Path("/scratch/launcher-tmp")
+            launch_root = root / "launcher-tmp"
             launch_root.mkdir(mode=0o700)
             operator_env = {**claude_env, "TMPDIR": str(launch_root)}
             provider.launch_root = launch_root
@@ -835,7 +844,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         require(initial.get("result") == ASSISTANT_TEXT and initial.get("session_id") == session
                 and provider.requests == 1, "initial native session did not persist its single scripted turn")
         transcript, = (home / ".claude" / "projects").glob(f"*/{session}.jsonl")
-        original_inode = transcript.stat().st_ino
+        initial_bytes, initial_stat = transcript.read_bytes(), transcript.stat()
         if attested:
             require(original_enrollment() == {"id": original["id"], "generation": 1, "sequence": 1,
                                               "session": session, "path_bound": True}
@@ -881,8 +890,12 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
                      "task": PI_TASK if pi_dispatch else "Return a synthetic result only.", "expected_head": revision}
             core = "a" * 32
             if pi_dispatch:
-                provider.worker_trial = stack.enter_context(PiDispatch(run, supervisor, git, project, pi_worker, spawn,
-                                                                  saved["sequence"], physical=physical_pi).serve())
+                if ordinary_pi:
+                    provider.worker_trial = ordinary_pi.trial(run, supervisor, git, project, pi_worker, spawn,
+                                                               saved["sequence"])
+                else:
+                    provider.worker_trial = stack.enter_context(PiDispatch(run, supervisor, git, project, pi_worker, spawn,
+                                                                           saved["sequence"], physical=physical_pi).serve())
                 core = provider.worker_trial.core
             common_dir = git("rev-parse", "--path-format=absolute", "--git-common-dir")
             payload = {key: spawn[key] for key in ("role", "name", "task", "expected_head")}
@@ -986,7 +999,9 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
             require(nonce != wrong_nonce and stat.S_IMODE(artifact.stat().st_mode) == 0o600
                     and json.loads(artifact.read_bytes()) == dict(approved, nonce=nonce) and provider.requests == 10,
                     "native hook did not write the owner-only attestation for the independent approved nonce")
-        require(transcript.stat().st_ino == original_inode and RESUME_REPLY.encode() in transcript.read_bytes(),
+        final_bytes, final_stat = transcript.read_bytes(), transcript.stat()
+        require((final_stat.st_dev, final_stat.st_ino) == (initial_stat.st_dev, initial_stat.st_ino)
+                and final_bytes.startswith(initial_bytes) and RESUME_REPLY.encode() in final_bytes[len(initial_bytes):],
                 "native Claude did not append the final reply to the original session")
     worker_proof = provider.worker_proof if native_dispatch else {}
     report_ids = {RESUME_REPORT, provider.worker_report["id"]} if native_dispatch else {RESUME_REPORT}
@@ -1018,6 +1033,13 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
     if pi_dispatch:
         proof.pop("only_three_managed_tools_advertised")
         proof.update(opt_in_pi_spawn_advertised=True, native_pi_report_read_and_acknowledged=True, **worker_proof)
+    if ordinary_pi:
+        report_id = provider.worker_report["id"]
+        acks = [json.loads(row["detail"]) for row in supervisor("journal") if row["event"] == "ack"]
+        require([entry for entry in acks if entry["id"] == report_id] == [{"id": report_id, "by": cloud, "generation": 3}],
+                "ordinary Pi report did not have one exact Claude acknowledgment")
+        proof.update(claude_session=session, claude_transcript_sha256=hashlib.sha256(final_bytes).hexdigest(),
+                     ordinary_pi_report_acknowledgment=True)
     if npu_dispatch:
         proof.pop("only_three_managed_tools_advertised")
         proof.update(opt_in_npu_spawn_advertised=True, native_npu_report_read_and_acknowledged=True, **worker_proof)

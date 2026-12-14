@@ -1025,12 +1025,12 @@ does not copy its history packs. The fixture accepts an explicitly
 validated destination scratch root when the ordinary temporary volume
 cannot hold a checkout.
 
-\`\`\`bash
+```bash
 python3 -B tests/fixtures/private_hc_mac_to_strix.py \
   --source-hc /absolute/mac/hc --destination-hc /absolute/strix/hc \
   --ssh-host approved-strix-alias --managed-repository /absolute/strix/repo \
   --managed-revision FULL_REVIEWED_COMMIT --destination-scratch-root /dev/shm
-\`\`\`
+```
 
 On 2026-12-14, the physical Mac source and Strix worker passed against
 reviewed main `da2c6d3cd34dd98af140a2e68279f6dafad8db2f`.

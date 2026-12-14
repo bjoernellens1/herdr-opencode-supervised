@@ -46,6 +46,7 @@ PI_SHARED_CHAT = "/observer/pi-shared/v1/chat/completions"
 PI_SHARED_HEADERS = ("X-HOS-Shared-Worker", "X-HOS-Shared-Registration")
 OPENCODE_SHARED_HEADERS = ("X-HOS-OpenCode-Worker", "X-HOS-OpenCode-Attempt")
 PI_MANAGED_CHAT_STATUS = "/observer/pi-chat/status"
+MANAGED_GATEWAY_EXPERIMENT_FD = "HOS_MANAGED_GATEWAY_EXPERIMENT_FD"
 LOCAL_SUPERVISOR_ROLE = "local-supervisor"
 HANDOVER_MCP_SERVER = "hos-handover"
 HANDOVER_MCP_ACTION = f"{HANDOVER_MCP_SERVER}_hos_handover"
@@ -1094,6 +1095,26 @@ def require_exclusive_experiment_fds(purpose="Dynamic RAM cache"):
             continue  # procfs can briefly list the descriptor used to enumerate it
     if missing:
         raise RuntimeError(f"{purpose} requires inherited hos experiment --exclusive leases")
+
+
+def require_managed_gateway_experiment_fd(value):
+    """Verify the inherited agent-slot flock on its current runtime inode."""
+    message = "Expected the inherited agent-gpu lease from hos experiment --managed-gateway"
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", value) or int(value) < 3:
+        raise RuntimeError(message)
+    fd = int(value)
+    try:
+        inherited = os.fstat(fd)
+        lock_info = Path(f"/proc/self/fdinfo/{fd}").read_text()
+        current = (STATE / "agent-gpu.lock").lstat()
+        if (not stat.S_ISREG(current.st_mode) or current.st_uid != os.getuid() or current.st_nlink != 1
+                or (current.st_dev, current.st_ino) != (inherited.st_dev, inherited.st_ino)
+                or not re.search(r"^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+", lock_info, re.MULTILINE)):
+            raise RuntimeError(message)
+        os.set_inheritable(fd, False)
+    except OSError as exc:
+        raise RuntimeError(message) from exc
+    return fd
 
 
 def admit_dynamic_cache(env):
@@ -2621,10 +2642,24 @@ def experiment(args):
     command = args.command[1:] if args.command[0] == "--" else args.command
     if not command:
         raise ValueError("No experiment command")
+    exclusive = getattr(args, "exclusive", False)
+    if getattr(args, "managed_gateway", False):
+        if exclusive or getattr(args, "allow_npu", False):
+            raise ValueError("--managed-gateway cannot be combined with --exclusive or --allow-npu")
+        with contextlib.ExitStack() as window:
+            [agent_fd] = acquire(window, ["agent-gpu"])
+            env = dict(os.environ, **{MANAGED_GATEWAY_EXPERIMENT_FD: str(agent_fd)})
+            print("Experiment agent GPU slot held for the managed gateway.", file=sys.stderr, flush=True)
+            return run_child(command, fds=[agent_fd], env=env)
+
+    child_env = {}
+    if MANAGED_GATEWAY_EXPERIMENT_FD in os.environ:
+        env = os.environ.copy()
+        del env[MANAGED_GATEWAY_EXPERIMENT_FD]
+        child_env["env"] = env
     print("Draining managed workers and reserving accelerators...", file=sys.stderr, flush=True)
     # Let admitted requests finish before unloading their model.
     drain_secs = experiment_drain_secs()
-    exclusive = getattr(args, "exclusive", False)
     wanted = ["gpu", "npu"] if exclusive else ["gpu"]
     with contextlib.ExitStack() as reservation, contextlib.ExitStack() as lanes:
         # Reserve before waiting for a model owner, so the gateway stops accepting
@@ -2639,7 +2674,7 @@ def experiment(args):
                 stop(backend)
         print("Experiment lease active; managed GPU inference stopped" +
               ("; NPU reserved." if exclusive else "; NPU workers stay available."), file=sys.stderr, flush=True)
-        return run_child(command, fds=lane_fds + reservation_fds)
+        return run_child(command, fds=lane_fds + reservation_fds, **child_env)
 
 def lease_status(name):
     try:
@@ -6023,7 +6058,10 @@ def main():
     ag.add_argument("dir", nargs="?")
     e = subs.add_parser("experiment")
     e.add_argument("--allow-npu",action="store_true",help="deprecated no-op: the NPU stays available by default")
-    e.add_argument("--exclusive",action="store_true",help="also reserve the NPU (latency-sensitive experiments)")
+    experiment_mode = e.add_mutually_exclusive_group()
+    experiment_mode.add_argument("--exclusive",action="store_true",help="also reserve the NPU (latency-sensitive experiments)")
+    experiment_mode.add_argument("--managed-gateway", action="store_true",
+                                 help="hold the agent GPU slot for a benchmark of the ordinary gateway")
     e.add_argument("command",nargs=argparse.REMAINDER)
     args = p.parse_args()
     try:

@@ -268,6 +268,11 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
     require(not native_worker or not q8_cache, "installed native recovery requires the Q4 benchmark profile")
     require(not operator_default or shared_pi, "operator default requires healthy shared Pi")
     hos = runpy.run_path(str(ROOT / "scripts/hos"))
+    inherited_agent_slot = os.environ.pop(hos["MANAGED_GATEWAY_EXPERIMENT_FD"], None)
+    agent_fd = None
+    if inherited_agent_slot is not None:
+        require(shared_pi, "hos experiment --managed-gateway requires the healthy --shared-pi arm")
+        agent_fd = hos["require_managed_gateway_experiment_fd"](inherited_agent_slot)
     gateway_port = hos["GATEWAY_PORTS"]["gpu"]
     gpu_epoch = hos["gufo_service_epoch"]
     quantization, context = ("q8", 262144) if q8_cache else ("q4", CONTEXT)
@@ -335,7 +340,10 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
     require(5 <= ttl <= 180, "expected a managed gateway warm TTL between 5 and 180 seconds")
 
     with ExitStack() as owner_slot:
-        hos["acquire"](owner_slot, ["agent-gpu"])
+        if agent_fd is None:
+            hos["acquire"](owner_slot, ["agent-gpu"])
+        else:
+            owner_slot.callback(os.close, agent_fd)
         cold = status()
         require(not cold["held"] and cold["active"] == 0 and gpu_epoch()[0] in {"inactive", "failed"}
                 and hos["lease_status"]("gpu") == "free" and not hos["preempt_requested"]("gpu")
@@ -453,6 +461,8 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
             require(preflight["RESTART"]["request_ids"](invocation, 2) == result["request_ids"],
                     "healthy Pi request identities changed before idle unload")
             result["request_ids_verified_after_unload"] = True
+            if agent_fd is not None:
+                result["managed_gateway_experiment_agent_slot"] = True
         if opencode_loss:
             for leg in ("old", "replacement"):
                 identifiers = result[f"{leg}_request_ids"]

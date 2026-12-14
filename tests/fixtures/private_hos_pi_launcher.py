@@ -1259,9 +1259,11 @@ def check_pi_handover(repo, record, transcript, scratch):
 def probe(outside_netns, shared, operator_default, scoped, physical=False, parent_recovery=False, cancel_recovery=False,
           handover_capture=False, native_scoped=False, inflight_handback=False, inflight_worker_death=False,
           same_owner_worker_death=False, report_commit_reply_loss=False, installed_pin=None, physical_handoff=False,
-          public_acp=False):
+          public_acp=False, linux_scope_pidns=None):
     require(os.readlink("/proc/self/ns/net") != outside_netns and {name for _, name in socket.if_nameindex()} == {"lo"}
-            and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
+            and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel"))
+            and (os.readlink("/proc/self/ns/pid") == linux_scope_pidns if linux_scope_pidns is not None
+                 else not Path("/run/user").exists()),
             "Private CPU-only namespace was not established")
     if installed_pin is not None:
         verify_mounted_installed_assets(installed_pin)
@@ -1284,6 +1286,8 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                           XDG_CONFIG_HOME=str(home / ".config"), XDG_STATE_HOME=str(home / ".local/state"),
                           XDG_DATA_HOME=str(home / ".local/share"), HOS_HOST_ENV=str(env), HOS_HC=HC,
                           HC_SOCKET=str(scratch / "herdr.sock"), FIXTURE_SYSTEMD_SOCKET=str(host.address))
+        if linux_scope_pidns is not None:
+            os.environ["HOS_SUPERVISOR_STATE_DIR"] = str(scratch / "supervisor")
         for name, mode in (("systemctl", "--unit-shim"), ("podman", "--podman-shim")):
             shim = bin_dir / name
             shim.write_text(f'#!/bin/sh\nexec /usr/bin/python3 -B {SELF} {mode} "$@"\n')
@@ -1328,6 +1332,13 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                     require(status == 503 and b"registration is absent or stale" in reply,
                             "An unknown registration was admitted by the warm physical route")
             run(HC, "server", "start", "--json")
+            if linux_scope_pidns is not None:
+                from private_hos_pi_linux_scope import trial
+
+                try:
+                    return trial(hos, host, repo, checkout)
+                finally:
+                    run(HC, "server", "stop", "--json")
             if public_acp:
                 try:
                     return public_acp_trial(host, checkout, home)
@@ -1543,6 +1554,8 @@ def main():
     modes.add_argument("--live-shared", action="store_true", help="exercise one shared Pi turn on exclusively leased physical Gufo")
     modes.add_argument("--native-scoped", action="store_true", help="verify delegation from a native NPU supervisor on CPU")
     modes.add_argument("--public-acp", action="store_true", help="replay Pi-only ACP over stdio with a scripted CPU provider")
+    modes.add_argument("--linux-worker-scope", action="store_true",
+                       help="replay one real Linux scope around private Pi dispatch and scripted inference")
     parser.add_argument("--operator-default", action="store_true", help="exercise implicit Pi selection in standalone or live shared mode")
     parser.add_argument("--opencode", type=Path, help="absolute OpenCode 2.5.1 binary for --native-scoped")
     parser.add_argument("--parent-recovery", action="store_true", help="verify a private shared Pi worker outlives its native parent")
@@ -1559,8 +1572,9 @@ def main():
                         help="run the private scoped in-flight handback with verified installed HOS assets")
     parser.add_argument("--installed-pin", type=json.loads, help=argparse.SUPPRESS)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
+    parser.add_argument("--scope-pidns", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.operator_default and (args.shared or args.scoped or args.native_scoped or args.public_acp or (
+    if args.operator_default and (args.shared or args.scoped or args.native_scoped or args.public_acp or args.linux_worker_scope or (
         args.live_shared and (args.cancel_recovery or args.handover_capture or args.parent_recovery)
     )):
         parser.error("--operator-default supports the standalone replay or one --live-shared turn")
@@ -1588,8 +1602,11 @@ def main():
         parser.error("invalid private installed runtime pin")
     if args.live_handback and (not args.inflight_handback or not (args.installed_lib or args.installed_pin)):
         parser.error("--live-handback requires --scoped --inflight-handback and --installed-lib")
+    if bool(args.scope_pidns) != bool(args.outside_netns and args.linux_worker_scope):
+        parser.error("Linux scope fixture requires the private network namespace and original PID namespace")
     if args.outside_netns:
-        print(json.dumps(probe(args.outside_netns, args.shared or args.scoped or args.live_shared or args.native_scoped,
+        shared = args.shared or args.scoped or args.live_shared or args.native_scoped or args.linux_worker_scope
+        print(json.dumps(probe(args.outside_netns, shared,
                                args.operator_default, args.scoped, physical=args.live_shared or args.live_handback,
                                parent_recovery=args.parent_recovery, cancel_recovery=args.cancel_recovery,
                                handover_capture=args.handover_capture, native_scoped=args.native_scoped,
@@ -1597,7 +1614,8 @@ def main():
                                inflight_worker_death=args.inflight_worker_death,
                                same_owner_worker_death=args.same_owner_worker_death,
                                report_commit_reply_loss=args.report_commit_reply_loss, installed_pin=args.installed_pin,
-                               physical_handoff=args.live_handback, public_acp=args.public_acp), indent=2))
+                               physical_handoff=args.live_handback, public_acp=args.public_acp,
+                               linux_scope_pidns=args.scope_pidns), indent=2))
         return 0
     if not args.pi_prefix or not args.pi_prefix.is_absolute() or not args.hc or not args.hc.is_absolute():
         parser.error("--pi-prefix and --hc require absolute installed paths")
@@ -1614,7 +1632,7 @@ def main():
             files[f"/candidate/lib/{name}"] = repo / "scripts" / name
     if args.public_acp:
         files[ACP] = repo / "scripts/hos-acp"
-    if not (args.shared or args.scoped or args.live_shared or args.native_scoped):
+    if not (args.shared or args.scoped or args.live_shared or args.native_scoped or args.linux_worker_scope):
         files[STANDALONE_HOS] = files[HOS]
         files[HOS] = self
     if args.scoped:
@@ -1634,15 +1652,29 @@ def main():
         for name in ("native_opencode_readiness", "private_hos_continuation", "private_hos_activation",
                      "private_hos_handback", "private_hos_recovery"):
             files[f"/support/tests/fixtures/{name}.py"] = self.with_name(f"{name}.py")
-    command = [bwrap, "--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session",
+    command = [bwrap, "--unshare-net", "--unshare-ipc", "--die-with-parent", "--new-session",
                "--clearenv", "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local", "--symlink", "usr/bin", "/bin",
                "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
                "--tmpfs", "/tmp", "--chdir", "/tmp", "--setenv", "LANG", "C.UTF-8", "--setenv", "PATH", "/usr/bin:/bin"]
+    if args.linux_worker_scope:
+        runtime = Path("/run/user") / str(os.getuid())
+        command.extend(("--ro-bind", "/sys/fs/cgroup", "/sys/fs/cgroup", "--tmpfs", "/run", "--dir", str(runtime)))
+        for path in (runtime / "bus", runtime / "systemd/private"):
+            require(path.is_socket(), f"systemd user manager socket is unavailable: {path}")
+            command.extend(("--ro-bind", str(path), str(path)))
+        for name in ("hos-activate", "hos-remote-scope"):
+            files[f"/candidate/lib/{name}"] = repo / "scripts" / name
+        helper = self.with_name("private_hos_pi_linux_scope.py")
+        files[f"/fixture/{helper.name}"] = helper
+    else:
+        command.insert(1, "--unshare-pid")
     for target, source in files.items():
         command.extend(("--ro-bind", str(source), target))
     if args.native_scoped:
         command.extend(("--setenv", "PYTHONPATH", "/support/tests/fixtures"))
     command += ["--", "/usr/bin/python3", "-B", SELF, "--outside-netns", os.readlink("/proc/self/ns/net")]
+    if args.linux_worker_scope:
+        command.extend(("--linux-worker-scope", "--scope-pidns", os.readlink("/proc/self/ns/pid")))
     if args.shared:
         command.append("--shared")
     if args.scoped:

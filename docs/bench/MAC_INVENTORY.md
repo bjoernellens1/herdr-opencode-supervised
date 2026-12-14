@@ -944,6 +944,31 @@ the temporary image cleared after the run. This qualifies one bounded
 Chat API tool exchange. Sustained agent sessions remain open.
 The receipt SHA-256 is `708c60b96b5ddfd30b978c05c6f85990e079b26843f06cb8bd2b145e28183af6`.
 
+#### One native tool round trip with a private 16K cap
+
+The physical M5 Pro used oMLX 0.8.6rc1, Splash 1.8.1 and the pinned
+`Qwen4-35B-A3B-UD-IQ2_XXS` GGUF and DFlash2 draft. The benchmark kept
+one slot and the same memory bounds. It staged copies of `scripts/hos-mac-gpu`
+and `tests/fixtures/private_hc_mac_model_probe.py` from `9505483`,
+changing only `CONTEXT = 8192` to `CONTEXT = 16384` in each copy.
+Use the resulting files and their SHA-256 digests with
+`mac-omlx-context-probe.py --approved-private-16k-window` and the
+existing pinned lifecycle fixture. The installed adapter remains at 8K.
+
+| Request | Prompt tokens | Output tokens | Cached prompt tokens | Wall time |
+| --- | ---: | ---: | ---: | ---: |
+| Cold ledger | 12,919 | 3 | 0 | 22.049 s |
+| Native tool call | 13,168 | 29 | 0 | 5.711 s |
+| Answer after tool result | 13,219 | 10 | 13,184 | 0.182 s |
+
+The same listener served all three requests, returned one exact tool
+call and combined its receipt with the correct ledger entry. Pressure
+remained normal across 171 samples, and sampled swap did not grow.
+The private listener, mount, both leases and temporary image cleared.
+This qualifies the bounded native Chat API exchange through 13,229 total
+tokens. Larger windows and sustained agent sessions remain open.
+The receipt SHA-256 is `bd87b02421488790bff3f166bf06f62dde9e2c5a5c5a22a23e199455d8bcf3f3`.
+
 #### Interrupt startup while the signed image is being checked
 
 The M5 Pro fixture observed the exact read-only image device and its

@@ -13,11 +13,17 @@ import subprocess
 import threading
 import time
 
-MIN_PROMPT_TOKENS = 5800
+CONTEXT_8K = 8192
+CONTEXT_16K = 16384
+QWEN4_GGUF = "Qwen4-35B-A3B-UD-IQ2_XXS"
+WINDOWS = {
+    CONTEXT_8K: {"archive_rows": 420, "minimum_native_prompt_tokens": 5800},
+    CONTEXT_16K: {"archive_rows": 800, "minimum_native_prompt_tokens": 12000},
+}
 MAX_OUTPUT = 16
 MAX_TOOL_OUTPUT = 96
-ARCHIVE_ROWS = 420
 FAILURES = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, http.client.HTTPException)
+MEMORY_16K = "the private 16K test requires normal memory pressure and no sampled swap growth"
 TOOL_NAME = "lookup_alias"
 TOOL_ARGUMENTS = {"alias": "HARBOR"}
 TOOL_RECEIPT = "MINT-482"
@@ -42,10 +48,10 @@ def checked_module(path, digest):
     return runpy.run_path(str(path))
 
 
-def ledger():
+def ledger(archive_rows=WINDOWS[CONTEXT_8K]["archive_rows"]):
     archive = "".join(
         f"Archive {index:04d} | canvas meadow slate folded cedar river.\n"
-        for index in range(ARCHIVE_ROWS)
+        for index in range(archive_rows)
     )
     return (
         "Routing index: fixture HOS-37 uses alias HARBOR. Fixture HOS-73 uses alias ORCHARD. "
@@ -93,7 +99,8 @@ def attest_runtime(fixture, status, pins):
             time.sleep(0.2)
 
 
-def measure_turn(fixture, runtime, pins, status, connection, messages, expected, receipts, *, allow_tool=False):
+def measure_turn(fixture, runtime, pins, status, connection, messages, expected, receipts, *,
+                 allow_tool=False, memory_guard=None):
     _, child, _ = runtime
     probe = fixture.probe
     require(attest_runtime(fixture, status, pins) == runtime, "the native runtime changed before a turn")
@@ -107,6 +114,8 @@ def measure_turn(fixture, runtime, pins, status, connection, messages, expected,
     }
     if allow_tool:
         payload.update(tools=TOOLS, tool_choice="auto")
+    if memory_guard is not None:
+        memory_guard()
     started = time.monotonic()
     reply = probe["request"](connection, "POST", "/v1/chat/completions", payload)
     wall = round(time.monotonic() - started, 3)
@@ -138,7 +147,8 @@ def measure_turn(fixture, runtime, pins, status, connection, messages, expected,
     receipts.append(entry)
     require(reply.get("model") == fixture.model and reply.get("object") == "chat.completion",
             "the completion was not from the pinned chat model")
-    require(counts["prompt_tokens"] >= MIN_PROMPT_TOKENS and counts["completion_tokens"] <= budget
+    require(counts["prompt_tokens"] >= WINDOWS[fixture.context]["minimum_native_prompt_tokens"]
+            and counts["completion_tokens"] <= budget
             and counts["total_tokens"] <= fixture.context,
             "the native token usage did not reach the high-occupancy window within the approved cap")
     calls = message.get("tool_calls")
@@ -169,22 +179,23 @@ def measure_turn(fixture, runtime, pins, status, connection, messages, expected,
     return assistant
 
 
-def measure_history(fixture, runtime, pins, status, connection, report, *, tool_round_trip):
+def measure_history(fixture, runtime, pins, status, connection, report, *, tool_round_trip, memory_guard=None):
     turns = report["turns"]
-    messages = [{"role": "user", "content": ledger()}]
-    with_seed = messages + [measure_turn(fixture, runtime, pins, status, connection, messages, "LOGGED", turns)]
+    messages = [{"role": "user", "content": ledger(WINDOWS[fixture.context]["archive_rows"])}]
+    with_seed = messages + [measure_turn(fixture, runtime, pins, status, connection, messages, "LOGGED", turns,
+                                         memory_guard=memory_guard)]
     if tool_round_trip:
         requested = with_seed + [{"role": "user", "content": tool_question()}]
         assistant = measure_turn(fixture, runtime, pins, status, connection, requested, TOOL_ARGUMENTS, turns,
-                                 allow_tool=True)
+                                 allow_tool=True, memory_guard=memory_guard)
         receipt = {"role": "tool", "tool_call_id": assistant["tool_calls"][0]["id"], "name": TOOL_NAME,
                    "content": json.dumps({"receipt": TOOL_RECEIPT}, separators=(",", ":"))}
         report["tool_receipt"] = receipt
         measure_turn(fixture, runtime, pins, status, connection, requested + [assistant, receipt],
-                     f"BRONZE {TOOL_RECEIPT}", turns, allow_tool=True)
+                     f"BRONZE {TOOL_RECEIPT}", turns, allow_tool=True, memory_guard=memory_guard)
     else:
         continued = with_seed + [{"role": "user", "content": append_question()}]
-        measure_turn(fixture, runtime, pins, status, connection, continued, "BRONZE", turns)
+        measure_turn(fixture, runtime, pins, status, connection, continued, "BRONZE", turns, memory_guard=memory_guard)
     require(len({turn["completion_id"] for turn in turns}) == len(turns)
             and all(current["usage"]["prompt_tokens"] > previous["usage"]["prompt_tokens"]
                     for previous, current in zip(turns, turns[1:])),
@@ -204,8 +215,13 @@ def sample_memory():
     return {"level": int(pressure), "swap_mib": float(used[1]) * (1024 if used[2] == "G" else 1)}
 
 
+def stable_memory(samples):
+    return all(row["level"] == 1 and row["swap_mib"] <= samples[0]["swap_mib"] for row in samples)
+
+
 def exercise(args, lifecycle, adapter, probe, report):
     fixture = lifecycle["Fixture"](args, adapter, probe)
+    larger_window = args.context_limit == CONTEXT_16K
     stop = threading.Event()
     samples = []
     errors = []
@@ -217,20 +233,31 @@ def exercise(args, lifecycle, adapter, probe, report):
         except FAILURES as error:
             errors.append(str(error))
 
+    def guard_memory():
+        require(not errors, "private 16K pressure monitoring failed")
+        samples.append(sample_memory())
+        require(stable_memory(samples), MEMORY_16K)
+
     monitor = None
     try:
         initial = sample_memory()
         samples.append(initial)
         require(initial["level"] == 1, "the private Mac test requires normal initial memory pressure")
+        if larger_window:
+            monitor = threading.Thread(target=sample, daemon=True)
+            monitor.start()
         pins = fixture.prepare()
         status = fixture.cli("start")
         runtime = attest_runtime(fixture, status, pins)
         require(not fixture.loaded(), "the initial context probe must begin with the model unloaded")
-        monitor = threading.Thread(target=sample, daemon=True)
-        monitor.start()
+        if monitor is None:
+            monitor = threading.Thread(target=sample, daemon=True)
+            monitor.start()
         connection = http.client.HTTPConnection("127.0.0.1", args.port, timeout=100)
         try:
-            measure_history(fixture, runtime, pins, status, connection, report, tool_round_trip=args.tool_round_trip)
+            measure_history(fixture, runtime, pins, status, connection, report,
+                            tool_round_trip=args.tool_round_trip or larger_window,
+                            memory_guard=guard_memory if larger_window else None)
         finally:
             connection.close()
         fixture.cli("stop")
@@ -262,12 +289,18 @@ def exercise(args, lifecycle, adapter, probe, report):
             if report["memory"]["maximum_pressure_level"] == 4:
                 report["accepted"] = False
                 report["memory_sample_error"] = ["critical pressure was observed"]
+            elif larger_window and not stable_memory(samples):
+                report["accepted"] = False
+                report["memory_sample_error"] = [MEMORY_16K]
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--approved-private-8k-window", action="store_true", required=True)
+    windows = parser.add_mutually_exclusive_group(required=True)
+    windows.add_argument("--approved-private-8k-window", dest="context_limit", action="store_const", const=CONTEXT_8K)
+    windows.add_argument("--approved-private-16k-window", dest="context_limit", action="store_const", const=CONTEXT_16K,
+                         help="require a native tool exchange with at least 12,000 prompt tokens and normal memory")
     parser.add_argument("--tool-round-trip", action="store_true", help="run a native tool call and receipt after the ledger")
     for name in ("adapter", "lifecycle", "probe"):
         parser.add_argument(f"--{name}", type=Path, required=True)
@@ -285,13 +318,18 @@ def main():
     lifecycle["fresh_path"](args.out)
     adapter = checked_module(args.adapter, args.adapter_sha256)
     probe = checked_module(args.probe, args.probe_sha256)
-    require(adapter["MODEL"] == probe["MODEL"] and adapter["CONTEXT"] == probe["CONTEXT"] == 8192,
-            "expected the pinned Qwen4 8K model and listener proof")
+    require(adapter["MODEL"] == probe["MODEL"]
+            and adapter["CONTEXT"] == probe["CONTEXT"] == args.context_limit,
+            f"expected the pinned Qwen4 model and listener proof for the {args.context_limit}-token cap")
+    if args.context_limit == CONTEXT_16K:
+        require(adapter["MODEL"] == QWEN4_GGUF and all(type(module["CONTEXT"]) is int for module in (adapter, probe)),
+                "the private 16K proof requires the exact pinned Qwen4 GGUF and integer caps")
     report = {"accepted": False, "cleanup": False, "turns": [], "context_limit": adapter["CONTEXT"],
-              "model": adapter["MODEL"], "adapter_sha256": args.adapter_sha256,
-              "minimum_native_prompt_tokens": MIN_PROMPT_TOKENS, "archive_rows": ARCHIVE_ROWS}
-    if args.tool_round_trip:
+              "model": adapter["MODEL"], "adapter_sha256": args.adapter_sha256, **WINDOWS[args.context_limit]}
+    if args.tool_round_trip or args.context_limit == CONTEXT_16K:
         report["tool_round_trip"] = True
+    if args.context_limit == CONTEXT_16K:
+        report.update(lifecycle_sha256=args.lifecycle_sha256, probe_sha256=args.probe_sha256)
     exercise(args, lifecycle, adapter, probe, report)
     with args.out.open("x") as stream:
         json.dump(report, stream, indent=2)

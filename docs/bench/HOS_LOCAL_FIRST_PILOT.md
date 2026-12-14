@@ -231,3 +231,12 @@ approved claim, the selected G2 holder needs a fresh native cloud enrollment
 bound to its reviewed checkpoint, with the original interrupted assignment and
 pending report preserved. The cloud-first arm needs the equivalent evidence at
 its G1 enrollment.
+
+Add `--s3-codex /absolute/path/to/codex` to rehearse that fresh G2 enrollment
+with native Codex 0.177.4. The capsule uses a credential-free loopback fixture
+for one frozen S3 turn and checks the resulting native session binding and
+usage. G2 must review the inherited checkpoint and seal one pending Codex
+assignment before enrollment succeeds. The existing interrupted assignment,
+verified artifacts, and unacknowledged report remain intact until the G2 holder
+acknowledges the report after the native turn. This control uses scripted
+inference and does not measure local or cloud model quality.

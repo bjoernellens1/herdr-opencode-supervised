@@ -2,9 +2,11 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -102,6 +104,38 @@ class LocalFirstE1Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as output:
             DRIVER["save_receipt"](Path(output), proof)
             self.assertEqual(json.loads((Path(output) / "receipt.json").read_text()), proof)
+
+    def test_strict_pi_profile_or_gateway_policy_refuses_legacy_capture_before_launch(self):
+        hos = runpy.run_path(str(DRIVER["ROOT"] / "scripts/hos"))
+        key = hos["WORKER_HARNESS_POLICY"]
+        with tempfile.TemporaryDirectory() as output:
+            profile = Path(output) / "host.env"
+            args = SimpleNamespace(profile=profile, profile_sha256="fixture", installed=None, hc=None, opencode=None)
+            for profile_text, client, gateway, refused in (
+                (f"{key}=pi-only\n", "pi-only", "mixed", True),
+                ("", "mixed", "pi-only", True),
+                ("", "pi-only", "mixed", True),
+                (f"{key}=mixed\n", "mixed", "pi-only", False),
+            ):
+                with self.subTest(profile_text=profile_text, client=client, gateway=gateway):
+                    profile.write_text(profile_text)
+                    lane = SimpleNamespace(
+                        hos=hos, profile=profile, settings={key: client}, cold=Mock(),
+                        gateway_env={"PATH": "/usr/bin:/bin", key: gateway},
+                    )
+                    fixture = SimpleNamespace(InstalledLane=Mock(return_value=lane), private_environment=Mock())
+                    legacy_probe = Mock(side_effect=RuntimeError("legacy runtime verification reached"))
+                    proof = {}
+                    with patch.dict(sys.modules, {"private_hos_managed_q8_gateway": fixture}), \
+                            patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True), \
+                            patch.dict(DRIVER["run"].__globals__, {"verify_assets": legacy_probe}):
+                        error = "requires mixed HOS policy" if refused else "legacy runtime verification reached"
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            DRIVER["run"](args, ROOT, PROMPT, proof)
+                    self.assertEqual(legacy_probe.call_count, 0 if refused else 1)
+                    fixture.private_environment.assert_not_called()
+                    lane.cold.assert_not_called()
+                    self.assertEqual(proof, {})
 
     def test_completion_returning_after_the_deadline_cannot_reach_grading(self):
         proof = {}

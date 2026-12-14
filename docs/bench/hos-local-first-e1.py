@@ -18,6 +18,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import uuid
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -273,9 +274,15 @@ def run(args, worktree, prompt, proof):
     # Imported only in the explicitly approved execution mode.
     sys.path.insert(0, str(ROOT / "tests/fixtures"))
     import private_hos_managed_q8_gateway as fixture
+    lane = fixture.InstalledLane(args.profile, args.profile_sha256)
+    worker_policy = lane.hos["worker_harness_policy"]
+    unsupported = "Historical OpenCode E1 capture requires mixed HOS policy; Pi-only supports --check-only"
+    require(worker_policy(lane.settings) == "mixed", unsupported)
+    # The gateway may inherit a different policy when the selected profile does not set one.
+    with patch.dict(os.environ, {**lane.gateway_env, "HOS_HOST_ENV": str(lane.profile)}, clear=True):
+        require(worker_policy() == "mixed", unsupported)
     restart = runpy.run_path(str(BENCH / "gufo-managed-worker-restart.py"))
     verify_assets(args.installed, (args.hc, args.opencode))
-    lane = fixture.InstalledLane(args.profile, args.profile_sha256)
     require(os.fsencode(args.installed / "hos-gateway") in
             Path(f"/proc/{lane.gateway[1]}/cmdline").read_bytes().split(b"\0"),
             "running gateway does not use the verified installed executable")

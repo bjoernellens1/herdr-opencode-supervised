@@ -786,3 +786,21 @@ and both lanes remained idle. All 71 rollback entries verified. The
 rollback inventory SHA-256 is
 `65faa068779d5e272b13f258d584597d06128f3f6bf4dea0843fb2fca00b38bb`.
 [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49187608211)
+
+### Installed implicit shared Pi, 2026-12-14
+
+The Linux workstation activated reviewed main
+`27df3e522725676f413925bc89c8295dc1ec2d42`. The offline suite and
+`hos doctor` passed. All 34 runtime files and the 71-entry rollback
+inventory verified. The two host configuration files matched their
+saved digests before and after the benchmark, and the installed gateway
+retained the same invocation. The rollback inventory SHA-256 is
+`d35d2478dba2d1b55df9fc82f9fc38ec603d2a11539c15f3c67efcc7e6f14736`.
+[Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49193364588)
+
+The ordinary gateway implicitly selected Pi 1.10.0 for the shared
+Q4/MTP 128K text worker. Both turns used the same Pi session and managed
+Gufo invocation, and the second turn recalled the exact marker. The
+Gufo journal contained only the two expected requests through idle unload.
+The GPU and agent-slot reservations released. Minimum sampled available
+memory was 70.290 GiB. [Benchmark procedure](bench/GUFO_MANAGED_Q4_SHARING.md)

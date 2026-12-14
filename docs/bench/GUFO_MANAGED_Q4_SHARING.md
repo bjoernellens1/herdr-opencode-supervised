@@ -253,9 +253,18 @@ descriptor and verifies that only the two expected inference requests reached
 the managed invocation. It records `managed_gateway_experiment_agent_slot`
 when the wrapper supplied the lease.
 
-CPU coverage verifies both public entry points and the OpenCode fallback
-when the owner check fails. The installed implicit-selection run remains
-pending.
+On 2026-12-14, the implicit two-turn run passed with installed HOS
+`27df3e5`, Pi 1.10.0 and Gufo Q4/MTP at 128K with one text slot.
+The installed launcher selected Pi for the approved shared worker and
+recalled its marker on the same Pi UUID and transcript. Both turns occupied
+the native slot and used the original gateway lease and Gufo invocation.
+The Gufo journal contained exactly two request IDs after idle unload.
+The queue, worker registration, checkout lock and experiment slot all
+released. Minimum sampled available memory was 70.290 GiB with a
+16 GiB admission floor. The private receipt SHA-256 is
+`c9e6e5bb733f0ad8213f7ea51835a3f991d6e1b44ec1e15782698fa75bbe5b55`.
+
+CPU coverage also verifies the OpenCode fallback when the owner check fails.
 
 ## Gateway-owned process loss with a native Pi worker
 

@@ -15,13 +15,17 @@ import json
 import os
 from pathlib import Path
 import pty
+from queue import Empty, Queue
 import select
 import shlex
 import shutil
+import socket
+import socketserver
 import struct
 import subprocess as sp
 import sys
 import termios
+import threading
 import time
 
 from private_hos_activation import CLOUD, LOCAL, PROJECT, SCRIPTS, probe
@@ -116,33 +120,48 @@ raise RuntimeError("scripted worker lost its native input before completion")
     (templates / "explorer.md").write_text(
         f"---\nname: explorer\ndescription: Private scripted read-only worker.\ncommand: {command}\n---\n"
     )
-    launch_reply = root / "native-launch.json"
-    release_reply = root / "allow-native-reply"
-    wrapper = root / "hold-native-reply.py"
-    wrapper.write_text(f"""#!{sys.executable}
-import os, subprocess, sys, time
-from pathlib import Path
 
-argv = sys.argv[1:]
-hc = {env["HOS_HC"]!r}
-if argv[:1] != ["run"] or "--name" not in argv or argv[argv.index("--name") + 1] != {NAME!r}:
-    os.execv(hc, [hc, *argv])
-res = subprocess.run([hc, *argv], capture_output=True, timeout=8)
-if res.returncode:
-    sys.stderr.buffer.write(res.stderr)
-    sys.exit(res.returncode)
-path = Path({str(launch_reply)!r})
-pending = path.with_suffix(".tmp")
-pending.write_bytes(res.stdout)
-pending.replace(path)
-deadline = time.monotonic() + 10
-while not Path({str(release_reply)!r}).exists():
-    if time.monotonic() >= deadline:
-        sys.exit("fixture release deadline expired")
-    time.sleep(.025)
-sys.stdout.buffer.write(res.stdout)
-""")
-    wrapper.chmod(0o700)
+
+@contextlib.contextmanager
+def paused_spawn_reply(root, native_socket):
+    """Hold the real spawn reply while verifying a live worker and pending reservation."""
+    receipts, release = Queue(maxsize=1), threading.Event()
+    limit = 1024 * 1024
+
+    class Relay(socketserver.StreamRequestHandler):
+        def handle(self):
+            with socket.socket(socket.AF_UNIX) as upstream:
+                upstream.settimeout(10)
+                upstream.connect(native_socket)
+                with upstream.makefile("rb") as replies:
+                    while raw := self.rfile.readline(limit + 1):
+                        fail_unless(len(raw) <= limit, "oversized request to the private Herdr relay")
+                        request = json.loads(raw)
+                        upstream.sendall(raw)
+                        reply = replies.readline(limit + 1)
+                        if not reply:
+                            return
+                        fail_unless(len(reply) <= limit, "oversized reply from the private Herdr relay")
+                        labels = (request.get("params") or {}).get("labels") or {}
+                        if request.get("method") == "terminal.run" and labels.get("hos-action") == SPAWN:
+                            result = json.loads(reply)
+                            receipt = result.get("result")
+                            fail_unless(result.get("id") == request.get("id") and isinstance(receipt, dict),
+                                        "private spawn did not return its exact native receipt")
+                            receipts.put_nowait(receipt)
+                            fail_unless(release.wait(10), "private spawn receipt was never released")
+                        self.wfile.write(reply)
+
+    endpoint = root / "paused-spawn.sock"
+    with socketserver.ThreadingUnixStreamServer(str(endpoint), Relay) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
+        thread.start()
+        try:
+            yield str(endpoint), receipts, release
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
 
 
 def actor(env, holder, generation):
@@ -215,13 +234,14 @@ def verify_running(root, worker, env, native, controller, attempt, *, abrupt_lif
     controller("action-approve", SPAWN, *local_pin, "--kind", "spawn", "--target", f"worktree:{core}:{worker_key}",
                "--payload-sha256", spawn_digest)
 
-    native_reply, allow_reply = root / "native-launch.json", root / "allow-native-reply"
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(invoke, {**local, "HOS_HC": str(root / "hold-native-reply.py")},
+    with paused_spawn_reply(root, env["HC_SOCKET"]) as (relay, receipts, release), ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(invoke, {**local, "HC_SOCKET": relay},
                              "hos_spawn", {"action_id": SPAWN, **payload})
         try:
-            created = wait_for(lambda: json.loads(native_reply.read_bytes()) if native_reply.exists() else None,
-                               "real native spawn did not reach the paused delivery boundary")
+            try:
+                created = receipts.get(timeout=8)
+            except Empty as exc:
+                raise RuntimeError("real native spawn did not reach the paused delivery boundary") from exc
             address = created["address"]
             reference = f"{core}:{address}"
 
@@ -269,7 +289,7 @@ def verify_running(root, worker, env, native, controller, attempt, *, abrupt_lif
             fail_unless(controller("owner") == original_owner and controller("action-status") == reserved
                         and terminal()["state"] == "live", "reserved dispatch did not block handback atomically")
         finally:
-            allow_reply.touch(exist_ok=True)
+            release.set()
         applied = body(future.result(timeout=12))
     fail_unless(applied["state"] == "applied" and applied["reference"] == reference
                 and controller("action-status", SPAWN) == applied and controller("action-status") is None,

@@ -444,22 +444,11 @@ qualification remains open.
 
 ### Spawn receipt after source core replacement
 
-When the original source core is gone, keep its HOS ledger and original
-launch pin. Connect the replacement core to the same pinned destination
-alias, core and transport. Select the replacement's authenticated socket
-and explicitly name its full core ID to inspect the pending spawn.
-
-```bash
-HC_SOCKET="$replacement_socket" hos reconcile-remote-spawn "$project" "$action" \
-  --holder "$holder" --generation "$generation" --pin-file "$pin_file" \
-  --replacement-source-core "$replacement_core_id"
-```
-
-The original source core stays in the launch approval digest. From the
-replacement socket, the worker's native parent must be the original
-`<source-core-id>/<terminal-id>`. The command commits the original spawn
-receipt in the source ledger. The worker's arrival and its result remain
-separate observations.
+Keep the HOS ledger and original launch pin. Recover the original Herdr core
+with its state intact before settling a pending action. A replacement observer
+cannot settle a pending spawn until Herdr exposes authoritative launch-time
+parent identity. An already-applied spawn receipt remains readable from the
+original ledger without a fresh native observation.
 
 ```bash
 python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" \
@@ -468,11 +457,10 @@ python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" \
 ```
 
 The private Herdr 0.1.23 replay on one Linux host replaced the source
-after the worker exited. The exact destination process record and old
-parent survived. An unapproved observer and a wrong replacement core
-were refused. Repeating the approved command kept one applied receipt,
-one destination effect and one callback to the original parent.
-Cross-host Linux remains open.
+after the worker exited. The exact destination process record and the
+qualified-looking parent remained visible. Reconciliation refused settlement
+and retained one destination effect and one original callback. The reservation
+still blocked another delivery and transfer of ownership.
 
 ## A worker completes after its spawn reply is lost
 
@@ -547,13 +535,10 @@ Reconciliation used the original SQLite ledger, preserved the prior
 spawn and acknowledged report, and recorded one applied Stop. Repeating
 the operation kept one native delivery and one journaled resolution.
 
-The operator command `hos reconcile-remote-stop` also accepts an explicit
-`--replacement-source-core CORE_ID` for a process-bound Stop. It still
-requires the original spawn pin, exact destination route, original worker
-PID and creation time, and the original core-qualified parent in native
-inventory. The same SQLite owner and generation authorize the read-only
-observation. A bare terminal ID, a host alias, or a terminal on the
-replacement core cannot establish the original parent.
+The operator command `hos reconcile-remote-stop` requires the original source
+core, exact destination route, original worker PID and creation time, and
+the existing process-bound approval. It refuses replacement observations
+because a parent display address cannot establish the launching core.
 
 ```bash
 python3 -B tests/fixtures/private_hc_authenticated_partition.py \
@@ -561,13 +546,15 @@ python3 -B tests/fixtures/private_hc_authenticated_partition.py \
 ```
 
 The stock Herdr 0.1.23 local control withheld the original Stop receipt and
-replaced the source with a different private core. That core retained the
-native original-parent evidence from the unchanged destination. The operator
-CLI refused an unspecified or different observer, then settled the original
-Stop without sending it again. Retry returned the same receipt. The
-original report, acknowledgment, clean pinned checkout and same-address
-control survived. The physical two-host route still requires attributable
-native parent evidence before this command can settle a Stop there.
+replaced the source with a different private core. The replacement saw the
+unchanged destination tombstone and a parent that looked core-qualified.
+The operator CLI refused to settle the Stop. The existing report and
+acknowledgment, clean pinned checkout, and reservation survived. In a separate
+four-core private control, an unrelated core used another core's ID as its
+hostname. The resulting child's parent looked like it belonged to that other
+core in the destination and observer views. Herdr needs a launch-time parent
+identity separate from this presentation field before HOS can settle an action
+from a replacement observer.
 
 #### Spawn evidence after source-core replacement over Linux SSH
 
@@ -579,8 +566,8 @@ same destination and observed only a bare parent terminal ID. HOS
 retained the uncertain action, refused redelivery and transfer, and
 withheld the durable report and acknowledgment. The fixture preserved
 evidence of the one original completion and then removed both cores
-and the private destination scope. In the isolated control, a full
-original core-qualified parent supported reconciliation.
+and the private destination scope. The isolated control now also refuses an
+unattested display parent that appears core-qualified.
 
 ```bash
 TMPDIR=/dev/shm python3 -B tests/fixtures/private_hc_authenticated_partition.py \

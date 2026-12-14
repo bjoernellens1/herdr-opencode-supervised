@@ -383,6 +383,15 @@ from before the grant protocol can record an unknown observation. Moving
 ownership still requires reconciliation through the managed launcher and
 controller.
 
+Private native verification used Herdr 0.1.23 and OpenCode 2.5.1. The
+prepared-launch fixture recorded one durable grant before the terminal
+existed and then verified ready readback. A project-scoped child retained
+its native PID after its exact parent exited. The core-loss replay
+preserved one candidate and both reports, then rolled back to generation 3
+on the candidate's verified exit. A separate cancellation replay settled
+both its launch and cancellation records with one native kill and zero
+model requests. The prepared-launch continuation used scripted inference.
+
 If launch returns `needs_reconciliation`, use the same project and attempt ID to inspect it again.
 The launcher checks the recorded Herdr server instance and candidate identity. It never issues a
 second launch for that attempt. Add `--cancel` to stop only the verified candidate terminal and

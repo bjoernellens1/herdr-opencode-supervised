@@ -61,4 +61,8 @@ export default async function supervisorBridge(pi) {
       },
     });
   }
+  pi.registerCommand("hos-bridge-ready", {
+    description: "The pinned HOS bridge loaded its scoped tools.",
+    async handler() {},
+  });
 }

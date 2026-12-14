@@ -4,12 +4,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import queue
 import socket
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 
+from fixtures.private_hos_pi_rpc import Rpc
 from test_supervisor import SupBase
 
 
@@ -237,14 +240,46 @@ class BridgeTests(SupBase):
                         "--provider", "fixture", "--model", MODEL, "--thinking", "off", "--agent-dir", "/pi",
                         "--no-session", "--no-builtin-tools", "--no-extensions", "--extension", "/extension.mjs",
                         "--no-mcp", "--offline", "--no-approve", "--no-skills", "--no-prompt-templates",
-                        "--no-context-files", "--print", "Call the verified handover tool.",
+                        "--no-context-files", "--mode", "rpc",
                     ]
-                    result = subprocess.run(
-                        command, env=self.env, text=True, capture_output=True, timeout=20,
-                    )
+                    with tempfile.TemporaryFile(mode="w+") as stderr, subprocess.Popen(
+                        command, env=self.env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                    ) as process:
+                        incoming = queue.Queue()
+
+                        def capture():
+                            for line in process.stdout:
+                                incoming.put(line)
+                            incoming.put(None)
+
+                        reader = threading.Thread(target=capture)
+                        reader.start()
+                        try:
+                            rpc = Rpc(process, incoming)
+                            registration, = rpc.call("get_commands")["commands"]
+                            self.assertEqual((registration["name"], registration["source"]),
+                                             ("hos-bridge-ready", "extension"))
+                            self.assertEqual(registration["sourceInfo"]["path"], "/extension.mjs")
+                            self.assertEqual(requests, [])
+                            offset = len(rpc.events)
+                            rpc.call("prompt", message="Call the verified handover tool.")
+                            settled = rpc.wait(lambda row: row["type"] == "agent_settled", offset)
+                            self.assertFalse(settled["aborted"])
+                            self.assertEqual(rpc.call("get_last_assistant_text")["text"], "Verified HOS-123456")
+                        except Exception as error:
+                            stderr.seek(0)
+                            raise AssertionError(f"{error}\nPi stderr: {stderr.read()}") from error
+                        finally:
+                            process.stdin.close()
+                            try:
+                                process.wait(timeout=3)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait(timeout=3)
+                            reader.join(timeout=3)
+                        self.assertEqual(process.returncode, 0)
                 finally:
                     provider.shutdown()
                     thread.join(timeout=3)
-            self.assertEqual((result.returncode, errors), (0, []), result.stderr)
-            self.assertEqual(requests, [0, 1], (result.stdout, result.stderr))
-            self.assertIn("Verified HOS-123456", result.stdout)
+            self.assertEqual(errors, [])
+            self.assertEqual(requests, [0, 1])

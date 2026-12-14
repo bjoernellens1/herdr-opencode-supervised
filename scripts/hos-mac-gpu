@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+from datetime import datetime
 import fcntl
 import hashlib
 import http.client
@@ -255,6 +256,30 @@ def verify_listener(pid, port):
         raise ValueError("oMLX health or model identity does not match the measured profile")
 
 
+def runnable_process(pid, name):
+    """Return a live, same-user process fingerprint from one native observation."""
+    try:
+        rows = command("/bin/ps", "-ww", "-p", str(pid), "-o", "pid=", "-o", "ppid=", "-o", "uid=",
+                       "-o", "stat=", "-o", "lstart=", timeout=4).stdout.strip().splitlines()
+    except (OSError, sp.SubprocessError) as exc:
+        raise ValueError(f"{name} process is unavailable") from exc
+    fields = rows[0].split() if len(rows) == 1 else []
+    if (len(fields) != 9 or not all(item.isdigit() for item in fields[:3])
+            or int(fields[0]) != pid or int(fields[2]) != os.getuid()
+            or not re.fullmatch(r"[A-Za-z][A-Za-z0-9+<>-]*", fields[3])):
+        raise ValueError(f"{name} process identity is ambiguous")
+    state = fields[3][0]
+    if state in "Tt":
+        raise ValueError(f"{name} is suspended")
+    if state not in "RSI":
+        raise ValueError(f"{name} process is not runnable")
+    try:
+        born = datetime.strptime(" ".join(fields[4:]), "%a %b %d %H:%M:%S %Y")
+    except ValueError as exc:
+        raise ValueError(f"{name} process birth is unavailable") from exc
+    return pid, int(fields[1]), born
+
+
 def verify_unloaded(port):
     response = get_json(port, "/v1/models/status")
     rows = response
@@ -445,20 +470,25 @@ class LaunchAgent:
         if job is None:
             self.require_idle(job)
             return {"state": "stopped", **details}
+        supervisor_pid = job["pid"]
+        supervisor = runnable_process(supervisor_pid, "Mac GPU supervisor") if supervisor_pid else None
         if not self.ready_file.exists():
-            return {"state": "starting" if job["pid"] else "registered", **details}
+            return {"state": "starting" if supervisor else "registered", **details}
         active, ready = read_json(self.active_file), read_json(self.ready_file)
-        expected = {"supervisor_pid": job["pid"], "port": profile["port"], **idle_fields(profile)}
+        expected = {"supervisor_pid": supervisor_pid, "port": profile["port"], **idle_fields(profile)}
         if (not isinstance(active, dict) or active.keys() != expected.keys()
                 or not isinstance(ready, dict) or set(ready) != {*expected, "pid"}
                 or any(type(record[key]) is not type(value) or record[key] != value
                        for record in (active, ready) for key, value in expected.items())
-                or type(ready["pid"]) is not int or ready["pid"] <= 1 or job["pid"] is None):
+                or type(ready["pid"]) is not int or ready["pid"] <= 1 or supervisor is None):
             raise ValueError("stale Mac GPU readiness record")
-        parent = command("/bin/ps", "-o", "ppid=", "-p", str(ready["pid"])).stdout.strip()
-        if parent != str(job["pid"]):
+        child = runnable_process(ready["pid"], "oMLX listener")
+        if child[1] != supervisor_pid:
             raise ValueError("oMLX process does not belong to this launchd service")
         verify_listener(ready["pid"], profile["port"])
+        if (self.job() != job or runnable_process(supervisor_pid, "Mac GPU supervisor") != supervisor
+                or runnable_process(ready["pid"], "oMLX listener") != child):
+            raise ValueError("Mac GPU process identity changed during readiness verification")
         return {"state": "ready", **details, "port": profile["port"], "pid": ready["pid"]}
 
     def start(self, profile):
@@ -504,6 +534,10 @@ class LaunchAgent:
         if job is None:
             self.require_idle(job)
             return
+        if job["pid"] is None:
+            self.require_idle(None)
+        else:
+            runnable_process(job["pid"], "Mac GPU supervisor")
         command(LAUNCHCTL, "bootout", self.target, timeout=EXIT_SECONDS + 10)
         # bootout may return before the supervisor finishes native teardown.
         deadline = time.monotonic() + EXIT_SECONDS

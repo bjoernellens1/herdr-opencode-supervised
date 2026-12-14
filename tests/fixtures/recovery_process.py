@@ -59,7 +59,7 @@ def dispatch(root, phase, action_id):
             return json.dumps({"core": {"id": snapshot["core"]}})
         if args == ("get", address, "--json"):
             return json.dumps(snapshot["terminal"])
-        if len(args) != 5 or args[:4] != ("send", "--json", "--", address):
+        if len(args) != 5 or args[:4] != ("send", "--json", "--", f"{snapshot['core']}/{address}"):
             raise AssertionError(f"unexpected native call in recovery fixture: {args[:4]}")
         effect = {"core": snapshot["core"], "terminal": address, "action": action_id, "turn": 17,
                   "message_sha256": hashlib.sha256(args[4].encode()).hexdigest()}

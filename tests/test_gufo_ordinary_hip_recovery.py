@@ -19,6 +19,18 @@ class OrdinaryHipRecovery(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "profile load changed"):
             PROBE["fault_profile"](load + load)
 
+    def test_fixed_ram_arm_requires_matching_native_capacity_before_fault(self):
+        load = 'source "${HOS_HOST_ENV:-$HOME/.config/hos/host.env}"\n'
+        staged = PROBE["fault_profile"](load, 1)
+        self.assertIn("HOS_GPU_CACHE_RAM_GIB=1\n", staged)
+        self.assertIn("HOS_GPU_CACHE_RAM_RESERVE_GIB=\nHOS_GPU_CACHE_DISK_GIB=0\n", staged)
+        row = {"MESSAGE": "[cache] schema=component-cache-v1 event=configured "
+                          "capacity_bytes=1073741824 disk_capacity_bytes=0"}
+        self.assertEqual(PROBE["cache_capacity"]([row, row], 1), {"ram_bytes": 1 << 30, "disk_bytes": 0})
+        conflict = {"MESSAGE": row["MESSAGE"].replace("disk_capacity_bytes=0", "disk_capacity_bytes=1073741824")}
+        with self.assertRaisesRegex(RuntimeError, "isolated cache capacity"):
+            PROBE["cache_capacity"]([row, conflict], 1)
+
     def test_faulted_launcher_requires_live_probe_and_can_run_only_once(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)

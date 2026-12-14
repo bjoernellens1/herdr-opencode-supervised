@@ -652,3 +652,9 @@ hos experiment --managed-gateway -- python3 -B docs/bench/gufo-ordinary-hip-reco
   --approved-managed-window --library /absolute/private/libdevice_loss_faults.so \
   --sha256 <reviewed-helper-sha256> --output /absolute/private/new-receipt
 ```
+
+Add `--one-gib-ram-cache` to isolate the RAM retention variable. Thinking and
+SSD caching remain disabled in the faulted invocation. Before it arms the
+fault, the probe records the exact native capacity for that invocation in
+`cache-before-fault.json`. Both values must match (1 GiB RAM and zero SSD).
+The result applies only to this bounded cache setting.

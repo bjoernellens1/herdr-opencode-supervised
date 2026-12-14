@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shlex
 import signal
@@ -54,12 +55,25 @@ exec {shlex.quote(stock)}
 '''
 
 
-def fault_profile(source):
+def fault_profile(source, ram_cache_gib=0):
     load = 'source "${HOS_HOST_ENV:-$HOME/.config/hos/host.env}"\n'
     require(source.count(load) == 1, "the installed launcher profile load changed")
-    # The reviewed HIP helper was qualified on an invocation without retention caches.
-    return source.replace(load, load + 'HOS_GPU_THINK=off\nHOS_GPU_CACHE_RAM_GIB=0\n'
+    require(type(ram_cache_gib) is int and ram_cache_gib in (0, 1), "select the bounded RAM cache control")
+    return source.replace(load, load + f'HOS_GPU_THINK=off\nHOS_GPU_CACHE_RAM_GIB={ram_cache_gib}\n'
                           'HOS_GPU_CACHE_RAM_RESERVE_GIB=\nHOS_GPU_CACHE_DISK_GIB=0\n')
+
+
+def cache_capacity(journal, ram_cache_gib):
+    marker = "[cache] schema=component-cache-v1 event=configured "
+    configured = set()
+    for row in journal:
+        message = row.get("MESSAGE")
+        if isinstance(message, str) and marker in message:
+            fields = dict(re.findall(r"\b([a-z_]+)=([0-9]+)\b", message.split(marker, 1)[1]))
+            configured.add((fields.get("capacity_bytes"), fields.get("disk_capacity_bytes")))
+    expected = ram_cache_gib * (1 << 30)
+    require(configured == {(str(expected), "0")}, "Gufo did not attest the selected isolated cache capacity")
+    return {"ram_bytes": expected, "disk_bytes": 0}
 
 
 @contextmanager
@@ -147,7 +161,7 @@ def physical(args):
     write_private(copied, binary)
     write_private(once, b"")
     faulted, launcher = output / "faulted", output / "launch-once"
-    write_private(faulted, NATIVE["stage_fault"](fault_profile(source), copied, markers).encode(), 0o700)
+    write_private(faulted, NATIVE["stage_fault"](fault_profile(source, args.ram_cache_gib), copied, markers).encode(), 0o700)
     pid = os.getpid()
     start = hos["proc_start"](pid, live=True)
     require(start is not None and start.isdecimal(), "probe process has no pinned start time")
@@ -179,6 +193,9 @@ def physical(args):
             idle(held=True)
             require(request_ids(current) == [(warm["request_id"], "/v1/completions", str(warm["body_bytes"]))],
                     "another request reached the original invocation before fault arming")
+            capacity = cache_capacity(SCHEDULER["journal"](current), args.ram_cache_gib) if args.ram_cache_gib else None
+            if capacity is not None:
+                NATIVE["REPLAY"]["write_json"](output / "cache-before-fault.json", capacity)
             fault_id, fault_size = HIP["send_fault_request"](port, markers, nonce)
             fault = NATIVE["loss_receipt"](current, fault_id, markers)
             idle(held=True)
@@ -205,7 +222,8 @@ def physical(args):
         "verified": True, "source_revision": sp.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip(),
         "ordinary_installed_gateway": True, "warm": warm, "fault": fault, "replacement": fresh,
         "same_gateway_gpu_lease": True, "original_and_replacement_request_counts": [2, 1],
-        "fault_profile": {"thinking": "off", "ram_cache_gib": 0, "disk_cache_gib": 0},
+        "fault_profile": {"thinking": "off", "ram_cache_gib": args.ram_cache_gib, "disk_cache_gib": 0},
+        "native_cache_capacity_before_fault": capacity,
         "runtime_override_restored": True, "normal_idle_release": True, "host_profile_sha256": profile_sha,
     })
 
@@ -216,6 +234,8 @@ def main():
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--one-gib-ram-cache", dest="ram_cache_gib", action="store_const", const=1, default=0,
+                        help="require an isolated, native-attested 1 GiB RAM cache before injecting the HIP fault")
 
     def interrupt(_signum, _frame):
         raise KeyboardInterrupt

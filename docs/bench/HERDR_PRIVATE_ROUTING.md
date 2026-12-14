@@ -834,8 +834,11 @@ python3 -B tests/fixtures/private_hc_cross_host_memory.py \
 ```
 
 The probe uses a known host key and stages only the native binary and a
-synthetic terminal probe. Continuous production sampling and per-worker
-resource attribution remain open.
+synthetic terminal probe. The candidate dashboard also passed an ordinary
+refresh on the same two Linux hosts. Its host total matched the independent
+destination read. It withheld the sample with a mismatched pin and during
+a private transport cut, then resumed after reconnect to the same core
+and terminal. Removing the configuration restored inventory-only refreshes.
 
 ### Memory for a scoped remote worker
 

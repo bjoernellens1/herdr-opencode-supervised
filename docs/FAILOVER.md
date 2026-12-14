@@ -863,7 +863,7 @@ hos experiment --exclusive -- /usr/bin/python3 -B tests/fixtures/private_codex_r
   --opencode /absolute/path/to/pinned/opencode --output /private/new-receipt.json
 ```
 
-The private native fixture runs Codex 0.177.1 or 0.177.3 with a trusted fixture hook and a
+The private native fixture runs Codex 0.177.1, 0.177.3 or 0.177.4 with a trusted fixture hook and a
 scripted provider. A different existing thread reaches the provider and all
 three HOS tools refuse it. The approved thread keeps its original rollout,
 receives a nonce-bound attestation, verifies the checkpoint and pending report,
@@ -874,11 +874,28 @@ duplicate hook and unrelated MCP server, then checks the exact turn, unchanged
 approval and hook configuration, and cleanup.
 
 Run with `--operator-interactive` to exercise the same launch in a private
-terminal. Both qualified Codex versions reopened the original rollout,
+terminal. The qualified Codex versions reopened the original rollout,
 displayed the approved report's acknowledgment, exited successfully using
 native Ctrl-C and removed the private receipt directory. Codex recorded its
 first-run `tui.screen_reader_detection_done` preference. The rest of the
 profile's parsed settings and managed hook bytes matched the original.
+
+An accepted native resume attestation records a continuation for the claimed
+generation. The controller checks that record against the exact approved
+claim and activation before resolving the original enrollment and published
+transcript prefix for a later handback. Read-only preflight creates no link.
+Verified Claude quota evidence follows the same enrolled session across
+recorded continuations. A current legacy claim can record its continuation by
+attesting again while its checkpoint and native evidence are still valid.
+
+With `--operator --published-prefix --repeat-handback`, Codex 0.177.3
+and 0.177.4 each completed two explicitly approved handbacks. Generation 5
+reopened the generation-1 thread and rollout after generation 3 acknowledged
+its own report. The replay refused the stale generation-3 preflight, an
+altered published prefix, and a different existing thread. Both report
+acknowledgments survived, and both successful launches removed their
+private receipt directories. Each replay used 26 scripted loopback requests.
+Natural provider quota transitions and automatic resume remain open.
 
 The authenticated preflight passed with codex-cli 0.177.3 and `gpt-6.2-sol`
 on 2026-12-12. The normal launcher resumed the original thread and rollout

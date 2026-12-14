@@ -23,7 +23,7 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 CLAUDE_VERSION = "2.1.345 (Claude Code)"
-CODEX_VERSIONS = ("codex-cli 0.177.1", "codex-cli 0.177.3")
+CODEX_VERSIONS = ("codex-cli 0.177.1", "codex-cli 0.177.3", "codex-cli 0.177.4")
 RESUME_NAMES = ("hos_handover", "hos_inbox", "hos_ack")
 PI_RESUME_ENV = "HOS_MCP_CLOUD_RESUME_PI"
 PI_RESUME_SHA256 = "HOS_MCP_CLOUD_RESUME_PI_SHA256"

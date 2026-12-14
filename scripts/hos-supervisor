@@ -90,6 +90,10 @@ CREATE TABLE IF NOT EXISTS cloud_session_enrollments(
     project TEXT NOT NULL, generation INTEGER NOT NULL, holder TEXT NOT NULL, id TEXT NOT NULL,
     sequence INTEGER NOT NULL, pins TEXT NOT NULL, session TEXT, transcript TEXT,
     PRIMARY KEY(project, generation));
+CREATE TABLE IF NOT EXISTS cloud_session_continuations(
+    project TEXT NOT NULL, generation INTEGER NOT NULL, attempt TEXT NOT NULL,
+    checkpoint_sequence INTEGER NOT NULL, enrollment TEXT NOT NULL, original_generation INTEGER NOT NULL,
+    PRIMARY KEY(project, generation), CHECK (original_generation >= 1 AND original_generation < generation - 1));
 CREATE TABLE IF NOT EXISTS cloud_capture_publications(
     project TEXT NOT NULL, generation INTEGER NOT NULL, enrollment TEXT NOT NULL, publication TEXT NOT NULL,
     PRIMARY KEY(project, generation));
@@ -982,8 +986,10 @@ def recovery_exhaustion(db, project, source, now, *, require_authority=False):
 
 
 def claude_quota_matches_enrollment(db, project, pin, detail):
-    row = db.execute("SELECT holder, session FROM cloud_session_enrollments WHERE project=? AND generation=?",
-                     (project, pin[1])).fetchone()
+    try:
+        row, _ = cloud_enrollment_origin(db, project, pin[0], "claude", pin[1])
+    except Conflict:
+        return False
     if row is None:
         return True
     try:
@@ -2118,9 +2124,13 @@ def cloud_files(pins, hook=None):
     return {"git_common": repo_common, "directories": directories}, transcript
 
 
-def cloud_enrollment(db, args):
+def cloud_enrollment_at(db, project, generation):
     return db.execute("SELECT * FROM cloud_session_enrollments WHERE project=? AND generation=?",
-                      (args.project, args.generation)).fetchone()
+                      (project, generation)).fetchone()
+
+
+def cloud_enrollment(db, args):
+    return cloud_enrollment_at(db, args.project, args.generation)
 
 
 def cloud_enrollment_identity(row):
@@ -2585,40 +2595,103 @@ def cmd_managed_handback(args):
     return EXIT_OK
 
 
-def cloud_resume_snapshot(args):
-    with closing(connect(args.project, readonly=True)) as db, db:
-        db.execute("BEGIN")
-        require_cloud_owner(db, args)
-        claimed = handback_row(db, "managed_handbacks", args.project, args.generation - 1)
+def cloud_continuation(db, project, generation):
+    return db.execute("SELECT * FROM cloud_session_continuations WHERE project=? AND generation=?",
+                      (project, generation)).fetchone()
+
+
+def cloud_enrollment_origin(db, project, holder, source, generation):
+    lineage = []
+    expected = None
+    table_exists = None
+    while True:
+        enrollment = cloud_enrollment_at(db, project, generation)
+        if enrollment is not None:
+            if expected is not None and (enrollment["id"], generation, enrollment["holder"]) != (*expected, holder):
+                raise Conflict("native cloud continuation does not match its original enrollment")
+            return enrollment, tuple(lineage)
+        if table_exists is None:
+            # A read-only resume check may open a ledger from before continuation tracking.
+            table_exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_session_continuations'",
+            ).fetchone() is not None
+        link = cloud_continuation(db, project, generation) if table_exists else None
+        if link is None:
+            if lineage:
+                raise Conflict("native cloud continuation lost its original enrollment")
+            return None, ()
+        target = link["enrollment"], link["original_generation"]
+        claimed = handback_row(db, "managed_handbacks", project, generation - 1)
+        activation, table = find_activation(db, project, link["attempt"])
         if (claimed is None or (claimed["state"], claimed["activation_id"], claimed["cloud_holder"],
                                claimed["checkpoint_sequence"]) !=
-                ("claimed", args.attempt, args.holder, args.expect_sequence)):
-            raise Fenced("FENCED: resume requires the exact claimed quota handback")
-        activation, table = find_activation(db, args.project, args.attempt)
-        if (table != "activations" or activation["state"] != "active"
+                ("claimed", link["attempt"], holder, link["checkpoint_sequence"])
+                or table != "activations" or activation["state"] != "active"
                 or (activation["cloud_holder"], activation["source"], activation["local_holder"]) !=
-                (args.holder, args.source, claimed["local_holder"])):
-            raise Fenced("FENCED: original quota activation does not match the claimed cloud handback")
-        checkpoint = cloud_checkpoint_row(db, args.project)
-        if checkpoint is None or (checkpoint["holder"], checkpoint["generation"], checkpoint["sequence"]) != (
-                claimed["local_holder"], claimed["generation"], args.expect_sequence):
-            raise Conflict("approved handback checkpoint is no longer current")
-        current = cloud_enrollment(db, args)
-        if current is not None:
-            raise Conflict("claimed generation already has a cloud session enrollment")
-        original = db.execute(
-            "SELECT * FROM cloud_session_enrollments WHERE project=? AND generation=?",
-            (args.project, activation["cloud_generation"]),
-        ).fetchone()
-        if (original is None or original["holder"] != args.holder
-                or not handover_match(original["session"], CLOUD_SESSION)
-                or not handover_path(original["transcript"])):
-            raise Conflict("original cloud generation has no bound native session and transcript")
-        try:
-            published = cloud_capture_publication(db, args, generation=original["generation"])
-        except (ValueError, RecursionError):
-            raise Conflict("published capture does not match the enrolled native session") from None
-        return claimed, activation, checkpoint, original, published
+                (holder, source, claimed["local_holder"])
+                or not 1 <= target[1] <= activation["cloud_generation"] < generation - 1
+                or (expected is not None and target != expected)):
+            raise Conflict("native cloud continuation does not match its claimed handback")
+        lineage.append((link, claimed, activation))
+        generation, expected = activation["cloud_generation"], target
+
+
+def cloud_resume_snapshot(db, args):
+    require_cloud_owner(db, args)
+    claimed = handback_row(db, "managed_handbacks", args.project, args.generation - 1)
+    if (claimed is None or (claimed["state"], claimed["activation_id"], claimed["cloud_holder"],
+                           claimed["checkpoint_sequence"]) !=
+            ("claimed", args.attempt, args.holder, args.expect_sequence)):
+        raise Fenced("FENCED: resume requires the exact claimed quota handback")
+    activation, table = find_activation(db, args.project, args.attempt)
+    if (table != "activations" or activation["state"] != "active"
+            or (activation["cloud_holder"], activation["source"], activation["local_holder"]) !=
+            (args.holder, args.source, claimed["local_holder"])):
+        raise Fenced("FENCED: original quota activation does not match the claimed cloud handback")
+    checkpoint = cloud_checkpoint_row(db, args.project)
+    if checkpoint is None or (checkpoint["holder"], checkpoint["generation"], checkpoint["sequence"]) != (
+            claimed["local_holder"], claimed["generation"], args.expect_sequence):
+        raise Conflict("approved handback checkpoint is no longer current")
+    if cloud_enrollment(db, args) is not None:
+        raise Conflict("claimed generation already has a cloud session enrollment")
+    original, lineage = cloud_enrollment_origin(db, args.project, args.holder, args.source,
+                                                activation["cloud_generation"])
+    if (original is None or original["holder"] != args.holder
+            or not handover_match(original["session"], CLOUD_SESSION)
+            or not handover_path(original["transcript"])):
+        raise Conflict("original cloud generation has no bound native session and transcript")
+    try:
+        published = cloud_capture_publication(db, args, generation=original["generation"])
+    except (ValueError, RecursionError):
+        raise Conflict("published capture does not match the enrolled native session") from None
+    return claimed, activation, checkpoint, original, published, lineage
+
+
+def read_cloud_resume_snapshot(args):
+    with closing(connect(args.project, readonly=True)) as db, db:
+        db.execute("BEGIN")
+        return cloud_resume_snapshot(db, args)
+
+
+def record_cloud_continuation(args, snapshot, verify_files, filesystem):
+    _, _, _, original, _, _ = snapshot
+    with closing(connect(args.project)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if cloud_resume_snapshot(db, args) != snapshot:
+            raise Conflict("claimed handback or enrollment changed during resume verification")
+        # A writer can wait on SQLite while native files change.
+        if verify_files() != filesystem:
+            raise Conflict("original enrollment checkout or transcript identity changed")
+        receipt = {"attempt": args.attempt, "checkpoint_sequence": args.expect_sequence,
+                   "enrollment": original["id"], "original_generation": original["generation"]}
+        prior = cloud_continuation(db, args.project, args.generation)
+        if prior is None:
+            db.execute("INSERT INTO cloud_session_continuations "
+                       "(project, generation, attempt, checkpoint_sequence, enrollment, original_generation) "
+                       "VALUES (?,?,?,?,?,?)", (args.project, args.generation, *receipt.values()))
+            journal(db, args.project, "cloud_session_continued", dict(receipt, generation=args.generation))
+        elif any(prior[key] != value for key, value in receipt.items()):
+            raise Conflict("claimed generation has a different native cloud continuation")
 
 
 def resume_capture_digest(original, expected_assignment, published):
@@ -2669,8 +2742,8 @@ def verified_cloud_resume(args, event=None):
     if (args.generation < 3 or not re.fullmatch(r"[a-f0-9]{32}", args.attempt)
             or not 1 <= args.expect_sequence <= 2**63 - 1):
         raise Usage("cloud resume requires the exact claimed generation, handback attempt and checkpoint sequence")
-    snapshot = cloud_resume_snapshot(args)
-    _, activation, row, original, published = snapshot
+    snapshot = read_cloud_resume_snapshot(args)
+    _, _, row, original, published, _ = snapshot
     checkpoint, pins = json.loads(row["checkpoint"]), json.loads(original["pins"])
     expected = {"name": pins["assignment"], "task": pins["task"], "source": args.source, "session": original["session"]}
     matching = [assignment for assignment in checkpoint["assignments"]
@@ -2686,20 +2759,26 @@ def verified_cloud_resume(args, event=None):
             original["session"], pins["worktree"], str(transcript)):
         raise Conflict("native resume event does not match the enrolled session, checkout and transcript")
     capture_digest = resume_capture_digest(original, expected, published)
-    try:
-        before = resume_transcript_identity(transcript, capture_digest)
-        filesystem, relative = cloud_files(dict(pins, plan_sha256=checkpoint["plan"]["sha256"]),
-                                           {"transcript_path": str(transcript), "session_id": original["session"]})
-        if (relative != original["transcript"] or any(pins[key] != value for key, value in filesystem.items())
-                or resume_transcript_identity(transcript, capture_digest) != before):
-            raise Conflict("original enrollment checkout or transcript identity changed")
-    except (OSError, RuntimeError):
-        raise Conflict("original native transcript is unavailable") from None
-    if cloud_resume_snapshot(args) != snapshot:
+    def verify_files():
+        try:
+            before = resume_transcript_identity(transcript, capture_digest)
+            filesystem, relative = cloud_files(dict(pins, plan_sha256=checkpoint["plan"]["sha256"]),
+                                               {"transcript_path": str(transcript), "session_id": original["session"]})
+            if (relative != original["transcript"] or any(pins[key] != value for key, value in filesystem.items())
+                    or resume_transcript_identity(transcript, capture_digest) != before):
+                raise Conflict("original enrollment checkout or transcript identity changed")
+            return before
+        except (OSError, RuntimeError):
+            raise Conflict("original native transcript is unavailable") from None
+
+    filesystem = verify_files()
+    if event is not None:
+        record_cloud_continuation(args, snapshot, verify_files, filesystem)
+    elif read_cloud_resume_snapshot(args) != snapshot:
         raise Conflict("claimed handback or enrollment changed during resume verification")
     return {"project": args.project, "holder": args.holder, "provider": args.source,
             "generation": args.generation, "attempt": args.attempt, "checkpoint_sequence": row["sequence"],
-            "original_generation": activation["cloud_generation"], "enrollment": original["id"],
+            "original_generation": original["generation"], "enrollment": original["id"],
             "session": original["session"], "worktree": pins["worktree"], "revision": pins["revision"]}
 
 

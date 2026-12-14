@@ -113,8 +113,10 @@ class CloudResumeCheck(SupBase):
 
     def native_transcript(self, answer):
         if self.provider == "codex":
-            header = {"type": "session_meta", "payload": {"id": self.session, "cwd": str(self.worktree),
-                                                         "git": {"commit_hash": self.checkpoint["revision"]}}}
+            git = {"commit_hash": self.checkpoint["revision"]}
+            if "branch" in self.checkpoint:
+                git["branch"] = self.checkpoint["branch"].removeprefix("refs/heads/")
+            header = {"type": "session_meta", "payload": {"id": self.session, "cwd": str(self.worktree), "git": git}}
             response = {"type": "response_item", "payload": {"type": "message", "role": "assistant",
                                                            "content": [{"type": "output_text", "text": answer}]}}
         else:
@@ -132,6 +134,39 @@ class CloudResumeCheck(SupBase):
     def stage(self):
         self.save(self.local, 2, 1)
         self.handback("handback-stage")
+
+    def repeat_handback(self, previous, *, feed=None):
+        source = ("signal", "--source", self.provider)
+        settings = ("--source", self.provider, "--cloud-holder", self.cloud, "--local-holder", self.local,
+                    "--generation", "3", "--lanes", '{"gpu":{"state":"ready","qualified":true,"profile":"q8"}}')
+        if feed is None:
+            exhausted = self.call(*source, "--kind", "quota_exhausted", "--dedupe", "second-fixture-episode")["id"]
+        else:
+            exhausted = feed
+            settings += ("--verified-feed",)
+        attempt = self.call("activation-reserve", *settings, "--signal-id", str(exhausted))["attempt"]
+        self.assertEqual(self.call("activation-reserve", *settings, "--signal-id", str(exhausted))["attempt"], attempt)
+        self.attempt = attempt["id"]
+        receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        activated = self.call("activation-finalize", "--receipt",
+                              json.dumps(dict(receipt, outcome="ready", terminal="fixture-second-local-terminal")))
+        self.assertEqual((activated["state"], activated["generation"]), ("active", 4))
+        sequence = self.save(self.local, 4, previous)
+        self.call("report", "--worker", "local-reviewer", "--id", "second-fixture-report", "--text", "Second report.")
+        recovery_options = ("--expect-holder", self.cloud, "--expect-generation", "3",
+                            "--detail", json.dumps({"session_id": self.session})) if feed is not None else ()
+        self.recovery = self.call(*source, "--kind", "quota_recovered", "--dedupe", "second-fixture-recovery",
+                                  "--expect-exhausted", str(exhausted), *recovery_options)["id"]
+        self.handback("handback-stage", generation=4, sequence=sequence)
+        owner = self.handback("handback-claim", generation=4, sequence=sequence)["owner"]
+        self.assertEqual((owner["holder"], owner["generation"]), (self.cloud, 5))
+        return sequence
+
+    def continuations(self):
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db:
+            return db.execute("SELECT generation, attempt, checkpoint_sequence, enrollment, original_generation "
+                              "FROM cloud_session_continuations WHERE project=? ORDER BY generation",
+                              (self.project,)).fetchall()
 
     def check(self, generation=3, sequence=2, *, attempt=None, expect=0, approve=True):
         return self.call("cloud-session-resume-check", *self.resume_flags(generation, sequence, attempt=attempt,
@@ -206,6 +241,139 @@ class CloudResumeCheck(SupBase):
         body = self.check(generation=4, sequence=3)
         self.assertEqual((body["original_generation"], body["enrollment"], body["session"]),
                          (1, self.enrollment, self.session))
+
+    def test_repeat_resume_preserves_published_prefix_and_original_enrollment(self):
+        self.git("switch", "-qc", "approved", cwd=self.worktree)
+        self.checkpoint["branch"] = "refs/heads/approved"
+        self.activate("codex", publish=True)
+        original = self.transcript.read_bytes()
+        self.stage()
+        self.call("report", "--worker", "local-reviewer", "--id", "first-fixture-report", "--text", "First report.")
+        self.handback("handback-claim")
+        first_attempt = self.attempt
+        self.assertEqual(self.attest()["session"], self.session)
+        self.call("ack", "first-fixture-report", "--holder", self.cloud, "--generation", "3")
+        with self.transcript.open("ab") as stream:
+            stream.write(self.native_transcript("First native continuation").split(b"\n", 1)[1])
+
+        sequence = self.repeat_handback(2)
+        self.assertEqual(self.continuations(), [(3, first_attempt, 2, self.enrollment, 1)])
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE cloud_session_continuations SET checkpoint_sequence=1 WHERE generation=3")
+        self.assertIn("does not match its claimed handback", self.check(generation=5, sequence=sequence, expect=4))
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE cloud_session_continuations SET checkpoint_sequence=2 WHERE generation=3")
+        expected = self.check(generation=5, sequence=sequence)
+        self.assertEqual((expected["original_generation"], expected["enrollment"], expected["session"]),
+                         (1, self.enrollment, self.session))
+        self.assertIn("does not match the enrolled session",
+                      self.attest(generation=5, sequence=sequence, event=self.event(session_id=self.other_session),
+                                  expect=4))
+        appended = self.transcript.read_bytes()
+        self.assertTrue(appended.startswith(original))
+        self.transcript.write_bytes(appended.replace(b"Private original assistant evidence", b"Rewritten assistant"))
+        self.assertIn("published capture prefix", self.check(generation=5, sequence=sequence, expect=4))
+        self.assertIn("published capture prefix", self.attest(generation=5, sequence=sequence, expect=4))
+        self.transcript.write_bytes(appended)
+        self.git("switch", "-qc", "same-head-alias", cwd=self.worktree)
+        self.assertIn("approved Git branch", self.check(generation=5, sequence=sequence, expect=4))
+        self.git("switch", "-q", "approved", cwd=self.worktree)
+        self.assertEqual(self.continuations(), [(3, first_attempt, 2, self.enrollment, 1)])
+        self.assertEqual(self.attest(generation=5, sequence=sequence), dict(expected, nonce=self.nonce))
+        self.call("ack", "second-fixture-report", "--holder", self.cloud, "--generation", "5")
+        self.assertEqual([row["acked_generation"] for row in self.call("inbox")], [3, 5])
+        self.assertEqual(self.continuations(),
+                         [(3, first_attempt, 2, self.enrollment, 1), (5, self.attempt, sequence, self.enrollment, 1)])
+
+    def test_repeat_resume_requires_native_attestation_not_just_prior_claim_and_preflight(self):
+        self.activate("codex")
+        self.stage()
+        self.handback("handback-claim")
+        before = (self.state / "supervisor.db").read_bytes()
+        self.assertEqual(self.check()["session"], self.session)
+        self.attest(nonce="invalid", expect=2)
+        self.attest(event=self.event(session_id=self.other_session), expect=4)
+        self.assertEqual((self.state / "supervisor.db").read_bytes(), before)
+        self.assertEqual(self.continuations(), [])
+        sequence = self.repeat_handback(2)
+        for error in (self.check(generation=5, sequence=sequence, expect=4),
+                      self.attest(generation=5, sequence=sequence, expect=4)):
+            self.assertIn("original cloud generation has no bound native session", error)
+        self.assertEqual([row["id"] for row in self.call("inbox", "--unacked")], ["second-fixture-report"])
+
+    def test_repeat_resume_prefers_a_deliberate_direct_enrollment(self):
+        self.activate("codex")
+        self.stage()
+        self.handback("handback-claim")
+        self.attest()
+        original_session, original_path = self.session, self.transcript
+        self.checkpoint["assignments"][0]["session"] = None
+        previous = self.save(self.cloud, 3, 2)
+        direct = self.call(
+            "cloud-session-enroll", "--holder", self.cloud, "--source", self.provider, "--generation", "3",
+            "--expect-sequence", str(previous), "--task", "proof", "--assignment", "reviewer", "--repo", str(self.repo),
+            "--worktree", str(self.worktree), "--provider-root", str(self.provider_root), "--approve",
+        )
+        self.session = self.other_session
+        self.transcript = original_path.with_name(original_path.name.replace(original_session, self.session))
+        self.transcript.write_bytes(self.native_transcript("The explicitly enrolled replacement session"))
+        self.call("cloud-session-bind", "--holder", self.cloud, "--source", self.provider, "--generation", "3",
+                  "--enrollment", direct["id"], data=self.event(source="startup"))
+        self.checkpoint["assignments"][0]["session"] = self.session
+        sequence = self.repeat_handback(previous)
+        body = self.check(generation=5, sequence=sequence)
+        self.assertEqual((body["original_generation"], body["enrollment"], body["session"]),
+                         (3, direct["id"], self.session))
+        self.attest(generation=5, sequence=sequence,
+                    event=self.event(session_id=original_session, transcript_path=str(original_path)), expect=4)
+        self.assertEqual(self.attest(generation=5, sequence=sequence), dict(body, nonce=self.nonce))
+
+    def test_native_attestation_rechecks_published_prefix_after_acquiring_the_writer(self):
+        self.activate("codex", publish=True)
+        self.stage()
+        self.handback("handback-claim")
+        verify = runpy.run_path(str(SUP))["verified_cloud_resume"]
+        namespace = verify.__globals__
+        record = namespace["record_cloud_continuation"]
+
+        def mutate_before_record(*args):
+            self.transcript.write_bytes(self.native_transcript("Private rewritten evidence before filing receipt"))
+            return record(*args)
+
+        args = SimpleNamespace(project=self.project, holder=self.cloud, source=self.provider, generation=3,
+                               attempt=self.attempt, expect_sequence=2)
+        with patch.dict(os.environ, self.env, clear=True), patch.dict(namespace, {"record_cloud_continuation": mutate_before_record}):
+            with self.assertRaisesRegex(namespace["Conflict"], "published capture prefix"):
+                verify(args, self.event())
+        self.assertEqual(self.continuations(), [])
+
+    def test_prior_attestation_pins_verified_claude_quota_to_the_resumed_session(self):
+        self.activate("claude")
+        self.stage()
+        self.handback("handback-claim")
+        self.assertEqual(self.attest()["session"], self.session)
+        signal = ("signal", "--source", "claude", "--kind", "quota_exhausted",
+                  "--expect-holder", self.cloud, "--expect-generation", "3")
+        foreign = json.dumps({"error": "rate_limit", "session_id": self.other_session})
+        self.assertEqual(self.call(*signal, "--dedupe", f"{self.other_session}|rate_limit", "--detail", foreign),
+                         {"stale": True})
+        own = json.dumps({"error": "rate_limit", "session_id": self.session})
+        exhausted = self.call(*signal, "--dedupe", f"{self.session}|rate_limit", "--detail", own)["id"]
+        sequence = self.repeat_handback(2, feed=exhausted)
+        self.assertEqual(self.attest(generation=5, sequence=sequence)["session"], self.session)
+
+    def test_readonly_preflight_supports_a_ledger_before_continuation_tracking(self):
+        self.activate()
+        self.stage()
+        self.handback("handback-claim")
+        database = self.state / "supervisor.db"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DROP TABLE cloud_session_continuations")
+        before = database.read_bytes()
+        self.assertEqual(self.check()["session"], self.session)
+        self.assertEqual(database.read_bytes(), before)
+        self.assertEqual(self.attest()["session"], self.session)
+        self.assertEqual(self.continuations(), [(3, self.attempt, 2, self.enrollment, 1)])
 
     def verify_published_capture_resume(self, provider):
         self.activate(provider, publish=True)
@@ -334,8 +502,15 @@ class CloudResumeCheck(SupBase):
         db = self.state / "supervisor.db"
         before = db.read_bytes()
         expected = dict(self.check(), nonce=self.nonce)
-        self.assertEqual(self.attest(event=self.event(model="scripted-native-model", permission_mode="default")), expected)
         self.assertEqual(db.read_bytes(), before)
+        self.assertEqual(self.continuations(), [])
+        self.assertEqual(self.attest(event=self.event(model="scripted-native-model", permission_mode="default")), expected)
+        after = db.read_bytes()
+        fresh_nonce = "a" * 32
+        self.assertEqual(self.attest(nonce=fresh_nonce), dict(expected, nonce=fresh_nonce))
+        self.assertEqual(db.read_bytes(), after)
+        self.assertEqual(self.continuations(), [(3, self.attempt, 2, self.enrollment, 1)])
+        self.assertEqual([row["event"] for row in self.call("journal")].count("cloud_session_continued"), 1)
         self.call("transfer", "--to", self.local)
         self.attest(expect=3)
 

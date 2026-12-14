@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""Manage the measured Qwen4 GGUF profile in one private macOS launchd job."""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import pwd
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess as sp
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+
+MODEL = "Qwen4-35B-A3B-UD-IQ2_XXS"
+CONTEXT = 8192
+IMAGE_SHA = "409b8dfac8374c03332325c8ce4ed34340e07a0a4d6e50b865bddc8774497f1c"
+SPLASH_SHA = "a0870c23da7f04941a1ebccdbd3ac6bbe9a7baf2eb5b0d4a6f5f03a4393d08a9"
+DRAFT_SHA = "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"
+DRAFT_CONFIG = "b2daeb1fd1a7ba4cd3949be7a999338747fe97ee"
+GGUF = {
+    f"{MODEL}-00001-of-00002.gguf": "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b",
+    f"{MODEL}-00002-of-00002.gguf": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+}
+LAUNCHCTL = "/bin/launchctl"
+HDIUTIL = "/usr/bin/hdiutil"
+SYSTEM_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin", "LC_ALL": "C"}
+SANDBOX = ('(version 1) (allow default) (deny network*) '
+           '(allow network-bind (local ip "localhost:*")) '
+           '(allow network-inbound (local ip "localhost:*")) '
+           '(allow network-outbound (remote ip "localhost:*"))')
+ADAPTER = Path(__file__).resolve()
+INPUT_PATHS = ("image", "splash_archive", "model_dir", "draft_dir")
+OUTPUT_LIMIT = 65536
+SIGNATURE_SECONDS = 75
+START_SECONDS = 240
+EXIT_SECONDS = 65
+SPLASH_ROOT = "splash-1.8.1-arm64-macos26"
+SPLASH_LAUNCHER = "splash-launcher"
+
+
+class CleanupFailed(RuntimeError):
+    """Keep the original reservation when native process cleanup is unproven."""
+
+
+def require_owned(path, mode_test, private=False):
+    if path != path.resolve(strict=True):
+        raise ValueError(f"{path} must be a canonical path")
+    info = path.stat()
+    if not mode_test(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & (0o077 if private else 0o022):
+        raise ValueError(f"{path} must be owned by this user with restricted permissions")
+    return info
+
+
+def write_private(path, data):
+    fd, temp = tempfile.mkstemp(prefix=".write-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def write_json(path, value):
+    write_private(path, (json.dumps(value, sort_keys=True) + "\n").encode())
+
+
+def read_json(path):
+    require_owned(path, stat.S_ISREG, private=True)
+    with path.open("rb") as stream:
+        raw = stream.read(OUTPUT_LIMIT + 1)
+    if len(raw) > OUTPUT_LIMIT:
+        raise ValueError(f"{path} exceeds the private document size limit")
+    return json.loads(raw)
+
+
+def command(*args, timeout=8, check=True):
+    return sp.run(args, stdin=sp.DEVNULL, capture_output=True, text=True,
+                  env=SYSTEM_ENV, timeout=timeout, check=check)
+
+
+def digest(path, stopping=None):
+    require_owned(path, stat.S_ISREG)
+    with path.open("rb") as stream:
+        if stopping is None:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        result = hashlib.sha256()
+        for data in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            if stopping.is_set():
+                raise InterruptedError("Mac GPU startup was stopped while verifying pinned files")
+            result.update(data)
+        return result.hexdigest()
+
+
+def validate_inputs(profile, *, hashes, stopping=None):
+    paths = {key: Path(profile[key]) for key in INPUT_PATHS}
+    if len(set(paths.values())) != len(paths):
+        raise ValueError("the Mac GPU profile requires separate pinned artifact paths")
+    for key, path in paths.items():
+        require_owned(path, stat.S_ISDIR if key.endswith("_dir") else stat.S_ISREG)
+    model = paths["model_dir"]
+    draft = paths["draft_dir"]
+    if {entry.name for entry in model.glob("*.gguf")} != set(GGUF):
+        raise ValueError("model directory must expose exactly the two pinned GGUF shards")
+    files = {paths["image"]: IMAGE_SHA, paths["splash_archive"]: SPLASH_SHA,
+             draft / "model.safetensors": DRAFT_SHA,
+             **{model / name: value for name, value in GGUF.items()}}
+    for path, expected in files.items():
+        require_owned(path, stat.S_ISREG)
+        if hashes and digest(path, stopping) != expected:
+            raise ValueError(f"asset SHA-256 mismatch: {path.name}")
+    config = draft / "config.json"
+    if require_owned(config, stat.S_ISREG).st_size > OUTPUT_LIMIT:
+        raise ValueError("draft configuration exceeds its pin size bound")
+    blob = config.read_bytes()
+    if hashlib.sha1(f"blob {len(blob)}\0".encode() + blob).hexdigest() != DRAFT_CONFIG:
+        raise ValueError("draft configuration does not match the pinned Git blob")
+    return paths
+
+
+def launch_arguments(root, scratch, model_dir, port):
+    python = root / "oMLX.app/Contents/MacOS/omlx-cluster-python"
+    return ["/usr/bin/sandbox-exec", "-p", SANDBOX, str(python), "-B", "-c",
+            'import sys; from omlx.cli import main; sys.argv[0]="omlx"; main()',
+            "serve", "--base-path", str(scratch), "--model-dir", str(model_dir),
+            "--host", "127.0.0.1", "--port", str(port),
+            "--max-concurrent-requests", "1", "--memory-guard-gb", "16",
+            "--no-cache", "--headless", "--log-level", "info"]
+
+
+def stage_splash(archive, scratch):
+    # The complete verified archive binds the CLI, its own Python, the subprocess
+    # engine, Metal libraries, server code and wheels together.
+    with tarfile.open(archive, "r:gz") as package:
+        package.extractall(scratch, filter="data")
+    root = scratch / SPLASH_ROOT
+    runner = root / "python/bin/python3.13"
+    cli = root / "install/launcher.py"
+    if not os.access(runner, os.X_OK) or not cli.is_file():
+        raise ValueError("pinned Splash interpreter or CLI missing from archive")
+    # oMLX reserves its own splash/hub directory under the same base path.
+    launcher = scratch / SPLASH_LAUNCHER
+    # The paths are generated inside this run's private directory.
+    launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(str(runner))} -B {shlex.quote(str(cli))} "$@"\n')
+    launcher.chmod(0o700)
+    return launcher
+
+
+def write_settings(scratch, launcher, draft):
+    write_json(scratch / "settings.json", {
+        "integrations": {
+            "splash_path": str(launcher), "splash_max_concurrent_requests": 1,
+            "splash_kv_format": "int8", "splash_ssd_cache_gb": 0,
+            "splash_ane_prefill": False, "splash_max_memory_gb": 15,
+        },
+        "sampling": {"max_context_window_policy": CONTEXT},
+        "usage": {"usage_history": False},
+    })
+    write_json(scratch / "model_settings.json", {
+        "version": 3, "models": {MODEL: {
+            "external_engine": "splash", "dflash_draft_model": str(draft),
+            "max_context_window": CONTEXT, "enable_thinking": False,
+        }},
+    })
+
+
+def child_environment(scratch):
+    for name in ("home", "tmp"):
+        (scratch / name).mkdir(mode=0o700)
+    return {**SYSTEM_ENV, "HOME": str(scratch / "home"), "TMPDIR": str(scratch / "tmp"),
+            "HF_HUB_OFFLINE": "1", "OMLX_HEADLESS": "1", "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1", "SPLASH_DATA_DIR": str(scratch / "home/splash-data")}
+
+
+def memory_pressure():
+    value = command("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level", timeout=2).stdout.strip()
+    if value not in {"1", "2", "4"}:
+        raise RuntimeError("native memory pressure unavailable")
+    return int(value)
+
+
+def benchmark_lease():
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    return home / ".local/state/hos/benchmarks/native-mac-accelerator.lease"
+
+
+@contextlib.contextmanager
+def mac_leases(model_dir):
+    with contextlib.ExitStack() as cleanup:
+        for path in (benchmark_lease(), model_dir.parent / ".qwen4-ane-coexistence-lock"):
+            require_owned(path.parent, stat.S_ISDIR)
+            path.mkdir(mode=0o700)
+            cleanup.callback(path.rmdir)
+        try:
+            yield
+        except CleanupFailed:
+            cleanup.pop_all()
+            raise
+
+
+def get_json(port, route):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+    try:
+        connection.request("GET", route)
+        response = connection.getresponse()
+        raw = response.read(OUTPUT_LIMIT + 1)
+        if response.status != 200 or len(raw) > OUTPUT_LIMIT:
+            raise ValueError(f"unexpected oMLX response for {route}")
+        return json.loads(raw)
+    finally:
+        connection.close()
+
+
+def verify_listener(pid, port):
+    output = command("/usr/sbin/lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpn", timeout=4).stdout.splitlines()
+    if ({line for line in output if line.startswith("p")} != {f"p{pid}"}
+            or {line for line in output if line.startswith("n")} != {f"n127.0.0.1:{port}"}):
+        raise ValueError("oMLX listener is not the exact owned IPv4 loopback endpoint")
+    health = get_json(port, "/health")
+    models = get_json(port, "/v1/models")
+    if (not isinstance(health, dict) or type(health.get("pid")) is not int or health["pid"] != pid
+            or not isinstance(models, dict) or not isinstance(models.get("data"), list)
+            or len(models["data"]) != 1 or not isinstance(models["data"][0], dict)
+            or any(models["data"][0].get(key) != value
+                   for key, value in {"id": MODEL, "owned_by": "omlx", "max_model_len": CONTEXT}.items())):
+        raise ValueError("oMLX health or model identity does not match the measured profile")
+
+
+def verify_unloaded(port):
+    response = get_json(port, "/v1/models/status")
+    rows = response
+    if isinstance(response, dict):
+        rows = response.get("models") or response.get("data")
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise ValueError("oMLX did not attest one cold model")
+    if rows[0].get("id") != MODEL or rows[0].get("loaded") is not False:
+        raise ValueError("oMLX did not attest the measured model was unloaded")
+
+
+def verify_signature(app, stopping):
+    argv = ["/usr/bin/codesign", "--verify", "--strict", str(app)]
+    if stopping.is_set():
+        return False
+    process = sp.Popen(argv, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, env=SYSTEM_ENV)
+    deadline = time.monotonic() + SIGNATURE_SECONDS
+    try:
+        while not stopping.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"oMLX signature verification exceeded {SIGNATURE_SECONDS} seconds")
+            try:
+                _, stderr = process.communicate(timeout=min(0.25, remaining))
+            except sp.TimeoutExpired:
+                continue
+            if process.returncode:
+                raise RuntimeError(f"oMLX signature verification failed: {stderr[:4096].strip()}")
+            return True
+        return False
+    finally:
+        if process.poll() is None:
+            process.kill()
+            try:
+                process.communicate(timeout=6)
+            except sp.TimeoutExpired as exc:
+                raise CleanupFailed("could not reap the owned signature verifier") from exc
+
+
+def stop_child(proc):
+    for signum, timeout in ((signal.SIGTERM, 12), (signal.SIGKILL, 6)):
+        try:
+            os.killpg(proc.pid, signum)
+        except ProcessLookupError:
+            pass
+        except PermissionError as exc:
+            if proc.poll() is None:
+                raise CleanupFailed("could not signal the owned oMLX process") from exc
+        try:
+            proc.wait(timeout)
+        except sp.TimeoutExpired:
+            continue
+        # oMLX may exit before a Splash subprocess in its private group.
+        until = time.monotonic() + (0.25 if signum == signal.SIGTERM else 2)
+        while time.monotonic() < until:
+            try:
+                os.killpg(proc.pid, 0)
+            except (ProcessLookupError, PermissionError):
+                # macOS returns EPERM for zombie-only groups after their leader exits.
+                return
+            time.sleep(0.05)
+    raise CleanupFailed("could not reap the owned oMLX process group")
+
+
+def live_runtime_processes(scratch, parent_pid):
+    """Observe the run's extracted executables and oMLX's detached Splash watchdog."""
+    snapshot = command("/bin/ps", "-axww", "-o", "pid=", "-o", "stat=", "-o", "command=", timeout=2).stdout
+    package = str(scratch / SPLASH_ROOT) + "/"
+    image = str(scratch / "image/oMLX.app") + "/"
+    launcher = str(scratch / SPLASH_LAUNCHER)
+    watchdog = f"splash-watchdog {parent_pid} {launcher} serve "
+    pids = []
+    own_process = False
+    for row in snapshot.splitlines():
+        fields = row.split(maxsplit=2)
+        if len(fields) != 3 or not fields[0].isdigit():
+            continue
+        pid, state, argv = fields
+        own_process |= int(pid) == os.getpid()
+        if state.startswith("Z"):
+            continue
+        if (argv.startswith((package, image, f"/bin/sh {launcher} serve "))
+                or (argv.startswith("/bin/sh -c ") and watchdog in argv)):
+            pids.append(int(pid))
+    if not own_process:
+        raise RuntimeError("native process snapshot omitted the running Mac GPU supervisor")
+    return pids
+
+
+def verify_runtime_stopped(scratch, parent_pid):
+    # Splash starts a separate group. Let the signed oMLX stop path or its
+    # watchdog reap it, then require two clean observations before release.
+    deadline = time.monotonic() + 12
+    clean = False
+    try:
+        while time.monotonic() < deadline:
+            pids = live_runtime_processes(scratch, parent_pid)
+            if not pids and clean:
+                return
+            clean = not pids
+            time.sleep(0.25)
+    except (OSError, RuntimeError, sp.SubprocessError) as exc:
+        raise CleanupFailed("could not inspect owned Splash teardown") from exc
+    raise CleanupFailed(f"could not confirm owned Splash teardown in {scratch}")
+
+
+class LaunchAgent:
+    def __init__(self, state):
+        self.state = state
+        self.profile_file = state / "profile.json"
+        self.ready_file = state / "ready.json"
+        self.active_file = state / "active.json"
+        self.plist = state / "agent.plist"
+        self.label = "local.hos.mac-gpu." + hashlib.sha256(os.fsencode(state)).hexdigest()[:24]
+        self.domain = f"gui/{os.getuid()}"
+        self.target = f"{self.domain}/{self.label}"
+
+    def prepared(self, *, check_plist=True):
+        profile = read_json(self.profile_file)
+        if (not isinstance(profile, dict) or set(profile) != {
+                *INPUT_PATHS, "version", "adapter", "adapter_sha256", "python", "port"}
+                or profile["version"] != 1 or type(profile["port"]) is not int or not 1 <= profile["port"] <= 65535
+                or any(not isinstance(profile[key], str) or not Path(profile[key]).is_absolute()
+                       for key in (*INPUT_PATHS, "adapter", "python"))
+                or not isinstance(profile["adapter_sha256"], str)
+                or not re.fullmatch(r"[a-f0-9]{64}", profile["adapter_sha256"])):
+            raise ValueError("invalid private Mac GPU profile")
+        if check_plist:
+            require_owned(self.plist, stat.S_ISREG, private=True)
+            if self.plist.read_bytes() != self.plist_bytes(profile):
+                raise ValueError("private launchd plist does not match this profile")
+        return profile
+
+    def plist_bytes(self, profile):
+        return plistlib.dumps({
+            "Label": self.label, "ProgramArguments": [
+                profile["python"], "-I", "-B", profile["adapter"], "--state", str(self.state), "_serve"],
+            "RunAtLoad": False, "KeepAlive": False, "ExitTimeOut": EXIT_SECONDS,
+            "WorkingDirectory": str(self.state), "Umask": 0o077,
+            "EnvironmentVariables": SYSTEM_ENV,
+            "StandardOutPath": str(self.state / "service.log"),
+            "StandardErrorPath": str(self.state / "service-error.log"),
+        })
+
+    def job(self):
+        result = command(LAUNCHCTL, "print", self.target, check=False)
+        if result.returncode:
+            if "Could not find service" in result.stderr and self.label in result.stderr:
+                return None
+            raise RuntimeError(f"launchd could not inspect {self.label}: {result.stderr.strip()}")
+        paths = re.findall(r"^\s*path = ([^\r\n]+)$", result.stdout, re.M)
+        if paths != [str(self.plist)]:
+            raise ValueError("launchd label is occupied by a different service")
+        pids = re.findall(r"^\s*pid = ([1-9][0-9]*)$", result.stdout, re.M)
+        if len(pids) > 1:
+            raise ValueError("launchd has ambiguous service process identity")
+        return {"pid": int(pids[0]) if pids else None}
+
+    def prepare(self, args):
+        self.require_idle(self.job())
+        profile = {"version": 1, "port": args.port, "adapter": str(ADAPTER), "adapter_sha256": digest(ADAPTER),
+                   "python": str(Path(sys.executable).resolve()),
+                   **{key: str(getattr(args, key).resolve(strict=True)) for key in INPUT_PATHS}}
+        validate_inputs(profile, hashes=False)
+        if (self.profile_file.exists() or self.profile_file.is_symlink()) and read_json(self.profile_file) != profile:
+            raise ValueError("existing profile differs; roll it back explicitly before changing inputs")
+        if self.plist.exists() or self.plist.is_symlink():
+            require_owned(self.plist, stat.S_ISREG, private=True)
+            if self.plist.read_bytes() != self.plist_bytes(profile):
+                raise ValueError("existing plist differs; refusing to replace it")
+        write_json(self.profile_file, profile)
+        write_private(self.plist, self.plist_bytes(profile))
+
+    def require_idle(self, job):
+        if job is not None or any(path.exists() or path.is_symlink() for path in (self.active_file, self.ready_file)):
+            raise RuntimeError("the Mac GPU service is running or has unresolved prior state")
+
+    def snapshot(self, profile, job):
+        if job is None:
+            self.require_idle(job)
+            return {"state": "stopped", "model": MODEL, "context": CONTEXT}
+        if not self.ready_file.exists():
+            return {"state": "starting" if job["pid"] else "registered", "model": MODEL, "context": CONTEXT}
+        active, ready = read_json(self.active_file), read_json(self.ready_file)
+        if (not isinstance(active, dict) or active != {"supervisor_pid": job["pid"], "port": profile["port"]}
+                or not isinstance(ready, dict) or set(ready) != {"supervisor_pid", "port", "pid"}
+                or any(ready[key] != value for key, value in active.items())
+                or type(ready["pid"]) is not int or ready["pid"] <= 1 or job["pid"] is None):
+            raise ValueError("stale Mac GPU readiness record")
+        parent = command("/bin/ps", "-o", "ppid=", "-p", str(ready["pid"])).stdout.strip()
+        if parent != str(job["pid"]):
+            raise ValueError("oMLX process does not belong to this launchd service")
+        verify_listener(ready["pid"], profile["port"])
+        return {"state": "ready", "model": MODEL, "context": CONTEXT, "port": profile["port"], "pid": ready["pid"]}
+
+    def start(self, profile):
+        if ADAPTER != Path(profile["adapter"]) or digest(ADAPTER) != profile["adapter_sha256"]:
+            raise ValueError("adapter bytes changed since preparation")
+        job = self.job()
+        new_service = job is None
+        if new_service:
+            self.require_idle(job)
+            for name in ("service.log", "service-error.log"):
+                log = self.state / name
+                if log.exists() or log.is_symlink():
+                    require_owned(log, stat.S_ISREG, private=True)
+                else:
+                    log.touch(mode=0o600, exist_ok=False)
+            command(LAUNCHCTL, "bootstrap", self.domain, str(self.plist))
+        try:
+            job = self.job()
+            if job is None:
+                raise RuntimeError("approved launchd job disappeared")
+            if job["pid"] is None:
+                if any(path.exists() or path.is_symlink() for path in (self.active_file, self.ready_file)):
+                    raise RuntimeError("launchd service has stale process state")
+                command(LAUNCHCTL, "kickstart", self.target)
+            deadline = time.monotonic() + START_SECONDS
+            registration_grace = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                result = self.snapshot(profile, self.job())
+                if result["state"] == "ready":
+                    return result
+                if result["state"] != "starting" and not (
+                        result["state"] == "registered" and time.monotonic() < registration_grace):
+                    raise RuntimeError("oMLX job exited before readiness; inspect the private service log")
+                time.sleep(0.25)
+            raise RuntimeError("oMLX readiness timed out")
+        except (OSError, ValueError, RuntimeError, sp.SubprocessError, KeyboardInterrupt):
+            if new_service:
+                self.stop()
+            raise
+
+    def stop(self):
+        job = self.job()
+        if job is None:
+            self.require_idle(job)
+            return
+        command(LAUNCHCTL, "bootout", self.target, timeout=EXIT_SECONDS + 10)
+        deadline = time.monotonic() + 8
+        while self.active_file.exists() or self.ready_file.exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("launchd job stopped without a clean exit receipt")
+            time.sleep(0.25)
+        self.require_idle(self.job())
+
+    def rollback(self):
+        if self.plist.exists() or self.plist.is_symlink():
+            self.prepared()
+            self.stop()
+        else:
+            self.require_idle(self.job())
+            if self.profile_file.exists() or self.profile_file.is_symlink():
+                self.prepared(check_plist=False)
+        self.plist.unlink(missing_ok=True)
+        self.profile_file.unlink(missing_ok=True)
+
+    def serve(self, profile):
+        if self.job() != {"pid": os.getpid()}:
+            raise ValueError("the service entry point requires the exact launchd job")
+        if ADAPTER != Path(profile["adapter"]) or digest(ADAPTER) != profile["adapter_sha256"]:
+            raise ValueError("adapter bytes changed since preparation")
+        if any(path.exists() or path.is_symlink() for path in (self.active_file, self.ready_file)):
+            raise RuntimeError("previous Mac GPU run has unresolved state")
+        stopping = threading.Event()
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, lambda *_: stopping.set())
+        active = {"supervisor_pid": os.getpid(), "port": profile["port"]}
+        write_json(self.active_file, active)
+        clean = True
+        try:
+            model_dir = Path(profile["model_dir"])
+            with mac_leases(model_dir):
+                if memory_pressure() != 1:
+                    raise RuntimeError("Mac GPU startup requires normal native memory pressure")
+                self.run_model(profile, active, stopping)
+        except CleanupFailed:
+            clean = False
+            raise
+        finally:
+            self.ready_file.unlink(missing_ok=True)
+            if clean:
+                self.active_file.unlink()
+
+    def run_model(self, profile, active, stopping):
+        paths = validate_inputs(profile, hashes=True, stopping=stopping)
+        if stopping.is_set():
+            return
+        scratch = Path(tempfile.mkdtemp(prefix="run-", dir=self.state))
+        mounted = False
+        mount = scratch / "image"
+        clean = True
+        try:
+            launcher = stage_splash(paths["splash_archive"], scratch)
+            mount.mkdir()
+            command(HDIUTIL, "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount),
+                    str(paths["image"]), timeout=25)
+            mounted = True
+            if not verify_signature(mount / "oMLX.app", stopping):
+                return
+            write_settings(scratch, launcher, paths["draft_dir"])
+            if stopping.is_set():
+                return
+            if memory_pressure() != 1:
+                raise RuntimeError("Mac GPU memory pressure changed before launch")
+            args = launch_arguments(mount, scratch, paths["model_dir"], profile["port"])
+            proc = sp.Popen(args, cwd=scratch, env=child_environment(scratch), stdin=sp.DEVNULL,
+                            start_new_session=True)
+            try:
+                self.watch_model(proc, active, stopping)
+            finally:
+                stop_child(proc)
+                verify_runtime_stopped(scratch, proc.pid)
+        except CleanupFailed:
+            clean = False
+            raise
+        finally:
+            if clean:
+                if mounted or mount.is_mount():
+                    try:
+                        command(HDIUTIL, "detach", str(mount), timeout=20)
+                    except (OSError, sp.SubprocessError) as exc:
+                        raise CleanupFailed(f"could not detach private runtime mount at {mount}") from exc
+                shutil.rmtree(scratch)
+
+    def watch_model(self, proc, active, stopping):
+        port = active["port"]
+        deadline = time.monotonic() + 75
+        ready = False
+        while not stopping.is_set():
+            if proc.poll() is not None:
+                raise RuntimeError(f"oMLX exited with status {proc.returncode}")
+            if memory_pressure() == 4:
+                raise RuntimeError("Mac GPU stopped at critical native memory pressure")
+            if not ready:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("oMLX did not publish the owned listener")
+                try:
+                    verify_listener(proc.pid, port)
+                    verify_unloaded(port)
+                except (OSError, ValueError, sp.SubprocessError, http.client.HTTPException):
+                    stopping.wait(0.25)
+                    continue
+                write_json(self.ready_file, {**active, "pid": proc.pid})
+                ready = True
+            stopping.wait(0.5)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", required=True, type=Path, help="absolute private state directory")
+    sub = parser.add_subparsers(dest="action", required=True)
+    prepare = sub.add_parser("prepare", help="prepare the fixed local profile without starting it")
+    for key in INPUT_PATHS:
+        prepare.add_argument(f"--{key.replace('_', '-')}", type=Path, required=True)
+    prepare.add_argument("--port", type=int, default=17929)
+    for action in ("start", "status", "stop", "rollback", "_serve"):
+        sub.add_parser(action)
+    args = parser.parse_args(argv)
+    if platform.system() != "Darwin" or platform.machine() != "arm64" or sys.version_info < (3, 12):
+        parser.error("this adapter requires Apple Silicon macOS and Python 3.12 or newer")
+    if os.getuid() == 0:
+        parser.error("run the adapter as the macOS session owner")
+    if not args.state.is_absolute() or args.state != args.state.parent.resolve() / args.state.name:
+        parser.error("--state must be an absolute canonical private directory")
+    os.umask(0o077)
+    try:
+        if args.action == "prepare":
+            if not 1 <= args.port <= 65535:
+                raise ValueError("--port must be between 1 and 65535")
+            args.state.mkdir(mode=0o700, exist_ok=True)
+        require_owned(args.state, stat.S_ISDIR, private=True)
+        agent = LaunchAgent(args.state)
+        if args.action == "_serve":
+            agent.serve(agent.prepared())
+            return
+        fd = os.open(args.state / "control.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.action == "prepare":
+                agent.prepare(args)
+            elif args.action == "rollback":
+                agent.rollback()
+            else:
+                profile = agent.prepared()
+                if args.action == "start":
+                    print(json.dumps(agent.start(profile)))
+                elif args.action == "status":
+                    print(json.dumps(agent.snapshot(profile, agent.job())))
+                elif args.action == "stop":
+                    agent.stop()
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError, http.client.HTTPException) as exc:
+        parser.exit(1, f"Mac GPU service refused: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

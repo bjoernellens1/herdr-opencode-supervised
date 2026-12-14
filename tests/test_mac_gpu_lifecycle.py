@@ -1,0 +1,320 @@
+"""CPU checks for the fixed, operator-owned Mac GPU service."""
+
+import contextlib
+import hashlib
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import plistlib
+import stat
+import tarfile
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/hos-mac-gpu"
+LOADER = importlib.machinery.SourceFileLoader("hos_mac_gpu", str(SCRIPT))
+SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
+MAC = importlib.util.module_from_spec(SPEC)
+LOADER.exec_module(MAC)
+
+
+class MacGpuLifecycle(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.agent = MAC.LaunchAgent(self.state)
+        self.image = self.fake_file(self.root / "image", b"image")
+        self.archive = self.fake_file(self.root / "splash.tgz", b"archive")
+        self.model = self.root / "model"
+        self.model.mkdir()
+        self.draft = self.root / "draft"
+        self.draft.mkdir()
+        self.args = SimpleNamespace(image=self.image, splash_archive=self.archive, model_dir=self.model,
+                                    draft_dir=self.draft, port=17929)
+        self.weights = self.fake_file(self.draft / "model.safetensors", b"draft")
+        draft_config = b"{}"
+        self.fake_file(self.draft / "config.json", draft_config)
+        self.gguf = {name: self.fake_file(self.model / name, name.encode()) for name in MAC.GGUF}
+        pins = patch.multiple(MAC, IMAGE_SHA=MAC.digest(self.image), SPLASH_SHA=MAC.digest(self.archive),
+                              DRAFT_SHA=MAC.digest(self.weights),
+                              GGUF={name: MAC.digest(path) for name, path in self.gguf.items()},
+                              DRAFT_CONFIG=hashlib.sha1(b"blob 2\0" + draft_config).hexdigest())
+        pins.start()
+        self.addCleanup(pins.stop)
+
+    def fake_file(self, path, value):
+        path.write_bytes(value)
+        path.chmod(0o600)
+        return path
+
+    def prepare(self):
+        with patch.object(self.agent, "job", return_value=None):
+            self.agent.prepare(self.args)
+        return self.agent.prepared()
+
+    @staticmethod
+    def output(stdout="", stderr="", returncode=0):
+        return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=returncode)
+
+    def test_prepare_pins_private_job_and_is_idempotent(self):
+        profile = self.prepare()
+        self.assertEqual(self.prepare(), profile)
+        self.assertEqual(profile["adapter"], str(SCRIPT))
+        agent = plistlib.loads(self.agent.plist.read_bytes())
+        self.assertTrue(agent["Label"].startswith("local.hos.mac-gpu."))
+        self.assertFalse(agent["RunAtLoad"])
+        self.assertFalse(agent["KeepAlive"])
+        self.assertEqual(agent["ProgramArguments"][1:],
+                         ["-I", "-B", str(SCRIPT), "--state", str(self.state), "_serve"])
+        self.assertEqual(agent["EnvironmentVariables"], MAC.SYSTEM_ENV)
+        for file in (self.agent.profile_file, self.agent.plist):
+            self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
+
+        self.args.port += 1
+        with patch.object(self.agent, "job", return_value=None), self.assertRaisesRegex(ValueError, "existing profile differs"):
+            self.agent.prepare(self.args)
+        self.assertEqual(self.agent.prepared(), profile)
+
+    def test_checked_runtime_assets_and_unexpected_model_refused(self):
+        profile = self.prepare()
+        MAC.validate_inputs(profile, hashes=True)
+        self.fake_file(self.image, b"wrong")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            MAC.validate_inputs(profile, hashes=True)
+        self.fake_file(self.model / "extra.gguf", b"unapproved")
+        with self.assertRaisesRegex(ValueError, "exactly the two pinned GGUF"):
+            MAC.validate_inputs(profile, hashes=False)
+
+    def test_scrubbed_local_launch_matches_measured_settings(self):
+        launcher = self.root / "splash"
+        args = MAC.launch_arguments(self.root, self.state, self.model, self.args.port)
+        self.assertEqual(args[:3], ["/usr/bin/sandbox-exec", "-p", MAC.SANDBOX])
+        self.assertIn("(deny network*)", args[2])
+        self.assertIn('(allow network-outbound (remote ip "localhost:*"))', args[2])
+        self.assertIn("--no-cache", args)
+        self.assertEqual(args[args.index("--host") + 1], "127.0.0.1")
+        self.assertEqual(args[args.index("--max-concurrent-requests") + 1], "1")
+        self.assertEqual(args[args.index("--memory-guard-gb") + 1], "16")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key", "HTTPS_PROXY": "http://example.test"}):
+            env = MAC.child_environment(self.state)
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("HTTPS_PROXY", env)
+        self.assertEqual(env["HF_HUB_OFFLINE"], "1")
+        self.assertEqual(env["HOME"], str(self.state / "home"))
+
+        MAC.write_settings(self.state, launcher, self.draft)
+        settings = MAC.read_json(self.state / "settings.json")
+        self.assertEqual(settings["sampling"]["max_context_window_policy"], 8192)
+        self.assertEqual(settings["integrations"], {
+            "splash_path": str(launcher), "splash_max_concurrent_requests": 1, "splash_kv_format": "int8",
+            "splash_ssd_cache_gb": 0, "splash_ane_prefill": False, "splash_max_memory_gb": 15})
+        model = MAC.read_json(self.state / "model_settings.json")["models"]
+        self.assertEqual(model, {MAC.MODEL: {"external_engine": "splash", "dflash_draft_model": str(self.draft),
+                                           "max_context_window": 8192, "enable_thinking": False}})
+
+    def test_splash_launcher_leaves_omlx_staging_directory_available(self):
+        source = self.root / MAC.SPLASH_ROOT
+        bundled = source / "python/bin/python3.13"
+        bundled.parent.mkdir(parents=True)
+        bundled.write_text("#!/bin/sh\n")
+        bundled.chmod(0o700)
+        (source / "install").mkdir()
+        (source / "install/launcher.py").write_text("# launcher fixture\n")
+        with tarfile.open(self.archive, "w:gz") as archive:
+            archive.add(source, arcname=source.name)
+        launcher = MAC.stage_splash(self.archive, self.state)
+        hub = self.state / "splash/hub"
+        hub.mkdir(parents=True)
+        self.assertTrue(hub.is_dir())
+        self.assertEqual(launcher, self.state / "splash-launcher")
+        self.assertTrue(os.access(launcher, os.X_OK))
+
+    def test_launchctl_job_accepts_only_the_exact_plist(self):
+        target = self.agent.target
+        absent = self.output(stderr=f'Could not find service "{self.agent.label}" in domain for user', returncode=113)
+        with patch.object(MAC, "command", return_value=absent) as run:
+            self.assertIsNone(self.agent.job())
+            run.assert_called_once_with(MAC.LAUNCHCTL, "print", target, check=False)
+        for other in ("/tmp/unrelated.plist", str(self.agent.plist) + ".copy"):
+            with patch.object(MAC, "command", return_value=self.output(f"\tpath = {other}\n\tpid = 412\n")):
+                with self.assertRaisesRegex(ValueError, "different service"):
+                    self.agent.job()
+        with patch.object(MAC, "command", return_value=self.output(f"\tpath = {self.agent.plist}\n\tpid = 412\n")):
+            self.assertEqual(self.agent.job(), {"pid": 412})
+
+    def test_snapshot_rejects_stale_supervisor_or_adopted_child(self):
+        profile = self.prepare()
+        active = {"supervisor_pid": 412, "port": profile["port"]}
+        MAC.write_json(self.agent.active_file, active)
+        MAC.write_json(self.agent.ready_file, {**active, "pid": 437})
+        with self.assertRaisesRegex(ValueError, "stale Mac GPU"):
+            self.agent.snapshot(profile, {"pid": 413})
+        with patch.object(MAC, "command", return_value=self.output("  813\n")):
+            with self.assertRaisesRegex(ValueError, "does not belong"):
+                self.agent.snapshot(profile, {"pid": 412})
+        with patch.object(MAC, "command", return_value=self.output("  412\n")), patch.object(MAC, "verify_listener") as probe:
+            self.assertEqual(self.agent.snapshot(profile, {"pid": 412})["pid"], 437)
+            probe.assert_called_once_with(437, profile["port"])
+
+    def test_owned_loopback_listener_rejects_wildcard_or_wrong_model(self):
+        port = self.args.port
+        with patch.object(MAC, "command", return_value=self.output(f"p412\nn*:{port}\n")), patch.object(MAC, "get_json") as query:
+            with self.assertRaisesRegex(ValueError, "owned IPv4 loopback"):
+                MAC.verify_listener(412, port)
+            query.assert_not_called()
+        models = {"data": [{"id": MAC.MODEL, "owned_by": "omlx", "max_model_len": 4096}]}
+        with patch.object(MAC, "command", return_value=self.output(f"p412\nn127.0.0.1:{port}\n")), \
+                patch.object(MAC, "get_json", side_effect=[{"pid": 412}, models]):
+            with self.assertRaisesRegex(ValueError, "model identity"):
+                MAC.verify_listener(412, port)
+
+    def test_start_registers_only_private_job_and_running_start_is_idempotent(self):
+        profile = self.prepare()
+        with patch.object(self.agent, "job", side_effect=[None, {"pid": None}, {"pid": 412}]), \
+                patch.object(self.agent, "snapshot", return_value={"state": "ready"}), patch.object(MAC, "command") as run:
+            self.assertEqual(self.agent.start(profile), {"state": "ready"})
+            self.assertEqual([call.args for call in run.call_args_list], [
+                (MAC.LAUNCHCTL, "bootstrap", self.agent.domain, str(self.agent.plist)),
+                (MAC.LAUNCHCTL, "kickstart", self.agent.target)])
+        with patch.object(self.agent, "job", return_value={"pid": 412}), \
+                patch.object(self.agent, "snapshot", return_value={"state": "ready"}), patch.object(MAC, "command") as run:
+            self.assertEqual(self.agent.start(profile), {"state": "ready"})
+            run.assert_not_called()
+
+    def test_start_failure_boots_out_only_new_service(self):
+        profile = self.prepare()
+        with patch.object(self.agent, "job", side_effect=[None, {"pid": None}, None]), \
+                patch.object(self.agent, "stop") as stop, patch.object(MAC, "command"):
+            with self.assertRaisesRegex(RuntimeError, "exited before readiness"):
+                self.agent.start(profile)
+            stop.assert_called_once_with()
+
+    def test_stop_and_rollback_refuse_stale_or_altered_records(self):
+        self.prepare()
+        MAC.write_json(self.agent.active_file, {"unresolved": True})
+        with patch.object(self.agent, "job", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "unresolved prior state"):
+                self.agent.rollback()
+        self.assertTrue(self.agent.plist.exists())
+        self.agent.active_file.unlink()
+        self.fake_file(self.agent.plist, plistlib.dumps({"Label": self.agent.label}))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self.agent.rollback()
+        self.assertTrue(self.agent.profile_file.exists())
+
+    def test_stop_uses_job_target_and_rollback_is_idempotent(self):
+        self.prepare()
+        keep = self.fake_file(self.state / "saved.txt", b"keep")
+        with patch.object(self.agent, "job", side_effect=[{"pid": 412}, None, None]), patch.object(MAC, "command") as run:
+            self.agent.rollback()
+            self.agent.rollback()
+            run.assert_called_once_with(MAC.LAUNCHCTL, "bootout", self.agent.target, timeout=MAC.EXIT_SECONDS + 10)
+        self.assertFalse(self.agent.plist.exists())
+        self.assertFalse(self.agent.profile_file.exists())
+        self.assertEqual(keep.read_bytes(), b"keep")
+
+    def test_lease_collision_preserves_other_owner_and_native_cleanup_failure_retains_locks(self):
+        native = self.root / "native-mac-accelerator.lease"
+        compat = self.root / ".qwen4-ane-coexistence-lock"
+        compat.mkdir()
+        with patch.object(MAC, "benchmark_lease", return_value=native):
+            with self.assertRaises(FileExistsError), MAC.mac_leases(self.model):
+                self.fail("compatibility lease should already be held")
+            self.assertFalse(native.exists())
+            self.assertTrue(compat.is_dir())
+            compat.rmdir()
+            with self.assertRaises(MAC.CleanupFailed), MAC.mac_leases(self.model):
+                raise MAC.CleanupFailed("owned process is not reaped")
+        self.assertTrue(native.is_dir())
+        self.assertTrue(compat.is_dir())
+
+    def test_manager_owns_serving_and_refuses_warning_pressure(self):
+        profile = self.prepare()
+        with patch.object(self.agent, "job", return_value={"pid": os.getpid() + 1}), \
+                self.assertRaisesRegex(ValueError, "requires the exact launchd job"):
+            self.agent.serve(profile)
+        with patch.object(self.agent, "job", return_value={"pid": os.getpid()}), \
+                patch.object(MAC.signal, "signal"), patch.object(MAC, "memory_pressure", return_value=2), \
+                patch.object(MAC, "mac_leases", return_value=contextlib.nullcontext()), \
+                patch.object(self.agent, "run_model") as run:
+            with self.assertRaisesRegex(RuntimeError, "requires normal native memory pressure"):
+                self.agent.serve(profile)
+            run.assert_not_called()
+        self.assertFalse(self.agent.active_file.exists())
+        self.assertFalse(self.agent.ready_file.exists())
+
+    def test_critical_pressure_stops_before_publishing_readiness(self):
+        proc = SimpleNamespace(pid=437, poll=lambda: None)
+        with patch.object(MAC, "memory_pressure", return_value=4), patch.object(MAC, "verify_listener") as probe:
+            with self.assertRaisesRegex(RuntimeError, "critical native memory pressure"):
+                self.agent.watch_model(proc, {"port": self.args.port}, threading.Event())
+            probe.assert_not_called()
+        self.assertFalse(self.agent.ready_file.exists())
+
+    def test_native_signature_check_reaps_verifier_when_the_service_is_stopped(self):
+        stopping = threading.Event()
+        with patch.object(MAC.sp, "Popen") as start:
+            process = start.return_value
+            process.poll.return_value = None
+
+            def cancel_on_wait(timeout):
+                if stopping.is_set():
+                    self.assertEqual(timeout, 6)
+                    return None, ""
+                self.assertLessEqual(timeout, 0.25)
+                stopping.set()
+                raise MAC.sp.TimeoutExpired("codesign", timeout)
+
+            process.communicate.side_effect = cancel_on_wait
+            self.assertFalse(MAC.verify_signature(self.root / "oMLX.app", stopping))
+            process.kill.assert_called_once_with()
+        with patch.object(MAC.sp, "Popen") as start:
+            self.assertFalse(MAC.verify_signature(self.root / "oMLX.app", stopping))
+            start.assert_not_called()
+
+    def test_native_signature_check_retains_ownership_when_verifier_cannot_be_reaped(self):
+        stopping = threading.Event()
+        with patch.object(MAC.sp, "Popen") as start, patch.object(
+                MAC.time, "monotonic", side_effect=[0, MAC.SIGNATURE_SECONDS + 1]):
+            process = start.return_value
+            process.poll.return_value = None
+            process.communicate.side_effect = MAC.sp.TimeoutExpired("codesign", 6)
+            with self.assertRaisesRegex(MAC.CleanupFailed, "owned signature verifier"):
+                MAC.verify_signature(self.root / "oMLX.app", stopping)
+            process.kill.assert_called_once_with()
+
+    def test_splash_teardown_matches_only_this_native_runtime_and_watchdog(self):
+        scratch = self.root / "run-private with spaces"
+        package = scratch / MAC.SPLASH_ROOT
+        out = self.output("\n".join([
+            f"{os.getpid()} S /opt/homebrew/bin/python3 service",
+            f"900001 S {package}/python/bin/python3.13 runner",
+            f"900002 Z {package}/python/bin/python3.13 runner",
+            f"900003 S /usr/bin/tail {package}/server/debug.log",
+            f"900004 S /bin/sh -c while true; sleep 1; done splash-watchdog 412 {scratch}/splash-launcher serve --port 8",
+            f"900005 S /bin/sh -c other splash-watchdog 999 {scratch}/splash-launcher serve --port 9",
+            f"900006 S /bin/sh {scratch}/splash-launcher serve --port 8",
+        ]))
+        with patch.object(MAC, "command", return_value=out):
+            self.assertEqual(MAC.live_runtime_processes(scratch, 412), [900001, 900004, 900006])
+
+    def test_splash_teardown_requires_consecutive_clean_native_observations(self):
+        with patch.object(MAC, "live_runtime_processes", side_effect=[[], [900001], [], []]) as probe, \
+                patch.object(MAC.time, "sleep"):
+            MAC.verify_runtime_stopped(self.root, 412)
+        self.assertEqual(probe.call_count, 4)
+        with patch.object(MAC, "command", return_value=self.output("stale or empty snapshot")):
+            with self.assertRaisesRegex(MAC.CleanupFailed, "inspect owned Splash teardown"):
+                MAC.verify_runtime_stopped(self.root, 412)
+
+
+if __name__ == "__main__":
+    unittest.main()

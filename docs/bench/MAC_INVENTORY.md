@@ -618,6 +618,58 @@ python3 -B docs/bench/mac-pi-omlx-smoke.py --runtime "$runtime" \
   --out /absolute/path/to/new-trial-evidence
 ```
 
+#### Private Mac GPU service
+
+`scripts/hos-mac-gpu` manages the same Qwen4 GGUF and Splash profile in an
+explicitly started launchd job for the logged-in user. It uses one 8K text
+slot, the pinned DFlash2 draft, and the measured memory settings. Use the
+verified oMLX 0.8.6rc1 image, Splash 1.8.1 portable archive, both GGUF shards
+in a dedicated model directory, and the paired draft files. Apple Silicon
+macOS, a GUI launchd session, and Python 3.12 or newer are required.
+
+```bash
+mkdir -p "$HOME/.local/state/hos"
+state="$HOME/.local/state/hos/private-mac-gpu"
+python3 -I -B scripts/hos-mac-gpu --state "$state" prepare \
+  --image "$omlx_image" --splash-archive "$splash_archive" \
+  --model-dir "$gguf_directory" --draft-dir "$draft_directory"
+python3 -I -B scripts/hos-mac-gpu --state "$state" start
+python3 -I -B scripts/hos-mac-gpu --state "$state" status
+python3 -I -B scripts/hos-mac-gpu --state "$state" stop
+python3 -I -B scripts/hos-mac-gpu --state "$state" rollback
+```
+
+Use the existing HOS benchmark directory under
+`~/.local/state/hos/benchmarks` for the shared native Mac lease. The
+coexistence lease lives beside the model directory. Use `--port` at
+preparation to choose another loopback port if 17929 is occupied. Preparation
+writes the private profile and launchd definition. Startup verifies the
+pinned files, takes both leases under normal memory pressure and waits for
+the exact healthy loopback listener with the model initially unloaded. The
+first inference loads the model. The service runs offline with private
+settings and no automatic restart. Stop reaps its oMLX child and checks that
+the private Splash processes have exited before detaching the image and
+releasing both leases. Rollback removes the private job definition and
+profile. The original weights and private service logs are retained.
+
+The ready status supplies the PID and port used by the private Pi and native
+Herdr qualification fixtures. Look in the state directory's
+`service-error.log` if startup is refused. Unresolved process or mount
+cleanup keeps the prior ownership record and leases for inspection.
+
+On 2026-12-14, the M5 Pro passed native launch and stop using the exact
+reviewed adapter. Two start calls resolved to the same loopback listener
+PID. A direct completion and a private Herdr worker each returned the
+expected marker using 45 prompt tokens and three completion tokens. The
+worker finished during a deliberately cut authenticated SSH route. After
+reconnect, one callback replay produced one durable acknowledged report.
+Stop and rollback removed the launchd job, scratch runtime, image mount
+and both leases. The final check found no matching listener or live
+scratch-owned process. This qualifies bounded text requests through the
+8K API setting. Sustained context and automatic idle eviction remain
+open. The private Herdr receipt SHA-256 is
+`b364bb48b6bd84e394514f450efd8728424798dec7c73b977ea71398c52700ab`.
+
 #### Matched native oMLX speculation benchmark
 
 [The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the

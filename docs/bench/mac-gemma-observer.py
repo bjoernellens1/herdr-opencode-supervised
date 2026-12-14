@@ -29,7 +29,7 @@ RUNTIME = "930f45aa63490a0bf49e59fd1558254ec1d07cb7"
 OUTPUT_CAP = 48
 CONTEXT = 2048
 LOG_LIMIT = 256 << 10
-DIAGNOSTIC = re.compile(r"\[(?:Profile|ANE/CPU|SpecDbg|Load|KV|Prefill)\] [^\n]*\n")
+DIAGNOSTIC = re.compile(r"\[(?:Profile|ANE/CPU|SpecDbg|Load(?:/bg)?|KV|Prefill)\] [^\n]*\n")
 
 
 def require(condition, detail):

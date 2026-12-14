@@ -705,3 +705,12 @@ The explicit continuation record SHA-256 is
 `b301fe441abc25ce09486c3a079958783990dd17ccbf098ece4e302b2b14d72f`.
 The final strict score SHA-256 is
 `7b7c1fb992dc082652db72bd14da750763b20ab04614b2ca1a5b4ff7b55d9702`.
+
+### Delivery decision
+
+Shared retrieval remains opt-in. The physical comparison measured fewer
+local tokens and lower median latency alongside lower task acceptance and
+citation accuracy. The separate authenticated cold campaign stopped after
+importing 34 of 40 planned slots, covering 17 of 20 task pairs. Preserve
+those receipts as partial evidence. The authenticated campaign yields no
+aggregate token, timing, or quality claim.

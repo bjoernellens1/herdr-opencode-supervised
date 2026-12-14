@@ -658,3 +658,20 @@ SSD caching remain disabled in the faulted invocation. Before it arms the
 fault, the probe records the exact native capacity for that invocation in
 `cache-before-fault.json`. Both values must match (1 GiB RAM and zero SSD).
 The result applies only to this bounded cache setting.
+
+On December 14 the installed `4d13b6f` gateway reproduced the wedge with
+thinking disabled and Gufo reporting 1,073,741,824 RAM cache bytes and zero
+SSD cache bytes. Its journal recorded one completed 32-token warm request
+and one fault request. The HIP helper recorded injection and an attempted
+cleanup. The client timed out before a typed `device_lost` response, and the
+original container remained active past the idle-cleanup deadline.
+
+The operator verified the exact invocation, process start time, probe mount
+and two request IDs before stopping that Gufo unit. The original container
+exited 137 and was removed. The same gateway drained and released its
+lease. One explicitly requested stock invocation generated 32 tokens
+and unloaded normally. Both configuration digests stayed unchanged.
+The diagnostic receipt SHA-256 is
+`fe0acaff5fba291cfdff377d7af0f02df447f4c0131c3a858ba9b8ba3d5e3d31`.
+The stock recovery receipt SHA-256 is
+`360425302005fbcbbb892c67d825c7133e1878cf38c5cba65fd2199dffde07ee`.

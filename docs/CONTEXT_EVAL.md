@@ -494,6 +494,13 @@ imported two observations and left 38 slots unfilled. These are one cold
 pair with preselected evidence. The matched campaign, live retrieval, warm
 continuation and manual handover measurements remain open.
 
+The authenticated `navigation-observer-slot` pair then passed both citation
+checks in both arms. The frozen order ran memory before baseline.
+Memory used 9,976 uncached inputs and 360 outputs in 13.274 seconds.
+Baseline used 10,978 uncached inputs and 405 outputs in 14.055 seconds.
+With cache reads included, memory used 67,576 input tokens and baseline
+used 64,738. Strict intake accepted four slots across the two measured pairs.
+
 ### Screen offline retrieval on the frozen task questions
 
 ```bash

@@ -3,12 +3,14 @@
 
 The private capture contains window.json, activation.json, ready.json,
 answer.txt, gateway.jsonl, gufo.jsonl and the launcher-relative transcript.
+A private physical container capture replaces the systemd invocation with
+the full Podman identity and the digest of its separate host-owned.json.
 One optional delegated capture in children/<action ID>/ adds request.json,
 action.json, custody.json and transcript.jsonl. The window seals both ends
-of each append-only file with byte count and SHA-256. gufo.jsonl is the
-private JSON-lines journal slice for the attested GPU invocation. This
-verifier checks evidence consistency. Live capture and independent task
-grading are separate operations.
+of each append-only file with byte count and SHA-256. gufo.jsonl contains
+the native journal slice for the attested GPU invocation or container.
+This verifier checks evidence consistency. Live capture and independent
+task grading are separate operations.
 """
 
 import argparse
@@ -28,8 +30,12 @@ FROZEN = runpy.run_path(str(HERE / "hos-local-first-e1.py"))
 UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
 IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 HEX32 = re.compile(r"[a-f0-9]{32}")
+SHA256 = re.compile(r"[a-f0-9]{64}")
 TERMINAL = re.compile(r"t[0-9a-z]+")
 POST = re.compile(r"\brequest=(r[1-9][0-9]{0,11}) event=received method=POST path=(\S+) body_bytes=([0-9]+)\b")
+REQUEST_ID = re.compile(r"r[1-9][0-9]{0,11}")
+CONTAINER_NAME = re.compile(r"hos-gufo-native-chain-[a-f0-9]{12}")
+CONTAINER_POST = re.compile(r"\brequest=(r[1-9][0-9]{0,11}) event=(received|completed) method=POST path=(\S+)([^\n]*)")
 GUFO_JOURNAL_SINKS = {("stdout", "gpu-server"), ("journal", "hos-gufo")}
 METRIC = "reported_pi_session_sha256"
 MODEL = ("hos", "hos-qwen4")
@@ -203,6 +209,66 @@ def invocation_posts(raw, invocation):
     return set(requests)
 
 
+def container_posts(raw, journal_digest, physical, receipt_raw):
+    require(isinstance(physical, dict) and physical.keys() == {"container_id", "sha256"}
+            and matches(SHA256, physical["container_id"]) and physical["container_id"] != "0" * 64
+            and sha(receipt_raw) == physical["sha256"], "private Gufo host receipt changed")
+    receipt = object_json(receipt_raw)
+    require(receipt.keys() == {"version", "identity", "requests", "slot_drained", "journal_sha256"},
+            "unexpected private Gufo host receipt")
+    identity(receipt, {"version": 1, "slot_drained": True, "journal_sha256": journal_digest},
+             "private Gufo host receipt does not seal a drained container journal")
+    owner = receipt["identity"]
+    fields = {"cid", "pid", "start", "cgroup", "container_name", "uid", "boot_id"}
+    require(isinstance(owner, dict) and owner.keys() in (fields, fields | {"podman_config_sha256"}),
+            "unexpected private Gufo host identity")
+    cid = physical["container_id"]
+    identity(owner, {"cid": cid}, "private Gufo container identity differs")
+    require(integer(owner["pid"], 2) and matches(re.compile(r"[1-9][0-9]{0,19}"), owner["start"])
+            and integer(owner["uid"], 1) and matches(HEX32, owner["boot_id"]) and owner["boot_id"] != "0" * 32
+            and matches(CONTAINER_NAME, owner["container_name"])
+            and ("podman_config_sha256" not in owner or matches(SHA256, owner["podman_config_sha256"])),
+            "invalid private Gufo host process identity")
+    cgroup = owner["cgroup"]
+    container_groups = {f"libpod-{cid}.scope", f"libpod-{cid}", f"libpod-payload-{cid}"}
+    require(isinstance(cgroup, str) and cgroup.startswith("/") and
+            all(re.fullmatch(r"[a-zA-Z0-9_.@:-]+", part) and part not in {".", ".."} for part in cgroup[1:].split("/"))
+            and bool(container_groups.intersection(cgroup[1:].split("/"))), "private Gufo process cgroup differs")
+
+    requests = receipt["requests"]
+    require(isinstance(requests, list) and 1 <= len(requests) <= 512, "invalid private Gufo host request inventory")
+    expected = {}
+    for row in requests:
+        require(isinstance(row, dict) and row.keys() == {"request_id", "request_bytes", "request_sha256", "response_sha256"},
+                "unexpected private Gufo host request")
+        request = row["request_id"]
+        require(matches(REQUEST_ID, request) and request not in expected and integer(row["request_bytes"], 1)
+                and matches(SHA256, row["request_sha256"]) and matches(SHA256, row["response_sha256"]),
+                "invalid or repeated private Gufo host request")
+        expected[request] = row["request_bytes"]
+
+    received, completed = {}, set()
+    native = {"CONTAINER_ID_FULL": cid, "CONTAINER_NAME": owner["container_name"],
+              "SYSLOG_IDENTIFIER": owner["container_name"], "_TRANSPORT": "journal",
+              "_UID": str(owner["uid"]), "_BOOT_ID": owner["boot_id"]}
+    for row in jsonl(raw):
+        identity(row, native, "Gufo journal contains another private container or host")
+        for request, event, route, detail in CONTAINER_POST.findall(row["MESSAGE"]):
+            require(route == "/v1/chat/completions" and request in expected, "unowned private Gufo POST")
+            if event == "received":
+                size = re.fullmatch(r" body_bytes=([1-9][0-9]{0,11})\s*", detail)
+                require(size and request not in received and int(size[1]) == expected[request],
+                        "invalid or repeated private Gufo POST receive")
+                received[request] = int(size[1])
+            else:
+                require(request in received and request not in completed and detail.startswith(" status=200 ")
+                        and " outcome=completed " in f"{detail} ", "invalid or repeated private Gufo POST completion")
+                completed.add(request)
+    require(list(received) == list(expected) and completed == set(expected),
+            "private Gufo journal does not cover the ordered host request inventory")
+    return completed
+
+
 def account(rows, sessions, posts):
     counts = {sha(session.encode("ascii")): count for session, count in sessions.items()}
     require(len(rows) == len(posts) == sum(counts.values()), "native model request counts do not match")
@@ -300,8 +366,9 @@ def child_session(directory, bindings, ready, core, checkout, baseline, prompt, 
 def verify(capture, checkout, assignment):
     baseline, prompt = FROZEN["frozen_checkout"](checkout), FROZEN["frozen_input"](assignment)
     window = object_json(private_read(capture / "window.json", 65536))
-    require(window.keys() == {"version", "source_revision", "prompt_sha256", "source_index_sha256", "core", "invocation",
-                             "activation_sha256", "ready_sha256", "transcript", "gateway", "gufo_sha256", "children"},
+    fields = {"version", "source_revision", "prompt_sha256", "source_index_sha256", "core",
+              "activation_sha256", "ready_sha256", "transcript", "gateway", "gufo_sha256", "children"}
+    require(window.keys() in (fields | {"invocation"}, fields | {"physical"}),
             "unexpected Pi E1 window contract")
     identity(window, {"version": 1, "source_revision": FROZEN["REVISION"], "prompt_sha256": FROZEN["PROMPT"],
                       "source_index_sha256": baseline}, "capture does not match the frozen E1 source and task")
@@ -357,11 +424,19 @@ def verify(capture, checkout, assignment):
             "unsafe gateway usage window")
     journal = private_read(capture / "gufo.jsonl", 8 << 20)
     require(sha(journal) == window["gufo_sha256"], "Gufo journal changed")
-    usage = account(jsonl(metrics), sessions, invocation_posts(journal, window["invocation"]))
+    scope = {}
+    if "physical" in window:
+        physical = window["physical"]
+        posts = container_posts(journal, window["gufo_sha256"], physical,
+                                private_read(capture / "host-owned.json", 256 << 10))
+        scope = {"physical": physical}
+    else:
+        posts = invocation_posts(journal, window["invocation"])
+    usage = account(jsonl(metrics), sessions, posts)
     require(FROZEN["frozen_checkout"](checkout) == baseline, "frozen checkout changed during verification")
     return {"state": "verified_offline_capture", "activation_id": ready["id"], "source_revision": FROZEN["REVISION"],
             "source_index_sha256": baseline, "prompt_sha256": FROZEN["PROMPT"], "answer_sha256": sha(answer),
-            "sessions": {sha(value.encode("ascii")): count for value, count in sessions.items()}, **usage}
+            "sessions": {sha(value.encode("ascii")): count for value, count in sessions.items()}, **usage, **scope}
 
 
 def main():

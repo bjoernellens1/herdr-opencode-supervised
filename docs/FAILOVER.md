@@ -386,6 +386,15 @@ ownership in the same transaction. A submitted cancellation with an empty
 inventory stays pending. Settling a terminal holder loss requires independent
 exit proof for the exact enrolled Linux scope.
 
+A private Herdr 0.1.23 and OpenCode 2.5.1 replay held the original
+activation pending at its ready observation. The ordinary cancellation
+command committed one grant. Direct ready and absent finalizers were
+refused before the native kill. The exact terminal finished, its PID
+and leases cleared, and generation 3 restored the original scripted
+holder. Replay sent zero Herdr requests. This project-scoped test used
+zero model requests. The receipt SHA-256 is
+`b1f301d3042a7908d24fbede52bd0ac69622f0b7f1eea609825b7931aa0e686e`.
+
 ```bash
 HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-activate --project my-project reconcile \
   --attempt "$attempt_id"

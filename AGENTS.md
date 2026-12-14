@@ -6,7 +6,7 @@
 - Read the relevant part of PLAN.md, current source and existing evidence. Do not read every historical report or rerun its entire test plan. Verify the actual checkout/HEAD once at task start.
 - Prefer the shortest native Herdr/Pi/HOS path; reuse existing gateway, leases, action ledger, memory and fixture helpers. No parallel scheduler, tracker, adapter or duplicate policy. Add dependencies, modes and abstractions only for a current need.
 - Deliver a narrow vertical slice that a user can actually use. Bundle related fixes, tests and documentation into one coherent milestone PR; do not make a separate PR for each small proof or progress update. Keep commits reviewable. Fix unrelated issues separately only when they block the outcome.
-- Cloud agents currently own HOS development and verification; local models are benchmark/qualification subjects unless the operator changes that choice. On other projects obey their own rules. Do not consume time or cloud tokens delegating trivial deterministic operations. Parallelize genuinely independent worktrees, not competing edits.
+- Cloud agents currently own HOS development and verification. Use local models for benchmarks and qualification under the current policy. If the operator authorizes local development again, route scoped work through `hos` and the local-worker skill, with Codex retaining architecture, acceptance and integration. Run trivial deterministic operations directly and parallelize independent worktrees.
 - Start with a working implementation, then simplify or optimize measured bottlenecks. Do not turn a speculative edge case into a feature or a large test campaign.
 
 ## Proportionate verification

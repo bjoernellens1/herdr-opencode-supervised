@@ -10,8 +10,8 @@ HOS only. No SceneWeave work. Follow [AGENTS.md](AGENTS.md): deliver the smalles
 
 1. **Daily Strix workflow:** one real bounded native Pi job, scoped acceptance, report, continuation and cleanup on the installed runtime. Batch the remaining related defects into one milestone PR. Ship verified paths; keep unqualified automatic transitions opt-in.
 2. **Useful context and explicit handback:** reuse existing captures; finish only missing user-visible behaviors and honest reporting. Do not force natural quota exhaustion or repeat full model/fixture campaigns.
-3. **Mac + remote workers:** qualify the bounded existing GPU profile, complete one real remote HOS job, add a small on-demand secondary observer if feasible. Persistent ANE coexistence and distributed automatic supervisor ownership are separate extensions.
-4. **Follow-up only on demonstrated need:** physical stall/reset variations, broad context/quantization comparisons, native oQh, extra ANE models and exhaustive authenticated provider permutations. Keep their open tasks visible; they do not hold up the verified release.
+3. **Mac + remote workers:** finish the active native Qwen4 oQ2.5h/DFlash2 trial, keep the verified 8K Qwen4 GGUF fallback, and complete one real remote HOS job. Qualify the on-demand secondary observer and verify persistent ANE coexistence separately.
+4. **Remaining qualification:** track the open hardware, quota and authority gates against their existing acceptance criteria. Release independently verified workflows as they become ready.
 
 Status: [x] evidenced, [~] in progress, [!] blocked, [ ] outstanding. Update an actual `by:` assignment and one short `tech:` evidence/next-step note; link the detailed report rather than copying it. No duplicate progress logs.
 
@@ -34,6 +34,7 @@ Reference: [evidence and runtime notes](docs/SETUP.md).
   by: codex
 - [x] Verify runtime files, provider routing, templates, skills and host-specific permissions {#deploy-verify}
   by: codex
+  tech: The installed 4d13b6f runtime matched all 36 scripts and both Pi extensions, preserved both configuration digests and passed gateway restart, idle lease and doctor checks. See docs/VALIDATION.md.
 
 ## Live plan overview (P0) {#plan-ui}
 needs: [foundation]
@@ -78,7 +79,7 @@ files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, 
 Reference: [evidence and runtime notes](docs/bench/GUFO_STALL_REPLAY.md).
 - [~] Qualify Gufo's native --stall-timeout-ms and device_lost recovery through the existing managed GPU service {#watchdog-native}
   by: cloud-failover-signals
-  tech: Follow-up, not a daily-use gate. Existing real gateway device_lost/exit-75 recovery passed with retention disabled; investigate cache-on fault only on a reproducible incident or before enabling an affected profile. Reuse the current watchdog and rollback. Physical PCI reset remains unqualified. See docs/bench/GUFO_STALL_REPLAY.md.
+  tech: The ordinary installed gateway passed cache-free typed HIP recovery. The 1 GiB RAM-only fault wedged; exact teardown released the lane and the same gateway served a fresh stock request. Cache-enabled typed recovery and physical reset remain open. See docs/bench/GUFO_STALL_REPLAY.md.
 - [x] Implement GPU gateway request deadlines and meaningful-progress detection {#watchdog-impl}
   by: gateway-watchdog
 - [x] Test long prefill, reasoning/tool streaming, stalls, bounded cancel, shared-user protection and reservation interactions {#watchdog-tests}
@@ -177,7 +178,7 @@ Reference: [evidence and runtime notes](docs/CONTEXT_EVAL.md).
   by: cloud-failover-signals
 - [~] Run >=20 paired real HOS tasks; report accepted-task token savings, recall quality, time and manual handover {#memory-eval}
   by: cloud-sharing
-  tech: Use the existing 20-pair Pi captures; original strict acceptance was zero due to the output contract, so per-accepted savings remain undefined. Report original scores, optionally re-score saved outputs under a separately declared deterministic fenced-JSON contract, and fix only real integration/semantic issues. Validate three representative current-source/recall tasks if needed; no rerun of an entire campaign for formatting. Full paired authenticated cloud savings remain a research follow-up, not a deployment gate. See docs/CONTEXT_EVAL.md.
+  tech: Reuse the measured 20-pair Pi bare-JSON comparison, which accepted 14 baseline and 12 memory tasks. The approved authenticated cold campaign is in progress. Complete frozen intake and report accepted-task tokens, exact recall, time and manual handover. See docs/CONTEXT_EVAL.md.
 
 ## F4 automatic local supervisor activation (P1) {#activation}
 needs: [foundation, sharing]
@@ -238,7 +239,7 @@ Reference: [evidence and runtime notes](docs/bench/HOS_LOCAL_FIRST_PILOT.md).
   by: cloud-vision
 - [~] Compare matched cloud-first/local-first HOS work and preserve continuity through approved escalation {#local-first-eval}
   by: cloud-vision
-  tech: Use the existing E1 and S3 captures; finish the smallest representative real local-first task and approved escalation using the installed native route. Measure accepted-task quality, time and observed usage; no repeated model/harness matrix unless a decision depends on it. Keep local-first opt-in and cloud/manual fallback. See docs/bench/HOS_LOCAL_FIRST_PILOT.md.
+  tech: Authenticated cloud-first E1 and S3 turns are sealed. The strict physical Pi E1 attempt was rejected on the frozen tool rule. S3 passed physical Pi G1 and scripted G2 custody. Verify authenticated handback and score the matched answers blind. See docs/bench/HOS_LOCAL_FIRST_PILOT.md.
 
 ## MacBook heterogeneous execution node (P1, independent qualification) {#mac-node}
 needs: [foundation]
@@ -249,7 +250,7 @@ Reference: [evidence and runtime notes](docs/bench/MAC_INVENTORY.md).
   by: codex
 - [~] Qualify the Mac GPU profile and retain Qwen3.8-35B-A3B Distill MLX 2-bit as the measured baseline {#mac-gpu}
   by: cloud-gpu-gate
-  tech: Ship the already demonstrated bounded 8K Pi/oMLX profile first, retaining the Qwen3.8 Distill reference and qualified Qwen4 GGUF/DFlash2 fallback where evidence supports it. Native oQh, broader context and more model comparisons are follow-ups only when they solve an actual task bottleneck. See docs/bench/MAC_INVENTORY.md.
+  tech: The 8K Qwen4 GGUF/DFlash2 fallback passed both stock Pi tasks. Native oMLX 0.8.6rc2 oQ2.5h attached DFlash2 at 4K, then hit critical memory pressure before output. Qualify the bounded lower-residency control separately. Preserve the measured Qwen3.8 Distill reference. See docs/bench/MAC_INVENTORY.md.
 - [x] Test Qwen4-35B-A3B first as the next Mac GPU candidate {#mac-gpu-alternatives}
 - [~] Qualify public Core ML ANE-oriented runtime and a persistent secondary model {#mac-ane-runtime}
   tech: Use a pinned existing public Core ML runtime and an already working small model; demonstrate one reusable bounded observation turn. Record actual ANE/CPU placement, not inferred exclusivity. Prefer a simple on-demand service if persistent residency is not feasible. See docs/bench/MAC_INVENTORY.md.

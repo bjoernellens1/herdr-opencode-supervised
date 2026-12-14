@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import plistlib
 import stat
+import tarfile
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -118,6 +119,23 @@ class MacGpuLifecycle(unittest.TestCase):
         model = MAC.read_json(self.state / "model_settings.json")["models"]
         self.assertEqual(model, {MAC.MODEL: {"external_engine": "splash", "dflash_draft_model": str(self.draft),
                                            "max_context_window": 8192, "enable_thinking": False}})
+
+    def test_splash_launcher_leaves_omlx_staging_directory_available(self):
+        source = self.root / MAC.SPLASH_ROOT
+        bundled = source / "python/bin/python3.13"
+        bundled.parent.mkdir(parents=True)
+        bundled.write_text("#!/bin/sh\n")
+        bundled.chmod(0o700)
+        (source / "install").mkdir()
+        (source / "install/launcher.py").write_text("# launcher fixture\n")
+        with tarfile.open(self.archive, "w:gz") as archive:
+            archive.add(source, arcname=source.name)
+        launcher = MAC.stage_splash(self.archive, self.state)
+        hub = self.state / "splash/hub"
+        hub.mkdir(parents=True)
+        self.assertTrue(hub.is_dir())
+        self.assertEqual(launcher, self.state / "splash-launcher")
+        self.assertTrue(os.access(launcher, os.X_OK))
 
     def test_launchctl_job_accepts_only_the_exact_plist(self):
         target = self.agent.target
@@ -281,9 +299,9 @@ class MacGpuLifecycle(unittest.TestCase):
             f"900001 S {package}/python/bin/python3.13 runner",
             f"900002 Z {package}/python/bin/python3.13 runner",
             f"900003 S /usr/bin/tail {package}/server/debug.log",
-            f"900004 S /bin/sh -c while true; sleep 1; done splash-watchdog 412 {scratch}/splash serve --port 8",
-            f"900005 S /bin/sh -c other splash-watchdog 999 {scratch}/splash serve --port 9",
-            f"900006 S /bin/sh {scratch}/splash serve --port 8",
+            f"900004 S /bin/sh -c while true; sleep 1; done splash-watchdog 412 {scratch}/splash-launcher serve --port 8",
+            f"900005 S /bin/sh -c other splash-watchdog 999 {scratch}/splash-launcher serve --port 9",
+            f"900006 S /bin/sh {scratch}/splash-launcher serve --port 8",
         ]))
         with patch.object(MAC, "command", return_value=out):
             self.assertEqual(MAC.live_runtime_processes(scratch, 412), [900001, 900004, 900006])

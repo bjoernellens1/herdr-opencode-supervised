@@ -48,6 +48,7 @@ SIGNATURE_SECONDS = 75
 START_SECONDS = 240
 EXIT_SECONDS = 65
 SPLASH_ROOT = "splash-1.8.1-arm64-macos26"
+SPLASH_LAUNCHER = "splash-launcher"
 
 
 class CleanupFailed(RuntimeError):
@@ -150,7 +151,8 @@ def stage_splash(archive, scratch):
     cli = root / "install/launcher.py"
     if not os.access(runner, os.X_OK) or not cli.is_file():
         raise ValueError("pinned Splash interpreter or CLI missing from archive")
-    launcher = scratch / "splash"
+    # oMLX reserves its own splash/hub directory under the same base path.
+    launcher = scratch / SPLASH_LAUNCHER
     # The paths are generated inside this run's private directory.
     launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(str(runner))} -B {shlex.quote(str(cli))} "$@"\n')
     launcher.chmod(0o700)
@@ -306,7 +308,7 @@ def live_runtime_processes(scratch, parent_pid):
     snapshot = command("/bin/ps", "-axww", "-o", "pid=", "-o", "stat=", "-o", "command=", timeout=2).stdout
     package = str(scratch / SPLASH_ROOT) + "/"
     image = str(scratch / "image/oMLX.app") + "/"
-    launcher = str(scratch / "splash")
+    launcher = str(scratch / SPLASH_LAUNCHER)
     watchdog = f"splash-watchdog {parent_pid} {launcher} serve "
     pids = []
     own_process = False

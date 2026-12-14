@@ -96,6 +96,25 @@ copy digests. Record the independent verdicts before unblinding model,
 timing and token counts. The provider-free and scripted controls qualify the
 tooling only.
 
+### Physical local E1 capture and verifier recovery
+
+On HOS `9505483`, the installed Q8/MTP 256K one-slot local supervisor
+finished one E1 turn in 139.816 seconds after 2.380 seconds of bootstrap.
+The exact Gufo invocation recorded 12 completed generation requests.
+The original verifier rejected the capture before sealing usage because
+OpenCode exported a native instruction message and Herdr normalized the
+last newline to a space. The native session export was recovered offline.
+It matched one user turn, the approved read-only tools, the tracked
+`docs/AGENTS.md` instruction bytes and a final answer. The source checkout
+was clean and the temporary profile was removed. The recovery receipt
+SHA-256 is `70def70efc6d5b50f1ba676945781bf1f712ac4d87d804682b325d1b79ad8c0c`.
+
+The driver now waits for cold admission before polling gateway counters,
+allows the native title call alongside the task, and verifies the exact
+instruction marker and paste normalization. The recovered answer is partial
+benchmark evidence. A sealed local capture with attributed usage, the
+measured cloud arm and matched blind scoring remain open.
+
 ## Run and score
 
 Use `cloud-only` for the cloud-first arm with the enrolled cloud supervisor at

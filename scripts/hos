@@ -3929,6 +3929,30 @@ def herdr_status_snapshot():
     return None
 
 
+def herdr_peer_uid(connection):
+    if sys.platform == "linux":
+        creds = struct.Struct("3i")
+        _, uid, _ = creds.unpack(connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, creds.size))
+        return uid
+    if sys.platform != "darwin":
+        raise OSError("Herdr socket peer credentials are unsupported on this platform")
+
+    try:
+        import ctypes
+
+        getpeereid = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).getpeereid
+    except (ImportError, AttributeError) as exc:
+        raise OSError("Darwin getpeereid is unavailable") from exc
+    # Darwin's uid_t and gid_t are unsigned 32-bit integers.
+    identifier = ctypes.c_uint32
+    getpeereid.argtypes = (ctypes.c_int, ctypes.POINTER(identifier), ctypes.POINTER(identifier))
+    getpeereid.restype = ctypes.c_int
+    uid, gid = identifier(), identifier()
+    if getpeereid(connection.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+        raise OSError(ctypes.get_errno(), "Darwin getpeereid failed")
+    return uid.value
+
+
 @contextlib.contextmanager
 def authenticated_herdr_connection(timeout):
     path = herdr_status_socket()
@@ -3941,8 +3965,7 @@ def authenticated_herdr_connection(timeout):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(timeout)
         connection.connect(str(path))
-        creds = struct.Struct("3i")
-        _, uid, _ = creds.unpack(connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, creds.size))
+        uid = herdr_peer_uid(connection)
         current = path.lstat()
         if (uid != os.geteuid() or (current.st_dev, current.st_ino, current.st_mode, current.st_uid)
                 != (identity.st_dev, identity.st_ino, identity.st_mode, identity.st_uid)):

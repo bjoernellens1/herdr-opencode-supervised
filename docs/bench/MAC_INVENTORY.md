@@ -828,6 +828,23 @@ The first attempt hit the previous eight-second launchctl timeout after
 reconciliation. The successful candidate allows up to 30 seconds for
 kickstart within the original 240-second readiness deadline.
 
+#### Interrupt startup while the signed image is being checked
+
+The M5 Pro fixture observed the exact read-only image device and its
+owned `codesign` verifier while the disposable supervisor was staging.
+It paused and re-attested that supervisor, queued SIGTERM and resumed it.
+The adapter reaped the verifier before starting an oMLX listener.
+The image detached, scratch and both accelerator leases were removed,
+and the same launchd registration stayed idle until one explicit cold
+restart. The fixture sent zero inference requests. It uses
+`--approved-private-mounted-signing-interrupt` and declines the trial
+if the signer has already left the verified window.
+
+This qualifies graceful shutdown during mounted signature verification.
+Abrupt death after staging begins still requires a complete runtime
+witness before reconciliation can release resources. The receipt
+SHA-256 is `cac635f2f70fd334c2da755ca691a41e9b6baa2dfc95edb8e277f10fe3cfd142`.
+
 #### Matched native oMLX speculation benchmark
 
 [The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the

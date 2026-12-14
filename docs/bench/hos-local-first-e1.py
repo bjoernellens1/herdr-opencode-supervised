@@ -210,12 +210,21 @@ def measure_turn(args, lane, worktree, prompt, env, native, terminal, core, pid,
         deadline = started + args.turn_seconds
         while time.monotonic() < deadline:
             active()
-            running = lane.verify_running()
             current = native("get", terminal)
             require(current["state"] == "live" and current["pid"] == pid, "native E1 terminal changed")
             minimum = min(minimum, lane.hos["mem_available_gib"]())
-            require(lane.status()["active"] <= 1 and not lane.hos["shared_active"]("gpu"),
-                    "unexpected ordinary GPU traffic or registration during E1")
+            require(not lane.hos["shared_active"]("gpu"), "unexpected shared GPU registration during E1")
+            try:
+                running = lane.verify_running()
+            except TimeoutError:
+                # The ordinary gateway locks status while it cold-starts Gufo.
+                # A warm invocation must stay reachable once it is attested.
+                if lane.epoch is not None:
+                    raise
+                running = False
+            if running:
+                # Stock OpenCode may issue its title request beside the task.
+                require(lane.status()["active"] <= 2, "unexpected ordinary GPU traffic during E1")
             if (running and fixture.marker_ready(current) and (current["status"]["state"] == "done"
                     or type(current.get("turn")) is int and current["turn"] > sent["turn"])):
                 require(time.monotonic() < deadline, "native E1 did not complete before the benchmark deadline")

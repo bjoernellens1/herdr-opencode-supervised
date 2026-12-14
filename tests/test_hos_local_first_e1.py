@@ -93,6 +93,29 @@ class LocalFirstE1Tests(unittest.TestCase):
         fixture.native_export.assert_not_called()
         self.assertEqual(proof, {"state": "native_turn_started", "wall_seconds": 601})
 
+    def test_e1_waits_for_cold_status_and_allows_native_title_overlap(self):
+        class ExportReached(Exception):
+            pass
+
+        live = {"state": "live", "pid": 42, "status": {"state": "running"}}
+        finished = dict(live, status={"state": "done"})
+        lane = SimpleNamespace(
+            cold=Mock(), epoch=None, verify_running=Mock(side_effect=[False, TimeoutError, True, True]),
+            status=Mock(side_effect=[{"active": 2}, {"active": 0}]),
+            hos={"METRICS": Path("/unused"), "mem_available_gib": lambda: 60, "shared_active": lambda _: False},
+        )
+        events = [{"core": {"id": "test-core"}}, {"started": True, "turn": 0}, live, live, live, finished]
+        native = Mock(side_effect=events)
+        fixture = SimpleNamespace(metric_boundary=Mock(), marker_ready=lambda _: True,
+                                  native_export=Mock(side_effect=ExportReached))
+        clock = DRIVER["measure_turn"].__globals__["time"]
+        with patch.object(clock, "sleep"), self.assertRaises(ExportReached):
+            DRIVER["measure_turn"](SimpleNamespace(turn_seconds=600, opencode="/opencode"),
+                                   lane, ROOT, PROMPT, {}, native, "t1", "test-core", 42, lambda: None,
+                                   fixture, {}, {})
+        self.assertEqual(lane.verify_running.call_count, 4)
+        self.assertEqual(lane.status.call_count, 2)
+
     def test_interrupted_publication_allows_failure_receipt_to_replace_it(self):
         with tempfile.TemporaryDirectory() as output:
             root = Path(output)

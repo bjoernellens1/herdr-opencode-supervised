@@ -769,6 +769,15 @@ generation. `reconcile --generation UUID` requires the exact idle
 registration and two clean observations of its processes and listener
 before cleanup. The operator can then start the same registration explicitly.
 
+After reaping the owned listener and verifying Splash has exited, the
+adapter records retirement before detaching the image, removing scratch,
+or releasing leases. An interrupted teardown can be reconciled against
+this receipt even when some of those resources have already gone. The
+CPU regression interrupts cleanup after scratch and the compatibility
+lease have been removed. Reconciliation requires the original idle
+launchd registration, the exact generation, and matching ownership of
+every resource still present.
+
 On the M5 Pro, the supervisor-loss fixture received an exact marker from a
 private Qwen4 listener before interrupting the verified launchd supervisor.
 The listener survived. Preview and apply refused cleanup and retained

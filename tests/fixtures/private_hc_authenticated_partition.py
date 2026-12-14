@@ -22,7 +22,7 @@ import uuid
 
 from private_hc_delegation import (
     ACTION, APPROVED_BYTES, ORIGIN, OWNER, PARTIAL_BYTES, PROJECT, SCRIPTS, TASK_PATH, WORKER,
-    canonical, fail_unless, install_partition_peer, sha, stop_across_source_restart, wait_for,
+    canonical, fail_unless, install_partition_peer, resource_rpc, sha, stop_across_source_restart, wait_for,
 )
 from private_hc_mac_model_probe import PROBE_TIMEOUT, listener_pin, verify_witness
 from private_hc_routing import TERMINAL_PROBE, core_env
@@ -98,6 +98,54 @@ def discard_spawn_reply(path, source_socket, expected):
             thread.join(2)
             path.unlink()
             fail_unless(not thread.is_alive(), "private spawn reply relay survived cleanup")
+
+
+def reconcile_replacement_spawn(reconcile, controller, replacement_id, native_parent, original_parent,
+                                pending, approval, report_id, report_args, report_text, reference):
+    """Apply only when the replacement observation carries the original native parent."""
+    for observer in (None, "f" * 32):
+        missing = reconcile(observer, expect=1)
+        fail_unless(not missing.stdout and b"does not match the expected remote spawn observer" in missing.stderr,
+                    "an unselected or incorrectly selected replacement was allowed to reconcile")
+    fail_unless(controller("action-reserve", *approval) == {"granted": False, "action": pending}
+                and controller("action-status", ACTION) == pending and not controller("inbox"),
+                "the replacement observation changed the original approval before reconciliation")
+
+    attributed = native_parent == original_parent
+    result = reconcile(replacement_id, expect=0 if attributed else 1)
+    if not attributed:
+        fail_unless(not result.stdout and b"remote spawn has no unique matching native terminal" in result.stderr
+                    and controller("action-status", ACTION) == pending
+                    and controller("action-reserve", *approval) == {"granted": False, "action": pending}
+                    and controller(*report_args, *PIN, expect=3) is None
+                    and controller("transfer", "--to", "codex:private-foreign-replacement", expect=4) is None
+                    and not controller("inbox"),
+                    "ambiguous native parent evidence released the spawn or report custody")
+        return {"replacement_outcome": "refused-unattributable-parent", "spawn_state": "uncertain",
+                "applied_spawn_receipts": 0, "durable_reports": 0, "durable_acknowledgments": 0}
+
+    applied = json.loads(result.stdout)
+    fail_unless(applied == json.loads(reconcile(replacement_id).stdout) == controller("action-status", ACTION)
+                and (applied["state"], applied["reference"], applied["payload_sha256"])
+                == ("applied", reference, pending["payload_sha256"])
+                and controller("action-reserve", *approval) == {"granted": False, "action": applied},
+                "the selected replacement did not settle the same original spawn exactly once")
+    first, replay = controller(*report_args, *PIN), controller(*report_args, *PIN)
+    ack = ("ack", report_id, *PIN)
+    fail_unless(first["id"] == replay["id"] == report_id and not first["duplicate"] and replay["duplicate"]
+                and controller(*ack)["acked"] and controller(*ack)["already_acked"],
+                "the original report or acknowledgment was duplicated")
+    stored, = controller("inbox")
+    provenance = controller("native-report-source", report_id)
+    fail_unless((stored["id"], stored["body"], stored["acked_by"], stored["acked_generation"])
+                == (report_id, report_text, OWNER, 1)
+                and (provenance["project"], provenance["action_id"], provenance["reference"], provenance["holder"],
+                     provenance["generation"], provenance["target"], provenance["payload_sha256"], provenance["report_sha256"])
+                == (PROJECT, ACTION, reference, OWNER, 1, applied["target"], pending["payload_sha256"], sha(report_text.encode()))
+                and not controller("inbox", "--unacked"),
+                "the receipt or report lost original custody after reconciliation")
+    return {"replacement_outcome": "applied-original-parent", "spawn_state": "applied",
+            "applied_spawn_receipts": 1, "durable_reports": 1, "durable_acknowledgments": 1}
 
 
 def private_agenttrail(cli, plan, tasks, env, scratch, cleanup):
@@ -473,6 +521,8 @@ def proof(args):
             spec = {"project": PROJECT, "action": ACTION, "labels": labels, "source_core": local_core, "parent": parent,
                     "destination_core": remote_core, "checkout": checkout, "git_common_dir": common, "origin": ORIGIN,
                     "lineage": head, "revision": head, "task": TASK_PATH, "evidence": evidence_path, "partition": partition}
+            if args.replace_source_before_spawn_reconcile:
+                spec["finish_after_report_replay"] = True
             if args.ssh_timeout:
                 spec["finish_timeout"] = 20 + 3 * args.ssh_timeout
                 spec["callback_timeout"] = args.ssh_timeout
@@ -788,6 +838,95 @@ def proof(args):
             fail_unless(found and screen(parent).count(marker) == 1 and len(attempts) == 2 and attempts[-1]["rc"] == 0
                         and remote("/bin/cat", evidence_path).stdout == recorded
                         and "HOS-RESULT-" not in screen(sentinel), "the report duplicated or reached an unrelated terminal")
+            if args.replace_source_before_spawn_reconcile:
+                def finished_child():
+                    row = peer("get", address)
+                    return row if row["state"] == "finished" else None
+
+                tombstone = wait_for(finished_child, "the private destination worker did not naturally exit after reporting")
+                stable_fields = (*IDENTITY, "created_ms", "reason", "exit_code")
+                fail_unless((tombstone["reason"], tombstone["exit_code"]) == ("exited", 0)
+                            and all(tombstone[key] == original[key] for key in ("pid", "created_ms", "cwd", "argv", "labels")),
+                            "the destination did not retain the exact approved worker's natural exit")
+                verify_checkout("before source replacement")
+                retire_source()
+                replacement = core_env(scratch / "replacement-source", str(args.hc))
+                replacement["HC_SESSION"] = env["HC_SESSION"]
+                replacement_ledger = dict(ledger, HC_SOCKET=replacement["HC_SOCKET"])
+
+                def observer(*argv):
+                    return json.loads(command([args.hc, "--json", *argv], replacement).stdout)
+
+                replacement_started = observer("server", "start")
+                replacement_pids = [replacement_started["pid"]]
+                cleanup.callback(stop, observer, replacement["HC_SOCKET"], replacement_pids, local_probe)
+                replacement_id = observer("server", "status")["core"]["id"]
+                fail_unless(replacement_id not in {local_core, remote_core}
+                            and replacement_started["pid"] != source_started["pid"],
+                            "the replacement was not a distinct private native source")
+                unrelated = observer("run", "--bg", "--no-parent", "--no-notify", "--name", "replacement-parent",
+                                     "--label", "fixture=replacement", "--", sys.executable, "-u", str(terminal), "replacement")
+                replacement_parent = observer("get", unrelated["address"])
+                replacement_pids.append(replacement_parent["pid"])
+                fail_unless(replacement_parent["address"] == parent, "the replacement did not allocate the same bare parent ID")
+                replacement_route = observer("machine", "add", "--temp", "--name", "peer", "--via", via_command,
+                                             "--session", peer_env["HC_SESSION"])
+                fail_unless(replacement_route["id"] == remote_core, "the selected source did not reconnect to the pinned destination")
+
+                def observed_tombstone():
+                    snapshot = resource_rpc(replacement["HC_SOCKET"], "terminal.list", {"all": True})["result"]
+                    peers = [row for row in snapshot["machines"] if row["name"] == "peer" or row["id"] == remote_core]
+                    if len(peers) != 1 or (peers[0]["name"], peers[0]["id"], peers[0]["state"],
+                                          peers[0]["target"], peers[0]["via"], peers[0].get("session")) != (
+                                              "peer", remote_core, "connected", via_command, True, peer_env["HC_SESSION"]):
+                        return None
+                    matches = [row for row in snapshot["terminals"] if row["address"] == qualified]
+                    fail_unless(len(matches) <= 1, "the replacement inventoried multiple identical worker addresses")
+                    return matches[0] if matches else None
+
+                observed = wait_for(observed_tombstone, "the replacement could not observe the original finished child", 18)
+                fail_unless(all(observed[key] == tombstone[key] for key in stable_fields),
+                            "the replacement observed a different destination process or exit")
+
+                def reconcile(selected=None, *, expect=0):
+                    selection = ["--replacement-source-core", selected] if selected is not None else []
+                    return command([SCRIPTS / "hos", "reconcile-remote-spawn", PROJECT, ACTION, *PIN,
+                                    "--pin-file", spawn_pin, *selection], replacement_ledger, expect=expect)
+
+                original_parent = f"{local_core}/{parent}"
+                result = reconcile_replacement_spawn(reconcile, controller, replacement_id, observed.get("parent"),
+                                                     original_parent, pending, approval, report_id, report_args,
+                                                     report_text, reference)
+                retry = command([SCRIPTS / "hos", "dispatch-remote-spawn", PROJECT, ACTION, *PIN, "--pin-file", spawn_pin],
+                                replacement_ledger, expect=0 if result["applied_spawn_receipts"] else 1)
+                if result["applied_spawn_receipts"]:
+                    fail_unless(json.loads(retry.stdout) == controller("action-status", ACTION),
+                                "dispatch retry did not retain the settled receipt")
+                else:
+                    fail_unless(not retry.stdout and controller("action-status", ACTION) == pending,
+                                "dispatch retried delivery under the unresolved replacement")
+                launched = (peer("get", row["address"]) for row in peer("ls", "--all")["terminals"]
+                            if re.fullmatch(r"t[0-9a-z]+", row["address"]))
+                workers = [row for row in launched if row["labels"] == labels]
+                events = [row["event"] for row in controller("journal") if json.loads(row["detail"]).get("id") == ACTION]
+                fail_unless(len(workers) == 1 and workers[0]["address"] == address
+                            and all(workers[0][key] == tombstone[key] for key in stable_fields)
+                            and events.count("action_uncertain") == relay.runs == 1 and not relay.errors
+                            and events.count("action_applied") == result["applied_spawn_receipts"]
+                            and all(observer("get", parent)[key] == replacement_parent[key] for key in IDENTITY)
+                            and "HOS-RESULT-" not in observer("read", parent, "--lines", "40")["text"]
+                            and peer("server", "status")["pid"] == remote_status["pid"]
+                            and controller("owner") == authority and remote("/bin/cat", evidence_path).stdout == recorded,
+                            "replacement reconciliation changed the process, approval, authority or original report")
+                verify_checkout("after replacement reconciliation")
+                return {"verified": True, "hc": VERSION, "distinct_linux_hosts": args.linux_ssh,
+                        "source_core": local_core, "replacement_source_core": replacement_id, "destination_core": remote_core,
+                        "destination_worker": qualified, "worker_pid": original["pid"], "original_parent": original_parent,
+                        "replacement_observed_parent": observed.get("parent"), "native_spawn_reply_deliberately_withheld": True,
+                        "original_approval_sha256": spawn_digest, "native_run_requests": 1,
+                        "destination_effects": 1, "original_parent_callbacks": 1, "destination_report": receipt,
+                        "destination_report_evidence_sha256": sha(recorded),
+                        "scoped_worker_before_exit": scope is not None, "private_teardown_complete": True, **result}
             if args.drop_spawn_reply:
                 wrong = spawn_operator("reconcile", pin=changed, expect=1)
                 fail_unless(not wrong.stdout and b"pin does not match" in wrong.stderr
@@ -989,6 +1128,8 @@ def main():
                         help="submit the approved private worker through the HOS CLI")
     parser.add_argument("--drop-spawn-reply", action="store_true",
                         help="withhold one successful dispatch reply and reconcile after the worker finishes offline")
+    parser.add_argument("--replace-source-before-spawn-reconcile", action="store_true",
+                        help="replace the source after the one late worker exits and require native original-parent evidence")
     parser.add_argument("--linux-worker-overview", action="store_true",
                         help="exercise the installed-layout HOS scoped launcher and overview on two Linux hosts")
     parser.add_argument("--agenttrail-cli", type=Path,
@@ -1010,6 +1151,8 @@ def main():
     if args.drop_spawn_reply and (not args.dispatch_remote_spawn or not (args.local or args.linux_ssh)
                                   or args.source_restart_after_stop or args.remote_stop_reconcile or args.linux_worker_overview):
         parser.error("--drop-spawn-reply requires --dispatch-remote-spawn on a private Linux route without other recovery arms")
+    if args.replace_source_before_spawn_reconcile and (not args.drop_spawn_reply or args.partial_edits):
+        parser.error("--replace-source-before-spawn-reconcile requires the lost-spawn-reply arm without partial edits")
     if args.ssh_timeout is not None and (args.local or args.linux_ssh or not 12 <= args.ssh_timeout <= 60):
         parser.error("--ssh-timeout must be between 12 and 60 seconds and is only supported on the Darwin SSH arm")
     if args.mac_omlx_listener:
@@ -1045,6 +1188,7 @@ def main():
                           *(["--remote-stop-reconcile"] if args.remote_stop_reconcile else []),
                           *(["--dispatch-remote-spawn"] if args.dispatch_remote_spawn else []),
                           *(["--drop-spawn-reply"] if args.drop_spawn_reply else []),
+                          *(["--replace-source-before-spawn-reconcile"] if args.replace_source_before_spawn_reconcile else []),
                           *(["--partial-edits"] if args.partial_edits else [])], expect=None, timeout=100)
         sys.stdout.buffer.write(result.stdout)
         sys.stderr.buffer.write(result.stderr)

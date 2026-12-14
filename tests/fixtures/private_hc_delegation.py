@@ -152,6 +152,8 @@ for line in commands:
         continue
     if command == 'HOS-RETRY-PINNED-REPORT' and partition and pending is not None:
         callback(pending)
+        if spec.get('finish_after_report_replay'):
+            sys.exit(0)
         continue
     if command != 'HOS-EXECUTE-PINNED':
         continue

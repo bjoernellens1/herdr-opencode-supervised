@@ -527,6 +527,15 @@ and preserved the original pending report. Clock controls crossed the
 verified reset before the operation and before commit. Both boundaries
 refused stage and claim without changing ownership or the journal.
 
+If HOS has already published the original enrollment's transcript, both
+resume preflight and the native SessionStart hook verify the exact published
+byte prefix. Complete native records can be appended after that prefix.
+In a private Codex 0.177.3 replay, rewriting one earlier assistant record
+under the same native thread, header, path and inode caused both checks
+to refuse access to the saved handback. Restoring the original bytes let
+the same thread append and acknowledge the retained report at generation 3.
+The provider was a scripted loopback service.
+
 When continuation requires a named Git branch, include its full ref in the checkpoint
 as `"branch": "refs/heads/topic"` and pass `--checkout /absolute/worktree` to
 `handover-save`. The checkout must match the saved branch and full commit. The

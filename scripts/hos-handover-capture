@@ -18,7 +18,8 @@ PLAN = runpy.run_path(str(HERE / "hos-plan-attribution"))
 STORE = runpy.run_path(str(HERE / "hos-supervisor"))
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 READ = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-NATIVE_LOG_LIMIT = 2 * 1024 * 1024
+NATIVE_LOG_LIMIT = STORE["NATIVE_TRANSCRIPT_CAPTURE_BYTES"]
+captured_prefix = STORE["captured_prefix"]
 NATIVE_UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 
 
@@ -269,22 +270,6 @@ def project_metadata(source, session, binding, header, marker, count, source_sha
                      "path": f"{source}-{digest}.jsonl", "sha256": digest, "session": session},
         "assistant_events": count,
     }
-
-
-def captured_prefix(raw, expected_digest):
-    """Recover the approved complete JSONL prefix from an already bounded native read."""
-    digest = bytes.fromhex(expected_digest)
-    if raw.endswith(b"\n") and hashlib.sha256(raw).digest() == digest:
-        return raw
-    observed = hashlib.sha256()
-    start = 0
-    while (newline := raw.find(b"\n", start)) != -1:
-        end = newline + 1
-        observed.update(raw[start:end])
-        if observed.digest() == digest:
-            return raw[:end]
-        start = end
-    raise ValueError("native transcript no longer contains the exact approved capture")
 
 
 def cloud_native(source, session, worktree, revision, root, path, *, identity=None, captured_digest=None,

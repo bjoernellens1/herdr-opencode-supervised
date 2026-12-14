@@ -242,6 +242,19 @@ scratch directory. Use `receipt.json` and `runner.log` for the scoped
 answer and timing evidence. Associate any separate ANE measurements with
 the recorded PID during generation.
 
+Both standalone Core ML benchmarks acquire the same Mac accelerator lease used
+by managed oMLX before reading the model, tokenizer or runner. A held lease
+returns exit 75. The ANE runner holds its lease through child exit and reaping.
+If child exit is unresolved, it keeps the lease for operator inspection.
+
+On the M5 Pro, a disposable lease acquired with the GPU adapter blocked both
+ANE commands before either could resolve deliberately absent artifacts.
+The GPU lease stayed held until its owner exited. One subsequent offline
+Qwen3.5-0.8B run returned the exact marker from a 40-token input in 6.833
+seconds, reaped the child and released the lease. Memory pressure was normal
+at exit. The test established sequential admission. ANE placement was
+unmeasured in this run.
+
 The fixture's provider-free checks run on Linux with standard-library
 test discovery:
 

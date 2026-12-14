@@ -148,7 +148,7 @@ def no_unrelated_hip_holders(hos, gufo):
 
 
 @contextmanager
-def worker_scope(hc, profile, runtime, *, opencode_config=None):
+def worker_scope(hc, profile, runtime, *, opencode_config=None, after_stop=None):
     """Separate home, Herdr core, Git worktree and assignments, with real HOS locks."""
     with tempfile.TemporaryDirectory(prefix="hos-restart-") as directory:
         root = Path(directory).resolve()
@@ -156,7 +156,7 @@ def worker_scope(hc, profile, runtime, *, opencode_config=None):
         home.mkdir()
         repo.mkdir()
         sock = root / "hc.sock"
-        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color",
+        env = {"HOME": str(home), "TMPDIR": str(root), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color",
                "HC_SOCKET": str(sock), "HC_SESSION": root.name, "HOS_HC": str(hc),
                "HOS_HOST_ENV": str(profile), "XDG_RUNTIME_DIR": str(runtime),
                "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime / 'bus'}",
@@ -171,9 +171,12 @@ def worker_scope(hc, profile, runtime, *, opencode_config=None):
             for feature in ("AUTOUPDATE", "MODELS_FETCH", "FREE_MODELS", "PROJECT_CONFIG", "CLAUDE_CODE"):
                 env[f"OPENCODE_DISABLE_{feature}"] = "1"
 
-        def run(*argv, cwd=repo):
-            result = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, text=True,
+        def run(*argv, cwd=repo, extra_env=None, data=None, check=True):
+            input_options = {"input": data} if data is not None else {"stdin": subprocess.DEVNULL}
+            result = subprocess.run(argv, cwd=cwd, env={**env, **(extra_env or {})}, text=True, **input_options,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+            if not check:
+                return result
             require(result.returncode == 0, f"private {Path(argv[0]).name} failed: {result.stderr[:400]}")
             return result.stdout.strip()
 
@@ -195,6 +198,8 @@ def worker_scope(hc, profile, runtime, *, opencode_config=None):
             if sock.is_socket():
                 native("server", "stop")
                 await_evidence(lambda: not sock.exists(), "private Herdr socket survived cleanup", timeout=5)
+            if after_stop is not None:
+                after_stop(checkout)
 
 
 def exercise(*, hos, installed, hc, package, profile, runtime, old_invocation,

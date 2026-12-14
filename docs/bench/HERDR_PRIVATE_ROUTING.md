@@ -509,6 +509,27 @@ Reconciliation used the original SQLite ledger, preserved the prior
 spawn and acknowledged report, and recorded one applied Stop. Repeating
 the operation kept one native delivery and one journaled resolution.
 
+#### Spawn evidence after source-core replacement over Linux SSH
+
+The private authenticated two-host test delivered one approved managed
+spawn and withheld its reply. The worker finished under its original
+destination scope and sent one callback to the original parent. After
+explicitly retiring the source core, the replacement connected to the
+same destination and observed only a bare parent terminal ID. HOS
+retained the uncertain action, refused redelivery and transfer, and
+withheld the durable report and acknowledgment. The fixture preserved
+evidence of the one original completion and then removed both cores
+and the private destination scope. In the isolated control, a full
+original core-qualified parent supported reconciliation.
+
+```bash
+TMPDIR=/dev/shm python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --linux-ssh --dispatch-remote-spawn --drop-spawn-reply --linux-worker-scope-memory \
+  --replace-source-before-spawn-reconcile --hc /absolute/path/to/hc --ssh-host approved-linux-alias
+```
+
+The private physical test receipt SHA-256 is `8523926b657d236d3058b389720388f708df442653f032dc7c2323d560883bf8`.
+
 #### Stop evidence after source-core replacement over Linux SSH
 
 ```bash

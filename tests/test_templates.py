@@ -33,8 +33,8 @@ class Templates(unittest.TestCase):
             role = re.search(r"--role (\S+)", cmd).group(1)
             backend = re.search(r"--backend (\S+)", cmd).group(1)
             self.assertIn(role, hos.ROLES)
-            self.assertIn(backend, ("gpu", "npu"))
-            if backend == "npu":
+            self.assertIn(backend, ("auto", "gpu", "npu"))
+            if backend in ("auto", "npu"):
                 self.assertIn(role, hos.NPU_ROLES, path.name)
             self.assertNotIn("--name", cmd)  # unique names come from the launcher, not the template
 

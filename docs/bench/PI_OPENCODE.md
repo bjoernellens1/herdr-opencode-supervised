@@ -483,3 +483,28 @@ The attempt preserved the original report and 8,370-byte committed prefix,
 sealed the 9,390-byte abandoned transcript, and rejected a late report
 from the retired action. The newly approved worker resumed the original
 Pi UUID in a new terminal and committed one report from one new request.
+
+### Pi-only worker policy and physical FastFlowLM
+
+`HOS_WORKER_HARNESS_POLICY=pi-only` selects Pi for new `hos worker` and
+`hos assign` calls and refuses explicit OpenCode worker overrides.
+Standalone auto routing records the admitted Gufo or FastFlowLM backend
+before model startup. A resumed assignment retains its recorded harness,
+backend and native session. Named-project MCP spawns require an explicit
+Pi harness in this mode. Read-only ACP sessions can use the Pi assignment
+path. Existing OpenCode sessions keep their own lifecycle.
+
+The private native Pi 1.10.0 run on FastFlowLM Light used
+`qwen3.5:4b`, a 32K context, and two marker turns within one physically
+owned NPU invocation. Both turns used the same Pi UUID and append-only
+transcript. Native request times were 2.51 s and 0.84 s, with 413 and
+221 owned XDNA command completions. Minimum available RAM was 102.75
+GiB. The NPU selector and all private leases released. The private
+receipt SHA-256 is
+`57da490ec30bfdc09e0e7cd2aa01e874f50a19fe16e86db16317eaf402767333`.
+
+This policy does not itself cut over existing installations. Native Pi
+supervisor startup, shared NPU and broad interactive role coverage are
+separate live acceptance gates. Where the requested strict worker route
+cannot start Pi, HOS refuses the request before starting a substitute
+harness.

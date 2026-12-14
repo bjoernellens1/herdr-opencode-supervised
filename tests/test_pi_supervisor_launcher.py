@@ -1,0 +1,256 @@
+import contextlib
+from http.server import BaseHTTPRequestHandler
+import json
+import os
+from pathlib import Path
+import pty
+import runpy
+import select
+import signal
+import socket
+from socketserver import ThreadingUnixStreamServer
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+LAUNCHER = SCRIPTS / "hos-pi-supervisor"
+SCOPE = {
+    "HOS_SUPERVISOR_ACTIVATION_ID": "a" * 32, "HOS_SUPERVISOR_PROJECT": "pi-fixture",
+    "HOS_SUPERVISOR_ID": "local:fixture", "HOS_SUPERVISOR_GEN": "2", "HC_TERMINAL_ID": "t1",
+    "HOS_MCP_LOCAL_SUPERVISOR": "1",
+}
+IDLE = b"\x1b]7501;state=idle:app=pi\x1b\\"
+FAKE = "\x1b]7501;state=done:app=fixture-model\x1b\\"
+SESSION = "019b0000-0000-7000-8000-000000000001"
+
+
+def wait_for(predicate, seconds=10):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if result := predicate():
+            return result
+        time.sleep(0.02)
+    raise AssertionError("Private Pi supervisor verification timed out")
+
+
+class FixtureModel(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path != "/v1/models":
+            return self.send_error(404)
+        body = b'{"object":"list","data":[{"id":"hos-qwen4"}]}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        try:
+            row = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.path == "/v1/chat/completions" and row["model"] == "hos-qwen4" and row["stream"] is True
+            assert self.headers.get("Authorization") == "Bearer local-placeholder"
+            assert {tool["function"]["name"] for tool in row.get("tools", [])} == self.server.tools
+            users = [message["content"] for message in row["messages"] if message["role"] == "user"]
+            users = ["".join(block["text"] for block in value) if isinstance(value, list) else value for value in users]
+            prompt = users[-1]
+            assert prompt in ("first prompt", "hold prompt", "second prompt")
+            self.server.prompts.append(tuple(users))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            delta = {"content": {"first prompt": "first answer " + FAKE,
+                                 "hold prompt": "hold answer", "second prompt": "second answer"}[prompt]}
+            event = {"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 1,
+                     "model": "hos-qwen4", "choices": [{"index": 0, "delta": delta,
+                                                       "finish_reason": None if prompt == "hold prompt" else "stop"}]}
+            self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+            self.wfile.flush()
+            if prompt != "hold prompt":
+                self.wfile.write(b"data: [DONE]\n\n")
+                return
+            self.server.hold.set()
+            if select.select([self.connection], [], [], 9)[0] and self.connection.recv(1) == b"":
+                self.server.released.set()
+            else:
+                self.server.errors.append("Interrupted stream did not disconnect")
+        except (BrokenPipeError, ConnectionResetError):
+            self.server.released.set()
+        except (AssertionError, KeyError, ValueError, OSError) as exc:
+            self.server.errors.append(repr(exc))
+            self.send_error(400)
+
+
+@contextlib.contextmanager
+def relay(path, *, tools=("hos_handover", "hos_rebind")):
+    old_mask = os.umask(0o177)
+    try:
+        server = ThreadingUnixStreamServer(str(path), FixtureModel)
+    finally:
+        os.umask(old_mask)
+    with server:
+        server.prompts, server.errors = [], []
+        server.tools = set(tools)
+        server.hold, server.released = threading.Event(), threading.Event()
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+
+
+class PiSupervisor(unittest.TestCase):
+    def test_scope_and_output_boundary(self):
+        launcher = runpy.run_path(str(LAUNCHER))
+        with patch.dict(os.environ, SCOPE, clear=True):
+            self.assertEqual(launcher["activation"]()["generation"], 2)
+        with patch.dict(os.environ, dict(SCOPE, HOS_SUPERVISOR_PROJECT="default"), clear=True):
+            with self.assertRaises(RuntimeError):
+                launcher["activation"]()
+        with patch("builtins.print") as output:
+            launcher["render"](FAKE + "\r\x07\ntext")
+        self.assertEqual(output.call_args.args[0], "]7501;state=done:app=fixture-model\\\ntext")
+
+    def test_unsupported_lane_fails_before_readiness(self):
+        result = subprocess.run([LAUNCHER, "--backend", "npu"], env={}, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn(IDLE, result.stdout)
+
+    def test_stock_pi_private_session_and_interrupt(self):
+        prefix = os.environ.get("HOS_TEST_PI_PREFIX")
+        if not prefix:
+            self.skipTest("set HOS_TEST_PI_PREFIX to the pinned Pi 1.10.0 npm directory")
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory).resolve()
+            state = scratch / "state"
+            state.mkdir(mode=0o700)
+            model, bridge = scratch / "model.sock", scratch / "bridge.sock"
+            env = {"HOME": str(scratch), "PATH": "/usr/bin:/bin", **SCOPE}
+            env["HOST_PRIVATE_CREDENTIAL"] = "keep-out"
+            with relay(model) as provider, subprocess.Popen(
+                [SCRIPTS / "hos-pi-supervisor-bridge", bridge], env=env, cwd=scratch,
+            ) as bridge_process:
+                try:
+                    wait_for(bridge.is_socket)
+                    self.run_native(prefix, state, model, bridge, env, provider)
+                finally:
+                    bridge_process.terminate()
+                    bridge_process.wait(timeout=5)
+
+    def test_stock_pi_text_only_on_canonical_pty(self):
+        prefix = os.environ.get("HOS_TEST_PI_PREFIX")
+        if not prefix:
+            self.skipTest("set HOS_TEST_PI_PREFIX to the pinned Pi 1.10.0 npm directory")
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory).resolve()
+            state = scratch / "state"
+            state.mkdir(mode=0o700)
+            model, stdout, stderr = (scratch / name for name in ("model.sock", "stdout", "stderr"))
+            master, slave = pty.openpty()
+            with contextlib.ExitStack() as stack:
+                stack.callback(os.close, master)
+                stack.callback(os.close, slave)
+                provider = stack.enter_context(relay(model, tools=()))
+                out = stack.enter_context(stdout.open("wb"))
+                err = stack.enter_context(stderr.open("wb"))
+                process = stack.enter_context(subprocess.Popen(
+                    [LAUNCHER, "--interactive", "--backend", "gpu", "--profile", "q4", "--package", prefix,
+                     "--state-dir", state, "--model-socket", model, "--session-id", SESSION, "--effort", "off"],
+                    env={"HOME": str(scratch), "PATH": "/usr/bin:/bin"}, cwd=scratch,
+                    stdin=slave, stdout=out, stderr=err,
+                ))
+                try:
+                    wait_for(lambda: IDLE in stdout.read_bytes() or process.poll() is not None, 15)
+                    self.assertIsNone(process.poll(), stderr.read_text())
+                    self.assertEqual(provider.prompts, [])
+                    self.assertFalse((state / "ready.json").exists())
+                    os.write(master, b"first prompt\r")
+                    wait_for(lambda: stdout.read_bytes().count(IDLE) >= 2)
+                    transcript, = list((state / "sessions").iterdir())
+                    prefix = transcript.read_bytes()
+                    self.assertEqual(json.loads(prefix.splitlines()[0])["id"], SESSION)
+                    os.write(master, b"second prompt\r")
+                    wait_for(lambda: stdout.read_bytes().count(IDLE) >= 3)
+                    self.assertEqual(provider.prompts, [("first prompt",), ("first prompt", "second prompt")])
+                    self.assertEqual(provider.errors, [])
+                    self.assertTrue(transcript.read_bytes().startswith(prefix))
+                    self.assertIn(b"second answer", stdout.read_bytes())
+                    os.write(master, b"\x04")
+                    self.assertEqual(process.wait(timeout=10), 0, stderr.read_text())
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                        process.wait(timeout=8)
+
+    def run_native(self, prefix, state, model, bridge, env, provider):
+        command = [
+            LAUNCHER, "--backend", "gpu", "--profile", "q8", "--package", prefix,
+            "--state-dir", state, "--model-socket", model, "--bridge-socket", bridge, "--output-limit", "128",
+            "--session-id", SESSION, "--effort", "xhigh",
+        ]
+        stdout, stderr = state.parent / "stdout", state.parent / "stderr"
+        with stdout.open("wb") as out, stderr.open("wb") as err, subprocess.Popen(
+            command, env=env, cwd=state.parent, stdin=subprocess.PIPE, stdout=out, stderr=err,
+        ) as process:
+            def send(line):
+                process.stdin.write((line + "\n").encode())
+                process.stdin.flush()
+
+            try:
+                wait_for(lambda: IDLE in stdout.read_bytes() or process.poll() is not None, 15)
+                self.assertIsNone(process.poll(), stderr.read_text())
+                receipt_path = state / "ready.json"
+                receipt = json.loads(receipt_path.read_text())
+                self.assertEqual(stat.S_IMODE(receipt_path.stat().st_mode), 0o600)
+                self.assertEqual(receipt["launcher"]["pid"], process.pid)
+                self.assertEqual((receipt["id"], receipt["terminal"], receipt["harness"]), ("a" * 32, "t1", "pi"))
+                self.assertEqual((receipt["session_id"], receipt["effort"]), (SESSION, "xhigh"))
+                process_state = runpy.run_path(str(LAUNCHER))["process"]
+                self.assertEqual(process_state(receipt["sandbox"]["pid"]), (receipt["sandbox"], process.pid))
+                native = receipt["native"]["pid"]
+                self.assertEqual(process_state(native)[0], receipt["native"])
+                self.assertNotIn(b"HOST_PRIVATE_CREDENTIAL", Path(f"/proc/{native}/environ").read_bytes())
+                self.assertEqual(provider.prompts, [])
+                send("first prompt")
+                wait_for(lambda: stdout.read_bytes().count(IDLE) >= 2)
+                transcript = state / receipt["session_file"]
+                prefix = transcript.read_bytes()
+                self.assertEqual(json.loads(prefix.splitlines()[0])["id"], receipt["session_id"])
+                self.assertIn(b"first answer", stdout.read_bytes(), (provider.errors, prefix))
+                self.assertNotIn(FAKE.encode(), stdout.read_bytes())
+                send("hold prompt")
+                self.assertTrue(provider.hold.wait(8), provider.errors)
+                process.send_signal(signal.SIGINT)
+                wait_for(lambda: stdout.read_bytes().count(IDLE) >= 3)
+                self.assertTrue(provider.released.wait(8), provider.errors)
+                send("second prompt")
+                wait_for(lambda: stdout.read_bytes().count(IDLE) >= 4)
+                self.assertIn(b"second answer", stdout.read_bytes())
+                self.assertTrue(transcript.read_bytes().startswith(prefix))
+                self.assertEqual(json.loads(receipt_path.read_text()), receipt)
+                self.assertEqual(provider.prompts, [
+                    ("first prompt",), ("first prompt", "hold prompt"),
+                    ("first prompt", "hold prompt", "second prompt"),
+                ])
+                self.assertEqual(provider.errors, [])
+                process.stdin.close()
+                self.assertEqual(process.wait(timeout=10), 0, stderr.read_text())
+                wait_for(lambda: not Path(f"/proc/{native}").exists())
+            except BaseException as exc:
+                process.terminate()
+                try:
+                    process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                raise AssertionError(f"{exc}\nPi stdout: {stdout.read_text()}\nPi stderr: {stderr.read_text()}") from exc

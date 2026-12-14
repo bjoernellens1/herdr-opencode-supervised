@@ -133,13 +133,13 @@ class PiWorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity does not match"):
             pi.read_session_id(self.spec)
 
-    def locks(self):
+    def locks(self, backend="gpu"):
         directory = self.root / "run/hos"
-        directory.mkdir(parents=True)
+        directory.mkdir(parents=True, exist_ok=True)
         self.stack.enter_context(patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(directory.parent)}))
         worktree_id = hashlib.sha1(str(self.worktree).encode()).hexdigest()[:16]
         return tuple(self.stack.enter_context((directory / (name + ".lock")).open("wb")).fileno()
-                     for name in ("gpu", "agent-gpu", "wt-" + worktree_id))
+                     for name in (backend, "agent-" + backend, "wt-" + worktree_id))
 
     def test_all_exact_owned_leases_are_required(self):
         gpu, agent, worktree = self.locks()
@@ -150,13 +150,30 @@ class PiWorkerTests(unittest.TestCase):
         fcntl.flock(agent, fcntl.LOCK_EX)
         pi.check_leases(self.worktree, (gpu, agent, worktree))
 
+    def test_npu_requires_the_exact_lane_and_pinned_model_policy(self):
+        gpu, gpu_agent, worktree = self.locks()
+        npu, npu_agent, _ = self.locks("npu")
+        for descriptor in (gpu, gpu_agent, worktree, npu):
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        with self.assertRaisesRegex(ValueError, "agent-npu"):
+            pi.check_leases(self.worktree, (gpu, gpu_agent, worktree), backend=pi.PiBackend.NPU)
+        fcntl.flock(npu_agent, fcntl.LOCK_EX)
+        pi.check_leases(self.worktree, (npu, npu_agent, worktree), backend=pi.PiBackend.NPU)
+        spec = replace(self.spec, backend=pi.PiBackend.NPU, npu_profile="light", npu_model="qwen3.5:4b",
+                       context=32768, effort="off", output_limit=2048)
+        self.assertEqual(pi.validate(spec)["npu_model"], "qwen3.5:4b")
+        for changed in (replace(spec, npu_model=pi.MODEL), replace(spec, output_limit=4096),
+                        replace(spec, shared=True), replace(spec, image_files=(Path("image.png"),))):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                pi.validate(changed)
+
     def test_shared_route_requires_the_exact_parent_registration_and_worktree_lease(self):
         gpu, _, worktree = self.locks()
         fcntl.flock(worktree, fcntl.LOCK_EX)
         pi.check_leases(self.worktree, (worktree,), shared=True)
         with self.assertRaisesRegex(ValueError, "only its exact"):
             pi.check_leases(self.worktree, (gpu, worktree), shared=True)
-        spec = replace(self.spec, shared=True)
+        spec = replace(self.spec, shared=True, context=131072)
         registration = ("test", "a" * 32)
         owner = {"lease": "b" * 32}
         verify = Mock(return_value={"owner": owner})
@@ -166,6 +183,12 @@ class PiWorkerTests(unittest.TestCase):
             self.assertEqual(pi.shared_route(spec, registration), (18090, hos["PI_SHARED_CHAT"],
                                                                    {"worker": "test", "token": "a" * 32}))
             verify.assert_called_once_with(*registration, parent=os.getppid(), worktree=self.worktree)
+            q8 = replace(spec, context=262144)
+            with self.assertRaisesRegex(ValueError, "registered Pi context changed"):
+                pi.shared_route(q8, registration)
+            verify.return_value["context"] = 262144
+            self.assertEqual(pi.shared_route(q8, registration)[0], 18090)
+            verify.return_value.pop("context")
             hos["pi_shared_owner"] = lambda: {"lease": "c" * 32}
             with self.assertRaisesRegex(ValueError, "owner changed"):
                 pi.shared_route(spec, registration)
@@ -257,6 +280,60 @@ class PiWorkerTests(unittest.TestCase):
         for args in (["init", "-q"], ["add", "."],
                      ["-c", "user.name=Pi fixture", "-c", "user.email=pi@example.invalid", "commit", "-qm", "seed"]):
             sp.run(["git", *args], cwd=self.worktree, check=True, timeout=10)
+
+    @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
+    def test_native_npu_uses_fastflowlm_wire_and_continues_exact_session(self):
+        spec = replace(self.spec, package_prefix=Path(PI_TEST_PACKAGE), backend=pi.PiBackend.NPU,
+                       npu_profile="light", npu_model="qwen3.5:4b", context=32768, effort="off", output_limit=2048)
+        self.initialize_repo()
+        leases = self.locks("npu")
+        for descriptor in leases:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        requests = []
+
+        class FakeFastFlowLM(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, self.headers["X-Session-Id"], body))
+                packet = {"id": "native-pi-npu", "object": "chat.completion.chunk", "created": 1,
+                          "model": spec.npu_model, "choices": [{"index": 0, "finish_reason": "stop",
+                                                               "delta": {"content": "verified private NPU turn"}}]}
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(f"data: {json.dumps(packet)}\n\ndata: [DONE]\n\n".encode())
+
+        upstream = self.stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), FakeFastFlowLM))
+        thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": .02})
+        thread.start()
+        self.stack.callback(thread.join, 2)
+        self.stack.callback(upstream.shutdown)
+        connect = http.client.HTTPConnection
+
+        def private_connection(host, port, **kwargs):
+            self.assertEqual((host, port), ("127.0.0.1", 18081))
+            return connect(host, upstream.server_port, **kwargs)
+
+        with patch.object(http.client, "HTTPConnection", side_effect=private_connection), tempfile.TemporaryFile() as logs:
+            first = pi.run(spec, "Remember the private NPU seed", io.StringIO(), logs, timeout=16, lease_fds=leases)
+            self.assertEqual(first.status, 0)
+            self.assertTrue(pi.native_uuid(first.session_id))
+            transcript = pi.native_session(spec.state_dir / "sessions", first.session_id)
+            prefix = transcript.read_bytes()
+            second = pi.run(spec, "Recall the first turn", io.StringIO(), logs, timeout=16,
+                            lease_fds=leases, session_id=first.session_id)
+        self.assertEqual(second, first)
+        self.assertTrue(transcript.read_bytes().startswith(prefix))
+        self.assertEqual(len(requests), 2)
+        for route, session, body in requests:
+            self.assertEqual((route, session), ("/v1/chat/completions", first.session_id))
+            self.assertEqual((body["model"], body["max_tokens"], body["chat_template_kwargs"]),
+                             ("qwen3.5:4b", 2048, {"enable_thinking": False}))
+            self.assertNotIn("reasoning_effort", body)
+        self.assertIn("Remember the private NPU seed", json.dumps(requests[1][2]["messages"]))
 
     @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
     def test_native_standalone_pi_refuses_truncated_terminal_and_resumes(self):

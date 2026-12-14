@@ -473,8 +473,11 @@ class PiHeadless(Base):
         metadata.write_text('{"name":"@earendil-works/pi-coding-agent","version":"1.10.0"}')
         (self.worktree / "editable.txt").write_text("old\n")
         (self.worktree / "linked.txt").symlink_to(self.worktree / "editable.txt")
+        real_driver = hos.pi_driver()
         self.driver = self.enterContext(patch.object(hos, "pi_driver")).return_value
         self.driver.PiWorkerSpec.side_effect = argparse.Namespace
+        self.driver.PiBackend.side_effect = real_driver.PiBackend
+        self.driver.npu_policy.side_effect = real_driver.npu_policy
         self.driver.read_session_id.return_value = self.native_session
         self.terminals = {}
         self.next_terminal = 1
@@ -549,6 +552,70 @@ class PiHeadless(Base):
                     connect.return_value.request.assert_called_once_with("GET", hos.PI_SHARED_OWNER)
                 else:
                     connect.assert_not_called()
+
+    def test_pi_only_uses_pi_without_changing_backend_or_eagerly_probing_shared_owner(self):
+        settings = self.q4 | {"HOS_WORKER_HARNESS_POLICY": "pi-only", "HOS_GPU_WORKER_HARNESS": "opencode"}
+        for command in ("worker", "assign"):
+            role = ["light-editor"] if command == "assign" else ["--role", "light-editor"]
+            for backend, flags in (("gpu", []), ("gpu", ["--share"]), ("npu", ["--harness", "pi"]),
+                                   ("auto", ["--share"])):
+                argv = ["hos", command, *role, "--backend", backend, "--worktree", str(self.worktree),
+                        "--task", str(self.task), "--pi-writable-file", "editable.txt", *flags]
+                with (
+                    self.subTest(command=command, backend=backend, flags=flags),
+                    patch.dict(os.environ, {"HOS_SHARE": "off", "HOS_WORKER_HARNESS_POLICY": "mixed"}),
+                    patch.object(sys, "argv", argv),
+                    patch.object(signal, "signal"),
+                    patch.object(hos, command) as launch,
+                    patch.object(hos, "host_env", return_value=settings),
+                    patch.object(hos, "pi_shared_owner") as owner,
+                ):
+                    hos.main()
+                    args, = launch.call_args.args
+                    self.assertEqual((args.backend, args.harness, args.share), (backend, "pi", "--share" in flags))
+                    self.assertEqual(args.pi_writable_file, ["editable.txt"])
+                    owner.assert_not_called()
+
+    def test_pi_only_refuses_open_code_and_environment_only_sharing_before_launch(self):
+        for command in ("worker", "assign"):
+            role = ["explorer"] if command == "assign" else ["--role", "explorer"]
+            for flags, env_share, policy, message in (
+                    (["--harness", "opencode"], "off", "pi-only", "pi-only forbids OpenCode"),
+                    (["--opencode", "/usr/bin/opencode"], "off", "pi-only", "pi-only forbids OpenCode"),
+                    (["--pi-image", "sample.png"], "off", "pi-only", "requires explicit --harness pi"),
+                    ([], "gpu", "pi-only", "require explicit --share"),
+                    ([], "off", "pionly", "must be mixed or pi-only")):
+                argv = ["hos", command, *role, "--worktree", str(self.worktree), "--task", str(self.task), *flags]
+                output = io.StringIO()
+                with (
+                    self.subTest(command=command, flags=flags, env_share=env_share, policy=policy),
+                    patch.dict(os.environ, {"HOS_SHARE": env_share, "HOS_WORKER_HARNESS_POLICY": policy}),
+                    patch.object(sys, "argv", argv),
+                    patch.object(signal, "signal"),
+                    patch.object(hos, command) as launch,
+                    contextlib.redirect_stderr(output),
+                ):
+                    self.assertEqual(hos.main(), 1)
+                    self.assertIn(message, output.getvalue())
+                    launch.assert_not_called()
+
+    def test_pi_only_reports_backend_refusal_without_retrying_as_open_code(self):
+        settings = self.q4 | {"HOS_WORKER_HARNESS_POLICY": "pi-only"}
+        argv = ["hos", "worker", "--role", "explorer", "--share", "--worktree", str(self.worktree),
+                "--task", str(self.task)]
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {"HOS_SHARE": "off"}),
+            patch.object(sys, "argv", argv),
+            patch.object(signal, "signal"),
+            patch.object(hos, "worker", side_effect=RuntimeError("no compatible shared owner")) as launch,
+            patch.object(hos, "host_env", return_value=settings),
+            contextlib.redirect_stderr(output),
+        ):
+            self.assertEqual(hos.main(), 1)
+            self.assertIn("no compatible shared owner", output.getvalue())
+            self.assertEqual(launch.call_count, 1)
+            self.assertEqual(launch.call_args.args[0].harness, "pi")
 
     def test_operator_default_leaves_unavailable_shared_owner_to_opencode(self):
         for status, body in ((503, b"{}"), (404, b"{}"), (200, b"{}"), (200, b"not JSON")):
@@ -657,8 +724,9 @@ class PiHeadless(Base):
 
     def test_pi_q8_profile_rejects_other_lanes_and_preserves_resume_binding(self):
         with patch.object(hos, "host_env", return_value=self.q8):
-            with self.assertRaisesRegex(ValueError, "Shared Pi requires"):
-                hos.pi_worker_options(self.args(share=True), self.worktree)
+            shared = hos.pi_worker_options(self.args(share=True), self.worktree)
+            self.assertTrue(shared["shared"])
+            self.assertEqual(shared["context"], 262144)
             pinned = hos.pi_worker_options(self.args(), self.worktree)
         for key, value in (("HOS_GPU_VISION", "1"), ("HOS_GPU_SESSIONS", "2"),
                            ("HOS_GPU_CONTEXT", "524288"), ("GUFO_SPECULATIVE", "dflash2"),
@@ -669,6 +737,8 @@ class PiHeadless(Base):
         with patch.object(hos, "host_env", return_value=self.q4):
             with self.assertRaisesRegex(RuntimeError, "profile changed"):
                 hos.pi_worker_options(self.args(pi_options=pinned), self.worktree)
+            with self.assertRaisesRegex(RuntimeError, "profile changed"):
+                hos.pi_worker_options(self.args(share=True, pi_options=shared), self.worktree)
 
     def test_explicit_pi_image_uses_public_worker_and_assign_only(self):
         for command in ("worker", "assign"):
@@ -860,8 +930,73 @@ class PiHeadless(Base):
         stop.assert_not_called()
         self.assertEqual(hos.load_record("pi1"), previous)
 
+    def test_auto_pi_pins_the_admitted_npu_before_start_and_resumes_it(self):
+        self.out(hos.assign, self.args(backend="auto", npu_profile="light"))
+        pending = hos.load_record("pi1")
+        self.assertEqual((pending["backend"], pending["pi_options"]), ("auto", None))
+        self.assertIsNone(hos.assignment_session(pending))
+        turns = []
+
+        def pi_run(argv, **kwargs):
+            pinned = hos.load_record("pi1")
+            self.assertEqual((pinned["backend"], pinned["npu_profile"]), ("npu", "light"))
+            self.assertEqual((pinned["pi_options"]["npu_model"], pinned["pi_options"]["context"]), ("qwen3.5:4b", 32768))
+            for name in ("npu", "agent-npu"):
+                self.assertEqual(hos.lease_status(name), "held")
+            self.assertEqual(hos.lease_status("gpu"), "free")
+            self.assertEqual(len(kwargs["fds"]), 3)
+            self.assertEqual(argv[argv.index("--backend") + 1], "npu")
+            self.assertEqual(argv[argv.index("--npu-model") + 1], "qwen3.5:4b")
+            turns.append(argv)
+            return 0
+
+        def check_start(*args, **_kwargs):
+            if args[0] == "start":
+                self.assertEqual(hos.load_record("pi1")["backend"], "npu")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        def hold():
+            rec = hos.load_record("pi1")
+            self.assertEqual(hos.lease_hold(argparse.Namespace(name="pi1", pi_turn=rec["pi_turn"])), 0)
+            self.terminals[rec["pi_terminal"]]["state"] = "finished"
+            hos.update_record("pi1", pid=None, start=None)
+
+        with (patch.object(hos, "ready") as ready, patch.object(hos, "ctl", side_effect=check_start),
+              patch.object(hos, "stop") as stop, patch.object(hos, "select_npu_model") as select,
+              patch.object(hos, "attest_pi_gpu_profile") as gufo, patch.object(hos, "require_opencode_v2") as opencode,
+              patch.object(hos, "run_child", side_effect=pi_run)):
+            self.out(hold)
+            self.out(hos.steer, argparse.Namespace(name="pi1", text="Continue on the original NPU model"))
+            self.out(hold)
+        self.assertEqual((hos.load_record("pi1")["session"], hos.load_record("pi1")["state"]), (self.native_session, "done"))
+        self.assertNotIn("--session-id", turns[0])
+        self.assertEqual(turns[1][turns[1].index("--session-id") + 1], self.native_session)
+        self.assertEqual(ready.call_args_list, [call("npu", "qwen3.5:4b")] * 2)
+        self.assertEqual(stop.call_args_list, [call("npu")] * 4)
+        self.assertEqual(select.call_args_list, [call("qwen3.5:4b")] * 2)
+        gufo.assert_not_called()
+        opencode.assert_not_called()
+        for name in ("npu", "agent-npu", "gpu", "agent-gpu"):
+            self.assertEqual(hos.lease_status(name), "free")
+
+    def test_auto_pi_fallback_pins_only_the_gpu_when_the_npu_is_reserved(self):
+        args = self.args(backend="auto", npu_profile="light")
+        seen = []
+        with contextlib.ExitStack() as lease:
+            hos.acquire(lease, ["experiment-npu"])
+            with (patch.object(hos, "require_local_gpu_model"), patch.object(hos, "stop") as stop,
+                  patch.object(hos, "ready"), patch.object(hos, "attest_pi_gpu_profile"),
+                  patch.object(hos, "run_child", return_value=0) as run, patch.object(hos, "require_opencode_v2") as opencode):
+                self.out(hos.worker, args, lambda state, **fields: seen.append((state, fields)))
+            self.assertEqual(stop.call_args_list, [call("gpu")] * 2)
+            self.assertNotIn("--npu-model", run.call_args.args[0])
+            opencode.assert_not_called()
+        starting, fields = seen[0]
+        self.assertEqual((starting, fields["backend"], fields["npu_profile"]), ("starting", "gpu", None))
+        self.assertEqual(fields["pi_options"]["model_relative"], self.q4_model)
+
     def test_rejects_unsupported_options_before_creating_an_assignment(self):
-        incompatible = ({"backend": "auto"}, {"backend": "npu"}, {"opencode": "opencode"},
+        incompatible = ({"backend": "npu", "share": True}, {"backend": "npu", "role": "implementer"}, {"opencode": "opencode"},
                         {"pi_package": "relative"}, {"harness": "opencode"}, {"pi_writable_file": ["linked.txt"]},
                         {"role": "explorer", "pi_writable_file": ["editable.txt"]})
         for changes in incompatible:

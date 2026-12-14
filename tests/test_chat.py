@@ -11,6 +11,9 @@ class Chat(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         for name, value in (("STATE", Path(self.tmp.name)), ("ASSIGNMENTS", Path(self.tmp.name) / "assignments")):
             p = patch.object(hos, name, value); p.start(); self.addCleanup(p.stop)
+        settings = patch.object(hos, "host_env", return_value={})
+        settings.start()
+        self.addCleanup(settings.stop)
 
     def run_chat(self, *, child_rc=0, **kw):
         args = argparse.Namespace(dir=self.tmp.name, backend="gpu", role=None, npu_profile=None, opencode=None)
@@ -91,10 +94,17 @@ class Chat(unittest.TestCase):
         self.assertEqual((reopened["state"], reopened["chat"]), ("done", True))
         self.assertNotEqual(reopened["foreground"], old["foreground"])
 
-    def test_parser_defaults_to_npu(self):
-        with patch("sys.argv", ["hos", "chat"]), patch.object(hos, "chat", return_value=0) as chat:
-            hos.main()
-        self.assertEqual(chat.call_args.args[0].backend, "npu")
+    def test_backend_defaults_to_npu_in_mixed_mode(self):
+        calls, _ = self.run_chat(backend=None)
+        self.assertTrue(calls[0][2]["model"].startswith("hos-npu/"))
+
+    def test_backend_defaults_to_gpu_in_pi_only_mode(self):
+        settings = {"HOS_WORKER_HARNESS_POLICY": "pi-only"}
+        args = argparse.Namespace(dir=self.tmp.name, backend=None, role=None, npu_profile=None, opencode=None)
+        with patch.object(hos, "host_env", return_value=settings), patch.object(hos, "agent", return_value=0) as agent:
+            self.assertEqual(hos.chat(args), 0)
+        launched = agent.call_args.args[0]
+        self.assertEqual((launched.backend, launched.role, launched.harness), ("gpu", "light-editor", "pi"))
 
 if __name__ == "__main__":
     unittest.main()

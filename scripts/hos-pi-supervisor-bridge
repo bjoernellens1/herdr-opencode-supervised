@@ -1,0 +1,183 @@
+#!/usr/bin/python3 -I
+"""Host-side handover and action transport for the isolated Pi supervisor."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+
+REQUEST_LIMIT = 64 * 1024
+REPLY_LIMIT = 512 * 1024
+READ_SECONDS = 3
+REFUSED = "HOS refused this scoped operation or could not verify its outcome."
+LIFECYCLE = ("hos_spawn", "hos_cancel", "hos_send")
+
+
+def object_pairs(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError("Repeated JSON key")
+    return row
+
+
+def tool_schema(properties, required):
+    return {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False}
+
+
+class Scope:
+    def __init__(self, mcp, delegate_pi):
+        project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
+        holder = os.environ.get("HOS_SUPERVISOR_ID", "")
+        generation = os.environ.get("HOS_SUPERVISOR_GEN", "")
+        if (os.environ.get("HOS_MCP_LOCAL_SUPERVISOR") != "1" or mcp["resume_mode"]()
+                or project == "default" or not mcp["IDENTITY"].fullmatch(project)
+                or not mcp["IDENTITY"].fullmatch(holder) or not re.fullmatch(r"[1-9][0-9]{0,18}", generation)
+                or int(generation) > 2**63 - 1
+                or not re.fullmatch(r"[a-f0-9]{32}", os.environ.get("HOS_SUPERVISOR_ACTIVATION_ID", ""))
+                or not mcp["TERMINAL"].fullmatch(os.environ.get("HC_TERMINAL_ID", ""))):
+            raise RuntimeError("Pi supervisor bridge requires an explicit native activation scope")
+        mcp["adopt_generation"]()
+        self.tools = {
+            "hos_handover": ("Read the verified handover of this native supervisor's checkout.",
+                             tool_schema({"verify": {"type": "boolean", "enum": [True]}}, ("verify",)),
+                             mcp["t_local_handover"]),
+            "hos_rebind": self.definition(mcp["LOCAL_REBIND"]),
+        }
+        if delegate_pi:
+            if not (os.environ.get("HOS_MCP_DELEGATION_WORKTREE") and os.environ.get(mcp["SCOPED_PI_PACKAGE"])):
+                raise RuntimeError("Pi lifecycle requires the configured worker checkout and Pi package")
+            for name in LIFECYCLE:
+                self.tools[name] = self.definition(mcp["SCOPED_TOOLS"][name])
+            description, properties, required, handler = mcp["SCOPED_TOOLS"]["hos_spawn"]
+            properties = {**properties, **mcp["SCOPED_PI_FIELDS"], "harness": {"type": "string", "enum": ["pi"]}}
+            self.tools["hos_spawn"] = self.definition((description, properties, [*required, "harness"], handler))
+
+    @staticmethod
+    def definition(raw):
+        description, properties, required, handler = raw
+        return description, tool_schema(properties, required), handler
+
+    def request(self, row):
+        if not isinstance(row, dict):
+            raise ValueError("Invalid request")
+        if row == {"method": "tools/list"}:
+            return {"tools": [{"name": name, "description": description, "parameters": parameters}
+                              for name, (description, parameters, _) in self.tools.items()]}
+        if row.keys() != {"method", "name", "arguments"} or row["method"] != "tools/call":
+            raise ValueError("Invalid method")
+        name, arguments = row["name"], row["arguments"]
+        if not isinstance(name, str) or name not in self.tools or not isinstance(arguments, dict):
+            raise ValueError("Invalid tool or arguments")
+        _, parameters, handler = self.tools[name]
+        if (not set(parameters["required"]) <= arguments.keys() <= parameters["properties"].keys()
+                or (name == "hos_spawn" and arguments["harness"] != "pi")):
+            raise ValueError("Invalid scoped arguments")
+        return {"text": handler(arguments)}
+
+
+def read_request(connection):
+    data = bytearray()
+    deadline = time.monotonic() + READ_SECONDS
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Request timed out")
+        connection.settimeout(remaining)
+        block = connection.recv(min(4096, REQUEST_LIMIT + 1 - len(data)))
+        if not block:
+            break
+        data.extend(block)
+        if len(data) > REQUEST_LIMIT:
+            raise ValueError("Request exceeded its bound")
+    if not data.endswith(b"\n") or data.count(b"\n") != 1:
+        raise ValueError("Expected one JSON record and EOF")
+    return json.loads(data[:-1].decode("utf-8"), object_pairs_hook=object_pairs)
+
+
+def serve_connection(connection, scope):
+    _, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if uid != os.getuid():
+        return
+    try:
+        reply = scope.request(read_request(connection))
+        data = (json.dumps(reply, ensure_ascii=False) + "\n").encode()
+        if len(data) > REPLY_LIMIT:
+            raise ValueError("Reply exceeded its bound")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError, RecursionError):
+        # Host command diagnostics may include protected paths, arguments or exception details.
+        data = (json.dumps({"error": REFUSED}) + "\n").encode()
+    try:
+        connection.settimeout(READ_SECONDS)
+        connection.sendall(data)
+    except OSError:
+        # Disconnection never replays a durable action.
+        pass
+
+
+def serve(path, scope):
+    if not path.is_absolute() or path.parent.resolve(strict=True) != path.parent:
+        raise ValueError("Pi supervisor bridge requires a canonical private socket path")
+    parent = path.parent.stat()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or stat.S_IMODE(parent.st_mode) != 0o700:
+        raise ValueError("Pi supervisor bridge socket requires an owned 0700 directory")
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        previous_mask = os.umask(0o177)
+        try:
+            listener.bind(os.fspath(path))
+        finally:
+            os.umask(previous_mask)
+        identity = path.lstat()
+        try:
+            listener.listen(4)
+            listener.settimeout(0.25)
+            while not stopping:
+                try:
+                    connection, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with connection:
+                    if not stopping:
+                        serve_connection(connection, scope)
+        finally:
+            try:
+                final = path.lstat()
+                if stat.S_ISSOCK(final.st_mode) and os.path.samestat(identity, final):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("socket", type=Path)
+    parser.add_argument("--delegate-pi", action="store_true", help="Expose the configured, approval-gated Pi lifecycle")
+    args = parser.parse_args()
+    try:
+        mcp = runpy.run_path(str(Path(__file__).resolve().with_name("hos-mcp")))
+        serve(args.socket, Scope(mcp, args.delegate_pi))
+    except (OSError, ValueError, RuntimeError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

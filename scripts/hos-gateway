@@ -173,8 +173,9 @@ class Lane:
                 raise Unavailable("shared Pi model does not match the owned lane")
             pin = self.pi_registration(registration)
             owner = self.pi_owner_locked()
-            if pin["owner"] != owner:
-                raise Unavailable("shared Pi GPU owner changed")
+            if (pin["owner"] != owner or
+                    pin.get("context", 131072) != self.hos.gpu_context(self.hos.host_env())):
+                raise Unavailable("shared Pi GPU owner or registered context changed")
             self.require_pi_owner()
             self.active += 1
             return owner
@@ -191,19 +192,24 @@ class Lane:
                 raise Unavailable("shared Pi GPU owner changed before request forwarding")
             self.require_pi_owner()
 
-    def require_pi_chat(self):
+    def require_pi_chat(self, context=None):
         if self.backend != "gpu":
             raise Unavailable("Pi Chat requires the managed GPU lane")
         try:
-            self.hos.pi_gpu_settings()
+            profile = self.hos.pi_chat_gpu_profile(self.hos.host_env())
         except (OSError, RuntimeError, ValueError) as exc:
-            raise Unavailable("Pi Chat requires the pinned Q4/MTP 128K single-slot text profile") from exc
+            raise Unavailable("Pi Chat requires a pinned single-slot Q4/MTP 128K or Q8/MTP 256K text profile") from exc
+        if context is not None and context != str(profile[1]):
+            raise Unavailable("Pi Chat context does not match the managed lane")
+        return profile
 
-    def pi_chat_invocation(self, expected=None):
+    def pi_chat_invocation(self, expected=None, *, profile):
         if self.hos.preempt_requested(self.backend):
             raise Unavailable("accelerator reserved for an experiment")
         try:
-            current = self.hos.pi_shared_gpu_profile() if expected is None else self.hos.pi_shared_gpu_identity()
+            if self.require_pi_chat() != profile:
+                raise Unavailable("Pi Chat profile changed during request admission")
+            current = self.hos.attest_pi_gpu_profile(*profile) if expected is None else self.hos.pi_shared_gpu_identity()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             raise Unavailable("Pi Chat cannot attest the active Gufo invocation") from exc
         if expected is not None and current != expected:
@@ -834,10 +840,10 @@ class Handler(BaseHTTPRequestHandler):
         lane = self.lane
         if self.path == PI_MANAGED_CHAT_STATUS:
             try:
-                lane.require_pi_chat()
+                _, context = lane.require_pi_chat()
             except Unavailable as exc:
                 return self.reply(503, {"error": {"message": str(exc)}})
-            return self.reply(200, {"backend": lane.backend})
+            return self.reply(200, {"backend": lane.backend, "context": context})
         if self.path == PI_SHARED_OWNER:
             try:
                 return self.reply(200, lane.pi_owner())
@@ -947,7 +953,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             owner = None
             if pi_chat:
-                lane.require_pi_chat()
+                contexts = self.headers.get_all("X-HOS-Pi-Context", [])
+                if len(contexts) > 1:
+                    raise Unavailable("Pi Chat submitted more than one context")
+                chat_profile = lane.require_pi_chat(contexts[0] if contexts else "131072")
                 if model_id != lane.hos.MODELS["gpu"]:
                     raise Unavailable("Pi Chat model does not match the managed lane")
             if pi_registration is not None:
@@ -982,7 +991,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if pi_chat:
                 try:
-                    owner = lane.pi_chat_invocation()
+                    owner = lane.pi_chat_invocation(profile=chat_profile)
                 except Unavailable as exc:
                     return self.reply(503, {"error": {"message": str(exc)}}, [("Retry-After", str(exc.retry))])
             started = time.monotonic()
@@ -1008,7 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
                     conn.connect()
                 try:
                     if pi_chat:
-                        lane.pi_chat_invocation(owner)
+                        lane.pi_chat_invocation(owner, profile=chat_profile)
                     else:
                         lane.verify_pi_connection(pi_registration, owner)
                 except Unavailable as exc:

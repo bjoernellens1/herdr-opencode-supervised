@@ -183,6 +183,27 @@ operator setting to `opencode` to switch new jobs back. Assignments retain
 their original harness and package on resume. The installer preserves
 `host.env`, so a runtime rollback and a policy change are separate steps.
 
+### Pi-only HOS routing
+
+Set `HOS_WORKER_HARNESS_POLICY=pi-only` and `HOS_PI_PACKAGE` to the canonical
+absolute path to the pinned Pi 1.10.0 installation. Restart `hos-gateway.service`
+when both accelerator lanes and all local assignments are idle. Set the policy
+back to `mixed` and restart the gateway to restore mixed routing.
+
+- `hos assign` and `hos worker` use Pi for GPU, NPU and automatic routing. For
+  writes, declare each existing path with `--pi-writable-file`. Shared admission
+  requires `--share` and a compatible gateway-owned GPU invocation.
+- `hos chat` and the standard Herdr foreground templates open a tool-free Pi
+  conversation on the active supported GPU profile. Use `hos assign` to give Pi
+  access to files or tests in an approved linked worktree. Managed Agent Chat
+  keeps its separate project-owner approval and exact Send and Stop controls.
+- The local Pi supervisor requires the qualified Q8/MTP 256K one-slot text
+  profile. It reports ready only after the actual Pi session and tool bridge are
+  live. Automatic failover has no eligible local supervisor on a Q4-only host.
+- Existing OpenCode records still support logs, results and cancellation. The
+  strict policy blocks relaunching headless OpenCode sessions. Codex and Claude
+  keep their existing cloud supervisor roles.
+
 In the physical qualification fixture, one privately owned Q4/MTP
 invocation ran the candidate driver under the real HOS experiment,
 agent, and worktree locks. Pi changed the one approved file and recovered

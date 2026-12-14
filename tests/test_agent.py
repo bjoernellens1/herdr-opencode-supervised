@@ -11,6 +11,9 @@ class Agent(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         for name, value in (("STATE", Path(self.tmp.name)), ("ASSIGNMENTS", Path(self.tmp.name) / "assignments")):
             p = patch.object(hos, name, value); p.start(); self.addCleanup(p.stop)
+        settings = patch.object(hos, "host_env", return_value={})
+        settings.start()
+        self.addCleanup(settings.stop)
 
     def run_agent(self, **kw):
         args = argparse.Namespace(dir=self.tmp.name, backend="auto", role="implementer", name="impl-1",
@@ -105,6 +108,20 @@ class Agent(unittest.TestCase):
         self.assertEqual(cfg["model"], "hos-npu/quality")
         self.assertNotIn("agents", cfg)
         self.assertEqual(cfg["providers"]["hos-npu"]["settings"]["baseURL"], "http://127.0.0.1:18091/v1")
+
+    def test_strict_auto_foreground_uses_pi_gateway_on_gpu(self):
+        settings = {"HOS_WORKER_HARNESS_POLICY": "pi-only", "HOS_PI_PACKAGE": "/opt/pi"}
+        args = argparse.Namespace(dir=self.tmp.name, backend="auto", role="explorer", name="pi-chat",
+                                  npu_profile=None, opencode=None, harness=None)
+        with patch.object(hos, "host_env", return_value=settings), \
+             patch.object(hos, "pi_driver") as driver, \
+             patch.object(hos.Path, "resolve", lambda path, **_: path), \
+             patch.object(hos, "require_opencode_v2") as opencode, \
+             patch.object(hos, "run_pi_interactive", return_value=0) as start:
+            self.assertEqual(hos.agent(args), 0)
+        driver.return_value.package_cli.assert_called_once_with(Path("/opt/pi"))
+        self.assertEqual(start.call_args.args[1:4], ("pi-chat", "explorer", Path("/opt/pi")))
+        opencode.assert_not_called()
 
     def test_managed_chat_config_limits_provider_models_and_role(self):
         for backend, model, role, port in (

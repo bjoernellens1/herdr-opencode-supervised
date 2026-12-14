@@ -94,6 +94,8 @@ def terminals(attempt_id=None):
 def qualified_lanes(hos):
     env = hos.host_env()
     lanes = {}
+    if hos.worker_harness_policy(env) == "pi-only":
+        return env, lanes
     if env.get("HOS_FAILOVER_GPU_QUALIFIED") == "1" and hos.gpu_quantization(env) == "q8":
         lanes["gpu"] = "q8"
     npu = env.get("HOS_FAILOVER_NPU_PROFILE", "")

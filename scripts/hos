@@ -1572,6 +1572,8 @@ def chat(args):
     """Interactive OpenCode session for the owner, under a lease: start the right local model,
     run the OpenCode TUI in this terminal, release and unload on exit. The model follows the backend:
     gpu -> the Gufo worker model, npu -> the chosen NPU profile."""
+    if worker_harness_policy() == "pi-only":
+        raise ValueError("Use a Pi worker or managed Agent Chat under HOS_WORKER_HARNESS_POLICY=pi-only")
     root = Path(args.dir or os.getcwd()).resolve(strict=True)
     args.role = args.role or ("implementer" if args.backend == "gpu" else "light-editor")
     with contextlib.ExitStack() as locks:
@@ -2263,11 +2265,19 @@ def agent(args):
     hc terminal (hc run <template>), so humans take over with `hc attach` and supervisors steer with `hc send`."""
     root = Path(args.dir or os.getcwd()).resolve(strict=True)
     role = args.role
-    backend = args.backend
-    if backend == "auto":
-        backend = "npu" if role in NPU_ROLES else "gpu"
-    local_supervisor = role == LOCAL_SUPERVISOR_ROLE
     managed_chat = getattr(args, "managed_chat", False)
+    backend = args.backend
+    settings = host_env()
+    pi_only = worker_harness_policy(settings) == "pi-only"
+    if backend == "auto":
+        backend = "gpu" if pi_only and managed_chat else "npu" if role in NPU_ROLES else "gpu"
+    local_supervisor = role == LOCAL_SUPERVISOR_ROLE
+    if pi_only:
+        if args.opencode or args.harness == "opencode" or not managed_chat:
+            raise ValueError("Pi-only foreground sessions require managed Agent Chat in this release")
+        args.harness = "pi"
+        if not args.pi_package:
+            args.pi_package = settings.get("HOS_PI_PACKAGE")
     harness = worker_harness(args)
     pi_package = getattr(args, "pi_package", None)
     if harness == "pi":
@@ -2282,7 +2292,7 @@ def agent(args):
     if not NAME_RE.fullmatch(name):
         raise ValueError("Agent names use 1-32 of a-z 0-9 - _")
     with assignment_operator(name):
-        require_foreground_name(name)
+        require_foreground_name(name, harness=harness)
     profile = args.npu_profile or DEFAULT_NPU_PROFILE
     model = f"hos-{backend}/" + ("worker" if backend == "gpu" else profile)
     effort_override = getattr(args, "effort", None)
@@ -2369,7 +2379,7 @@ def agent(args):
             elif scoped_package:
                 env["HOS_MCP_PI_PACKAGE"] = scoped_package
         elif managed_chat:
-            settings = host_env()
+            settings = dict(settings)
             settings.pop("HOS_GH_READ_REPOS", None)
             overlay = local_opencode_config(backend, role, model, gateway=True, env=settings,
                                             effort_override=effort_override)
@@ -2394,8 +2404,9 @@ def agent(args):
                 verify_managed_chat_gateway(backend, harness, expected_context=context)
             else:
                 verify_managed_chat_gateway(backend, harness)
+        foreground_options = {"harness": "pi"} if harness == "pi" else {}
         child, registration = start_foreground(name, role, backend, root, command, env,
-                                               supervisor=pin if local_supervisor else None)
+                                               supervisor=pin if local_supervisor else None, **foreground_options)
         print(f"hos agent {name}: {model} as hos-{role} in {root} via gateway (no accelerator held while idle)", flush=True)
         stop_status = threading.Event()
         idle_arg = getattr(args, "exit_after_idle", None)
@@ -3611,26 +3622,28 @@ def assignment_operator(name, *, wait=False):
         acquire(locks, ["assignment-" + name], wait=wait)
         yield
 
-def require_foreground_name(name):
+def require_foreground_name(name, *, harness="opencode"):
     if not record_path(name).exists():
         return
     previous = load_record(name)
-    if assignment_harness(previous) == "pi":
-        raise ValueError(f"Assignment {name!r} belongs to Pi. Choose another OpenCode name.")
+    if assignment_harness(previous) == "pi" and (harness != "pi" or not previous.get("foreground")):
+        raise ValueError(f"Assignment {name!r} belongs to Pi. Choose another name.")
     if effective_state(previous) in LIVE_STATES:
         raise Busy(f"Assignment {name!r} is already running")
 
-def start_foreground(name, role, backend, root, command, env, *, chat_fds=None, supervisor=None):
+def start_foreground(name, role, backend, root, command, env, *, chat_fds=None, supervisor=None, harness="opencode"):
     registration = uuid.uuid4().hex
     chat = chat_fds is not None
     with assignment_operator(name):
-        require_foreground_name(name)
+        require_foreground_name(name, harness=harness)
         native = foreground_terminal_pin() if not chat else None
         child = sp.Popen(command, env=env, **({"pass_fds": tuple(chat_fds)} if chat else {"cwd": root}))
         rec = {"name": name, "role": role, "backend": backend, "worktree": str(root), "state": "running",
                "created": time.time(), "steers": 0, "pid": child.pid, "start": proc_start(child.pid),
                "session": None, "log": str(ASSIGNMENTS / (name + ".log")), "foreground": registration}
         rec["chat" if chat else "interactive"] = True
+        if harness == "pi":
+            rec["harness"] = harness
         if native is not None:
             rec["foreground_terminal"] = native
         if supervisor is not None:
@@ -3654,7 +3667,7 @@ def update_foreground(name, registration, *, from_state="running", result_text=N
             if not record_path(name).exists():
                 return False
             current = load_record(name)
-            if (current.get("foreground") != registration or assignment_harness(current) != "opencode"
+            if (current.get("foreground") != registration or not (current.get("interactive") or current.get("chat"))
                     or current.get("state") != from_state):
                 return False
             if result_text is not None:
@@ -3761,6 +3774,8 @@ def assignment_session(rec, *, strict=True):
     try:
         if assignment_harness(rec) != "pi":
             return session_id(rec["log"])
+        if rec.get("foreground") and rec.get("interactive") is True:
+            return rec.get("session")
         options = rec["pi_options"]
         if options is None and rec["backend"] == "auto" and rec.get("session") is None:
             return None  # The first owner has not bound the backend or started a model.
@@ -6292,7 +6307,7 @@ def main():
     ag.add_argument("--name"); ag.add_argument("--npu-profile", choices=sorted(NPU_PROFILES)); ag.add_argument("--opencode")
     ag.add_argument("--effort", choices=VALID_EFFORTS, help="GPU reasoning effort override (off|low|medium|high|xhigh)")
     ag.add_argument("--managed-chat", action="store_true", help="Run the approval-scoped Agent Chat worker in its Herdr terminal")
-    ag.add_argument("--harness", choices=WORKER_HARNESSES, default="opencode")
+    ag.add_argument("--harness", choices=WORKER_HARNESSES)
     ag.add_argument("--pi-package", help="absolute npm prefix for pinned Pi 1.10.0 managed Chat")
     ag.add_argument("--exit-after-idle", type=int, metavar="SECONDS",
                     help="close the agent and its terminal after this long idle following real work (0 = never; env HOS_AGENT_IDLE_EXIT)")

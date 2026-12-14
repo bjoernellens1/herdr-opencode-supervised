@@ -75,6 +75,7 @@ class NativeActivation(SupBase):
         self.hos = SimpleNamespace(
             Busy=FakeBusy, STATE=self.root, NPU_PROFILES={"quality": "qwen"},
             host_env=lambda: {"HOS_FAILOVER_GPU_QUALIFIED": self.gpu_flag}, gpu_quantization=lambda _env: "q8",
+            worker_harness_policy=lambda _env: "mixed",
             check_worktree=lambda _root: self.root, worktree_lock=lambda _locks, _root: None,
             delegation_worktree=delegation_worktree,
             git=lambda _root, *_args: self.bootstrap_revision,

@@ -724,8 +724,9 @@ class PiHeadless(Base):
 
     def test_pi_q8_profile_rejects_other_lanes_and_preserves_resume_binding(self):
         with patch.object(hos, "host_env", return_value=self.q8):
-            with self.assertRaisesRegex(ValueError, "Shared Pi requires"):
-                hos.pi_worker_options(self.args(share=True), self.worktree)
+            shared = hos.pi_worker_options(self.args(share=True), self.worktree)
+            self.assertTrue(shared["shared"])
+            self.assertEqual(shared["context"], 262144)
             pinned = hos.pi_worker_options(self.args(), self.worktree)
         for key, value in (("HOS_GPU_VISION", "1"), ("HOS_GPU_SESSIONS", "2"),
                            ("HOS_GPU_CONTEXT", "524288"), ("GUFO_SPECULATIVE", "dflash2"),
@@ -736,6 +737,8 @@ class PiHeadless(Base):
         with patch.object(hos, "host_env", return_value=self.q4):
             with self.assertRaisesRegex(RuntimeError, "profile changed"):
                 hos.pi_worker_options(self.args(pi_options=pinned), self.worktree)
+            with self.assertRaisesRegex(RuntimeError, "profile changed"):
+                hos.pi_worker_options(self.args(share=True, pi_options=shared), self.worktree)
 
     def test_explicit_pi_image_uses_public_worker_and_assign_only(self):
         for command in ("worker", "assign"):

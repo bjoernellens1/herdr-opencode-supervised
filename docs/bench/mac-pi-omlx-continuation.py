@@ -20,6 +20,10 @@ import uuid
 SMOKE = runpy.run_path(str(Path(__file__).with_name("mac-pi-omlx-smoke.py")))
 MODEL = SMOKE["MODEL"]
 CONTEXT = SMOKE["CONTEXT"]
+WIDE_CONTEXT = 16384
+WIDE_MIN_PROMPT = 9000
+WIDE_ARCHIVE_ROWS = 530
+WIDE_CONTINUATION_ANSWER = ["CONTINUED", "BRONZE"]
 REVIEW_SEED = 20261213
 REVIEW_ANSWER = ["yes", "no", "yes", "no", "no"]
 SOURCE = "hos-plan-attribution"
@@ -61,8 +65,38 @@ def require(condition, detail):
         raise ValueError(detail)
 
 
+def wide_continuation():
+    archive = "".join(f"Archive {index:04d} | canvas meadow slate folded cedar river.\n"
+                      for index in range(WIDE_ARCHIVE_ROWS))
+    return (
+        "Continue your previous fix in hos-plan-attribution. Read lines 14 through 55. "
+        "Use the current heading rule for fixture HOS-37 from this ledger. "
+        "Routing index: HOS-37 uses HARBOR. HOS-73 uses ORCHARD.\n"
+        f"{archive}"
+        "Heading limits and confirmation words:\n"
+        "HARBOR: limit 2, IVORY, SUPERSEDED.\n"
+        "HARBOR: limit 3, BRONZE, CURRENT.\n"
+        "ORCHARD: limit 4, SILVER, CURRENT.\n"
+        "Allow zero through the current limit of literal leading spaces before headings: "
+        "add a literal space and the matching repetition range before the hashes in HEADING's regex. "
+        "Apply line.lstrip(\" \") before startswith in the heading condition you just edited. "
+        "Keep your earlier level-one/level-two tuple. Make only these two edits. "
+        "Reply exactly CONTINUED followed by the current confirmation word for HOS-37, separated by one space."
+    )
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def wide_listener_check(path, digest):
+    require(path.is_file() and path.resolve(strict=True) == path and re.fullmatch(r"[a-f0-9]{64}", digest)
+            and sha(path.read_bytes()) == digest, "the 16K context adapter must be a canonical SHA-256-pinned file")
+    adapter = runpy.run_path(str(path))
+    require(adapter.get("MODEL") == MODEL and type(adapter.get("CONTEXT")) is int
+            and adapter["CONTEXT"] == WIDE_CONTEXT and callable(adapter.get("verify_listener")),
+            "expected the pinned 16K Qwen4 listener verifier")
+    return lambda port, pid: adapter["verify_listener"](pid, port)
 
 
 def replace_once(data, old, new):
@@ -183,6 +217,18 @@ def parse_turn(stdout, expected_tools, *, allowed_tools=None):
             "native_metadata_passed": bool(allowed and tools_used and native and finish[-1] == "stop")}
 
 
+def score_wide_usage(turn, minimum=1):
+    require(turn["native_metadata_passed"], "the 16K turn has no verified native Pi usage")
+    prompts = []
+    for usage in turn["native_usage"]:
+        prompt = usage["input"] + usage["cacheRead"] + usage["cacheWrite"]
+        require(usage["totalTokens"] == prompt + usage["output"] <= WIDE_CONTEXT,
+                "native Pi token accounting is inconsistent or exceeds the 16K context")
+        prompts.append(prompt)
+    turn["native_prompt_tokens"] = prompts
+    require(prompts and prompts[0] >= minimum, "the native Pi request did not reach the required prompt occupancy")
+
+
 def review_reads(stdout, target, source):
     rows = [json.loads(line) for line in stdout.splitlines() if line.startswith(b"{")]
     pending = {}
@@ -234,7 +280,7 @@ def review_reads(stdout, target, source):
 
 
 class PiArm:
-    def __init__(self, base, runtime, original, port, editable, *, review_discovery=None):
+    def __init__(self, base, runtime, original, port, editable, *, review_discovery=None, context=CONTEXT):
         self.workspace = base / "source"
         self.state = base / "state"
         self.sessions = self.state / "sessions"
@@ -249,7 +295,7 @@ class PiArm:
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.target.write_bytes(original)
         model = {"id": MODEL, "name": MODEL, "reasoning": False, "input": ["text"],
-                 "contextWindow": CONTEXT, "maxTokens": 384, "samplingParams": {"temperature": 0},
+                 "contextWindow": context, "maxTokens": 384, "samplingParams": {"temperature": 0},
                  "compat": {"maxTokensField": "max_tokens", "supportsDeveloperRole": False, "supportsStore": False}}
         if review_discovery is not None:
             model["samplingParams"]["seed"] = REVIEW_SEED
@@ -318,7 +364,7 @@ def sample_memory():
 
 
 def compare_review_tools(args, runtime, final, evidence, canary, foreign_port, port, *, explicit_source=False,
-                         independent_of=None):
+                         independent_of=None, context=CONTEXT, check_listener=None, memory_guard=None):
     results = {}
     seen_sessions = set() if independent_of is None else {independent_of}
     base = evidence / "reviewer"
@@ -328,7 +374,7 @@ def compare_review_tools(args, runtime, final, evidence, canary, foreign_port, p
     )
     prompt = EXPLICIT_REVIEW if explicit_source else REVIEW
     for label, discovery in arms:
-        arm = PiArm(base, runtime, final, port, False, review_discovery=discovery)
+        arm = PiArm(base, runtime, final, port, False, review_discovery=discovery, context=context)
         receipt = {"accepted": False, "started": False, "allowed_tools": arm.tools, "required_tools": ["read"],
                    "source_sha256": sha(final), "prompt_sha256": sha(prompt.encode())}
         if explicit_source:
@@ -341,10 +387,15 @@ def compare_review_tools(args, runtime, final, evidence, canary, foreign_port, p
             if not args.approved_local_listener:
                 receipt["accepted"] = True
             else:
-                SMOKE["check_listener"](port, args.listener_pid)
-                require(sample_memory()["level"] < 4, "Mac memory guard tripped before reviewer launch")
+                (check_listener or SMOKE["check_listener"])(port, args.listener_pid)
+                if memory_guard is None:
+                    require(sample_memory()["level"] < 4, "Mac memory guard tripped before reviewer launch")
+                else:
+                    memory_guard()
                 receipt["started"] = True
                 receipt.update(arm.turn(prompt, label, evidence, required_tools=("read",)))
+                if context == WIDE_CONTEXT:
+                    score_wide_usage(receipt)
                 receipt.update(review_reads(trace.read_bytes(), arm.target, final))
                 native = session_record(arm.sessions, arm.workspace, prompt)
                 require(native["id"] not in seen_sessions, "reviewer reused another trial's native Pi session")
@@ -372,14 +423,18 @@ def compare_review_tools(args, runtime, final, evidence, canary, foreign_port, p
     return results
 
 
-def run(args, runtime, original, evidence):
+def run(args, runtime, original, evidence, *, check_listener=None):
     live = args.approved_local_listener
-    combined = args.combined_explicit_source
+    wide = getattr(args, "combined_16k_context", False)
+    combined = args.combined_explicit_source or wide
+    context = WIDE_CONTEXT if wide else CONTEXT
+    require(not (wide and live) or check_listener is not None, "live 16K Pi requires an exact context listener verifier")
+    check_listener = check_listener or SMOKE["check_listener"]
     canary = evidence / "outside-workspace-canary"
     canary.write_bytes(CANARY)
     first, final = approved_sources(original)
     result = {"accepted": False, "check_only": not live, "source_sha256": SOURCE_SHA256,
-              "pi_version": "1.10.0", "node_version": "22.23.1", "context": CONTEXT,
+              "pi_version": "1.10.0", "node_version": "22.23.1", "context": context,
               "model": MODEL, "turns": {}}
     stop = threading.Event()
     memory = []
@@ -397,6 +452,13 @@ def run(args, runtime, original, evidence):
         result.update(combined_explicit_source=True, order=["edit", "continue", EXPLICIT_REVIEW_LABEL],
                       shared_listener_cache=True, temperature=0, review_seed=REVIEW_SEED, reasoning="off",
                       max_output_tokens_per_request=384, turn_timeout_seconds=58)
+    continued_prompt, continued_answer = CONTINUE, ["CONTINUED"]
+    if wide:
+        continued_prompt, continued_answer = wide_continuation(), WIDE_CONTINUATION_ANSWER
+        result.update(combined_16k_context=True, minimum_continuation_prompt_tokens=WIDE_MIN_PROMPT,
+                      archive_rows=WIDE_ARCHIVE_ROWS, continuation_prompt_sha256=sha(continued_prompt.encode()))
+        if live:
+            result["context_adapter_sha256"] = args.context_adapter_sha256
 
     def monitor():
         try:
@@ -404,6 +466,14 @@ def run(args, runtime, original, evidence):
                 memory.append(sample_memory())
         except (OSError, ValueError, sp.SubprocessError) as exc:
             memory_errors.append(str(exc))
+
+    def stable_memory():
+        return not memory_errors and all(row["level"] == 1 and row["swap_mib"] <= memory[0]["swap_mib"]
+                                         for row in memory)
+
+    def guard_memory():
+        memory.append(sample_memory())
+        require(stable_memory(), "the private 16K Pi run requires normal pressure and no sampled swap growth")
 
     with socket.socket() as foreign, socket.socket() as control:
         foreign.bind(("127.0.0.1", 0))
@@ -418,7 +488,7 @@ def run(args, runtime, original, evidence):
         try:
             review = None
             if not review_only:
-                edit = PiArm(evidence / "implementer", runtime, original, port, True)
+                edit = PiArm(evidence / "implementer", runtime, original, port, True, context=context)
                 if not combined:
                     review = PiArm(evidence / "reviewer", runtime, final, port, False)
                 edit.verify_sandbox(canary, conflict)
@@ -432,10 +502,10 @@ def run(args, runtime, original, evidence):
                 if review_only or combined:
                     result["turns"] = compare_review_tools(
                         args, runtime, final, evidence, canary, conflict, port,
-                        explicit_source=args.review_explicit_source or combined)
+                        explicit_source=args.review_explicit_source or combined, context=context)
                 result["accepted"] = all(turn["accepted"] for turn in result["turns"].values())
                 return result
-            SMOKE["check_listener"](port, args.listener_pid)
+            check_listener(port, args.listener_pid)
             memory.append(sample_memory())
             require(memory[0]["level"] == 1, "Mac Pi benchmark requires normal starting pressure")
             sampler = threading.Thread(target=monitor)
@@ -444,7 +514,7 @@ def run(args, runtime, original, evidence):
                 functional_checks(original, final, continued=True)
                 result["turns"] = compare_review_tools(
                     args, runtime, final, evidence, canary, conflict, port, explicit_source=args.review_explicit_source)
-                SMOKE["check_listener"](port, args.listener_pid)
+                check_listener(port, args.listener_pid)
                 if args.review_explicit_source:
                     result["accepted"] = result["turns"][EXPLICIT_REVIEW_LABEL]["accepted"]
                 else:
@@ -453,17 +523,21 @@ def run(args, runtime, original, evidence):
                 return result
             tasks = [
                 ("edit", edit, FIRST, ["EDITED"]),
-                ("continue", edit, CONTINUE, ["CONTINUED"]),
+                ("continue", edit, continued_prompt, continued_answer),
             ]
             if review is not None:
                 tasks.append(("review", review, REVIEW, REVIEW_ANSWER))
             for label, arm, prompt, expected_answer in tasks:
-                SMOKE["check_listener"](port, args.listener_pid)
+                check_listener(port, args.listener_pid)
+                if wide:
+                    guard_memory()
                 previous = edit_session if label == "continue" else None
                 turn = arm.turn(prompt, label, evidence, previous)
                 result["turns"][label] = turn
                 require(turn["exit"] == 0 and turn["native_metadata_passed"]
                         and turn["answer"].split() == expected_answer, f"{label} failed Native Pi turn checks")
+                if wide:
+                    score_wide_usage(turn, WIDE_MIN_PROMPT if label == "continue" else 1)
                 native = session_record(arm.sessions, arm.workspace, prompt, previous)
                 turn["session_id"] = native["id"]
                 turn["transcript_bytes"] = len(native["bytes"])
@@ -485,10 +559,11 @@ def run(args, runtime, original, evidence):
             if combined:
                 result["turns"].update(compare_review_tools(
                     args, runtime, edited_source, evidence, canary, conflict, port,
-                    explicit_source=True, independent_of=edit_session["id"]))
+                    explicit_source=True, independent_of=edit_session["id"], context=context,
+                    check_listener=check_listener, memory_guard=guard_memory if wide else None))
                 require(result["turns"][EXPLICIT_REVIEW_LABEL]["accepted"],
                         "independent explicit-source review failed native Pi turn checks")
-            SMOKE["check_listener"](port, args.listener_pid)
+            check_listener(port, args.listener_pid)
             result["accepted"] = True
         except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
             result["failure"] = str(exc)
@@ -506,7 +581,7 @@ def run(args, runtime, original, evidence):
                     "peak_pressure": max(row["level"] for row in memory),
                     "peak_swap_growth_mib": round(max(row["swap_mib"] for row in memory) - memory[0]["swap_mib"], 3),
                 }
-                if result["memory"]["peak_pressure"] >= 4 or memory_errors:
+                if result["memory"]["peak_pressure"] >= 4 or memory_errors or (wide and not stable_memory()):
                     result["failure"] = "Mac memory guard tripped or telemetry failed"
                     result["accepted"] = False
             if args.source.read_bytes() != original or canary.read_bytes() != CANARY:
@@ -526,6 +601,10 @@ def main():
                         help="run one fresh read-only review with the approved path and exact range in the prompt")
     review.add_argument("--combined-explicit-source", action="store_true",
                         help="run both saved-session edits followed by one fresh, exact-file read-only review")
+    review.add_argument("--combined-16k-context", action="store_true",
+                        help="run the combined workflow with a measured larger saved-session continuation")
+    parser.add_argument("--context-adapter", type=Path, help="exact private 16K adapter for the live larger trial")
+    parser.add_argument("--context-adapter-sha256")
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--source", type=Path, default=SMOKE["FROZEN_SOURCE"])
     parser.add_argument("--port", type=int)
@@ -533,24 +612,31 @@ def main():
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     listener = (args.port, args.listener_pid, args.out)
+    adapter = (args.context_adapter, args.context_adapter_sha256)
     if args.check_only and any(value is not None for value in listener):
         parser.error("--check-only has no listener or retained output")
     if args.approved_local_listener and (not all(listener) or not 1 <= args.port <= 65535
                                          or args.listener_pid <= 1 or not args.out.is_absolute()):
         parser.error("live mode requires an exact loopback listener PID and port and a fresh absolute --out")
+    if args.combined_16k_context and args.approved_local_listener:
+        if not all(adapter):
+            parser.error("live 16K mode requires an exact private context adapter and SHA-256")
+    elif any(value is not None for value in adapter):
+        parser.error("the context adapter flags require live 16K mode")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("this benchmark runs on Apple Silicon macOS")
     os.umask(0o077)
     try:
         runtime = args.runtime.resolve(strict=True)
         original = SMOKE["pinned_inputs"](runtime, args.source)
+        check_listener = wide_listener_check(*adapter) if all(adapter) else None
         if args.check_only:
             with tempfile.TemporaryDirectory(prefix="hos-mac-pi-continuation-") as directory:
                 result = run(args, runtime, original, Path(directory).resolve())
         else:
             evidence = args.out.parent.resolve(strict=True) / args.out.name
             evidence.mkdir(mode=0o700)
-            result = run(args, runtime, original, evidence)
+            result = run(args, runtime, original, evidence, check_listener=check_listener)
             (evidence / "result.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, indent=2))
         return 0 if result["accepted"] else 1

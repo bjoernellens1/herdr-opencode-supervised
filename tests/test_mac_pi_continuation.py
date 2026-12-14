@@ -136,9 +136,10 @@ class MacPiContinuationTest(unittest.TestCase):
         evidence.mkdir()
         created = []
 
-        def fake_arm(base, runtime, original, port, editable, *, review_discovery):
+        def fake_arm(base, runtime, original, port, editable, *, review_discovery, context):
             self.assertFalse(editable)
             self.assertEqual(original, b"immutable")
+            self.assertEqual(context, 8192)
             base.mkdir()
             workspace = base / "source"
             target = workspace / "hos-plan-attribution"
@@ -258,19 +259,27 @@ class MacPiContinuationTest(unittest.TestCase):
         explicit = FIXTURE["EXPLICIT_REVIEW"]
         review_label = FIXTURE["EXPLICIT_REVIEW_LABEL"]
         native_usage = {"input": 312, "output": 4, "cacheRead": 101, "cacheWrite": 0, "totalTokens": 417}
+        wide_usage = {"input": 8629, "output": 4, "cacheRead": 573, "cacheWrite": 0, "totalTokens": 9206}
         source_lines = final.decode().split("\n")
         selected = "\n".join(source_lines[13:55])
         selected += f"\n\n[{len(source_lines) - 55} more lines in file. Use offset=56 to continue.]"
 
         for case, reviewer, patch_bytes in (("passing", REVIEW_SESSION, final), ("same-session", SESSION, final),
-                                             ("changed-patch", REVIEW_SESSION, final + b"\n")):
+                                             ("changed-patch", REVIEW_SESSION, final + b"\n"),
+                                             ("wide-passing", REVIEW_SESSION, final), ("wide-short", REVIEW_SESSION, final)):
             with self.subTest(case=case):
+                wide = case.startswith("wide-")
+                accepted = case in ("passing", "wide-passing")
+                continued_prompt = FIXTURE["wide_continuation"]() if wide else continued
+                context = 16384 if wide else 8192
                 evidence = self.root / case
                 evidence.mkdir()
                 invocations = []
 
                 def turn(arm, prompt, label, directory, previous=None, *, required_tools=None):
                     self.assertEqual(directory, evidence)
+                    model = json.loads((arm.state / "pi/models.json").read_bytes())["providers"]["hos"]["models"][0]
+                    self.assertEqual((model["contextWindow"], model["maxTokens"]), (context, 384))
                     invocations.append((label, prompt, arm.workspace))
                     session = reviewer if label == review_label else SESSION
                     transcript = arm.sessions / f"native_{session}.jsonl"
@@ -298,7 +307,7 @@ class MacPiContinuationTest(unittest.TestCase):
                                              (first, transcript, SESSION))
                             self.assertEqual(transcript.read_bytes(), previous["bytes"])
                             arm.target.write_bytes(patch_bytes)
-                            answer = "CONTINUED"
+                            answer = "CONTINUED BRONZE" if wide else "CONTINUED"
                         events = [{"type": "tool_execution_end", "toolName": name, "isError": False}
                                   for name in arm.tools]
                     arm.target.chmod(0o600)
@@ -310,32 +319,40 @@ class MacPiContinuationTest(unittest.TestCase):
                     with transcript.open("ab") as stream:
                         stream.write(lines(user(prompt), assistant(answer)))
                     message = dict(assistant(answer)["message"], provider="hos", model=FIXTURE["MODEL"],
-                                   api="openai-completions", stopReason="stop", usage=native_usage)
+                                   api="openai-completions", stopReason="stop",
+                                   usage=wide_usage if case == "wide-passing" and label == "continue" else native_usage)
                     stdout = lines(*events, {"type": "message_end", "message": message})
                     (directory / f"{label}.native.jsonl").write_bytes(stdout)
                     return {"exit": 0, "wall_seconds": 1.0,
                             **FIXTURE["parse_turn"](stdout, required_tools or arm.tools, allowed_tools=arm.tools)}
 
                 args = SimpleNamespace(approved_local_listener=True, listener_pid=123, port=18990, source=SOURCE,
-                                       review_discovery=False, review_explicit_source=False, combined_explicit_source=True)
+                                       review_discovery=False, review_explicit_source=False,
+                                       combined_explicit_source=not wide, combined_16k_context=wide,
+                                       context_adapter_sha256="a" * 64)
                 arm_class = FIXTURE["PiArm"]
                 namespace = FIXTURE["run"].__globals__
+                attestation = Mock()
                 with patch.object(arm_class, "turn", autospec=True, side_effect=turn), \
                         patch.object(arm_class, "versions"), patch.object(arm_class, "verify_sandbox"), \
                         patch.dict(namespace, sample_memory=lambda: {"level": 1, "swap_mib": 0}), \
                         patch.dict(namespace["SMOKE"], check_listener=Mock()):
-                    result = FIXTURE["run"](args, self.root, original, evidence)
+                    result = FIXTURE["run"](args, self.root, original, evidence,
+                                            check_listener=attestation if wide else None)
 
-                self.assertEqual(result["accepted"], case == "passing")
+                self.assertEqual(result["accepted"], accepted)
+                self.assertEqual(result["context"], context)
                 self.assertEqual(result["order"], ["edit", "continue", review_label])
-                self.assertEqual([item[1] for item in invocations[:2]], [edit, continued])
+                self.assertEqual([item[1] for item in invocations[:2]], [edit, continued_prompt])
                 self.assertEqual(invocations[0][2], invocations[1][2])
                 self.assertEqual(result["turns"]["edit"]["session_id"], SESSION)
-                self.assertEqual(result["turns"]["continue"]["session_id"], SESSION)
-                if case == "changed-patch":
+                if case in ("changed-patch", "wide-short"):
                     self.assertEqual(len(invocations), 2)
                     self.assertNotIn(review_label, result["turns"])
+                    if case == "wide-short":
+                        self.assertIn("required prompt occupancy", result["failure"])
                     continue
+                self.assertEqual(result["turns"]["continue"]["session_id"], SESSION)
                 self.assertEqual((len(invocations), invocations[2][1]), (3, explicit))
                 self.assertNotEqual(invocations[2][2], invocations[1][2])
                 self.assertEqual(result["turns"]["continue"]["preserved_native_prefix_sha256"],
@@ -344,11 +361,41 @@ class MacPiContinuationTest(unittest.TestCase):
                 receipt = result["turns"][review_label]
                 self.assertEqual(receipt["native_usage"], [native_usage])
                 self.assertEqual(receipt["source_sha256"], FIXTURE["sha"](final))
-                self.assertEqual(receipt["accepted"], case == "passing")
-                if case == "passing":
+                self.assertEqual(receipt["accepted"], accepted)
+                if accepted:
                     self.assertEqual(receipt["session_id"], REVIEW_SESSION)
                 else:
                     self.assertIn("reused another trial", receipt["failure"])
+                if wide:
+                    self.assertEqual(result["turns"]["continue"]["native_prompt_tokens"], [9202])
+                    self.assertEqual(result["context_adapter_sha256"], "a" * 64)
+                    self.assertGreaterEqual(attestation.call_count, 4)
+
+    def test_wide_usage_refuses_inconsistent_totals_and_overflow(self):
+        check = FIXTURE["score_wide_usage"]
+        for usage in ({"input": 9000, "output": 4, "cacheRead": 100, "cacheWrite": 0, "totalTokens": 9004},
+                      {"input": 16380, "output": 5, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 16385}):
+            with self.subTest(usage=usage), self.assertRaisesRegex(ValueError, "token accounting"):
+                check({"native_metadata_passed": True, "native_usage": [usage]}, 9000)
+
+    def test_wide_listener_requires_the_exact_16k_adapter_bytes(self):
+        adapter = self.root / "adapter"
+        model = FIXTURE["MODEL"]
+        template = (f"MODEL = {model!r}\nCONTEXT = {{}}\n"
+                    "def verify_listener(pid, port):\n"
+                    "    assert pid == 142 and port == 17929\n")
+        for context in (8192, 16384):
+            with self.subTest(context=context):
+                data = template.format(context).encode()
+                adapter.write_bytes(data)
+                verify = FIXTURE["wide_listener_check"]
+                with self.assertRaisesRegex(ValueError, "SHA-256-pinned"):
+                    verify(adapter, "0" * 64)
+                if context == 8192:
+                    with self.assertRaisesRegex(ValueError, "pinned 16K"):
+                        verify(adapter, FIXTURE["sha"](data))
+                else:
+                    verify(adapter, FIXTURE["sha"](data))(17929, 142)
 
 
 if __name__ == "__main__":

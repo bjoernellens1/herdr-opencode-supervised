@@ -804,3 +804,22 @@ Gufo invocation, and the second turn recalled the exact marker. The
 Gufo journal contained only the two expected requests through idle unload.
 The GPU and agent-slot reservations released. Minimum sampled available
 memory was 70.290 GiB. [Benchmark procedure](bench/GUFO_MANAGED_Q4_SHARING.md)
+
+### Installed attested Spawn and Pi handback, 2026-12-14
+
+The Linux workstation activated reviewed main
+`00c7a7fa6f86fbf5dd61812b61aa6dc9ec419a45`. The offline suite and
+`hos doctor` passed. All 34 installed runtime scripts and both configuration
+files matched. The gateway retained the same invocation, and both accelerator
+lanes were idle and unreserved at activation. The 71-entry rollback inventory
+verified with SHA-256
+`6910624c4b968411f217be043ae543f6f600ce8d7f1f7b30fdb69132a45c6a4d`.
+[Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49203684200)
+
+The installed managed gateway then passed the three-request physical
+Q4/MTP 128K Pi handback. The exact native worker and Gufo lease survived
+the approved generation-3 claim. The successor recalled the seed on the
+same Pi transcript. The original attested Codex session acknowledged the
+successor report using a scripted loopback provider. Idle unload released
+both GPU locks while the installed gateway and configuration stayed stable.
+[Benchmark and receipt](bench/GUFO_MANAGED_Q4_SHARING.md#acknowledge-the-physical-report-from-the-original-codex-session)

@@ -2,7 +2,7 @@
 
 HOS only. Do not modify, review or benchmark SceneWeave. Native Herdr-core remains the orchestration foundation; reuse the current HOS gateway, leases, supervisor store, native sessions and context tools. This is the single active planning register; docs/VALIDATION.md and benchmark artifacts hold evidence, not a second roadmap.
 
-Mac hardware qualification and Mac-specific runtime work are paused at the operator’s request. Their acceptance gates remain in the plan.
+The operator resumed Mac hardware qualification and prioritized oMLX. Qualify the Mac profiles with private tests and record the results against the Mac acceptance gates. Local models run for benchmarking and qualification while cloud agents carry development work.
 
 Snapshot, 2026-12-12. The installed default is Q4/MTP at 128K and one slot. See [runtime and rollback evidence](docs/VALIDATION.md) for verified revisions. All 48 matched finalist trials are scored. Installed Q4 sharing, active-request drain and pending cancellation passed. Q8/MTP passed sustained OpenCode text at 256K with two slots, the 512K two-slot cold text test and the 512K one-slot OpenCode vision fixture. Q8/DFlash2 passed the bounded 256K two-slot OpenCode vision check. The installed Q8 gateway passed checkpoint continuation through explicit handback with simulated cloud recovery. Model promotion, one-slot 512K production acceptance, and authenticated supervisor transitions remain open. Concurrency qualification uses 256K. Check the current revisions and host workloads before acting. Status [x] means the stated scoped outcome is evidenced. [~] means active work, [!] a known blocker, and [ ] outstanding. Keep stable Agenttrail IDs and record the actual assignee, evidence and decisions as work proceeds.
 
@@ -573,6 +573,7 @@ files: [docs/VALIDATION.md, docs/bench/**, PLAN.md]
 Use focused PRs and independent reviews. No scientific workloads. Protect unrelated live jobs. Measure first-attempt acceptance, review precision, wall time, generated/reasoning tokens, cache reuse, tool calls, denials, interventions and cloud usage where observable. Missing metric is unknown, not zero.
 
 ## decisions
+- 2026-12-14: Resume private Mac hardware tests with oMLX as the GPU runtime under qualification. Keep Qwen3.8 as the measured baseline and Qwen4 as the candidate. The short matched Qwen4 oMLX test measured faster MTP decode on both prompts. Mac deployment and persistent observation still require their acceptance evidence.
 - 2026-12-12: Keep 512K qualification to one inference slot and run concurrency qualification at 256K. Retire future two-slot 512K and 1M qualification. Retain the completed pilot results as historical evidence.
 - 2026-12-11: Consolidated PRs #27 and #28 in the isolated production checkout. This checkout carries the canonical plan. The existing main checkout has a locally drafted plan and validation notes.
 - 2026-12-11: User prefers Qwen4 UD-Q8_K_XL; target DFlash2, 256K initial, 512K after quality/memory/stability gates. Preserve Q4 fallback; do not carry over Q4 estimates as Q8 measurements.

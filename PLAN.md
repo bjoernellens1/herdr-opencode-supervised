@@ -79,7 +79,7 @@ files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, 
 Reference: [evidence and runtime notes](docs/bench/GUFO_STALL_REPLAY.md).
 - [~] Qualify Gufo's native --stall-timeout-ms and device_lost recovery through the existing managed GPU service {#watchdog-native}
   by: cloud-failover-signals
-  tech: The ordinary installed gateway passed cache-free typed HIP recovery. The 1 GiB RAM-only fault wedged; exact teardown released the lane and the same gateway served a fresh stock request. Cache-enabled typed recovery and physical reset remain open. See docs/bench/GUFO_STALL_REPLAY.md.
+  tech: The installed gateway passed the 300 s watchdog startup check and cache-free typed HIP recovery. The 1 GiB RAM-cache fault wedged and recovered after exact teardown. Cached typed recovery needs a runtime fix. A physical reset requires a separate maintenance window because this GPU drives the desktop. See docs/bench/GUFO_STALL_REPLAY.md.
 - [x] Implement GPU gateway request deadlines and meaningful-progress detection {#watchdog-impl}
   by: gateway-watchdog
 - [x] Test long prefill, reasoning/tool streaming, stalls, bounded cancel, shared-user protection and reservation interactions {#watchdog-tests}
@@ -213,9 +213,9 @@ Reference: [evidence and runtime notes](docs/FAILOVER.md).
   by: cloud-sharing
 - [x] Checkpoint decisions and pending workers; claim new generation only after approved transfer {#handback-transfer}
   by: cloud-sharing
-- [~] Test cloud auto-resume, stale actions, repeat exhaustion and explicit handback; automate only after acceptance {#handback-test}
-  by: cloud-sharing
-  tech: Use the existing explicitly approved same-session handback with HOS ownership checks. Native scripted receipts support this workflow. Automatic resume and natural quota transitions remain open. See docs/FAILOVER.md.
+- [x] Qualify operator-approved handback to the original cloud session {#handback-test}
+  by: codex
+  tech: Authenticated native Codex resumed the original thread and acknowledged a real worker report in a private ledger. Natural quota transitions and automatic resume remain deferred. See docs/FAILOVER.md.
 
 ## F7 fencing and restart recovery (P1) {#recovery}
 needs: [handback]
@@ -239,7 +239,7 @@ Reference: [evidence and runtime notes](docs/bench/HOS_LOCAL_FIRST_PILOT.md).
   by: cloud-vision
 - [~] Compare matched cloud-first/local-first HOS work and preserve continuity through approved escalation {#local-first-eval}
   by: cloud-vision
-  tech: Authenticated cloud-first E1 and S3 are sealed. The strict physical Pi E1 attempt failed its tool rule. S3 passed physical Pi G1 and scripted G2 custody. Keep local-first promotion open. Resume matched qualification only for a deployment decision. See docs/bench/HOS_LOCAL_FIRST_PILOT.md.
+  tech: Cloud-first stays the default. The physical Pi E1 arm failed its tool rule. S3 preserved custody through physical Pi G1 and scripted Codex G2. An authenticated local-first G2 comparison is deferred until it can change promotion. See docs/bench/HOS_LOCAL_FIRST_PILOT.md.
 
 ## MacBook heterogeneous execution node (P1, independent qualification) {#mac-node}
 needs: [foundation]
@@ -248,14 +248,15 @@ files: [PLAN.md, docs/SETUP.md, docs/RESOURCES.md, docs/VALIDATION.md, docs/benc
 Reference: [evidence and runtime notes](docs/bench/MAC_INVENTORY.md).
 - [x] Inventory MacBook hardware, macOS, Herdr/OpenCode and pinned runtime/model compatibility {#mac-inventory}
   by: codex
-- [~] Qualify the Mac GPU profile and retain Qwen3.8-35B-A3B Distill MLX 2-bit as the measured baseline {#mac-gpu}
-  by: cloud-gpu-gate
-  tech: The 8K Qwen4 GGUF/DFlash2 fallback passed both stock Pi tasks. Native 4K oQ2.5h/DFlash2 passed direct decode and API tools with a 2-bit draft. Both stock Pi tasks hit their output limit before a tool call. Use the verified 8K GGUF/DFlash2 profile for Pi. Preserve the measured Qwen3.8 Distill reference. See docs/bench/MAC_INVENTORY.md.
+- [x] Qualify the Mac GPU profile for bounded Pi coding {#mac-gpu}
+  by: codex
+  tech: The 8K Qwen4 GGUF/DFlash2 profile passed stock Pi tasks and a real regression edit. Preserve the Qwen3.8 Distill baseline. Native oQ2.5h stays experimental after both stock Pi tasks hit the output limit. See docs/bench/MAC_INVENTORY.md.
 - [x] Test Qwen4-35B-A3B first as the next Mac GPU candidate {#mac-gpu-alternatives}
 - [~] Qualify public Core ML ANE-oriented runtime and a persistent secondary model {#mac-ane-runtime}
   tech: Use a pinned existing public Core ML runtime and an already working small model; demonstrate one reusable bounded observation turn. Record actual ANE/CPU placement, not inferred exclusivity. Prefer a simple on-demand service if persistent residency is not feasible. See docs/bench/MAC_INVENTORY.md.
-- [~] Compare ANE model quality versus speed and resource cost {#mac-ane-compare}
-  tech: Choose the useful model from existing measurements; if the decision remains unresolved, run a small matched set (3–5 extraction/routing examples) of the leading candidates. Do not demand a new full model campaign. Do not claim general quality from a smoke test. See docs/bench/MAC_INVENTORY.md.
+- [x] Compare ANE model quality and decide whether to promote an observer {#mac-ane-compare}
+  by: codex
+  tech: The blinded Qwen3.5 comparison accepted 3/12 at 0.8B and 1/12 at 2B. Both missed warning-pressure escalation. Keep autonomous observation disabled. See docs/bench/MAC_INVENTORY.md.
 - [~] Qualify compiled ANE context and persistent coexistence with oMLX {#mac-ane-coexist}
   tech: A real pressure gate refused overlap while Qwen4 was resident. Keep that gate. Use on-demand/sequential secondary inference first; enable persistent concurrent residency only after one representative coexistence check with normal pressure and stable swap. Optional larger contexts are not a release blocker. See docs/bench/MAC_INVENTORY.md.
 - [~] Integrate validated Mac profiles and lifecycle with HOS and native Herdr {#mac-integrate}
@@ -275,7 +276,7 @@ Reference: [evidence and runtime notes](docs/bench/HERDR_PRIVATE_ROUTING.md).
   tech: The real Mac Pi edit ran at a pinned HEAD over SSH. The current Strix Herdr source has no configured peer, so native managed dispatch and report acknowledgment for that edit are still open. Reuse existing two-core report evidence. See docs/bench/HERDR_PRIVATE_ROUTING.md.
 - [~] Qualify cross-machine authority and failure handling before distributed automatic supervision {#remote-authority}
   by: cloud-sharing
-  tech: Retain current scoped remote authority and generation checks; use one authoritative store. Ship remote workers within that scope; distributed supervisor takeover remains opt-in/deferred until its own authority/reconnection evidence exists. No extra partition permutations absent a specific defect. See docs/bench/HERDR_PRIVATE_ROUTING.md.
+  tech: The native two-host partition run fenced the old holder and acknowledged one report through a single authoritative ledger. Distributed automatic takeover remains deferred until successor-controller ownership and reconnection are verified. See docs/bench/HERDR_PRIVATE_ROUTING.md.
 - [x] Surface verified remote host, worker and resource state in existing HOS/Agenttrail overview {#remote-overview}
   by: cloud-sharing
 

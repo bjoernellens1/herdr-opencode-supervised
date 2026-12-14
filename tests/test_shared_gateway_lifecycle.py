@@ -1,6 +1,7 @@
 """Concurrent CPU-only tests of production gateway request and lease ownership."""
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+from hashlib import sha256
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -24,6 +25,7 @@ from test_gateway_watchdog import gw
 
 PROMPTS = {name: f"HOS synthetic lifecycle client {name}." for name in ("slow", "survivor", "probe")}
 PI_TEST_PACKAGE = os.environ.get("HOS_TEST_PI_PACKAGE")
+PI_SESSION = "019b0000-00ab-7000-8000-0123456789ab"
 
 
 def event(delta):
@@ -381,6 +383,7 @@ class SharedLifecycle(unittest.TestCase):
                     with (self.subTest(path=path, framing=framing, complete=complete),
                           self.fixture(watchdog_enabled=False) as (fixture, stack)):
                         headers = self.register_pi(fixture, stack)
+                        headers["X-Session-Id"] = PI_SESSION
                         fixture.hos.pi_chat_gpu_profile = lambda _: ("approved-q4", 131072)
                         fixture.hos.attest_pi_gpu_profile = lambda *_: fixture.hos.pi_shared_gpu_identity()
                         script = fixture.scripts["slow"]
@@ -399,8 +402,38 @@ class SharedLifecycle(unittest.TestCase):
                                 self.assertEqual(interrupted.exception.partial, b"")
                         self.wait_for(lambda: fixture.lane.status()["active"] == 0, "Pi gateway request did not drain")
                         self.assertEqual(fixture.receipts, [PROMPTS["slow"]])
-                        counts = [(row["prompt_tokens"], row["completion_tokens"]) for row in fixture.metrics()]
-                        self.assertEqual(counts, [(12, 9)] if complete else [])
+                        metrics = fixture.metrics()
+                        if complete:
+                            row, = metrics
+                            self.assertEqual((row["prompt_tokens"], row["completion_tokens"]), (12, 9))
+                            self.assertEqual(row["reported_pi_session_sha256"], sha256(PI_SESSION.encode("ascii")).hexdigest())
+                            self.assertNotIn("reported_opencode_session_sha256", row)
+                            raw = fixture.hos.METRICS.read_text()
+                            self.assertNotIn(PI_SESSION, raw)
+                            self.assertNotIn(PROMPTS["slow"], raw)
+                        else:
+                            self.assertEqual(metrics, [])
+
+    def test_pi_session_header_does_not_change_admission_or_ordinary_usage(self):
+        with self.fixture(watchdog_enabled=False) as (fixture, stack):
+            ignored = {"X-Session-Id": PI_SESSION}
+            for path, code in ((gw.PI_SHARED_CHAT, 400), (gw.PI_MANAGED_CHAT_POST + "?near=pi", 404)):
+                with self.subTest(path=path):
+                    with fixture.request(stack, "probe", path=path, headers=ignored).getresponse() as response:
+                        self.assertEqual(response.status, code)
+                        response.read()
+            self.assertEqual(fixture.metrics(), [])
+            self.assertEqual(fixture.receipts, [])
+            fixture.allow_ready.set()
+            fixture.scripts["slow"].feed("headers", TERMINAL + USAGE + DONE, "finish")
+            with fixture.request(stack, "slow", headers=ignored).getresponse() as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), TERMINAL + USAGE + DONE)
+            self.wait_for(lambda: fixture.lane.status()["active"] == 0, "ordinary GPU request did not drain")
+            ordinary, = fixture.metrics()
+            self.assertEqual((ordinary["prompt_tokens"], ordinary["completion_tokens"]), (12, 9))
+            self.assertNotIn("reported_pi_session_sha256", ordinary)
+            self.assertNotIn(PI_SESSION, fixture.hos.METRICS.read_text())
 
     def test_pi_chat_requires_the_pinned_context_before_admission(self):
         with self.fixture(watchdog_enabled=False) as (fixture, stack):
@@ -553,6 +586,9 @@ class SharedLifecycle(unittest.TestCase):
             self.assertIn("verified private recall", output.getvalue())
             self.assertEqual(fixture.receipts, [PROMPTS["slow"], PROMPTS["survivor"]])
             self.wait_for(lambda: fixture.lane.status()["active"] == 0, "native Pi relay did not drain")
+            completed, = fixture.metrics()
+            self.assertEqual(completed["reported_pi_session_sha256"], sha256(success.session_id.encode("ascii")).hexdigest())
+            self.assertNotIn(success.session_id, fixture.hos.METRICS.read_text())
 
     def test_scoped_pi_admitted_stream_drains_before_queued_experiment_without_next_request(self):
         with self.fixture() as (fixture, stack), contextlib.ExitStack() as experiment:

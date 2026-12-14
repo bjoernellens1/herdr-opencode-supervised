@@ -534,6 +534,65 @@ class NativeActivation(SupBase):
         self.assertFalse(launcher.scope_exit_path(path).exists())
         self.assertEqual(self.call("owner")["generation"], 2)
 
+    def test_scope_exit_receipt_survives_unload_during_final_recheck(self):
+        attempt, path, events, kill = self.finished_private_scope()
+        reconcile = ("reconcile", "--attempt", attempt["id"])
+        receipt = launcher.scope_exit_path(path)
+        write, manager = os.write, launcher.exit_scope_manager
+        unloaded = False
+
+        def finish(fd, payload):
+            self.assertEqual(os.fstat(fd).st_ino, kill.stat().st_ino)
+            events.write_text("populated 0\nfrozen 0\n")
+            return write(fd, payload)
+
+        def remove_after_manager_read(witness, *, active=False):
+            nonlocal unloaded
+            if unloaded:
+                return False
+            observed = manager(witness, active=active)
+            if not active:
+                self.assertEqual(self.command(*reconcile, "--cancel-scope"),
+                                 {"status": "idle", "reason": "launcher_busy"})
+                events.with_name("cgroup.procs").unlink()
+                kill.unlink()
+                events.unlink()
+                events.parent.rmdir()
+                unloaded = True
+            return observed
+
+        with patch.object(launcher.os, "write", side_effect=finish) as stop, \
+                patch.object(launcher, "exit_scope_manager", side_effect=remove_after_manager_read):
+            self.assertEqual(self.command(*reconcile, "--cancel-scope")["state"], "needs_reconciliation")
+            proof = receipt.read_bytes()
+            self.assertTrue(unloaded)
+            self.assertEqual(self.call("owner")["generation"], 2)
+            self.sup("--project", self.project, "transfer", "--from", "codex:main", "--to", "codex:other", expect=4)
+            rolled_back = self.command(*reconcile)
+            self.assertEqual(rolled_back["state"], "rolled_back")
+            self.assertEqual(self.command(*reconcile), rolled_back)
+            stop.assert_called_once()
+        self.assertEqual(self.call("owner")["generation"], 3)
+        self.assertEqual(receipt.read_bytes(), proof)
+        witness = launcher.scoped_json(launcher.scope_witness_path(path))
+        digest = hashlib.sha256(launcher.scope_json(witness).encode()).hexdigest()
+        self.assertEqual(proof, json.dumps({"version": 1, "observation": "anchored_recursive_population_zero",
+                                           "witness_sha256": digest}).encode())
+
+    def test_scope_missing_path_and_manager_without_exit_receipt_keep_transfer_fenced(self):
+        attempt, path, events, kill = self.finished_private_scope()
+        reconcile = ("reconcile", "--attempt", attempt["id"])
+        unobserved = events.parent.rename(events.parent.with_name("unobserved-scope"))
+        with patch.object(launcher, "scope_properties", return_value={"LoadState": "not-found", "ActiveState": "inactive"}), \
+                patch.object(launcher.os, "write") as stop:
+            self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+            self.assertEqual(self.command(*reconcile, "--cancel-scope")["state"], "needs_reconciliation")
+            stop.assert_not_called()
+        self.assertEqual((unobserved / kill.name).read_bytes(), b"")
+        self.assertFalse(launcher.scope_exit_path(path).exists())
+        self.assertEqual(self.call("owner")["generation"], 2)
+        self.sup("--project", self.project, "transfer", "--from", "codex:main", "--to", "codex:other", expect=4)
+
     def test_scoped_kill_unlink_receipt_allows_replay_after_unload(self):
         attempt, path, events, kill = self.finished_private_scope()
         reconcile = ("reconcile", "--attempt", attempt["id"])

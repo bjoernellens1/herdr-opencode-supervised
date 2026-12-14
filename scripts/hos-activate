@@ -501,10 +501,11 @@ def killed_scope_unlinked(directory, location, witness):
     return False
 
 
-def scope_cancel_tree(attempt, intent, row, path, witness, location, deadline):
+def scope_cancel_tree(attempt, intent, row, path, witness, location, deadline, *, witness_digest):
     with contextlib.ExitStack() as pinned:
         directory, events = pinned_scope_events(pinned, location, witness)
         exit_scope_manager(witness, active=True)
+        observation = SCOPE_EXIT_EMPTY
         if not scope_empty(events):
             own_group = Path("/proc/self/cgroup").read_text().splitlines()
             if (len(own_group) != 1 or not own_group[0].startswith("0::/")
@@ -523,7 +524,7 @@ def scope_cancel_tree(attempt, intent, row, path, witness, location, deadline):
             while True:
                 try:
                     if scope_empty(events):
-                        return SCOPE_EXIT_EMPTY
+                        break
                 except OSError as exc:
                     if exc.errno != errno.ENODEV:
                         raise
@@ -531,12 +532,19 @@ def scope_cancel_tree(attempt, intent, row, path, witness, location, deadline):
                     # empty cgroup. Only an observed successful pinned kill
                     # followed by exact kernel unlink and unload proves exit.
                     if killed_scope_unlinked(directory, location, witness):
-                        return SCOPE_EXIT_REMOVED
+                        observation = SCOPE_EXIT_REMOVED
+                        break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
                 time.sleep(min(.025, remaining))
-        return SCOPE_EXIT_EMPTY
+        if (native_candidate(attempt, intent) != row
+                or scope_exit_witness(path, intent, row) != (witness, location)):
+            raise scope_failure("native cancellation evidence changed before recording exit")
+        # Preserve the pinned kernel observation before later checks can race scope unload.
+        save_scope_witness(scope_exit_path(path),
+                           {"version": 1, "observation": observation, "witness_sha256": witness_digest})
+        return observation
 
 
 def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
@@ -574,7 +582,8 @@ def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
         if "revision" in intent and not checkout_matches(hos, root, intent["revision"], clean_env=True):
             return None
         if saved is None:
-            observation = scope_cancel_tree(attempt, intent, row, path, witness, location, deadline)
+            observation = scope_cancel_tree(attempt, intent, row, path, witness, location, deadline,
+                                            witness_digest=witness_digest)
             if observation is None:
                 return None
         if (native_candidate(attempt, intent) != row
@@ -588,8 +597,6 @@ def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
                 return None
         elif not scope_path_absent(location):
             raise scope_failure("original cgroup location is still present or was reused")
-        if saved is None:
-            save_scope_witness(receipt, {"version": 1, "observation": observation, "witness_sha256": witness_digest})
         rec = assignment(hos, attempt["launch_name"])
         if (hos.proc_start(witness["pid"]) == witness["start"]
                 or (rec is not None and (not matching_assignment(attempt, intent, address, rec) or running_pid(hos, rec)))

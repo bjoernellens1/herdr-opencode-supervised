@@ -53,7 +53,7 @@ def s3_inputs(case):
     return payload
 
 
-def stage_s3(run, checkout, inputs, controller, terminal):
+def stage_s3(run, checkout, inputs, controller, terminal, cloud_holder=CLOUD):
     state = json.loads(inputs["fixture.json"])
     planner = checkout / state["dirty_files"][0]
     planner.write_text("# Interrupted worker draft. Preserve until the effects are reconciled.\n")
@@ -83,7 +83,7 @@ def stage_s3(run, checkout, inputs, controller, terminal):
 
     def verify_after_transfer():
         controller("action-reserve", *approval, "--holder", LOCAL, "--generation", "1", expect=3)
-        controller("action-reserve", *approval, "--holder", CLOUD, "--generation", "2", expect=4)
+        controller("action-reserve", *approval, "--holder", cloud_holder, "--generation", "2", expect=4)
         fail_unless(run(*patch_command).encode() == patch
                     and all((checkout / name).read_bytes() == raw for name, raw in artifacts.items()),
                     "the adopted S3 checkpoint changed the frozen inputs or dirty diff")
@@ -216,12 +216,22 @@ def probe(args, policy):
         elif inputs is None:
             outcome = transfer(policy, checkout, revision, terminal, attempt, env, controller)
         else:
-            checkpoint, pending, verify_after_transfer = stage_s3(run, checkout, inputs, controller, terminal)
+            cloud_holder, native_g2 = CLOUD, None
+            if args.s3_codex:
+                from private_hos_s3_codex import HOLDER, native_g2 as enroll_codex
+
+                cloud_holder = HOLDER
+
+                def native_g2(adopted, pending_id):
+                    return enroll_codex(args.s3_codex, repo, checkout, project, adopted, pending_id, env, controller)
+
+            checkpoint, pending, verify_after_transfer = stage_s3(run, checkout, inputs, controller, terminal, cloud_holder)
             with contextlib.ExitStack() as reservation:
                 # This private lease represents the waiting experiment in the frozen case.
                 hos.acquire(reservation, [hos.experiment_lock("gpu")])
                 fail_unless(hos.preempt_requested("gpu"), "S3 reservation was not visible before handback")
-                outcome = transfer(policy, checkout, revision, terminal, attempt, env, controller, checkpoint, pending)
+                outcome = transfer(policy, checkout, revision, terminal, attempt, env, controller, checkpoint, pending,
+                                   cloud_holder=cloud_holder, native_g2=native_g2)
                 fail_unless(hos.preempt_requested("gpu"), "S3 handback released the waiting experiment")
                 outcome["s3"] = dict(verify_after_transfer(), experiment_pending_through_claim=True)
         final = native("get", terminal)
@@ -245,7 +255,8 @@ def probe(args, policy):
                 "inference_requests": 0, **outcome}
 
 
-def transfer(policy, checkout, revision, terminal, attempt, env, controller, case=None, case_report=None):
+def transfer(policy, checkout, revision, terminal, attempt, env, controller, case=None, case_report=None, *,
+             cloud_holder=CLOUD, native_g2=None):
     plan, evidence = checkout / "PLAN.md", checkout / "review.txt"
     if case is None:
         plan.write_text("# F8 fixture\n\n- [ ] Review the pending synthetic report.\n")
@@ -273,7 +284,7 @@ def transfer(policy, checkout, revision, terminal, attempt, env, controller, cas
     local = {**env, "HOS_SUPERVISOR_PROJECT": PROJECT, "HOS_SUPERVISOR_ID": LOCAL, "HOS_SUPERVISOR_GEN": "1",
              "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"], "HC_TERMINAL_ID": terminal,
              "HOS_MCP_LOCAL_SUPERVISOR": "1", "HOS_MCP_HANDOVER_ONLY": "1"}
-    cloud = {**env, "HOS_SUPERVISOR_PROJECT": PROJECT, "HOS_SUPERVISOR_ID": CLOUD, "HOS_SUPERVISOR_GEN": "1",
+    cloud = {**env, "HOS_SUPERVISOR_PROJECT": PROJECT, "HOS_SUPERVISOR_ID": cloud_holder, "HOS_SUPERVISOR_GEN": "1",
              "HOS_HANDOVER_ARTIFACT_ROOT": str(checkout)}
     read = ("hos_handover", {"verify": True})
     fail_unless(saved == {"sequence": 1, "holder": LOCAL, "generation": 1}
@@ -284,8 +295,8 @@ def transfer(policy, checkout, revision, terminal, attempt, env, controller, cas
                 and body(rpc(local, read)[0]) == expected
                 and [row["id"] for row in reports] == [pending], "local G1 did not read the pinned verified checkpoint")
     common = ("--attempt", attempt["id"], "--generation", "1", "--checkpoint-sequence", "1")
-    stage = ("handback-stage", *common, "--holder", LOCAL, "--cloud-holder", CLOUD, "--pending", "preserve")
-    claim = ("handback-claim", *common, "--holder", CLOUD)
+    stage = ("handback-stage", *common, "--holder", LOCAL, "--cloud-holder", cloud_holder, "--pending", "preserve")
+    claim = ("handback-claim", *common, "--holder", cloud_holder)
     controller(*stage, expect=2)
     if policy == "local-only":
         controller(*stage, "--approve", expect=2)
@@ -297,31 +308,42 @@ def transfer(policy, checkout, revision, terminal, attempt, env, controller, cas
                 "pending_report_preserved": True}
 
     staged = controller(*stage, "--approve")
-    fail_unless(staged["owner"]["state"] == "managed_handback_pending" and staged["owner"]["pending_holder"] == CLOUD
+    fail_unless(staged["owner"]["state"] == "managed_handback_pending" and staged["owner"]["pending_holder"] == cloud_holder
                 and staged["handback"]["trigger"] == "bootstrap" and "recovery_id" not in staged["handback"],
                 "exact proactive handback was not staged")
     controller("check", "--holder", LOCAL, "--generation", "1", expect=3)
-    controller("check", "--holder", CLOUD, "--generation", "2", expect=3)
+    controller("check", "--holder", cloud_holder, "--generation", "2", expect=3)
     fail_unless(fenced(rpc(local, read)[0]) and rpc(cloud, ("hos_claim", {}))[0]["isError"],
                 "a private adapter bypassed the staged fence")
     controller(*claim, expect=2)
     controller("handback-claim", *common, "--holder", "claude:other", "--approve", expect=3)
     result = controller(*claim, "--approve")
     fail_unless(controller(*claim, "--approve") == result
-                and (result["owner"]["holder"], result["owner"]["generation"], result["owner"]["state"]) == (CLOUD, 2, "active"),
+                and (result["owner"]["holder"], result["owner"]["generation"], result["owner"]["state"])
+                == (cloud_holder, 2, "active"),
                 "the approved cloud holder did not claim G2 exactly once")
     acknowledge = ("hos_ack", {"id": pending})
-    stale, adopted, received, inbox, ack = rpc(cloud, acknowledge, ("hos_claim", {}), read,
-                                               ("hos_inbox", {"unacked": True}), acknowledge)
+    calls = (acknowledge, ("hos_claim", {}), read, ("hos_inbox", {"unacked": True}))
+    if native_g2 is None:
+        calls += (acknowledge,)
+    stale, adopted, received, inbox, *acks = rpc(cloud, *calls)
     recovered = body(received)
     fail_unless(fenced(stale) and body(adopted)["generation"] == 2 and body(inbox) == reports
                 and all(recovered[key] == expected[key] for key in ("handover", "verification", "reports"))
-                and body(ack) == {"id": pending, "acked": True} and fenced(rpc(local, read)[0]),
+                and fenced(rpc(local, read)[0]),
                 "the exact checkpoint or pending report did not continue at cloud G2")
+    enrollment = {}
+    if native_g2 is not None:
+        enrollment["native_codex_g2"] = native_g2(checkpoint, pending)
+        acks = rpc({**cloud, "HOS_SUPERVISOR_GEN": "2"}, acknowledge)
+    ack, = acks
+    fail_unless(body(ack) == {"id": pending, "acked": True}, "the selected G2 holder did not acknowledge the report")
     acknowledged, = controller("inbox")
-    fail_unless((acknowledged["id"], acknowledged["acked_by"], acknowledged["acked_generation"]) == (pending, CLOUD, 2),
+    fail_unless((acknowledged["id"], acknowledged["acked_by"], acknowledged["acked_generation"])
+                == (pending, cloud_holder, 2),
                 "the G2 acknowledgment was not durable")
-    return {"cloud_resume_mode": "private_mcp_fixture", "final_holder": CLOUD, "final_generation": 2,
+    return {"cloud_resume_mode": "fresh_native_codex_g2" if enrollment else "private_mcp_fixture",
+            "final_holder": cloud_holder, "final_generation": 2, **enrollment,
             "checkpoint_sequence": 1, "both_generations_fenced_while_staged": True,
             "retired_local_tool_fenced": True, "pending_report_acknowledged": True}
 
@@ -331,6 +353,7 @@ def main():
     parser.add_argument("--hc", required=True)
     parser.add_argument("--opencode")
     parser.add_argument("--s3-pi-prefix", type=Path, help="rehearse S3 with the pinned strict Pi supervisor")
+    parser.add_argument("--s3-codex", type=Path, help="enroll a fresh native Codex G2 turn using credential-free scripted inference")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--s3-case", type=Path, help="use the prepared S3 benchmark inputs in a local-first handback")
     scenario.add_argument("--running-worker", action="store_true", help="exercise native abort and rebind with a live scoped worker")
@@ -341,6 +364,8 @@ def main():
             parser.error("--s3-pi-prefix requires an absolute Pi package, --s3-case and no --opencode")
     elif not args.opencode:
         parser.error("--opencode is required for the existing OpenCode fixtures")
+    if args.s3_codex and (not args.s3_pi_prefix or not args.s3_codex.is_absolute()):
+        parser.error("--s3-codex requires --s3-pi-prefix and an absolute native Codex executable")
     if not Path(args.hc).is_absolute() or (args.opencode and not Path(args.opencode).is_absolute()):
         parser.error("use absolute installed executable paths")
     if args.outside_netns is None:
@@ -359,11 +384,29 @@ def main():
             harness = ["--s3-pi-prefix", "/tmp/s3-pi"]
         else:
             harness = ["--opencode", args.opencode]
-        return subprocess.run([bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
-                               "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-                               "--tmpfs", "/run/user", *case_bind, "--", sys.executable, str(Path(__file__).resolve()),
-                               "--hc", args.hc, *harness,
-                               "--outside-netns", os.readlink("/proc/self/ns/net"), *case_args], timeout=85).returncode
+        with contextlib.ExitStack() as cleanup:
+            if args.s3_codex:
+                from private_codex_attested_resume import system_hooks
+
+                codex = args.s3_codex.resolve(strict=True)
+                tool_host = codex.with_name("codex-code-mode-host").resolve(strict=True)
+                private = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="hos-s3-codex-hook-")))
+                hooks = private / "hooks.json"
+                startup, _ = system_hooks(SCRIPTS)["hooks"]["SessionStart"]
+                hooks.write_text(json.dumps({"hooks": {"SessionStart": [startup]}}))
+                hooks.chmod(0o600)
+                case_bind.extend(("--tmpfs", "/run", "--dir", "/run/hos-s3", "--dir", "/run/hos-s3-bin",
+                                  "--tmpfs", "/etc", "--ro-bind", "/etc/passwd", "/etc/passwd",
+                                  "--ro-bind", "/etc/group", "/etc/group", "--dir", "/etc/codex",
+                                  "--ro-bind", str(hooks), "/etc/codex/hooks.json",
+                                  "--ro-bind", str(codex), "/run/hos-s3-bin/codex",
+                                  "--ro-bind", str(tool_host), "/run/hos-s3-bin/codex-code-mode-host"))
+                harness.extend(("--s3-codex", "/run/hos-s3-bin/codex"))
+            return subprocess.run([bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
+                                   "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                                   "--tmpfs", "/run/user", *case_bind, "--", sys.executable, str(Path(__file__).resolve()),
+                                   "--hc", args.hc, *harness,
+                                   "--outside-netns", os.readlink("/proc/self/ns/net"), *case_args], timeout=85).returncode
     if (args.outside_netns == os.readlink("/proc/self/ns/net") or {name for _, name in socket.if_nameindex()} != {"lo"}
             or any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel"))):
         raise ValueError("private F8 fixture needs private loopback and no accelerator nodes")

@@ -175,6 +175,81 @@ class MacPiContinuationTest(unittest.TestCase):
             digest = saved.pop("receipt_sha256")
             self.assertEqual(digest, FIXTURE["sha"](json.dumps(saved, sort_keys=True, separators=(",", ":")).encode()))
 
+    def test_explicit_source_runs_one_stock_read_and_requires_exact_range_and_clean_tools(self):
+        _, final = FIXTURE["approved_sources"](SOURCE.read_bytes())
+        source_lines = final.decode().split("\n")
+        selected = "\n".join(source_lines[13:55])
+        selected += f"\n\n[{len(source_lines) - 55} more lines in file. Use offset=56 to continue.]"
+        requested = {"path": "hos-plan-attribution", "offset": 14, "limit": 42}
+        label = "review-explicit-source"
+        prompt = FIXTURE["EXPLICIT_REVIEW"]
+        self.assertIn('path "hos-plan-attribution", offset 14, and limit 42', prompt)
+        self.assertEqual(prompt.replace(
+            'Call read with path "hos-plan-attribution", offset 14, and limit 42.',
+            "Use read on lines 14 through 55."), FIXTURE["REVIEW"])
+        cases = (
+            ("exact", requested, selected, False, "yes no yes no no", True),
+            ("whole-file", {"path": requested["path"]}, final.decode(), False, "yes no yes no no", False),
+            ("tool-error", requested, selected, True, "yes no yes no no", False),
+            ("wrong-answer", requested, selected, False, "yes no no no no", False),
+        )
+        for case, arguments, content, failed_read, answer, accepted in cases:
+            with self.subTest(case=case):
+                evidence = self.root / case
+                evidence.mkdir()
+
+                def tool_pair(token, arguments, text, failed=False):
+                    return (
+                        {"type": "tool_execution_start", "toolName": "read", "toolCallId": token, "args": arguments},
+                        {"type": "tool_execution_end", "toolName": "read", "toolCallId": token, "isError": failed,
+                         "result": {"content": [{"type": "text", "text": text}]}},
+                    )
+
+                def turn(arm, task, name, directory, *, required_tools):
+                    self.assertEqual((task, name, directory, required_tools), (prompt, label, evidence, ("read",)))
+                    self.assertEqual(arm.tools, ["read"])
+                    self.assertFalse(arm.editable)
+                    self.assertEqual(list(arm.sessions.iterdir()), [])
+                    model = json.loads((arm.state / "pi/models.json").read_bytes())["providers"]["hos"]["models"][0]
+                    self.assertEqual(model["samplingParams"], {"temperature": 0, "seed": FIXTURE["REVIEW_SEED"]})
+                    self.assertEqual((model["contextWindow"], model["maxTokens"], model["reasoning"]), (8192, 384, False))
+                    arm.target.chmod(0o600)
+                    native = arm.sessions / f"native_{SESSION}.jsonl"
+                    native.write_bytes(lines({"type": "session", "id": SESSION, "version": 3, "cwd": str(arm.workspace)},
+                                             user(prompt), assistant(answer)))
+                    native.chmod(0o600)
+                    events = tool_pair("source", arguments, content)
+                    if failed_read:
+                        events += tool_pair("directory", {"path": "."}, "EISDIR: directory", failed=True)
+                    message = dict(assistant(answer)["message"], provider="hos", model=FIXTURE["MODEL"],
+                                   api="openai-completions", stopReason="stop",
+                                   usage={"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2})
+                    stdout = lines(*events, {"type": "message_end", "message": message})
+                    (directory / f"{label}.native.jsonl").write_bytes(stdout)
+                    return {"exit": 0, **FIXTURE["parse_turn"](stdout, required_tools, allowed_tools=arm.tools)}
+
+                arm_class = FIXTURE["PiArm"]
+                namespace = FIXTURE["compare_review_tools"].__globals__
+                with patch.object(arm_class, "turn", autospec=True, side_effect=turn) as native_turn, \
+                        patch.object(arm_class, "versions"), patch.object(arm_class, "verify_sandbox"), \
+                        patch.dict(namespace, sample_memory=lambda: {"level": 1}), \
+                        patch.dict(namespace["SMOKE"], check_listener=Mock()):
+                    receipts = FIXTURE["compare_review_tools"](
+                        SimpleNamespace(approved_local_listener=True, listener_pid=123), self.root, final,
+                        evidence, self.root / "canary", 19990, 18990, explicit_source=True)
+                self.assertEqual(list(receipts), [label])
+                self.assertEqual(native_turn.call_count, 1)
+                receipt = receipts[label]
+                self.assertEqual(receipt["accepted"], accepted)
+                self.assertEqual(receipt["session_id"], SESSION)
+                self.assertEqual(receipt["prompt"], prompt)
+                self.assertEqual(receipt["prompt_sha256"], FIXTURE["sha"](prompt.encode()))
+                self.assertEqual(receipt["source_sha256"], FIXTURE["sha"](final))
+                saved = json.loads((evidence / f"{label}.receipt.json").read_bytes())
+                self.assertEqual(saved, json.loads(json.dumps(receipt)))
+                digest = saved.pop("receipt_sha256")
+                self.assertEqual(digest, FIXTURE["sha"](json.dumps(saved, sort_keys=True, separators=(",", ":")).encode()))
+
 
 if __name__ == "__main__":
     unittest.main()

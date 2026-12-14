@@ -769,6 +769,27 @@ generation. `reconcile --generation UUID` requires the exact idle
 registration and two clean observations of its processes and listener
 before cleanup. The operator can then start the same registration explicitly.
 
+After reaping the owned listener and verifying Splash has exited, the
+adapter records retirement before detaching the image, removing scratch,
+or releasing leases. An interrupted teardown can be reconciled against
+this receipt even when some of those resources have already gone. The
+CPU regression interrupts cleanup after scratch and the compatibility
+lease have been removed. Reconciliation requires the original idle
+launchd registration, the exact generation, and matching ownership of
+every resource still present.
+
+The M5 Pro partial-retirement run used oMLX 0.8.6rc1 and Splash 1.8.1
+with private APFS clones of the Qwen4 weights. It interrupted only the
+attested disposable listener and denied lease tombstone creation only
+in the clone directory. The old launchd registration settled idle.
+The mount and scratch were gone, and the same two accelerator leases
+remained. Restoring write access allowed preview and explicit
+reconciliation of that generation. One manual cold restart advanced
+the same job from run 1 to run 2. Rollback released the listener and
+leases, and the temporary image and clones were removed. The test sent
+zero inference requests. The fixture exposes this test through
+`--approved-private-partial-retirement`.
+
 On the M5 Pro, the supervisor-loss fixture received an exact marker from a
 private Qwen4 listener before interrupting the verified launchd supervisor.
 The listener survived. Preview and apply refused cleanup and retained

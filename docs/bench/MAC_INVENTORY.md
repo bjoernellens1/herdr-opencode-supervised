@@ -436,6 +436,22 @@ PID during generation. This verifies ANE participation for the short
 smoke. Sustained serving, broader task acceptance, compiled context
 occupancy and coexistence remain open.
 
+#### Deferred Mac observer delivery across restart
+
+On the physical M5 Pro, a disposable lease holder deferred one synthetic
+observer event before any model access. A fresh worker read the same event
+from SQLite after release of that lease. The pinned Qwen3.5-0.8B MLKV
+Core ML runner returned the expected `LIME` marker from a 40-token
+prompt. A third worker retrieved the same stored receipt while the lease
+was held again. Only one Core ML child ran, and it exited and released
+the lease. This run allowed CPU and ANE. It did not measure placement
+for that child or qualify persistent serving and observer quality.
+
+Run `mac-ane-observer-durability.py --approved-private-observer-durability`
+with the pinned 0.8B files, the verified offline Swift runner and a fresh
+private state directory. A claim that was interrupted after launch remains
+unresolved until inspected. The result SHA-256 is `ce5b50e9f73cb2155814cc3b6a54940c514de6909041774e16df7670d6c36d3f`.
+
 The original Qwen3.5-2B control also passed after all its files were
 reverified. It returned `Paris.` with 16 token IDs in 9.804 seconds
 including compilation and loading. Native pressure stayed normal

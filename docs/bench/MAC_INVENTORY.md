@@ -682,6 +682,23 @@ receipt SHA-256 is `fa8a2b10bee033bd09d4be53aa5869d499497b36aefd45e51b51d76599a7
 Use `--review-discovery` with the native Pi continuation command to
 reproduce the two reviewer arms.
 
+#### Review one approved file and line range
+
+The M5 Pro passed one fresh Pi 1.10.0 review with the approved
+repository-relative path, offset 14 and limit 42 supplied in the task.
+The stock `read` tool, source bytes, answer rubric, 8K Qwen4 oMLX profile
+and sampling limits matched the read-only discovery arm. Pi read lines
+14–55 byte for byte with one tool call, made zero tool errors and returned
+all five expected answers in 19.94 seconds including cold load.
+All 41 memory samples were normal and sampled swap stayed flat. The
+private listener and accelerator leases released and the temporary
+verified image was removed.
+
+Use `--review-explicit-source` with the same native Pi continuation command
+to reproduce the file-scoped review. Repository-wide discovery had tool
+errors in both separate arms above. The passing result receipt SHA-256 is
+`59bd2fe1eab9287db9efa806af816e68f7d905c0105fbee805b57573a34e3e2a`.
+
 #### Private Mac GPU service
 
 `scripts/hos-mac-gpu` manages the same Qwen4 GGUF and Splash profile in an

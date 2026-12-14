@@ -31,6 +31,7 @@ from private_hos_scoped_q8_worker import native_export
 
 
 SOCKETS = {lane: Path(f"/native-chain-{lane}.sock") for lane in ("gpu", "npu")}
+ORDINARY_RUNTIME = Path("/ordinary-npu-runtime")
 MODELS = {"gpu": "hos-qwen4", "npu": NPU_MODEL}
 TITLE_MODEL = "native-chain-title"
 GPU_ACK = "The approved native explorer was started."
@@ -58,11 +59,16 @@ class ChainGateway(StaticGateway):
             length = int(self.headers.get("Content-Length", "0"))
             require(self.path == ROUTE and 0 < length <= 512 * 1024
                     and not self.headers.get("Transfer-Encoding"), "unexpected private model route")
-            payload = json.loads(self.rfile.read(length))
-            stream = state.trial.reply(state.lane, payload)
+            raw = self.rfile.read(length)
+            require(len(raw) == length, "incomplete private model request")
+            payload = json.loads(raw)
+            if state.lane == "npu" and state.trial.ordinary_npu:
+                status, content_type, stream = state.trial.ordinary_reply(payload, raw)
+            else:
+                status, content_type, stream = 200, "text/event-stream", state.trial.reply(state.lane, payload)
             state.posts.append("accepted")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(stream)))
             self.end_headers()
             self.wfile.write(stream)
@@ -72,7 +78,8 @@ class ChainGateway(StaticGateway):
 
 
 class Chain:
-    def __init__(self):
+    def __init__(self, *, ordinary_npu=False):
+        self.ordinary_npu = ordinary_npu
         self.errors = []
         self.lock = threading.Lock()
         self.turns = dict.fromkeys(SOCKETS, 0)
@@ -84,6 +91,8 @@ class Chain:
         self.checkout = checkout
         self.gpu_gateway = gateway
         gateway.lane, gateway.trial = "gpu", self
+        if self.ordinary_npu:
+            env["XDG_RUNTIME_DIR"] = str(ORDINARY_RUNTIME)
         with Path(env["HOS_HOST_ENV"]).open("a") as host:
             host.write(f"{OPT_IN}=/opencode\n")
         config = json.loads((SCRIPTS.parent / "config/opencode.json").read_bytes())
@@ -196,6 +205,42 @@ class Chain:
         self.call_ids[lane], self.stream_hashes[lane] = identifier, sha(stream)
         return stream
 
+    def ordinary_reply(self, payload, raw):
+        model = payload.get("model")
+        require(model == NPU_MODEL and payload.get("stream") is True
+                and "gpu" in self.intervals, "ordinary NPU request preceded verified GPU tool completion")
+        self.check_child()
+        tools = [entry for entry in payload.get("tools") or [] if entry["function"]["name"] == "shell"]
+        results = [row for row in payload["messages"] if row["role"] == "tool"]
+        with self.lock:
+            turn = self.turns["npu"]
+            if tools:
+                users = [row["content"] for row in payload["messages"] if row["role"] == "user"]
+                require(turn < 2 and len(results) == turn and len(users) == 1 and is_prompt(users[0], NPU_PROMPT)
+                        and len(tools) == 1,
+                        "ordinary OpenCode changed the approved task or tool sequence")
+                self.turns["npu"] += 1
+            else:
+                require(not payload.get("tools") and self.titles["npu"] < 2, "unexpected ordinary auxiliary request")
+                self.titles["npu"] += 1
+        if tools and turn:
+            (result,) = results
+            require(result.get("tool_call_id") == self.call_ids["npu"], "ordinary OpenCode returned another tool result")
+            self.report_id, = re.findall(r"stored report ([a-f0-9]{32})", json.dumps(result.get("content")))
+        started = time.monotonic_ns()
+        with closing(UnixHTTPConnection(SOCKETS["npu"])) as relay:
+            relay.timeout = 70
+            relay.request("POST", ROUTE, raw, {"Content-Type": "application/json"})
+            with relay.getresponse() as response:
+                status, content_type = response.status, response.getheader("Content-Type", "application/json")
+                stream = response.read(MAX_STREAM + 1)
+        require(len(stream) <= MAX_STREAM and (status == 200 and stream.rstrip().endswith(b"data: [DONE]")
+                or not tools and status == 400), "ordinary NPU returned an invalid completion")
+        if tools and turn == 0:
+            self.intervals["npu"] = [started, time.monotonic_ns()]
+            self.call_ids["npu"], self.stream_hashes["npu"] = matched_tool_call(stream, self.worker), sha(stream)
+        return status, content_type, stream
+
     def run(self, root, worker, env, native, controller, attempt):
         self.worker, self.native, self.controller = worker, native, controller
         self.launcher = load_launcher()
@@ -237,15 +282,18 @@ class Chain:
 
         child = wait_for(finished, "the bounded native delegation chain did not complete", seconds=320)
         action = self.applied()
-        text = native("read", child["address"], "--json", "--lines", "140")["text"]
+        text = native("read", child["address"], "--json", "--lines", "1200" if self.ordinary_npu else "140")["text"]
+        native_reply = ("".join(text.split()).count('"type":"step_finish"') == 2 if self.ordinary_npu else NPU_ACK in text)
         require(child.get("reason") == "exited" and child.get("exit_code") == 0 and child.get("parent") == self.pin["terminal"]
                 and f"{self.core_id}:{child['address']}" == action["reference"]
                 and child["cwd"] == str(self.worker) and child["name"] == NAME
-                and f"stored report {self.report_id}" in text and NPU_ACK in text, "native child report or final acknowledgement missing")
+                and f"stored report {self.report_id}" in " ".join(text.split()) and native_reply,
+                "native child report or final acknowledgement missing")
         self.verify(root, env, action)
         return {"gpu_request_interval_ns": self.intervals["gpu"], "npu_request_interval_ns": self.intervals["npu"],
-                "gpu_relayed_requests": 1, "npu_relayed_requests": 1, "gpu_tool_stream_sha256": self.stream_hashes["gpu"],
-                "npu_tool_stream_sha256": self.stream_hashes["npu"], "scripted_final_acknowledgements": True,
+                "gpu_relayed_requests": 1, "npu_relayed_requests": 2 + self.titles["npu"] if self.ordinary_npu else 1,
+                "gpu_tool_stream_sha256": self.stream_hashes["gpu"], "npu_tool_stream_sha256": self.stream_hashes["npu"],
+                "scripted_final_acknowledgements": not self.ordinary_npu,
                 "native_send_turn": submitted["turn"], "spawn_reference": action["reference"], "report_id": self.report_id,
                 "report_generation": self.generation, "gpu_parent_slot_preserved": True, "independent_npu_slot_released": True}
 
@@ -278,10 +326,10 @@ class Chain:
                     "native trial modified a checkout")
 
 
-def capsule(outside_netns):
+def capsule(outside_netns, *, ordinary_npu=False):
     require(outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
             and all(path.is_socket() for path in SOCKETS.values()), "private loopback and both exact Unix relays are required")
-    trial = Chain()
+    trial = Chain(ordinary_npu=ordinary_npu)
     with ExitStack() as stack:
         gateway = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 18091), ChainGateway))
         gateway.lane, gateway.trial, gateway.posts = "npu", trial, []
@@ -299,9 +347,10 @@ def capsule(outside_netns):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--outside-netns", required=True)
+    parser.add_argument("--ordinary-npu", action="store_true")
     args = parser.parse_args()
     try:
-        print(json.dumps(capsule(args.outside_netns)))
+        print(json.dumps(capsule(args.outside_netns, ordinary_npu=args.ordinary_npu)))
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, sp.SubprocessError) as error:
         print(f"private native chain capsule: {error}", file=sys.stderr)
         return 1

@@ -99,10 +99,13 @@ def wait_ready(probe, verify, stopped, timeout):
 
 
 class Host:
-    def __init__(self, scratch, profile, flm, stopped):
+    def __init__(self, scratch, profile, flm, stopped, *, verify_experiment=None):
         self.root, self.stopped = scratch, stopped
         self.hos = runpy.run_path(str(SCRIPTS / "hos"))
-        self.hos["require_exclusive_experiment_fds"]("Native scoped chain")
+        self.verify_experiment = verify_experiment or (
+            lambda hos: hos["require_exclusive_experiment_fds"]("Native scoped chain")
+        )
+        self.verify_experiment(self.hos)
         require(not os.environ.get("HOS_HOST_ENV"), "use --gpu-profile with an unmodified host environment")
         self.site = self.hos["host_env"]()
         self.npu_proof = runpy.run_path(str(BENCH / "npu-qualification.py"))
@@ -167,7 +170,7 @@ class Host:
 
     @contextmanager
     def owned(self, lane):
-        self.hos["require_exclusive_experiment_fds"]("Native scoped chain")
+        self.verify_experiment(self.hos)
         self.check_cold()
         self.memory()
         h = self.hos
@@ -180,7 +183,7 @@ class Host:
                     model = stack.enter_context(self.gpu_process() if lane == "gpu" else self.npu_process())
                 yield model
         finally:
-            self.hos["require_exclusive_experiment_fds"]("Native scoped chain cleanup")
+            self.verify_experiment(self.hos)
             self.check_cold()
 
     def gpu_inspect(self, reference, name, tag):

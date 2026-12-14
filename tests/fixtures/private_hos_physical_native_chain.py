@@ -199,9 +199,9 @@ class PrivateUnixServer(socketserver.UnixStreamServer):
         return conn, peer
 
 
-def add_relays(stack, root, chain):
+def add_relays(stack, root, chain, lanes=PORTS):
     mounts = []
-    for lane in PORTS:
+    for lane in lanes:
         path = root / f"{lane}.sock"
         server = stack.enter_context(PrivateUnixServer(str(path), Relay))
         path.chmod(0o600)

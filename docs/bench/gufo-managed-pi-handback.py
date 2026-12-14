@@ -130,7 +130,8 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
                 return row if row["state"] == "finished" else None
 
             row = restart["await_evidence"](observe, f"private Pi action {action['id']} did not finish")
-            require((row["exit_code"] == 0) is succeeds, f"private Pi action {action['id']} exited {row['exit_code']}")
+            require(row.get("reason") == "exited" and type(row.get("exit_code")) is int
+                    and (row["exit_code"] == 0) is succeeds, f"private Pi action {action['id']} did not exit as expected")
             return row
 
         def drained():
@@ -217,6 +218,7 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
         in_flight = restart["await_evidence"](observe_retired, "the retired Pi turn never occupied the ordinary Gufo slot", timeout=60)
         claim_times = claim_in_flight(controller, observe_retired, in_flight, transfer, recovery["id"], local, cloud)
         reject_retired_registration(hos, in_flight[1])
+        require(observe_retired() == in_flight, "the retired registration did not stay live through the gateway fence check")
         mcp(local_env, "hos_spawn", retired, fenced=True)
         finished(old_action, succeeds=False)
         drained()

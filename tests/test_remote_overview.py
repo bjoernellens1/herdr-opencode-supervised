@@ -2,6 +2,8 @@
 
 import base64
 from contextlib import closing, contextmanager, redirect_stdout
+import ctypes
+import errno
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -38,6 +40,85 @@ def terminal(address, *, action="spawn-approved", cwd=WORKTREE):
     return {"address": address, "state": "live", "name": "worker", "cwd": cwd, "argv": ["private-command"],
             "status": {"state": "idle"}, "labels": {"hos-project": "private-project", "hos-action": action,
                                                     "hos-worktree": WORKTREE_SHA}}
+
+
+class HerdrSocketCredentials(unittest.TestCase):
+    @contextmanager
+    def owned_listener(self):
+        with tempfile.TemporaryDirectory(prefix="hc-auth-", dir="/tmp") as root, \
+                socket.socket(socket.AF_UNIX) as server:
+            path = Path(root) / "core.sock"
+            server.bind(str(path))
+            server.listen()
+            with patch.object(hos, "herdr_status_socket", return_value=path):
+                yield path
+
+    def darwin_credentials(self, uid):
+        def getpeereid(fd, euid, egid):
+            self.assertGreaterEqual(fd, 0)
+            ctypes.cast(euid, ctypes.POINTER(ctypes.c_uint32)).contents.value = uid
+            ctypes.cast(egid, ctypes.POINTER(ctypes.c_uint32)).contents.value = os.getegid()
+            return 0
+
+        return getpeereid
+
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "native credentials require Linux or Darwin")
+    def test_native_credentials_accept_owned_listener(self):
+        with self.owned_listener(), hos.authenticated_herdr_connection(1) as (connection, _):
+            self.assertGreaterEqual(connection.fileno(), 0)
+
+    def test_darwin_reads_native_effective_uid_and_refuses_mismatch(self):
+        for uid in (os.geteuid(), os.geteuid() + 1):
+            with self.subTest(uid=uid), self.owned_listener(), patch.object(hos.sys, "platform", "darwin"):
+                getpeereid = self.darwin_credentials(uid)
+                with patch.object(ctypes, "CDLL", return_value=SimpleNamespace(getpeereid=getpeereid)) as load:
+                    if uid == os.geteuid():
+                        with hos.authenticated_herdr_connection(1) as (connection, _):
+                            self.assertGreaterEqual(connection.fileno(), 0)
+                    else:
+                        with self.assertRaisesRegex(OSError, "socket identity changed"):
+                            with hos.authenticated_herdr_connection(1):
+                                self.fail("accepted a different effective UID")
+                load.assert_called_once_with("/usr/lib/libSystem.B.dylib", use_errno=True)
+                self.assertEqual(getpeereid.argtypes, (ctypes.c_int, ctypes.POINTER(ctypes.c_uint32),
+                                                     ctypes.POINTER(ctypes.c_uint32)))
+                self.assertEqual(getpeereid.restype, ctypes.c_int)
+
+    def test_darwin_query_errors_are_not_accepted(self):
+        def getpeereid(*_):
+            return -1
+
+        with self.owned_listener(), patch.object(hos.sys, "platform", "darwin"), \
+                patch.object(ctypes, "CDLL", return_value=SimpleNamespace(getpeereid=getpeereid)), \
+                patch.object(ctypes, "get_errno", return_value=errno.ENOTCONN):
+            with self.assertRaises(OSError) as raised:
+                with hos.authenticated_herdr_connection(1):
+                    self.fail("accepted a failed native credential query")
+            self.assertEqual(raised.exception.errno, errno.ENOTCONN)
+
+    def test_unavailable_native_binding_and_unsupported_platform_are_refused(self):
+        for platform, message in (("darwin", "getpeereid is unavailable"), ("freebsd", "unsupported on this platform")):
+            with self.subTest(platform=platform), self.owned_listener(), \
+                    patch.object(hos.sys, "platform", platform), patch.object(ctypes, "CDLL", return_value=object()):
+                with self.assertRaisesRegex(OSError, message):
+                    with hos.authenticated_herdr_connection(1):
+                        self.fail("accepted a socket without native peer credentials")
+
+    def test_darwin_refuses_socket_inode_replaced_after_connect(self):
+        with self.owned_listener() as path, socket.socket(socket.AF_UNIX) as replacement, \
+                patch.object(hos.sys, "platform", "darwin"):
+            read_uid = self.darwin_credentials(os.geteuid())
+
+            def getpeereid(*args):
+                path.rename(path.with_suffix(".old"))
+                replacement.bind(str(path))
+                replacement.listen()
+                return read_uid(*args)
+
+            with patch.object(ctypes, "CDLL", return_value=SimpleNamespace(getpeereid=getpeereid)):
+                with self.assertRaisesRegex(OSError, "socket identity changed"):
+                    with hos.authenticated_herdr_connection(1):
+                        self.fail("accepted a renamed socket path")
 
 
 class RemoteOverview(unittest.TestCase):

@@ -3,6 +3,7 @@ function, and the hos-quota-hook adapters. All state goes to a temp dir via
 HOS_SUPERVISOR_STATE_DIR; no real hc, no network, CPU-only."""
 import importlib.machinery, importlib.util, json, os, select, sqlite3, subprocess, sys, tempfile, textwrap, time, unittest
 import io
+import hashlib
 import runpy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr
@@ -25,6 +26,8 @@ HOOK_STORE_FIXTURE = textwrap.dedent("""
 CLAUDE_STOP = {"hook_event_name": "Stop", "session_id": "s1", "stop_hook_active": False,
                "last_assistant_message": "Finished."}
 CLAUDE_LIMIT = {"hook_event_name": "StopFailure", "session_id": "s1", "error": "rate_limit"}
+ENROLLED_CLAUDE_SESSION = "550e8400-e29b-41d4-a716-446655440000"
+FOREIGN_CLAUDE_SESSION = "550e8400-e29b-41d4-a716-446655440001"
 
 _ld = importlib.machinery.SourceFileLoader("hos_sup_quota", str(SUP))
 _spec = importlib.util.spec_from_loader("hos_sup_quota", _ld)
@@ -603,6 +606,157 @@ class SignalLogCLI(QuotaBase):
         stage = ("handback-stage", "--attempt", attempt["id"], "--holder", "local-supervisor", "--generation", "2",
                  "--checkpoint-sequence", "1", "--pending", "preserve", "--approve", "--recovery-signal")
         return pin, exhausted, stage
+
+    def enrolled_claude_owner(self):
+        self.env.update(HOS_SUPERVISOR_PROJECT="claude-enrolled-quota", HOS_SUPERVISOR_AUTO_FAILOVER="1",
+                        GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        self.sup("init", "--holder", "claude:original")
+        return dict(self.env, HOS_SUPERVISOR_ID="claude:original", HOS_SUPERVISOR_GEN="1")
+
+    def enroll_claude_quota_session(self):
+        repo, native = self.state.parent / "repo", self.state.parent / "claude"
+        repo.mkdir()
+        native.mkdir()
+        plan = b"# Fixture\n\n- [~] Review the recovery {#recover}\n  by: reviewer\n"
+        (repo / "PLAN.md").write_bytes(plan)
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=HOS Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                cwd=repo, env=self.env, text=True, timeout=5,
+            ).strip()
+
+        git("init", "-q")
+        git("commit", "--allow-empty", "-qm", "approved revision")
+        checkpoint = {"repository": "team/hos", "revision": git("rev-parse", "HEAD"),
+                      "plan": {"path": "PLAN.md", "sha256": hashlib.sha256(plan).hexdigest()},
+                      "tasks": [{"id": "recover", "title": "Review the recovery", "state": "active",
+                                 "acceptance": ["Keep the original quota session."]}],
+                      "assignments": [{"name": "reviewer", "task": "recover", "source": "claude", "session": None}],
+                      "pending_decisions": [], "evidence": []}
+        self.save_claude_quota_checkpoint(checkpoint, "claude:original", "1", "0")
+        original = self.sup_json(
+            "cloud-session-enroll", "--source", "claude", "--holder", "claude:original", "--generation", "1",
+            "--expect-sequence", "1", "--task", "recover", "--assignment", "reviewer", "--repo", str(repo),
+            "--worktree", str(repo), "--provider-root", str(native), "--approve",
+        )
+        command = [sys.executable, str(SUP), "cloud-session-bind", "--source", "claude", "--holder", "claude:original",
+                   "--generation", "1", "--enrollment", original["id"]]
+        hook = {"hook_event_name": "SessionStart", "session_id": ENROLLED_CLAUDE_SESSION, "source": "startup",
+                "cwd": str(repo), "transcript_path": str(native / f"{ENROLLED_CLAUDE_SESSION}.jsonl")}
+        bound = subprocess.run(command, input=json.dumps(hook), env=self.env, text=True, capture_output=True, timeout=5)
+        self.assertEqual(bound.returncode, 0, bound.stderr)
+        self.assertEqual(json.loads(bound.stdout)["session"], ENROLLED_CLAUDE_SESSION)
+        return checkpoint
+
+    def save_claude_quota_checkpoint(self, checkpoint, holder, generation, previous):
+        result = subprocess.run(
+            [sys.executable, str(SUP), "handover-save", "--holder", holder, "--generation", generation,
+             "--expect-sequence", previous], input=json.dumps(checkpoint), env=self.env, text=True,
+            capture_output=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def enrolled_claude_takeover(self):
+        env = self.enrolled_claude_owner()
+        checkpoint = self.enroll_claude_quota_session()
+        self.hook("claude", json.dumps(dict(CLAUDE_LIMIT, session_id=FOREIGN_CLAUDE_SESSION)), "--pinned", env=env)
+        self.assertEqual(self.signal_rows(), [])
+        self.hook("claude", json.dumps(dict(CLAUDE_LIMIT, session_id=ENROLLED_CLAUDE_SESSION)), "--pinned", env=env)
+        settings = ("--source", "claude", "--cloud-holder", "claude:original", "--local-holder", "local-supervisor",
+                    "--generation", "1", "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}',
+                    "--verified-feed")
+        planned = self.sup_json("activation-plan", *settings)
+        attempt = self.sup_json("activation-reserve", *settings, "--signal-id", str(planned["signal_id"]))["attempt"]
+        receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        active = self.sup_json("activation-finalize", "--receipt",
+                               json.dumps(dict(receipt, outcome="ready", terminal="fixture-local")))
+        self.assertEqual(active["state"], "active")
+        checkpoint["assignments"][0]["session"] = ENROLLED_CLAUDE_SESSION
+        self.save_claude_quota_checkpoint(checkpoint, "local-supervisor", "2", "1")
+        return env, attempt["id"], planned["signal_id"]
+
+    def test_enrolled_claude_quota_refuses_other_threads_and_accepts_exact_native_hooks(self):
+        env, attempt, exhausted = self.enrolled_claude_takeover()
+        for event in (CLAUDE_LIMIT, CLAUDE_STOP):
+            self.hook("claude", json.dumps(dict(event, session_id=FOREIGN_CLAUDE_SESSION)), "--pinned", env=env)
+        self.assertEqual([row["id"] for row in self.signal_rows()], [exhausted])
+        self.hook("claude", json.dumps(dict(CLAUDE_STOP, session_id=ENROLLED_CLAUDE_SESSION)), "--pinned", env=env)
+        rows = self.signal_rows()
+        self.assertEqual([row["kind"] for row in rows], ["quota_exhausted", "quota_recovered"])
+        self.assertEqual(json.loads(rows[1]["detail"]), {"session_id": ENROLLED_CLAUDE_SESSION})
+        handback = ("--attempt", attempt, "--generation", "2", "--checkpoint-sequence", "2", "--approve")
+        self.sup_json("handback-stage", *handback, "--holder", "local-supervisor", "--pending", "preserve",
+                      "--recovery-signal", str(rows[1]["id"]))
+        for event in (CLAUDE_LIMIT, CLAUDE_STOP):
+            self.hook("claude", json.dumps(dict(event, session_id=FOREIGN_CLAUDE_SESSION)), "--pinned", env=env)
+        claim = ("handback-claim", *handback, "--holder", "claude:original")
+        self.assertEqual(self.sup_json(*claim)["owner"]["generation"], 3)
+        self.assertEqual(self.sup_json(*claim)["owner"]["generation"], 3)
+        self.assertEqual(self.signal_rows(), rows)
+        self.assertEqual([row["event"] for row in self.sup_json("journal")].count("managed_handback_claimed"), 1)
+
+    def test_verified_claude_activation_refuses_preexisting_foreign_feed_after_enrollment(self):
+        env = self.enrolled_claude_owner()
+        self.hook("claude", json.dumps(dict(CLAUDE_LIMIT, session_id=FOREIGN_CLAUDE_SESSION)), "--pinned", env=env)
+        foreign, = self.signal_rows()
+        self.enroll_claude_quota_session()
+        settings = ("--source", "claude", "--cloud-holder", "claude:original", "--local-holder", "local-supervisor",
+                    "--generation", "1", "--lanes", '{"gpu":{"state":"ready","profile":"q8","qualified":true}}')
+        manual = self.sup_json("activation-plan", *settings)
+        self.assertEqual(manual["signal_id"], foreign["id"])
+        self.assertEqual(self.sup_json("activation-plan", *settings, "--verified-feed"),
+                         {"status": "idle", "reason": "unverified_quota_feed"})
+        self.assertEqual(self.sup_json("activation-reserve", *settings, "--verified-feed", "--signal-id", str(foreign["id"])),
+                         {"status": "idle", "reason": "unverified_quota_feed"})
+        self.assertIsNone(self.sup_json("activation-status"))
+        self.hook("claude", json.dumps(dict(CLAUDE_LIMIT, session_id=ENROLLED_CLAUDE_SESSION)), "--pinned", env=env)
+        accepted = self.sup_json("activation-plan", *settings, "--verified-feed")
+        selected = self.signal_rows()[-1]
+        self.assertEqual(accepted["observed_signal_id"], selected["id"])
+        attempt = self.sup_json("activation-reserve", *settings, "--verified-feed",
+                                "--signal-id", str(accepted["signal_id"]))["attempt"]
+        receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        finalize = ("activation-finalize", "--receipt", json.dumps(dict(receipt, outcome="ready", terminal="fixture-local")))
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE signals SET detail=? WHERE id=?", (foreign["detail"], selected["id"]))
+            db.execute("UPDATE quota_owner_pins SET natural_key=? WHERE signal_id=?",
+                       (f"{FOREIGN_CLAUDE_SESSION}|rate_limit", selected["id"]))
+        refused = self.sup_json(*finalize)
+        self.assertEqual((refused["state"], refused["reason"]), ("needs_reconciliation", "quota_signal_changed"))
+        self.assertEqual(self.sup_json("owner")["state"], "activation_pending")
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE signals SET detail=? WHERE id=?", (selected["detail"], selected["id"]))
+            db.execute("UPDATE quota_owner_pins SET natural_key=? WHERE signal_id=?",
+                       (f"{ENROLLED_CLAUDE_SESSION}|rate_limit", selected["id"]))
+        self.assertEqual(self.sup_json(*finalize)["state"], "active")
+
+    def test_verified_claude_handback_refuses_persisted_foreign_matched_pair(self):
+        env, attempt, exhausted = self.enrolled_claude_takeover()
+        self.hook("claude", json.dumps(dict(CLAUDE_STOP, session_id=ENROLLED_CLAUDE_SESSION)), "--pinned", env=env)
+        first, recovered = self.signal_rows()
+        self.assertEqual(first["id"], exhausted)
+        handback = ("--attempt", attempt, "--generation", "2", "--checkpoint-sequence", "2", "--approve")
+        stage = ("handback-stage", *handback, "--holder", "local-supervisor", "--pending", "preserve",
+                 "--recovery-signal", str(recovered["id"]))
+        claim = ("handback-claim", *handback, "--holder", "claude:original")
+
+        def set_recorded_session(session):
+            with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+                for row in (first, recovered):
+                    detail = dict(json.loads(row["detail"]), session_id=session)
+                    db.execute("UPDATE signals SET detail=? WHERE id=?", (json.dumps(detail), row["id"]))
+
+        set_recorded_session(FOREIGN_CLAUDE_SESSION)
+        self.assertIn("no matching fresh recovery", self.sup(*stage, expect=4).stderr)
+        self.assertEqual(self.sup_json("owner")["state"], "active")
+        set_recorded_session(ENROLLED_CLAUDE_SESSION)
+        staged = self.sup_json(*stage)
+        set_recorded_session(FOREIGN_CLAUDE_SESSION)
+        self.assertIn("no matching fresh recovery", self.sup(*claim, expect=4).stderr)
+        self.assertEqual(self.sup_json("owner"), staged["owner"])
+        set_recorded_session(ENROLLED_CLAUDE_SESSION)
+        self.assertEqual(self.sup_json(*claim)["owner"]["generation"], 3)
 
     def test_original_pinned_claude_session_can_recover_during_local_takeover(self):
         pin, exhausted, stage = self.pinned_claude_takeover()

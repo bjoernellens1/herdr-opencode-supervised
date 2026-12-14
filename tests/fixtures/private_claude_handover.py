@@ -311,7 +311,7 @@ def quota_handback_checkpoint(checkout, env, session):
             "pending_decisions": [], "evidence": []}
 
 
-def prepare_quota_handback(supervisor, checkout, cloud, checkpoint, exhaustion):
+def prepare_quota_handback(supervisor, checkout, cloud, checkpoint, exhaustion, *, previous_sequence=0):
     local = "fixture-quota-local"
     reservation = supervisor("activation-reserve", "--source", "claude", "--cloud-holder", cloud,
                              "--local-holder", local, "--generation", "1", "--verified-feed", "--signal-id",
@@ -324,7 +324,7 @@ def prepare_quota_handback(supervisor, checkout, cloud, checkpoint, exhaustion):
     result = supervisor("activation-finalize", "--receipt", json.dumps(dict(receipt, outcome="ready", terminal=terminal)))
     require(result["state"] == "active" and result["generation"] == 2, "private local takeover did not become active")
     local_pin = ("--holder", local, "--generation", "2")
-    saved = supervisor("handover-save", *local_pin, "--expect-sequence", "0", "--checkout", str(checkout),
+    saved = supervisor("handover-save", *local_pin, "--expect-sequence", str(previous_sequence), "--checkout", str(checkout),
                        data=json.dumps(checkpoint))
     supervisor("report", "--worker", "reviewer", "--id", RESUME_REPORT, "--text", RESUME_BODY)
     pending, = supervisor("inbox", "--unacked")
@@ -406,7 +406,7 @@ def prepare_quota_handback(supervisor, checkout, cloud, checkpoint, exhaustion):
     return handback
 
 
-def probe_quota(outside_netns, *, handback=False, repeat_exhaustion=False):
+def probe_quota(outside_netns, *, handback=False, repeat_exhaustion=False, enrolled=False):
     require_private_runtime(outside_netns)
     root = Path("/scratch")
     require(Path.home() == root / "fixture-home", "quota fixture requires a disposable Claude profile")
@@ -452,10 +452,36 @@ def probe_quota(outside_netns, *, handback=False, repeat_exhaustion=False):
     require(all(hooks[event][0]["hooks"][0]["command"] == "hos-quota-hook claude --pinned"
                 for event in ("StopFailure", "Stop")), "fixture needs the bundled pinned quota overlay")
 
+    settings = str(overlay)
+    if enrolled:
+        native_root = Path.home() / ".claude" / "projects" / "-scratch-quota-checkout"
+        native_root.mkdir(parents=True)
+        evidence = root / "quota-evidence"
+        evidence.mkdir(mode=0o700)
+        checkpoint["assignments"][0]["session"] = None
+        supervisor("handover-save", "--holder", holder, "--generation", "1", "--expect-sequence", "0",
+                   "--checkout", str(cwd), data=json.dumps(checkpoint))
+        enrollment_args = ("cloud-session-enroll", "--holder", holder, "--generation", "1", "--source", "claude",
+                           "--expect-sequence", "1", "--task", "quota-handback", "--assignment", "reviewer",
+                           "--repo", str(cwd), "--worktree", str(cwd), "--provider-root", str(native_root), "--approve")
+        enrollment = supervisor(*enrollment_args)
+        checkpoint["assignments"][0]["session"] = session
+        manifest = evidence / "launch.json"
+        with os.fdopen(os.open(manifest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+            json.dump({"project": env["HOS_SUPERVISOR_PROJECT"], "holder": holder, "provider": "claude",
+                       "generation": 1, "state_dir": env["HOS_SUPERVISOR_STATE_DIR"], "worktree": str(cwd),
+                       "evidence_root": str(evidence), "enrollment": enrollment["id"]}, stream)
+        lifecycle = json.loads(subprocess.check_output(
+            (sys.executable, "-I", "-B", str(SCRIPTS / "hos-cloud-session-hook"), "--manifest", str(manifest),
+             "--claude-settings"), cwd=cwd, env=env, text=True, timeout=5,
+        ))
+        lifecycle["hooks"].update(hooks)
+        settings = json.dumps(lifecycle)
+
     handback_proof = {}
     with contextlib.ExitStack() as stack:
         server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), FixtureQuotaMessages))
-        server.reject, server.requests = True, 0
+        server.reject, server.requests = not enrolled, 0
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
         thread.start()
         stack.callback(thread.join, 2)
@@ -466,7 +492,7 @@ def probe_quota(outside_netns, *, handback=False, repeat_exhaustion=False):
             os.chdir(cwd)
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
             os.execve("/claude", ("/claude", "--model", MODEL, "--tools", "", "--strict-mcp-config",
-                      "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "user", "--settings", str(overlay),
+                      "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "user", "--settings", settings,
                       "--session-id", session), env)
         try:
             await_terminal(fd, str(cwd), "Yes,Itrustthisfolder", "entertoconfirm", settle=1)
@@ -474,6 +500,22 @@ def probe_quota(outside_netns, *, handback=False, repeat_exhaustion=False):
             await_terminal(fd, "private-fixture-key", "DoyouwanttousethisAPIkey?", "entertoconfirm", settle=1)
             os.write(fd, b"\x1b[A\r")
             await_terminal(fd, "Claude Code", "/effort")
+            if enrolled:
+                os.write(fd, USER_TEXT.encode())
+                time.sleep(.25)
+                os.write(fd, b"\r")
+                await_terminal(fd, ASSISTANT_TEXT)
+                require(supervisor(*enrollment_args)["session"] == session,
+                        "native SessionStart did not bind the intended quota session")
+                foreign = {"hook_event_name": "StopFailure", "session_id": str(uuid.uuid4()), "error": "rate_limit"}
+                subprocess.run(
+                    (sys.executable, "-I", "-B", str(SCRIPTS / "hos-quota-hook"), "claude", "--pinned"),
+                    cwd=cwd, env=env, input=json.dumps(foreign), text=True, check=True, timeout=5,
+                )
+                require(not supervisor("signals", "--source", "claude"),
+                        "another session under the same holder published a quota signal")
+                server.reject = True
+            requests_before_rejection = server.requests
             os.write(fd, USER_TEXT.encode())
             time.sleep(.25)  # submit separately from the terminal paste
             os.write(fd, b"\r")
@@ -482,11 +524,12 @@ def probe_quota(outside_netns, *, handback=False, repeat_exhaustion=False):
             rejected_requests = server.requests
             require(exhausted.get("status") == "exhausted"
                     and exhausted.get("owner_pin") == {"holder": holder, "generation": 1}
-                    and 1 <= rejected_requests <= 8
+                    and 1 <= rejected_requests - requests_before_rejection <= 8
                     and exhausted.get("detail") == {"error": "rate_limit", "session_id": session},
                     "native StopFailure did not record the exact pinned session")
             if handback:
-                finish_handback = prepare_quota_handback(supervisor, cwd, holder, checkpoint, exhausted["signal_id"])
+                finish_handback = prepare_quota_handback(supervisor, cwd, holder, checkpoint, exhausted["signal_id"],
+                                                         previous_sequence=int(enrolled))
             server.reject = False
             os.write(fd, USER_TEXT.encode())
             time.sleep(.25)
@@ -520,6 +563,8 @@ def probe_quota(outside_netns, *, handback=False, repeat_exhaustion=False):
                 os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
             os.close(fd)
+    if enrolled:
+        handback_proof.update(native_session_start_enrolled_quota_source=True, other_session_hook_refused=True)
     return {"claude": version, "native_stop_failure": "rate_limit", "native_stop_recovery": True,
             "same_pinned_session": True, "linked_exhaustion": True, "loopback_requests": server.requests, **handback_proof}
 
@@ -967,6 +1012,7 @@ def main():
     mode.add_argument("--quota-transition", action="store_true", help="exercise the bundled Claude quota hooks")
     mode.add_argument("--quota-handback", action="store_true", help="use native Claude quota signals to exercise managed handback")
     mode.add_argument("--quota-repeat-exhaustion", action="store_true", help="refuse staged handback after a second native 429")
+    mode.add_argument("--enrolled-quota-handback", action="store_true", help="bind the native quota hooks to the enrolled session")
     mode.add_argument("--handback-resume", action="store_true", help="resume the original native session after handback")
     mode.add_argument("--attested-handback-resume", action="store_true", help="verify the native resume hook and scoped MCP fence")
     mode.add_argument("--operator-handback-resume", action="store_true", help="verify the operator launcher after claimed handback")
@@ -987,9 +1033,10 @@ def main():
     if args.lose_ack_reply and not args.operator_npu_dispatch:
         parser.error("--lose-ack-reply requires --operator-npu-dispatch")
     if args.outside_netns:
-        if args.quota_handback or args.quota_repeat_exhaustion:
+        if args.quota_handback or args.quota_repeat_exhaustion or args.enrolled_quota_handback:
             print(json.dumps(probe_quota(args.outside_netns, handback=True,
-                                         repeat_exhaustion=args.quota_repeat_exhaustion), indent=2))
+                                         repeat_exhaustion=args.quota_repeat_exhaustion,
+                                         enrolled=args.enrolled_quota_handback), indent=2))
             return 0
         if (args.attested_handback_resume or args.operator_handback_resume or args.operator_pi_refusal
                 or args.operator_pi_dispatch or args.operator_npu_dispatch):
@@ -1024,6 +1071,8 @@ def main():
             argv.append("--quota-handback")
         if args.quota_repeat_exhaustion:
             argv.append("--quota-repeat-exhaustion")
+        if args.enrolled_quota_handback:
+            argv.append("--enrolled-quota-handback")
         if args.handback_resume:
             argv.append("--handback-resume")
         if args.attested_handback_resume:

@@ -981,6 +981,19 @@ def recovery_exhaustion(db, project, source, now, *, require_authority=False):
     return None
 
 
+def claude_quota_matches_enrollment(db, project, pin, detail):
+    row = db.execute("SELECT holder, session FROM cloud_session_enrollments WHERE project=? AND generation=?",
+                     (project, pin[1])).fetchone()
+    if row is None:
+        return True
+    try:
+        observed = handover_json(detail)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return (row["holder"] == pin[0] and handover_match(row["session"], CLOUD_SESSION)
+            and isinstance(observed, dict) and observed.get("session_id") == row["session"])
+
+
 def claude_recovery_matches_session(detail, *exhaustions):
     try:
         recovered = handover_json(detail)
@@ -1163,6 +1176,11 @@ def cmd_signal(args):
         row = owner_row(db, args.project)
         generation = row["generation"] if row else 0
         if args.expect_unmanaged and row is not None:
+            db.rollback()
+            print(json.dumps({"stale": True}))
+            return EXIT_OK
+        if (args.source == "claude" and pinned and args.kind in QUOTA_KINDS
+                and not claude_quota_matches_enrollment(db, args.project, pin, detail)):
             db.rollback()
             print(json.dumps({"stale": True}))
             return EXIT_OK
@@ -1499,6 +1517,8 @@ def verified_activation_feed(db, project, source, now, pin, signal_id):
     if newest is None or newest["kind"] != "quota_exhausted" or now - newest["ts"] >= DEFAULT_QUOTA_MAX_AGE:
         return None, "no_current_exhaustion"
     if signal_id is None or not is_verified_feed_row(newest, source, pin):
+        return None, "unverified_quota_feed"
+    if source == "claude" and not claude_quota_matches_enrollment(db, project, pin, newest["detail"]):
         return None, "unverified_quota_feed"
     if source == "codex" and any(window["resetsAt"] <= now
                                  for window in json.loads(newest["detail"])["windows"].values()):
@@ -2433,7 +2453,11 @@ def require_handback_recovery(db, activation, signal_id, now, *, require_fresh=T
             or (row["original_scope"] is not None and
                 (row["observed_scope"], row["recovery_scope"]) != (row["original_scope"], row["original_scope"]))
             or (activation["source"] == "claude" and row["verified_feed"] is not None
-                and not claude_recovery_matches_session(row["recovered_detail"], row["exhausted_detail"], row["issued_detail"]))):
+                and (not claude_recovery_matches_session(row["recovered_detail"], row["exhausted_detail"],
+                                                       row["issued_detail"])
+                     or not claude_quota_matches_enrollment(db, activation["project"],
+                                                          (activation["cloud_holder"], activation["cloud_generation"]),
+                                                          row["recovered_detail"])))):
         raise Conflict("original cloud source has no matching fresh recovery linked to its exhaustion")
     expiry = None
     if require_fresh and activation["source"] == "codex" and row["recovery_scope"] is not None:

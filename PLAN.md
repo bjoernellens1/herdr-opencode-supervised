@@ -79,7 +79,7 @@ files: [scripts/gpu-server, scripts/hos-gateway, scripts/hos, scripts/hos-dash, 
 Reference: [evidence and runtime notes](docs/bench/GUFO_STALL_REPLAY.md).
 - [~] Qualify native GPU watchdog and device-loss recovery {#watchdog-native}
   by: codex
-  tech: The native 300 s watchdog and cache-free typed recovery passed. HOS now holds the lane and fences requests while cleanup is unverified. Cached typed recovery remains open after the 1 GiB wedge. A PCI reset requires a maintenance window for the desktop GPU. See docs/bench/GUFO_STALL_REPLAY.md.
+  tech: The native 300 s watchdog and cache-free typed recovery passed. HOS now holds the lane and fences requests while cleanup is unverified. Deferred: cached typed recovery needs a candidate with a relevant runtime fix. A PCI reset needs a separate desktop maintenance window. See docs/bench/GUFO_STALL_REPLAY.md.
 - [x] Implement GPU gateway request deadlines and meaningful-progress detection {#watchdog-impl}
   by: gateway-watchdog
 - [x] Test long prefill, reasoning/tool streaming, stalls, bounded cancel, shared-user protection and reservation interactions {#watchdog-tests}
@@ -237,9 +237,9 @@ files: [scripts/hos-supervisor, scripts/hos-activate, scripts/hos-mcp, config/**
 Reference: [evidence and runtime notes](docs/bench/HOS_LOCAL_FIRST_PILOT.md).
 - [x] Add explicit cloud-only, auto-failover, local-first and local-only policies with enforced authority boundaries {#local-first-policy}
   by: cloud-vision
-- [~] Compare matched cloud-first/local-first HOS work and preserve continuity through approved escalation {#local-first-eval}
-  by: cloud-vision
-  tech: Cloud-first stays the default. The physical Pi E1 arm failed its tool rule. S3 preserved custody through physical Pi G1 and scripted Codex G2. An authenticated local-first G2 comparison is deferred until it can change promotion. See docs/bench/HOS_LOCAL_FIRST_PILOT.md.
+- [x] Compare cloud-first and local-first supervision on the frozen HOS pilot {#local-first-eval}
+  by: codex
+  tech: S3 preserved native local-first custody through authenticated Codex acknowledgment. Blind grading passed cloud-first and found incomplete local-first admission reasoning. Strict Pi E1 also failed its tool rule. Keep cloud-first as the default. See docs/bench/HOS_LOCAL_FIRST_PILOT.md.
 
 ## MacBook heterogeneous execution node (P1, independent qualification) {#mac-node}
 needs: [foundation]
@@ -260,7 +260,7 @@ Reference: [evidence and runtime notes](docs/bench/MAC_INVENTORY.md).
   tech: The blinded Qwen3.5 comparison accepted 3/12 at 0.8B and 1/12 at 2B. Both missed warning-pressure escalation. Keep autonomous observation disabled. See docs/bench/MAC_INVENTORY.md.
 - [~] Qualify compiled ANE context and concurrent oMLX residency {#mac-ane-coexist}
   by: codex
-  tech: The pressure guard refused coexistence on the 24 GiB Mac. Keep Core ML sequential with oMLX. Full compiled occupancy and persistent concurrency remain unqualified. See docs/bench/MAC_INVENTORY.md.
+  tech: The pressure guard refused coexistence on the 24 GiB Mac. Keep Core ML sequential with oMLX. Deferred: full compiled occupancy and persistent concurrency remain unqualified. See docs/bench/MAC_INVENTORY.md.
 - [x] Verify the bounded Mac profile and native Herdr lifecycle {#mac-integrate}
   by: codex
   tech: The private native route started the pinned 8K listener, completed a Pi task, stopped its child and verified both leases and image mount were released. See docs/bench/MAC_INVENTORY.md.
@@ -280,7 +280,7 @@ Reference: [evidence and runtime notes](docs/bench/HERDR_PRIVATE_ROUTING.md).
   tech: An approved private Strix-to-Mac Herdr route dispatched one stock Pi worker at a pinned revision and committed its original report after reconnect. The persistent Strix app still needs an enrolled peer for that use. See docs/bench/MAC_INVENTORY.md.
 - [~] Qualify cross-machine authority and failure handling before distributed automatic supervision {#remote-authority}
   by: cloud-sharing
-  tech: The native two-host partition run fenced the old holder and acknowledged one report through a single authoritative ledger. Distributed automatic takeover remains deferred until successor-controller ownership and reconnection are verified. See docs/bench/HERDR_PRIVATE_ROUTING.md.
+  tech: The native two-host partition run fenced the old holder and acknowledged one report through a single authoritative ledger. Deferred: distributed automatic takeover needs successor-controller ownership and reconnection evidence. See docs/bench/HERDR_PRIVATE_ROUTING.md.
 - [x] Surface verified remote host, worker and resource state in existing HOS/Agenttrail overview {#remote-overview}
   by: cloud-sharing
 

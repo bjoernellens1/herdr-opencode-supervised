@@ -950,3 +950,14 @@ Pi transcript inode and acknowledged the committed report once. The
 worker registration and worktree lock released. The scripted provider
 served three requests across the replay. Receipt SHA-256
 `8c28547bbd6dfe49240bca76c1f3a790dd2def13a6deb8d74a5a9f9844c59950`.
+
+### Managed reporting release activation, 2026-12-14
+
+The Strix workstation activated merged revision
+`d0fdfa9acbbbe72203866ae060be6fd54ba02e73` after the milestone CI and
+installer suite passed. The installer created and verified its 74-entry
+rollback snapshot. The installed controller, MCP bridge, launcher, and
+gateway matched the release. The host profile and isolated OpenCode
+configuration digests matched their preflight values. The user gateway
+restarted under a new systemd invocation and `hos doctor` passed.
+[Milestone CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49263273952)

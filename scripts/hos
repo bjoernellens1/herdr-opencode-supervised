@@ -1488,6 +1488,9 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
         LOGS.mkdir(mode=0o700, parents=True, exist_ok=True)
         log = Path(args.log) if getattr(args, "log", None) else LOGS / (uuid.uuid4().hex + ".log")
         print(f"log={log}", flush=True)
+        live_pane = harness == "pi" and getattr(args, "live_pane", False)
+        if live_pane:
+            print(f"Starting the {backend.upper()} Pi worker. Use hos steer {args.name} from a supervisor terminal.", flush=True)
         track("starting", backend=backend)
         offset = log.stat().st_size if log.exists() else 0
         try:
@@ -1521,7 +1524,11 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
                     "Execute the bounded task below; return a short evidence report. ")
             prompt = (lead +
                       "Do not launch GPU/NPU jobs or background processes (accelerators are hidden from your shell).\n\n" + task)
-            with log.open("a" if getattr(args, "log", None) else "x") as out:
+            with contextlib.ExitStack() as output:
+                out = output.enter_context(log.open("a" if getattr(args, "log", None) else "x"))
+                if live_pane:
+                    output.enter_context(follow_pi_pane(log, offset))
+                    output.callback(out.flush)
                 if harness == "pi":
                     # The Pi driver retains the real leases itself and keeps them outside its model sandbox.
                     inherited = [*fds, *checkout_fds]
@@ -1562,9 +1569,10 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
                             snippets.append(part["text"])
                 except (ValueError, AttributeError):
                     continue
-        print("worker_report (untrusted, verify against diff/tests):")
         text = "".join(snippets)[-4000:] or "No recognized text events; inspect the local log."
-        print(text)
+        if not live_pane:
+            print("worker_report (untrusted, verify against diff/tests):")
+            print(text)
         if scoped_pi and rc == 0:
             finish_managed_pi(managed, root, pi_spec, text, pi_intent)
         if harness == "pi" and capture_pi is not None and rc == 0:
@@ -4145,7 +4153,7 @@ def lease_hold(args):
                             state="starting", error=None)
     pi_request = rec["pi_request"] if harness == "pi" and rec["backend"] == "auto" else {}
     ns = argparse.Namespace(worktree=rec["worktree"], task=rec["task_file"], backend=rec["backend"],
-                            role=rec["role"], timeout=rec["timeout"], opencode=rec["opencode"],
+                            role=rec["role"], timeout=rec["timeout"], opencode=rec["opencode"], live_pane=harness == "pi",
                             npu_profile=rec["npu_profile"], log=rec["log"], resume_session=rec.get("resume_turn"),
                             effort=rec.get("effort"), name=rec.get("name") or args.name,
                             harness=harness, pi_options=rec.get("pi_options"), share=rec.get("share", False),
@@ -5355,11 +5363,45 @@ def render_event(line):
         event = json.loads(line)
     except ValueError:
         return line.rstrip()
-    part = event.get("part") if isinstance(event, dict) else None
-    if event.get("type") == "text" and isinstance(part, dict) and isinstance(part.get("text"), str):
+    if not isinstance(event, dict):
+        return line.rstrip()
+    part = event.get("part")
+    if event.get("type") in {"text", "pi_progress"} and isinstance(part, dict) and isinstance(part.get("text"), str):
         return part["text"].rstrip()
     tool = part.get("tool") if isinstance(part, dict) else None
     return f"[{event.get('type')}] {tool}" if tool else f"[{event.get('type')}]"
+
+@contextlib.contextmanager
+def follow_pi_pane(log, offset):
+    """Render the current turn into its pane while retaining the event log."""
+    stopped = threading.Event()
+
+    def follow():
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            while True:
+                finished = stopped.is_set()
+                position = stream.tell()
+                line = stream.readline()
+                if line.endswith(b"\n") or (line and finished):
+                    view = render_event(line.decode(errors="replace"))
+                    safe = "".join(char for char in view if char.isprintable() or char in "\n\t")
+                    if safe:
+                        print(safe, flush=True)
+                    continue
+                if finished:
+                    return
+                stream.seek(position)
+                stopped.wait(.2)
+
+    reader = threading.Thread(target=follow, daemon=True)
+    reader.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        reader.join(timeout=2)
+
 
 def logs(args):
     rec = load_record(args.name)

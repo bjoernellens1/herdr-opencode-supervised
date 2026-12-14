@@ -305,10 +305,10 @@ class PiWorkerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "trusted HOS role policy is missing"):
                 pi.configure(self.root, self.spec)
 
-    def test_pytest_dependencies_are_scoped_to_test_roles(self):
+    def test_python_dependencies_are_scoped_to_test_roles(self):
         site = self.root / ".local/lib/python3.14/site-packages"
         site.mkdir(parents=True)
-        for name in ("pytest", "_pytest", "pluggy", "unrelated"):
+        for name in ("pytest", "_pytest", "pluggy", "pymavlink", "fastcrc", "unrelated"):
             (site / name).mkdir()
         (site / "packaging").symlink_to(self.worktree, target_is_directory=True)
         (site / "auto-load.pth").write_text("import unrelated\n")
@@ -319,20 +319,26 @@ class PiWorkerTests(unittest.TestCase):
             with self.subTest(role=role), patch.object(Path, "home", return_value=self.root), \
                     patch.object(pi.sp, "check_output", return_value=str(site) + "\n") as discover:
                 packages = pi.configure(control, spec)
-                command = pi.sandbox(spec, control, ["/control/shell", "-c", "pytest -q"], pytest_packages=packages)
+                command = pi.sandbox(spec, control, ["/control/shell", "-c", "pytest -q"], test_packages=packages)
                 if role == "reviewer":
                     discover.assert_not_called()
                     self.assertFalse(packages)
                     self.assertFalse((control / "bin").exists())
                     self.assertNotIn("PYTHONPATH", command)
                     continue
-                self.assertEqual({path.name for path in packages}, {"pytest", "_pytest", "pluggy"})
+                self.assertEqual({path.name for path in packages}, {"pytest", "_pytest", "pluggy", "pymavlink", "fastcrc"})
                 self.assertTrue((control / "bin/pytest").stat().st_mode & 0o100)
                 for path in packages:
                     index = command.index(str(path))
-                    self.assertEqual(command[index - 1:index + 2], ["--ro-bind", str(path), "/pytest-deps/" + path.name])
-                self.assertEqual(command[command.index("PYTHONPATH") + 1], "/pytest-deps")
+                    self.assertEqual(command[index - 1:index + 2], ["--ro-bind", str(path), "/test-deps/" + path.name])
+                self.assertEqual(command[command.index("PYTHONPATH") + 1], "/test-deps")
                 self.assertEqual(command[command.index("PYTEST_DISABLE_PLUGIN_AUTOLOAD") + 1], "1")
+                self.assertEqual(command[command.index("PYTEST_ADDOPTS") + 1], "-p no:cacheprovider")
+        (site / "_pytest").rmdir()
+        with patch.object(Path, "home", return_value=self.root), patch.object(
+            pi.sp, "check_output", return_value=str(site) + "\n"
+        ):
+            self.assertEqual(pi.test_user_packages(), (site / "pymavlink", site / "fastcrc"))
 
     def initialize_repo(self):
         for args in (["init", "-q"], ["add", "."],
@@ -573,6 +579,14 @@ class PiWorkerTests(unittest.TestCase):
         for fd in locks:
             fcntl.flock(fd, fcntl.LOCK_EX)
         requests = []
+        progress = threading.Event()
+        observed_before_reply = []
+
+        class Output(io.StringIO):
+            def write(self, text):
+                if "Pi is running bash." in text:
+                    progress.set()
+                return super().write(text)
 
         class FakeGufo(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -581,6 +595,8 @@ class PiWorkerTests(unittest.TestCase):
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.headers.get("X-Session-Id"), request))
+                if len(requests) == 2:
+                    observed_before_reply.append(progress.wait(2))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -619,7 +635,7 @@ class PiWorkerTests(unittest.TestCase):
 
             try:
                 with patch.object(http.client, "HTTPConnection", side_effect=mocked_connection):
-                    output = io.StringIO()
+                    output = Output()
                     first = pi.run(spec, "Mock first turn", output, sys.stderr, timeout=20, lease_fds=locks)
                     self.assertEqual(first.status, 0)
                     self.assertEqual(pi.read_session_id(spec), first.session_id)
@@ -635,6 +651,7 @@ class PiWorkerTests(unittest.TestCase):
         self.assertEqual((self.worktree / "protected.txt").read_text(), "protected\n")
         self.assertEqual((self.worktree / "target.txt").read_text(), "authorized")
         self.assertEqual(len(requests), 12)
+        self.assertEqual(observed_before_reply, [True])
         for sid, request in requests:
             self.assertEqual((sid, request["reasoning_effort"], request["max_tokens"]),
                              (first.session_id, "medium", 16384))

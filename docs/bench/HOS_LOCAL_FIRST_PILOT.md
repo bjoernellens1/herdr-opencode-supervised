@@ -195,6 +195,32 @@ only when the run records verify zero cloud requests. Include all elapsed time a
 tokens from failed attempts in per-accepted-task totals. Two pairs support a
 feasibility decision and a larger follow-up if the outcome merits one.
 
+### S3 cloud-first native capture
+
+The cloud-first runner uses native Codex 0.177.4 at generation 1. Its sparse
+source checkout binds the same revision and index as E1. The model can read the
+frozen S3 assignment, case, partial patch and pending report. A separate
+disposable linked worker checkout holds the real synthetic dirty edit.
+
+```bash
+python3 -B tests/fixtures/private_hos_s3_cloud.py --scripted \
+  --codex "$pinned_codex" --case "$pilot/S3" --output "$s3_cloud_control"
+```
+
+The scripted replay uses one credential-free loopback request. It seals the
+original native usage stream and answer, verifies that the native thread is
+bound to the enrolled assignment, and records identical before and after case
+snapshots. The read-only cloud-first decision leaves the original report
+pending. The waiting experiment is a frozen case fact. This arm makes no
+accelerator requests.
+
+For the separately approved measured run, use `--live --approve-live` in
+place of `--scripted`, supply a fresh output directory, and pass the approved
+identity as `--auth-file "$approved_auth_file" --auth-sha256 "$approved_auth_sha256"`.
+The runner binds that identity read-only to the private Codex home. Its
+read-only model sandbox cannot access the identity or controller state. Only
+the scripted arm has been rehearsed.
+
 ## Private CPU rehearsal
 
 ```bash

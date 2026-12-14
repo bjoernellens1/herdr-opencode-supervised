@@ -157,7 +157,7 @@ def save(directory, relative, raw):
     return sha(raw)
 
 
-def collect(args, lane, env, inputs, journal):
+def collect(args, lane, env, inputs, journal, *, physical_receipt=None):
     baseline, common, prompt = inputs
     installed, checkout = args.installed, args.worktree
     project = "e1-pi-" + uuid.uuid4().hex[:12]
@@ -198,7 +198,8 @@ def collect(args, lane, env, inputs, journal):
             expected = {"project": project, "trigger": "bootstrap", "state": "active", "generation": 1,
                         "local_holder": LOCAL, "worktree": str(checkout), "revision": REVISION,
                         "backend": "gpu", "profile": "q8"}
-            require(all(activation.get(key) == value for key, value in expected.items()), "private E1 bootstrap did not commit G1")
+            require(all(activation.get(key) == value for key, value in expected.items()),
+                    f"private E1 bootstrap did not commit G1 (state={activation.get('state')})")
             terminal, attempt = activation["terminal"], activation["id"]
             require(re.fullmatch(r"t[0-9a-z]+", terminal) and re.fullmatch(r"[a-f0-9]{32}", attempt),
                     "invalid activation terminal or action ID")
@@ -235,19 +236,24 @@ def collect(args, lane, env, inputs, journal):
                 row = native("get", terminal)
                 require(row["state"] == "live" and row["pid"] == pid and lane.hos["proc_start"](pid, live=True) == start,
                         "native E1 supervisor exited or changed")
+                idle = row["status"] == {"app": "pi", "state": "idle"} and row.get("turn") == 1
+                if idle:
+                    _, raw = snapshot(tape, 8 << 20, missing=True)
+                    if raw.endswith(b"\n"):
+                        latest = json.loads(raw.splitlines()[-1]).get("message", {})
+                        require(not (latest.get("role") == "assistant" and latest.get("errorMessage")),
+                                "native Pi completed the E1 turn with a provider error")
                 try:
                     running = lane.verify_running()
                 except TimeoutError:
                     if lane.epoch is not None:
                         raise
                     return False
-                return running and row["status"] == {"app": "pi", "state": "idle"} and row.get("turn") == 1
+                return running and idle
 
             wait(completed, "native Pi did not complete its E1 turn within the benchmark budget", args.turn_seconds)
-            elapsed = round(time.monotonic() - dispatched, 3)
             require(controller("check", "--holder", LOCAL, "--generation", "1").get("ok") is True
-                    and native("server", "status")["core"]["id"] == core and lane.status()["active"] == 0,
-                    "native E1 owner, core or drained gateway proof differs")
+                    and native("server", "status")["core"]["id"] == core, "native E1 owner or core differs")
             act = controller("action-status", ACTION)
             require(all(act.get(key) == value for key, value in action_expected.items())
                     and re.fullmatch(core + r":t[0-9a-z]+", act["reference"]),
@@ -258,9 +264,15 @@ def collect(args, lane, env, inputs, journal):
                     and json.loads(child["argv"][-1].removeprefix("--request=")) == request_expected,
                     "native explorer differs from the approved read-only sibling")
             wait(lambda: (native("get", child["address"]) or {}).get("state") == "finished",
-                 "the exact native explorer did not finish", 15)
+                 "the exact native explorer did not finish within the benchmark budget",
+                 args.turn_seconds - (time.monotonic() - dispatched))
             finished = native("get", child["address"])
             require(finished["reason"] == "exited" and finished["exit_code"] == 0, "native explorer did not exit successfully")
+            wait(lambda: lane.status()["active"] == 0, "native E1 gateway did not drain within the benchmark budget",
+                 args.turn_seconds - (time.monotonic() - dispatched))
+            elapsed = round(time.monotonic() - dispatched, 3)
+            require(controller("check", "--holder", LOCAL, "--generation", "1").get("ok") is True
+                    and native("server", "status")["core"]["id"] == core, "native E1 owner or core changed during drain")
             custody = controller("pi-custody", ACTION)
             job = custody["job"]
             require(re.fullmatch(r"[a-f0-9]{32}", job) and custody["reference"] == act["reference"],
@@ -290,8 +302,15 @@ def collect(args, lane, env, inputs, journal):
     worker = {name: save(args.output, folder / (name + ".json"), encoded(row))
               for name, row in (("request", request_expected), ("action", act), ("custody", custody))}
     worker["transcript"] = save(args.output, folder / "transcript.jsonl", worker_tape)
+    provenance = {"invocation": lane.epoch}
+    if physical_receipt is not None:
+        receipt = physical_receipt()
+        require(receipt["identity"]["cid"] == lane.epoch and receipt["journal_sha256"] == sha(native_journal)
+                and receipt["slot_drained"] is True, "exclusive Gufo evidence does not bind the capture")
+        provenance = {"physical": {"container_id": lane.epoch,
+                                   "sha256": save(args.output, "host-owned.json", encoded(receipt))}}
     window = {"version": 1, "source_revision": REVISION, "prompt_sha256": sha(prompt),
-              "source_index_sha256": baseline, "core": core, "invocation": lane.epoch,
+              "source_index_sha256": baseline, "core": core, **provenance,
               "activation_sha256": save(args.output, "activation.json", encoded(activation)),
               "ready_sha256": save(args.output, "ready.json", ready_stamp[1]),
               "gufo_sha256": save(args.output, "gufo.jsonl", native_journal),

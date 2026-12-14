@@ -2386,7 +2386,7 @@ def run_pi_supervisor(root, name, package, settings, pin, delegation, env):
     if delegation is not None:
         env["HOS_MCP_DELEGATION_WORKTREE"] = str(delegation)
         env["HOS_MCP_PI_PACKAGE"] = str(package)
-        tools.extend(("hos_spawn", "hos_cancel", "hos_send"))
+        tools.extend(("hos_spawn", "hos_cancel", "hos_send", "hos_worker_result"))
 
     def authorize():
         activation = managed_controller(pin, "activation-status", "--attempt", pin["attempt"])

@@ -1,7 +1,7 @@
 import { createConnection } from "node:net";
 import { isAbsolute } from "node:path";
 
-const knownTools = new Set(["hos_handover", "hos_rebind", "hos_spawn", "hos_cancel", "hos_send"]);
+const knownTools = new Set(["hos_handover", "hos_rebind", "hos_spawn", "hos_cancel", "hos_send", "hos_worker_result"]);
 const maxReply = 512 * 1024;
 const unavailable = "HOS bridge unavailable. Check the exact action receipt before retrying.";
 

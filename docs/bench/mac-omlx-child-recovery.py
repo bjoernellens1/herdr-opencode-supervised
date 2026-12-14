@@ -671,7 +671,7 @@ class Fixture:
                       explicit_cold_restart_verified=True, model_requests=0,
                       launchd_runs_before_explicit_restart=1, launchd_runs_after_explicit_restart=2)
 
-    def retire_mounted_orphan_signer(self, signer, profile, record, scratch, leases):
+    def retire_mounted_orphan_signer(self, signer, profile, record, scratch, leases, report):
         deadline = time.monotonic() + 1
         while True:
             try:
@@ -679,12 +679,12 @@ class Fixture:
                 break
             except (OSError, ValueError, sp.SubprocessError):
                 if not present_pid(signer.pid):
-                    return False
+                    return "absent"
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.1)
         if observed is None:
-            return False
+            return "absent"
         orphan = Process(signer.pid, 1, signer.uid, signer.born, signer.command, signer.executable)
         require(observed == orphan and not is_stopped(orphan.pid),
                 "the surviving signer is not the exact adopted disposable verifier")
@@ -700,7 +700,7 @@ class Fixture:
                     "the adopted signer, private image or native custody changed before signaling")
             os.kill(orphan.pid, signum)
 
-        paused = False
+        paused = termination_queued = False
         try:
             exact_signal(signal.SIGSTOP)
             paused = True
@@ -710,19 +710,41 @@ class Fixture:
                         "the adopted verifier did not reach a verified stopped state")
                 time.sleep(0.1)
             preview = self.cli("reconcile")
+            report["live_signer_preview"] = preview
             require(preview["state"] == "blocked" and preview["generation"] == generation
                     and "signature verifier" in preview.get("reason", ""),
                     "passive preview did not refuse the surviving signature verifier")
             apply = self.adapter_command("reconcile", "--generation", generation, timeout=15, check=False)
+            report["live_signer_apply"] = {"returncode": apply.returncode, "stdout": apply.stdout[-1024:],
+                                           "stderr": apply.stderr[-1024:]}
+            if apply.returncode == 0:
+                # Launchd can reap the paused verifier after preview. Its disappearance
+                # must be observed independently before accepting the exact apply.
+                require(json.loads(apply.stdout) == {"state": "reconciled", "generation": generation},
+                        "apply returned an unexpected mounted reconciliation receipt")
+                self.verify_mounted_reconciliation(record, signer, scratch)
+                self.recovery_generation = None
+                return "reaped-before-apply-completed"
             require(apply.returncode == 1 and not apply.stdout and "signature verifier" in apply.stderr,
                     "passive apply did not refuse the surviving signature verifier")
             exact_signal(signal.SIGTERM)
+            termination_queued = True
         finally:
             if paused and present_pid(orphan.pid):
                 require(process(orphan.pid) == orphan, "the paused signer changed before restoring it")
                 os.kill(orphan.pid, signal.SIGCONT)
-        self.wait_for_private_runtime_exit(orphan, scratch)
-        return True
+                timeout = 15 if termination_queued else self.adapter["SIGNATURE_SECONDS"]
+                self.wait_for_private_runtime_exit(orphan, scratch, timeout=timeout)
+        return "refused-live-signer"
+
+    def verify_mounted_reconciliation(self, record, signer, scratch):
+        require(not present_pid(signer.pid), "the recorded signature verifier is present after a successful apply")
+        require(self.agent.job(with_runs=True) == {"pid": None, "runs": record["runs"]}
+                and not self.agent.has_run_records()
+                and self.adapter["image_attachment"](scratch / "image", self.args.image, record["mount_device"]) is None
+                and all(not path.exists() and not path.is_symlink() for path in (self.global_lease, self.compat_lease)),
+                "exact reconciliation did not clear the mount and leases while keeping the idle registration")
+        self.require_no_private_stage()
 
     def qualify_mounted_signing_loss(self, report, pins):
         profile = self.agent.prepared()
@@ -757,18 +779,15 @@ class Fixture:
                 self.await_unwindable_start(supervisor)
 
         self.wait_for_dead_supervisor(supervisor)
-        survived = self.retire_mounted_orphan_signer(signer, profile, record, scratch, leases)
-        require(self.agent.job(with_runs=True) == {"pid": None, "runs": 1}
-                and self.agent.read_recovery(profile) == record and self.lease_identity() == leases
-                and self.agent.active_file.read_bytes() == active
-                and self.agent.recovery_resources(profile, record) == (scratch, device) and not present_pid(signer.pid),
-                "the witnessed mounted generation, leases and idle registration did not survive the fault")
-        self.reconcile_generation()
-        require(self.agent.job(with_runs=True) == {"pid": None, "runs": 1} and not self.agent.has_run_records()
-                and self.adapter["image_attachment"](mount, self.args.image, device) is None
-                and all(not path.exists() and not path.is_symlink() for path in (self.global_lease, self.compat_lease)),
-                "exact reconciliation did not clear the mount and leases while keeping the idle registration")
-        self.require_no_private_stage()
+        outcome = self.retire_mounted_orphan_signer(signer, profile, record, scratch, leases, report)
+        if outcome != "reaped-before-apply-completed":
+            require(self.agent.job(with_runs=True) == {"pid": None, "runs": 1}
+                    and self.agent.read_recovery(profile) == record and self.lease_identity() == leases
+                    and self.agent.active_file.read_bytes() == active
+                    and self.agent.recovery_resources(profile, record) == (scratch, device) and not present_pid(signer.pid),
+                    "the witnessed mounted generation, leases and idle registration did not survive the fault")
+            self.reconcile_generation()
+            self.verify_mounted_reconciliation(record, signer, scratch)
         restarted = self.runtime(self.cli("start"), pins)
         require(self.run_count() == 2 and {supervisor.pid, signer.pid}.isdisjoint({restarted[0].pid, restarted[1].pid})
                 and restarted[2] != scratch and not self.loaded(), "the explicit restart did not obtain a new cold runtime")
@@ -776,8 +795,10 @@ class Fixture:
         self.resources_gone(restarted)
         self.require_no_private_stage()
         report.update(native_mounted_signing_loss_verified=True, mounted_signing_generation=generation,
-                      exact_read_only_mount_retained_before_reconcile=True, signer_survived_supervisor_loss=survived,
-                      live_signer_blocked_preview_and_apply=survived, both_original_leases_retained=True,
+                      exact_read_only_mount_retained_before_reconcile=True, signer_survived_supervisor_loss=outcome != "absent",
+                      live_signer_blocked_preview_and_apply=outcome == "refused-live-signer",
+                      signer_reaped_before_apply_completed=outcome == "reaped-before-apply-completed",
+                      both_original_leases_retained=True,
                       exact_reconciliation_verified=True, explicit_cold_restart_verified=True, model_requests=0,
                       launchd_runs_before_explicit_restart=1, launchd_runs_after_explicit_restart=2)
 
@@ -795,8 +816,8 @@ class Fixture:
         os.kill(child.pid, signal.SIGTERM)
         self.wait_for_private_runtime_exit(child, scratch)
 
-    def wait_for_private_runtime_exit(self, child, scratch):
-        deadline = time.monotonic() + 15
+    def wait_for_private_runtime_exit(self, child, scratch, *, timeout=15):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if not present_pid(child.pid) and not self.adapter["live_runtime_processes"](scratch, child.pid):
                 self.require_listener_closed()
@@ -907,8 +928,9 @@ class Fixture:
 
     def reconcile_generation(self):
         generation = self.recovery_generation
-        require(self.cli("reconcile") == {"state": "reconcilable", "generation": generation},
-                "the interrupted private generation is not reconcilable")
+        preview = self.cli("reconcile")
+        require(preview == {"state": "reconcilable", "generation": generation},
+                f"the interrupted private generation is not reconcilable: {preview}")
         require(self.cli("reconcile", "--generation", generation) == {"state": "reconciled", "generation": generation},
                 "the exact private generation did not reconcile")
         self.recovery_generation = None

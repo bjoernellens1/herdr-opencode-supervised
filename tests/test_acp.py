@@ -1,5 +1,12 @@
+from contextlib import contextmanager
+import hashlib
 import json, os, stat, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+import runpy
+from threading import Event, Thread
+from types import SimpleNamespace
+from unittest.mock import patch
+import uuid
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
@@ -50,15 +57,19 @@ class Acp(unittest.TestCase):
         self.assertRegex(res[1]["result"]["sessionId"], r"^acp-[0-9a-f]{8}$")
         self.assertFalse(self.log.exists())  # nothing spawned until the first prompt
 
-    def test_pi_only_refuses_public_acp_before_contacting_herdr(self):
+    def test_pi_only_advertises_read_only_pi_and_refuses_legacy_spawn_paths(self):
         self.host_env.write_text("HOS_WORKER_HARNESS_POLICY=pi-only\n")
-        replies = self.session(self.rq(1, "initialize", protocolVersion=1), self.rq(2, "session/new", cwd="/wt"),
+        replies = self.session(self.rq(1, "initialize", protocolVersion=1),
+                               self.rq(2, "session/new", cwd="/wt", _meta={"role": "implementer"}),
                                self.rq(3, "session/load", sessionId="acp-0123abcd"),
                                self.rq(4, "session/prompt", sessionId="acp-0123abcd",
                                        prompt=[{"type": "text", "text": "run"}]))
-        self.assertEqual({reply["id"] for reply in replies}, {1, 2, 3, 4})
-        for reply in replies:
-            self.assertIn("pi-only", reply["error"]["message"])
+        by_id = {reply["id"]: reply for reply in replies}
+        self.assertFalse(by_id[1]["result"]["agentCapabilities"]["loadSession"])
+        self.assertEqual(by_id[1]["result"]["agentInfo"]["name"], "hos-acp-pi")
+        self.assertIn("requires an explorer", by_id[2]["error"]["message"])
+        self.assertIn("pi-only", by_id[3]["error"]["message"])
+        self.assertIn("unknown session", by_id[4]["error"]["message"])
         self.assertFalse(self.log.exists())
 
     def test_existing_acp_connection_cannot_send_after_switching_to_pi_only(self):
@@ -154,6 +165,132 @@ class Acp(unittest.TestCase):
         (Path(self.tmp.name) / "gone").touch()
         res = self.session(self.rq(1, "session/load", sessionId="acp-0123abcd", cwd="/wt"))
         self.assertEqual(res[0]["error"]["code"], -32603)
+
+
+class PiAcp(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.transcript = self.root / "transcript.jsonl"
+        self.transcript.touch(mode=0o600)
+        self.native = "019b0000-0000-7000-8000-000000000001"
+        self.acp = runpy.run_path(str(SCRIPTS / "hos-acp"))
+        self.agent = self.acp["Agent"]()
+        self.record = None
+        self.actions = []
+        self.launch_marker = Event()
+        self.locked = None
+        self.agent.hos.update(check_worktree=self.check_checkout, record_path=lambda name: self.root / (name + ".json"),
+                              assignment_operator=self.operator, select_new_worker_harness=self.select_harness,
+                              pi_worker_options=lambda *_: {"writable_files": []}, prepare_pi_job=lambda *_: None,
+                              assign_launch=self.launch, steer_assignment=self.steer, cancel_assignment=self.cancel,
+                              load_record=lambda _: self.record.copy(), effective_state=lambda rec: rec["state"],
+                              pi_driver=lambda: SimpleNamespace(MODEL="hos-qwen4", native_session=lambda *_: self.transcript),
+                              pi_job_spec=lambda *_: SimpleNamespace(state_dir=self.root),
+                              assignment_session=lambda rec: rec["session"], git=lambda *_, **__: "a" * 40)
+        self.agent.worker_harness_policy = lambda: "pi-only"
+
+    def check_checkout(self, cwd):
+        self.assertEqual(Path(cwd), self.root)
+        return self.root
+
+    @contextmanager
+    def operator(self, name):
+        self.assertIsNone(self.locked)
+        self.locked = name
+        try:
+            yield
+        finally:
+            self.locked = None
+
+    def select_harness(self, args):
+        self.assertEqual((args.harness, args.backend, args.share), ("pi", "gpu", False))
+
+    def launch(self, args, checkout, text, harness, name, job, options):
+        self.assertEqual((self.locked, checkout, harness, options["writable_files"]), (name, self.root, "pi", []))
+        self.record = {"name": name, "harness": "pi", "pi_job_id": job, "worktree": str(checkout), "role": args.role,
+                       "pi_options": options, "session": self.native}
+        (self.root / (name + ".json")).touch()
+        self.finish("assign", text)
+
+    def steer(self, rec, text):
+        self.assertEqual((self.locked, rec["session"]), (rec["name"], self.native))
+        self.finish("steer", text)
+
+    def finish(self, operation, text):
+        self.actions.append((operation, text))
+        self.record.update(pi_turn=uuid.uuid4().hex, state="running" if text == "wait" else "done")
+        if text != "wait":
+            message = dict(role="assistant", provider="hos", model="hos-qwen4", stopReason="stop",
+                           content=[{"type": "text", "text": "reply to " + text}])
+            with self.transcript.open("a") as stream:
+                stream.write(json.dumps({"type": "message", "message": message}) + "\n")
+            raw, info, root = self.transcript.read_bytes(), self.transcript.stat(), self.root.stat()
+            self.record["pi_transcript"] = dict(session=self.native, revision="a" * 40, checkout=[root.st_dev, root.st_ino],
+                                                evidence=[len(raw), info.st_dev, info.st_ino, hashlib.sha256(raw).hexdigest()])
+        self.launch_marker.set()
+
+    def cancel(self, rec):
+        self.assertEqual(self.locked, rec["name"])
+        self.actions.append(("cancel", rec["pi_job_id"]))
+        self.record["state"] = "cancelled"
+
+    def session(self):
+        return self.agent.session_new({"cwd": str(self.root), "mcpServers": [], "_meta": {"role": "explorer"}})["sessionId"]
+
+    def prompt(self, sid, text):
+        params = {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}
+        pi = self.agent.reserve_prompt(params)
+        try:
+            return self.agent.prompt(params)
+        finally:
+            pi.running.release()
+
+    def test_pi_returns_only_new_attested_text_and_continues_exact_session(self):
+        sid = self.session()
+        updates = []
+        with patch.dict(self.agent.prompt.__globals__, send=updates.append):
+            self.assertEqual(self.prompt(sid, "one"), {"stopReason": "end_turn"})
+            self.assertEqual(self.prompt(sid, "two"), {"stopReason": "end_turn"})
+        self.assertEqual(self.actions, [("assign", "one"), ("steer", "two")])
+        self.assertEqual([msg["params"]["update"]["content"]["text"] for msg in updates], ["reply to one", "reply to two"])
+        self.transcript.write_bytes(self.transcript.read_bytes().replace(b"reply to one", b"extra prefix"))
+        with self.assertRaisesRegex(RuntimeError, "preceding transcript"):
+            self.prompt(sid, "three")
+
+    def test_pi_cancel_targets_the_owned_job_and_refuses_replaced_record(self):
+        sid = self.session()
+        results, errors = [], []
+
+        def wait_prompt():
+            try:
+                results.append(self.prompt(sid, "wait"))
+            except RuntimeError as error:
+                errors.append(str(error))
+
+        pi = self.agent.reserve_prompt({"sessionId": sid})
+        try:
+            pi.launch("wait")
+            self.record["pi_job_id"] = uuid.uuid4().hex
+            with self.assertRaisesRegex(RuntimeError, "assignment was replaced"):
+                self.agent.cancel({"sessionId": sid})
+        finally:
+            pi.running.release()
+        self.assertEqual(self.actions, [("assign", "wait")])
+        # A fresh session exercises exact cancellation independently.
+        sid = self.session()
+        self.launch_marker.clear()
+        thread = Thread(target=wait_prompt)
+        thread.start()
+        self.assertTrue(self.launch_marker.wait(3))
+        owned_job = self.record["pi_job_id"]
+        self.agent.cancel({"sessionId": sid})
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(results, [{"stopReason": "cancelled"}])
+        self.assertEqual(errors, [])
+        self.assertEqual(self.actions[-1], ("cancel", owned_job))
 
 if __name__ == "__main__":
     unittest.main()

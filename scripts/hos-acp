@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 """ACP (Agent Client Protocol) agent over stdio, backed by Herdr-core terminals.
 
-An ACP client (Zed, an editor, another agent) gets a managed local worker: session/new records a session,
+In mixed mode, session/new records a session for an ACP client (Zed, an editor, another agent),
 the first session/prompt starts a worker from a Herdr template (`hc run --bg <role> "<prompt>"`), later prompts
 are `hc send`, the turn ends when `hc wait` returns, and the worker's new screen output is streamed back as
 agent_message_chunk updates. session/cancel is `hc interrupt`. The session id is the terminal name, so the same
 conversation can be opened with `hc attach` (human takeover) or driven by other supervisors.
 
-Limits: output is the terminal screen (not structured tool events); one prompt per session at a time."""
+Pi-only mode uses the public GPU assignment lifecycle for an explorer, reviewer,
+or triage role in an existing linked worktree. It supports text prompts and
+cancellation, returns attested completed-turn text, and keeps the native Pi
+session across prompts on the same connection. It does not expose host tools,
+MCP servers, attachments, or cross-connection session loads."""
+import argparse
+from contextlib import redirect_stdout
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import runpy
+import stat
 import subprocess as sp
 import sys
 import threading
@@ -23,6 +32,10 @@ PROTOCOL_VERSION = 1
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "local-chat")
 SESSION = re.compile(r"acp-[0-9a-f]{8}")
 OUT = threading.Lock()
+OPERATOR_OUTPUT = threading.Lock()
+ACP_OUTPUT = sys.stdout
+MAX_TRANSCRIPT = 2 * 1024 * 1024
+TURN_TIMEOUT = 1800
 
 def hc(*args, timeout=60, check=True):
     exe = os.environ.get("HOS_HC") or "hc"
@@ -33,8 +46,8 @@ def hc(*args, timeout=60, check=True):
 
 def send(obj):
     with OUT:
-        sys.stdout.write(json.dumps(obj) + "\n")
-        sys.stdout.flush()
+        ACP_OUTPUT.write(json.dumps(obj) + "\n")
+        ACP_OUTPUT.flush()
 
 CHROME = re.compile(r"[\u2580-\u259f\u2b1d]|ctrl\+p|esc interrupt|shift\+tab")
 
@@ -60,26 +73,189 @@ def text_of(prompt):
             parts.append(block["resource"].get("text", ""))
     return "\n".join(p for p in parts if p).strip()
 
+
+def quiet_operator(operation, *args):
+    # The normal HOS commands print human status. Keep it off the ACP wire.
+    with OPERATOR_OUTPUT, redirect_stdout(io.StringIO()):
+        return operation(*args)
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+class PiAssignment:
+    def __init__(self, hos, cwd, role):
+        self.hos = hos
+        self.root = hos["check_worktree"](cwd)
+        self.role = role
+        self.job = uuid.uuid4().hex
+        self.name = f"acp-{self.job[:24]}"
+        self.turn = self.native = self.prefix = None
+        self.running = threading.Lock()
+        self.operation = threading.Lock()
+        self.cancelled = threading.Event()
+        self.cancel_error = None
+
+    def owned(self, *, new_turn=False):
+        rec = self.hos["load_record"](self.name)
+        require((rec.get("name"), rec.get("harness"), rec.get("pi_job_id"), rec.get("worktree"), rec.get("role"))
+                == (self.name, "pi", self.job, str(self.root), self.role)
+                and re.fullmatch(r"[0-9a-f]{32}", rec.get("pi_turn") or "")
+                and (new_turn or rec["pi_turn"] == self.turn), "The ACP Pi assignment was replaced")
+        return rec
+
+    def launch(self, text):
+        with self.operation, self.hos["assignment_operator"](self.name):
+            if self.cancelled.is_set():
+                return
+            if self.turn is None:
+                require(not self.hos["record_path"](self.name).exists(), "The ACP assignment name is occupied")
+                args = argparse.Namespace(name=self.name, role=self.role, backend="gpu", harness="pi", timeout=TURN_TIMEOUT,
+                                          opencode=None, npu_profile=None, share=False)
+                self.hos["select_new_worker_harness"](args)
+                options = self.hos["pi_worker_options"](args, self.root)
+                self.hos["prepare_pi_job"](self.root, self.role, self.job, options)
+                try:
+                    quiet_operator(self.hos["assign_launch"], args, self.root, text, "pi", self.name, self.job, options)
+                finally:
+                    if self.hos["record_path"](self.name).exists():
+                        self.turn = self.owned(new_turn=True)["pi_turn"]
+            else:
+                rec = self.owned()
+                require(self.native is not None and rec.get("session") == self.native and rec["state"] == "done",
+                        "ACP can continue only its completed Pi session")
+                try:
+                    quiet_operator(self.hos["steer_assignment"], rec, text)
+                finally:
+                    self.turn = self.owned(new_turn=True)["pi_turn"]
+
+    def reply_text(self, rec):
+        driver = self.hos["pi_driver"]()
+        spec = self.hos["pi_job_spec"](driver, self.root, self.role, self.job, rec["pi_options"])
+        sid = self.hos["assignment_session"](rec)
+        proof = rec.get("pi_transcript")
+        root = self.root.stat()
+        revision = self.hos["git"](self.root, "rev-parse", "--verify", "HEAD", clean_env=True)
+        require(sid is not None and proof and proof.get("session") == sid and (self.native is None or self.native == sid),
+                "Pi did not attest this assignment's native transcript")
+        require(proof.get("checkout") == [root.st_dev, root.st_ino] and proof.get("revision") == revision,
+                "The ACP Pi assignment checkout changed")
+        size, device, inode, digest = proof["evidence"]
+        require(type(size) is int and 0 < size <= MAX_TRANSCRIPT, "The ACP Pi transcript exceeds its bound")
+        path = driver.native_session(spec.state_dir / "sessions", sid)
+        require(path is not None, "The ACP Pi transcript disappeared")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                    and not info.st_mode & 0o077 and (info.st_size, info.st_dev, info.st_ino) == (size, device, inode),
+                    "The ACP Pi transcript identity changed")
+            raw = stream.read(size + 1)
+        require(len(raw) == size and hashlib.sha256(raw).hexdigest() == digest, "The ACP Pi transcript bytes changed")
+        offset = 0
+        if self.prefix is not None:
+            offset, old_device, old_inode, old_digest = self.prefix
+            require((device, inode) == (old_device, old_inode) and offset < size
+                    and hashlib.sha256(raw[:offset]).hexdigest() == old_digest,
+                    "The ACP Pi continuation changed its preceding transcript")
+        last = None
+        for line in raw[offset:].splitlines():
+            row = json.loads(line)
+            if row.get("type") == "message" and row.get("message", {}).get("role") == "assistant":
+                last = row["message"]
+        require(last and (last.get("provider"), last.get("model"), last.get("stopReason"))
+                == ("hos", driver.MODEL, "stop") and not last.get("errorMessage"),
+                "The ACP Pi turn did not produce a completed assistant reply")
+        message = "\n".join(part["text"] for part in last["content"] if part.get("type") == "text").strip()
+        require(bool(message), "The ACP Pi turn did not produce visible text")
+        self.native, self.prefix = sid, (size, device, inode, digest)
+        return message
+
+    def reserve(self):
+        if not self.running.acquire(blocking=False):
+            raise RuntimeError("Another ACP prompt is already running for this Pi session")
+        self.cancelled.clear()
+        self.cancel_error = None
+
+    def prompt(self, text):
+        self.launch(text)
+        deadline = time.monotonic() + TURN_TIMEOUT + 60
+        while not self.cancelled.is_set() and time.monotonic() < deadline:
+            rec = self.owned()
+            state = self.hos["effective_state"](rec)
+            if state == "done":
+                with self.operation, self.hos["assignment_operator"](self.name):
+                    if not self.cancelled.is_set():
+                        return self.reply_text(self.owned()), "end_turn"
+                break
+            require(state in self.hos["LIVE_STATES"], f"The ACP Pi assignment ended in state {state}")
+            self.cancelled.wait(0.25)
+        if not self.cancelled.is_set():
+            self.cancel()
+            raise RuntimeError("The ACP Pi turn timed out")
+        with self.operation:
+            require(self.cancel_error is None, "HOS could not verify cancellation of the ACP Pi assignment")
+        return "", "cancelled"
+
+    def cancel(self):
+        with self.operation:
+            if not self.running.locked():
+                return
+            self.cancelled.set()
+            if self.turn is None:
+                return
+            try:
+                deadline = time.monotonic() + 3
+                while True:
+                    try:
+                        with self.hos["assignment_operator"](self.name):
+                            quiet_operator(self.hos["cancel_assignment"], self.owned())
+                        break
+                    except self.hos["Busy"]:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+            except (ValueError, RuntimeError, OSError, sp.SubprocessError, self.hos["Busy"]) as exc:
+                self.cancel_error = exc
+                raise
+
+
 class Agent:
     def __init__(self):
         self.sessions = {}   # id -> {"cwd", "role", "started", "cancel": Event}
         self.role = os.environ.get("HOS_ACP_ROLE", "implementer")
-        self.worker_harness_policy = runpy.run_path(str(Path(__file__).resolve().with_name("hos")))["worker_harness_policy"]
+        self.hos = runpy.run_path(str(Path(__file__).resolve().with_name("hos")))
+        self.worker_harness_policy = self.hos["worker_harness_policy"]
 
     def require_legacy_route(self):
         if self.worker_harness_policy() == "pi-only":
-            raise RuntimeError("Public ACP is unavailable under HOS_WORKER_HARNESS_POLICY=pi-only. "
-                               "Use the approved managed Pi Agent Chat route.")
+            raise RuntimeError("Legacy ACP sessions cannot load or send under HOS_WORKER_HARNESS_POLICY=pi-only. "
+                               "Open a new read-only Pi ACP session.")
 
     def initialize(self, p):
-        self.require_legacy_route()
+        if self.worker_harness_policy() == "pi-only":
+            return {"protocolVersion": PROTOCOL_VERSION,
+                    "agentCapabilities": {"loadSession": False, "promptCapabilities": {"image": False, "audio": False,
+                                                                                         "embeddedContext": False}},
+                    "agentInfo": {"name": "hos-acp-pi", "title": "HOS read-only Pi assignments", "version": "1"}}
         return {"protocolVersion": PROTOCOL_VERSION,
                 "agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": False, "audio": False,
                                                                                     "embeddedContext": True}},
                 "agentInfo": {"name": "hos-acp", "title": "HOS local workers (Herdr-core)", "version": "1"}}
 
     def session_new(self, p):
-        self.require_legacy_route()
+        if self.worker_harness_policy() == "pi-only":
+            metadata = p.get("_meta") or {}
+            cwd = p.get("cwd") or os.getcwd()
+            if not isinstance(metadata, dict) or not isinstance(cwd, str) or not Path(cwd).is_absolute():
+                raise ValueError("Pi ACP requires an absolute linked worktree and object metadata")
+            role = metadata.get("role", os.environ.get("HOS_ACP_ROLE", "explorer"))
+            if role not in self.hos["PI_READ_ONLY_ROLES"] or p.get("mcpServers", []):
+                raise ValueError("Pi ACP requires an explorer, reviewer, or triage role without MCP servers")
+            sid = "acp-pi-" + uuid.uuid4().hex
+            self.sessions[sid] = {"pi": PiAssignment(self.hos, cwd, role)}
+            return {"sessionId": sid}
         role = (p.get("_meta") or {}).get("role", self.role)
         if role not in ROLES:
             raise ValueError("role must be one of " + ", ".join(ROLES))
@@ -98,11 +274,24 @@ class Agent:
         return None
 
     def prompt(self, p):
-        self.require_legacy_route()
         sid = p.get("sessionId")
         sess = self.sessions.get(sid)
         if not sess:
             raise ValueError("unknown session")
+        if "pi" in sess:
+            parts = p.get("prompt")
+            if not isinstance(parts, list) or not all(isinstance(part, dict) and part.get("type") == "text"
+                                                       and isinstance(part.get("text"), str) for part in parts):
+                raise ValueError("Pi ACP accepts only text prompts")
+            text = self.hos["read_text_arg"](text_of(parts))
+            if "\0" in text:
+                raise ValueError("Pi ACP prompts cannot contain NUL bytes")
+            reply, stop = sess["pi"].prompt(text)
+            if reply:
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}})
+            return {"stopReason": stop}
+        self.require_legacy_route()
         text = text_of(p.get("prompt"))
         if not text:
             raise ValueError("empty prompt")
@@ -157,22 +346,37 @@ class Agent:
             return True
         return info.get("status") != "working" or info.get("state") == "finished"
 
+    def reserve_prompt(self, p):
+        pi = self.sessions.get(p.get("sessionId"), {}).get("pi")
+        if pi is not None:
+            pi.reserve()
+        return pi
+
     def cancel(self, p):
         sess = self.sessions.get(p.get("sessionId"))
         if sess:
+            if "pi" in sess:
+                sess["pi"].cancel()
+                return
             sess["cancel"].set()
             hc("interrupt", p["sessionId"], check=False)
 
 def main():
+    os.umask(0o077)
     agent = Agent()
     methods = {"initialize": agent.initialize, "session/new": agent.session_new, "session/load": agent.session_load}
     threads = []
-    def run_prompt(msg):
+    operation_errors = (ValueError, RuntimeError, OSError, sp.SubprocessError, agent.hos["Busy"])
+
+    def run_prompt(msg, pi):
         try:
             send({"jsonrpc": "2.0", "id": msg["id"], "result": agent.prompt(msg.get("params") or {})})
-        except (ValueError, RuntimeError, OSError, sp.SubprocessError) as exc:
+        except operation_errors as exc:
             send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602 if isinstance(exc, ValueError) else -32603,
                                                                "message": str(exc)}})
+        finally:
+            if pi is not None:
+                pi.running.release()
     for line in sys.stdin:
         if not line.strip():
             continue
@@ -183,18 +387,39 @@ def main():
             continue
         method, mid = msg.get("method"), msg.get("id")
         if method == "session/prompt":
-            t = threading.Thread(target=run_prompt, args=(msg,), daemon=True)
+            try:
+                pi = agent.reserve_prompt(msg.get("params") or {})
+            except operation_errors as exc:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(exc)}})
+                continue
+            t = threading.Thread(target=run_prompt, args=(msg, pi), daemon=True)
             t.start(); threads.append(t)
         elif method == "session/cancel":
-            agent.cancel(msg.get("params") or {})
+            try:
+                agent.cancel(msg.get("params") or {})
+            except operation_errors as exc:
+                if mid is not None:
+                    send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(exc)}})
+                else:
+                    print(f"ACP cancellation failed: {exc}", file=sys.stderr)
+            else:
+                if mid is not None:
+                    send({"jsonrpc": "2.0", "id": mid, "result": None})
         elif method in methods:
             try:
                 send({"jsonrpc": "2.0", "id": mid, "result": methods[method](msg.get("params") or {})})
-            except (ValueError, RuntimeError, OSError, sp.SubprocessError) as exc:
+            except operation_errors as exc:
                 send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602 if isinstance(exc, ValueError) else -32603,
                                                              "message": str(exc)}})
         elif mid is not None:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found: " + str(method)}})
+    for session in agent.sessions.values():
+        pi = session.get("pi")
+        if pi is not None and pi.running.locked():
+            try:
+                pi.cancel()
+            except operation_errors as exc:
+                print(f"ACP cancellation failed: {exc}", file=sys.stderr)
     for t in threads:
         t.join(timeout=5)
 

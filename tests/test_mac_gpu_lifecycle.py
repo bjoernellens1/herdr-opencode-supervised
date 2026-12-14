@@ -65,6 +65,10 @@ class MacGpuLifecycle(unittest.TestCase):
     def output(stdout="", stderr="", returncode=0):
         return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=returncode)
 
+    @staticmethod
+    def identity(pid, _name):
+        return (pid, 412 if pid == 437 else 1, "birth")
+
     def test_prepare_pins_private_job_and_is_idempotent(self):
         profile = self.prepare()
         self.assertEqual(self.prepare(), profile)
@@ -143,10 +147,12 @@ class MacGpuLifecycle(unittest.TestCase):
         active = {"supervisor_pid": 412, "port": profile["port"], "idle_seconds": 1}
         MAC.write_json(self.agent.active_file, active)
         MAC.write_json(self.agent.ready_file, {**active, "pid": 437, "idle_seconds": True})
-        with self.assertRaisesRegex(ValueError, "stale Mac GPU"):
+        with patch.object(MAC, "runnable_process", side_effect=self.identity), \
+                self.assertRaisesRegex(ValueError, "stale Mac GPU"):
             self.agent.snapshot(profile, {"pid": 412})
         MAC.write_json(self.agent.ready_file, {**active, "pid": 437})
-        with patch.object(MAC, "command", return_value=self.output("412\n")), patch.object(MAC, "verify_listener"):
+        with patch.object(MAC, "runnable_process", side_effect=self.identity), \
+                patch.object(self.agent, "job", return_value={"pid": 412}), patch.object(MAC, "verify_listener"):
             self.assertEqual(self.agent.snapshot(profile, {"pid": 412})["idle_seconds"], 1)
 
     def test_opt_in_service_checks_launchd_idle_period_before_acquiring_a_lease(self):
@@ -227,14 +233,68 @@ class MacGpuLifecycle(unittest.TestCase):
         active = {"supervisor_pid": 412, "port": profile["port"]}
         MAC.write_json(self.agent.active_file, active)
         MAC.write_json(self.agent.ready_file, {**active, "pid": 437})
-        with self.assertRaisesRegex(ValueError, "stale Mac GPU"):
+        with patch.object(MAC, "runnable_process", side_effect=self.identity), \
+                self.assertRaisesRegex(ValueError, "stale Mac GPU"):
             self.agent.snapshot(profile, {"pid": 413})
-        with patch.object(MAC, "command", return_value=self.output("  813\n")):
+        with patch.object(MAC, "runnable_process", side_effect=[(412, 1, "birth"), (437, 813, "birth")]):
             with self.assertRaisesRegex(ValueError, "does not belong"):
                 self.agent.snapshot(profile, {"pid": 412})
-        with patch.object(MAC, "command", return_value=self.output("  412\n")), patch.object(MAC, "verify_listener") as probe:
+        with patch.object(MAC, "runnable_process", side_effect=self.identity), \
+                patch.object(self.agent, "job", return_value={"pid": 412}), patch.object(MAC, "verify_listener") as probe:
             self.assertEqual(self.agent.snapshot(profile, {"pid": 412})["pid"], 437)
             probe.assert_called_once_with(437, profile["port"])
+
+    def test_native_identity_refuses_stopped_dead_ambiguous_or_foreign_process(self):
+        for state, error in (("T+", "suspended"), ("t", "suspended"), ("Z", "not runnable"),
+                             ("U", "not runnable"), ("?", "ambiguous")):
+            with self.subTest(state=state), patch.object(MAC, "command", return_value=self.output(
+                    f"412 1 {os.getuid()} {state} Mon Dec 14 01:53:13 2026\n")):
+                with self.assertRaisesRegex(ValueError, error):
+                    MAC.runnable_process(412, "Mac GPU supervisor")
+        for output in (f"412 1 {os.getuid() + 1} S Mon Dec 14 01:53:13 2026\n",
+                       f"412 1 {os.getuid()} S Mon Dec 14 01:53:13 2026\n" * 2):
+            with patch.object(MAC, "command", return_value=self.output(output)):
+                with self.assertRaisesRegex(ValueError, "ambiguous"):
+                    MAC.runnable_process(412, "Mac GPU supervisor")
+        with patch.object(MAC, "command", side_effect=MAC.sp.CalledProcessError(1, "/bin/ps")):
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                MAC.runnable_process(412, "Mac GPU supervisor")
+
+    def test_suspended_supervisor_cannot_reuse_readiness_or_receive_bootout(self):
+        profile = self.prepare()
+        active = {"supervisor_pid": 412, "port": profile["port"]}
+        MAC.write_json(self.agent.active_file, active)
+        MAC.write_json(self.agent.ready_file, {**active, "pid": 437})
+        ready = self.agent.ready_file.read_bytes()
+        stopped = self.output(f"412 1 {os.getuid()} T+ Mon Dec 14 01:53:13 2026\n")
+        with patch.object(self.agent, "job", return_value={"pid": 412}), \
+                patch.object(MAC, "command", return_value=stopped) as command, \
+                patch.object(MAC, "verify_listener") as probe:
+            for action in (lambda: self.agent.snapshot(profile, {"pid": 412}),
+                           lambda: self.agent.start(profile), self.agent.stop, self.agent.rollback):
+                with self.assertRaisesRegex(ValueError, "Mac GPU supervisor is suspended"):
+                    action()
+            probe.assert_not_called()
+        self.assertEqual([call.args[0] for call in command.call_args_list], ["/bin/ps"] * 4)
+        self.assertEqual(self.agent.ready_file.read_bytes(), ready)
+        self.assertEqual(MAC.read_json(self.agent.active_file), active)
+
+    def test_snapshot_rejects_birth_change_after_native_health(self):
+        profile = self.prepare()
+        active = {"supervisor_pid": 412, "port": profile["port"]}
+        MAC.write_json(self.agent.active_file, active)
+        MAC.write_json(self.agent.ready_file, {**active, "pid": 437})
+        for final_supervisor, final_child in (
+            ((412, 1, "reused"), (437, 412, "birth")),
+            ((412, 1, "birth"), (437, 412, "reused")),
+        ):
+            with patch.object(self.agent, "job", return_value={"pid": 412}), \
+                    patch.object(MAC, "runnable_process", side_effect=[
+                        (412, 1, "birth"), (437, 412, "birth"), final_supervisor, final_child]), \
+                    patch.object(MAC, "verify_listener") as probe:
+                with self.assertRaisesRegex(ValueError, "identity changed during readiness"):
+                    self.agent.snapshot(profile, {"pid": 412})
+                probe.assert_called_once_with(437, profile["port"])
 
     def test_owned_loopback_listener_rejects_wildcard_or_wrong_model(self):
         port = self.args.port
@@ -275,6 +335,10 @@ class MacGpuLifecycle(unittest.TestCase):
         with patch.object(self.agent, "job", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "unresolved prior state"):
                 self.agent.rollback()
+        with patch.object(self.agent, "job", return_value={"pid": None}), patch.object(MAC, "command") as run:
+            with self.assertRaisesRegex(RuntimeError, "unresolved prior state"):
+                self.agent.stop()
+            run.assert_not_called()
         self.assertTrue(self.agent.plist.exists())
         self.agent.active_file.unlink()
         self.fake_file(self.agent.plist, plistlib.dumps({"Label": self.agent.label}))
@@ -285,7 +349,8 @@ class MacGpuLifecycle(unittest.TestCase):
     def test_stop_uses_job_target_and_rollback_is_idempotent(self):
         self.prepare()
         keep = self.fake_file(self.state / "saved.txt", b"keep")
-        with patch.object(self.agent, "job", side_effect=[{"pid": 412}, None, None]), patch.object(MAC, "command") as run:
+        with patch.object(self.agent, "job", side_effect=[{"pid": 412}, None, None]), \
+                patch.object(MAC, "runnable_process"), patch.object(MAC, "command") as run:
             self.agent.rollback()
             self.agent.rollback()
             run.assert_called_once_with(MAC.LAUNCHCTL, "bootout", self.agent.target, timeout=MAC.EXIT_SECONDS + 10)
@@ -306,6 +371,7 @@ class MacGpuLifecycle(unittest.TestCase):
 
         with patch.object(self.agent, "job", side_effect=[{"pid": 412}, None]), \
                 patch.object(MAC, "command") as run, \
+                patch.object(MAC, "runnable_process"), \
                 patch.object(MAC.time, "monotonic", side_effect=[100, 109, 113]), \
                 patch.object(MAC.time, "sleep", side_effect=finish_teardown) as sleep:
             self.agent.stop()
@@ -317,6 +383,7 @@ class MacGpuLifecycle(unittest.TestCase):
         MAC.write_json(self.agent.active_file, {"supervisor_pid": 412})
         with patch.object(self.agent, "job", return_value={"pid": 412}), \
                 patch.object(MAC, "command"), \
+                patch.object(MAC, "runnable_process"), \
                 patch.object(MAC.time, "monotonic", side_effect=[100, 100 + MAC.EXIT_SECONDS]):
             with self.assertRaisesRegex(RuntimeError, "without a clean exit receipt"):
                 self.agent.stop()

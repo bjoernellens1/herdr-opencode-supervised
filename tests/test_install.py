@@ -210,6 +210,51 @@ class InstallRoundTrip(unittest.TestCase):
                 self.assertEqual(list(runtime.iterdir()), [])
                 self.assertEqual(list(fallback.iterdir()), [])
 
+    def test_activation_tests_isolate_harness_policy_from_live_checks(self):
+        repo = self.make_full_repo("policy-repo")
+        runtime = self.tmp / "run"
+        runtime.mkdir(mode=0o700)
+        host_profile = Path(self.env["HOS_HOST_ENV"])
+        profile_text = "HOS_WORKER_HARNESS_POLICY=pi-only\nSECRET=fixture\n"
+        host_profile.write_text(profile_text)
+        trace = self.tmp / "policy-trace"
+        shebang, body = self.hos.read_text().split("\n", 1)
+        self.hos.write_text(
+            shebang + "\n"
+            "printf '%s\\t%s\\t%s\\n' \"$1\" \"$HOS_HOST_ENV\" \"$HOS_WORKER_HARNESS_POLICY\" "
+            '>> "$INSTALLER_POLICY_TRACE"\n' + body
+        )
+        (repo / "tests/test_profile_scope.py").write_text(
+            "import os, stat, tempfile, unittest\n"
+            "from pathlib import Path\n"
+            "class ProfileScope(unittest.TestCase):\n"
+            "    def test_private_mixed_profile(self):\n"
+            "        profile = Path(os.environ['HOS_HOST_ENV'])\n"
+            "        mode = profile.lstat().st_mode\n"
+            "        self.assertTrue(stat.S_ISREG(mode))\n"
+            "        self.assertEqual(stat.S_IMODE(mode), 0o600)\n"
+            "        self.assertEqual(profile.parent, Path(tempfile.gettempdir()).parent)\n"
+            "        self.assertEqual(profile.read_bytes(), b'')\n"
+            "        self.assertEqual(os.environ['HOS_WORKER_HARNESS_POLICY'], 'mixed')\n"
+            "        with Path(os.environ['INSTALLER_POLICY_TRACE']).open('a') as trace:\n"
+            "            trace.write('tests\\n')\n"
+        )
+        env = dict(self.env, HOS_WORKER_HARNESS_POLICY="pi-only",
+                   XDG_RUNTIME_DIR=str(runtime), INSTALLER_POLICY_TRACE=str(trace))
+        result = self.run_cmd("activate", "--repo", str(repo), env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("hos doctor ok", result.stdout)
+        self.assertEqual(trace.read_text().splitlines(), [
+            f"agents\t{host_profile}\tpi-only", f"status\t{host_profile}\tpi-only",
+            "tests",
+            f"agents\t{host_profile}\tpi-only", f"status\t{host_profile}\tpi-only",
+            f"doctor\t{host_profile}\tpi-only",
+        ])
+        self.assertEqual(host_profile.read_text(), profile_text)
+        saved_profile, = (self.tmp / "state/repair-backups").glob("*/config/host.env")
+        self.assertEqual(saved_profile.read_text(), profile_text)
+        self.assertEqual(list(runtime.iterdir()), [])
+
     def test_paths_with_spaces_roundtrip(self):
         t = self.tmp
         spaced = t / "My Tools" / "lib"; spaced.mkdir(parents=True)

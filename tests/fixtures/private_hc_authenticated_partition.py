@@ -28,7 +28,9 @@ from private_hc_delegation import (
     ACTION, APPROVED_BYTES, ORIGIN, OWNER, PARTIAL_BYTES, PROJECT, SCRIPTS, TASK_PATH, WORKER,
     canonical, fail_unless, install_partition_peer, resource_rpc, sha, stop_across_source_restart, wait_for,
 )
-from private_hc_mac_model_probe import PROBE_TIMEOUT, listener_pin, verify_witness
+from private_hc_mac_model_probe import (
+    PI_INPUTS, PI_PROBE_TIMEOUT, PROBE_TIMEOUT, listener_pin, verify_pi_witness, verify_witness,
+)
 from private_hc_routing import TERMINAL_PROBE, core_env
 from private_hc_worker_scope import TERMINAL_FIELDS
 
@@ -381,6 +383,18 @@ def destination(args, scratch, remote_pids, scratch_state):
 
 def proof(args):
     mac_omlx = listener_pin(*args.mac_omlx_listener) if args.mac_omlx_listener else None
+    mac_pi = None
+    model_timeout = PROBE_TIMEOUT
+    if args.mac_pi_runtime:
+        repository = SCRIPTS.parent
+        pi_source = (repository / "scripts" / PI_INPUTS[0]).read_bytes()
+        old, new = b'line.startswith("## ")', b'line.startswith(("# ", "## "))'
+        fail_unless(pi_source.count(old) == 1, "Mac Pi frozen edit anchor is not unique")
+        pi_inputs = {PI_INPUTS[0]: pi_source,
+                     **{name: (repository / "docs" / "bench" / name).read_bytes() for name in PI_INPUTS[1:]}}
+        mac_pi = {"runtime": str(args.mac_pi_runtime), "inputs": {name: sha(data) for name, data in pi_inputs.items()},
+                  "edited_sha256": sha(pi_source.replace(old, new, 1))}
+        model_timeout = PI_PROBE_TIMEOUT
     with tempfile.TemporaryDirectory(prefix="hc-report-") as temporary:
         scratch = Path(temporary)
         env = core_env(scratch / "source", str(args.hc))
@@ -426,7 +440,9 @@ def proof(args):
             command(["git", "init", "-q", seed], env)
             (seed / TASK_PATH).write_bytes(APPROVED_BYTES)
             git = ["git", "-C", seed]
-            command([*git, "add", TASK_PATH], env)
+            if mac_pi:
+                (seed / PI_INPUTS[0]).write_bytes(pi_source)
+            command([*git, "add", TASK_PATH, *([PI_INPUTS[0]] if mac_pi else [])], env)
             command([*git, "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid",
                      "commit", "--no-gpg-sign", "-qm", "Private report seed"], env)
             head = output(command([*git, "rev-parse", "HEAD"], env))
@@ -438,6 +454,9 @@ def proof(args):
                 probe = Path(__file__).with_name("private_hc_mac_model_probe.py")
                 probe_source = probe.read_bytes()
                 upload(f"{root}/{probe.name}", probe_source)
+            if mac_pi:
+                for name in PI_INPUTS[1:]:
+                    upload(f"{root}/{name}", pi_inputs[name])
             repo = f"{root}/repo"
             remote("git", "clone", "-q", "--no-checkout", f"{root}/seed.bundle", repo)
             remote("git", "-C", repo, "remote", "set-url", "origin", ORIGIN)
@@ -567,7 +586,9 @@ def proof(args):
                 spec["finish_timeout"] = 20 + 3 * args.ssh_timeout
                 spec["callback_timeout"] = args.ssh_timeout
             if mac_omlx:
-                spec.update(mac_omlx=mac_omlx, mac_omlx_timeout=PROBE_TIMEOUT, mac_omlx_probe_sha256=sha(probe_source))
+                spec.update(mac_omlx=mac_omlx, mac_omlx_timeout=model_timeout, mac_omlx_probe_sha256=sha(probe_source))
+            if mac_pi:
+                spec["mac_pi"] = mac_pi
             if args.partial_edits:
                 spec["partial_edit"] = {"path": TASK_PATH, "before_sha256": sha(APPROVED_BYTES),
                                         "content": PARTIAL_BYTES.decode()}
@@ -887,12 +908,16 @@ def proof(args):
                         capture_map("disconnected", board, None)
                 remote("/usr/bin/touch", partition["finish"])
                 failed = wait_for(callbacks, "offline worker did not attempt its native callback",
-                                  PROBE_TIMEOUT + 12 if mac_omlx else 10)
+                                  model_timeout + 12 if mac_omlx else 10)
                 recorded = remote("/bin/cat", evidence_path).stdout
                 if mac_omlx:
                     native_receipt = json.loads(recorded)
                     fail_unless(isinstance(native_receipt, dict), "Mac oMLX receipt was not a JSON object")
-                    receipt["mac_omlx"] = verify_witness(mac_omlx, native_receipt.get("mac_omlx"))
+                    if mac_pi:
+                        receipt["mac_omlx"] = verify_pi_witness(mac_omlx, native_receipt.get("mac_omlx"),
+                                                               mac_pi["inputs"][PI_INPUTS[0]], mac_pi["edited_sha256"])
+                    else:
+                        receipt["mac_omlx"] = verify_witness(mac_omlx, native_receipt.get("mac_omlx"))
                 marker = f'RECEIVED source <hc from="{qualified}">HOS-RESULT-{sha(canonical(receipt))[:16]}</hc>'
                 fail_unless(len(failed) == 1 and failed[0]["rc"] != 0 and failed[0]["error"] == "unavailable"
                             and recorded == canonical(receipt) + b"\n"
@@ -1313,6 +1338,8 @@ def main():
     parser.add_argument("--ssh-timeout", type=int, help="Darwin private SSH command timeout in seconds (12–60)")
     parser.add_argument("--mac-omlx-listener", type=int, nargs=2, metavar=("PID", "PORT"),
                         help="opt in to a marker turn on an owned disposable Darwin oMLX listener")
+    parser.add_argument("--mac-pi-runtime", type=Path,
+                        help="replace the marker turn with a pinned Pi edit using this Mac runtime prefix")
     parser.add_argument("--remote-hc", type=Path)
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -1332,6 +1359,9 @@ def main():
             listener_pin(*args.mac_omlx_listener)
         except ValueError as error:
             parser.error(str(error))
+    if args.mac_pi_runtime and (not args.mac_omlx_listener or not args.mac_pi_runtime.is_absolute()
+                                or ".." in args.mac_pi_runtime.parts):
+        parser.error("--mac-pi-runtime requires an absolute Mac path and --mac-omlx-listener")
     if args.source_restart_after_stop and not (args.local or args.linux_ssh):
         parser.error("--source-restart-after-stop requires --local or --linux-ssh")
     if args.remote_stop_reconcile and (not (args.local or args.linux_ssh) or args.source_restart_after_stop

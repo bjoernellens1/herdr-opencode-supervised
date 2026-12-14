@@ -199,11 +199,44 @@ def managed_dispatch(args, *, local, destination, local_env, pin, source, strix,
             "durable_acknowledgments": 1, "private_cores_and_scratch_removed": True}
 
 
+def destination_scratch_root(remote, requested):
+    if requested is None:
+        return Path("/tmp")
+    check = """
+import os
+from pathlib import Path
+import stat
+import sys
+
+raw = sys.argv[1]
+path = Path(raw)
+if not path.is_absolute() or path == Path("/") or raw != str(path) or path.resolve(strict=True) != path:
+    raise SystemExit("use an existing canonical absolute Strix scratch directory")
+info = path.stat()
+private = info.st_uid == os.geteuid() and not info.st_mode & 0o077
+shared = info.st_uid in (0, os.geteuid()) and info.st_mode & stat.S_ISVTX
+if not stat.S_ISDIR(info.st_mode) or not (private or shared) or not os.access(path, os.W_OK | os.X_OK):
+    raise SystemExit("the Strix scratch root must be writable and owned privately or sticky")
+"""
+    fail_unless(not any(character in requested for character in ("\n", "\r", "\0")),
+                "the Strix scratch root must be a single path")
+    remote("/usr/bin/python3", "-I", "-S", "-c", check, requested)
+    return Path(requested)
+
+
 def proof(args, ssh, remote):
+    scratch_root = destination_scratch_root(remote, args.destination_scratch_root)
     with ExitStack() as cleanup:
-        destination = Path(remote("/usr/bin/mktemp", "-d", "/tmp/hos-mac-strix.XXXXXXXX").stdout.decode().strip())
-        fail_unless(re.fullmatch(r"/tmp/hos-mac-strix\.[a-zA-Z0-9]{8}", str(destination)),
+        raw = remote("/usr/bin/mktemp", "-d", scratch_root / "hos-mac-strix.XXXXXXXX").stdout.decode().rstrip("\n")
+        destination = Path(raw)
+        fail_unless(raw == str(destination) and destination.parent == scratch_root
+                    and re.fullmatch(r"hos-mac-strix\.[a-zA-Z0-9]{8}", destination.name),
                     "SSH did not return the exact private destination scratch path")
+
+        def scratch_identity():
+            return remote("/usr/bin/stat", "-c", "%d:%i:%u:%a", "--", destination).stdout
+
+        created_identity = scratch_identity()
         paths = {f"XDG_{key}": str(destination / subdir) for key, subdir in
                  (("CONFIG_HOME", "config"), ("STATE_HOME", "state"), ("DATA_HOME", "data"),
                   ("CACHE_HOME", "cache"), ("RUNTIME_DIR", "run"))}
@@ -218,7 +251,9 @@ def proof(args, ssh, remote):
             return json.loads(result.stdout) if expect == 0 else result
 
         def finish_strix():
+            fail_unless(scratch_identity() == created_identity, "private Strix scratch identity changed before Stop")
             stop_core(strix, remote, peer_env["HC_SOCKET"], remote_pids)
+            fail_unless(scratch_identity() == created_identity, "private Strix scratch identity changed before cleanup")
             remote("/bin/rm", "-rf", "--", destination)
             remote("/bin/test", "!", "-e", destination)
 
@@ -392,7 +427,10 @@ def main():
     parser.add_argument("--source-hc", required=True, type=Path, help="absolute arm64 Mac Herdr binary path")
     parser.add_argument("--destination-hc", required=True, type=Path, help="absolute x86_64 Strix Herdr binary path")
     parser.add_argument("--ssh-host", required=True, help="approved Strix SSH host alias with an existing trusted key")
-    parser.add_argument("--check-only", action="store_true", help="only check saved SSH trust, architecture and binary version")
+    parser.add_argument("--destination-scratch-root",
+                        help="absolute Strix directory for private scratch (default: /tmp)")
+    parser.add_argument("--check-only", action="store_true",
+                        help="only check saved SSH trust, architecture, binary version and configured scratch root")
     parser.add_argument("--managed-repository", type=Path, help="absolute reviewed HOS Git repository on Strix")
     parser.add_argument("--managed-revision", help="full reviewed Strix commit for the managed dispatch")
     args = parser.parse_args()
@@ -412,7 +450,11 @@ def main():
         return command((*ssh, shlex.join(map(str, argv))), **kwargs)
 
     preflight(args, remote)
-    result = {"version": VERSION, "checked_only": True} if args.check_only else proof(args, ssh, remote)
+    if args.check_only:
+        scratch_root = destination_scratch_root(remote, args.destination_scratch_root)
+        result = {"version": VERSION, "checked_only": True, "destination_scratch_root": str(scratch_root)}
+    else:
+        result = proof(args, ssh, remote)
     print(json.dumps(result, indent=2))
 
 

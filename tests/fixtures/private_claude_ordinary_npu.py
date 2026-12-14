@@ -141,13 +141,14 @@ def gateway_identity(hos, installed):
     return epoch, pid, start
 
 
-def request(port, route, timeout):
+def request(port, route, timeout, *, bound=8192):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request("GET", route)
         with connection.getresponse() as response:
-            body = response.read(8193)
-            require(response.status == 200 and len(body) <= 8192, "ordinary installed NPU endpoint is unavailable")
+            require(response.status == 200, f"ordinary installed NPU {route} returned HTTP {response.status}")
+            body = response.read(bound + 1)
+            require(len(body) <= bound, f"ordinary installed NPU {route} exceeded {bound} bytes")
         return json.loads(body)
     finally:
         connection.close()
@@ -211,6 +212,22 @@ def metrics_since(path, before):
     return [row for line in data.splitlines() if (row := json.loads(line)).get("backend") == "npu"]
 
 
+def request_breakdown(requests, expected_steps):
+    # The Light profile supplies 2048 output tokens to task steps. The
+    # OpenCode auxiliary call lacks that cap and may retry without effort.
+    steps = [row for row in requests if row.get("req_output_limit") == 2048]
+    auxiliary = [row for row in requests if row.get("req_output_limit") is None]
+    shape = [(row.get("status"), row.get("req_reasoning_effort")) for row in auxiliary]
+    require(all(row.get("source") == "agent" for row in requests)
+            and len(steps) + len(auxiliary) == len(requests)
+            and len(steps) == expected_steps
+            and all(row.get("status") == 200 for row in steps)
+            and shape in ([], [(200, None)], [(200, "low")], [(400, "low"), (200, None)]),
+            "ordinary NPU gateway recorded unexpected native requests")
+    return {"gateway_npu_requests": len(requests), "unclassified_ancillary_requests": len(auxiliary),
+            "ancillary_retry": shape == [(400, "low"), (200, None)]}
+
+
 def attested_worker(native, core, checkout):
     worktree_id = hashlib.sha256(os.fsencode(checkout)).hexdigest()
     labels = {"hos-project": ORDINARY_PROJECT, "hos-action": ACTION, "hos-worktree": worktree_id}
@@ -270,7 +287,7 @@ def exercise(args, hos, installed, gateway, profile, runtime):
                                 and published in (None, selection), "ordinary NPU selector changed during admission")
                         published = selection
                         if invocation is None:
-                            models = request(hos["PORTS"]["npu"], "/v1/models", 4)
+                            models = request(hos["PORTS"]["npu"], "/v1/models", 4, bound=1024 * 1024)
                             require(any(row.get("id") == MODEL for row in models["data"]),
                                     "the running FastFlowLM service did not advertise the approved Light model")
                         invocation = service
@@ -304,12 +321,9 @@ def exercise(args, hos, installed, gateway, profile, runtime):
                 "ordinary NPU device, agent or checkout did not release")
     requests = metrics_since(metrics, before)
     steps = proof["native_primary_steps"] + proof["native_tool_followup_steps"]
-    require(len(requests) in (steps, steps + 1) and all(row.get("source") == "agent" and row.get("status") == 200 for row in requests),
-            "ordinary NPU gateways recorded unexpected native requests")
-    ancillary = len(requests) - steps
+    breakdown = request_breakdown(requests, steps)
     return {**proof, "ordinary_npu_gateway": gateway[0], "fastflowlm_invocation": invocation[0],
-            "gateway_npu_requests": len(requests), "native_title_requests": 0 if ancillary == 0 else None,
-            "unclassified_ancillary_requests": ancillary,
+            **breakdown,
             "attributed_xdna_completions": completions, "positive_xdna_brackets": brackets,
             "minimum_available_memory_gib": round(minimum_memory, 3), "npu_selector_restored": True,
             "npu_and_worker_leases_released": True}

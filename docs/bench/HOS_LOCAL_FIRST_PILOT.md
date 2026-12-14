@@ -117,8 +117,21 @@ SHA-256 is `70def70efc6d5b50f1ba676945781bf1f712ac4d87d804682b325d1b79ad8c0c`.
 The driver now waits for cold admission before polling gateway counters,
 allows the native title call alongside the task, and verifies the exact
 instruction marker and paste normalization. The recovered answer is partial
-benchmark evidence. A sealed local capture with attributed usage, the
-measured cloud arm and matched blind scoring remain open.
+benchmark evidence.
+
+The strict Pi hardware driver runs a private native Herdr, HOS and Pi capsule
+over one expressly leased Gufo container. Pass separate, empty, owner-only
+capture and host scratch directories. The two linked source checkouts and
+the assignment must match the frozen E1 inputs. See
+`hos-local-first-e1-pi-physical.py --help` for the pinned runner paths and
+run it through `hos experiment --exclusive`.
+
+The physical Q8/MTP 256K trial on December 14 completed 16 native requests
+across the parent and one approved explorer in 127.136 seconds. Minimum
+available memory was 56.552 GiB. Cleanup released the container and leases
+and verified the installed profile digest. The frozen verifier rejected the
+explorer's disallowed compound shell call, which HOS denied. The run stays
+rejected and outside the blinded comparison.
 
 ## Run and score
 

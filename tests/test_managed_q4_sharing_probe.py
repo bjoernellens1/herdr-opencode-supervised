@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
 import socket
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -203,9 +204,11 @@ class ManagedQ4SharingProbeTest(unittest.TestCase):
                 assertion.assert_called_once_with()
 
     def test_wrong_profile_fails_before_network_or_lease(self):
-        fake = {"host_env": lambda: {}, "gpu_quantization": lambda _: "q8", "gpu_context": lambda _: 131072,
+        marker = "HOS_MANAGED_GATEWAY_EXPERIMENT_FD"
+        fake = {"MANAGED_GATEWAY_EXPERIMENT_FD": marker, "host_env": lambda: {},
+                "gpu_quantization": lambda _: "q8", "gpu_context": lambda _: 131072,
                 "gpu_sessions": lambda _: 1, "gpu_speculative": lambda _: "mtp", "gpu_vision": lambda _: False,
-                "acquire": Mock()}
+                "acquire": Mock(), "require_managed_gateway_experiment_fd": Mock()}
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
             profile = home / ".config/hos/host.env"
@@ -224,9 +227,10 @@ class ManagedQ4SharingProbeTest(unittest.TestCase):
             fake.update(HOME=home, STATE=home / "runtime/hos", GATEWAY_PORTS={"gpu": 18090},
                         ctl=ctl, gufo_service_epoch=Mock())
             gateway_env = {"HOME": str(home), "XDG_RUNTIME_DIR": str(home / "runtime")}
-            with patch.dict(probe.os.environ), patch.object(probe.runpy, "run_path", return_value=fake), \
+            with patch.dict(probe.os.environ), patch.object(probe.runpy, "run_path", return_value=fake) as load, \
                     patch.object(probe, "process_environment", return_value=gateway_env), \
                     patch.object(probe, "request") as network:
+                probe.os.environ.pop(marker, None)
                 with self.assertRaisesRegex(RuntimeError, "pinned Qwen4"):
                     probe.live_probe(None)
                 fake["acquire"].assert_not_called()
@@ -245,6 +249,38 @@ class ManagedQ4SharingProbeTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "not cold, free and unreserved"):
                     probe.live_probe(None)
                 self.assertEqual(fake["acquire"].call_args.args[1], ["agent-gpu"])
+                network.assert_called_once_with(18090, "/hos/status")
+
+                fake["acquire"].reset_mock()
+                network.reset_mock()
+                validate = fake["require_managed_gateway_experiment_fd"]
+                probe.os.environ[marker] = "41"
+                with self.assertRaisesRegex(RuntimeError, "requires the healthy --shared-pi arm"):
+                    probe.live_probe(None)
+                validate.assert_not_called()
+                network.assert_not_called()
+                shared_pi = (Path(sys.executable), home / "pi")
+                probe.os.environ[marker] = "bad"
+                validate.side_effect = RuntimeError("rejected lease")
+                with self.assertRaisesRegex(RuntimeError, "rejected lease"):
+                    probe.live_probe(None, shared_pi=shared_pi)
+                self.assertNotIn(marker, probe.os.environ)
+                network.assert_not_called()
+
+                validate.reset_mock(side_effect=True)
+                validate.return_value = 41
+                read_bytes = Path.read_bytes
+                installed = home / ".local/lib/herdr-opencode-supervised/hos-gateway"
+                load.side_effect = [fake, {"verify_assets": Mock()}, {"package_cli": Mock()}]
+                with patch.object(Path, "read_bytes", lambda p: probe.os.fsencode(installed)
+                                  if str(p) == "/proc/51/cmdline" else read_bytes(p)), \
+                        patch.object(probe.os, "close") as close:
+                    probe.os.environ[marker] = "41"
+                    with self.assertRaisesRegex(RuntimeError, "not cold, free and unreserved"):
+                        probe.live_probe(None, shared_pi=shared_pi)
+                    close.assert_called_once_with(41)
+                validate.assert_called_once_with("41")
+                fake["acquire"].assert_not_called()
                 network.assert_called_once_with(18090, "/hos/status")
 
     def test_standard_profile_requires_the_same_unit_home_and_no_manager_override(self):

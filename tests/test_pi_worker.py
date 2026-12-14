@@ -239,6 +239,18 @@ class PiWorkerTests(unittest.TestCase):
                 self.assertTrue(pi.normalized_output(rows, output, UUID))
                 self.assertIn("without a final assistant report", output.getvalue())
 
+    def test_truncated_pi_turn_reports_output_limit_even_with_partial_text(self):
+        for content in ([], [{"type": "text", "text": "I still need to run the checks."}]):
+            with self.subTest(content=content):
+                row = {"type": "message_end", "message": {"role": "assistant", "stopReason": "length",
+                        "content": content}}
+                output = io.StringIO()
+                self.assertTrue(pi.normalized_output([json.dumps(row)], output, UUID))
+                events = [json.loads(line) for line in output.getvalue().splitlines()]
+                failures = [event["part"]["text"] for event in events if event["type"] == "pi_failure"]
+                self.assertEqual(len(failures), 1)
+                self.assertTrue(failures[0].startswith("output_limit:"))
+
     def test_blocked_report_marks_the_turn_unsuccessful(self):
         answer = "BLOCKED: docs/LED.md is outside the approved write scope."
         row = {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
@@ -514,6 +526,86 @@ class PiWorkerTests(unittest.TestCase):
                              ("qwen3.5:4b", 2048, {"enable_thinking": False}))
             self.assertNotIn("reasoning_effort", body)
         self.assertIn("Remember the private NPU seed", json.dumps(requests[1][2]["messages"]))
+
+    @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
+    def test_native_npu_caps_discovery_batches_and_reopens_reads_after_write(self):
+        spec = replace(self.spec, package_prefix=Path(PI_TEST_PACKAGE), backend=pi.PiBackend.NPU,
+                       npu_profile="light", npu_model="qwen3.5:4b", context=32768, effort="off", output_limit=2048)
+        source = self.worktree / "source.txt"
+        line = "fixture source line with enough content to exercise a bounded read\n"
+        source.write_text(line * 400 + "END_OF_UNBOUNDED_READ\n")
+        self.initialize_repo()
+        leases = self.locks("npu")
+        for descriptor in leases:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        requests = []
+        actions = [
+            [("read", {"path": "source.txt"})] * 12,
+            [("read", {"path": "protected.txt"})],
+            [("write", {"path": "target.txt", "content": "updated after inspection\n"})],
+            [("read", {"path": "protected.txt"})],
+        ]
+
+        class FakeFastFlowLM(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                step = len(requests)
+                requests.append(body["messages"])
+                if step < len(actions):
+                    delta = {"tool_calls": [
+                        {"index": index, "id": f"discovery-{step}-{index}", "type": "function",
+                         "function": {"name": name, "arguments": json.dumps(arguments)}}
+                        for index, (name, arguments) in enumerate(actions[step])
+                    ]}
+                    reason = "tool_calls"
+                else:
+                    delta, reason = {"content": "Verified scoped write after bounded inspection."}, "stop"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for values in ({"delta": delta}, {"delta": {}, "finish_reason": reason}):
+                    row = {"id": "discovery-test", "object": "chat.completion.chunk", "created": 1,
+                           "model": spec.npu_model, "choices": [{"index": 0, "finish_reason": None, **values}]}
+                    self.wfile.write(f"data: {json.dumps(row)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        upstream = self.stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), FakeFastFlowLM))
+        thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": .02})
+        thread.start()
+        self.stack.callback(thread.join, 2)
+        self.stack.callback(upstream.shutdown)
+        connect = http.client.HTTPConnection
+
+        def private_connection(host, port, **kwargs):
+            self.assertEqual((host, port), ("127.0.0.1", 18081))
+            return connect(host, upstream.server_port, **kwargs)
+
+        with patch.object(http.client, "HTTPConnection", side_effect=private_connection), tempfile.TemporaryFile() as logs:
+            output = io.StringIO()
+            result = pi.run(spec, "Inspect, update only target.txt, and report.", output, logs, timeout=16, lease_fds=leases)
+
+        self.assertEqual(result.status, 0)
+        self.assertEqual(len(requests), 5)
+        first_results = [row["content"] for row in requests[1] if row["role"] == "tool"]
+        self.assertEqual(len(first_results), 12)
+        self.assertTrue(all(isinstance(text, str) for text in first_results))
+        preview = next(text for text in first_results if "1: fixture source line" in text)
+        self.assertLessEqual(len(preview.split("\n\n[", 1)[0].encode()), 2048)
+        self.assertIn("HOS shortened this result.", preview)
+        self.assertIn("offset=", preview)
+        self.assertFalse(any("END_OF_UNBOUNDED_READ" in text for text in first_results))
+        self.assertLessEqual(sum(text.count(line.strip()) * len(line) for text in first_results), 16384)
+        denied = next(row["content"] for row in requests[2] if row.get("tool_call_id") == "discovery-1-0")
+        self.assertIn("BLOCKED", denied)
+        self.assertNotIn("protected\n", denied)
+        allowed = next(row["content"] for row in requests[4] if row.get("tool_call_id") == "discovery-3-0")
+        self.assertIn("1: protected", allowed)
+        self.assertEqual((self.worktree / "target.txt").read_text(), "updated after inspection\n")
+        self.assertIn("Pi is reading source.txt.", output.getvalue())
+        self.assertIn("Verified scoped write", output.getvalue())
 
     @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
     def test_native_standalone_pi_refuses_truncated_terminal_and_resumes(self):

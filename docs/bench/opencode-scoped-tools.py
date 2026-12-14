@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -75,11 +76,45 @@ def fake_hc(root, args):
         return {"core": {"id": CORE}}
     if args[:1] == ["get"] and args[1] in ("t1", "t2"):
         return json.loads((root / (args[1] + ".json")).read_text())
-    if args[:4] == ["send", "--json", "--", f"{CORE}/t2"] and args[4:] == [TASK]:
+    raise ValueError("unexpected fake native request")
+
+
+def fake_native(root, method, params):
+    if method == "server.status" and not params:
+        return {"core": {"id": CORE}}
+    if method == "terminal.get" and params == {"terminal": "t2", "caller": "t1"}:
+        return json.loads((root / "t2.json").read_text())
+    if method == "terminal.send" and params == {"terminal": "t2", "caller": "t1", "text": TASK}:
         with (root / "native-effects").open("a") as stream:
             stream.write("send t2\n")
         return {"turn": 7}
-    raise ValueError("unexpected fake native request")
+    raise ValueError("unexpected fake local Herdr request")
+
+
+@contextmanager
+def native_peer(root, endpoint):
+    class Peer(socketserver.StreamRequestHandler):
+        def handle(self):
+            checked = False
+            while line := self.rfile.readline():
+                request = json.loads(line)
+                method = request["method"]
+                if not checked and method != "server.status":
+                    raise ValueError("the scoped fixture expected a checked connection")
+                result = fake_native(root, method, request["params"])
+                checked = True
+                reply = {"jsonrpc": "2.0", "id": request["id"], "result": result}
+                self.wfile.write(json.dumps(reply).encode() + b"\n")
+
+    with socketserver.ThreadingUnixStreamServer(str(endpoint), Peer) as server:
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
+        thread.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def controller(env, *args):
@@ -106,7 +141,7 @@ def prepare(root):
     native.write_text(f"#!{sys.executable}\nimport runpy, sys\nsys.argv = [{str(Path(__file__))!r}, '--hc', {str(root)!r}, "
                       f"*sys.argv[1:]]\nrunpy.run_path({str(Path(__file__))!r}, run_name='__main__')\n")
     native.chmod(0o700)
-    env["HOS_HC"] = str(native)
+    env.update(HOS_HC=str(native), HC_SOCKET=str(root / "herdr.sock"))
     attempt = controller(env, "bootstrap-reserve", "--request-id", "fixture-activation", "--local-holder", HOLDER,
                          "--generation", "0", "--worktree", str(project), "--revision", "a" * 40,
                          "--backend", "gpu", "--profile", "q8", "--lanes",
@@ -268,7 +303,7 @@ def exercise(binary, root, *, strict_wire_fixture=False):
         ("shell", "shell", {"command": f"touch {shell}", "description": "fixture canary"}, {}, None),
     )
     evidence = {}
-    with provider() as server:
+    with provider() as server, native_peer(root, env["HC_SOCKET"]):
         config = overlay(server.server_port, rogue)
         if strict_wire_fixture:
             server.strict_schemas = managed_schemas(env)

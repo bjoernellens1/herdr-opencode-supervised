@@ -1,4 +1,5 @@
 """Child process for the HOS recovery acceptance tests. It uses no native tools."""
+from contextlib import contextmanager
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -53,16 +54,30 @@ def dispatch(root, phase, action_id):
             pause(phase, result["action"]["id"])
         return result
 
-    def native(*args, **_kwargs):
+    peer = object()
+
+    @contextmanager
+    def connect(_timeout):
+        yield peer, 0
+
+    def source_core(connection, _deadline):
+        if connection is not peer:
+            raise AssertionError("unexpected peer for core attestation")
+        return snapshot["core"]
+
+    def native(connection, method, params, _deadline, **_kwargs):
         address = snapshot["terminal"]["address"]
-        if args == ("server", "status", "--json"):
-            return json.dumps({"core": {"id": snapshot["core"]}})
-        if args == ("get", address, "--json"):
-            return json.dumps(snapshot["terminal"])
-        if len(args) != 5 or args[:4] != ("send", "--json", "--", f"{snapshot['core']}/{address}"):
-            raise AssertionError(f"unexpected native call in recovery fixture: {args[:4]}")
+        target = {"terminal": address}
+        if os.environ.get("HC_TERMINAL_ID"):
+            target["caller"] = os.environ["HC_TERMINAL_ID"]
+        if connection is not peer:
+            raise AssertionError("unexpected peer for worker request")
+        if method == "terminal.get" and params == target:
+            return snapshot["terminal"]
+        if method != "terminal.send" or params != {**target, "text": snapshot["text"]}:
+            raise AssertionError(f"unexpected native call in recovery fixture: {method}")
         effect = {"core": snapshot["core"], "terminal": address, "action": action_id, "turn": 17,
-                  "message_sha256": hashlib.sha256(args[4].encode()).hexdigest()}
+                  "message_sha256": hashlib.sha256(params["text"].encode()).hexdigest()}
         # Do not deduplicate here. Every native delivery attempt is visible on disk.
         with (root / "effects.jsonl").open("a") as stream:
             stream.write(json.dumps(effect) + "\n")
@@ -70,9 +85,10 @@ def dispatch(root, phase, action_id):
             os.fsync(stream.fileno())
         if phase == "after-delivery":
             pause(phase, effect)
-        return json.dumps({"turn": 17})
+        return {"turn": 17}
 
-    mcp.hc = native
+    mcp.native_herdr_transport = lambda: {"authenticated_herdr_connection": connect, "herdr_source_core": source_core,
+                                         "herdr_status_call": native}
     mcp.project_action = project_action
     mcp.adopt_generation()
     request = {"action_id": action_id, "spawn_action_id": snapshot["spawn_id"], "text": snapshot["text"]}

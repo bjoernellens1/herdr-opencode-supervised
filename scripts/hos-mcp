@@ -22,6 +22,7 @@ import runpy
 import stat
 import subprocess as sp
 import sys
+import time
 from pathlib import Path
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
@@ -266,6 +267,10 @@ def native_core():
     return core["id"]
 
 
+def native_herdr_transport():
+    return runpy.run_path(str(Path(__file__).resolve().with_name("hos")))
+
+
 def local_rebind(project, holder, activation, native, generation, *, check_only=False):
     argv = native.get("argv")
     if (native.get("name") != activation.get("launch_name") or native.get("keep") is not False
@@ -423,7 +428,7 @@ def t_scoped_spawn(a, *, resumed=None):
         params["no_parent"] = True
     submitted = False
     try:
-        native = runpy.run_path(str(Path(__file__).resolve().with_name("hos")))
+        native = native_herdr_transport()
         call = native["herdr_status_call"]
         with native["authenticated_herdr_connection"](60) as (connection, deadline):
             if native["herdr_source_core"](connection, deadline) != core:
@@ -484,10 +489,7 @@ def scoped_pi_inputs(args, activation, *, package=None):
     return {"package": str(package), "writable_files": files, "resume_action_id": prior, "session_id": session}
 
 
-def observed_spawn_worker(project, spawn_id, core, address, worktree):
-    if native_core() != core:
-        raise RuntimeError("recorded worker belongs to a different Herdr core")
-    terminal = json_object(hc("get", address, "--json", timeout=5))
+def verify_spawn_worker(project, spawn_id, address, worktree, terminal):
     labels = terminal.get("labels")
     cwd = terminal.get("cwd")
     state = terminal.get("state")
@@ -501,7 +503,6 @@ def observed_spawn_worker(project, spawn_id, core, address, worktree):
     if state == "finished" and terminal.get("reason") not in (
             "exited", "killed", "signaled", "host_shutdown", "server_stop", "stopped_by_restart"):
         raise RuntimeError("native worker has no verified terminal exit")
-    return terminal
 
 
 def scoped_worker_result(row):
@@ -564,39 +565,47 @@ def scoped_worker_action(args, kind):
     if row.get("state") != "reserved":
         raise RuntimeError(f"invalid managed {kind} grant; inspect action-status")
 
+    submitted = False
     try:
         require_current()
         if scoped_parent(project, holder, GEN) != scope:
             raise RuntimeError("supervisor scope changed after reservation")
-        terminal = observed_spawn_worker(project, spawn_id, core, address, worktree)
-        state = terminal["state"]
-        if kind == "send" and (state != "live" or terminal.get("template") not in WORKER_ROLES):
-            raise RuntimeError("managed send needs a live interactive HOS worker template")
-        if state == "live" and native_core() != core:
-            raise RuntimeError(f"Herdr core changed before {kind}")
-    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
-        project_action(project, "action-resolve", action_id, *pin, "--outcome", "absent")
-        raise RuntimeError(f"managed {kind} refused before delivery: {exc}") from exc
-
-    if state == "live":
-        # A replacement core can reuse the bare address after the preflight.
-        qualified_address = f"{core}/{address}"
-        try:
-            if kind == "cancel":
-                hc("kill", qualified_address, "--json", timeout=10)
-                if observed_spawn_worker(project, spawn_id, core, address, worktree)["state"] != "finished":
-                    raise RuntimeError("worker has no verified terminal exit after cancellation")
-            else:
-                # Herdr can hold a person's draft for up to 60 seconds. A
-                # successful receipt reports submission, which may precede any agent turn.
-                receipt = json_object(hc("send", "--json", "--", qualified_address, text, timeout=70))
-                turn = receipt.get("turn")
-                if type(turn) is not int or not 0 <= turn < 2**64 or native_core() != core:
-                    raise RuntimeError("send did not return a verified Herdr submission receipt")
-                reference = f"{reference}:turn:{turn}"
-        except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
-            project_action(project, "action-resolve", action_id, *pin, "--outcome", "unknown")
+        native = native_herdr_transport()
+        call = native["herdr_status_call"]
+        params = {"terminal": address}
+        if caller := scope[1] or os.environ.get("HC_TERMINAL_ID"):
+            params["caller"] = caller
+        with native["authenticated_herdr_connection"](5) as (connection, deadline):
+            if native["herdr_source_core"](connection, deadline) != core:
+                raise RuntimeError("the connected Herdr core differs from the approved worker")
+            terminal = call(connection, "terminal.get", params, deadline, request_id=2) or {}
+            verify_spawn_worker(project, spawn_id, address, worktree, terminal)
+            state = terminal["state"]
+            if kind == "send" and (state != "live" or terminal.get("template") not in WORKER_ROLES):
+                raise RuntimeError("managed send needs a live interactive HOS worker template")
+            if state == "live":
+                submitted = True
+                if kind == "cancel":
+                    result = call(connection, "terminal.kill", params, time.monotonic() + 10, request_id=3)
+                    if result is None:
+                        raise RuntimeError("worker did not return a native cancellation reply")
+                    stopped = call(connection, "terminal.get", params, time.monotonic() + 5, request_id=4) or {}
+                    verify_spawn_worker(project, spawn_id, address, worktree, stopped)
+                    if stopped["state"] != "finished":
+                        raise RuntimeError("worker has no verified terminal exit after cancellation")
+                else:
+                    # Preserve Herdr's draft wait. A native turn receipt proves submission.
+                    receipt = call(connection, "terminal.send", dict(params, text=text),
+                                   time.monotonic() + 70, request_id=3) or {}
+                    turn = receipt.get("turn")
+                    if type(turn) is not int or not 0 <= turn < 2**64:
+                        raise RuntimeError("send did not return a verified Herdr submission receipt")
+                    reference = f"{reference}:turn:{turn}"
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError, RecursionError, sp.SubprocessError) as exc:
+        project_action(project, "action-resolve", action_id, *pin, "--outcome", "unknown" if submitted else "absent")
+        if submitted:
             raise RuntimeError(f"managed {kind} outcome is uncertain; reconcile the native worker") from exc
+        raise RuntimeError(f"managed {kind} refused before delivery: {exc}") from exc
     return scoped_worker_result(project_action(project, "action-resolve", action_id, *pin,
                                                 "--outcome", "applied", "--reference", reference))
 

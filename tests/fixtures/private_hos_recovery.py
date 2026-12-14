@@ -13,49 +13,12 @@ import subprocess
 import sys
 
 from private_hos_activation import LOCAL, PROJECT, SCRIPTS, probe
+from private_hos_spawn_transport import native_effect_fault
 
 
 def fail_unless(condition, message):
     if not condition:
         raise RuntimeError(message)
-
-
-def install_dispatch_checkpoint(root, hc, prefix, *, exact=False, before_delivery=False):
-    operation = prefix[0]
-    checkpoint = root / f"native-{operation}.jsonl"
-    boundary = "before" if before_delivery else "after"
-    wrapper = root / f"hc-crash-{boundary}-{operation}"
-    wrapper.write_text(f"""#!{sys.executable}
-import json, os, signal, subprocess, sys
-
-argv = sys.argv[1:]
-prefix = {list(prefix)!r}
-if (argv if {exact!r} else argv[:len(prefix)]) != prefix:
-    os.execv({hc!r}, [{hc!r}, *argv])
-caller = os.getppid()
-if {before_delivery!r}:
-    with open({str(checkpoint)!r}, 'a') as log:
-        first = log.tell() == 0
-        log.write(json.dumps({{'argv': argv, 'forwarded': not first}}) + '\\n')
-        log.flush()
-        os.fsync(log.fileno())
-    if first:
-        os.kill(caller, signal.SIGKILL)
-        sys.exit(0)
-    os.execv({hc!r}, [{hc!r}, *argv])
-result = subprocess.run([{hc!r}, *argv], capture_output=True, text=True, timeout=8)
-with open({str(checkpoint)!r}, 'a') as log:
-    log.write(json.dumps({{'argv': argv, 'returncode': result.returncode, 'receipt': result.stdout}}) + '\\n')
-    log.flush()
-    os.fsync(log.fileno())
-if result.returncode == 0:
-    os.kill(caller, signal.SIGKILL)
-sys.stdout.write(result.stdout)
-sys.stderr.write(result.stderr)
-sys.exit(result.returncode)
-""")
-    wrapper.chmod(0o700)
-    return wrapper, checkpoint
 
 
 def recover(root, worker, env, native, controller, attempt, *, before_delivery=False):
@@ -84,18 +47,19 @@ def recover(root, worker, env, native, controller, attempt, *, before_delivery=F
     target = f"terminal:{reference}"
     authorization = (*pin, "--kind", "cancel", "--target", target, "--payload-sha256", digest)
     controller("action-approve", action, *authorization)
-    kill_argv = ("kill", f"{core}/{address}", "--json")
-    wrapper, checkpoint = install_dispatch_checkpoint(root, env["HOS_HC"], kill_argv, exact=True,
-                                                      before_delivery=before_delivery)
-    mcp_env = {**env, "HOS_HC": str(wrapper), "HOS_MCP_LOCAL_SUPERVISOR": "1", "HC_TERMINAL_ID": attempt["terminal"],
+    stop_params = {"terminal": address, "caller": attempt["terminal"]}
+    checkpoint, endpoint = root / "native-kill.jsonl", root / "kill-fault.sock"
+    mcp_env = {**env, "HC_SOCKET": str(endpoint), "HOS_MCP_LOCAL_SUPERVISOR": "1", "HC_TERMINAL_ID": attempt["terminal"],
                "HOS_SUPERVISOR_ID": LOCAL, "HOS_SUPERVISOR_PROJECT": PROJECT,
                "HOS_SUPERVISOR_GEN": str(attempt["generation"]), "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"]}
     def invoke(expect=0, *, action_id=action):
         request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                               "params": {"name": "hos_cancel",
                                          "arguments": {"action_id": action_id, "spawn_action_id": spawn}}})
-        process = subprocess.run([sys.executable, str(SCRIPTS / "hos-mcp")], input=request + "\n", text=True,
-                                 capture_output=True, timeout=15, env=mcp_env)
+        with native_effect_fault(endpoint, env["HC_SOCKET"], checkpoint, "terminal.kill", lambda params: params == stop_params,
+                                 before_delivery=before_delivery, record_replays=True):
+            process = subprocess.run([sys.executable, str(SCRIPTS / "hos-mcp")], input=request + "\n", text=True,
+                                     capture_output=True, timeout=15, env=mcp_env)
         fail_unless(process.returncode == expect, f"unexpected adapter exit {process.returncode}: {process.stderr[:500]}")
         return json.loads(process.stdout)["result"] if process.stdout else None
 
@@ -130,7 +94,7 @@ def recover(root, worker, env, native, controller, attempt, *, before_delivery=F
         def verify_no_cancellation():
             observed = observe_worker()
             fail_unless(observed["state"] == "live" and observed["pid"] == original["pid"]
-                        and read_dispatches() == [{"argv": list(kill_argv), "forwarded": False}],
+                        and read_dispatches() == [{"params": stop_params, "forwarded": False, "receipt": None}],
                         "the original approval forwarded a cancellation or changed the native worker")
 
         def verify_transfer_refused(state):
@@ -171,8 +135,10 @@ def recover(root, worker, env, native, controller, attempt, *, before_delivery=F
             fail_unless(not replay["isError"] and json.loads(replay["content"][0]["text"]) == receipt,
                         "native cancellation replay changed a durable receipt")
         native_exit = verify_exit()
-        fail_unless(read_dispatches() == [{"argv": list(kill_argv), "forwarded": forwarded}
-                                        for forwarded in (False, True)]
+        first_call, fresh_call = read_dispatches()
+        fail_unless(first_call == {"params": stop_params, "forwarded": False, "receipt": None}
+                    and fresh_call["params"] == stop_params and fresh_call["forwarded"]
+                    and fresh_call["receipt"]["address"] == address
                     and controller("action-status") is None and native("get", attempt["terminal"], "--json")["state"] == "live",
                     "fresh approval did not cancel exactly one worker on the original core")
         return {"dispatches": 1, "native_worker_exit": native_exit["reason"], "crashed_before_delivery": True,
@@ -204,7 +170,8 @@ def recover(root, worker, env, native, controller, attempt, *, before_delivery=F
     stale = invoke()
     fail_unless(stale["isError"] and "FENCED:" in stale["content"][0]["text"], "the retired supervisor was not fenced")
     dispatches = read_dispatches()
-    fail_unless(len(dispatches) == 1 and dispatches[0]["returncode"] == 0,
+    fail_unless(len(dispatches) == 1 and dispatches[0]["forwarded"] and dispatches[0]["params"] == stop_params
+                and dispatches[0]["receipt"]["address"] == address,
                 "fixture expected exactly one successful native kill request")
     supervisor = native("get", attempt["terminal"], "--json")
     fail_unless(supervisor["state"] == "live", "cancellation or reconciliation terminated the supervisor")

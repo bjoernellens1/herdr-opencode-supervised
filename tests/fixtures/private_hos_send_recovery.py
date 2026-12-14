@@ -14,8 +14,9 @@ import sys
 
 from private_hos_activation import CLOUD, LOCAL, PROJECT, SCRIPTS, probe
 from private_hos_handback import body, fenced, rpc, save_checkpoint
-from private_hos_recovery import fail_unless, install_dispatch_checkpoint
+from private_hos_recovery import fail_unless
 from private_hos_running_worker_handback import actor, json_bytes, sha, wait_for
+from private_hos_spawn_transport import native_effect_fault
 
 
 NAME = "send-recovery-worker"
@@ -50,28 +51,6 @@ for line in sys.stdin:
     templates.mkdir(parents=True)
     command = shlex.join([sys.executable, "-u", str(script)])
     (templates / "explorer.md").write_text(f"---\nname: explorer\ncommand: {command}\n---\n")
-
-
-def install_pre_delivery_send_checkpoint(root, hc, expected):
-    checkpoint = root / "native-send-before.jsonl"
-    wrapper = root / "hc-crash-before-send"
-    wrapper.write_text(f"""#!{sys.executable}
-import json, os, signal, sys
-
-argv = sys.argv[1:]
-if argv == {list(expected)!r}:
-    with open({str(checkpoint)!r}, "a") as log:
-        first = log.tell() == 0
-        log.write(json.dumps({{'argv': argv, 'forwarded': not first}}) + '\\n')
-        log.flush()
-        os.fsync(log.fileno())
-    if first:
-        os.kill(os.getppid(), signal.SIGKILL)
-        sys.exit(0)
-os.execv({hc!r}, [{hc!r}, *argv])
-""")
-    wrapper.chmod(0o700)
-    return wrapper, checkpoint
 
 
 def recover_send(root, worker, env, native, controller, attempt, *, before_delivery=False):
@@ -122,18 +101,26 @@ def recover_send(root, worker, env, native, controller, attempt, *, before_deliv
     digest = sha(json_bytes({"spawn_action_id": SPAWN, "reference": reference, "message_sha256": sha(MESSAGE.encode())}))
     approval = (SEND, *local_pin, "--kind", "send", "--target", target, "--payload-sha256", digest)
     controller("action-approve", *approval)
-    send_argv = ("send", "--json", "--", f"{core}/{address}", MESSAGE)
+    send_params = {"terminal": address, "caller": supervisor["address"], "text": MESSAGE}
+    dispatches, endpoint = root / "native-send.jsonl", root / "send-fault.sock"
     if before_delivery:
         original_turn = observe_worker()["turn"]
-        wrapper, dispatches = install_pre_delivery_send_checkpoint(root, env["HOS_HC"], send_argv)
-    else:
-        wrapper, dispatches = install_dispatch_checkpoint(root, env["HOS_HC"], send_argv, exact=True)
     request = ("hos_send", {"action_id": SEND, "spawn_action_id": SPAWN, "text": MESSAGE})
-    adapted = {**local, "HOS_HC": str(wrapper)}
+    adapted = {**local, "HC_SOCKET": str(endpoint)}
+
+    def fault():
+        return native_effect_fault(endpoint, local["HC_SOCKET"], dispatches, "terminal.send",
+                                   lambda params: params == send_params, before_delivery=before_delivery, record_replays=True)
+
+    def invoke(action):
+        with fault():
+            return rpc(adapted, action)[0]
+
     rpc_line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                            "params": {"name": request[0], "arguments": request[1]}})
-    lost = subprocess.run([sys.executable, "-B", str(SCRIPTS / "hos-mcp")], env=adapted, text=True,
-                          input=rpc_line + "\n", capture_output=True, timeout=15)
+    with fault():
+        lost = subprocess.run([sys.executable, "-B", str(SCRIPTS / "hos-mcp")], env=adapted, text=True,
+                              input=rpc_line + "\n", capture_output=True, timeout=15)
     fail_unless(lost.returncode == -signal.SIGKILL and not lost.stdout,
                 f"adapter did not die at the native send checkpoint: {lost.stderr[:350]}")
     pending = controller("action-status", SEND)
@@ -150,7 +137,7 @@ def recover_send(root, worker, env, native, controller, attempt, *, before_deliv
         controller(*stage, expect=4)
     fail_unless(controller("owner") == owner_before and controller("action-status") == pending,
                 "reserved send did not block managed handback atomically")
-    fail_unless(body(rpc(adapted, request)[0]) == pending, "restarted adapter did not return the existing reservation")
+    fail_unless(body(invoke(request)) == pending, "restarted adapter did not return the existing reservation")
 
     delivery = root / "worker-delivery.jsonl"
     exact_delivery = {"input": MESSAGE, "from": f"{supervisor['address']} {supervisor['name']}", "pid": original["pid"]}
@@ -159,22 +146,22 @@ def recover_send(root, worker, env, native, controller, attempt, *, before_deliv
             fail_unless(observe_worker()["turn"] == original_turn and not delivery.exists()
                         and "WORKER RECEIVED APPROVED INPUT" not in screen()
                         and [json.loads(row) for row in dispatches.read_text().splitlines()]
-                        == [{"argv": list(send_argv), "forwarded": False}],
+                        == [{"params": send_params, "forwarded": False, "receipt": None}],
                         "the original approval forwarded input or changed the native worker turn")
 
         verify_no_delivery()
         absent = controller("action-resolve", SEND, *local_pin, "--outcome", "absent")
         fail_unless(absent["state"] == "absent" and absent["reference"] is None
-                    and controller("action-status") is None and body(rpc(adapted, request)[0]) == absent,
+                    and controller("action-status") is None and body(invoke(request)) == absent,
                     "restarted adapter did not return the exact absent record")
         replacement = (request[0], {**request[1], "action_id": REPLACEMENT_SEND})
-        denied = rpc(adapted, replacement)[0]
+        denied = invoke(replacement)
         fail_unless(denied["isError"] and "action requires a matching approval" in denied["content"][0]["text"],
                     "a new action entered delivery before exact approval")
         verify_no_delivery()
 
         controller("action-approve", REPLACEMENT_SEND, *approval[1:])
-        fresh = body(rpc(adapted, replacement)[0])
+        fresh = body(invoke(replacement))
         turn = fresh.get("delivery", {}).get("turn")
         applied = controller("action-status", REPLACEMENT_SEND)
         fail_unless(type(turn) is int and 0 <= turn < 2**64
@@ -183,10 +170,13 @@ def recover_send(root, worker, env, native, controller, attempt, *, before_deliv
                     f"fresh approval did not establish the exact native submission receipt: "
                     f"{original_turn=}, {fresh=}, {applied=}")
         wait_for(lambda: "WORKER RECEIVED APPROVED INPUT" in screen(), "the worker did not receive the new approved input")
-        fail_unless(body(rpc(adapted, request)[0]) == absent and body(rpc(adapted, replacement)[0]) == fresh
+        replayed_absent = body(invoke(request))
+        replayed_fresh = body(invoke(replacement))
+        first_call, fresh_call = [json.loads(row) for row in dispatches.read_text().splitlines()]
+        fail_unless(replayed_absent == absent and replayed_fresh == fresh
                     and observe_worker()["turn"] == turn and controller("action-status") is None
-                    and [json.loads(row) for row in dispatches.read_text().splitlines()]
-                    == [{"argv": list(send_argv), "forwarded": forwarded} for forwarded in (False, True)]
+                    and first_call == {"params": send_params, "forwarded": False, "receipt": None}
+                    and fresh_call["params"] == send_params and fresh_call["forwarded"] and fresh_call["receipt"]["turn"] == turn
                     and [json.loads(row) for row in delivery.read_text().splitlines()] == [exact_delivery],
                     "receipt replay did not preserve exactly one approved delivery to the same worker")
         return {"adapter_killed_before_delivery": True, "state_after_restart": pending["state"],
@@ -196,9 +186,9 @@ def recover_send(root, worker, env, native, controller, attempt, *, before_deliv
                 "same_worker_survived": True}
 
     dispatch, = [json.loads(row) for row in dispatches.read_text().splitlines()]
-    receipt = json.loads(dispatch["receipt"])
+    receipt = dispatch["receipt"]
     turn = receipt.get("turn")
-    fail_unless(dispatch["argv"] == list(send_argv) and dispatch["returncode"] == 0
+    fail_unless(dispatch["params"] == send_params and dispatch["forwarded"]
                 and type(turn) is int and 0 <= turn < 2**64, "native receipt did not establish the exact submission")
     try:
         wait_for(lambda: "WORKER RECEIVED APPROVED INPUT" in screen(), "the native worker did not observe the submitted input")
@@ -216,19 +206,19 @@ def recover_send(root, worker, env, native, controller, attempt, *, before_deliv
     journal = controller("journal")
     controller("action-resolve", SEND, *local_pin, "--outcome", "applied", "--reference", unrelated, expect=2)
     fail_unless(controller("action-status", SEND) == pending and controller("journal") == journal
-                and body(rpc(adapted, request)[0]) == pending,
+                and body(invoke(request)) == pending,
                 "the other terminal receipt changed the reserved Send or granted redelivery")
     controller(*stage, expect=4)
     applied = controller("action-resolve", SEND, *local_pin, "--outcome", "applied", "--reference", applied_ref)
     fail_unless(applied["state"] == "applied" and applied["reference"] == applied_ref and controller("action-status") is None
-                and body(rpc(adapted, request)[0]) == {**applied, "delivery": {"submitted": True, "turn": turn}},
+                and body(invoke(request)) == {**applied, "delivery": {"submitted": True, "turn": turn}},
                 "fresh adapter did not return the reconciled native submission receipt")
     staged = controller(*stage)
-    fail_unless(staged["owner"]["state"] == "managed_handback_pending" and fenced(rpc(adapted, request)[0]),
+    fail_unless(staged["owner"]["state"] == "managed_handback_pending" and fenced(invoke(request)),
                 "staged handback did not fence the local adapter")
     owner = controller("handback-claim", *common, "--holder", CLOUD, "--approve")["owner"]
     fail_unless((owner["holder"], owner["generation"], owner["state"]) == (CLOUD, generation + 1, "active")
-                and fenced(rpc(adapted, request)[0]) and controller("action-status", SEND) == applied,
+                and fenced(invoke(request)) and controller("action-status", SEND) == applied,
                 "the next generation did not fence the old approval and preserve its receipt")
     controller("action-reserve", *approval, expect=3)
     verify_delivery()

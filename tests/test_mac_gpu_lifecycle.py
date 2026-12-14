@@ -417,6 +417,17 @@ class MacGpuLifecycle(unittest.TestCase):
         self.assertEqual([call.args for call in command.call_args_list if call.args[0] == MAC.LAUNCHCTL], [
             (MAC.LAUNCHCTL, "bootstrap", self.agent.domain, str(self.agent.plist)),
             (MAC.LAUNCHCTL, "kickstart", self.agent.target)])
+        self.assertEqual(command.call_args_list[1].kwargs, {"timeout": MAC.KICKSTART_SECONDS})
+
+    def test_kickstart_uses_the_remaining_readiness_budget(self):
+        profile = self.prepare()
+        with patch.object(self.agent, "job", return_value={"pid": None}), \
+                patch.object(MAC.time, "monotonic", side_effect=[100, 325, 340, 340]), \
+                patch.object(MAC, "command") as command, patch.object(self.agent, "snapshot") as snapshot:
+            with self.assertRaisesRegex(RuntimeError, "readiness timed out"):
+                self.agent.start(profile)
+            command.assert_called_once_with(MAC.LAUNCHCTL, "kickstart", self.agent.target, timeout=15)
+            snapshot.assert_not_called()
 
     def test_existing_unverified_job_does_not_get_startup_wait_or_launchd_mutation(self):
         profile = self.prepare()

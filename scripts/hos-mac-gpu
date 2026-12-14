@@ -49,6 +49,7 @@ INPUT_PATHS = ("image", "splash_archive", "model_dir", "draft_dir")
 OUTPUT_LIMIT = 65536
 SIGNATURE_SECONDS = 75
 START_SECONDS = 240
+KICKSTART_SECONDS = 30
 EXIT_SECONDS = 65
 SPLASH_ROOT = "splash-1.8.1-arm64-macos26"
 SPLASH_LAUNCHER = "splash-launcher"
@@ -645,6 +646,7 @@ class LaunchAgent:
     def start(self, profile):
         if ADAPTER != Path(profile["adapter"]) or digest(ADAPTER) != profile["adapter_sha256"]:
             raise ValueError("adapter bytes changed since preparation")
+        deadline = time.monotonic() + START_SECONDS
         job = self.job()
         new_service = job is None
         if new_service:
@@ -665,8 +667,10 @@ class LaunchAgent:
             if kicked:
                 if self.has_run_records():
                     raise RuntimeError("launchd service has stale process state")
-                command(LAUNCHCTL, "kickstart", self.target)
-            deadline = time.monotonic() + START_SECONDS
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("oMLX readiness timed out before launchd kickstart")
+                command(LAUNCHCTL, "kickstart", self.target, timeout=min(KICKSTART_SECONDS, remaining))
             registration_grace = time.monotonic() + 3
             while time.monotonic() < deadline:
                 current = self.job()

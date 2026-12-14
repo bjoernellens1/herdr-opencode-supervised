@@ -195,19 +195,22 @@ class ResumeResponses(FixtureResponses):
 
 
 class Trial:
-    def __init__(self, *, operator=False, interactive=False, published_prefix=False, once=False):
+    def __init__(self, *, operator=False, interactive=False, published_prefix=False, once=False,
+                 root=ROOT, repo=None, scripts=SCRIPTS):
         self.operator = operator or interactive
         self.interactive = interactive
         self.published_prefix = published_prefix
         self.once = once
-        self.repo = ROOT / "checkout"
-        self.repo.mkdir()
+        self.root, self.scripts = root, scripts
+        self.repo = repo if repo is not None else root / "checkout"
+        if repo is None:
+            self.repo.mkdir()
         self.home = Path.home() / ".codex"
         self.sessions = self.home / "sessions"
         self.sessions.mkdir(parents=True)
-        self.launch_temp = ROOT / "operator-tmp"
+        self.launch_temp = root / "operator-tmp"
         self.launch_temp.mkdir(mode=0o700)
-        self.env = {**os.environ, "HOS_SUPERVISOR_STATE_DIR": str(ROOT / "supervisor"),
+        self.env = {**os.environ, "HOS_SUPERVISOR_STATE_DIR": str(root / "supervisor"),
                     "HOS_HANDOVER_ARTIFACT_ROOT": str(self.repo), "HOS_SUPERVISOR_AUTO_FAILOVER": "1",
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
         self.version = self.command("/codex", "--version")
@@ -240,7 +243,7 @@ class Trial:
         return self.command("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args)
 
     def controller(self, *args, data=None, expected=0):
-        raw = self.command(sys.executable, "-B", str(SCRIPTS / "hos-supervisor"), "--project", PROJECT, *args,
+        raw = self.command(sys.executable, "-B", str(self.scripts / "hos-supervisor"), "--project", PROJECT, *args,
                            data=data, expected=expected)
         return json.loads(raw) if raw else None
 
@@ -254,7 +257,7 @@ class Trial:
                                "--worktree", str(self.repo), "--provider-root", str(self.sessions), "--approve")
 
     def manifest(self, label, content):
-        directory = ROOT / label
+        directory = self.root / label
         directory.mkdir(mode=0o700)
         path = directory / "launch.json"
         with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
@@ -363,7 +366,7 @@ class Trial:
         return nonce
 
     def operator_args(self, approved, *, attempt=None, prompt=PROMPT, watch=False):
-        command = (sys.executable, "-B", str(SCRIPTS / "hos-cloud-resume"), "--codex", "/codex", "--project", PROJECT,
+        command = (sys.executable, "-B", str(self.scripts / "hos-cloud-resume"), "--codex", "/codex", "--project", PROJECT,
                 "--holder", CLOUD, "--generation", str(approved["generation"]), "--expect-sequence", str(approved["checkpoint_sequence"]),
                 "--attempt", attempt or approved["attempt"], "--approve", "--artifact-root", str(self.repo),
                 "--model", CODEX_MODEL)
@@ -499,7 +502,7 @@ class Trial:
                     and not list(self.launch_temp.glob("hos-codex-resume-*")),
                     "a new launcher process replayed or replaced the consumed one-shot launch")
 
-    def prepare_handback(self, server, *, watch=False, withdraw=False):
+    def prepare_handback(self, server, *, watch=False, withdraw=False, seed_other=True):
         server.phase, server.checkpoint = "seed", self.checkpoint
         server.posts, server.operator_scope, server.operator_observed = 0, None, None
         server.allow_title, server.title_requests = self.interactive, 0
@@ -527,7 +530,7 @@ stream_max_retries = 0
         self.controller("init", "--holder", CLOUD)
         self.save(CLOUD, 1, 0)
         enrolled = self.enroll()
-        evidence = ROOT / "initial-evidence"
+        evidence = self.root / "initial-evidence"
         evidence.mkdir(mode=0o700)
         manifest = self.manifest("initial-launch", {"project": PROJECT, "holder": CLOUD, "provider": "codex", "generation": 1,
                                                     "worktree": str(self.repo), "evidence_root": str(evidence),
@@ -535,14 +538,15 @@ stream_max_retries = 0
         original = self.seed(manifest)
         if self.published_prefix:
             publication = json.loads(self.command(
-                sys.executable, "-B", str(SCRIPTS / "hos-handover-capture"), "--project", PROJECT,
+                sys.executable, "-B", str(self.scripts / "hos-handover-capture"), "--project", PROJECT,
                 "--artifact-root", str(evidence), "--holder", CLOUD, "--generation", "1",
                 "--source", "codex", "--enrollment", enrolled["id"],
             ))
             require(publication["source_sha256"] == hashlib.sha256(original[1].read_bytes()).hexdigest(),
                     "the native source capture did not publish the exact rollout")
-        other = self.seed()
-        require(original[0] != other[0] and server.requests == 2 and self.enroll() == dict(enrolled, session=original[0], path_bound=True),
+        other = self.seed() if seed_other else None
+        require((other is None or original[0] != other[0]) and server.requests == 1 + seed_other
+                and self.enroll() == dict(enrolled, session=original[0], path_bound=True),
                 "the startup hook did not durably bind exactly one original native thread")
         self.seeded = original
         self.enrollment = enrolled["id"]
@@ -751,6 +755,7 @@ def main():
     modes.add_argument("--operator", action="store_true", help="exercise the headless operator resume launcher")
     modes.add_argument("--operator-interactive", action="store_true", help="exercise the operator launcher through a native PTY")
     modes.add_argument("--operator-pi", action="store_true", help="verify one approved Pi dispatch through native Codex")
+    modes.add_argument("--operator-pi-dispatch", action="store_true", help="replay the installed Codex dispatch sequence with a scripted gateway")
     modes.add_argument("--operator-npu", action="store_true", help="verify one approved native NPU dispatch through Codex")
     modes.add_argument("--operator-npu-restart", action="store_true", help="verify native NPU report recovery across two Codex launches")
     parser.add_argument("--published-prefix", action="store_true", help="exercise the published transcript guard with --operator")
@@ -759,10 +764,11 @@ def main():
     parser.add_argument("--watch-claim", action="store_true", help="arm a native watcher before each explicit claim")
     parser.add_argument("--withdraw-watch", action="store_true", help="withdraw the exact armed intent before the explicit claim")
     parser.add_argument("--hc", type=Path, help="absolute native Herdr CLI path for a worker dispatch")
-    parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi package prefix for --operator-pi")
+    parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi package prefix for a native Pi dispatch")
     parser.add_argument("--opencode", type=Path, help="absolute OpenCode 2.5.1 binary for --operator-npu")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    pi_mode = args.operator_pi or args.operator_pi_dispatch
     if args.published_prefix and not args.operator:
         parser.error("--published-prefix requires --operator")
     if args.repeat_handback and not args.published_prefix:
@@ -777,10 +783,10 @@ def main():
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and Path.home() == ROOT / "fixture-home" and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
                 "fixture requires private loopback, disposable profile, and no accelerator nodes")
-        if args.operator_pi:
+        if pi_mode:
             from private_codex_resume_pi import run
 
-            print(json.dumps(run(), indent=2))
+            print(json.dumps(run(ordinary=args.operator_pi_dispatch), indent=2))
             return 0
         if args.operator_npu or args.operator_npu_restart:
             from private_codex_resume_npu import run
@@ -800,7 +806,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hos-native-codex-resume-") as temp:
         passwd, hooks = Path(temp, "passwd"), Path(temp, "hooks.json")
         passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}::/scratch/fixture-home:/bin/sh\n")
-        hooks.write_text(json.dumps(system_hooks("/candidate/lib" if args.operator_pi else "/hos/scripts")))
+        hooks.write_text(json.dumps(system_hooks("/candidate/lib" if pi_mode else "/hos/scripts")))
         argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                 "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", str(ROOT),
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
@@ -823,14 +829,23 @@ def main():
             argv.append("--withdraw-watch")
         if args.operator_interactive:
             argv.append("--operator-interactive")
-        if args.operator_pi:
+        if pi_mode:
             if not all(path is not None and path.is_absolute() for path in (args.hc, args.pi_prefix)):
-                parser.error("--operator-pi requires absolute --hc and --pi-prefix paths")
+                parser.error("native Pi dispatch requires absolute --hc and --pi-prefix paths")
             from private_codex_resume_pi import mounts
 
             split = argv.index("--")
             argv[split:split] = mounts(SCRIPTS, args.hc, args.pi_prefix)
-            argv.append("--operator-pi")
+            if args.operator_pi_dispatch:
+                # The outer disposable Herdr starts workers with the ordinary system PATH.
+                # Bind only the scripted systemctl there, without exposing a host manager.
+                systemctl = Path(temp) / "systemctl"
+                systemctl.write_text("#!/bin/sh\n" + shlex.join(("/usr/bin/env",
+                    "FIXTURE_SYSTEMD_SOCKET=/scratch/gpu-fixture/systemd.sock", "/usr/bin/python3", "-B",
+                    "/fixture/private_hos_pi_launcher.py", "--unit-shim")) + ' "$@"\n')
+                systemctl.chmod(0o700)
+                argv[argv.index("--"):argv.index("--")] = ["--ro-bind", str(systemctl), "/usr/bin/systemctl"]
+            argv.append("--operator-pi-dispatch" if args.operator_pi_dispatch else "--operator-pi")
         if args.operator_npu or args.operator_npu_restart:
             if not all(path is not None and path.is_absolute() for path in (args.hc, args.opencode)):
                 parser.error("the native NPU modes require absolute --hc and --opencode paths")

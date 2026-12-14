@@ -20,6 +20,17 @@ CODEX_ACK = runpy.run_path(str(BENCH / "gufo-managed-codex-ack.py"))
 
 
 class PhysicalHandbackGate(unittest.TestCase):
+    def test_codex_dispatch_cli_selects_the_separate_installed_native_spawn_arm(self):
+        codex, hc, pi = Path("/private/codex"), Path("/private/hc"), Path("/private/pi")
+        flags = ["probe", "--approved-managed-window", "--pi-codex-dispatch", str(codex),
+                 "--hc", str(hc), "--pi-prefix", str(pi)]
+        probe = Mock(return_value={"passed": True})
+        with patch.dict(SHARING["main"].__globals__, live_probe=probe), patch.object(SHARING["sys"], "argv", flags), \
+                patch.object(SHARING["signal"], "signal"), patch("builtins.print"):
+            self.assertEqual(SHARING["main"](), 0)
+        probe.assert_called_once_with(None, False, False, process_loss=None, shared_pi=None, operator_default=False,
+                                      codex_pi=(hc, pi, codex))
+
     def test_codex_ack_cli_selects_only_the_existing_scoped_inflight_arm(self):
         codex, hc, pi = Path("/private/codex"), Path("/private/hc"), Path("/private/pi")
         flags = ["probe", "--approved-managed-window", "--pi-codex-ack", str(codex), "--hc", str(hc), "--pi-prefix", str(pi)]

@@ -2395,6 +2395,11 @@ def run_pi_supervisor(root, name, package, settings, pin, delegation, env):
                     "backend": "gpu", "profile": "q8", "state": "active"}
         if any(activation.get(key) != value for key, value in expected.items()):
             raise RuntimeError("Pi supervisor request is outside its active native generation")
+        owner = managed_controller(pin, "owner")
+        if ((owner.get("project"), owner.get("holder"), owner.get("state"))
+                != (pin["project"], pin["holder"], "active")
+                or type(owner.get("generation")) is not int or owner["generation"] < pin["generation"]):
+            raise RuntimeError("Pi supervisor no longer owns this project")
 
     target = pi_gateway_target(context)
     model_socket = runtime / "model.sock"

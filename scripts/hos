@@ -4609,6 +4609,8 @@ def remote_worker_memory_snapshot(project, action, pin, digest, fingerprint=None
                        "sample", "--token", token, "--terminal", terminal, "--core", core, "--pid", str(pid), "--nonce", nonce]
             if fingerprint is not None:
                 command.extend(("--scope-fingerprint", fingerprint))
+            # Use a conservative source-clock bound. The remote host's clock may differ.
+            observed = time.time_ns() // 1_000_000
             native = herdr_status_call(connection, "machine.exec", {"on": core, "argv": command, "timeout": 5},
                                        deadline, request_id=3, maximum=16384)
             sample = remote_worker_memory_sample(native, nonce, token, terminal, fingerprint)
@@ -4619,7 +4621,7 @@ def remote_worker_memory_snapshot(project, action, pin, digest, fingerprint=None
                     or applied_remote_worker_action(project, action) != approved):
                 return report
             report.update(scope_fingerprint=sample[0], memory_current_bytes=sample[1], inventory=after,
-                          pid=pid, created_ms=created)
+                          pid=pid, created_ms=created, observed_unix_ms=observed)
     except (OSError, ValueError, TypeError, AttributeError, ImportError, RecursionError, RuntimeError, sqlite3.Error):
         pass
     return report
@@ -4754,6 +4756,11 @@ def remote_status_lines(*, remote_memory=None, remote_worker_memory=None, invent
 DASHBOARD_OBSERVATION_TTL_MS = 20_000
 
 
+def dashboard_observation_fresh(observed):
+    return (type(observed) is int and observed > 0
+            and 0 <= time.time_ns() // 1_000_000 - observed < DASHBOARD_OBSERVATION_TTL_MS)
+
+
 def dashboard_observation_path():
     state = remote_supervisor_state()
     info = state.lstat()
@@ -4775,10 +4782,13 @@ def publish_dashboard_observation(selection, binding, measurement):
     temp = None
     try:
         path = dashboard_observation_path()
+        observed = measurement.get("observed_unix_ms")
         record = {"selection": dashboard_selection_digest(selection, binding),
-                  "observed_unix_ms": time.time_ns() // 1_000_000}
+                  "observed_unix_ms": observed if type(observed) is int else 0}
         for key in ("address", "pid", "created_ms", "memory_current_bytes"):
             record[key] = measurement.get(key)
+        if not dashboard_observation_fresh(observed):
+            record["memory_current_bytes"] = None
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".remote-dashboard-", delete=False) as stream:
             temp = Path(stream.name)
             json.dump(record, stream)
@@ -4807,8 +4817,8 @@ def dashboard_worker_attribution(repo, task, assignment):
             return None
         address, pid, created, amount, observed = (record.get(key) for key in
                                                   ("address", "pid", "created_ms", "memory_current_bytes", "observed_unix_ms"))
-        if (not all(type(value) is int for value in (pid, created, amount, observed))
-                or not 0 <= amount <= 1 << 50 or not 0 <= time.time_ns() // 1_000_000 - observed < DASHBOARD_OBSERVATION_TTL_MS
+        if (not all(type(value) is int for value in (pid, created, amount))
+                or not 0 <= amount <= 1 << 50 or not dashboard_observation_fresh(observed)
                 or not isinstance(address, str) or not re.fullmatch(rf"{re.escape(pin['peer'])}/t[0-9a-z]+", address)):
             return None
         worktree = hashlib.sha256(os.fsencode(pin["cwd"])).hexdigest()
@@ -4834,8 +4844,7 @@ def dashboard_worker_attribution(repo, task, assignment):
                 or applied_remote_worker_action(project, action) != approved
                 or host_env().get(DASHBOARD_WORKER_SETTING) != path
                 or read_dashboard_worker(path) != (selection, binding)
-                or read_private_dashboard_json(receipt_path) != record
-                or not 0 <= time.time_ns() // 1_000_000 - observed < DASHBOARD_OBSERVATION_TTL_MS):
+                or read_private_dashboard_json(receipt_path) != record or not dashboard_observation_fresh(observed)):
             return None
         return {"address": address, "memory_current_bytes": amount, "observed_unix_ms": observed}
     except (OSError, ValueError, TypeError, AttributeError, ImportError, RecursionError, RuntimeError,
@@ -4919,13 +4928,18 @@ def remote_dashboard_lines():
             if not dashboard_selection_current(DASHBOARD_WORKER_SETTING, worker_path, read_dashboard_worker, worker_config):
                 worker = None
                 continue
+        if host is not None and not dashboard_selection_current(DASHBOARD_HOST_SETTING, host_path, read_host, host_pin):
+            host = None
+            continue
+        if worker is not None:
+            if (worker["memory_current_bytes"] is not None
+                    and not dashboard_observation_fresh(worker.get("observed_unix_ms"))):
+                worker = dict(worker, memory_current_bytes=None)
+                continue
             if binding is not None and not published:
                 publish_dashboard_observation(selection, binding, worker)
                 published = True
                 continue
-        if host is not None and not dashboard_selection_current(DASHBOARD_HOST_SETTING, host_path, read_host, host_pin):
-            host = None
-            continue
         if host_path and host is None:
             lines.append("remote: configured host sampling unavailable")
         if worker_path and worker is None:

@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import create_autospec, patch
@@ -52,7 +53,7 @@ class RemoteDashboard(unittest.TestCase):
         self.inventory = {"machines": [], "terminals": []}
         self.sample = {"peer": "peer", "core": CORE, "project": "project", "action": "spawn-one",
                        "address": "peer/t2", "scope_fingerprint": FINGERPRINT, "memory_current_bytes": 12 << 20,
-                       "inventory": self.inventory}
+                       "inventory": self.inventory, "observed_unix_ms": time.time_ns() // 1_000_000}
         self.expected_pin = namespace["read_remote_spawn_pin"](self.pin_path)
         assignments = self.root / "assignments"
         assignments.mkdir()
@@ -296,8 +297,10 @@ class RemoteDashboard(unittest.TestCase):
         state.mkdir(mode=0o700)
         git = ["git", "-C", str(self.root)]
         subprocess.run([*git, "init", "-q"], check=True)
+        (self.root / "PLAN.md").write_text("# Fixture\n\n- [~] Remote worker {#remote-work}\n  by: fixture\n")
+        subprocess.run([*git, "add", "PLAN.md"], check=True)
         subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "commit", "-q", "--allow-empty", "-m", "Pinned plan"], check=True)
+                        "commit", "-q", "-m", "Pinned plan"], check=True)
         revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
         self.write_config({**self.settings, "version": 2, "plan_repo": str(self.root.resolve()),
                            "plan_task": "remote-work", "plan_assignment": "fixture",
@@ -316,18 +319,39 @@ class RemoteDashboard(unittest.TestCase):
         self.sample.update(pid=42, created_ms=50)
         namespace = self.main.__globals__
         query = namespace["dashboard_worker_attribution"]
+        exporter = runpy.run_path(str(SCRIPTS / "hos-plan-attribution"))["main"]
         receipt = state / "remote-dashboard-observation.json"
-        with patch.dict(os.environ, HOS_SUPERVISOR_STATE_DIR=str(state)), patch.dict(namespace, {
+        sampled_ms = self.sample["observed_unix_ms"]
+        now_ms = sampled_ms + 5_000
+
+        def export(*, unavailable=False):
+            stdout = StringIO()
+            options = ["--repo", str(self.root), "--task", "remote-work", "--assignments-dir", str(self.root / "assignments")]
+            with patch.object(runpy, "run_path", return_value=namespace) as load, redirect_stdout(stdout):
+                if unavailable:
+                    with patch("sys.stderr", new_callable=StringIO), self.assertRaises(SystemExit) as error:
+                        exporter(options)
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertEqual(stdout.getvalue(), "")
+                else:
+                    exporter(options)
+                load.assert_called_once_with(str(SCRIPTS / "hos"))
+            return None if unavailable else json.loads(stdout.getvalue())
+
+        with patch.object(time, "time_ns", side_effect=lambda: now_ms * 1_000_000), \
+                patch.dict(os.environ, HOS_SUPERVISOR_STATE_DIR=str(state)), patch.dict(namespace, {
             "authenticated_herdr_connection": lambda _: nullcontext((object(), 0)),
             "herdr_source_core": lambda *_: "a" * 32,
             "herdr_status_call": lambda _connection, method, *_args, **_kwargs: (
                 self.inventory if method == "terminal.list" else self.fail(f"unexpected remote query: {method}")),
         }):
-            self.invoke("--remote-dashboard")
+            self.assertIn("worker scope memory 12.0 MiB", self.invoke("--remote-dashboard"))
             self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(receipt.read_text())["observed_unix_ms"], sampled_ms)
             sample = query(self.root.resolve(), "remote-work", "fixture")
             self.assertEqual(sample["memory_current_bytes"], 12 << 20)
             self.assertEqual(sample["address"], "peer/t2")
+            self.assertEqual(export()["remote_worker"], sample)
             self.assertIsNone(query(self.root.resolve(), "unrelated", "fixture"))
             unrelated = subprocess.check_output([*git, "-c", "user.name=Fixture", "-c",
                                                  "user.email=fixture@example.invalid", "commit-tree",
@@ -343,6 +367,27 @@ class RemoteDashboard(unittest.TestCase):
             worker["pid"] = 43
             self.assertIsNone(query(self.root.resolve(), "remote-work", "fixture"))
             worker["pid"] = 42
-            record = json.loads(receipt.read_text())
-            receipt.write_text(json.dumps({**record, "observed_unix_ms": record["observed_unix_ms"] - 30_000}))
-            self.assertIsNone(query(self.root.resolve(), "remote-work", "fixture"))
+            now_ms = sampled_ms + 19_999
+            self.assertEqual(export()["remote_worker"], sample)
+            now_ms = sampled_ms + 20_000
+            export(unavailable=True)
+            now_ms = sampled_ms - 1
+            export(unavailable=True)
+
+            def slow_dashboard(**options):
+                nonlocal now_ms
+                lines = render(**options)
+                now_ms = sampled_ms + 20_000
+                return lines
+
+            render = namespace["remote_status_lines"]
+            now_ms = sampled_ms + 10_000
+            with patch.dict(namespace, remote_status_lines=slow_dashboard):
+                view = self.invoke("--remote-dashboard")
+            self.assertIn("remote: peer/t2", view)
+            self.assertIn("worker scope memory unavailable", view)
+            self.assertNotIn("worker scope memory 12.0 MiB", view)
+            discarded = json.loads(receipt.read_text())
+            self.assertIsNone(discarded["memory_current_bytes"])
+            self.assertEqual(discarded["observed_unix_ms"], sampled_ms)
+            export(unavailable=True)

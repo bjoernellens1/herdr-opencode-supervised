@@ -470,8 +470,10 @@ class RemoteResourceSnapshot(unittest.TestCase):
                 ("ambiguous-worker", binding, False), ("unscoped", binding, False)):
             actual_pin = {**pin, "argv": ["/private/unscoped"]} if mode == "unscoped" else pin
             invoked = []
+            sampled_ms = now_ms = 1_000_000
 
             def respond(row, position):
+                nonlocal now_ms
                 methods = ("server.status", "terminal.list", "machine.exec", "terminal.list")
                 self.assertEqual(row["method"], methods[position - 1])
                 if position == 1:
@@ -482,6 +484,7 @@ class RemoteResourceSnapshot(unittest.TestCase):
                     return {"result": duplicate if mode == "ambiguous-worker" else snapshot}
                 if position == 3:
                     invoked.append(row)
+                    now_ms += 1_000
                     command = row["params"]["argv"]
                     nonce = command[command.index("--nonce") + 1]
                     self.assertRegex(nonce, r"^[a-f0-9]{32}$")
@@ -511,13 +514,15 @@ class RemoteResourceSnapshot(unittest.TestCase):
                 self.assertIsNone(actual["memory_current_bytes"])
                 continue
             with self.subTest(mode), self.private_rpc(respond) as requests, \
-                    patch.object(hos, "applied_remote_worker_action", side_effect=[before, after]):
+                    patch.object(hos, "applied_remote_worker_action", side_effect=[before, after]), \
+                    patch.object(hos.time, "time_ns", side_effect=lambda: now_ms * 1_000_000):
                 actual = hos.remote_worker_memory_snapshot("private-project", "spawn-approved", actual_pin, "d" * 64, fingerprint)
             self.assertEqual(len(invoked), int(mode != "ambiguous-worker"))
             self.assertEqual(actual["scope_fingerprint"], binding if oracle else None)
             self.assertEqual(actual["memory_current_bytes"], 12 << 20 if oracle and fingerprint else None)
             if oracle:
                 self.assertEqual(actual["inventory"], snapshot)
+                self.assertEqual(actual["observed_unix_ms"], sampled_ms)
                 self.assertEqual(len(requests), 4)
 
     def test_worker_reporter_executes_only_the_private_canonical_installation(self):

@@ -78,12 +78,13 @@ class RemoteDispatch(unittest.TestCase):
         self.assertEqual(command, "action-resolve")
         self.assertEqual(args[:5], (ACTION, *HOLDER_ARGS))
         self.assertEqual(args[5], "--outcome")
-        self.assertEqual(self.record["state"], "reserved")
         outcome = args[6]
         if outcome == "applied":
+            self.assertIn(self.record["state"], {"reserved", "uncertain"})
             self.assertEqual(args[7:], ("--reference", REFERENCE))
             self.record.update(state="applied", reference=REFERENCE)
         else:
+            self.assertEqual(self.record["state"], "reserved")
             self.assertIn(outcome, {"absent", "unknown"})
             self.assertEqual(len(args), 7)
             self.record["state"] = "uncertain" if outcome == "unknown" else outcome
@@ -119,8 +120,10 @@ class RemoteDispatch(unittest.TestCase):
             raise self.native_error
         return self.native_reply
 
-    def invoke(self, *, expect=0, command="dispatch-remote-spawn"):
+    def invoke(self, *, expect=0, command="dispatch-remote-spawn", replacement_source=None):
         argv = ["hos", command, PROJECT, ACTION, *HOLDER_ARGS, "--pin-file", str(self.pin_path)]
+        if replacement_source is not None:
+            argv.extend(("--replacement-source-core", replacement_source))
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", argv), redirect_stdout(stdout), redirect_stderr(stderr):
             self.assertEqual(self.main(), expect, stderr.getvalue())
@@ -208,6 +211,31 @@ class RemoteDispatch(unittest.TestCase):
                 self.invoke(expect=1)
                 self.assertEqual(self.outcomes(), ["unknown"])
                 self.assertEqual(len(self.run_params), 1)
+
+    def test_replacement_source_requires_exact_original_parent_on_finished_worker(self):
+        self.native_reply = None
+        self.invoke(expect=1)
+        self.assertEqual((self.record["state"], self.record["reference"]), ("uncertain", None))
+        replacement = "c" * 32
+        self.source = replacement
+        self.worker.update(state="finished", reason="exited", exit_code=0)
+
+        for parent in (None, "t1", "old-source/t1", f"{replacement}/t1"):
+            with self.subTest(parent=parent):
+                self.worker["parent"] = parent
+                self.invoke(expect=1, command="reconcile-remote-spawn", replacement_source=replacement)
+                self.assertEqual((self.record["state"], self.record["reference"]), ("uncertain", None))
+                self.assertEqual(self.outcomes(), ["unknown"])
+                self.assertEqual(len(self.run_params), 1)
+
+        self.worker["parent"] = f"{SOURCE}/t1"
+        self.invoke(expect=1, command="reconcile-remote-spawn")
+        self.invoke(expect=1, command="reconcile-remote-spawn", replacement_source="d" * 32)
+        result = self.invoke(command="reconcile-remote-spawn", replacement_source=replacement)
+        self.assertEqual(result, dict(self.approval, state="applied", reference=REFERENCE))
+        self.assertEqual(self.invoke(command="reconcile-remote-spawn", replacement_source=replacement), result)
+        self.assertEqual(self.outcomes(), ["unknown", "applied"])
+        self.assertEqual(len(self.run_params), 1)
 
 
 if __name__ == "__main__":

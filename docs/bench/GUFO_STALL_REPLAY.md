@@ -594,3 +594,37 @@ The faulted request was never replayed. The private lane used the
 installed gateway byte-for-byte, kept its original lease across
 replacement, and released all experiment resources afterward. The
 receipt SHA-256 is `c9f9bdd9dff78e710a6452be9f78fea599381617dc7b8b35e4e6ddd1194d0a86`.
+
+The repeat on installed HOS `31a71d8` used the same private-lane
+procedure. Gufo request `r27` returned a complete `device_lost` stream
+and the process exited 75. Pi kept the native session and committed seed.
+A reservation refused replacement until release. One explicit steer
+recalled the seed on request `r11` through a distinct Gufo invocation.
+The original gateway lease held through recovery, and both invocations
+and all four experiment locks released. The private receipt SHA-256 is
+`c9bb2177a89d758fd0b39e9abd2ab455d17570163267c2400ee11f85492a8c1f`.
+
+### Installed native watchdog configuration
+
+On 2026-12-14, the Linux workstation enabled `HOS_GPU_STALL_TIMEOUT_MS=300000`
+in the existing Q4/MTP 128K profile. A short physical request through the
+ordinary installed gateway verified that the actual Gufo process had
+exactly one `--stall-timeout-ms 300000` argument. The 933-token prompt
+returned the exact marker in 0.442 seconds on native request `r5` and the
+owner unloaded after the normal idle interval. The receipt SHA-256 is
+`6104590e33509c96c14c5984b7cb25183f07a4ba0fbcc3dfc4aab6c74ec15028`.
+
+To repeat the startup attestation and marker check with the configured
+timeout, reserve a managed GPU experiment window.
+
+```bash
+hos experiment --managed-gateway -- python3 -B docs/bench/gufo-managed-q4-sharing.py \
+  --approved-managed-window --native-watchdog-ms 300000
+```
+
+The checked-in command also passed on the installed profile. Its receipt
+SHA-256 is `d23b6072ada31650015552393bb6239525c6f21afb624ce2588ea4b301ff29b3`.
+The healthy request checks the live setting and cleanup. The expiry and
+process-local HIP replays above provide the fault evidence. A native fault
+through the ordinary installed gateway and a physical PCI reset remain
+separate acceptance gates.

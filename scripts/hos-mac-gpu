@@ -39,6 +39,7 @@ GGUF = {
 }
 LAUNCHCTL = "/bin/launchctl"
 HDIUTIL = "/usr/bin/hdiutil"
+CODESIGN = "/usr/bin/codesign"
 SYSTEM_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin", "LC_ALL": "C"}
 SANDBOX = ('(version 1) (allow default) (deny network*) '
            '(allow network-bind (local ip "localhost:*")) '
@@ -58,7 +59,8 @@ IDLE_ENV = "HOS_MAC_GPU_IDLE_SECONDS"
 OMLX_EXECUTABLE = "oMLX.app/Contents/Resources/Python/cpython-3.11/bin/python3.11"
 GENERATION = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
 PREPARING_PHASES = ("preparing", "preparing-reconciling")
-RECOVERY_PHASES = (*PREPARING_PHASES, "staging", "ready", "retiring", "reconciling")
+MOUNTED_PHASES = ("mounted-signing", "mounted", "mounted-reconciling")
+RECOVERY_PHASES = (*PREPARING_PHASES, *MOUNTED_PHASES, "staging", "spawn-pending", "ready", "retiring", "reconciling")
 
 
 class CleanupFailed(RuntimeError):
@@ -428,14 +430,16 @@ def verify_unloaded(port):
         raise ValueError("oMLX did not attest the measured model was unloaded")
 
 
-def verify_signature(app, stopping):
-    argv = ["/usr/bin/codesign", "--verify", "--strict", str(app)]
+def verify_signature(app, stopping, *, witness=None):
+    argv = [CODESIGN, "--verify", "--strict", str(app)]
     if stopping.is_set():
         return False
     process = sp.Popen(argv, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, env=SYSTEM_ENV)
     deadline = time.monotonic() + SIGNATURE_SECONDS
     try:
         while not stopping.is_set():
+            if witness is not None and witness(process.pid):
+                witness = None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RuntimeError(f"oMLX signature verification exceeded {SIGNATURE_SECONDS} seconds")
@@ -753,11 +757,25 @@ class LaunchAgent:
             "scratch": scratch.name, "scratch_identity": directory_identity(scratch), "mount_device": device,
         }, durable=True)
 
+    def record_mounted_signer(self, record, pid):
+        try:
+            signer = process_stamp(pid, "Mac GPU signature verifier")
+        except (OSError, ValueError, sp.SubprocessError):
+            # A signer can be in native I/O wait or finish before inspection.
+            # Leave the launch fenced until a complete witness or normal reap.
+            return False
+        if signer["parent"] != record["supervisor"]["pid"] or signer["executable"] != CODESIGN:
+            return False
+        write_json(self.recovery_file, {**record, "phase": "mounted-signing", "signer": signer}, durable=True)
+        return True
+
     def read_recovery(self, profile):
         record = read_json(self.recovery_file)
-        if (not isinstance(record, dict) or set(record) != {
-                "version", "generation", "target", "runs", "phase", "profile_sha256", "plist_sha256", "supervisor",
-                "listener", "scratch", "scratch_identity", "mount_device", "leases"}
+        fields = {"version", "generation", "target", "runs", "phase", "profile_sha256", "plist_sha256", "supervisor",
+                  "listener", "scratch", "scratch_identity", "mount_device", "leases"}
+        if isinstance(record, dict) and record.get("phase") in (*MOUNTED_PHASES, "spawn-pending"):
+            fields.add("signer")
+        if (not isinstance(record, dict) or set(record) != fields
                 or type(record["version"]) is not int or record["version"] != 1
                 or not isinstance(record["generation"], str) or not GENERATION.fullmatch(record["generation"])
                 or record["phase"] not in RECOVERY_PHASES
@@ -796,7 +814,11 @@ class LaunchAgent:
             time.sleep(0.25)
             self.prove_generation_gone(profile, record, scratch)
             if generation is not None:
-                reconcile_phase = "preparing-reconciling" if scratch is None else "reconciling"
+                reconcile_phase = "reconciling"
+                if record["phase"] in PREPARING_PHASES:
+                    reconcile_phase = "preparing-reconciling"
+                elif record["phase"] in MOUNTED_PHASES:
+                    reconcile_phase = "mounted-reconciling"
                 if record["phase"] != reconcile_phase:
                     if read_json(self.recovery_file) != record:
                         raise ValueError("the private recovery receipt changed before reconciliation")
@@ -811,33 +833,47 @@ class LaunchAgent:
             return {"state": "blocked", "generation": approved, "reason": str(exc)}
 
     def recovery_resources(self, profile, record):
-        if record["phase"] == "staging":
+        phase = record["phase"]
+        if phase == "staging":
             raise ValueError("Mac GPU staging began without a complete runtime witness")
+        if phase == "spawn-pending":
+            raise ValueError("Mac GPU model spawn began without a complete runtime witness")
         owner, leaf = (record[key] for key in ("supervisor", "listener"))
         verify_process_stamp(owner)
         active = {"supervisor_pid": owner["pid"], "port": profile["port"], **idle_fields(profile)}
-        if record["phase"] in PREPARING_PHASES:
+        if phase in PREPARING_PHASES:
             if any(record[key] is not None for key in ("listener", "scratch", "scratch_identity", "mount_device")):
                 raise ValueError("the preparing generation alleges unverified runtime resources")
-            resuming = record["phase"] == "preparing-reconciling"
+            resuming = phase == "preparing-reconciling"
             if ((not resuming or self.active_file.exists() or self.active_file.is_symlink())
                     and read_json(self.active_file) != active):
                 raise ValueError("the preparing generation does not match the active receipt")
             self.verify_recovery_leases(profile, record, resuming=resuming)
             return None, None
 
-        verify_process_stamp(leaf)
         if (not isinstance(record["scratch"], str) or not re.fullmatch(r"run-[a-zA-Z0-9_-]+", record["scratch"])
                 or not isinstance(record["mount_device"], str)
                 or not re.fullmatch(r"/dev/disk[0-9]+(?:s[0-9]+)*", record["mount_device"])):
             raise ValueError("the recovery scratch or image device receipt is invalid")
         scratch = self.state / record["scratch"]
         mount = scratch / "image"
-        resuming = record["phase"] in ("retiring", "reconciling")
-        if (owner["pid"] == leaf["pid"] or leaf["parent"] != owner["pid"]
-                or leaf["executable"] != str(mount / OMLX_EXECUTABLE)):
-            raise ValueError("the prior active and ready receipts do not match the recorded generation")
-        for path, expected in ((self.active_file, active), (self.ready_file, {**active, "pid": leaf["pid"]})):
+        resuming = phase in ("retiring", "reconciling", "mounted-reconciling")
+        records = [(self.active_file, active)]
+        if phase in MOUNTED_PHASES:
+            signer = record["signer"]
+            if leaf is not None or (phase == "mounted" and signer is not None) or (phase == "mounted-signing" and signer is None):
+                raise ValueError("the mounted recovery receipt has an invalid runtime role")
+            if signer is not None:
+                verify_process_stamp(signer)
+                if signer["pid"] == owner["pid"] or signer["parent"] != owner["pid"] or signer["executable"] != CODESIGN:
+                    raise ValueError("the recorded signature verifier does not belong to this mount generation")
+        else:
+            verify_process_stamp(leaf)
+            if (owner["pid"] == leaf["pid"] or leaf["parent"] != owner["pid"]
+                    or leaf["executable"] != str(mount / OMLX_EXECUTABLE)):
+                raise ValueError("the prior active and ready receipts do not match the recorded generation")
+            records.append((self.ready_file, {**active, "pid": leaf["pid"]}))
+        for path, expected in records:
             if (not resuming or path.exists() or path.is_symlink()) and read_json(path) != expected:
                 raise ValueError("the prior active and ready receipts do not match the recorded generation")
         if ((not resuming or scratch.exists() or scratch.is_symlink())
@@ -847,6 +883,8 @@ class LaunchAgent:
         device = image_attachment(mount, image, record["mount_device"])
         if device is not None and device != record["mount_device"]:
             raise ValueError("the exact recovery mount changed device")
+        if phase in ("mounted", "mounted-signing") and device is None:
+            raise ValueError("the initial mounted recovery receipt no longer has its exact image device")
         self.verify_recovery_leases(profile, record, resuming=resuming)
         return scratch, device
 
@@ -864,10 +902,19 @@ class LaunchAgent:
             raise ValueError("the original launchd job is live, absent or replaced")
         if not pid_is_absent(record["supervisor"]["pid"]):
             raise ValueError("the recorded supervisor or oMLX listener process has not been proven absent")
+        if record["listener"] is None and (self.ready_file.exists() or self.ready_file.is_symlink()):
+            raise ValueError("the pre-launch generation has an unexpected readiness receipt or runtime scratch")
         if scratch is None:
-            if (self.ready_file.exists() or self.ready_file.is_symlink()
-                    or any(path.name.startswith("run-") for path in self.state.iterdir())):
+            if any(path.name.startswith("run-") for path in self.state.iterdir()):
                 raise ValueError("the preparing generation has an unexpected readiness receipt or runtime scratch")
+        elif record["phase"] in MOUNTED_PHASES:
+            signer = record["signer"]
+            if signer is not None and not pid_is_absent(signer["pid"]):
+                raise ValueError("the recorded signature verifier process has not been proven absent")
+            if any(path.name.startswith("run-") and path != scratch for path in self.state.iterdir()):
+                raise ValueError("the mounted generation has unexpected additional runtime scratch")
+            if live_runtime_processes(scratch, None):
+                raise ValueError("a process still owns the private mounted runtime")
         else:
             leaf = record["listener"]["pid"]
             if not pid_is_absent(leaf) or live_runtime_processes(scratch, leaf):
@@ -882,6 +929,8 @@ class LaunchAgent:
         if scratch is not None:
             mount = scratch / "image"
             image = Path(profile["image"])
+            if (scratch.exists() or scratch.is_symlink()) and directory_identity(scratch) != record["scratch_identity"]:
+                raise ValueError("the recovery scratch changed before image cleanup")
             current = image_attachment(mount, image, record["mount_device"])
             if current != device:
                 raise ValueError("the recovery mount changed after inspection")
@@ -899,7 +948,7 @@ class LaunchAgent:
                 verify_lease(claim, path, record["generation"])
                 release_lease(claim)
         records = (self.active_file, self.recovery_file)
-        if scratch is not None:
+        if record["listener"] is not None:
             records = (self.ready_file, *records)
         for path in records:
             path.unlink(missing_ok=True)
@@ -962,17 +1011,34 @@ class LaunchAgent:
         try:
             launcher = stage_splash(paths["splash_archive"], scratch)
             mount.mkdir()
-            command(HDIUTIL, "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount),
-                    str(paths["image"]), timeout=25)
+            try:
+                command(HDIUTIL, "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount),
+                        str(paths["image"]), timeout=25)
+                device = image_attachment(mount, paths["image"])
+                if device is None:
+                    raise ValueError("attachment returned without a verified private image")
+                identity = directory_identity(scratch)
+            except (OSError, ValueError, sp.SubprocessError) as exc:
+                raise CleanupFailed("the private image attachment did not reach a verified completion") from exc
             mounted = True
-            if not verify_signature(mount / "oMLX.app", stopping):
+            mounted_record = {**record, "scratch": scratch.name, "scratch_identity": identity,
+                              "mount_device": device, "signer": None}
+            if not verify_signature(mount / "oMLX.app", stopping,
+                                    witness=lambda pid: self.record_mounted_signer(mounted_record, pid)):
                 return
+            try:
+                if image_attachment(mount, paths["image"], device) != device or directory_identity(scratch) != identity:
+                    raise ValueError("the mount or scratch changed during signature verification")
+            except (OSError, ValueError, sp.SubprocessError) as exc:
+                raise CleanupFailed("the signed private image no longer has an exact mount witness") from exc
+            write_json(self.recovery_file, {**mounted_record, "phase": "mounted"}, durable=True)
             write_settings(scratch, launcher, paths["draft_dir"], profile.get("idle_seconds"))
             if stopping.is_set():
                 return
             if memory_pressure() != 1:
                 raise RuntimeError("Mac GPU memory pressure changed before launch")
             args = launch_arguments(mount, scratch, paths["model_dir"], profile["port"])
+            write_json(self.recovery_file, {**mounted_record, "phase": "spawn-pending"}, durable=True)
             proc = sp.Popen(args, cwd=scratch, env=child_environment(scratch), stdin=sp.DEVNULL,
                             start_new_session=True)
             try:

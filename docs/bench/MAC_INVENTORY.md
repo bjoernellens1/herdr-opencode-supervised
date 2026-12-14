@@ -895,10 +895,32 @@ restart. The fixture sent zero inference requests. It uses
 `--approved-private-mounted-signing-interrupt` and declines the trial
 if the signer has already left the verified window.
 
-This qualifies graceful shutdown during mounted signature verification.
-Abrupt death after staging begins still requires a complete runtime
-witness before reconciliation can release resources. The receipt
-SHA-256 is `cac635f2f70fd334c2da755ca691a41e9b6baa2dfc95edb8e277f10fe3cfd142`.
+The receipt SHA-256 for graceful shutdown is
+`cac635f2f70fd334c2da755ca691a41e9b6baa2dfc95edb8e277f10fe3cfd142`.
+
+#### Reconcile after supervisor loss during mounted verification
+
+The adapter records the exact read-only image, scratch identity and
+verifier before permitting model spawn. The M5 Pro replay used
+`--approved-private-mounted-signing-loss` to end the disposable
+supervisor during verification. The original mount and both leases
+survived. The signer had exited when the fixture checked it after
+supervisor loss. Explicit generation reconciliation detached the image
+and released both leases while keeping the original registration idle.
+One explicit restart obtained a new cold listener, and rollback removed
+the private registration and temporary image. No inference requests
+were sent.
+
+The first attempt was inconclusive because the fixture expected refusal
+while the signer was live and discarded the apply response. The updated
+fixture records that response and requires independent signer absence
+and verified teardown if the signer exits between preview and apply.
+The passing native replay exercised the already-exited signer case.
+CPU coverage exercises refusal while the recorded signer is still
+present. Unwitnessed attach and model spawn remain fenced.
+
+The passing receipt SHA-256 is
+`27de1dcafd0148fb312263adabbf712d62573916cdfd517de32a2e19503a37ba`.
 
 #### Matched native oMLX speculation benchmark
 

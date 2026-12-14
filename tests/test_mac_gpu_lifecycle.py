@@ -138,6 +138,66 @@ class MacGpuLifecycle(unittest.TestCase):
             self.assertEqual(make_scratch.call_count, int(staging))
         return profile, MAC.read_json(self.agent.recovery_file)
 
+    def interrupted_mount_fixture(self, boundary):
+        profile = self.prepare()
+        native = self.root / "native-mac-accelerator.lease"
+        lease = patch.object(MAC, "benchmark_lease", return_value=native)
+        lease.start()
+        self.addCleanup(lease.stop)
+        pid = os.getpid()
+        signer_pid = pid + 1
+        scratch = None
+
+        def image_command(*args, **kwargs):
+            nonlocal scratch
+            self.assertEqual(args[:2], (MAC.HDIUTIL, "attach"))
+            scratch = Path(args[args.index("-mountpoint") + 1]).parent
+            self.assertEqual(MAC.read_json(self.agent.recovery_file)["phase"], "staging")
+            if boundary == "attach":
+                raise MAC.sp.TimeoutExpired(args, 25)
+
+        def process(pid_to_observe, _name):
+            if pid_to_observe == signer_pid and boundary == "signer-unverified":
+                raise MAC.NativeProcessWait("fixture cannot identify the signer")
+            parent, executable = (1, "/pinned/python") if pid_to_observe == pid else (pid, MAC.CODESIGN)
+            return {"pid": pid_to_observe, "parent": parent, "born": "2026-12-14T01:53:13", "executable": executable}
+
+        def verify_signature(_app, _stopping, *, witness):
+            expected = "staging" if boundary == "signer-unverified" else "mounted-signing"
+            self.assertEqual(witness(signer_pid), boundary != "signer-unverified")
+            self.assertEqual(MAC.read_json(self.agent.recovery_file)["phase"], expected)
+            if boundary in ("signer-unverified", "mounted-signing"):
+                raise MAC.CleanupFailed("fixture interrupts signature verification")
+            return True
+
+        def settings(*_args):
+            record = MAC.read_json(self.agent.recovery_file)
+            self.assertEqual((record["phase"], record["signer"]), ("mounted", None))
+            if boundary == "mounted":
+                raise MAC.CleanupFailed("fixture interrupts the verified mount")
+
+        def launch(*_args, **_kwargs):
+            self.assertEqual(MAC.read_json(self.agent.recovery_file)["phase"], "spawn-pending")
+            raise MAC.CleanupFailed("fixture interrupts model spawn")
+
+        def running_job(*, with_runs=False):
+            return {"pid": pid, "runs": 1} if with_runs else {"pid": pid}
+
+        with patch.object(self.agent, "job", side_effect=running_job), patch.object(MAC.signal, "signal"), \
+                patch.object(MAC, "memory_pressure", return_value=1), patch.object(MAC, "stage_splash"), \
+                patch.object(MAC, "command", side_effect=image_command) as command, \
+                patch.object(MAC, "image_attachment", return_value="/dev/disk99s1") as identify_mount, \
+                patch.object(MAC, "process_stamp", side_effect=process), \
+                patch.object(MAC, "verify_signature", side_effect=verify_signature), \
+                patch.object(MAC, "write_settings", side_effect=settings), patch.object(MAC.sp, "Popen", side_effect=launch):
+            with self.assertRaises(MAC.CleanupFailed):
+                self.agent.serve(profile)
+            command.assert_called_once()
+            if boundary == "attach":
+                identify_mount.assert_not_called()
+        self.assertTrue(scratch.is_dir())
+        return profile, MAC.read_json(self.agent.recovery_file), scratch
+
     def test_prepare_pins_private_job_and_is_idempotent(self):
         profile = self.prepare()
         self.assertEqual(self.prepare(), profile)
@@ -632,6 +692,84 @@ class MacGpuLifecycle(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(MAC.read_json(self.agent.recovery_file), {**record, "phase": "conflict"})
         self.assertTrue(all(path.is_dir() for path in MAC.lease_paths(self.model)))
+
+    def test_exact_mounted_signer_blocks_then_reconciles_then_allows_explicit_restart(self):
+        profile, record, scratch = self.interrupted_mount_fixture("mounted-signing")
+        generation, signer = record["generation"], record["signer"]["pid"]
+        mounted = True
+
+        def detach(*args, **kwargs):
+            nonlocal mounted
+            self.assertEqual(args, (MAC.HDIUTIL, "detach", str(scratch / "image")))
+            self.assertEqual(MAC.read_json(self.agent.recovery_file)["phase"], "mounted-reconciling")
+            mounted = False
+
+        with self.dead_generation(), patch.object(MAC, "image_attachment", side_effect=lambda *_: record["mount_device"] if mounted else None), \
+                patch.object(MAC, "command", side_effect=detach) as effects, patch.object(MAC.os, "kill") as signals:
+            # A stopped signer and an unrelated process that reused its PID both look
+            # present to the absence check. Neither permits cleanup or signaling.
+            with patch.object(MAC, "pid_is_absent", side_effect=lambda pid: pid != signer) as inspect:
+                self.assertEqual(self.agent.reconcile(profile, None)["state"], "blocked")
+                with self.assertRaisesRegex(ValueError, "signature verifier process has not been proven absent"):
+                    self.agent.reconcile(profile, generation)
+                self.assertEqual(inspect.call_args.args, (signer,))
+                effects.assert_not_called()
+                self.assertTrue(all(path.is_dir() for path in MAC.lease_paths(self.model)))
+                self.assertEqual(MAC.read_json(self.agent.recovery_file), record)
+            self.assertEqual(self.agent.reconcile(profile, None), {"state": "reconcilable", "generation": generation})
+            self.assertEqual(self.agent.reconcile(profile, generation), {"state": "reconciled", "generation": generation})
+            effects.assert_called_once()
+            signals.assert_not_called()
+        self.assertFalse(any(path.exists() for path in (scratch, *MAC.lease_paths(self.model), *self.agent.run_records())))
+        self.assertEqual(self.agent.prepared(), profile)
+
+        replacement = signer + 1
+
+        def kickstart(*_args, **_kwargs):
+            MAC.write_json(self.agent.ready_file, {"pid": replacement})
+
+        with patch.object(self.agent, "job", side_effect=[{"pid": None}, {"pid": replacement}]), \
+                patch.object(self.agent, "snapshot", return_value={"state": "ready"}), \
+                patch.object(MAC, "command", side_effect=kickstart) as command:
+            self.assertEqual(self.agent.start(profile), {"state": "ready"})
+            command.assert_called_once_with(MAC.LAUNCHCTL, "kickstart", self.agent.target, timeout=MAC.KICKSTART_SECONDS)
+
+    def test_completed_signature_mount_without_a_child_reconciles_only_exact_device(self):
+        profile, record, scratch = self.interrupted_mount_fixture("mounted")
+        generation = record["generation"]
+        self.assertEqual((record["phase"], record["listener"], record["signer"]), ("mounted", None, None))
+        with self.dead_generation(), patch.object(MAC, "image_attachment", return_value="/dev/disk100s1"), \
+                patch.object(MAC, "command") as effects:
+            self.assertEqual(self.agent.reconcile(profile, None)["state"], "blocked")
+            with self.assertRaisesRegex(ValueError, "changed device"):
+                self.agent.reconcile(profile, generation)
+            effects.assert_not_called()
+        with self.dead_generation(), patch.object(MAC, "image_attachment", side_effect=[record["mount_device"], record["mount_device"], None]), \
+                patch.object(MAC, "command") as effects:
+            self.assertEqual(self.agent.reconcile(profile, generation), {"state": "reconciled", "generation": generation})
+            effects.assert_called_once_with(MAC.HDIUTIL, "detach", str(scratch / "image"), timeout=20)
+
+    def assert_mount_boundary_is_blocked(self, boundary, phase, message):
+        profile, record, scratch = self.interrupted_mount_fixture(boundary)
+        self.assertEqual(record["phase"], phase)
+        with self.dead_generation(), patch.object(MAC, "image_attachment") as inspect, patch.object(MAC, "command") as effects:
+            preview = self.agent.reconcile(profile, None)
+            self.assertEqual((preview["state"], preview["generation"]), ("blocked", record["generation"]))
+            with self.assertRaisesRegex(ValueError, message):
+                self.agent.reconcile(profile, record["generation"])
+            inspect.assert_not_called()
+            effects.assert_not_called()
+        self.assertTrue(scratch.is_dir() and all(path.is_dir() for path in MAC.lease_paths(self.model)))
+        self.assertEqual(MAC.read_json(self.agent.recovery_file), record)
+
+    def test_attach_timeout_leaves_the_potential_inflight_image_fenced(self):
+        self.assert_mount_boundary_is_blocked("attach", "staging", "staging began without")
+
+    def test_signer_without_native_identity_leaves_staging_fenced(self):
+        self.assert_mount_boundary_is_blocked("signer-unverified", "staging", "staging began without")
+
+    def test_spawn_pending_fences_cleanup_even_when_the_private_port_is_empty(self):
+        self.assert_mount_boundary_is_blocked("spawn-pending", "spawn-pending", "model spawn began without")
 
     def test_reconciliation_refuses_live_mismatched_or_unapproved_generations_without_mutation(self):
         profile, generation, scratch = self.recovery_fixture()

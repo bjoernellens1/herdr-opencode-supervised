@@ -4660,12 +4660,16 @@ def dispatch_remote_spawn(args):
     print(json.dumps(receipt))
 
 
-def reconcile_remote_spawn(args):
-    pin, digest = read_remote_spawn_pin(args.pin_file)
-    replacement = args.replacement_source_core
+def validate_replacement_remote_source(pin, replacement):
     if replacement is not None and (not re.fullmatch(r"[a-f0-9]{32}", replacement)
                                     or replacement in {pin["source_core"], pin["core"]}):
         raise ValueError("replacement source must be a full Herdr core ID distinct from the original source and destination")
+
+
+def reconcile_remote_spawn(args):
+    pin, digest = read_remote_spawn_pin(args.pin_file)
+    replacement = args.replacement_source_core
+    validate_replacement_remote_source(pin, replacement)
     request = {"project": args.project}
     holder = ("--holder", args.holder, "--generation", str(args.generation))
     owner = managed_controller(request, "check", *holder)
@@ -4691,14 +4695,16 @@ def reconcile_remote_spawn(args):
     print(json.dumps(receipt))
 
 
-def observe_remote_stop(pin, project, spawn_id, worktree, reference, pid, created):
+def observe_remote_stop(pin, project, spawn_id, worktree, reference, pid, created, *, replacement_source_core=None):
     with authenticated_herdr_connection(6) as (connection, deadline):
-        if herdr_source_core(connection, deadline) != pin["source_core"]:
-            raise RuntimeError("remote Stop reconciliation requires the original Herdr source core")
+        if herdr_source_core(connection, deadline) != (replacement_source_core or pin["source_core"]):
+            expected = "the explicitly selected replacement" if replacement_source_core else "the original"
+            raise RuntimeError(f"remote Stop reconciliation requires {expected} Herdr source core")
         snapshot = herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=2)
     if connected_resource_route(snapshot, pin["peer"], pin["core"]) != tuple(pin["route"]):
         raise RuntimeError("the approved remote Stop route is unavailable or changed")
-    terminal = remote_spawn_terminal(snapshot, pin, project, spawn_id, worktree, pin["parent"])
+    parent = f"{pin['source_core']}/{pin['parent']}" if replacement_source_core else pin["parent"]
+    terminal = remote_spawn_terminal(snapshot, pin, project, spawn_id, worktree, parent)
     address = f"{pin['peer']}/{reference.split(':', 1)[1]}"
     if (terminal["address"] != address or (terminal.get("state"), terminal.get("reason")) != ("finished", "killed")
             or type(terminal.get("pid")) is not int or terminal["pid"] != pid
@@ -4744,6 +4750,8 @@ def remote_stop_approval(args):
 
 def reconcile_remote_stop(args):
     pin, worktree, reference, exact, legacy_digest = remote_stop_approval(args)
+    replacement = args.replacement_source_core
+    validate_replacement_remote_source(pin, replacement)
     request = {"project": args.project}
     holder = ("--holder", args.holder, "--generation", str(args.generation))
     stop = managed_controller(request, "action-status", args.action_id)
@@ -4754,12 +4762,13 @@ def reconcile_remote_stop(args):
     if approved_digest != exact["payload_sha256"]:
         if approved_digest != legacy_digest:
             raise RuntimeError("the recorded Stop does not match the approved worker, holder and process identity")
-        if not applied:
+        if not applied or replacement is not None:
             raise RuntimeError("legacy Stop approval lacks an exact process identity; independently reconcile any pending action "
                                "before approving a fresh Stop")
     if not applied and (stop.get("state") not in {"reserved", "uncertain"} or stop.get("reference") is not None):
         raise RuntimeError("remote Stop requires a pending reserved or uncertain action")
-    observe_remote_stop(pin, args.project, args.spawn_action_id, worktree, reference, args.worker_pid, args.worker_created_ms)
+    observe_remote_stop(pin, args.project, args.spawn_action_id, worktree, reference, args.worker_pid, args.worker_created_ms,
+                        replacement_source_core=replacement)
     if applied:
         require_remote_stop_holder(args)
         print(json.dumps(stop))
@@ -6397,6 +6406,9 @@ def main():
         stop.add_argument("--spawn-pin", type=Path, required=True, help="original approved remote spawn pin")
         stop.add_argument("--worker-pid", type=int, required=True, help="native worker PID recorded before Stop")
         stop.add_argument("--worker-created-ms", type=int, required=True, help="native terminal created_ms recorded before Stop")
+        if stop_command == "reconcile-remote-stop":
+            stop.add_argument("--replacement-source-core", metavar="CORE_ID",
+                              help="inspect a process-bound Stop from this explicit replacement Herdr source core")
     w = subs.add_parser("worktree")
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
     gp = subs.add_parser("gpu-profile", help="Show GPU context, queue limit, steps, cache and memory admission")

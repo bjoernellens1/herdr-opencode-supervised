@@ -547,6 +547,28 @@ Reconciliation used the original SQLite ledger, preserved the prior
 spawn and acknowledged report, and recorded one applied Stop. Repeating
 the operation kept one native delivery and one journaled resolution.
 
+The operator command `hos reconcile-remote-stop` also accepts an explicit
+`--replacement-source-core CORE_ID` for a process-bound Stop. It still
+requires the original spawn pin, exact destination route, original worker
+PID and creation time, and the original core-qualified parent in native
+inventory. The same SQLite owner and generation authorize the read-only
+observation. A bare terminal ID, a host alias, or a terminal on the
+replacement core cannot establish the original parent.
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --hc "$(command -v hc)" --local --dispatch-remote-spawn --source-restart-after-stop
+```
+
+The stock Herdr 0.1.23 local control withheld the original Stop receipt and
+replaced the source with a different private core. That core retained the
+native original-parent evidence from the unchanged destination. The operator
+CLI refused an unspecified or different observer, then settled the original
+Stop without sending it again. Retry returned the same receipt. The
+original report, acknowledgment, clean pinned checkout and same-address
+control survived. The physical two-host route still requires attributable
+native parent evidence before this command can settle a Stop there.
+
 #### Spawn evidence after source-core replacement over Linux SSH
 
 The private authenticated two-host test delivered one approved managed

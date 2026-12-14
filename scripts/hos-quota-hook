@@ -81,12 +81,14 @@ def run_supervisor(source, operation, *args):
 
 
 def signal(source, kind, dedupe, detail, expected=None, pin=None, account_scope=None, *,
-           supersedes_recovery=None, observation_expires_at=None):
+           supersedes_recovery=None, revokes_recovery=None, observation_expires_at=None):
     args = ["--kind", kind, "--dedupe", dedupe, "--detail", json.dumps(detail)]
     if expected is not None:
         args += ["--expect-exhausted", str(expected)]
     if supersedes_recovery is not None:
         args += ["--expect-superseded-recovery", str(supersedes_recovery)]
+    if revokes_recovery is not None:
+        args += ["--expect-revoked-recovery", str(revokes_recovery)]
     if pin is UNMANAGED_WATCH_PIN:
         args += ["--expect-unmanaged"]
     elif pin is not None:
@@ -198,7 +200,7 @@ def codex_windows_match(windows, previous, *, partial=False):
 
 
 def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scope=None, supersedes_recovery=None,
-                 observation_expires_at=None):
+                 revokes_recovery=None, observation_expires_at=None):
     snap = codex_snapshot(payload)
     if snap is None:
         return
@@ -229,7 +231,8 @@ def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scop
         key = evidence if account_scope is None else dict(evidence, account_scope=account_scope)
         signature = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
         signal("codex", "quota_exhausted", f"{min(resets) if resets else 'reached'}|{signature}",
-               evidence, pin=pin, account_scope=account_scope, observation_expires_at=observation_expires_at)
+               evidence, pin=pin, account_scope=account_scope, revokes_recovery=revokes_recovery,
+               observation_expires_at=observation_expires_at)
         return ROLLING_BLOCKS_REFRESH if rolling else None
 
     if reached is not None or (snap.get("spendControlReached") is not None and snap["spendControlReached"] is not False):
@@ -257,7 +260,8 @@ def handle_codex(payload, *, rolling=False, refresh=None, pin=None, account_scop
         if not codex_windows_match(windows, hinted):
             return
     if expected is not None and codex_windows_match(windows, previous):
-        if signal("codex", "quota_recovered", f"ok|{expected}", {}, expected,
+        evidence = {"windows": windows} if account_scope is not None else {}
+        if signal("codex", "quota_recovered", f"ok|{expected}", evidence, expected,
                   pin=pin, account_scope=account_scope, supersedes_recovery=supersedes_recovery,
                   observation_expires_at=observation_expires_at) is None:
             return SIGNAL_WRITE_FAILED
@@ -635,7 +639,8 @@ def scoped_codex_authority(pin, digest):
     scoped_episode = status.get("owner_pin") == pin and status.get("account_scope") == digest
     if status.get("owner_pin") == pin and status.get("account_scope") not in (None, digest):
         raise CodexAccountError("quota_scope_mismatch")
-    if owns_cloud or (scoped_episode and status.get("status") == "exhausted"):
+    revocable = status.get("status") == "ok" and status.get("revocable_recovery") == status.get("signal_id")
+    if owns_cloud or (scoped_episode and (status.get("status") == "exhausted" or revocable)):
         return owns_cloud, status if scoped_episode else {}
     return None
 
@@ -686,8 +691,10 @@ def watch_scoped_codex(path, scope_file):
                             handle_codex(payload, refresh=refresh, pin=pin, account_scope=digest,
                                          supersedes_recovery=status.get("supersedes_recovery"),
                                          observation_expires_at=expires_at)
-                    elif owns_cloud:
-                        handle_codex(payload, pin=pin, account_scope=digest, observation_expires_at=expires_at)
+                    elif owns_cloud or status.get("revocable_recovery") is not None:
+                        handle_codex(payload, pin=pin, account_scope=digest,
+                                     revokes_recovery=status.get("revocable_recovery"),
+                                     observation_expires_at=expires_at)
                 time.sleep(ACCOUNT_POLL_SECONDS)
                 authority = scoped_codex_authority(pin, digest)
     except CodexAccountError as error:

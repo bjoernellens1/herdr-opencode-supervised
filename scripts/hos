@@ -1406,6 +1406,8 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
     task = read_task(args.task) if task_text is None else task_text
     resume = getattr(args, "resume_session", None)
     harness = worker_harness(args)
+    if harness == "opencode" and worker_harness_policy() == "pi-only":
+        raise ValueError("Pi-only policy forbids starting an OpenCode worker process")
     scoped_pi = managed is not None and managed.get("mode") in SCOPED_PI_CONTEXTS
     pi_intent = None
     if harness == "pi" and managed is None and args.backend != "auto":
@@ -2346,6 +2348,7 @@ def run_pi_supervisor(root, name, package, settings, pin, delegation, env):
         pi_bridge_ready(bridge_socket, tool_child)
         stack.enter_context(driver.model_relay(model_socket, spec, tools, session, 420, target=target,
                                                authorize=authorize, persistent=True))
+        model_socket.chmod(0o600)
         command = [sys.executable, "-I", "-B", str(launcher), "--backend", "gpu", "--profile", "q8",
                    "--package", str(package), "--state-dir", str(state), "--model-socket", str(model_socket),
                    "--bridge-socket", str(bridge_socket), "--session-id", session, "--context", str(context),
@@ -3687,6 +3690,8 @@ def managed_worker(raw):
                 and (not re.fullmatch(r"[a-f0-9]{32}", request["activation_id"])
                      or not re.fullmatch(r"t[0-9a-z]+", request["parent"])))):
         raise ValueError("invalid managed worker request")
+    if not scoped_pi and worker_harness_policy() == "pi-only":
+        raise ValueError("Pi-only policy requires a Pi managed worker request")
     for key in list(os.environ):
         if key.startswith("GIT_"):
             os.environ.pop(key)
@@ -3955,6 +3960,8 @@ def launch(rec):
     """Start the lease-holding wrapper in a named hc terminal and return at once."""
     argv = [sys.executable, str(Path(__file__).resolve()), "_lease-hold", "--name", rec["name"]]
     pi = assignment_harness(rec) == "pi"
+    if not pi and worker_harness_policy() == "pi-only":
+        raise ValueError("Pi-only policy forbids restarting a headless OpenCode session")
     native = []
     if pi:
         if pi_core() != rec["pi_core"]:
@@ -5476,6 +5483,8 @@ def steer_assignment(rec, text):
         print(f"{name}: sent to the running session")
         return
     pi = assignment_harness(rec) == "pi"
+    if not pi and worker_harness_policy() == "pi-only":
+        raise ValueError("Pi-only policy forbids restarting a headless OpenCode session")
     if pi:
         sid = assignment_session(rec)
         if not sid:

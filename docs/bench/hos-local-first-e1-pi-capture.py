@@ -198,7 +198,8 @@ def collect(args, lane, env, inputs, journal, *, physical_receipt=None):
             expected = {"project": project, "trigger": "bootstrap", "state": "active", "generation": 1,
                         "local_holder": LOCAL, "worktree": str(checkout), "revision": REVISION,
                         "backend": "gpu", "profile": "q8"}
-            require(all(activation.get(key) == value for key, value in expected.items()), "private E1 bootstrap did not commit G1")
+            require(all(activation.get(key) == value for key, value in expected.items()),
+                    f"private E1 bootstrap did not commit G1 (state={activation.get('state')})")
             terminal, attempt = activation["terminal"], activation["id"]
             require(re.fullmatch(r"t[0-9a-z]+", terminal) and re.fullmatch(r"[a-f0-9]{32}", attempt),
                     "invalid activation terminal or action ID")
@@ -235,13 +236,20 @@ def collect(args, lane, env, inputs, journal, *, physical_receipt=None):
                 row = native("get", terminal)
                 require(row["state"] == "live" and row["pid"] == pid and lane.hos["proc_start"](pid, live=True) == start,
                         "native E1 supervisor exited or changed")
+                idle = row["status"] == {"app": "pi", "state": "idle"} and row.get("turn") == 1
+                if idle:
+                    _, raw = snapshot(tape, 8 << 20, missing=True)
+                    if raw.endswith(b"\n"):
+                        latest = json.loads(raw.splitlines()[-1]).get("message", {})
+                        require(not (latest.get("role") == "assistant" and latest.get("errorMessage")),
+                                "native Pi completed the E1 turn with a provider error")
                 try:
                     running = lane.verify_running()
                 except TimeoutError:
                     if lane.epoch is not None:
                         raise
                     return False
-                return running and row["status"] == {"app": "pi", "state": "idle"} and row.get("turn") == 1
+                return running and idle
 
             wait(completed, "native Pi did not complete its E1 turn within the benchmark budget", args.turn_seconds)
             elapsed = round(time.monotonic() - dispatched, 3)

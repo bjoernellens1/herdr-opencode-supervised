@@ -162,10 +162,14 @@ class Relay(BaseHTTPRequestHandler):
             if self.path == "/arm":
                 require(not state.armed.is_set(), "the private relay may be armed only once")
                 state.armed.set()
-                require(state.ready.wait(150) and state.owned and not state.failure,
-                        "the private owned GPU did not start")
-                return self.reply(CAPTURE["encoded"]({"cid": state.owned["cid"]}))
+                return self.reply(CAPTURE["encoded"]({"armed": True}))
+            if self.path == "/ready" and state.armed.is_set() and not state.ready.is_set() and not state.failure:
+                # The private gateway has admitted the load. Its normal readiness
+                # poll must wait for the real lease owner's cold startup.
+                return self.send_error(503, "private owned GPU is starting")
             require(state.ready.is_set() and state.owned and not state.failure, "private GPU relay is unavailable")
+            if self.path == "/identity":
+                return self.reply(CAPTURE["encoded"]({"cid": state.owned["cid"]}))
             if self.path == "/evidence":
                 with state.lock:
                     return self.reply(state.seal())
@@ -259,6 +263,27 @@ def capsule_wire(handler, method):
                 handler.wfile.flush()
 
 
+def preserve_capsule_failure(directory, failure, fixture, hos, events):
+    root = fixture.runtime / "hos/pi-supervisors"
+    files = []
+    for session in sorted(root.glob("*/session"))[:2]:
+        files.append((session / "ready.json", 65536, True))
+        files.extend((path, 8 << 20, True) for path in sorted(session.glob("sessions/*.jsonl"))[:2])
+    files.append((hos.METRICS, 8 << 20, False))
+    copies = {}
+    for path, limit, private in files:
+        try:
+            identity, raw = CAPTURE["snapshot"](path, limit, missing=True, private=private)
+            if identity is not None:
+                relative = Path("capsule") / path.name
+                copies[str(relative)] = CAPTURE["save"](directory, relative, raw)
+        except (OSError, RuntimeError) as error:
+            copies[path.name] = {"snapshot_error": type(error).__name__}
+    receipt = {"state": "capsule_failed", "reason": str(failure), "transitions": fixture.transitions,
+               "fixture_errors": fixture.errors, "events": events, "files": copies}
+    CAPTURE["save"](directory, "capsule.json", CAPTURE["encoded"](receipt))
+
+
 def capsule(args):
     require({name for _, name in socket.if_nameindex()} == {"lo"} and not any(
         Path("/dev", name).exists() for name in ("dri", "kfd", "accel")), "private capsule exposed host network or devices")
@@ -300,6 +325,9 @@ def capsule(args):
     replay.GATEWAY = str(lib / "hos-gateway")
 
     def witnesses():
+        # Called by the gateway's systemd start shim after its memory admission.
+        # The real exclusive host still independently admits and owns the load.
+        require(relay_get("/arm", timeout=5) == {"armed": True}, "private physical start was not armed")
         fixture.invocation = uuid.uuid4().hex
         fixture.unit_process = sp.Popen(("/usr/bin/python3", "-c", "import time; time.sleep(360)",
             "--speculative", "mtp", "--context", "262144", "--sessions", "1",
@@ -310,6 +338,12 @@ def capsule(args):
     replay.GufoFixture.do_GET = lambda handler: capsule_wire(handler, "GET")
     replay.GufoFixture.do_POST = lambda handler: capsule_wire(handler, "POST")
     evidence = {}
+    events = []
+
+    def observe(handler, data):
+        if len(events) < 48:
+            events.append({"kind": "gateway", "method": handler.command, "route": handler.path.split("?", 1)[0],
+                           "bytes": len(data or b"")})
 
     class Lane:
         runtime = fixture.runtime
@@ -322,18 +356,22 @@ def capsule(args):
         def cold(self, agent_slot="free"):
             require(not self.lane.held and fixture.gpu is None and not fixture.held("gpu")
                     and fixture.held("agent-gpu") == (agent_slot == "held"), "private lease not cold")
-            if agent_slot == "held":
-                self.epoch = relay_get("/arm", timeout=155)["cid"]
-                require(re.fullmatch(r"[a-f0-9]{64}", self.epoch), "invalid private physical Gufo identity")
 
         def verify_running(self):
-            with self.lane.mutex:
+            if not self.lane.mutex.acquire(blocking=False):
+                return False
+            try:
                 if not fixture.gpu or not self.lane.held:
                     return False
                 require(fixture.held("gpu") and fixture.held("agent-gpu") and self.private_invocation in (
                     None, fixture.invocation), "private runtime GPU or parent scope changed")
                 self.private_invocation = fixture.invocation
+                if self.epoch is None:
+                    self.epoch = relay_get("/identity")["cid"]
+                    require(re.fullmatch(r"[a-f0-9]{64}", self.epoch), "invalid private physical Gufo identity")
                 return True
+            finally:
+                self.lane.mutex.release()
 
         def status(self):
             return self.lane.status()
@@ -349,9 +387,27 @@ def capsule(args):
         evidence.update(relay_get("/evidence"))
         return evidence["gufo_journal"].encode()
 
-    with fixture.service(), replay.private_gateway(fixture) as (hos, lane):
-        result = CAPTURE["collect"](native, Lane(hos, lane), env, inputs, journal,
-                                    physical_receipt=lambda: evidence["receipt"])
+    with fixture.service(), replay.private_gateway(fixture, observe_request=observe) as (hos, lane):
+        check_memory = hos.check_memory
+
+        def observed_admission(key, settings):
+            event = {"kind": "memory-admission", "key": key, "available_gib": round(hos.mem_available_gib(), 2),
+                     "footprint_gib": hos.footprint_gib(key, settings), "floor_gib": hos.mem_floor_gib(settings)}
+            events.append(event)
+            try:
+                check_memory(key, settings)
+            except Exception as error:
+                event["error"] = str(error)
+                raise
+            event["passed"] = True
+
+        hos.check_memory = observed_admission
+        try:
+            result = CAPTURE["collect"](native, Lane(hos, lane), env, inputs, journal,
+                                        physical_receipt=lambda: evidence["receipt"])
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, sp.SubprocessError) as error:
+            preserve_capsule_failure(args.output / "failure", error, fixture, hos, events)
+            raise
     require(not fixture.errors, "private gateway host shim raised during capture")
     print(json.dumps(result), flush=True)
 
@@ -385,7 +441,17 @@ def run_host(args):
     before = sha(config.read_bytes())
     host = Host(args.scratch, args.gpu_profile, args.flm, stopped)
     state = PhysicalState(host, CAPTURE["FROZEN"]["frozen_input"](args.assignment).decode())
+    succeeded = False
+
+    def failed_relay():
+        if not succeeded:
+            receipt = {"state": "physical_capture_failed", "armed": state.armed.is_set(),
+                       "ready": state.ready.is_set(), "identity": state.owned, "relay_error": state.failure,
+                       "completed_requests": state.requests}
+            CAPTURE["save"](args.scratch, "failure.json", CAPTURE["encoded"](receipt))
+
     with ExitStack() as stack:
+        stack.callback(failed_relay)
         sock = args.scratch / "relay.sock"
         server = stack.enter_context(socketserver.ThreadingUnixStreamServer(str(sock), Relay))
         sock.chmod(0o600)
@@ -435,6 +501,7 @@ def run_host(args):
                     "private physical capsule rejected: " + (state.failure or error.decode(errors="replace")[-1400:]))
             verify()
         require(sha(config.read_bytes()) == before, "installed HOS profile changed during private run")
+        succeeded = True
     report = {"state": "private_physical_capture", "container_id": cid, "requests": len(state.requests),
               "window_sha256": sha((args.output / "window.json").read_bytes()),
               "host_owned_sha256": sha((args.output / "host-owned.json").read_bytes()),

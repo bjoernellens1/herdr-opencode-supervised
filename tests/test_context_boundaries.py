@@ -40,7 +40,10 @@ class FixtureBoundary(unittest.TestCase):
         private = tempfile.TemporaryDirectory(prefix="hos-context-boundary-")
         self.addCleanup(private.cleanup)
         self.root = Path(private.name)
+        profile = self.root / "host.env"
+        profile.write_text("HOS_WORKER_HARNESS_POLICY=mixed\n")
         self.env = {"PATH": os.environ["PATH"], "HOS_SUPERVISOR_STATE_DIR": str(self.root / "supervisor"),
+                    "HOS_HOST_ENV": str(profile),
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 
     def run_command(self, command, *, env=None, stdin=None):

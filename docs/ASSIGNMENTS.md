@@ -11,6 +11,12 @@ hos cancel NAME                     # stop worker, release lease, unload model
 hc attach NAME                      # watch the terminal (ctrl+\ detaches); optional
 ```
 
+Pi assignments show startup, tool activity and assistant messages in their
+Herdr terminal as they run. The same events are available from `hos logs
+NAME --follow`. To send a follow-up, use `hos steer NAME "message"` from
+the supervisor terminal. It resumes the assignment's pinned Pi session.
+Use `hos cancel NAME` to stop the worker and release its lease.
+
 ## How the lease stays correct
 
 `hos assign` validates the worktree and task, copies the task to `~/.local/state/hos/assignments/NAME.task.md`, writes `NAME.json` (state, log path, pid) and runs `hc run --bg --name NAME --cwd WT --no-notify -- python hos _lease-hold --name NAME` (with `--parent $HC_TERMINAL_ID --outlive-parent` when started from an hc terminal, else `--no-parent`). The assigning process takes no lease. `hos _lease-hold` is `worker()` plus progress records: it acquires the flock leases, stops/starts the model unit, runs OpenCode as its child, and on exit stops the model and drops the leases. Everything lives and dies with that one process:
@@ -27,7 +33,7 @@ For a live interactive assignment, `hos steer` sends input to the existing
 native Herdr terminal. For a headless assignment, it stops a live worker and
 starts a new turn with `opencode run --session SESSION_ID` and the new task
 text. A finished headless assignment starts the follow-up directly. Both
-headless paths need the persisted OpenCode session ID. If the worker has not
+headless paths need the persisted session ID for the assigned harness. If the worker has not
 reported one, `hos steer` refuses the follow-up. The new headless turn uses the
 same role permissions and the assignment's timeout. `hos logs NAME` shows the
 appended history.

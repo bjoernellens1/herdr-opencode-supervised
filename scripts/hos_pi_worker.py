@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import select
 import shutil
 import socket
 import socketserver
@@ -25,6 +26,7 @@ import subprocess as sp
 import sys
 import tempfile
 import threading
+import time
 import uuid
 
 
@@ -1237,8 +1239,8 @@ def normalized_output(lines, stream, session_id):
     error = False
     reported = False
 
-    def emit(text):
-        print(json.dumps({"type": "text", "sessionID": session_id, "part": {"text": text}}),
+    def emit(text, kind="text"):
+        print(json.dumps({"type": kind, "sessionID": session_id, "part": {"text": text}}),
               file=stream, flush=True)
 
     for line in lines:
@@ -1246,7 +1248,14 @@ def normalized_output(lines, stream, session_id):
             row = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(row, dict) or row.get("type") != "message_end":
+        if not isinstance(row, dict):
+            continue
+        kind = row.get("type")
+        if kind == "agent_start":
+            emit("Pi is running the assignment.", "pi_progress")
+        elif kind == "tool_execution_start" and row.get("toolName") in (*BASE_TOOLS, "edit", "write"):
+            emit("Pi is running " + row["toolName"] + ".", "pi_progress")
+        if kind != "message_end":
             continue
         message = row.get("message", {})
         if message.get("role") != "assistant":
@@ -1266,6 +1275,25 @@ def normalized_output(lines, stream, session_id):
     if not reported and not error:
         emit("Pi ended without a final assistant report. Assignment failed.")
     return error or not reported
+
+
+def pi_event_lines(child, deadline, timeout):
+    """Read native output incrementally without spooling tool output to disk."""
+    fd = child.stdout.fileno()
+    pending = b""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            raise sp.TimeoutExpired(child.args, timeout)
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            if pending:
+                yield pending
+            return
+        *lines, pending = (pending + chunk).split(b"\n")
+        require(len(pending) <= MAX_JSON and all(len(line) <= MAX_JSON for line in lines),
+                "Pi emitted a native event beyond the supported size")
+        yield from lines
 
 
 def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fds=(), shared_registration=None,
@@ -1338,16 +1366,18 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
                "--extension", "/control/hos-numbered-read.mjs", "--no-skills",
                "--no-mcp", "--no-context-files", "--no-prompt-templates", "--no-themes", *file_arguments, "--", prompt]
         relay = Path(directory) / "model.sock"
-        # Native JSON output can exceed the host /tmp quota before a final report.
         with model_relay(relay, spec, tools, session_id, timeout, target=target, image_digests=image_digests,
-                         require_images=bool(file_arguments)), tempfile.TemporaryFile(dir=spec.state_dir) as raw:
+                         require_images=bool(file_arguments)):
             command = sandbox(spec, control, cli, relay, writable=writable, test_packages=test_packages)
             child = sp.Popen(command, stdin=sp.DEVNULL,
-                             stdout=raw, stderr=stderr, env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
+                             stdout=sp.PIPE, stderr=stderr, env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
                              pass_fds=tuple(writable.values()))
+            deadline = time.monotonic() + timeout
             try:
-                status = child.wait(timeout=timeout)
+                error = normalized_output(pi_event_lines(child, deadline, timeout), stdout, session_id)
+                status = child.wait(timeout=max(0, deadline - time.monotonic()))
             except sp.TimeoutExpired:
+                error = True
                 status = 124
             finally:
                 if child.poll() is None:
@@ -1357,8 +1387,7 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
                     except sp.TimeoutExpired:
                         child.kill()
                         child.wait()
-            raw.seek(0)
-            error = normalized_output(raw, stdout, session_id)
+                child.stdout.close()
         attested = native_session(sessions, session_id)
         if previous is not None:
             require(attested == previous and transcript_prefix(attested, prefix[0]) == prefix,

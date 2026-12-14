@@ -454,6 +454,30 @@ if event == "initial progress":
 
 
 class PiHeadless(Base):
+    def test_pane_renders_current_turn_before_exit(self):
+        log = self.root / "pane.log"
+        log.write_text("Old turn\n")
+        offset = log.stat().st_size
+        visible = threading.Event()
+
+        class Output(io.StringIO):
+            def write(self, text):
+                if "Pi is running read." in text:
+                    visible.set()
+                return super().write(text)
+
+        output = Output()
+        with contextlib.redirect_stdout(output), hos.follow_pi_pane(log, offset):
+            with log.open("a") as stream:
+                event = {"type": "pi_progress", "part": {"text": "Pi is running read.\x1b[2J"}}
+                stream.write(json.dumps(event) + "\n")
+                stream.flush()
+                self.assertTrue(visible.wait(2))
+                stream.write(json.dumps({"type": "text", "part": {"text": "Final report"}}) + "\n")
+        self.assertNotIn("Old turn", output.getvalue())
+        self.assertNotIn("\x1b", output.getvalue())
+        self.assertIn("Final report", output.getvalue())
+
     native_session = "6b080d16-b791-4a2d-a0ca-1414ee9a95df"
     native_core = "9" * 32
     q4_model = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"

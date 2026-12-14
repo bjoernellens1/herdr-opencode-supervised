@@ -444,11 +444,7 @@ class PiWorkerTests(unittest.TestCase):
             self.assertIsNone(target)
             return relay(*args, target=(upstream.server_port, "/v1/chat/completions", {}), **kwargs)
 
-        temporary_file = tempfile.TemporaryFile
-
-        with (patch.object(pi, "model_relay", side_effect=direct_fixture),
-              temporary_file() as diagnostics,
-              patch.object(pi.tempfile, "TemporaryFile", wraps=temporary_file) as captures):
+        with patch.object(pi, "model_relay", side_effect=direct_fixture), tempfile.TemporaryFile() as diagnostics:
             failed = pi.run(spec, "Private interrupted turn", io.StringIO(), diagnostics, timeout=12, lease_fds=leases)
             self.assertEqual(failed.status, 1)
             self.assertIsNotNone(failed.session_id)
@@ -460,7 +456,6 @@ class PiWorkerTests(unittest.TestCase):
             output = io.StringIO()
             resumed = pi.run(spec, "Private explicit continuation", output, diagnostics, session_id=failed.session_id,
                              timeout=12, lease_fds=leases)
-        self.assertEqual(sum(call.kwargs.get("dir") == spec.state_dir for call in captures.call_args_list), 2)
         self.assertEqual((resumed.status, resumed.session_id), (0, failed.session_id))
         self.assertTrue(transcript.read_bytes().startswith(prefix))
         self.assertIn("verified private recall", output.getvalue())
@@ -584,6 +579,14 @@ class PiWorkerTests(unittest.TestCase):
         for fd in locks:
             fcntl.flock(fd, fcntl.LOCK_EX)
         requests = []
+        progress = threading.Event()
+        observed_before_reply = []
+
+        class Output(io.StringIO):
+            def write(self, text):
+                if "Pi is running bash." in text:
+                    progress.set()
+                return super().write(text)
 
         class FakeGufo(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -592,6 +595,8 @@ class PiWorkerTests(unittest.TestCase):
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.headers.get("X-Session-Id"), request))
+                if len(requests) == 2:
+                    observed_before_reply.append(progress.wait(2))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -630,7 +635,7 @@ class PiWorkerTests(unittest.TestCase):
 
             try:
                 with patch.object(http.client, "HTTPConnection", side_effect=mocked_connection):
-                    output = io.StringIO()
+                    output = Output()
                     first = pi.run(spec, "Mock first turn", output, sys.stderr, timeout=20, lease_fds=locks)
                     self.assertEqual(first.status, 0)
                     self.assertEqual(pi.read_session_id(spec), first.session_id)
@@ -646,6 +651,7 @@ class PiWorkerTests(unittest.TestCase):
         self.assertEqual((self.worktree / "protected.txt").read_text(), "protected\n")
         self.assertEqual((self.worktree / "target.txt").read_text(), "authorized")
         self.assertEqual(len(requests), 12)
+        self.assertEqual(observed_before_reply, [True])
         for sid, request in requests:
             self.assertEqual((sid, request["reasoning_effort"], request["max_tokens"]),
                              (first.session_id, "medium", 16384))

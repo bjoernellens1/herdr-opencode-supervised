@@ -953,6 +953,22 @@ class PiHeadless(Base):
         self.assertEqual(hos.lease_status("gpu"), "free")
         self.assertEqual(hos.lease_status("agent-gpu"), "free")
 
+    def test_pi_failure_is_preserved_in_the_assignment_record(self):
+        self.out(hos.assign, self.args(pi_writable_file=["editable.txt"]))
+        rec = hos.load_record("pi1")
+        failure = "context_exhausted: The model needed 41,631 tokens for a 32,768-token context."
+
+        def pi_run(argv, **kwargs):
+            kwargs["stdout"].write(json.dumps({"type": "pi_failure", "part": {"text": failure}}) + "\n")
+            return 1
+
+        with patch.object(hos, "require_local_gpu_model"), patch.object(hos, "stop"), patch.object(hos, "ready"), \
+             patch.object(hos, "attest_pi_gpu_profile"), patch.object(hos, "run_child", side_effect=pi_run):
+            self.out(lambda: self.assertEqual(hos.lease_hold(argparse.Namespace(name="pi1", pi_turn=rec["pi_turn"])), 1))
+        finished = hos.load_record("pi1")
+        self.assertEqual((finished["state"], finished["error"]), ("failed", failure))
+        self.assertEqual(hos.lease_status("gpu"), "free")
+
     def test_refuses_missing_or_changed_native_session_before_stopping_worker(self):
         self.out(hos.assign, self.args())
         rec = hos.load_record("pi1")

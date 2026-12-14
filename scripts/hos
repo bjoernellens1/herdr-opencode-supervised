@@ -1569,17 +1569,22 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
         print("diff_stat:\n" + git(root,"diff","--stat","HEAD"))
         # Extract text events without dumping the full tool transcript into Opus.
         snippets = []
+        failure = None
         with log.open(errors="replace") as stream:
             stream.seek(offset)
             for line in stream:
                 try:
                     event = json.loads(line)
-                    if event.get("type") == "text":
+                    if event.get("type") in {"text", "pi_failure"}:
                         part = event.get("part", {})
                         if isinstance(part, dict) and isinstance(part.get("text"), str):
                             snippets.append(part["text"])
+                            if event["type"] == "pi_failure":
+                                failure = part["text"]
                 except (ValueError, AttributeError):
                     continue
+        if harness == "pi" and rc != 0:
+            track("running", error=failure or f"Pi worker exited with status {rc}. Check hos logs for details.")
         text = "".join(snippets)[-4000:] or "No recognized text events; inspect the local log."
         if not live_pane or interactive_pane:
             print("worker_report (untrusted, verify against diff/tests):")
@@ -5493,7 +5498,7 @@ def render_event(line):
     if not isinstance(event, dict):
         return line.rstrip()
     part = event.get("part")
-    if event.get("type") in {"text", "pi_progress"} and isinstance(part, dict) and isinstance(part.get("text"), str):
+    if event.get("type") in {"text", "pi_progress", "pi_failure"} and isinstance(part, dict) and isinstance(part.get("text"), str):
         return part["text"].rstrip()
     tool = part.get("tool") if isinstance(part, dict) else None
     return f"[{event.get('type')}] {tool}" if tool else f"[{event.get('type')}]"

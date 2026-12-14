@@ -628,8 +628,7 @@ MTP and DFlash2 in its metadata-only eligibility checks at 4K. The checkpoint's 
 same Git blob IDs as the upstream Qwen checkpoint. The publisher
 lists about 14.0 GiB of weights in RAM with SSD n-gram offload enabled,
 plus runtime buffers and the KV cache. The pinned checkpoint takes
-about 26.0 GiB on disk. That separate download was paused during Mac storage
-cleanup. Weight loading, memory admission and comparative inference remain open.
+about 26.0 GiB on disk.
 [Release notes](https://github.com/jundot/omlx/releases/tag/v0.8.6rc2) · [Pinned MLX checkpoint](https://huggingface.co/Jundot/Qwen4-35B-A3B-oQ2.5h-mtp/tree/eef9f15679a025e29e548d878247ffee077db964)
 
 Use the native MLX engine and one 4K slot for both trials. Enable
@@ -638,3 +637,44 @@ arms. Enable `mtp_enabled` for Lightning MTP or `dflash_enabled` with
 the pinned RadixArk draft for DFlash2. Verify active speculation on
 each timed request and preserve the same prompts, sampling,
 reasoning, and cache policy.
+
+On 2026-12-14, the M5 Pro completed both modes with the exact same
+Qwen4 checkpoint and the same two 192-token decode prompts. The mode gate
+confirmed native speculative work in both prompts. Each passing arm
+returned the expected text marker and completed the same two-turn tool
+exchange. The Mac used 24 GiB of unified memory and hosted one slot.
+
+| Passing arm | Short code decode | Short prose decode | Cold marker wall time | Tool call and follow-up |
+| --- | ---: | ---: | ---: | ---: |
+| MTP retry | 55.78 t/s | 92.63 t/s | 8.38 s | 2.70 s + 0.23 s |
+| DFlash2 | 48.75 t/s | 69.30 t/s | 8.03 s | 2.78 s + 0.22 s |
+
+The first cold MTP attempt reached critical memory pressure before returning
+text. System swap increased from 703 to 3,757 MiB across that attempt. The
+fixture stopped the listener. DFlash2 ran next, followed by one MTP retry
+under the same guard. Both passing arms reached warning pressure, returned
+to normal, and had no observed net swap growth across the arm. These rates
+describe the two short prompts in the observed run order. Matched coding
+acceptance, repeated cold starts and sustained memory behavior need separate
+measurements.
+
+All 18 temporary checkpoint files were verified and removed after both
+passing receipts had been saved. Available disk space increased from
+105.59 GB to 133.52 GB during cleanup. The listeners closed and the
+benchmark leases released. A subsequent cleanup removed 10.87 GB of
+older Qwen3.8 test weights and a partial installer, bringing available
+space to 144.39 GB. Its pinned manifest and benchmark receipts were kept.
+
+Reproduce each arm with the signed release image mounted read-only and the
+destination's exclusive Mac benchmark leases held. Use Python 3.11 or newer
+and a fresh private output directory for each arm. The comparator checks the
+pinned artifact hashes and uses a loopback-only process sandbox and memory
+pressure guard.
+
+```bash
+python3 -I -B docs/bench/mac-qwen4-native-compare.py \
+  "$private_arm_directory" "$verified_image_mount" mtp "$checkpoint" \
+  docs/bench/mac-omlx-qwen4-pins.json "$pinned_radixark_draft"
+```
+
+For the DFlash2 arm, pass `dflash2` and a separate output directory.

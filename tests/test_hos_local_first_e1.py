@@ -4,6 +4,7 @@ import copy
 import json
 from pathlib import Path
 import runpy
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -40,6 +41,9 @@ class LocalFirstE1Tests(unittest.TestCase):
         self.assertEqual(result, b"Read-only result.")
         self.assertEqual(digest, DRIVER["sha"](PROMPT.rstrip()))
         data = example_export()
+        data["messages"][0]["text"] = PROMPT.decode().rstrip() + " "
+        self.assertEqual(self.answer(data)[1], DRIVER["sha"](PROMPT.rstrip() + b" "))
+        data = example_export()
         data["messages"][1]["content"][0]["state"]["status"] = "error"
         self.assertEqual(self.answer(data)[0], result)
 
@@ -65,6 +69,30 @@ class LocalFirstE1Tests(unittest.TestCase):
                     data["messages"][-2]["rawFinish"] = "length"
                 with self.assertRaises(RuntimeError):
                     self.answer(data)
+
+    def test_only_exact_tracked_instruction_injection_is_allowed_in_native_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory).resolve()
+            policy = checkout / "AGENTS.md"
+            policy.write_text("Use read-only tools.\n")
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            data = example_export()
+            data["info"]["location"]["directory"] = str(checkout)
+            row = {"type": "synthetic", "description": "Loaded AGENTS.md",
+                   "metadata": {"instruction": {"paths": [str(policy)]}},
+                   "text": f"Instructions from: {policy}\n{policy.read_text()}"}
+            data["messages"].insert(2, row)
+
+            def answer():
+                return DRIVER["response"](data, SID, checkout, PROMPT, {"read"})[0]
+
+            with self.assertRaisesRegex(RuntimeError, "does not match the tracked source"):
+                answer()
+            subprocess.run(["git", "-C", str(checkout), "add", "--", "AGENTS.md"], check=True)
+            self.assertEqual(answer(), b"Read-only result.")
+            row["text"] += "Hidden second prompt."
+            with self.assertRaisesRegex(RuntimeError, "does not match the tracked source"):
+                answer()
 
     def test_interrupted_turn_keeps_elapsed_and_unknown_usage(self):
         proof = {"state": "native_turn_started", "local_prompt_tokens": None}
@@ -92,6 +120,29 @@ class LocalFirstE1Tests(unittest.TestCase):
                                        "t1", "test-core", 42, lambda: None, fixture, {}, proof)
         fixture.native_export.assert_not_called()
         self.assertEqual(proof, {"state": "native_turn_started", "wall_seconds": 601})
+
+    def test_e1_waits_for_cold_status_and_allows_native_title_overlap(self):
+        class ExportReached(Exception):
+            pass
+
+        live = {"state": "live", "pid": 42, "status": {"state": "running"}}
+        finished = dict(live, status={"state": "done"})
+        lane = SimpleNamespace(
+            cold=Mock(), epoch=None, verify_running=Mock(side_effect=[False, TimeoutError, True, True]),
+            status=Mock(side_effect=[{"active": 2}, {"active": 0}]),
+            hos={"METRICS": Path("/unused"), "mem_available_gib": lambda: 60, "shared_active": lambda _: False},
+        )
+        events = [{"core": {"id": "test-core"}}, {"started": True, "turn": 0}, live, live, live, finished]
+        native = Mock(side_effect=events)
+        fixture = SimpleNamespace(metric_boundary=Mock(), marker_ready=lambda _: True,
+                                  native_export=Mock(side_effect=ExportReached))
+        clock = DRIVER["measure_turn"].__globals__["time"]
+        with patch.object(clock, "sleep"), self.assertRaises(ExportReached):
+            DRIVER["measure_turn"](SimpleNamespace(turn_seconds=600, opencode="/opencode"),
+                                   lane, ROOT, PROMPT, {}, native, "t1", "test-core", 42, lambda: None,
+                                   fixture, {}, {})
+        self.assertEqual(lane.verify_running.call_count, 4)
+        self.assertEqual(lane.status.call_count, 2)
 
     def test_interrupted_publication_allows_failure_receipt_to_replace_it(self):
         with tempfile.TemporaryDirectory() as output:

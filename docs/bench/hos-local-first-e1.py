@@ -77,18 +77,41 @@ def frozen_input(path):
     return raw
 
 
+def verify_instructions(row, worktree):
+    paths = row.get("metadata", {}).get("instruction", {}).get("paths")
+    require(isinstance(paths, list) and len(paths) == 1 and isinstance(paths[0], str),
+            "unexpected synthetic native message")
+    path = Path(paths[0])
+    require(path.is_absolute() and path.is_relative_to(worktree) and path.name == "AGENTS.md"
+            and path.resolve(strict=True) == path and path.is_file() and path.stat().st_size <= 65536,
+            "synthetic instruction path is outside the frozen source")
+    relative = path.relative_to(worktree)
+    tracked = command(("git", "--literal-pathspecs", "ls-files", "-z", "--", str(relative)),
+                      {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
+                      worktree)
+    require(tracked == os.fsencode(relative) + b"\0"
+            and row.get("description") == f"Loaded {relative}"
+            and row.get("text") == f"Instructions from: {path}\n" + path.read_text(),
+            "synthetic instruction does not match the tracked source")
+
+
 def response(snapshot, sid, worktree, prompt, read_tools):
     info, messages = snapshot["info"], snapshot["messages"]
     require(isinstance(sid, str) and re.fullmatch(r"ses_[0-9A-Za-z]{12,64}", sid)
             and info["id"] == sid and info["location"]["directory"] == str(worktree)
             and info["outcome"] == "succeeded", "OpenCode export identity or outcome differs")
     kinds = [row["type"] for row in messages]
-    require(len(kinds) >= 3 and kinds[0] == "user" and kinds[-1] == "idle"
-            and all(kind == "assistant" for kind in kinds[1:-1])
+    require(len(kinds) >= 3 and kinds[0] == "user" and kinds[-2:] == ["assistant", "idle"]
+            and all(kind in {"assistant", "synthetic"} for kind in kinds[1:-1])
             and messages[-1]["outcome"] == "succeeded", "expected exactly one successful native user turn")
     observed = messages[0]["text"].encode()
-    require(observed in (prompt, prompt.removesuffix(b"\n")), "native user input differs from E1")
+    # Herdr paste can normalize the last newline to a single trailing space.
+    line = prompt.removesuffix(b"\n")
+    require(observed in (prompt, line, line + b" "), "native user input differs from E1")
     for result in messages[1:-1]:
+        if result["type"] == "synthetic":
+            verify_instructions(result, worktree)
+            continue
         require(result["agent"] == "hos-local-supervisor" and result["model"]["providerID"] == "hos-gpu"
                 and result["model"]["id"] == "worker" and type(result["time"].get("completed")) is int,
                 "unexpected native assistant identity or incomplete response")
@@ -210,12 +233,21 @@ def measure_turn(args, lane, worktree, prompt, env, native, terminal, core, pid,
         deadline = started + args.turn_seconds
         while time.monotonic() < deadline:
             active()
-            running = lane.verify_running()
             current = native("get", terminal)
             require(current["state"] == "live" and current["pid"] == pid, "native E1 terminal changed")
             minimum = min(minimum, lane.hos["mem_available_gib"]())
-            require(lane.status()["active"] <= 1 and not lane.hos["shared_active"]("gpu"),
-                    "unexpected ordinary GPU traffic or registration during E1")
+            require(not lane.hos["shared_active"]("gpu"), "unexpected shared GPU registration during E1")
+            try:
+                running = lane.verify_running()
+            except TimeoutError:
+                # The ordinary gateway locks status while it cold-starts Gufo.
+                # A warm invocation must stay reachable once it is attested.
+                if lane.epoch is not None:
+                    raise
+                running = False
+            if running:
+                # Stock OpenCode may issue its title request beside the task.
+                require(lane.status()["active"] <= 2, "unexpected ordinary GPU traffic during E1")
             if (running and fixture.marker_ready(current) and (current["status"]["state"] == "done"
                     or type(current.get("turn")) is int and current["turn"] > sent["turn"])):
                 require(time.monotonic() < deadline, "native E1 did not complete before the benchmark deadline")
@@ -224,6 +256,7 @@ def measure_turn(args, lane, worktree, prompt, env, native, terminal, core, pid,
         else:
             raise RuntimeError("native E1 did not complete before the benchmark deadline")
     sid, snapshot = fixture.native_export(str(args.opencode), worktree, env)
+    (args.output / "native-export.json").write_text(json.dumps(snapshot, ensure_ascii=False))
     tools = {"read", "glob", "grep", lane.hos["HANDOVER_MCP_ACTION"]}
     answer, observed_digest = response(snapshot, sid, worktree, prompt, tools)
     require(lane.verify_running() and lane.status()["active"] == 0
@@ -231,7 +264,6 @@ def measure_turn(args, lane, worktree, prompt, env, native, terminal, core, pid,
             "native E1 provider admission, drain or Herdr identity changed")
     result = collect_usage(lane, boundary, sid, restart)
     (args.output / "answer.txt").write_bytes(answer)
-    (args.output / "native-export.json").write_text(json.dumps(snapshot, ensure_ascii=False))
     return {**result, "minimum_available_gib": round(minimum, 3),
             "native_session": sid, "native_turn": sent["turn"], "native_prompt_sha256": observed_digest,
             "visible_result_sha256": sha(answer), "activation_native_session_match": True}

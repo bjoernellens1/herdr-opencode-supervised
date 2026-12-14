@@ -382,9 +382,9 @@ finalization are fenced while the cancellation is reserved.
 On a lost grant or cancellation reply, reconcile the same attempt. An
 existing reservation allows observation. The launcher waits for the exact
 native exit and free resources, then settles the reservation and rolls back
-ownership in the same transaction. An empty inventory does not settle a
-submitted cancellation. A terminal holder loss also stays pending unless the
-launcher independently proves exit for the exact enrolled Linux scope.
+ownership in the same transaction. A submitted cancellation with an empty
+inventory stays pending. Settling a terminal holder loss requires independent
+exit proof for the exact enrolled Linux scope.
 
 ```bash
 HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-activate --project my-project reconcile \

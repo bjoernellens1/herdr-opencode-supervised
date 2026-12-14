@@ -69,14 +69,17 @@ class NpuGateway(ScriptedGateway):
 class NpuDispatch:
     gateway_handler = NpuGateway
 
-    def __init__(self, run, supervisor, git, project, worker, action, holder, head, sequence):
+    def __init__(self, run, supervisor, git, project, worker, action, holder, head, sequence, *,
+                 opencode=OPEN_CODE, task=None):
         self.run, self.supervisor, self.git = run, supervisor, git
         self.project, self.worker, self.holder, self.sequence = project, worker, holder, sequence
-        self.spawn = {"action_id": action, "name": "fixture-npu-explorer", "role": "explorer", "task": self.gateway_handler.prompt,
+        self.opencode = opencode
+        self.spawn = {"action_id": action, "name": "fixture-npu-explorer", "role": "explorer",
+                      "task": self.gateway_handler.prompt if task is None else task,
                       "expected_head": head, "native_report": True}
         payload = {key: self.spawn[key] for key in ("role", "name", "task", "expected_head")}
         payload.update(cwd=str(worker), git_common_dir=git("rev-parse", "--path-format=absolute", "--git-common-dir"),
-                       mode="native-npu-report", opencode=str(OPEN_CODE), profile="light")
+                       mode="native-npu-report", opencode=str(opencode), profile="light")
         self.digest = sha(json_bytes(payload))
         self.worktree_id = sha(os.fsencode(worker))
         self.worktree_lease = "wt-" + hashlib.sha1(os.fsencode(worker)).hexdigest()[:16]
@@ -84,16 +87,19 @@ class NpuDispatch:
     def native(self, *args):
         return json.loads(self.run("/hc", *args))
 
+    def approve(self):
+        self.core = self.native("server", "status", "--json")["core"]["id"]
+        self.target = f"worktree:{self.core}:{self.worktree_id}"
+        approval = self.supervisor("action-approve", self.spawn["action_id"], "--holder", self.holder,
+                                   "--generation", "3", "--kind", "spawn", "--target", self.target,
+                                   "--payload-sha256", self.digest)
+        require(approval["state"] == "approved", "native NPU spawn was not approved")
+
     @contextlib.contextmanager
     def serve(self):
         self.native("server", "start", "--json")
         try:
-            self.core = self.native("server", "status", "--json")["core"]["id"]
-            self.target = f"worktree:{self.core}:{self.worktree_id}"
-            approval = self.supervisor("action-approve", self.spawn["action_id"], "--holder", self.holder,
-                                       "--generation", "3", "--kind", "spawn", "--target", self.target,
-                                       "--payload-sha256", self.digest)
-            require(approval["state"] == "approved", "native NPU spawn was not approved")
+            self.approve()
             with ThreadingHTTPServer(("127.0.0.1", 18091), self.gateway_handler) as gateway:
                 self.gateway = gateway
                 gateway.trial, gateway.turn, gateway.errors = self, 0, []
@@ -110,10 +116,10 @@ class NpuDispatch:
 
     def check_scope(self, launch_dir, nonce):
         sidecar = launch_dir / "npu-delegation.json"
-        info, worker, binary = sidecar.lstat(), self.worker.stat(), OPEN_CODE.stat()
+        info, worker, binary = sidecar.lstat(), self.worker.stat(), self.opencode.stat()
         binary_identity = [binary.st_dev, binary.st_ino, binary.st_size, binary.st_mtime_ns, binary.st_ctime_ns]
         expected = {"nonce": nonce, "action_id": self.spawn["action_id"], "worktree": str(self.worker),
-                    "opencode": str(OPEN_CODE), "expected_head": self.spawn["expected_head"],
+                    "opencode": str(self.opencode), "expected_head": self.spawn["expected_head"],
                     "worktree_identity": [worker.st_dev, worker.st_ino], "opencode_identity": binary_identity}
         require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
                 and info.st_uid == os.geteuid() and json.loads(sidecar.read_bytes()) == expected
@@ -132,6 +138,20 @@ class NpuDispatch:
     def child(self, action):
         return self.native("get", action["reference"].split(":")[1], "--json")
 
+    def verified_report(self, original_report, action):
+        report, = [item for item in self.supervisor("inbox") if item["id"] != original_report]
+        source = self.supervisor("native-report-source", report["id"])
+        require(report["body"] == MESSAGE and report["generation"] == 3 and report["worker"] == self.spawn["name"]
+                and source == {
+                    "project": self.project, "action_id": self.spawn["action_id"], "report_id": report["id"],
+                    "reference": action["reference"], "holder": self.holder, "generation": 3,
+                    "worker": self.spawn["name"], "target": self.target, "payload_sha256": self.digest,
+                    "report_sha256": sha(MESSAGE.encode()),
+                } and self.git("-C", str(self.worker), "rev-parse", "HEAD") == self.spawn["expected_head"]
+                and not self.git("-C", str(self.worker), "status", "--porcelain"),
+                "native report provenance or checkout differed")
+        return report
+
     def finish(self, original_report):
         action = self.action()
 
@@ -142,17 +162,9 @@ class NpuDispatch:
         wait_for(finished, "approved native OpenCode did not finish", seconds=18)
         require(self.child(action).get("exit_code") == 0 and self.gateway.turn == 2,
                 "approved OpenCode did not complete its exact tool turn")
-        report, = [item for item in self.supervisor("inbox") if item["id"] != original_report]
-        source = self.supervisor("native-report-source", report["id"])
-        require(report["id"] == self.gateway.report_id and report["body"] == MESSAGE and report["generation"] == 3
-                and report["worker"] == self.spawn["name"] and source == {
-                    "project": self.project, "action_id": self.spawn["action_id"], "report_id": report["id"],
-                    "reference": action["reference"], "holder": self.holder, "generation": 3,
-                    "worker": self.spawn["name"], "target": self.target, "payload_sha256": self.digest,
-                    "report_sha256": sha(MESSAGE.encode()),
-                } and not held("agent-npu") and not held(self.worktree_lease)
-                and not list(Path("/tmp").glob("hos-native-worker-*"))
-                and not self.git("-C", str(self.worker), "status", "--porcelain"),
+        report = self.verified_report(original_report, action)
+        require(report["id"] == self.gateway.report_id and not held("agent-npu") and not held(self.worktree_lease)
+                and not list(Path("/tmp").glob("hos-native-worker-*")),
                 "native report provenance, checkout or worker cleanup differed")
         return {"opencode": self.run(str(OPEN_CODE), "--version"), "native_shell_reports": 1,
                 "npu_worker_requests": 2, "native_npu_reference": action["reference"], "npu_report": report["id"],

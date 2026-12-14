@@ -238,10 +238,11 @@ def ordinary_child(root, installed, package, core, outside):
 
     task = restart["seed_marker_prompt"](ORDINARY_MARKER, padded=True)
     ordinary = SimpleNamespace(root=root, installed=installed, package=package, task=task, trial=trial)
-    return probe_handback_resume(outside, pi_dispatch=True, ordinary_pi=ordinary)
+    return probe_handback_resume(outside, pi_dispatch=True, ordinary=ordinary)
 
 
-def sandbox_command(root, installed, hc, package, claude, profile, runtime, core):
+def sandbox_command(root, installed, hc, worker_asset, claude, profile, runtime, core, *,
+                    entrypoint="private_claude_pi_dispatch.py"):
     bwrap = shutil.which("bwrap")
     require(bwrap is not None, "ordinary Claude delegation requires Bubblewrap")
     passwd = root / "claude-passwd"
@@ -253,15 +254,15 @@ def sandbox_command(root, installed, hc, package, claude, profile, runtime, core
         "--symlink", "usr/lib64", "/lib64", "--ro-bind", str(passwd), "/etc/passwd",
         "--bind", str(root), str(root), "--ro-bind", str(installed), str(installed),
         "--ro-bind", str(ROOT), "/benchmark", "--ro-bind", str(hc), str(hc),
-        "--ro-bind", str(package), str(package), "--ro-bind", str(claude), "/claude",
+        "--ro-bind", str(worker_asset), str(worker_asset), "--ro-bind", str(claude), "/claude",
         "--setenv", "HOME", str(root / "claude-home"), "--setenv", "TMPDIR", "/tmp",
         "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
         "--setenv", "HC_SOCKET", str(root / "hc.sock"), "--setenv", "HC_SESSION", root.name,
         "--setenv", "HOS_HC", str(hc), "--setenv", "XDG_RUNTIME_DIR", str(runtime),
         # Only pass the path string. The production profile and runtime directory are not mounted.
         "--setenv", "HOS_HOST_ENV", str(profile), "--chdir", str(root),
-        "--", "/usr/bin/python3", "-B", "/benchmark/tests/fixtures/private_claude_pi_dispatch.py",
-        str(root), str(installed), str(package), core, os.readlink("/proc/self/ns/net"),
+        "--", "/usr/bin/python3", "-B", f"/benchmark/tests/fixtures/{entrypoint}",
+        str(root), str(installed), str(worker_asset), core, os.readlink("/proc/self/ns/net"),
     ]
 
 

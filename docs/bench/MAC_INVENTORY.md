@@ -618,6 +618,44 @@ python3 -B docs/bench/mac-pi-omlx-smoke.py --runtime "$runtime" \
   --out /absolute/path/to/new-trial-evidence
 ```
 
+#### Private Mac GPU service
+
+`scripts/hos-mac-gpu` manages the same Qwen4 GGUF and Splash profile in an
+explicitly started launchd job for the logged-in user. It uses one 8K text
+slot, the pinned DFlash2 draft, and the measured memory settings. Use the
+verified oMLX 0.8.6rc1 image, Splash 1.8.1 portable archive, both GGUF shards
+in a dedicated model directory, and the paired draft files. Apple Silicon
+macOS, a GUI launchd session, and Python 3.12 or newer are required.
+
+```bash
+mkdir -p "$HOME/.local/state/hos"
+state="$HOME/.local/state/hos/private-mac-gpu"
+python3 -I -B scripts/hos-mac-gpu --state "$state" prepare \
+  --image "$omlx_image" --splash-archive "$splash_archive" \
+  --model-dir "$gguf_directory" --draft-dir "$draft_directory"
+python3 -I -B scripts/hos-mac-gpu --state "$state" start
+python3 -I -B scripts/hos-mac-gpu --state "$state" status
+python3 -I -B scripts/hos-mac-gpu --state "$state" stop
+python3 -I -B scripts/hos-mac-gpu --state "$state" rollback
+```
+
+Use the existing HOS benchmark directory under
+`~/.local/state/hos/benchmarks` for the shared native Mac lease. The
+coexistence lease lives beside the model directory. Use `--port` at
+preparation to choose another loopback port if 17929 is occupied. Preparation
+writes the private profile and launchd definition. Startup verifies the
+pinned files, takes both leases under normal memory pressure and waits for
+the exact healthy loopback listener with the model initially unloaded. The
+first inference loads the model. The service runs offline with private
+settings and no automatic restart. Stop reaps its child, detaches the image
+and releases both leases. Rollback removes the private job definition and
+profile. The original weights and private service logs are retained.
+
+The ready status supplies the PID and port used by the private Pi and native
+Herdr qualification fixtures. Look in the state directory's
+`service-error.log` if startup is refused. Unresolved process or mount
+cleanup keeps the prior ownership record and leases for inspection.
+
 #### Matched native oMLX speculation benchmark
 
 [The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the

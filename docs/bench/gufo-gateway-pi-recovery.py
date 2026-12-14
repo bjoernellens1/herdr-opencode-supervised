@@ -72,13 +72,23 @@ def native(*argv):
 
 
 class Worker:
-    def __init__(self, host, hos, checkout, *, physical=False, close_delimited_loss=False):
+    def __init__(self, host, hos, checkout, *, physical=False, close_delimited_loss=False, hip_fault=False):
         self.host, self.hos, self.checkout = host, hos, checkout
         self.physical = physical
         self.close_delimited_loss = close_delimited_loss
+        self.hip_fault = hip_fault
+        self.ingress = []
         self.old = hos.pi_shared_owner()
         self.fresh = None
         self.core = native("server", "status", "--json")["core"]["id"]
+
+    def observe_request(self, handler, data):
+        if handler.command != "POST":
+            return
+        require(handler.path == self.hos.PI_SHARED_CHAT and handler.headers.get("X-HOS-Shared-Worker") == NAME
+                and handler.headers.get("X-HOS-Shared-Registration") and len(self.ingress) < 3,
+                "unexpected request on the registered Pi HIP lane")
+        self.ingress.append(hashlib.sha256(data).hexdigest())
 
     def record(self):
         path = self.hos.ASSIGNMENTS / f"{NAME}.json"
@@ -173,6 +183,13 @@ class Worker:
                 and self.transcript(lost).startswith(original) and not self.reply(lost, offset),
                 "the failed turn replaced the committed seed or reported success")
         model = self.model_state()
+        fault_evidence = {}
+        if self.hip_fault:
+            require(model["fault_ready"] and model["fault_closed"]
+                    and model["native_hip_http_status"] in (200, 503)
+                    and self.ingress == [entry["body_sha256"] for entry in model["requests"]],
+                    "the registered Pi failure did not match the physical HIP response")
+            fault_evidence = {"fault_delivered_to_pi": True, "native_hip_http_status": model["native_hip_http_status"]}
         require(lane.held and lane.pi_epoch == self.old["lease"] and lane.active == lane.passthrough_active == 0
                 and not model["running"] and not self.hos.shared_registry() and len(model["requests"]) == 2,
                 "faulted request did not drain before replacement")
@@ -205,10 +222,11 @@ class Worker:
         return {"verified": True, "backend": "native Gufo" if self.physical else "scripted CPU", "pi_session": resumed["session"],
                 "seed_sha256": hashlib.sha256(original).hexdigest(), "old_requests": 2, "replacement_requests": 1,
                 "failed_turn_preserved_session": True, "reservation_refused_replacement": True,
-                "same_gateway_lease": True, "replayed_failed_turn": False}
+                "same_gateway_lease": True, "replayed_failed_turn": False,
+                **({**fault_evidence, "pi_ingress_body_sha256": self.ingress} if self.hip_fault else {})}
 
 
-def capsule(outside_netns, *, physical=False, close_delimited_loss=False, opencode=False, deliver_fault=False):
+def capsule(outside_netns, *, physical=False, close_delimited_loss=False, opencode=False, deliver_fault=False, hip_fault=False):
     require(outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
             and not any(Path(path).exists() for path in ("/home", "/dev/dri", "/dev/kfd", "/dev/accel", "/run/user")),
             "private CPU-only namespace was not established")
@@ -251,7 +269,7 @@ def capsule(outside_netns, *, physical=False, close_delimited_loss=False, openco
                 worker.observe_request(handler, data)
 
         transport = physical_backend(host) if physical else nullcontext()
-        observer = observe_request if opencode else None
+        observer = observe_request if opencode or hip_fault else None
         with host.service(), transport, private_gateway(host, physical=physical, observe_request=observer) as (hos, lane):
             if physical:
                 bind_native_backend(hos, lane)
@@ -269,7 +287,7 @@ def capsule(outside_netns, *, physical=False, close_delimited_loss=False, openco
                     host.provider_reply = worker.provider_reply
                 else:
                     worker = host.native_scope = Worker(host, hos, checkout, physical=physical,
-                                                       close_delimited_loss=close_delimited_loss)
+                                                       close_delimited_loss=close_delimited_loss, hip_fault=hip_fault)
                 receipt = worker.exercise(lane, task)
             finally:
                 native("server", "stop", "--json")
@@ -435,6 +453,8 @@ class NativeBackend:
                         else:
                             require(kind.partition(";")[0].strip().lower() == "text/event-stream",
                                     "native HTTP 200 HIP loss must be an event stream")
+                            if not self.opencode:
+                                require_hip_loss_stream(raw, self.fault_http)
                     else:
                         truncated = False
                         try:
@@ -490,11 +510,22 @@ class NativeBackend:
 
 def require_typed_hip_loss(status, kind, raw, truncated):
     require(status == 503 and kind.partition(";")[0].strip().lower() == "application/json" and not truncated,
-            "expected complete native HTTP 503 device_lost for the registered OpenCode turn")
+            "expected complete native HTTP 503 device_lost for the registered worker turn")
     body = json.loads(raw)
     error = body.get("error") if isinstance(body, dict) else None
     require(isinstance(error, dict) and error.get("code") == "device_lost",
             "native HTTP error was not Gufo device_lost")
+
+
+def require_hip_loss_stream(raw, framing):
+    require(not framing["truncated"] and framing["sse_done"], "incomplete native HIP event stream")
+    for line in raw.splitlines():
+        if line.startswith(b"data:") and (payload := line[5:].strip()) and payload != b"[DONE]":
+            body = json.loads(payload)
+            error = body.get("error") if isinstance(body, dict) else None
+            if isinstance(error, dict) and error.get("code") == "device_lost":
+                return
+    raise RuntimeError("native HIP event stream did not contain device_lost")
 
 
 def read_hip_response(response, kind):
@@ -577,7 +608,8 @@ class Bridge(BaseHTTPRequestHandler):
             backend = self.server.backend
             session = session_id(self.headers) if backend.opencode else self.headers["X-Session-Id"]
             response = backend.forward(data, session)
-            if backend.opencode and len(backend.requests) == 2 and backend.fault is not None and not backend.fault_closed.is_set():
+            if ((backend.opencode or backend.hip_loss is not None) and len(backend.requests) == 2
+                    and backend.fault is not None and not backend.fault_closed.is_set()):
                 if backend.hip_loss is not None:
                     self.respond_hip_fault(response, backend.fault_http)
                 elif backend.deliver_fault:
@@ -642,7 +674,7 @@ def native_run(output, argv, *, opencode, deliver_fault, hip_loss_args=None):
                             child.kill()
                             child.wait(timeout=5)
             require(child.returncode == 0 and not backend.errors,
-                    f"private native Pi composition failed: {backend.errors}, {stderr[-1800:]}")
+                    f"private native Pi composition failed: {backend.errors}, {stderr[-4800:]}")
             receipt = json.loads(stdout)
             require(receipt["verified"] is True and len(backend.owners) == 2 and backend.fault is not None
                     and len(backend.requests) == 3 and {row["session"] for row in backend.requests} == {receipt["opencode_session" if opencode else "pi_session"]},
@@ -650,10 +682,11 @@ def native_run(output, argv, *, opencode, deliver_fault, hip_loss_args=None):
             backend.verify_posts(checks["journal"](backend.owners[1]["unit"][0]), backend.requests[2:])
             require(backend.off()["off"], "native Pi composition left a Gufo owner active")
             if hip_loss is not None:
-                require(receipt["fault_delivered_to_opencode"]
+                harness = "opencode" if opencode else "pi"
+                require(receipt[f"fault_delivered_to_{harness}"]
                         and receipt["native_hip_http_status"] == backend.fault_http["status"]
-                        and receipt["opencode_ingress_body_sha256"] == [row["body_sha256"] for row in backend.requests],
-                        "registered OpenCode did not verify the native HIP response and unchanged request bodies")
+                        and receipt[f"{harness}_ingress_body_sha256"] == [row["body_sha256"] for row in backend.requests],
+                        "the registered worker did not verify the native HIP response and unchanged request bodies")
             fault_key = "native_hip_loss" if hip_loss is not None else "native_scheduler_loss"
             return {**receipt, fault_key: backend.fault, "native_requests": backend.requests,
                     **({"native_fault_http": backend.fault_http} if deliver_fault else {})}
@@ -682,11 +715,12 @@ def main():
     parser.add_argument("--deliver-opencode-fault", action="store_true",
                         help="deliver the native Gufo fault and require a failed turn before explicit recovery")
     parser.add_argument("--hip-loss-library", type=Path,
-                        help="absolute reviewed process-local HIP loss helper for the live OpenCode arm")
+                        help="absolute reviewed process-local HIP loss helper for the live worker")
     parser.add_argument("--hip-loss-sha256", help="SHA-256 of the reviewed process-local HIP loss helper")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     parser.add_argument("--native-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--opencode-child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--pi-hip-child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.close_delimited_loss and not args.replay:
         parser.error("--close-delimited-loss requires --replay")
@@ -694,17 +728,19 @@ def main():
         parser.error("--deliver-opencode-fault requires --opencode")
     hip_loss_args = None
     if args.hip_loss_library is not None or args.hip_loss_sha256 is not None:
-        if (not args.live or not args.opencode or args.outside_netns is not None
+        if (not args.live or not (args.opencode or args.pi_prefix) or args.outside_netns is not None
                 or args.hip_loss_library is None or not args.hip_loss_library.is_absolute()
                 or not re.fullmatch(r"[a-f0-9]{64}", args.hip_loss_sha256 or "")):
-            parser.error("HIP loss requires --live, --opencode, an absolute --hip-loss-library and --hip-loss-sha256")
+            parser.error("HIP loss requires a live worker, an absolute --hip-loss-library and --hip-loss-sha256")
         hip_loss_args = argparse.Namespace(library=args.hip_loss_library, sha256=args.hip_loss_sha256, output=args.output)
     deliver_fault = args.deliver_opencode_fault or hip_loss_args is not None
+    if args.pi_hip_child and (not args.outside_netns or not args.native_child or args.opencode_child):
+        parser.error("the Pi HIP bridge requires a private native Pi child")
     if args.outside_netns:
         require(not (args.native_child and args.close_delimited_loss), "close-delimited loss is a scripted CPU case")
         print(json.dumps(capsule(args.outside_netns, physical=args.native_child,
                                  close_delimited_loss=args.close_delimited_loss, opencode=args.opencode_child,
-                                 deliver_fault=args.deliver_opencode_fault), indent=2))
+                                 deliver_fault=args.deliver_opencode_fault, hip_fault=args.pi_hip_child), indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     worker = args.opencode or args.pi_prefix
@@ -730,8 +766,10 @@ def main():
                  "--outside-netns", os.readlink("/proc/self/ns/net")))
     if args.opencode:
         argv.append("--opencode-child")
-    if deliver_fault:
+    if deliver_fault and args.opencode:
         argv.append("--deliver-opencode-fault")
+    if hip_loss_args is not None and args.pi_prefix:
+        argv.append("--pi-hip-child")
     if args.close_delimited_loss:
         argv.extend(("--replay", "--close-delimited-loss"))
     if args.live:

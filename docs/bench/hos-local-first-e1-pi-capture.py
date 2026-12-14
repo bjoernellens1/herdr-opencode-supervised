@@ -157,7 +157,7 @@ def save(directory, relative, raw):
     return sha(raw)
 
 
-def collect(args, lane, env, inputs, journal):
+def collect(args, lane, env, inputs, journal, *, physical_receipt=None):
     baseline, common, prompt = inputs
     installed, checkout = args.installed, args.worktree
     project = "e1-pi-" + uuid.uuid4().hex[:12]
@@ -290,8 +290,15 @@ def collect(args, lane, env, inputs, journal):
     worker = {name: save(args.output, folder / (name + ".json"), encoded(row))
               for name, row in (("request", request_expected), ("action", act), ("custody", custody))}
     worker["transcript"] = save(args.output, folder / "transcript.jsonl", worker_tape)
+    provenance = {"invocation": lane.epoch}
+    if physical_receipt is not None:
+        receipt = physical_receipt()
+        require(receipt["identity"]["cid"] == lane.epoch and receipt["journal_sha256"] == sha(native_journal)
+                and receipt["slot_drained"] is True, "exclusive Gufo evidence does not bind the capture")
+        provenance = {"physical": {"container_id": lane.epoch,
+                                   "sha256": save(args.output, "host-owned.json", encoded(receipt))}}
     window = {"version": 1, "source_revision": REVISION, "prompt_sha256": sha(prompt),
-              "source_index_sha256": baseline, "core": core, "invocation": lane.epoch,
+              "source_index_sha256": baseline, "core": core, **provenance,
               "activation_sha256": save(args.output, "activation.json", encoded(activation)),
               "ready_sha256": save(args.output, "ready.json", ready_stamp[1]),
               "gufo_sha256": save(args.output, "gufo.jsonl", native_journal),

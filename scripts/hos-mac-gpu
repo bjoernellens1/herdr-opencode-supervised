@@ -56,7 +56,8 @@ MAX_IDLE_SECONDS = 86400
 IDLE_ENV = "HOS_MAC_GPU_IDLE_SECONDS"
 OMLX_EXECUTABLE = "oMLX.app/Contents/Resources/Python/cpython-3.11/bin/python3.11"
 GENERATION = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
-RECOVERY_PHASES = ("ready", "retiring", "reconciling")
+PREPARING_PHASES = ("preparing", "preparing-reconciling")
+RECOVERY_PHASES = (*PREPARING_PHASES, "staging", "ready", "retiring", "reconciling")
 
 
 class CleanupFailed(RuntimeError):
@@ -372,6 +373,15 @@ def process_stamp(pid, name):
     if runnable_process(pid, name) != (observed, parent, born):
         raise ValueError(f"{name} process changed during executable inspection")
     return {"pid": pid, "parent": parent, "born": born.isoformat(), "executable": str(path.resolve(strict=True))}
+
+
+def verify_process_stamp(process):
+    if (not isinstance(process, dict) or set(process) != {"pid", "parent", "born", "executable"}
+            or type(process["pid"]) is not int or process["pid"] <= 1
+            or type(process["parent"]) is not int or process["parent"] <= 0
+            or not isinstance(process["born"], str) or datetime.fromisoformat(process["born"]).isoformat() != process["born"]
+            or not isinstance(process["executable"], str) or not Path(process["executable"]).is_absolute()):
+        raise ValueError("the native recovery process identity is incomplete")
 
 
 def image_attachment(mount, image, old_device=None):
@@ -714,26 +724,29 @@ class LaunchAgent:
         self.plist.unlink(missing_ok=True)
         self.profile_file.unlink(missing_ok=True)
 
+    def generation_receipt(self, profile, owner, generation, leases):
+        job = self.job(with_runs=True)
+        if job is None or job["pid"] != owner["pid"] or job["runs"] < 1:
+            raise RuntimeError("could not bind the exact recovery generation to the running service")
+        record = {
+            "version": 1, "generation": generation, "target": self.target, "runs": job["runs"],
+            "profile_sha256": digest(self.profile_file), "plist_sha256": digest(self.plist),
+            "supervisor": owner, "leases": leases,
+        }
+        self.verify_recovery_leases(profile, record, resuming=False)
+        return record
+
     def record_ready_generation(self, profile, active, scratch, pid, generation, leases):
         owner = process_stamp(active["supervisor_pid"], "Mac GPU supervisor")
         leaf = process_stamp(pid, "oMLX listener")
-        job = self.job(with_runs=True)
+        record = self.generation_receipt(profile, owner, generation, leases)
         mount = scratch / "image"
         device = image_attachment(mount, Path(profile["image"]))
-        if (job is None or job["pid"] != owner["pid"] or job["runs"] < 1 or leaf["parent"] != owner["pid"]
-                or leaf["executable"] != str(mount / OMLX_EXECUTABLE) or device is None):
+        if leaf["parent"] != owner["pid"] or leaf["executable"] != str(mount / OMLX_EXECUTABLE) or device is None:
             raise RuntimeError("could not bind the exact recovery generation to the running service")
-        paths = lease_paths(Path(profile["model_dir"]))
-        if len(leases) != len(paths):
-            raise RuntimeError("could not bind both Mac accelerator leases to the running service")
-        for claim, path in zip(leases, paths):
-            verify_lease(claim, path, generation)
         write_json(self.recovery_file, {
-            "version": 1, "generation": generation, "target": self.target, "runs": job["runs"], "phase": "ready",
-            "profile_sha256": digest(self.profile_file), "plist_sha256": digest(self.plist),
-            "supervisor": owner, "listener": leaf,
+            **record, "phase": "ready", "listener": leaf,
             "scratch": scratch.name, "scratch_identity": directory_identity(scratch), "mount_device": device,
-            "leases": leases,
         }, durable=True)
 
     def read_recovery(self, profile):
@@ -779,8 +792,11 @@ class LaunchAgent:
             time.sleep(0.25)
             self.prove_generation_gone(profile, record, scratch)
             if generation is not None:
-                if record["phase"] != "reconciling":
-                    record["phase"] = "reconciling"
+                reconcile_phase = "preparing-reconciling" if scratch is None else "reconciling"
+                if record["phase"] != reconcile_phase:
+                    if read_json(self.recovery_file) != record:
+                        raise ValueError("the private recovery receipt changed before reconciliation")
+                    record["phase"] = reconcile_phase
                     write_json(self.recovery_file, record, durable=True)
                 self.settle_generation(profile, record, scratch, device)
                 return {"state": "reconciled", "generation": approved}
@@ -791,14 +807,22 @@ class LaunchAgent:
             return {"state": "blocked", "generation": approved, "reason": str(exc)}
 
     def recovery_resources(self, profile, record):
+        if record["phase"] == "staging":
+            raise ValueError("Mac GPU staging began without a complete runtime witness")
         owner, leaf = (record[key] for key in ("supervisor", "listener"))
-        for process in (owner, leaf):
-            if (not isinstance(process, dict) or set(process) != {"pid", "parent", "born", "executable"}
-                    or type(process["pid"]) is not int or process["pid"] <= 1
-                    or type(process["parent"]) is not int or process["parent"] <= 0
-                    or not isinstance(process["born"], str) or datetime.fromisoformat(process["born"]).isoformat() != process["born"]
-                    or not isinstance(process["executable"], str) or not Path(process["executable"]).is_absolute()):
-                raise ValueError("the native recovery process identity is incomplete")
+        verify_process_stamp(owner)
+        active = {"supervisor_pid": owner["pid"], "port": profile["port"], **idle_fields(profile)}
+        if record["phase"] in PREPARING_PHASES:
+            if any(record[key] is not None for key in ("listener", "scratch", "scratch_identity", "mount_device")):
+                raise ValueError("the preparing generation alleges unverified runtime resources")
+            resuming = record["phase"] == "preparing-reconciling"
+            if ((not resuming or self.active_file.exists() or self.active_file.is_symlink())
+                    and read_json(self.active_file) != active):
+                raise ValueError("the preparing generation does not match the active receipt")
+            self.verify_recovery_leases(profile, record, resuming=resuming)
+            return None, None
+
+        verify_process_stamp(leaf)
         if (not isinstance(record["scratch"], str) or not re.fullmatch(r"run-[a-zA-Z0-9_-]+", record["scratch"])
                 or not isinstance(record["mount_device"], str)
                 or not re.fullmatch(r"/dev/disk[0-9]+(?:s[0-9]+)*", record["mount_device"])):
@@ -806,7 +830,6 @@ class LaunchAgent:
         scratch = self.state / record["scratch"]
         mount = scratch / "image"
         resuming = record["phase"] in ("retiring", "reconciling")
-        active = {"supervisor_pid": owner["pid"], "port": profile["port"], **idle_fields(profile)}
         if (owner["pid"] == leaf["pid"] or leaf["parent"] != owner["pid"]
                 or leaf["executable"] != str(mount / OMLX_EXECUTABLE)):
             raise ValueError("the prior active and ready receipts do not match the recorded generation")
@@ -820,6 +843,10 @@ class LaunchAgent:
         device = image_attachment(mount, image, record["mount_device"])
         if device is not None and device != record["mount_device"]:
             raise ValueError("the exact recovery mount changed device")
+        self.verify_recovery_leases(profile, record, resuming=resuming)
+        return scratch, device
+
+    def verify_recovery_leases(self, profile, record, *, resuming):
         paths = lease_paths(Path(profile["model_dir"]))
         claims = record["leases"]
         if not isinstance(claims, list) or len(claims) != len(paths):
@@ -827,40 +854,50 @@ class LaunchAgent:
         for claim, path in zip(claims, paths):
             if not resuming or path.exists() or path.is_symlink():
                 verify_lease(claim, path, record["generation"])
-        return scratch, device
 
     def prove_generation_gone(self, profile, record, scratch):
         if self.job(with_runs=True) != {"pid": None, "runs": record["runs"]}:
             raise ValueError("the original launchd job is live, absent or replaced")
-        owner, leaf = record["supervisor"]["pid"], record["listener"]["pid"]
-        if not pid_is_absent(owner) or not pid_is_absent(leaf):
+        if not pid_is_absent(record["supervisor"]["pid"]):
             raise ValueError("the recorded supervisor or oMLX listener process has not been proven absent")
-        if live_runtime_processes(scratch, leaf) or not listener_is_absent(profile["port"]):
+        if scratch is None:
+            if (self.ready_file.exists() or self.ready_file.is_symlink()
+                    or any(path.name.startswith("run-") for path in self.state.iterdir())):
+                raise ValueError("the preparing generation has an unexpected readiness receipt or runtime scratch")
+        else:
+            leaf = record["listener"]["pid"]
+            if not pid_is_absent(leaf) or live_runtime_processes(scratch, leaf):
+                raise ValueError("the recorded oMLX listener or a scoped runtime process has not been proven absent")
+        if not listener_is_absent(profile["port"]):
             raise ValueError("a runtime process or private-port listener is still present or unverified")
 
     def settle_generation(self, profile, record, scratch, device):
         if read_json(self.recovery_file) != record:
             raise ValueError("the private recovery receipt changed before reconciliation")
         self.prove_generation_gone(profile, record, scratch)
-        mount = scratch / "image"
-        image = Path(profile["image"])
-        current = image_attachment(mount, image, record["mount_device"])
-        if current != device:
-            raise ValueError("the recovery mount changed after inspection")
-        if device is not None:
-            command(HDIUTIL, "detach", str(mount), timeout=20)
-            if image_attachment(mount, image, record["mount_device"]) is not None:
-                raise CleanupFailed("the recorded private image did not detach")
-        if scratch.exists() or scratch.is_symlink():
-            if directory_identity(scratch) != record["scratch_identity"]:
-                raise ValueError("the recovery scratch changed before removal")
-            shutil.rmtree(scratch)
+        if scratch is not None:
+            mount = scratch / "image"
+            image = Path(profile["image"])
+            current = image_attachment(mount, image, record["mount_device"])
+            if current != device:
+                raise ValueError("the recovery mount changed after inspection")
+            if device is not None:
+                command(HDIUTIL, "detach", str(mount), timeout=20)
+                if image_attachment(mount, image, record["mount_device"]) is not None:
+                    raise CleanupFailed("the recorded private image did not detach")
+            if scratch.exists() or scratch.is_symlink():
+                if directory_identity(scratch) != record["scratch_identity"]:
+                    raise ValueError("the recovery scratch changed before removal")
+                shutil.rmtree(scratch)
         paths = lease_paths(Path(profile["model_dir"]))
         for claim, path in reversed(list(zip(record["leases"], paths))):
             if path.exists() or path.is_symlink():
                 verify_lease(claim, path, record["generation"])
                 release_lease(claim)
-        for path in (self.ready_file, self.active_file, self.recovery_file):
+        records = (self.active_file, self.recovery_file)
+        if scratch is not None:
+            records = (self.ready_file, *records)
+        for path in records:
             path.unlink(missing_ok=True)
 
     def reject_unresolved_start(self):
@@ -905,9 +942,15 @@ class LaunchAgent:
                 self.recovery_file.unlink(missing_ok=True)
 
     def run_model(self, profile, active, stopping, generation, leases):
+        owner = process_stamp(active["supervisor_pid"], "Mac GPU supervisor")
+        record = self.generation_receipt(profile, owner, generation, leases)
+        record.update(listener=None, scratch=None, scratch_identity=None, mount_device=None)
+        write_json(self.recovery_file, {**record, "phase": "preparing"}, durable=True)
         paths = validate_inputs(profile, hashes=True, stopping=stopping)
         if stopping.is_set():
             return
+        # Fence recovery before creating any resource that has no native ownership witness yet.
+        write_json(self.recovery_file, {**record, "phase": "staging"}, durable=True)
         scratch = Path(tempfile.mkdtemp(prefix="run-", dir=self.state))
         mounted = False
         mount = scratch / "image"

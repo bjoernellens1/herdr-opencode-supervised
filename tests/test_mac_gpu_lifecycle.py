@@ -103,6 +103,41 @@ class MacGpuLifecycle(unittest.TestCase):
                 patch.object(MAC, "listener_is_absent", return_value=socket_closed), patch.object(MAC.time, "sleep"):
             yield
 
+    def interrupted_preparing_fixture(self, *, staging=False):
+        profile = self.prepare()
+        native = self.root / "native-mac-accelerator.lease"
+        lease = patch.object(MAC, "benchmark_lease", return_value=native)
+        lease.start()
+        self.addCleanup(lease.stop)
+        pid = os.getpid()
+        owner = {"pid": pid, "parent": 1, "born": "2026-12-14T01:53:13", "executable": "/pinned/python"}
+
+        def verify_hashes(*_, **options):
+            self.assertTrue(options["hashes"])
+            record = MAC.read_json(self.agent.recovery_file)
+            self.assertEqual((record["phase"], record["supervisor"], record["runs"]), ("preparing", owner, 1))
+            for claim, path in zip(record["leases"], MAC.lease_paths(self.model), strict=True):
+                MAC.verify_lease(claim, path, record["generation"])
+            if not staging:
+                raise MAC.CleanupFailed("fixture interrupts before the pinned input hashes finish")
+
+        def create_scratch(*_, **__):
+            self.assertEqual(MAC.read_json(self.agent.recovery_file)["phase"], "staging")
+            raise MAC.CleanupFailed("fixture interrupts before scratch creation")
+
+        def running_job(*, with_runs=False):
+            return {"pid": pid, "runs": 1} if with_runs else {"pid": pid}
+
+        with patch.object(self.agent, "job", side_effect=running_job), patch.object(MAC.signal, "signal"), \
+                patch.object(MAC, "memory_pressure", return_value=1), \
+                patch.object(MAC, "process_stamp", return_value=owner), \
+                patch.object(MAC, "validate_inputs", side_effect=verify_hashes), \
+                patch.object(MAC.tempfile, "mkdtemp", side_effect=create_scratch) as make_scratch:
+            with self.assertRaisesRegex(MAC.CleanupFailed, "fixture interrupts"):
+                self.agent.serve(profile)
+            self.assertEqual(make_scratch.call_count, int(staging))
+        return profile, MAC.read_json(self.agent.recovery_file)
+
     def test_prepare_pins_private_job_and_is_idempotent(self):
         profile = self.prepare()
         self.assertEqual(self.prepare(), profile)
@@ -494,6 +529,98 @@ class MacGpuLifecycle(unittest.TestCase):
         self.assertFalse(any(path.exists() for path in (scratch, native, compat, *self.agent.run_records())))
         self.assertTrue(self.agent.profile_file.exists() and self.agent.plist.exists())
         self.assertEqual(unrelated.read_bytes(), b"keep")
+
+    def test_preparing_generation_requires_two_absence_samples_and_exact_apply(self):
+        profile, record = self.interrupted_preparing_fixture()
+        generation = record["generation"]
+        leases = MAC.lease_paths(self.model)
+        self.assertFalse(self.agent.ready_file.exists())
+        with self.dead_generation(), patch.object(MAC, "pid_is_absent", return_value=True) as inspect, \
+                patch.object(MAC, "image_attachment") as mount, patch.object(MAC, "command") as effects:
+            self.assertEqual(self.agent.reconcile(profile, None), {"state": "reconcilable", "generation": generation})
+            self.assertEqual(inspect.call_count, 2)
+            self.assertTrue(all(path.is_dir() for path in leases))
+            self.assertEqual(MAC.read_json(self.agent.recovery_file), record)
+            with self.assertRaisesRegex(ValueError, "explicitly approved"):
+                self.agent.reconcile(profile, "da0d603a-93bd-4a2d-b2af-caf8ae047ff6")
+            self.assertEqual(self.agent.reconcile(profile, generation), {"state": "reconciled", "generation": generation})
+            self.assertEqual([call.args for call in inspect.call_args_list], [(record["supervisor"]["pid"],)] * 5)
+            mount.assert_not_called()
+            effects.assert_not_called()
+        self.assertFalse(any(path.exists() for path in (*leases, *self.agent.run_records())))
+        self.assertEqual(self.agent.prepared(), profile)
+
+    def test_preparing_reconcile_can_retry_after_releasing_one_owned_lease(self):
+        profile, record = self.interrupted_preparing_fixture()
+        generation = record["generation"]
+        native, compat = MAC.lease_paths(self.model)
+        real_release = MAC.release_lease
+
+        def release(claim):
+            self.assertEqual(MAC.read_json(self.agent.recovery_file)["phase"], "preparing-reconciling")
+            if claim["path"] == str(native):
+                raise MAC.CleanupFailed("fixture interrupts after one lease release")
+            real_release(claim)
+
+        with self.dead_generation(), patch.object(MAC, "command") as effects:
+            with patch.object(MAC, "release_lease", side_effect=release):
+                with self.assertRaisesRegex(MAC.CleanupFailed, "fixture interrupts"):
+                    self.agent.reconcile(profile, generation)
+            self.assertTrue(native.is_dir())
+            self.assertFalse(compat.exists())
+            self.assertEqual(self.agent.reconcile(profile, generation), {"state": "reconciled", "generation": generation})
+            effects.assert_not_called()
+        self.assertFalse(any(path.exists() for path in (native, compat, *self.agent.run_records())))
+
+    def test_preparing_generation_refuses_ambiguous_runtime_or_lock(self):
+        profile, record = self.interrupted_preparing_fixture()
+        generation = record["generation"]
+        native, compat = MAC.lease_paths(self.model)
+        receipts = {path: path.read_bytes() for path in (self.agent.active_file, self.agent.recovery_file)}
+
+        def blocked(message):
+            preview = self.agent.reconcile(profile, None)
+            self.assertEqual((preview["state"], preview["generation"]), ("blocked", generation))
+            with self.assertRaisesRegex(ValueError, message):
+                self.agent.reconcile(profile, generation)
+
+        with self.dead_generation(), patch.object(MAC, "command") as effects:
+            with patch.object(self.agent, "job", return_value=None):
+                blocked("live, absent or replaced")
+            with patch.object(MAC, "pid_is_absent", side_effect=[True, False, True, False]):
+                blocked("process has not been proven absent")
+            with patch.object(MAC, "listener_is_absent", return_value=False):
+                blocked("private-port listener")
+            unknown = self.state / "run-unowned"
+            unknown.mkdir(mode=0o700)
+            blocked("unexpected readiness receipt or runtime scratch")
+            unknown.rmdir()
+            self.agent.ready_file.symlink_to(self.state / "missing")
+            blocked("unexpected readiness receipt or runtime scratch")
+            self.agent.ready_file.unlink()
+            marker = MAC.read_json(compat / "owner.json")
+            MAC.write_json(compat / "owner.json", {**marker, "token": "da0d603a-93bd-4a2d-b2af-caf8ae047ff6"})
+            blocked("lease does not belong")
+            effects.assert_not_called()
+        self.assertEqual({path: path.read_bytes() for path in receipts}, receipts)
+        self.assertTrue(native.is_dir() and compat.is_dir())
+
+    def test_staging_generation_remains_blocked_before_any_witness(self):
+        profile, record = self.interrupted_preparing_fixture(staging=True)
+        generation = record["generation"]
+        with self.dead_generation(), patch.object(MAC, "command") as effects:
+            preview = self.agent.reconcile(profile, None)
+            self.assertEqual((preview["state"], preview["generation"]), ("blocked", generation))
+            with self.assertRaisesRegex(ValueError, "staging began without a complete runtime witness"):
+                self.agent.reconcile(profile, generation)
+            effects.assert_not_called()
+        self.assertEqual(MAC.read_json(self.agent.recovery_file), record)
+        with patch.object(self.agent, "job", return_value={"pid": os.getpid()}), patch.object(self.agent, "run_model") as run:
+            with self.assertRaisesRegex(RuntimeError, "previous Mac GPU run has unresolved state"):
+                self.agent.serve(profile)
+        run.assert_not_called()
+        self.assertEqual(MAC.read_json(self.agent.recovery_file), {**record, "phase": "conflict"})
+        self.assertTrue(all(path.is_dir() for path in MAC.lease_paths(self.model)))
 
     def test_reconciliation_refuses_live_mismatched_or_unapproved_generations_without_mutation(self):
         profile, generation, scratch = self.recovery_fixture()

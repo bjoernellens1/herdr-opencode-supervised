@@ -252,10 +252,8 @@ def collect(args, lane, env, inputs, journal, *, physical_receipt=None):
                 return running and idle
 
             wait(completed, "native Pi did not complete its E1 turn within the benchmark budget", args.turn_seconds)
-            elapsed = round(time.monotonic() - dispatched, 3)
             require(controller("check", "--holder", LOCAL, "--generation", "1").get("ok") is True
-                    and native("server", "status")["core"]["id"] == core and lane.status()["active"] == 0,
-                    "native E1 owner, core or drained gateway proof differs")
+                    and native("server", "status")["core"]["id"] == core, "native E1 owner or core differs")
             act = controller("action-status", ACTION)
             require(all(act.get(key) == value for key, value in action_expected.items())
                     and re.fullmatch(core + r":t[0-9a-z]+", act["reference"]),
@@ -266,9 +264,15 @@ def collect(args, lane, env, inputs, journal, *, physical_receipt=None):
                     and json.loads(child["argv"][-1].removeprefix("--request=")) == request_expected,
                     "native explorer differs from the approved read-only sibling")
             wait(lambda: (native("get", child["address"]) or {}).get("state") == "finished",
-                 "the exact native explorer did not finish", 15)
+                 "the exact native explorer did not finish within the benchmark budget",
+                 args.turn_seconds - (time.monotonic() - dispatched))
             finished = native("get", child["address"])
             require(finished["reason"] == "exited" and finished["exit_code"] == 0, "native explorer did not exit successfully")
+            wait(lambda: lane.status()["active"] == 0, "native E1 gateway did not drain within the benchmark budget",
+                 args.turn_seconds - (time.monotonic() - dispatched))
+            elapsed = round(time.monotonic() - dispatched, 3)
+            require(controller("check", "--holder", LOCAL, "--generation", "1").get("ok") is True
+                    and native("server", "status")["core"]["id"] == core, "native E1 owner or core changed during drain")
             custody = controller("pi-custody", ACTION)
             job = custody["job"]
             require(re.fullmatch(r"[a-f0-9]{32}", job) and custody["reference"] == act["reference"],

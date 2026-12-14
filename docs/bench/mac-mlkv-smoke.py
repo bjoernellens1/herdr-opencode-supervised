@@ -2,12 +2,14 @@
 """Guard one offline Qwen3.5-0.8B MLKV smoke on Apple Silicon."""
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import pwd
+import runpy
 import signal
 import stat
 import subprocess
@@ -21,10 +23,95 @@ SYSCTL = "/usr/sbin/sysctl"
 SANDBOX = "/usr/bin/sandbox-exec"
 DEADLINE_SECONDS = 120
 EXPECTED_ANSWER = "LIME"
+TERMINATION_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 
 
 class PressureStop(ValueError):
     """The native pressure reading blocks this run."""
+
+
+class AcceleratorBusy(ValueError):
+    """A different operator or model holds the native Mac accelerator."""
+
+
+class Admission:
+    def __init__(self):
+        self.pending_child = False
+        self.child = None
+
+    def spawn(self, *args, **kwargs):
+        if self.child_unresolved():
+            raise RuntimeError("The previous Core ML child has not been reaped")
+        # A signal while Popen is returning leaves this reservation in place
+        # until we have the exact child's handle and can prove its exit.
+        self.child = None
+        self.pending_child = True
+        try:
+            self.child = subprocess.Popen(*args, **kwargs)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.pending_child = False
+            raise
+        self.pending_child = False
+        return self.child
+
+    def child_unresolved(self):
+        return self.pending_child or (self.child is not None and self.child.poll() is None)
+
+
+def benchmark_lease():
+    adapter = Path(__file__).resolve().parents[2] / "scripts/hos-mac-gpu"
+    functions = runpy.run_path(str(adapter))
+    path = functions["benchmark_lease"]()
+    functions["require_owned"](path.parent, stat.S_ISDIR)
+    return path
+
+
+@contextlib.contextmanager
+def defer_termination():
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, TERMINATION_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+@contextlib.contextmanager
+def accelerator_lease():
+    path = benchmark_lease()
+    admission = Admission()
+    fd = None
+    try:
+        with defer_termination():
+            try:
+                path.mkdir(mode=0o700)
+            except FileExistsError as exc:
+                raise AcceleratorBusy("Native Mac accelerator lease is already held") from exc
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        yield admission
+    finally:
+        if fd is not None:
+            with defer_termination():
+                try:
+                    if admission.child_unresolved():
+                        raise ValueError("Core ML child exit is unresolved; the Mac accelerator lease was retained")
+                    original, current = os.fstat(fd), path.lstat()
+                    if (original.st_dev, original.st_ino) != (current.st_dev, current.st_ino):
+                        raise ValueError("Native Mac accelerator lease changed owner")
+                    path.rmdir()
+                finally:
+                    os.close(fd)
+
+
+@contextlib.contextmanager
+def managed_admission():
+    require_normal_pressure()
+    previous = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGHUP, signal.SIGTERM)}
+    try:
+        with accelerator_lease() as admission:
+            yield admission
+    finally:
+        for sig, old_handler in previous.items():
+            signal.signal(sig, old_handler)
 
 
 def require_normal_pressure():
@@ -100,7 +187,7 @@ def stop_owned_child(child):
         child.wait()
 
 
-def run_child(binary, scratch, evidence, data, *, observe=None):
+def run_child(binary, scratch, evidence, data, *, observe=None, admission=None):
     home = scratch / "home"
     temp = scratch / "tmp"
     home.mkdir()
@@ -115,7 +202,8 @@ def run_child(binary, scratch, evidence, data, *, observe=None):
     with (evidence / "runner.log").open("xb") as log:
         require_normal_pressure()
         start = time.monotonic()
-        with subprocess.Popen(
+        spawn = admission.spawn if admission is not None else subprocess.Popen
+        with spawn(
             (SANDBOX, "-p", profile, str(binary), str(scratch / "model"), str(scratch / "tokenizer")),
             cwd=scratch, env=env, stdin=subprocess.DEVNULL, stdout=log,
             stderr=subprocess.STDOUT, start_new_session=True,
@@ -158,7 +246,11 @@ def score(log):
 
 
 def smoke(args):
-    require_normal_pressure()
+    with managed_admission() as admission:
+        smoke_with_admission(args, admission)
+
+
+def smoke_with_admission(args, admission):
     binary = args.runner.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("Supply the trusted executable built from the pinned source")
@@ -173,7 +265,7 @@ def smoke(args):
             scratch = Path(workdir).resolve(strict=True)
             stage_files(args.model_dir, scratch / "model", pins["model"]["files"])
             stage_files(args.tokenizer_dir, scratch / "tokenizer", pins["tokenizer"]["files"])
-            run_child(binary, scratch, evidence, data)
+            run_child(binary, scratch, evidence, data, admission=admission)
             data["result"] = score((evidence / "runner.log").read_text())
         data["accepted"] = True
     except (ValueError, OSError, KeyboardInterrupt) as exc:
@@ -201,7 +293,7 @@ def main(argv=None):
             print("Native memory pressure is normal. No model or runtime was accessed.")
         else:
             smoke(args)
-    except PressureStop as exc:
+    except (PressureStop, AcceleratorBusy) as exc:
         parser.exit(75, f"mac-mlkv-smoke: {exc}\n")
     except (ValueError, OSError, KeyboardInterrupt) as exc:
         parser.exit(1, f"mac-mlkv-smoke: {str(exc) or 'Interrupted'}\n")
@@ -209,5 +301,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, interrupted)
     sys.exit(main())

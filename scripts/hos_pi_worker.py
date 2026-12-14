@@ -1046,6 +1046,16 @@ class ModelRelay(BaseHTTPRequestHandler):
         if not self.server.admit.acquire(blocking=False):
             return self.send_error(429)
         try:
+            if self.server.authorize is not None:
+                try:
+                    self.server.authorize()
+                except (OSError, ValueError, RuntimeError, sp.SubprocessError):
+                    return self.send_error(403)
+            if self.server.persistent:
+                users = [row["content"] for row in request["messages"] if row["role"] == "user"]
+                turn = (len(users), hashlib.sha256(json.dumps(users[-1:]).encode()).digest())
+                if turn != self.server.turn:
+                    self.server.turn, self.server.requests = turn, 0
             if self.server.requests >= self.server.spec.step_limit + 1:
                 return self.send_error(429)
             self.server.requests += 1
@@ -1110,7 +1120,8 @@ class ModelRelay(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def model_relay(path, spec, tools, session_id, timeout, *, target=None, image_digests=(), require_images=False):
+def model_relay(path, spec, tools, session_id, timeout, *, target=None, image_digests=(), require_images=False,
+                authorize=None, persistent=False):
     class PrivateRelay(socketserver.ThreadingUnixStreamServer):
         daemon_threads = True
 
@@ -1119,6 +1130,7 @@ def model_relay(path, spec, tools, session_id, timeout, *, target=None, image_di
     transport = runpy.run_path(str(SCRIPTS / "hos-gateway"))
     with PrivateRelay(str(path), ModelRelay) as server:
         server.spec, server.tools, server.session_id = spec, set(tools), session_id
+        server.authorize, server.persistent, server.turn = authorize, persistent, None
         server.model = model_id(spec)
         if spec.backend is PiBackend.NPU:
             server.model_args = ({"chat_template_kwargs": {"enable_thinking": False}} if spec.effort == "off"

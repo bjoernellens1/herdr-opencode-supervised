@@ -95,6 +95,15 @@ def qualified_lanes(hos):
     env = hos.host_env()
     lanes = {}
     if hos.worker_harness_policy(env) == "pi-only":
+        if (env.get("HOS_FAILOVER_GPU_QUALIFIED") == "1"
+                and all((HERE / cmd).is_file() for cmd in ("hos-pi-supervisor", "hos-pi-supervisor-bridge"))):
+            try:
+                _, context = hos.pi_chat_gpu_profile(env)
+                package = Path(env.get("HOS_PI_PACKAGE") or "")
+                if context == 262144 and package.is_absolute() and package.is_dir():
+                    lanes["gpu"] = "q8"
+            except (OSError, ValueError):
+                pass
         return env, lanes
     if env.get("HOS_FAILOVER_GPU_QUALIFIED") == "1" and hos.gpu_quantization(env) == "q8":
         lanes["gpu"] = "q8"
@@ -149,7 +158,7 @@ def worktree_available(hos, root):
     return True
 
 
-def launch_argv(attempt, root, policy, delegation, *, state_dir=None):
+def launch_argv(attempt, root, policy, delegation, *, state_dir=None, pi_package=None):
     variables = {"HOS_SUPERVISOR_POLICY": policy["policy"], "HOS_SUPERVISOR_PROJECT": attempt["project"],
                  "HOS_SUPERVISOR_ID": attempt["local_holder"], "HOS_SUPERVISOR_GEN": str(attempt["generation"]),
                  "HOS_SUPERVISOR_ACTIVATION_ID": attempt["id"]}
@@ -167,6 +176,8 @@ def launch_argv(attempt, root, policy, delegation, *, state_dir=None):
             "--backend", attempt["backend"], "--name", attempt["launch_name"], "--exit-after-idle", "0"]
     if attempt["backend"] == "npu":
         argv.extend(("--npu-profile", attempt["profile"]))
+    if pi_package is not None:
+        argv.extend(("--harness", "pi", "--pi-package", str(pi_package)))
     argv.append(root)
     if os.environ.get(SCOPE_PIN) == attempt["id"]:
         # The strict-role verifier also calls this from the already enrolled agent process.
@@ -760,7 +771,46 @@ def matching_assignment(attempt, intent, address, rec):
                 "profile": attempt["profile"], "terminal": address}
     return (rec.get("name") == attempt["launch_name"] and rec.get("backend") == attempt["backend"]
             and rec.get("worktree") == intent["root"] and rec.get("role") == "local-supervisor"
+            and rec.get("harness", "opencode") == intent.get("harness", "opencode")
             and rec.get("interactive") is True and rec.get("supervisor") == expected)
+
+
+def pi_activation_ready(hos, attempt, row, rec):
+    directory = hos.STATE / "pi-supervisors" / attempt["id"] / "session"
+    try:
+        if directory.resolve(strict=True) != directory:
+            return False
+        info = directory.stat()
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            return False
+        ready = scoped_json(directory / "ready.json")
+        expected = {"version": 1, "id": attempt["id"], "project": attempt["project"],
+                    "local_holder": attempt["local_holder"], "generation": attempt["generation"],
+                    "terminal": row["address"], "harness": "pi", "backend": "gpu", "profile": "q8",
+                    "provider": "hos", "model": hos.MODELS["gpu"], "effort": "xhigh",
+                    "launcher": {"pid": rec["pid"], "start": rec["start"]}}
+        if (type(ready.get("version")) is not int or type(ready.get("generation")) is not int
+                or ready.get("sandbox") == ready.get("native")
+                or any(ready.get(key) != value for key, value in expected.items())):
+            return False
+        session = ready.get("session_id")
+        if not isinstance(session, str) or not re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", session):
+            return False
+        extension = HERE / "hos-supervisor.mjs"
+        if not extension.is_file():
+            extension = HERE.parent / "pi-extensions/hos-supervisor.mjs"
+        if ready.get("extension_sha256") != hashlib.sha256(extension.read_bytes()).hexdigest():
+            return False
+        for key in ("sandbox", "native"):
+            child = ready.get(key)
+            if (not isinstance(child, dict) or child.keys() != {"pid", "start"}
+                    or type(child["pid"]) is not int or child["pid"] <= 1 or child["pid"] == rec["pid"]
+                    or hos.proc_start(child["pid"], live=True) != child["start"]
+                    or not hos.foreground_ancestry(child["pid"], rec["pid"], rec["start"])):
+                return False
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return False
+    return True
 
 
 def native_launch_inventory(hos, connection, deadline, *, request_id=2):
@@ -861,11 +911,14 @@ def observe(hos, attempt, intent, launch):
         return "unknown", address, address
     status = row.get("status")
     pid = row.get("pid")
+    harness = intent.get("harness", "opencode")
     if (row.get("state") != "live" or not isinstance(status, dict)
-            or not isinstance(status.get("app"), str) or status["app"].lower() != "opencode"
+            or not isinstance(status.get("app"), str) or status["app"].lower() != harness
             or status.get("state") not in ("idle", "done")
             or row.get("reported") is not True or type(pid) is not int or pid < 1
             or rec is None or rec.get("state") != "running" or not running_pid(hos, rec)):
+        return "unknown", address, address
+    if harness == "pi" and not pi_activation_ready(hos, attempt, row, rec):
         return "unknown", address, address
     if scope_requested(intent):
         path = (launch_dir() / (attempt["id"] + ".json")).resolve()
@@ -880,7 +933,8 @@ def observe(hos, attempt, intent, launch):
             or (launch is None and core_id() != intent["core"])):
         return "unknown", address, address
     env, lanes = qualified_lanes(hos)
-    if (lanes.get(attempt["backend"]) != attempt["profile"]
+    if ((hos.worker_harness_policy(env) == "pi-only" and harness != "pi")
+            or lanes.get(attempt["backend"]) != attempt["profile"]
             or lane_state(hos, attempt["backend"], attempt["profile"], env, agent_pid=pid) != "ready"):
         return "unknown", address, address
     return "ready", address, address
@@ -1261,6 +1315,12 @@ def submit_activation(args, hos, directory, *, watched_core=None, watch_deadline
     path = directory / (attempt_id + ".json")
     intent = {key: planned[key] for key in IDENTITY}
     scope_options = {"state_dir": path.parent.parent} if getattr(args, "linux_scope", False) else {}
+    if hos.worker_harness_policy(env) == "pi-only":
+        package = Path(env["HOS_PI_PACKAGE"])
+        if not package.is_absolute() or package.resolve(strict=True) != package:
+            raise RuntimeError("Pi supervisor requires a canonical configured package")
+        scope_options["pi_package"] = package
+        intent["harness"] = "pi"
     intent.update(core=core, root=root, argv=launch_argv(planned, root, args.policy, delegation, **scope_options),
                   phase="prepared", terminal=None,
                   native_launch={"version": 1, "name": planned["launch_name"], "parent": parent_pin})
@@ -1268,7 +1328,7 @@ def submit_activation(args, hos, directory, *, watched_core=None, watch_deadline
         intent["revision"] = args.revision
     if watching:
         intent["verified_feed"] = True
-    if scope_options:
+    if "state_dir" in scope_options:
         intent["scope"] = scope_plan(path, attempt_id)
         intent["argv"] = [*scope_prefix(intent["scope"]), *intent["argv"]]
     # A committed reservation can lose its reply. Keep the exact pre-submission proof durable first.

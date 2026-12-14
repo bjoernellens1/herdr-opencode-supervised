@@ -48,6 +48,7 @@ PI_SHARED_CHAT = "/observer/pi-shared/v1/chat/completions"
 PI_SHARED_HEADERS = ("X-HOS-Shared-Worker", "X-HOS-Shared-Registration")
 OPENCODE_SHARED_HEADERS = ("X-HOS-OpenCode-Worker", "X-HOS-OpenCode-Attempt")
 PI_MANAGED_CHAT_STATUS = "/observer/pi-chat/status"
+PI_MANAGED_CHAT_POST = "/observer/pi-chat/v1/chat/completions"
 MANAGED_GATEWAY_EXPERIMENT_FD = "HOS_MANAGED_GATEWAY_EXPERIMENT_FD"
 LOCAL_SUPERVISOR_ROLE = "local-supervisor"
 HANDOVER_MCP_SERVER = "hos-handover"
@@ -1856,7 +1857,7 @@ def report(args):
     hc("send", parent, f"[{info.get('name') or me}] {text}")
     print(f"reported to {parent}")
 
-def local_supervisor_reservation(args, backend, profile, name, root, *, strict_delegation=None):
+def local_supervisor_reservation(args, backend, profile, name, root, *, strict_delegation=None, pi_package=None):
     """Verify the trusted launcher's pin before this role acquires an agent slot."""
     project = os.environ.get("HOS_SUPERVISOR_PROJECT", "")
     holder = os.environ.get("HOS_SUPERVISOR_ID", "")
@@ -1906,8 +1907,8 @@ def local_supervisor_reservation(args, backend, profile, name, root, *, strict_d
             raise RuntimeError("Local supervisor bootstrap does not match the approved checkout and Git HEAD")
     elif configured is not None and configured.get("quota_activation") is not True:
         raise RuntimeError("The pinned supervisor policy does not permit quota activation")
-    if strict_delegation is not None:
-        verify_strict_native_launch(attempt, root, terminal, configured, strict_delegation)
+    if strict_delegation is not None or pi_package is not None:
+        verify_strict_native_launch(attempt, root, terminal, configured, strict_delegation, pi_package=pi_package)
     return {"project": project, "holder": holder, "generation": int(generation),
             "attempt": activation, "profile": profile, "terminal": terminal}
 
@@ -1946,20 +1947,22 @@ def supervisor_delegation_worktree(root, configured, pin):
         raise RuntimeError("Scoped MCP requires the reserved supervisor owner generation")
     return worker
 
-def verify_strict_native_launch(attempt, root, terminal, policy, delegation):
+def verify_strict_native_launch(attempt, root, terminal, policy, delegation, *, pi_package=None):
     launcher = runpy.run_path(str(Path(__file__).resolve().with_name("hos-activate")))
     try:
         intent_path = launcher["launch_dir"]() / (attempt["id"] + ".json")
-        intent = json.loads(intent_path.read_bytes())
+        intent = launcher["scoped_json"](intent_path) if pi_package is not None else json.loads(intent_path.read_bytes())
         if (not isinstance(policy, dict) or not re.fullmatch(r"local(?:[-:][a-zA-Z0-9][a-zA-Z0-9._:-]*)?", attempt["local_holder"])
                 or not isinstance(intent, dict) or intent.get("phase") != "submitted" or intent.get("root") != str(root)
+                or intent.get("harness", "opencode") != ("pi" if pi_package is not None else "opencode")
                 or any(intent.get(key) != attempt[key] for key in launcher["IDENTITY"])):
             raise ValueError("unexpected native launch intent")
         argv = intent.get("argv")
         if (isinstance(argv, list) and "HOS_SUPERVISOR_AUTO_FAILOVER=1" in argv
                 and os.environ.get("HOS_SUPERVISOR_AUTO_FAILOVER") == "1" and policy["policy"] == "auto-failover"):
             policy = {**policy, "source": "legacy-opt-in"}
-        if argv != launcher["launch_argv"](attempt, str(root), policy, str(delegation)):
+        scope = str(delegation) if delegation is not None else None
+        if argv != launcher["launch_argv"](attempt, str(root), policy, scope, pi_package=pi_package):
             raise ValueError("unexpected native launch command")
         if attempt.get("trigger") == "bootstrap" and intent.get("revision") != attempt["revision"]:
             raise ValueError("bootstrap checkout revision changed")
@@ -2259,6 +2262,103 @@ def local_gpu_npu_opencode(settings, profile, strict, root, delegation):
     return str(candidate)
 
 
+def stop_pi_child(child):
+    if child.poll() is not None:
+        return
+    child.terminate()
+    try:
+        child.wait(timeout=12)
+    except sp.TimeoutExpired:
+        child.kill()
+        child.wait()
+
+
+def pi_bridge_ready(path, child):
+    deadline = time.monotonic() + 5
+    while child.poll() is None and time.monotonic() < deadline:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            time.sleep(0.025)
+            continue
+        if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600:
+            return
+        break
+    raise RuntimeError("Pi supervisor tool bridge did not publish its private socket")
+
+
+def run_pi_supervisor(root, name, package, settings, pin, delegation, env):
+    here = Path(__file__).resolve().parent
+    launcher = here / "hos-pi-supervisor"
+    bridge = here / "hos-pi-supervisor-bridge"
+    if not launcher.is_file() or not bridge.is_file() or not pi_q8_text_model(settings):
+        raise RuntimeError("Pi supervisor requires its installed runtime and the pinned Q8/MTP 256K text lane")
+    if settings.get("HOS_FAILOVER_GPU_QUALIFIED") != "1":
+        raise RuntimeError("Pi supervisor requires a qualified GPU activation lane")
+    _, context = pi_chat_gpu_profile(settings)
+    effort, output = gpu_reasoning(LOCAL_SUPERVISOR_ROLE)
+    state_parent = STATE / "pi-supervisors"
+    state_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    existing = state_parent.lstat()
+    if (state_parent.resolve(strict=True) != state_parent or not stat.S_ISDIR(existing.st_mode)
+            or existing.st_uid != os.getuid() or stat.S_IMODE(existing.st_mode) != 0o700):
+        raise RuntimeError("Pi supervisor requires a canonical owner-only state directory")
+    runtime = state_parent / pin["attempt"]
+    runtime.mkdir(mode=0o700)
+    state = runtime / "session"
+    state.mkdir(mode=0o700)
+    # Keep the preallocated ID compatible with Pi on Python versions without uuid.uuid7().
+    random_bits = uuid.uuid4().int
+    session = str(uuid.UUID(int=((time.time_ns() // 1_000_000) << 80) | (7 << 76)
+                            | (random_bits & (0xfff << 64)) | (2 << 62) | (random_bits & ((1 << 62) - 1))))
+    driver = pi_driver()
+    spec = driver.PiWorkerSpec(root, state, package, LOCAL_SUPERVISOR_ROLE, context, effort, output,
+                               gpu_step_limits(settings)[LOCAL_SUPERVISOR_ROLE])
+    tools = ["hos_handover", "hos_rebind"]
+    env["HOS_MCP_LOCAL_SUPERVISOR"] = "1"
+    for key in ("HOS_MCP_DELEGATION_WORKTREE", "HOS_MCP_PI_PACKAGE"):
+        env.pop(key, None)
+    if delegation is not None:
+        env["HOS_MCP_DELEGATION_WORKTREE"] = str(delegation)
+        env["HOS_MCP_PI_PACKAGE"] = str(package)
+        tools.extend(("hos_spawn", "hos_cancel", "hos_send"))
+
+    def authorize():
+        activation = managed_controller(pin, "activation-status", "--attempt", pin["attempt"])
+        expected = {"id": pin["attempt"], "project": pin["project"], "local_holder": pin["holder"],
+                    "generation": pin["generation"], "terminal": pin["terminal"],
+                    "backend": "gpu", "profile": "q8", "state": "active"}
+        if any(activation.get(key) != value for key, value in expected.items()):
+            raise RuntimeError("Pi supervisor request is outside its active native generation")
+
+    ensure_gateway("gpu")
+    verify_managed_chat_gateway("gpu", "pi", expected_context=context)
+    model_socket = runtime / "model.sock"
+    bridge_socket = runtime / "tools.sock"
+    target = (GATEWAY_PORTS["gpu"], PI_MANAGED_CHAT_POST,
+              {"X-HOS-Pi-Context": str(context), "X-HOS-Managed-Chat": "1"})
+    with contextlib.ExitStack() as stack:
+        tool_cmd = [sys.executable, "-I", "-B", str(bridge), str(bridge_socket)]
+        if delegation is not None:
+            tool_cmd.append("--delegate-pi")
+        tool_child = sp.Popen(tool_cmd, cwd=root, env=env, stdin=sp.DEVNULL)
+        stack.callback(stop_pi_child, tool_child)
+        pi_bridge_ready(bridge_socket, tool_child)
+        stack.enter_context(driver.model_relay(model_socket, spec, tools, session, 420, target=target,
+                                               authorize=authorize, persistent=True))
+        command = [sys.executable, "-I", "-B", str(launcher), "--backend", "gpu", "--profile", "q8",
+                   "--package", str(package), "--state-dir", str(state), "--model-socket", str(model_socket),
+                   "--bridge-socket", str(bridge_socket), "--session-id", session, "--context", str(context),
+                   "--effort", effort, "--output-limit", str(output)]
+        child, registration = start_foreground(name, LOCAL_SUPERVISOR_ROLE, "gpu", root, command, env,
+                                               supervisor=pin, harness="pi")
+        try:
+            return child.wait()
+        finally:
+            stop_pi_child(child)
+            update_foreground(name, registration, state="done", finished=time.time())
+
+
 def agent(args):
     """Interactive OpenCode terminal that holds NO accelerator while idle: its provider points at hos-gateway,
     which takes the lease and loads the model per request and unloads after the warm TTL. Meant to run inside an
@@ -2272,15 +2372,21 @@ def agent(args):
     if backend == "auto":
         backend = "gpu" if pi_only and managed_chat else "npu" if role in NPU_ROLES else "gpu"
     local_supervisor = role == LOCAL_SUPERVISOR_ROLE
+    pi_supervisor = pi_only and local_supervisor and args.harness == "pi"
     if pi_only:
-        if args.opencode or args.harness == "opencode" or not managed_chat:
-            raise ValueError("Pi-only foreground sessions require managed Agent Chat in this release")
+        if args.opencode or args.harness == "opencode" or not (managed_chat or pi_supervisor):
+            raise ValueError("Use managed Pi Agent Chat or a reserved Pi supervisor activation")
         args.harness = "pi"
         if not args.pi_package:
             args.pi_package = settings.get("HOS_PI_PACKAGE")
     harness = worker_harness(args)
     pi_package = getattr(args, "pi_package", None)
-    if harness == "pi":
+    if pi_supervisor:
+        if (backend != "gpu" or managed_chat or not pi_package or args.npu_profile
+                or getattr(args, "effort", None) not in (None, "xhigh")
+                or getattr(args, "exit_after_idle", None) != 0):
+            raise ValueError("Pi supervisor requires an explicit persistent Q8 GPU activation")
+    elif harness == "pi":
         if not (managed_chat and backend == "gpu" and role == "light-editor" and pi_package
                 and not (args.opencode or args.npu_profile or getattr(args, "effort", None))):
             raise ValueError("Pi Agent Chat requires --managed-chat --backend gpu --role light-editor and --pi-package")
@@ -2308,10 +2414,15 @@ def agent(args):
                 raise ValueError(f"{STRICT_SCOPED_SETTING} must be 0 or 1")
             strict_scoped = strict_setting == "1"
         pin = local_supervisor_reservation(args, backend, lane_profile, name, root)
-        overlay = local_opencode_config(backend, role, model, gateway=True, env=launch_env,
-                                        effort_override=effort_override)
         if (configured := os.environ.get("HOS_MCP_DELEGATION_WORKTREE")) is not None:
             delegation = supervisor_delegation_worktree(root, configured, pin)
+        if pi_supervisor:
+            pin = local_supervisor_reservation(args, backend, lane_profile, name, root,
+                                               strict_delegation=delegation, pi_package=pi_package)
+        if not pi_supervisor:
+            overlay = local_opencode_config(backend, role, model, gateway=True, env=launch_env,
+                                            effort_override=effort_override)
+        if not pi_supervisor and delegation is not None:
             adapter = Path(__file__).resolve().with_name("hos-mcp")
             overlay["mcp"]["servers"][SCOPED_MCP_SERVER] = {
                 "type": "local", "command": [sys.executable, str(adapter)], "codemode": False,
@@ -2320,9 +2431,9 @@ def agent(args):
             role_config["permissions"] = role_config["permissions"] + [
                 {"action": action, "resource": "*", "effect": "allow"} for action in SCOPED_MCP_ACTIONS
             ]
-        if backend == "gpu":
+        if backend == "gpu" and not pi_supervisor:
             native_npu_opencode = local_gpu_npu_opencode(launch_env, lane_profile, strict_scoped, root, delegation)
-        if strict_scoped:
+        if strict_scoped and not pi_supervisor:
             if lane_profile != "q8" or delegation is None or os.environ.get("HOS_MCP_HANDOVER_ONLY") == "1":
                 raise ValueError("Strict scoped tools require Q8 and an approved worker checkout")
             if os.environ.get("OPENCODE_CLI_CONFIG_CONTENT"):
@@ -2353,7 +2464,7 @@ def agent(args):
     version = "Pi 1.10.0" if harness == "pi" else require_opencode_v2(cli)
     if managed_chat and harness == "opencode" and version != "opencode v2.5.1":
         raise ValueError("Managed Agent Chat requires OpenCode 2.5.1")
-    if strict_scoped:
+    if strict_scoped and not pi_supervisor:
         version_match = re.search(r"(?<![\w.])v?2\.(\d+)\.(\d+)(?![\w.])", version)
         if not version_match or tuple(map(int, version_match.groups())) < (5, 1):
             raise RuntimeError("Strict scoped tools require OpenCode 2.5.1 or later in the V2 series")
@@ -2365,6 +2476,8 @@ def agent(args):
             raise Busy(f"a local {backend.upper()} agent or worker is already running (limit: one per accelerator); "
                        "see hos agents") from None
         env = local_env()
+        if pi_supervisor:
+            return run_pi_supervisor(root, name, cli, settings, pin, delegation, env)
         if local_supervisor:
             env["HOS_MCP_LOCAL_SUPERVISOR"] = "1"
             scoped_package = launch_env.get("HOS_MCP_PI_PACKAGE")

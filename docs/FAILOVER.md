@@ -893,6 +893,25 @@ hos experiment --managed-gateway -- python3 -B docs/bench/gufo-managed-q4-sharin
   --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
 ```
 
+The ordinary installed Codex-to-Pi replay passed on HOS `b1a3060`.
+Codex 0.177.4 reopened its original thread with a scripted loopback
+provider. The approved action launched one native Pi 1.10.0 worker.
+Replaying the spawn kept the same Herdr terminal. One registered request
+reached the physical Gufo Q4/MTP 128K single-slot lane. Codex acknowledged
+the worker's report under generation 3. The checkpoint stayed at
+sequence 2 and available memory stayed at or above 71.416 GiB.
+
+The journal retained request `r100` through normal idle unload.
+The GPU owner and invocation stayed exact through the turn. The private
+core, checkout and GPU lease released, and the experiment wrapper then
+released the agent slot. Receipt SHA-256 `38460ecac0e647289c1e2bde1767474e21b3e3c63727dcd030eaf411dda7d79c`.
+
+```bash
+hos experiment --managed-gateway -- python3 -B docs/bench/gufo-managed-q4-sharing.py \
+  --approved-managed-window --pi-codex-dispatch /absolute/path/to/codex \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
 For one separately approved native NPU explorer, add `--npu-action ID`,
 `--npu-worktree PATH`, and `--npu-opencode PATH` to the native resume command.
 The resume offers one worker route. Choose the NPU flags or the Pi flags.

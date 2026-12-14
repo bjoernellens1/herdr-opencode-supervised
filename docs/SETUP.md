@@ -198,8 +198,12 @@ when both accelerator lanes and all local assignments are idle. Set the policy
 back to `mixed` and restart the gateway to restore mixed routing.
 
 - `hos assign` and `hos worker` use Pi for GPU, NPU and automatic routing. For
-  writes, declare each existing path with `--pi-writable-file`. Shared admission
-  requires `--share` and a compatible gateway-owned GPU invocation.
+  writes, declare each existing path with `--pi-writable-file`. Pi implementers,
+  testers, documenters and light editors require that scope at launch.
+  Use `--pi-read-only` for a deliberately read-only assignment in these roles.
+  A filesystem permission denial from Pi's edit or write tool stops that turn
+  with a `BLOCKED` report.
+  Shared admission requires `--share` and a compatible gateway-owned GPU invocation.
 - `hos chat` and the `local-chat` Herdr template open a tool-free Pi conversation
   on the active supported GPU profile. Legacy auto-closing worker templates such
   as `hc run implementer <task>` are rejected before launch if they select Pi.

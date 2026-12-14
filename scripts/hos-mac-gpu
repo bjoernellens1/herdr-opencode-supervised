@@ -505,7 +505,8 @@ class LaunchAgent:
             self.require_idle(job)
             return
         command(LAUNCHCTL, "bootout", self.target, timeout=EXIT_SECONDS + 10)
-        deadline = time.monotonic() + 8
+        # bootout may return before the supervisor finishes native teardown.
+        deadline = time.monotonic() + EXIT_SECONDS
         while self.active_file.exists() or self.ready_file.exists():
             if time.monotonic() >= deadline:
                 raise RuntimeError("launchd job stopped without a clean exit receipt")

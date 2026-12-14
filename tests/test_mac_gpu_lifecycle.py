@@ -293,6 +293,35 @@ class MacGpuLifecycle(unittest.TestCase):
         self.assertFalse(self.agent.profile_file.exists())
         self.assertEqual(keep.read_bytes(), b"keep")
 
+    def test_stop_waits_for_both_receipts_after_bootout_returns(self):
+        self.prepare()
+        MAC.write_json(self.agent.active_file, {"supervisor_pid": 412})
+        MAC.write_json(self.agent.ready_file, {"pid": 437})
+
+        def finish_teardown(_):
+            if self.agent.ready_file.exists():
+                self.agent.ready_file.unlink()
+            else:
+                self.agent.active_file.unlink()
+
+        with patch.object(self.agent, "job", side_effect=[{"pid": 412}, None]), \
+                patch.object(MAC, "command") as run, \
+                patch.object(MAC.time, "monotonic", side_effect=[100, 109, 113]), \
+                patch.object(MAC.time, "sleep", side_effect=finish_teardown) as sleep:
+            self.agent.stop()
+        self.assertEqual(sleep.call_count, 2)
+        run.assert_called_once_with(MAC.LAUNCHCTL, "bootout", self.agent.target, timeout=MAC.EXIT_SECONDS + 10)
+
+    def test_stop_retains_unresolved_receipt_at_the_exit_budget(self):
+        self.prepare()
+        MAC.write_json(self.agent.active_file, {"supervisor_pid": 412})
+        with patch.object(self.agent, "job", return_value={"pid": 412}), \
+                patch.object(MAC, "command"), \
+                patch.object(MAC.time, "monotonic", side_effect=[100, 100 + MAC.EXIT_SECONDS]):
+            with self.assertRaisesRegex(RuntimeError, "without a clean exit receipt"):
+                self.agent.stop()
+        self.assertEqual(MAC.read_json(self.agent.active_file), {"supervisor_pid": 412})
+
     def test_lease_collision_preserves_other_owner_and_native_cleanup_failure_retains_locks(self):
         native = self.root / "native-mac-accelerator.lease"
         compat = self.root / ".qwen4-ane-coexistence-lock"

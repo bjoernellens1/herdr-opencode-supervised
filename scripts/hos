@@ -1576,7 +1576,11 @@ def chat(args):
     run the OpenCode TUI in this terminal, release and unload on exit. The model follows the backend:
     gpu -> the Gufo worker model, npu -> the chosen NPU profile."""
     if worker_harness_policy() == "pi-only":
-        raise ValueError("Use a Pi worker or managed Agent Chat under HOS_WORKER_HARNESS_POLICY=pi-only")
+        return agent(argparse.Namespace(dir=args.dir, name="chat-gpu", backend=args.backend or "gpu",
+                                         role=args.role or "light-editor", npu_profile=args.npu_profile,
+                                         opencode=args.opencode, effort=getattr(args, "effort", None),
+                                         harness="pi", pi_package=None, exit_after_idle=0))
+    args.backend = args.backend or "npu"
     root = Path(args.dir or os.getcwd()).resolve(strict=True)
     args.role = args.role or ("implementer" if args.backend == "gpu" else "light-editor")
     with contextlib.ExitStack() as locks:
@@ -2275,6 +2279,16 @@ def stop_pi_child(child):
         child.wait()
 
 
+@contextlib.contextmanager
+def pi_terminal_signals():
+    # Ctrl-C on the shared PTY interrupts the child turn without ending its host wrapper.
+    previous = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def pi_bridge_ready(path, child):
     deadline = time.monotonic() + 5
     while child.poll() is None and time.monotonic() < deadline:
@@ -2289,6 +2303,64 @@ def pi_bridge_ready(path, child):
     raise RuntimeError("Pi supervisor tool bridge did not publish its private socket")
 
 
+def pi_foreground_directory(kind):
+    parent = STATE / kind
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    existing = parent.lstat()
+    if (parent.resolve(strict=True) != parent or not stat.S_ISDIR(existing.st_mode)
+            or existing.st_uid != os.getuid() or stat.S_IMODE(existing.st_mode) != 0o700):
+        raise RuntimeError("Pi foreground sessions require a canonical owner-only state directory")
+    return parent
+
+
+def pi_foreground_session_id():
+    # Keep the preallocated ID compatible with Pi on Python versions without uuid.uuid7().
+    random_bits = uuid.uuid4().int
+    return str(uuid.UUID(int=((time.time_ns() // 1_000_000) << 80) | (7 << 76)
+                            | (random_bits & (0xfff << 64)) | (2 << 62) | (random_bits & ((1 << 62) - 1))))
+
+
+def pi_gateway_target(context):
+    ensure_gateway("gpu")
+    verify_managed_chat_gateway("gpu", "pi", expected_context=context)
+    return (GATEWAY_PORTS["gpu"], PI_MANAGED_CHAT_POST,
+            {"X-HOS-Pi-Context": str(context), "X-HOS-Managed-Chat": "1"})
+
+
+def run_pi_interactive(root, name, role, package, settings, args, env):
+    launcher = Path(__file__).resolve().with_name("hos-pi-supervisor")
+    _, context = pi_chat_gpu_profile(settings)
+    target = pi_gateway_target(context)
+    effort, output = gpu_reasoning(role, getattr(args, "effort", None))
+    driver = pi_driver()
+    session = pi_foreground_session_id()
+    parent = pi_foreground_directory("pi-interactive")
+    runtime = Path(tempfile.mkdtemp(prefix="chat-", dir=parent))
+    state = runtime / "session"
+    state.mkdir(mode=0o700)
+    model_socket = runtime / "model.sock"
+    spec = driver.PiWorkerSpec(root, state, package, role, context, effort, output, gpu_step_limits(settings)[role])
+    command = [sys.executable, "-I", "-B", str(launcher), "--interactive", "--backend", "gpu",
+               "--profile", gpu_quantization(settings), "--package", str(package), "--state-dir", str(state),
+               "--model-socket", str(model_socket), "--session-id", session, "--context", str(context),
+               "--effort", effort, "--output-limit", str(output)]
+    with pi_terminal_signals(), driver.model_relay(model_socket, spec, (), session, 420, target=target,
+                                                   persistent=True):
+        model_socket.chmod(0o600)
+        child, registration = start_foreground(name, role, "gpu", root, command, env, harness="pi")
+        stopped = threading.Event()
+        idle = getattr(args, "exit_after_idle", None)
+        idle = idle if idle is not None else int(os.environ.get("HOS_AGENT_IDLE_EXIT", "0"))
+        if idle > 0:
+            threading.Thread(target=idle_watch, args=("gpu", idle, stopped, child.terminate), daemon=True).start()
+        try:
+            return child.wait()
+        finally:
+            stopped.set()
+            stop_pi_child(child)
+            update_foreground(name, registration, state="done", finished=time.time())
+
+
 def run_pi_supervisor(root, name, package, settings, pin, delegation, env):
     here = Path(__file__).resolve().parent
     launcher = here / "hos-pi-supervisor"
@@ -2299,20 +2371,11 @@ def run_pi_supervisor(root, name, package, settings, pin, delegation, env):
         raise RuntimeError("Pi supervisor requires a qualified GPU activation lane")
     _, context = pi_chat_gpu_profile(settings)
     effort, output = gpu_reasoning(LOCAL_SUPERVISOR_ROLE)
-    state_parent = STATE / "pi-supervisors"
-    state_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    existing = state_parent.lstat()
-    if (state_parent.resolve(strict=True) != state_parent or not stat.S_ISDIR(existing.st_mode)
-            or existing.st_uid != os.getuid() or stat.S_IMODE(existing.st_mode) != 0o700):
-        raise RuntimeError("Pi supervisor requires a canonical owner-only state directory")
-    runtime = state_parent / pin["attempt"]
+    runtime = pi_foreground_directory("pi-supervisors") / pin["attempt"]
     runtime.mkdir(mode=0o700)
     state = runtime / "session"
     state.mkdir(mode=0o700)
-    # Keep the preallocated ID compatible with Pi on Python versions without uuid.uuid7().
-    random_bits = uuid.uuid4().int
-    session = str(uuid.UUID(int=((time.time_ns() // 1_000_000) << 80) | (7 << 76)
-                            | (random_bits & (0xfff << 64)) | (2 << 62) | (random_bits & ((1 << 62) - 1))))
+    session = pi_foreground_session_id()
     driver = pi_driver()
     spec = driver.PiWorkerSpec(root, state, package, LOCAL_SUPERVISOR_ROLE, context, effort, output,
                                gpu_step_limits(settings)[LOCAL_SUPERVISOR_ROLE])
@@ -2333,13 +2396,10 @@ def run_pi_supervisor(root, name, package, settings, pin, delegation, env):
         if any(activation.get(key) != value for key, value in expected.items()):
             raise RuntimeError("Pi supervisor request is outside its active native generation")
 
-    ensure_gateway("gpu")
-    verify_managed_chat_gateway("gpu", "pi", expected_context=context)
+    target = pi_gateway_target(context)
     model_socket = runtime / "model.sock"
     bridge_socket = runtime / "tools.sock"
-    target = (GATEWAY_PORTS["gpu"], PI_MANAGED_CHAT_POST,
-              {"X-HOS-Pi-Context": str(context), "X-HOS-Managed-Chat": "1"})
-    with contextlib.ExitStack() as stack:
+    with pi_terminal_signals(), contextlib.ExitStack() as stack:
         tool_cmd = [sys.executable, "-I", "-B", str(bridge), str(bridge_socket)]
         if delegation is not None:
             tool_cmd.append("--delegate-pi")
@@ -2363,32 +2423,34 @@ def run_pi_supervisor(root, name, package, settings, pin, delegation, env):
 
 
 def agent(args):
-    """Interactive OpenCode terminal that holds NO accelerator while idle: its provider points at hos-gateway,
-    which takes the lease and loads the model per request and unloads after the warm TTL. Meant to run inside an
-    hc terminal (hc run <template>), so humans take over with `hc attach` and supervisors steer with `hc send`."""
+    """Launch an interactive terminal through the gateway's per-request accelerator lease."""
     root = Path(args.dir or os.getcwd()).resolve(strict=True)
     role = args.role
     managed_chat = getattr(args, "managed_chat", False)
     backend = args.backend
     settings = host_env()
     pi_only = worker_harness_policy(settings) == "pi-only"
-    if backend == "auto":
-        backend = "gpu" if pi_only and managed_chat else "npu" if role in NPU_ROLES else "gpu"
     local_supervisor = role == LOCAL_SUPERVISOR_ROLE
-    pi_supervisor = pi_only and local_supervisor and args.harness == "pi"
+    pi_supervisor = pi_only and local_supervisor and getattr(args, "harness", None) == "pi"
+    if backend == "auto":
+        backend = "gpu" if pi_only else "npu" if role in NPU_ROLES else "gpu"
     if pi_only:
-        if args.opencode or args.harness == "opencode" or not (managed_chat or pi_supervisor):
-            raise ValueError("Use managed Pi Agent Chat or a reserved Pi supervisor activation")
+        if args.opencode or getattr(args, "harness", None) == "opencode" or (local_supervisor and not pi_supervisor):
+            raise ValueError("Pi-only policy requires a Pi foreground session or reserved supervisor activation")
         args.harness = "pi"
-        if not args.pi_package:
+        if not getattr(args, "pi_package", None):
             args.pi_package = settings.get("HOS_PI_PACKAGE")
     harness = worker_harness(args)
     pi_package = getattr(args, "pi_package", None)
+    pi_interactive = harness == "pi" and not managed_chat and not local_supervisor
     if pi_supervisor:
         if (backend != "gpu" or managed_chat or not pi_package or args.npu_profile
                 or getattr(args, "effort", None) not in (None, "xhigh")
                 or getattr(args, "exit_after_idle", None) != 0):
             raise ValueError("Pi supervisor requires an explicit persistent Q8 GPU activation")
+    elif pi_interactive:
+        if backend != "gpu" or not pi_package or args.opencode or args.npu_profile:
+            raise ValueError("Interactive Pi requires GPU and a pinned Pi package. Use hos worker for the NPU.")
     elif harness == "pi":
         if not (managed_chat and backend == "gpu" and role == "light-editor" and pi_package
                 and not (args.opencode or args.npu_profile or getattr(args, "effort", None))):
@@ -2481,6 +2543,8 @@ def agent(args):
         env = local_env()
         if pi_supervisor:
             return run_pi_supervisor(root, name, cli, settings, pin, delegation, env)
+        if pi_interactive:
+            return run_pi_interactive(root, name, role, cli, settings, args, env)
         if local_supervisor:
             env["HOS_MCP_LOCAL_SUPERVISOR"] = "1"
             scoped_package = launch_env.get("HOS_MCP_PI_PACKAGE")
@@ -6409,9 +6473,9 @@ def main():
     vw.add_argument("--device-progress", action="store_true", help="require attributed GPU activity and XDNA completions")
     vw.add_argument("--gpu-progress-source", choices=("drm", "rocprofiler"),
                     help="GPU evidence source for --device-progress (default: drm)")
-    c = subs.add_parser("chat", help="Talk to a local OpenCode model interactively (holds the lease until you quit)")
-    c.add_argument("--backend", choices=["gpu","npu","auto"], default="npu",
-                   help="npu (default): the always-on NPU; gpu: the Gufo worker model; auto: NPU first for light roles")
+    c = subs.add_parser("chat", help="Talk to a local model using the configured harness")
+    c.add_argument("--backend", choices=["gpu","npu","auto"],
+                   help="defaults to GPU under Pi-only policy and NPU under mixed policy")
     c.add_argument("--role", choices=sorted(ROLES),
                    help="default: light-editor on the NPU, implementer on the GPU")
     c.add_argument("--npu-profile", choices=sorted(NPU_PROFILES))
@@ -6423,7 +6487,7 @@ def main():
     stt = subs.add_parser("stats", help="Gateway usage: requests, tokens, latency per lane"); stt.add_argument("--json", action="store_true")
     telemetry_cli = subs.add_parser("telemetry", help="Read model and performance metrics from the managed GPU service")
     telemetry_cli.add_argument("--json", action="store_true")
-    ag = subs.add_parser("agent", help="Interactive OpenCode agent via hos-gateway (holds no accelerator while idle)")
+    ag = subs.add_parser("agent", help="Interactive agent via hos-gateway (holds no accelerator while idle)")
     ag.add_argument("--role", choices=sorted((*ROLES, LOCAL_SUPERVISOR_ROLE)), required=True)
     ag.add_argument("--backend", choices=["gpu","npu","auto"], default="auto")
     ag.add_argument("--name"); ag.add_argument("--npu-profile", choices=sorted(NPU_PROFILES)); ag.add_argument("--opencode")

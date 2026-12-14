@@ -11,6 +11,9 @@ class Agent(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         for name, value in (("STATE", Path(self.tmp.name)), ("ASSIGNMENTS", Path(self.tmp.name) / "assignments")):
             p = patch.object(hos, name, value); p.start(); self.addCleanup(p.stop)
+        settings = patch.object(hos, "host_env", return_value={})
+        settings.start()
+        self.addCleanup(settings.stop)
 
     def run_agent(self, **kw):
         args = argparse.Namespace(dir=self.tmp.name, backend="auto", role="implementer", name="impl-1",

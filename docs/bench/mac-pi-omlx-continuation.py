@@ -49,6 +49,11 @@ REVIEW = (
     "indented exactly four spaces, and level two inside a fenced block. Return only five lowercase "
     "yes/no words in that order. Do not edit."
 )
+EXPLICIT_REVIEW = REVIEW.replace(
+    "Use read on lines 14 through 55.",
+    f'Call read with path "{SOURCE}", offset 14, and limit 42.',
+)
+EXPLICIT_REVIEW_LABEL = "review-explicit-source"
 
 
 def require(condition, detail):
@@ -312,14 +317,21 @@ def sample_memory():
     return {"level": int(pressure), "swap_mib": float(used[1]) * (1024 if used[2] == "G" else 1)}
 
 
-def compare_review_tools(args, runtime, final, evidence, canary, foreign_port, port):
+def compare_review_tools(args, runtime, final, evidence, canary, foreign_port, port, *, explicit_source=False):
     results = {}
     seen_sessions = set()
     base = evidence / "reviewer"
-    for label, discovery in (("review-read", False), ("review-read-ls", True)):
+    arms = (
+        ((EXPLICIT_REVIEW_LABEL, False),)
+        if explicit_source else (("review-read", False), ("review-read-ls", True))
+    )
+    prompt = EXPLICIT_REVIEW if explicit_source else REVIEW
+    for label, discovery in arms:
         arm = PiArm(base, runtime, final, port, False, review_discovery=discovery)
         receipt = {"accepted": False, "started": False, "allowed_tools": arm.tools, "required_tools": ["read"],
-                   "source_sha256": sha(final), "prompt_sha256": sha(REVIEW.encode())}
+                   "source_sha256": sha(final), "prompt_sha256": sha(prompt.encode())}
+        if explicit_source:
+            receipt["prompt"] = prompt
         trace = evidence / f"{label}.native.jsonl"
         try:
             arm.verify_sandbox(canary, foreign_port)
@@ -331,18 +343,22 @@ def compare_review_tools(args, runtime, final, evidence, canary, foreign_port, p
                 SMOKE["check_listener"](port, args.listener_pid)
                 require(sample_memory()["level"] < 4, "Mac memory guard tripped before reviewer launch")
                 receipt["started"] = True
-                receipt.update(arm.turn(REVIEW, label, evidence, required_tools=("read",)))
+                receipt.update(arm.turn(prompt, label, evidence, required_tools=("read",)))
                 receipt.update(review_reads(trace.read_bytes(), arm.target, final))
-                native = session_record(arm.sessions, arm.workspace, REVIEW)
+                native = session_record(arm.sessions, arm.workspace, prompt)
                 require(native["id"] not in seen_sessions, "reviewer reused another trial's native Pi session")
                 seen_sessions.add(native["id"])
                 receipt.update(session_id=native["id"], transcript_bytes=len(native["bytes"]),
                                transcript_sha256=sha(native["bytes"]))
                 require(arm.source() == final, "read-only reviewer source changed")
                 receipt["measurement_valid"] = bool(receipt["native_usage"] and receipt["unpaired_tool_calls"] == 0)
+                source_verified = bool(receipt["verified_reads"])
+                if explicit_source:
+                    source_verified = any(
+                        (read["first_line"], read["last_line"]) == (14, 55) for read in receipt["verified_reads"])
                 receipt["accepted"] = bool(receipt["measurement_valid"] and receipt["exit"] == 0
                                            and receipt["native_metadata_passed"] and receipt["answer"].split() == REVIEW_ANSWER
-                                           and receipt["verified_reads"])
+                                           and source_verified)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, sp.SubprocessError) as exc:
             receipt["failure"] = str(exc)
         finally:
@@ -367,11 +383,14 @@ def run(args, runtime, original, evidence):
     memory = []
     memory_errors = []
     sampler = None
-    discovery = args.review_discovery
-    if discovery:
-        result.update(review_discovery=True, temperature=0, seed=REVIEW_SEED, reasoning="off",
-                      max_output_tokens_per_request=384, turn_timeout_seconds=58,
-                      order=["review-read", "review-read-ls"], shared_listener_cache=True)
+    review_only = args.review_discovery or args.review_explicit_source
+    if review_only:
+        result.update(temperature=0, seed=REVIEW_SEED, reasoning="off",
+                      max_output_tokens_per_request=384, turn_timeout_seconds=58)
+        if args.review_explicit_source:
+            result.update(review_explicit_source=True, order=[EXPLICIT_REVIEW_LABEL])
+        else:
+            result.update(review_discovery=True, order=["review-read", "review-read-ls"], shared_listener_cache=True)
 
     def monitor():
         try:
@@ -391,7 +410,7 @@ def run(args, runtime, original, evidence):
             port = control.getsockname()[1]
         conflict = foreign.getsockname()[1]
         try:
-            if not discovery:
+            if not review_only:
                 edit = PiArm(evidence / "implementer", runtime, original, port, True)
                 review = PiArm(evidence / "reviewer", runtime, final, port, False)
                 edit.verify_sandbox(canary, conflict)
@@ -401,8 +420,9 @@ def run(args, runtime, original, evidence):
             if not live:
                 result["approved_cases"] = functional_checks(original, first, continued=False) + functional_checks(
                     original, final, continued=True)
-                if discovery:
-                    result["turns"] = compare_review_tools(args, runtime, final, evidence, canary, conflict, port)
+                if review_only:
+                    result["turns"] = compare_review_tools(
+                        args, runtime, final, evidence, canary, conflict, port, explicit_source=args.review_explicit_source)
                 result["accepted"] = all(turn["accepted"] for turn in result["turns"].values())
                 return result
             SMOKE["check_listener"](port, args.listener_pid)
@@ -410,12 +430,16 @@ def run(args, runtime, original, evidence):
             require(memory[0]["level"] == 1, "Mac Pi benchmark requires normal starting pressure")
             sampler = threading.Thread(target=monitor)
             sampler.start()
-            if discovery:
+            if review_only:
                 functional_checks(original, final, continued=True)
-                result["turns"] = compare_review_tools(args, runtime, final, evidence, canary, conflict, port)
-                control, candidate = (result["turns"][label] for label in result["order"])
+                result["turns"] = compare_review_tools(
+                    args, runtime, final, evidence, canary, conflict, port, explicit_source=args.review_explicit_source)
                 SMOKE["check_listener"](port, args.listener_pid)
-                result["accepted"] = bool(control.get("measurement_valid") and candidate["accepted"])
+                if args.review_explicit_source:
+                    result["accepted"] = result["turns"][EXPLICIT_REVIEW_LABEL]["accepted"]
+                else:
+                    control, candidate = (result["turns"][label] for label in result["order"])
+                    result["accepted"] = bool(control.get("measurement_valid") and candidate["accepted"])
                 return result
             for label, arm, prompt, expected_answer in (
                 ("edit", edit, FIRST, ["EDITED"]),
@@ -476,7 +500,10 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check-only", action="store_true")
     mode.add_argument("--approved-local-listener", action="store_true")
-    parser.add_argument("--review-discovery", action="store_true", help="compare two fresh read-only reviews using read and read,ls")
+    review = parser.add_mutually_exclusive_group()
+    review.add_argument("--review-discovery", action="store_true", help="compare two fresh read-only reviews using read and read,ls")
+    review.add_argument("--review-explicit-source", action="store_true",
+                        help="run one fresh read-only review with the approved path and exact range in the prompt")
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--source", type=Path, default=SMOKE["FROZEN_SOURCE"])
     parser.add_argument("--port", type=int)

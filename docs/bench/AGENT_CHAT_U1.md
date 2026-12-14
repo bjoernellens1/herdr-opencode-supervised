@@ -104,6 +104,14 @@ continuation on the same native UUID and terminal. Both private windows
 verified exact execution identity, request drain and runtime cleanup.
 The focused user window remains a separate qualification step.
 
+The installed `6ee59f4` Pi replay also passed in a private Herdr 0.1.21
+window. It verified 11 installed runtime assets and the adapted mod bytes.
+Approved Send and Stop reached the exact native execution, the stream
+disconnected and drained, and one separately approved continuation kept
+the same native Pi UUID and terminal. The private runtime cleared after
+terminal exit. The provider was scripted. Receipt SHA-256
+`f7da5fb35430c5defd9650938cfcb7dc275c36197ef6bca464fe7b3266d862b3`.
+
 ## Opt in to a managed terminal
 
 The Linux managed mode uses Herdr core 0.1.23, OpenCode 2.5.1, Bubblewrap

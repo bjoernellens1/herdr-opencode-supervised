@@ -25,7 +25,7 @@ class S3Responses(scripted.FixtureResponses):
         return super().do_POST()
 
 
-def native_g2(codex, repo, checkout, project, checkpoint, report, env, controller):
+def native_g2(codex, repo, checkout, project, checkpoint, report, env, controller, inherited_sequence):
     root = Path("/run/hos-s3/codex-g2")
     root.mkdir(mode=0o700)
     sessions, evidence = root / "sessions", root / "evidence"
@@ -42,15 +42,16 @@ def native_g2(codex, repo, checkout, project, checkpoint, report, env, controlle
     (repo / plan.name).write_bytes(plan.read_bytes())
     enroll = ("cloud-session-enroll", *PIN, "--source", "codex", "--task", TASK, "--assignment", ASSIGNMENT,
               "--repo", str(repo), "--worktree", str(checkout), "--provider-root", str(sessions))
-    controller(*enroll, "--expect-sequence", "1", "--approve", expect=4)
+    controller(*enroll, "--expect-sequence", str(inherited_sequence), "--approve", expect=4)
     approved = {**checkpoint, "assignments": [*checkpoint["assignments"],
                 {"name": ASSIGNMENT, "task": TASK, "source": "codex", "session": None}]}
-    saved = controller("handover-save", *PIN, "--expect-sequence", "1", data=json.dumps(approved))
-    fail_unless(saved == {"sequence": 2, "holder": HOLDER, "generation": 2},
+    saved = controller("handover-save", *PIN, "--expect-sequence", str(inherited_sequence), data=json.dumps(approved))
+    sequence = inherited_sequence + 1
+    fail_unless(saved == {"sequence": sequence, "holder": HOLDER, "generation": 2},
                 "the selected G2 holder did not seal the reviewed S3 checkpoint")
-    controller(*enroll, "--expect-sequence", "2", expect=2)
-    enrollment = controller(*enroll, "--expect-sequence", "2", "--approve")
-    fail_unless(enrollment == {"id": enrollment["id"], "generation": 2, "sequence": 2,
+    controller(*enroll, "--expect-sequence", str(sequence), expect=2)
+    enrollment = controller(*enroll, "--expect-sequence", str(sequence), "--approve")
+    fail_unless(enrollment == {"id": enrollment["id"], "generation": 2, "sequence": sequence,
                                "session": None, "path_bound": False}, "S3 requires a fresh native cloud enrollment")
     manifest.write_text(json.dumps({"project": project, "holder": HOLDER, "generation": 2, "provider": "codex",
                                    "enrollment": enrollment["id"], "worktree": str(checkout),
@@ -118,7 +119,7 @@ stream_max_retries = 0
     usage, _ = evaluate["codex_receipt"](raw, result.read_bytes())
     session, = [event["thread_id"] for _, event in evaluate["codex_jsonl"](raw, "S3 custody")
                 if event["type"] == "thread.started"]
-    fail_unless(controller(*enroll, "--expect-sequence", "2", "--approve") ==
+    fail_unless(controller(*enroll, "--expect-sequence", str(sequence), "--approve") ==
                 {**enrollment, "session": session, "path_bound": True}, "the S3 native thread was not durably bound at G2")
     current = controller("handover-context", "--artifact-root", str(checkout))
     fail_unless(current["handover"]["checkpoint"] == approved
@@ -127,7 +128,7 @@ stream_max_retries = 0
                 and tuple((checkout / item["path"]).read_bytes() for item in checkpoint["evidence"]) == frozen
                 and controller("inbox", "--unacked") == original_report,
                 "native Codex changed the original S3 checkpoint artifacts or unacknowledged report")
-    return {"codex": version, "owner_generation": 2, "checkpoint_sequence": 2, "fresh_native_enrollment": True,
+    return {"codex": version, "owner_generation": 2, "checkpoint_sequence": sequence, "fresh_native_enrollment": True,
             "inherited_checkpoint_enrollment_refused": True, "benchmark_assignment": ASSIGNMENT,
             "scripted_cloud_requests": 1, "scripted_native_usage": usage,
             "native_receipt_sha256": hashlib.sha256(raw).hexdigest(),

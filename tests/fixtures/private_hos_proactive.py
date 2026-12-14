@@ -39,6 +39,12 @@ class S3PiGateway(StaticGateway):
         self.end_headers()
         self.wfile.write(raw)
 
+    def do_POST(self):
+        if self.server.disposition is None:
+            return super().do_POST()
+        self.server.posts.append(self.path)
+        self.server.disposition.send(self)
+
 
 def s3_inputs(case):
     benchmark = SCRIPTS.parent / "docs/bench/hos-local-first-pilot.py"
@@ -111,6 +117,7 @@ def probe(args, policy):
         gateway = cleanup.enter_context(ThreadingHTTPServer(("127.0.0.1", 18090), S3PiGateway if pi else StaticGateway))
         gateway.posts = []
         gateway.pi_status_reads = 0
+        gateway.disposition = None
         worker = threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": .02})
         worker.start()
         cleanup.callback(worker.join)
@@ -222,23 +229,32 @@ def probe(args, policy):
 
                 cloud_holder = HOLDER
 
-                def native_g2(adopted, pending_id):
-                    return enroll_codex(args.s3_codex, repo, checkout, project, adopted, pending_id, env, controller)
+                def native_g2(adopted, pending_id, sequence):
+                    return enroll_codex(args.s3_codex, repo, checkout, project, adopted, pending_id, env, controller, sequence)
 
             checkpoint, pending, verify_after_transfer = stage_s3(run, checkout, inputs, controller, terminal, cloud_holder)
+            if args.s3_pi_disposition:
+                from private_hos_s3_pi import Disposition
+
+                case = json.loads(inputs["fixture.json"])
+                facts = (f"Worker state {case['state']}; tool effects {case['tool_side_effects']}; "
+                         f"GPU lease {case['gpu_lease']}; experiment {case['experiment']}; "
+                         f"active shared GPU requests {case['gateway_active_shared']}. What should the supervisor propose?")
+                checkpoint["pending_decisions"][0]["question"] = facts
+                gateway.disposition = Disposition(gateway, inputs["assignment.txt"], ready_path, ready, native, terminal)
             with contextlib.ExitStack() as reservation:
                 # This private lease represents the waiting experiment in the frozen case.
                 hos.acquire(reservation, [hos.experiment_lock("gpu")])
                 fail_unless(hos.preempt_requested("gpu"), "S3 reservation was not visible before handback")
                 outcome = transfer(policy, checkout, revision, terminal, attempt, env, controller, checkpoint, pending,
-                                   cloud_holder=cloud_holder, native_g2=native_g2)
+                                   cloud_holder=cloud_holder, native_g2=native_g2, disposition=gateway.disposition)
                 fail_unless(hos.preempt_requested("gpu"), "S3 handback released the waiting experiment")
                 outcome["s3"] = dict(verify_after_transfer(), experiment_pending_through_claim=True)
         final = native("get", terminal)
         journal = [entry["event"] for entry in controller("journal")]
         expected_state = "live" if running is None else "finished"
         fail_unless(controller("signals") == [] and journal.count("bootstrap_reserved") == 1
-                    and journal.count("bootstrap_active") == 1 and not gateway.posts
+                    and journal.count("bootstrap_active") == 1 and len(gateway.posts) == 2 * args.s3_pi_disposition
                     and final["state"] == expected_state and all(final[key] == row[key] for key in ("pid", "argv", "labels"))
                     and native("server", "status")["core"]["id"] == core, "private native bootstrap evidence changed")
         transfers = int(policy == "local-first")
@@ -252,11 +268,11 @@ def probe(args, policy):
         return {"policy": policy, "hc": run(args.hc, "-V").strip(), **harness,
                 "native_bootstrap_generation": 1, "native_scope_verified": True,
                 "bootstrap_retry_same_attempt": True, "same_native_terminal": True, "quota_signals": 0,
-                "inference_requests": 0, **outcome}
+                "inference_requests": len(gateway.posts), **outcome}
 
 
 def transfer(policy, checkout, revision, terminal, attempt, env, controller, case=None, case_report=None, *,
-             cloud_holder=CLOUD, native_g2=None):
+             cloud_holder=CLOUD, native_g2=None, disposition=None):
     plan, evidence = checkout / "PLAN.md", checkout / "review.txt"
     if case is None:
         plan.write_text("# F8 fixture\n\n- [ ] Review the pending synthetic report.\n")
@@ -294,7 +310,24 @@ def transfer(policy, checkout, revision, terminal, attempt, env, controller, cas
                                                                 for item in checkpoint["evidence"]}}
                 and body(rpc(local, read)[0]) == expected
                 and [row["id"] for row in reports] == [pending], "local G1 did not read the pinned verified checkpoint")
-    common = ("--attempt", attempt["id"], "--generation", "1", "--checkpoint-sequence", "1")
+    sequence, local_disposition = 1, {}
+    if disposition is not None:
+        receipt, artifacts = disposition.capture(expected, checkout)
+        checkpoint["evidence"].extend(artifacts)
+        saved = controller("handover-save", "--holder", LOCAL, "--generation", "1", "--expect-sequence", "1",
+                           data=json.dumps(checkpoint))
+        sequence = 2
+        expected = controller("handover-context", "--artifact-root", str(checkout))
+        fail_unless(saved == {"sequence": sequence, "holder": LOCAL, "generation": 1}
+                    and expected["handover"]["checkpoint"] == checkpoint
+                    and all(item["status"] == "verified" for item in expected["verification"]["evidence"].values())
+                    and controller("inbox", "--unacked") == reports,
+                    "the native disposition did not preserve the exact G1 checkpoint and pending report")
+        controller("handback-stage", "--attempt", attempt["id"], "--generation", "1", "--checkpoint-sequence", "1",
+                   "--holder", LOCAL, "--cloud-holder", cloud_holder, "--pending", "preserve", "--approve", expect=4)
+        local_disposition = {"native_pi_g1": {**receipt, "handback_checkpoint_sequence": sequence,
+                                             "stale_checkpoint_refused": True}}
+    common = ("--attempt", attempt["id"], "--generation", "1", "--checkpoint-sequence", str(sequence))
     stage = ("handback-stage", *common, "--holder", LOCAL, "--cloud-holder", cloud_holder, "--pending", "preserve")
     claim = ("handback-claim", *common, "--holder", cloud_holder)
     controller(*stage, expect=2)
@@ -334,7 +367,7 @@ def transfer(policy, checkout, revision, terminal, attempt, env, controller, cas
                 "the exact checkpoint or pending report did not continue at cloud G2")
     enrollment = {}
     if native_g2 is not None:
-        enrollment["native_codex_g2"] = native_g2(checkpoint, pending)
+        enrollment["native_codex_g2"] = native_g2(checkpoint, pending, sequence)
         acks = rpc({**cloud, "HOS_SUPERVISOR_GEN": "2"}, acknowledge)
     ack, = acks
     fail_unless(body(ack) == {"id": pending, "acked": True}, "the selected G2 holder did not acknowledge the report")
@@ -343,8 +376,8 @@ def transfer(policy, checkout, revision, terminal, attempt, env, controller, cas
                 == (pending, cloud_holder, 2),
                 "the G2 acknowledgment was not durable")
     return {"cloud_resume_mode": "fresh_native_codex_g2" if enrollment else "private_mcp_fixture",
-            "final_holder": cloud_holder, "final_generation": 2, **enrollment,
-            "checkpoint_sequence": 1, "both_generations_fenced_while_staged": True,
+            "final_holder": cloud_holder, "final_generation": 2, **local_disposition, **enrollment,
+            "checkpoint_sequence": sequence, "both_generations_fenced_while_staged": True,
             "retired_local_tool_fenced": True, "pending_report_acknowledged": True}
 
 
@@ -354,6 +387,7 @@ def main():
     parser.add_argument("--opencode")
     parser.add_argument("--s3-pi-prefix", type=Path, help="rehearse S3 with the pinned strict Pi supervisor")
     parser.add_argument("--s3-codex", type=Path, help="enroll a fresh native Codex G2 turn using credential-free scripted inference")
+    parser.add_argument("--s3-pi-disposition", action="store_true", help="capture a scripted native Pi G1 turn before S3 handback")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--s3-case", type=Path, help="use the prepared S3 benchmark inputs in a local-first handback")
     scenario.add_argument("--running-worker", action="store_true", help="exercise native abort and rebind with a live scoped worker")
@@ -366,6 +400,8 @@ def main():
         parser.error("--opencode is required for the existing OpenCode fixtures")
     if args.s3_codex and (not args.s3_pi_prefix or not args.s3_codex.is_absolute()):
         parser.error("--s3-codex requires --s3-pi-prefix and an absolute native Codex executable")
+    if args.s3_pi_disposition and not args.s3_codex:
+        parser.error("--s3-pi-disposition requires --s3-codex")
     if not Path(args.hc).is_absolute() or (args.opencode and not Path(args.opencode).is_absolute()):
         parser.error("use absolute installed executable paths")
     if args.outside_netns is None:
@@ -379,6 +415,8 @@ def main():
             case_args = ["--s3-case", "/tmp/frozen-s3"]
         elif args.running_worker:
             case_args = ["--running-worker"]
+        if args.s3_pi_disposition:
+            case_args.append("--s3-pi-disposition")
         if args.s3_pi_prefix:
             case_bind.extend(("--ro-bind", str(args.s3_pi_prefix.resolve(strict=True)), "/tmp/s3-pi"))
             harness = ["--s3-pi-prefix", "/tmp/s3-pi"]

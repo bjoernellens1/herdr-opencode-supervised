@@ -1,4 +1,4 @@
-"""Measure two synthetic high-occupancy turns on a disposable Mac oMLX listener."""
+"""Measure high-occupancy continuation or tool use on a disposable Mac oMLX listener."""
 
 import argparse
 import hashlib
@@ -15,8 +15,18 @@ import time
 
 MIN_PROMPT_TOKENS = 5800
 MAX_OUTPUT = 16
+MAX_TOOL_OUTPUT = 96
 ARCHIVE_ROWS = 420
 FAILURES = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, http.client.HTTPException)
+TOOL_NAME = "lookup_alias"
+TOOL_ARGUMENTS = {"alias": "HARBOR"}
+TOOL_RECEIPT = "MINT-482"
+TOOLS = [{"type": "function", "function": {
+    "name": TOOL_NAME,
+    "description": "Retrieve the receipt for an exact alias.",
+    "parameters": {"type": "object", "properties": {"alias": {"type": "string"}},
+                   "required": ["alias"], "additionalProperties": False},
+}}]
 
 
 def require(ok, detail):
@@ -57,6 +67,14 @@ def append_question():
     )
 
 
+def tool_question():
+    return (
+        "Latest correction: ORCHARD now has current token EMBER. All other entries remain unchanged. "
+        "Call lookup_alias once with the exact alias for fixture HOS-37 from the original routing index. "
+        "After the tool replies, return the original ledger's current token for HOS-37 and the receipt value "
+        "from the tool, in that order, separated by one space. Output only those two values."
+    )
+
 
 def attest_runtime(fixture, status, pins):
     deadline = time.monotonic() + 4
@@ -75,17 +93,22 @@ def attest_runtime(fixture, status, pins):
             time.sleep(0.2)
 
 
-def measure_turn(fixture, runtime, pins, status, connection, messages, expected, receipts):
+def measure_turn(fixture, runtime, pins, status, connection, messages, expected, receipts, *, allow_tool=False):
     _, child, _ = runtime
     probe = fixture.probe
     require(attest_runtime(fixture, status, pins) == runtime, "the native runtime changed before a turn")
     require(probe["request"](connection, "GET", "/health").get("pid") == child.pid,
             "the completion endpoint changed its exact listener")
-    started = time.monotonic()
-    reply = probe["request"](connection, "POST", "/v1/chat/completions", {
-        "model": fixture.model, "temperature": 0, "max_tokens": MAX_OUTPUT, "stream": False,
+    expect_tool = isinstance(expected, dict)
+    budget = MAX_TOOL_OUTPUT if expect_tool else MAX_OUTPUT
+    payload = {
+        "model": fixture.model, "temperature": 0, "max_tokens": budget, "stream": False,
         "chat_template_kwargs": {"enable_thinking": False}, "messages": messages,
-    })
+    }
+    if allow_tool:
+        payload.update(tools=TOOLS, tool_choice="auto")
+    started = time.monotonic()
+    reply = probe["request"](connection, "POST", "/v1/chat/completions", payload)
     wall = round(time.monotonic() - started, 3)
     usage = reply.get("usage")
     require(isinstance(usage, dict), "the endpoint did not return native usage")
@@ -98,31 +121,74 @@ def measure_turn(fixture, runtime, pins, status, connection, messages, expected,
             "expected one native completion choice")
     choice = choices[0]
     message = choice.get("message", {})
-    require(isinstance(message, dict) and message.get("role") == "assistant"
-            and isinstance(message.get("content"), str),
-            "the native completion omitted its assistant text")
-    content = message["content"]
+    require(isinstance(message, dict) and message.get("role") == "assistant",
+            "the native completion omitted its assistant message")
+    content = message.get("content")
+    require(content is None or isinstance(content, str), "the native completion returned invalid assistant text")
     completion = reply.get("id")
     require(isinstance(completion, str) and re.fullmatch(r"chatcmpl-[A-Za-z0-9_-]{1,80}", completion),
             "the native completion ID is invalid")
     entry = {"completion_id": completion, "usage": counts, "wall_seconds": wall,
-             "expected_reply": expected, "response": content[:256], "finish_reason": choice.get("finish_reason")}
+             "expected_reply": expected, "response": content[:256] if content is not None else None,
+             "finish_reason": choice.get("finish_reason")}
     cache = usage.get("prompt_tokens_details")
     cached = cache.get("cached_tokens") if isinstance(cache, dict) else None
     if type(cached) is int and 0 <= cached <= counts["prompt_tokens"]:
         entry["cached_prompt_tokens"] = cached
     receipts.append(entry)
-    require(reply.get("model") == fixture.model and reply.get("object") == "chat.completion"
-            and entry["finish_reason"] == "stop" and not message.get("tool_calls") and not message.get("function_call"),
-            "the endpoint did not return one completed plain-text turn from the pinned model")
-    require(counts["prompt_tokens"] >= MIN_PROMPT_TOKENS and counts["completion_tokens"] <= MAX_OUTPUT
+    require(reply.get("model") == fixture.model and reply.get("object") == "chat.completion",
+            "the completion was not from the pinned chat model")
+    require(counts["prompt_tokens"] >= MIN_PROMPT_TOKENS and counts["completion_tokens"] <= budget
             and counts["total_tokens"] <= fixture.context,
             "the native token usage did not reach the high-occupancy window within the approved cap")
-    require(content.strip() == expected, "the high-occupancy answer did not match the independently fixed marker")
+    calls = message.get("tool_calls")
+    if expect_tool:
+        require(entry["finish_reason"] == "tool_calls" and not (content or "").strip()
+                and message.get("function_call") is None and isinstance(calls, list) and len(calls) == 1
+                and isinstance(calls[0], dict), "the endpoint did not return exactly one native tool call")
+        call = calls[0]
+        identity, function = call.get("id"), call.get("function")
+        require(isinstance(identity, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identity)
+                and call.get("type") == "function" and isinstance(function, dict)
+                and function.get("name") == TOOL_NAME and isinstance(function.get("arguments"), str),
+                "the native tool call identity or shape was invalid")
+        raw_arguments = function["arguments"]
+        entry["tool_call"] = {"id": identity, "name": TOOL_NAME, "arguments_json": raw_arguments}
+        # Preserve duplicate keys until checking that there is exactly one approved argument.
+        fields = json.loads(raw_arguments, object_pairs_hook=tuple)
+        require(fields == tuple(expected.items()), "the native tool arguments did not match the archived routing index")
+        assistant = message
+    else:
+        require(entry["finish_reason"] == "stop" and calls in (None, []) and message.get("function_call") is None
+                and content is not None, "the endpoint did not return one completed plain-text turn")
+        require(content.strip() == expected, "the high-occupancy answer did not match the independently fixed marker")
+        assistant = {"role": "assistant", "content": content}
     require(probe["request"](connection, "GET", "/health").get("pid") == child.pid
             and attest_runtime(fixture, status, pins) == runtime and fixture.loaded(),
             "the exact private supervisor and loaded listener did not survive the turn")
-    return {"role": "assistant", "content": content}
+    return assistant
+
+
+def measure_history(fixture, runtime, pins, status, connection, report, *, tool_round_trip):
+    turns = report["turns"]
+    messages = [{"role": "user", "content": ledger()}]
+    with_seed = messages + [measure_turn(fixture, runtime, pins, status, connection, messages, "LOGGED", turns)]
+    if tool_round_trip:
+        requested = with_seed + [{"role": "user", "content": tool_question()}]
+        assistant = measure_turn(fixture, runtime, pins, status, connection, requested, TOOL_ARGUMENTS, turns,
+                                 allow_tool=True)
+        receipt = {"role": "tool", "tool_call_id": assistant["tool_calls"][0]["id"], "name": TOOL_NAME,
+                   "content": json.dumps({"receipt": TOOL_RECEIPT}, separators=(",", ":"))}
+        report["tool_receipt"] = receipt
+        measure_turn(fixture, runtime, pins, status, connection, requested + [assistant, receipt],
+                     f"BRONZE {TOOL_RECEIPT}", turns, allow_tool=True)
+    else:
+        continued = with_seed + [{"role": "user", "content": append_question()}]
+        measure_turn(fixture, runtime, pins, status, connection, continued, "BRONZE", turns)
+    require(len({turn["completion_id"] for turn in turns}) == len(turns)
+            and all(current["usage"]["prompt_tokens"] > previous["usage"]["prompt_tokens"]
+                    for previous, current in zip(turns, turns[1:])),
+            "the appended turns did not have independent native receipts and larger histories")
 
 
 def sample_memory():
@@ -164,16 +230,9 @@ def exercise(args, lifecycle, adapter, probe, report):
         monitor.start()
         connection = http.client.HTTPConnection("127.0.0.1", args.port, timeout=100)
         try:
-            messages = [{"role": "user", "content": ledger()}]
-            assistant = measure_turn(fixture, runtime, pins, status, connection, messages, "LOGGED", report["turns"])
-            continued = messages + [assistant, {"role": "user", "content": append_question()}]
-            measure_turn(fixture, runtime, pins, status, connection, continued, "BRONZE", report["turns"])
+            measure_history(fixture, runtime, pins, status, connection, report, tool_round_trip=args.tool_round_trip)
         finally:
             connection.close()
-        first, second = report["turns"]
-        require(first["completion_id"] != second["completion_id"]
-                and second["usage"]["prompt_tokens"] > first["usage"]["prompt_tokens"],
-                "the append turn did not have an independent native receipt and a larger history")
         fixture.cli("stop")
         fixture.resources_gone(runtime)
         report["same_native_listener"] = True
@@ -209,6 +268,7 @@ def exercise(args, lifecycle, adapter, probe, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--approved-private-8k-window", action="store_true", required=True)
+    parser.add_argument("--tool-round-trip", action="store_true", help="run a native tool call and receipt after the ledger")
     for name in ("adapter", "lifecycle", "probe"):
         parser.add_argument(f"--{name}", type=Path, required=True)
         parser.add_argument(f"--{name}-sha256", required=True)
@@ -230,6 +290,8 @@ def main():
     report = {"accepted": False, "cleanup": False, "turns": [], "context_limit": adapter["CONTEXT"],
               "model": adapter["MODEL"], "adapter_sha256": args.adapter_sha256,
               "minimum_native_prompt_tokens": MIN_PROMPT_TOKENS, "archive_rows": ARCHIVE_ROWS}
+    if args.tool_round_trip:
+        report["tool_round_trip"] = True
     exercise(args, lifecycle, adapter, probe, report)
     with args.out.open("x") as stream:
         json.dump(report, stream, indent=2)

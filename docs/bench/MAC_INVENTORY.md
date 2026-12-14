@@ -897,8 +897,27 @@ Run `mac-omlx-context-probe.py --approved-private-8k-window` with the
 pinned adapter, lifecycle fixture and marker probe. The fixture accepts
 their absolute paths and SHA-256 digests and creates fresh private state
 and receipt paths. This verifies two text turns up to 6,906 total tokens.
-Model-backed tool use at that occupancy and longer sessions remain open.
 The receipt SHA-256 is `c5b6a002c13ed0a415b01bba93c30ff1dc467a50e66ad7a9e91c7eb548a15d8e`.
+
+#### One native tool round trip near the 8K limit
+
+Add `--tool-round-trip` to the same probe for a three-request test.
+The pinned Qwen4 listener logged the ledger, recalled the alias from the
+routing index, and returned one exact `lookup_alias` call. After the tool
+receipt it returned the authoritative ledger token and the receipt code.
+All three requests stayed within the 8,192-token API limit.
+
+| Request | Prompt tokens | Output tokens | Cached prompt tokens | Wall time |
+| --- | ---: | ---: | ---: | ---: |
+| Cold ledger | 6,839 | 3 | 0 | 21.354 s |
+| Native tool call | 7,088 | 29 | 0 | 3.110 s |
+| Answer after tool result | 7,139 | 10 | 7,104 | 0.159 s |
+
+All 56 pressure samples were normal with no sampled swap growth. The
+same listener served each request. The private mount, both leases, and
+the temporary image cleared after the run. This qualifies one bounded
+Chat API tool exchange. Sustained agent sessions remain open.
+The receipt SHA-256 is `708c60b96b5ddfd30b978c05c6f85990e079b26843f06cb8bd2b145e28183af6`.
 
 #### Interrupt startup while the signed image is being checked
 

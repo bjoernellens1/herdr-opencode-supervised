@@ -340,6 +340,13 @@ class ResumeLauncherTests(unittest.TestCase):
                                                                       helper_json=helper), \
                 patch.object(main.__globals__["subprocess"], "run", side_effect=run), \
                 patch.object(main.__globals__["time"], "sleep"), redirect_stderr(io.StringIO()):
+            events = []
+            self.state.chmod(0o770)
+            try:
+                self.assertEqual(main(args), 1)
+                self.assertEqual(events, [])
+            finally:
+                self.state.chmod(0o700)
             for cancelled, state in ((False, "claimed"), (True, "claimed"), (True, "withdrawn")):
                 events = []
                 statuses = iter(("staged", state))

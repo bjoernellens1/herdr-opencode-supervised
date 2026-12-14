@@ -1149,3 +1149,11 @@ python3 -I -B docs/bench/mac-qwen4-native-compare.py \
 ```
 
 For the DFlash2 arm, pass `dflash2` and a separate output directory.
+
+The selected native Mac candidate is oQ2.5h with DFlash2. To exercise Pi on
+the same loaded 4K profile, add `--pi-runtime "$pinned_pi_runtime"` and
+`--pi-source "$frozen_fixture_source"`. The two stock Pi tasks use the same
+source, tool profiles and acceptance checks as the measured 8K GGUF
+oMLX/Splash fallback. They run against the exact loopback listener inside
+their own sandbox. The comparison receipt reports their acceptance and
+usage separately from the native decode and tool checks.

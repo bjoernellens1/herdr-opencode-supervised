@@ -1,29 +1,41 @@
 """Private matched oMLX MTP and DFlash2 arm with native acceptance evidence."""
+import argparse
 import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import signal
 import socket
 import subprocess
-import sys
 import threading
 import time
 
-root = Path(sys.argv[1]).resolve(strict=True)
-mount = Path(sys.argv[2]).resolve(strict=True)
-mode = sys.argv[3]
-assert mode in {"mtp", "dflash2"}
-model = Path(sys.argv[4]).resolve(strict=True)
-manifest = json.loads(Path(sys.argv[5]).read_text())
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("root", type=Path)
+parser.add_argument("mount", type=Path)
+parser.add_argument("mode", choices=("mtp", "dflash2"))
+parser.add_argument("model", type=Path)
+parser.add_argument("manifest", type=Path)
+parser.add_argument("draft", type=Path)
+parser.add_argument("--pi-runtime", type=Path, help="pinned native Pi runtime for both file-scoped smoke tasks")
+parser.add_argument("--pi-source", type=Path, help="frozen HOS source used by the Pi smoke tasks")
+args = parser.parse_args()
+if (args.pi_runtime is None) != (args.pi_source is None):
+    parser.error("provide both --pi-runtime and --pi-source for a Pi smoke")
+root = args.root.resolve(strict=True)
+mount = args.mount.resolve(strict=True)
+mode = args.mode
+model = args.model.resolve(strict=True)
+manifest = json.loads(args.manifest.read_text())
 assert manifest["runtime"]["version"] == "0.8.6rc2"
 model_id = manifest["model"]["repository"].split("/")[-1]
 assert model.name == model_id
 models = model.parent
 assert all(p == model or p.name.startswith(".") for p in models.iterdir())
-draft = Path(sys.argv[6]).resolve(strict=True)
+draft = args.draft.resolve(strict=True)
 scratch = root / f"omlx-native-{mode}"
 scratch.mkdir(mode=0o700)
 
@@ -277,10 +289,10 @@ with (scratch / "server.log").open("xb") as log:
             receipt["tool_accepted"] = False
             if len(calls) == 1 and calls[0]["function"]["name"] == "lookup_record":
                 try:
-                    args = json.loads(calls[0]["function"]["arguments"])
+                    tool_arguments = json.loads(calls[0]["function"]["arguments"])
                 except (TypeError, ValueError):
-                    args = None
-                if args == {"record_id": "HOS-27"}:
+                    tool_arguments = None
+                if tool_arguments == {"record_id": "HOS-27"}:
                     turns = messages + [message, {"role": "tool", "tool_call_id": calls[0]["id"],
                                                  "name": "lookup_record", "content": '{"status":"READY"}'}]
                     last = time.monotonic()
@@ -289,6 +301,15 @@ with (scratch / "server.log").open("xb") as log:
                     receipt["tool_followup"] = {"choice": followup["choices"][0], "usage": followup.get("usage"),
                                                 "wall_s": round(time.monotonic() - last, 3)}
                     receipt["tool_accepted"] = isinstance(content, str) and content.strip() == "READY"
+        if args.pi_runtime is not None:
+            fixture = runpy.run_path(str(Path(__file__).with_name("mac-pi-omlx-smoke.py")))
+            runtime = args.pi_runtime.resolve(strict=True)
+            source = args.pi_source.resolve(strict=True)
+            original = fixture["pinned_inputs"](runtime, source)
+            evidence = scratch / "pi-probe"
+            evidence.mkdir(mode=0o700)
+            receipt["pi"] = fixture["run"](runtime, original, source, evidence, port, proc.pid,
+                                            model_id=model_id, context=4096)
     finally:
         stopping.set()
         try:

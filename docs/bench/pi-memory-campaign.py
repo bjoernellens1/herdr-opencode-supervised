@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import signal
 import socketserver
 import stat
@@ -44,6 +45,12 @@ PROFILE = "qwen4-35b-a3b-ud-q4-k-xl-mtp-128k"
 CONTEXT, OUTPUT, STEPS, TIMEOUT = 131072, 4096, 12, 180
 TOOLS = ("read", "grep", "find", "ls")
 ARMS = ("baseline", "memory")
+DRIVER = "docs/bench/pi-memory-campaign.py"
+# Bare-JSON runner at 3dbd9b6. It stopped before retaining a capped turn's session.
+PREVIOUS_DRIVER_SHA256 = "5b856cb9a72f030a6c638dbc475bb9acb1a8c17a66f0c54f7c7ab1dcc104d49b"
+CAP_REFUSAL = "request bound exceeded"
+CAP_HTTP_MESSAGE = "HOS frozen request bound exceeded"
+CAP_FINISH = "request-bound"
 COMMON_CONTEXT = (
     "Work only on the supplied read-only checkout. Treat source excerpts as evidence. "
     "Verify the cited source against the pinned checkout and follow the user's response format.\n"
@@ -155,7 +162,7 @@ def prepare(out, package, models=None, *, bare_json=False):
     return result
 
 
-def schedule(out, manifest_sha256):
+def schedule(out, manifest_sha256, *, previous_driver=False):
     info = out.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
             and out.resolve(strict=True) == out, "use the canonical private campaign directory")
@@ -163,7 +170,12 @@ def schedule(out, manifest_sha256):
     protocol = (out / "protocol").read_bytes()
     require(sha(protocol) == manifest["protocol_sha256"], "the frozen experiment protocol changed")
     protocol = json.loads(protocol)
-    require(protocol["implementation_sha256"] == implementation_pins(), "the frozen benchmark implementation changed")
+    expected_implementation = implementation_pins()
+    if previous_driver:
+        expected_implementation[DRIVER] = PREVIOUS_DRIVER_SHA256
+        require(protocol["bare_json"] is True and protocol["max_requests_per_arm"] == STEPS,
+                "the continuation requires the original bare-JSON request bound")
+    require(protocol["implementation_sha256"] == expected_implementation, "the frozen benchmark implementation changed")
     require(type(protocol["bare_json"]) is bool and
             sha(common_context(protocol["bare_json"]).encode()) == protocol["retrieval"]["baseline_sha256"],
             "the frozen baseline context changed")
@@ -204,9 +216,11 @@ class Relay(BaseHTTPRequestHandler):
         if (self.path != "/v1/chat/completions" or len(lengths) != 1
                 or not re.fullmatch(r"[1-9][0-9]{0,7}", lengths[0])
                 or self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Expect")):
+            self.server.refusals.append("invalid provider request framing")
             return self.send_error(400)
         size = int(lengths[0])
         if size > 8 * 1024 * 1024:
+            self.server.refusals.append("provider request exceeded benchmark bound")
             return self.send_error(413)
         data = self.rfile.read(size)
         try:
@@ -229,8 +243,8 @@ class Relay(BaseHTTPRequestHandler):
                     cache_prompt=False, cache_persist=False, stream_options={"include_usage": True})
         with self.server.lock:
             if len(self.server.records) >= STEPS:
-                self.server.refusals.append("request bound exceeded")
-                return self.send_error(429)
+                self.server.refusals.append(CAP_REFUSAL)
+                return self.send_error(429, CAP_HTTP_MESSAGE)
             row = {"tool_names": tools}
             self.server.records.append(row)
         started = time.monotonic()
@@ -283,16 +297,47 @@ def archive():
                                    env=env, timeout=25)
 
 
-def native_result(stage, output, records):
-    rows = list(PI["json_lines"]((stage / "native.jsonl").read_bytes().splitlines()))
+def measured_requests(records):
+    require(records and all(row.get("status") == 200 and row.get("complete") is True and "error" not in row
+                            and isinstance(row.get("request_id"), str) and row["request_id"]
+                            and isinstance(row.get("usage"), dict)
+                            and all(type(row["usage"].get(key)) is int and row["usage"][key] > 0
+                                    for key in ("prompt_tokens", "completion_tokens")) for row in records)
+            and len({row["request_id"] for row in records}) == len(records),
+            "missing or failed reserved provider response")
+    usage = PI["measured_usage"](records)
+    require(usage["usage_observed"] == usage["provider_requests"] and usage.get("cached_tokens") == 0
+            and not usage["cache_mismatch_requests"], "incomplete native cache-bypassed request accounting")
+    return usage
+
+
+def native_result(stage, output, records, refusals, session_id):
+    lines = (stage / "native.jsonl").read_bytes().splitlines()
+    capped = refusals == [CAP_REFUSAL]
+    require(not refusals or (capped and len(records) == STEPS), "unexpected provider refusal")
+    rows = [json.loads(line) for line in lines] if capped else list(PI["json_lines"](lines))
     replies = [row["message"] for row in rows if row.get("type") == "message_end"
                and row.get("message", {}).get("role") == "assistant"]
-    require(output == 0 and replies and len(replies) == len(records)
+    require(output == 0 and replies and len(replies) == len(records) + capped
             and all((row.get("provider"), row.get("model"), row.get("api")) ==
-                    ("hos", MODEL, "openai-completions") and row.get("stopReason") not in {"error", "aborted"}
-                    and not row.get("errorMessage") for row in replies), "native Pi turn did not finish through the exact provider")
+                    ("hos", MODEL, "openai-completions") for row in replies),
+            "native Pi turn did not finish through the exact provider")
+    successful = replies[:-1] if capped else replies
+    require(all(row.get("stopReason") not in {"error", "aborted"} and not row.get("errorMessage")
+                for row in successful), "a native provider reply failed before the turn ended")
     reply = replies[-1]
     reason = reply.get("stopReason")
+    if capped:
+        headers = [row for row in rows if row.get("type") == "session"]
+        end = [row for row in rows if row.get("type") == "agent_end"]
+        require(len(headers) == len(end) == 1 and headers[0].get("id") == session_id
+                and headers[0].get("cwd") == "/work" and rows[-1] == {"type": "agent_settled", "aborted": False}
+                and end[0].get("willRetry") is False and end[0].get("messages", [])[-1:] == [reply]
+                and successful[-1].get("stopReason") == "toolUse" and reason == "error"
+                and reply.get("content") == [] and isinstance(reply.get("errorMessage"), str)
+                and reply["errorMessage"].startswith("429 ") and CAP_HTTP_MESSAGE in reply["errorMessage"],
+                "native Pi did not settle on the exact local request bound")
+        return b"", CAP_FINISH
     require(reason in {"stop", "length"}, "native Pi did not produce a final answer")
     data = "\n".join(part["text"] for part in reply["content"] if part["type"] == "text").encode()
     return data, reason
@@ -332,22 +377,17 @@ def run_turn(stage, source, package, extension, prompt, context, port, attest):
                 status = "timeout"
             elapsed = time.monotonic() - started
         write(stage / "requests.json", {"records": records, "refusals": refusals, "exit_status": status, "wall_s": elapsed})
-        data, reason = native_result(stage, status, records)
-        session, = (state / "sessions").rglob("*.jsonl")
+        sessions = list((state / "sessions").rglob("*.jsonl"))
+        require(len(sessions) == 1, "Pi did not write exactly one native session")
+        session, = sessions
         session_bytes = session.read_bytes()
         header = json.loads(session_bytes.splitlines()[0])
         identity = uuid.UUID(header["id"])
         require(identity.version == 7 and str(identity) == header["id"] and header["type"] == "session"
                 and header.get("cwd") == "/work" and "parentSession" not in header, "Pi did not use a fresh native session")
         (stage / "session.jsonl").write_bytes(session_bytes)
-    require(not refusals and records and all(row.get("status") == 200 and row.get("complete")
-                                             and "error" not in row for row in records),
-            "missing or failed reserved provider response")
-    usage = PI["measured_usage"](records)
-    require(usage["usage_observed"] == usage["provider_requests"] and usage.get("cached_tokens") == 0
-            and not usage["cache_mismatch_requests"]
-            and all(type(row["usage"].get("completion_tokens")) is int and row["usage"]["completion_tokens"] > 0
-                    for row in records), "incomplete native cache-bypassed request accounting")
+    usage = measured_requests(records)
+    data, reason = native_result(stage, status, records, refusals, header["id"])
     (stage / "result").write_bytes(data)
     return usage, elapsed, header["id"], [row["request_id"] for row in records], reason
 
@@ -359,10 +399,13 @@ def slot_id(pair, arm):
     return f"{pair['task']}-{arm}"
 
 
-def read_slot(path, pair, arm, manifest_sha256):
+def read_slot(path, pair, arm, manifest_sha256, continuation_sha256=None):
     seal = read(path / "seal.json")
-    require(seal == {"manifest_sha256": manifest_sha256, "slot": slot_id(pair, arm),
-                     "files": {name: sha((path / name).read_bytes()) for name in SEALED}},
+    expected = {"manifest_sha256": manifest_sha256, "slot": slot_id(pair, arm),
+                "files": {name: sha((path / name).read_bytes()) for name in SEALED}}
+    if continuation_sha256 is not None:
+        expected["continuation_sha256"] = continuation_sha256
+    require(seal == expected,
             "a sealed native run changed or belongs to a different campaign slot")
     row, grade = (read(path / name) for name in ("row.json", "grade.json"))
     require(row["run_id"] == grade["run_id"] == slot_id(pair, arm)
@@ -374,20 +417,28 @@ def read_slot(path, pair, arm, manifest_sha256):
     return row, grade
 
 
-def ledger(out, manifest, digest, *, retry=False):
+def ledger(out, manifest, digest, *, retry=False, continuation=None):
     slots, rows, grades, sessions = [], [], [], set()
     opened = False
-    expected = {slot_id(pair, arm) for pair in manifest["pairs"] for arm in pair["order"]}
-    require({path.name.removeprefix(".pending-") for path in (out / "runs").iterdir()} <= expected,
+    expected = [slot_id(pair, arm) for pair in manifest["pairs"] for arm in pair["order"]]
+    prefix = dict(continuation["sealed_prefix"]) if continuation is not None else {}
+    require(list(prefix) == expected[:len(prefix)], "the continuation prefix is out of frozen order")
+    require({path.name.removeprefix(".pending-") for path in (out / "runs").iterdir()} <= set(expected),
             "unexpected run slot in campaign directory")
     for pair in manifest["pairs"]:
         for arm in pair["order"]:
             name = slot_id(pair, arm)
             path, pending = out / "runs" / name, out / "runs" / f".pending-{name}"
+            suffix_sha256 = None
+            if name in prefix:
+                require(path.is_dir() and not pending.exists() and sha((path / "seal.json").read_bytes()) == prefix[name],
+                        "the original sealed prefix changed")
+            elif continuation is not None:
+                suffix_sha256 = continuation["sha256"]
             if pending.exists():
                 require(not path.exists() and not opened, "an interrupted run is out of frozen order")
                 if (pending / "seal.json").is_file():
-                    read_slot(pending, pair, arm, digest)
+                    read_slot(pending, pair, arm, digest, suffix_sha256)
                     pending.rename(path)
                 elif retry:
                     pending.rename(out / "interrupted" / f"{name}-{uuid.uuid4().hex}")
@@ -398,7 +449,7 @@ def ledger(out, manifest, digest, *, retry=False):
                 opened = True
                 continue
             require(not opened, "a completed run occurs after a gap in frozen order")
-            row, grade = read_slot(path, pair, arm, digest)
+            row, grade = read_slot(path, pair, arm, digest, suffix_sha256)
             require(row["native_session"] not in sessions, "Pi session is reused across frozen slots")
             sessions.add(row["native_session"])
             rows.append(row)
@@ -406,7 +457,87 @@ def ledger(out, manifest, digest, *, retry=False):
     return slots, rows, grades
 
 
-def seal_turn(stage, task_dir, pair, arm, digest, usage, elapsed, session, ids, reason, *, invocation=None):
+def historical_caps(out, slots):
+    names = {slot_id(pair, arm) for pair, arm in slots}
+    attempts = []
+    for path in (out / "interrupted").iterdir():
+        slot = path.name.rpartition("-")[0]
+        if slot not in names or not (path / "requests.json").is_file():
+            continue
+        try:
+            data = read(path / "requests.json")
+            if data["exit_status"] != 0 or data["refusals"] != [CAP_REFUSAL] or len(data["records"]) != STEPS:
+                continue
+            usage = measured_requests(data["records"])
+            header = json.loads((path / "native.jsonl").read_bytes().splitlines()[0])
+            session, started = header["id"], header["timestamp"]
+            require(header["type"] == "session" and header["cwd"] == "/work" and uuid.UUID(session).version == 7
+                    and isinstance(started, str), "missing prior native session header")
+        except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+            continue
+        attempts.append({"attempt": path.name, "slot": slot, "session": session, "started": started,
+                         "native_requests": STEPS, "input_total": usage["prompt_tokens"], "output": usage["generated_tokens"],
+                         "wall_s": data["wall_s"], "files": {name: sha((path / name).read_bytes())
+                                                            for name in ("requests.json", "native.jsonl")}})
+    return sorted(attempts, key=lambda row: (row["started"], row["attempt"]))
+
+
+def prepare_continuation(source, out, digest):
+    require(source != out and not out.exists() and not out.is_symlink(), "use a new continuation directory")
+    require(source not in out.parents, "the continuation must be outside the original campaign")
+    with os.fdopen(os.open(source / "campaign.lock", os.O_RDONLY | os.O_NOFOLLOW), "rb") as lock:
+        require(stat.S_ISREG(os.fstat(lock.fileno()).st_mode), "invalid original campaign lock")
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        schedule(source, digest, previous_driver=True)
+        with tempfile.TemporaryDirectory(prefix=".pi-memory-continuation-", dir=out.parent) as temp:
+            copied = Path(temp) / "campaign"
+            copied.mkdir(mode=0o700)
+            for name in ("manifest.json", "manifest.sha256", "protocol"):
+                path = source / name
+                require(path.is_file() and not path.is_symlink(), "invalid original campaign file")
+                shutil.copyfile(path, copied / name)
+            require((copied / "manifest.sha256").read_text().strip() == digest, "the original manifest sidecar changed")
+            for name in ("checks", "memory", "prompts", "runs", "interrupted"):
+                path = source / name
+                require(path.is_dir() and not path.is_symlink() and all(not item.is_symlink()
+                        and (item.is_file() or item.is_dir()) for item in path.rglob("*")),
+                        "invalid original campaign artifact")
+                shutil.copytree(path, copied / name)
+            manifest, _ = schedule(copied, digest, previous_driver=True)
+            slots, rows, _ = ledger(copied, manifest, digest, retry=True)
+            require(rows and slots, "the original campaign needs a sealed prefix and an unmeasured suffix")
+            prefix = [[row["run_id"], sha((copied / "runs" / row["run_id"] / "seal.json").read_bytes())] for row in rows]
+            record = {"version": 1, "manifest_sha256": digest, "previous_driver_sha256": PREVIOUS_DRIVER_SHA256,
+                      "implementation_sha256": implementation_pins(), "sealed_prefix": prefix,
+                      "historical_unscored_request_caps": historical_caps(copied, slots)}
+            receipt = copied / "continuation.json"
+            write(receipt, record)
+            result = {"manifest_sha256": digest, "continuation_sha256": sha(receipt.read_bytes()),
+                      "original_sealed_turns": len(rows), "remaining_turns": len(slots),
+                      "historical_unscored_request_caps": record["historical_unscored_request_caps"]}
+            require(not out.exists() and not out.is_symlink(), "the continuation output path changed")
+            copied.rename(out)
+    return result
+
+
+def read_continuation(out, manifest_sha256, digest):
+    record = (out / "continuation.json").read_bytes()
+    require(sha(record) == digest, "the pinned continuation record changed")
+    record = json.loads(record)
+    require(record["version"] == 1 and record["manifest_sha256"] == manifest_sha256
+            and record["previous_driver_sha256"] == PREVIOUS_DRIVER_SHA256
+            and record["implementation_sha256"] == implementation_pins() and record["sealed_prefix"],
+            "the continuation manifest or implementation differs from its approval")
+    for attempt in record["historical_unscored_request_caps"]:
+        path = out / "interrupted" / attempt["attempt"]
+        require(path.parent == out / "interrupted" and set(attempt["files"]) == {"requests.json", "native.jsonl"}
+                and all(sha((path / name).read_bytes()) == file_sha256 for name, file_sha256 in attempt["files"].items()),
+                "historical capped attempt changed")
+    return {**record, "sha256": digest}
+
+
+def seal_turn(stage, task_dir, pair, arm, digest, usage, elapsed, session, ids, reason, *, invocation=None,
+              continuation_sha256=None):
     result = stage / "result"
     row = {field: pair[field] for field in SCORER["PAIR_IDENTITY"]}
     previous = list((task_dir / "interrupted").glob(f"{slot_id(pair, arm)}-*"))
@@ -422,12 +553,15 @@ def seal_turn(stage, task_dir, pair, arm, digest, usage, elapsed, session, ids, 
     grade["accepted"] = grade["accepted"] and reason == "stop"
     write(stage / "row.json", row)
     write(stage / "grade.json", grade)
-    write(stage / "seal.json", {"manifest_sha256": digest, "slot": row["run_id"],
-                                "files": {name: sha((stage / name).read_bytes()) for name in SEALED}})
+    seal = {"manifest_sha256": digest, "slot": row["run_id"],
+            "files": {name: sha((stage / name).read_bytes()) for name in SEALED}}
+    if continuation_sha256 is not None:
+        seal["continuation_sha256"] = continuation_sha256
+    write(stage / "seal.json", seal)
     return row, grade
 
 
-def launch_batch(out, manifest, protocol, package, digest, limit, retry):
+def launch_batch(out, manifest, protocol, package, digest, limit, retry, *, continuation=None):
     pin, extension = package_pin(package)
     require(protocol["provider"] == "reserved-local-gufo" and pin == protocol["runtime"]
             and (protocol["image"], protocol["build"], protocol["context"], protocol["tools"]) ==
@@ -436,7 +570,7 @@ def launch_batch(out, manifest, protocol, package, digest, limit, retry):
     require(GUFO["check_inputs"](out, IMAGE, models, "pi-memory") == protocol["weights"], "pinned model files changed")
     hos = runpy.run_path(str(ROOT / "scripts/hos"))
     hos["require_exclusive_experiment_fds"]("Pi memory campaign")
-    slots, completed, _ = ledger(out, manifest, digest, retry=retry)
+    slots, completed, _ = ledger(out, manifest, digest, retry=retry, continuation=continuation)
     if not slots:
         return completed
     chosen, tasks = [], set()
@@ -490,10 +624,11 @@ def launch_batch(out, manifest, protocol, package, digest, limit, retry):
                 sessions.add(session)
                 observed.extend(ids)
                 row, grade = seal_turn(stage, out, pair, arm, digest, usage, elapsed, session, ids, reason,
-                                       invocation=invocation)
+                                       invocation=invocation,
+                                       continuation_sha256=continuation["sha256"] if continuation is not None else None)
                 stage.rename(out / "runs" / row["run_id"])
                 print(json.dumps({"slot": row["run_id"], "accepted": grade["accepted"], "input": row["input_total"],
-                                  "output": row["output"], "wall_s": row["wall_s"]}), flush=True)
+                                  "output": row["output"], "wall_s": row["wall_s"], "finish": reason}), flush=True)
             attest()
         require((scratch / "released").is_file()
                 and RESTART["request_ids"](invocation, len(observed)) == observed, "reserved model or final journal did not settle")
@@ -563,8 +698,8 @@ def scripted_smoke(package, *, bare_json=False):
         return {"scripted_cpu_only": True, "task": task, "independent_accepts": len(grades), "native_pi_turns": server.calls}
 
 
-def score(out, manifest, digest):
-    remaining, rows, grades = ledger(out, manifest, digest)
+def score(out, manifest, digest, *, continuation=None):
+    remaining, rows, grades = ledger(out, manifest, digest, continuation=continuation)
     require(not remaining, "the native campaign still has unmeasured slots")
     report = SCORER["evaluate_campaign"](manifest, rows, grades, "baseline")
     for stratum in report["strata"]:
@@ -576,12 +711,21 @@ def score(out, manifest, digest):
     report["note"] = "Local Gufo inference only. Manual handover was outside the measured workload."
     report["retained_interrupted_attempts"] = sum(row["retries"] for row in rows)
     report["interrupted_attempt_usage_included"] = False
+    report["request_bound_rejections"] = [row["run_id"] for row in rows if row["native_finish_reason"] == CAP_FINISH]
+    if continuation is not None:
+        report["continuation"] = {"sha256": continuation["sha256"],
+                                  "original_sealed_turns": len(continuation["sealed_prefix"]),
+                                  "historical_unscored_request_caps": continuation["historical_unscored_request_caps"]}
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_subparsers(dest="mode", required=True)
+    fork = mode.add_parser("prepare-continuation", help="copy an older sealed prefix into a newly pinned continuation")
+    fork.add_argument("--source", type=Path, required=True)
+    fork.add_argument("--out", type=Path, required=True)
+    fork.add_argument("--manifest-sha256", required=True)
     for name in ("prepare", "smoke", "run", "score"):
         command = mode.add_parser(name)
         if name != "smoke":
@@ -594,31 +738,37 @@ def main():
             command.add_argument("--bare-json", action="store_true", help="pin an explicit bare-JSON instruction in both arms")
         if name in {"run", "score"}:
             command.add_argument("--manifest-sha256", required=True)
+            command.add_argument("--continuation-sha256", help="required when continuing a campaign with a historical driver")
         if name == "run":
             command.add_argument("--pairs", type=int, choices=range(1, 5), default=1)
             command.add_argument("--retry-incomplete", action="store_true")
     args = parser.parse_args()
-    if args.mode != "score":
+    if args.mode in {"prepare", "smoke", "run"}:
         args.pi_package = args.pi_package.resolve(strict=True)
     os.umask(0o077)
     if args.mode == "smoke":
         print(json.dumps(scripted_smoke(args.pi_package, bare_json=args.bare_json), indent=2))
         return
     require(args.out.is_absolute() and args.out.resolve() == args.out, "use a canonical absolute campaign directory")
+    if args.mode == "prepare-continuation":
+        print(json.dumps(prepare_continuation(args.source, args.out, args.manifest_sha256), indent=2))
+        return
     if args.mode == "prepare":
         print(json.dumps(prepare(args.out, args.pi_package, args.models.resolve(strict=True),
                                  bare_json=args.bare_json), indent=2))
         return
-    manifest, protocol = schedule(args.out, args.manifest_sha256)
+    continuation = (read_continuation(args.out, args.manifest_sha256, args.continuation_sha256)
+                    if args.continuation_sha256 is not None else None)
+    manifest, protocol = schedule(args.out, args.manifest_sha256, previous_driver=continuation is not None)
     descriptor = os.open(args.out / "campaign.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.mode == "run":
             launch_batch(args.out, manifest, protocol, args.pi_package, args.manifest_sha256,
-                         args.pairs, args.retry_incomplete)
+                         args.pairs, args.retry_incomplete, continuation=continuation)
         else:
             require(protocol["provider"] == "reserved-local-gufo", "scripted evidence cannot score a measured campaign")
-            print(json.dumps(score(args.out, manifest, args.manifest_sha256), indent=2))
+            print(json.dumps(score(args.out, manifest, args.manifest_sha256, continuation=continuation), indent=2))
     finally:
         os.close(descriptor)
 

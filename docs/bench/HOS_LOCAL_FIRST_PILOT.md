@@ -214,3 +214,20 @@ reads the same verified checkpoint and acknowledges the exact report. The old
 retry approval remains fenced and the dirty diff stays byte-identical. The run
 makes zero model requests and uses a private cloud adapter. The live four-arm
 comparison, provider usage, and model-quality scoring remain open.
+
+The same rehearsal can start the native strict Pi G1 supervisor with the pinned
+Pi 1.10.0 package:
+
+```bash
+python3 -B tests/fixtures/private_hos_proactive.py \
+  --hc "$(command -v hc)" --s3-case "$pilot/S3" \
+  --s3-pi-prefix "$HOME/.local/share/hos/pi/1.10.0"
+```
+
+The Pi arm confirms native readiness, an empty supervisor transcript before
+dispatch, and the same generation-2 handback custody with zero model requests.
+A measured local-first S3 arm starts with no native cloud session. After the
+approved claim, the selected G2 holder needs a fresh native cloud enrollment
+bound to its reviewed checkpoint, with the original interrupted assignment and
+pending report preserved. The cloud-first arm needs the equivalent evidence at
+its G1 enrollment.

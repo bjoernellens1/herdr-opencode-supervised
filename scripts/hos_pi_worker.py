@@ -1181,6 +1181,12 @@ def unexecuted_tool_text(text):
 
 def normalized_output(lines, stream, session_id):
     error = False
+    reported = False
+
+    def emit(text):
+        print(json.dumps({"type": "text", "sessionID": session_id, "part": {"text": text}}),
+              file=stream, flush=True)
+
     for line in lines:
         try:
             row = json.loads(line)
@@ -1191,16 +1197,21 @@ def normalized_output(lines, stream, session_id):
         message = row.get("message", {})
         if message.get("role") != "assistant":
             continue
-        error |= message.get("stopReason") in {"error", "aborted"} or bool(message.get("errorMessage"))
+        stop = message.get("stopReason")
+        error |= stop in {"error", "aborted"} or bool(message.get("errorMessage"))
         parts = [part["text"] for part in message.get("content", [])
                  if part.get("type") == "text" and isinstance(part.get("text"), str)]
         if unexecuted_tool_text("\n".join(parts)):
             error = True
-            parts = ["Pi emitted an unexecuted tool call as text. Assignment failed."]
+            emit("Pi emitted an unexecuted tool call as text. Assignment failed.")
+            continue
+        if stop != "toolUse":
+            reported = any(text.strip() for text in parts)
         for text in parts:
-            print(json.dumps({"type": "text", "sessionID": session_id, "part": {"text": text}}),
-                  file=stream, flush=True)
-    return error
+            emit(text)
+    if not reported and not error:
+        emit("Pi ended without a final assistant report. Assignment failed.")
+    return error or not reported
 
 
 def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fds=(), shared_registration=None,

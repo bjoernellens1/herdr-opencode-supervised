@@ -224,6 +224,15 @@ class PiWorkerTests(unittest.TestCase):
                 else:
                     self.assertEqual(message, answer)
 
+    def test_pi_turn_requires_a_final_assistant_report(self):
+        for stop_reason, answer in (("stop", ""), ("toolUse", "I will inspect the worktree.")):
+            with self.subTest(stop_reason=stop_reason):
+                rows = [json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": stop_reason,
+                                   "content": [{"type": "text", "text": answer}]}})]
+                output = io.StringIO()
+                self.assertTrue(pi.normalized_output(rows, output, UUID))
+                self.assertIn("without a final assistant report", output.getvalue())
+
     def test_only_exact_initial_user_images_cross_the_relay(self):
         def image(url):
             return {"type": "image_url", "image_url": {"url": url}}

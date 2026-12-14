@@ -37,10 +37,31 @@ the connected destination core access to the originating terminal for native cal
 operations as part of the forwarded launch. The callback travels over that connection
 and needs a reachable source core. [Implicit parent resolution](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/api/run.rs#L116-L124), [Native callback grant](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/remote/run.rs#L15-L36), [Callback authorization](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/remote.rs#L628-L667)
 
-Real Mac-to-Strix qualification still requires authorized access to the destination's
-native peer endpoint, compatible installed cores and the intended project checkout.
-Managed HOS delegation additionally needs independent identity and authority checks for
-the selected core, terminal and checkout. [Herdr remote trust](https://github.com/herdrdev/herdr-core/blob/master/docs/security.md#remote-trust)
+## Private native Mac-to-Strix acceptance
+
+Run the reverse-direction fixture on the arm64 Mac with an already approved
+Strix SSH alias and trusted host key. Supply the absolute native Herdr 0.1.23
+executable path on each host. The fixture uses the existing binaries with
+disposable state and sockets.
+
+```bash
+python3 -B tests/fixtures/private_hc_mac_to_strix.py \
+  --source-hc /absolute/mac/hc --destination-hc /absolute/strix/hc \
+  --ssh-host approved-strix-alias
+```
+
+Append `--check-only` for the read-only SSH, architecture and binary version
+checks. For a staged run, keep `private_hc_routing.py` and
+`private_hc_delegation.py` beside the entry point.
+
+The run requires the same bare terminal address on both cores and proves
+that native qualified Send and Read reach only the Strix terminal. Direct
+reverse lookup is denied before a Mac terminal launches the child. After a
+private SSH relay cut, the original cores, Strix process and parent must
+match before the child can return a single tagged callback to the Mac.
+The fixture reports success after stopping both cores and removing scratch.
+Managed HOS authority and destination accelerator admission require their
+own qualification. [Herdr remote trust](https://github.com/herdrdev/herdr-core/blob/master/docs/security.md#remote-trust)
 
 ## Revision-pinned fixture
 
@@ -975,3 +996,12 @@ and persistent peer inventory were preserved.
 This verifies the authenticated terminal route on the two physical hosts.
 Managed worker spawn, Stop reconciliation after transport loss, and
 resource authority across the physical hosts remain separate gates.
+
+On 2026-12-14, the M5 Pro source and Strix Halo destination passed this
+fixture with Herdr 0.1.23 on both hosts. The qualified send reached the
+Strix terminal exactly once, while the Mac terminal with the same bare
+ID stayed separate. Strix could not read the Mac parent before the
+approved launch. The child retained its PID and parent across a private
+SSH cut and returned one callback after reconnect. The fixture removed
+both private cores and scratch directories. The private evidence receipt
+has SHA-256 `fa4a7c4bbf87578e81d99ab6056cf09c0893cdd82b69e75fe0923ab3ee4e672f`.

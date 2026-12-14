@@ -69,7 +69,7 @@ class InstallRoundTrip(unittest.TestCase):
                    "hos-gateway hos-mcp hos-acp hos-transcript-follow hos-context hos-context-eval "
                    "hos-cloud-resume hos-cloud-session-hook hos-handover-capture hos-plan-attribution "
                    "hos-managed-chat hos-managed-chat-sandbox hos-managed-acp hos-managed-acp-parent.py hos-pi-acp "
-                   "hos-pi-supervisor-bridge hos-native-report "
+                   "hos-pi-supervisor hos-pi-supervisor-bridge hos-native-report "
                    "hos-remote-scope "
                    "hos_pi_worker.py hos_gpu_activity.py hos_xdna_activity.py hos_overlap_measure.py")
         for n in scripts.split():
@@ -420,7 +420,7 @@ cat <<'STATUS'"""))
             self.assertEqual(os.readlink(bindir / n), str(lib / n))
         driver = repo / "scripts" / "hos_pi_worker.py"
         self.assertEqual((lib / driver.name).read_bytes(), driver.read_bytes())
-        for name in ("hos-pi-acp", "hos-pi-supervisor-bridge", "hos-native-report", "hos-remote-scope"):
+        for name in ("hos-pi-acp", "hos-pi-supervisor", "hos-pi-supervisor-bridge", "hos-native-report", "hos-remote-scope"):
             self.assertEqual((lib / name).read_bytes(), (repo / "scripts" / name).read_bytes())
             self.assertTrue(os.access(lib / name, os.X_OK))
         for name in ("hos-numbered-read.mjs", "hos-supervisor.mjs"):
@@ -431,7 +431,7 @@ cat <<'STATUS'"""))
         m = next((self.tmp / "state" / "repair-backups").iterdir()) / "manifest.txt"
         for rel in ("lib/hos-activate\t", "bin/hos-activate\t", "lib/hos-context\t", "lib/hos-context-eval\t",
                     "lib/hos_pi_worker.py\t", "lib/hos-numbered-read.mjs\t", "lib/hos-supervisor.mjs\t",
-                    "lib/hos-pi-supervisor-bridge\t", "lib/hos-remote-scope\t",
+                    "lib/hos-pi-supervisor\t", "lib/hos-pi-supervisor-bridge\t", "lib/hos-remote-scope\t",
                     "bin/hos-context\t", "bin/hos-context-eval\t",
                     "context/extensions.json\t", "context/claude-mem.json\t", "context/release-extensions.json\t"):
             self.assertIn(rel, m.read_text(), rel)

@@ -540,6 +540,8 @@ class NativeActivation(SupBase):
         def finish(fd, payload):
             self.assertEqual(os.fstat(fd).st_ino, kill.stat().st_ino)
             self.assertFalse(receipt.exists())
+            cancellation = self.call("activation-cancel-status", "--attempt", attempt["id"])
+            self.assertEqual((cancellation["state"], cancellation["terminal"]), ("reserved", "t9"))
             events.write_text("populated 0\nfrozen 0\n")
             return write(fd, payload)
 
@@ -632,7 +634,7 @@ class NativeActivation(SupBase):
         receipt = launcher.scope_exit_path(path)
         reached_unload = False
         native_write, native_empty = os.write, launcher.scope_empty
-        native_properties, native_finalize = launcher.scope_properties, launcher.finalize
+        native_properties = launcher.scope_properties
 
         def finish(fd, payload):
             nonlocal reached_unload
@@ -654,17 +656,19 @@ class NativeActivation(SupBase):
                 return {"LoadState": "not-found", "ActiveState": "inactive"}
             return native_properties(unit)
 
-        def interrupt_finalization(current, outcome, address=None):
-            if outcome == "absent":
-                self.assertEqual(launcher.scoped_json(receipt)["observation"], launcher.SCOPE_EXIT_REMOVED)
-                raise RuntimeError("fixture interrupted before controller finalization")
-            return native_finalize(current, outcome, address)
+        def interrupt_finalization(current, cancellation, evidence):
+            self.assertEqual(current["id"], attempt["id"])
+            self.assertEqual(cancellation["state"], "reserved")
+            self.assertEqual(evidence["observation"], launcher.SCOPE_EXIT_REMOVED)
+            self.assertEqual(launcher.scoped_json(receipt)["observation"], launcher.SCOPE_EXIT_REMOVED)
+            raise RuntimeError("fixture interrupted before controller finalization")
 
         with patch.object(launcher.os, "write", side_effect=finish) as stop, \
                 patch.object(launcher, "scope_empty", side_effect=empty), \
                 patch.object(launcher, "scope_properties", side_effect=properties):
-            with patch.object(launcher, "finalize", side_effect=interrupt_finalization):
+            with patch.object(launcher, "resolve_cancellation", side_effect=interrupt_finalization):
                 self.assertEqual(self.command(*reconcile, "--cancel-scope")["state"], "needs_reconciliation")
+            self.assertEqual(self.call("activation-cancel-status", "--attempt", attempt["id"])["state"], "reserved")
             self.assertEqual(self.command(*reconcile)["state"], "rolled_back")
             stop.assert_called_once()
         self.assertEqual(self.call("owner")["generation"], 3)
@@ -1032,7 +1036,7 @@ class NativeActivation(SupBase):
         self.assertEqual(self.command(*reconcile, "--cancel")["state"], "needs_reconciliation")
         self.assertFalse(any(row[0] == "terminal.kill" for row in self.cancel_calls))
         created = self.candidate["created_ms"]
-        self.finish()
+        self.finish("holder_lost")
         self.cancel_row_changes = {"created_ms": created + 1}
         self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
         self.assertEqual(self.call("owner")["state"], "activation_pending")

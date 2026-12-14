@@ -530,8 +530,8 @@ installed, attempt = sys.argv[1:3]
 main = runpy.run_path(installed)["main"]
 api = main.__globals__
 
-def crash(current, outcome, address=None):
-    if current["id"] != attempt or outcome != "absent" or address is not None:
+def verify_and_crash(current):
+    if current["id"] != attempt:
         raise RuntimeError("unexpected finalization at the private crash boundary")
     intent = api["launch_dir"]() / (attempt + ".json")
     receipt = api["scope_exit_path"](intent)
@@ -546,7 +546,20 @@ def crash(current, outcome, address=None):
                       "scope_exit_sha256": hashlib.sha256(receipt.read_bytes()).hexdigest()}), flush=True)
     os.kill(os.getpid(), signal.SIGKILL)
 
+def crash(current, outcome, address=None):
+    if outcome != "absent" or address is not None:
+        raise RuntimeError("unexpected legacy finalization at the private crash boundary")
+    verify_and_crash(current)
+
+def crash_cancellation(current, cancellation, evidence):
+    if cancellation["state"] != "reserved" or evidence["observation"] not in (
+        api["SCOPE_EXIT_EMPTY"], api["SCOPE_EXIT_REMOVED"],
+    ):
+        raise RuntimeError("unexpected cancellation resolution at the private crash boundary")
+    verify_and_crash(current)
+
 api["finalize"] = crash
+api["resolve_cancellation"] = crash_cancellation
 sys.exit(main(sys.argv[3:]))
 """
     return ["-c", wrapper, str(INSTALLED_ACTIVATION), attempt]

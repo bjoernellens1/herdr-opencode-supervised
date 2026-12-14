@@ -37,6 +37,22 @@ class PreparedTrial(Trial):
         real_controller = launcher.controller
 
         def watch_reserve(project, command, *args):
+            if command == "activation-launch-grant":
+                fail_unless(not hasattr(self, "submission_id"), "launcher requested more than one dispatch grant")
+                staged = json.loads(self.path.read_bytes())
+                current = real_controller(project, "activation-launch-status", "--attempt", staged["id"])
+                early_terminal = launcher.hc("ls", "--all", "--json")
+                fail_unless(current["state"] == "prepared" and current["submission_id"] is None
+                            and launcher.scope_intent(staged) == launcher.scope_intent(self.prepared)
+                            and staged["phase"] == "submitted" and staged["terminal"] is None
+                            and early_terminal.returncode == 0 and json.loads(early_terminal.stdout).get("terminals") == [],
+                            "dispatch was possible before the durable launch grant")
+                reply = real_controller(project, command, *args)
+                self.submission_id = reply["launch"]["submission_id"]
+                fail_unless(reply["granted"] is True and reply["launch"]["state"] == "submitted"
+                            and self.submission_id,
+                            "the controller did not grant the one exact native dispatch")
+                return reply
             if command != "activation-reserve":
                 return real_controller(project, command, *args)
             fail_unless(not hasattr(self, "prepared"), "launcher tried to reserve more than once")
@@ -47,10 +63,13 @@ class PreparedTrial(Trial):
             expected = {"id": attempt_id, "project": PROJECT, "generation": 2, "local_holder": LOCAL,
                         "backend": "gpu", "profile": "q8"}
             early_terminal = launcher.hc("ls", "--all", "--json")
+            pin = json.loads(args[args.index("--launch-pin") + 1])
             mode = self.path.lstat().st_mode
             fail_unless(project == PROJECT and all(intent.get(key) == value for key, value in expected.items())
                         and intent["phase"] == "prepared" and intent["terminal"] is None
                         and intent["core"] == launcher.core_id() and intent["root"] == str(self.checkout)
+                        and pin == {"core": intent["core"],
+                                    "intent_sha256": hashlib.sha256(launcher.scope_intent(intent).encode()).hexdigest()}
                         and str(activation.SCRIPTS / "hos") in intent["argv"]
                         and stat.S_ISREG(mode) and stat.S_IMODE(mode) == 0o600
                         and early_terminal.returncode == 0 and json.loads(early_terminal.stdout).get("terminals") == [],
@@ -66,11 +85,13 @@ class PreparedTrial(Trial):
                             "intent was observed after the controller had already reserved")
                 reply = real_controller(project, command, *args)
                 reserved = reply.get("attempt") or {}
+                launch = real_controller(project, "activation-launch-status", "--attempt", attempt_id)
                 row = db.execute("SELECT state,terminal FROM activations WHERE id=?", (attempt_id,)).fetchone()
                 after = owner()
             fail_unless(reply["status"] == "reserved" and reserved["state"] == "reserved"
                         and all(reserved.get(key) == value for key, value in expected.items())
                         and row == ("reserved", None) and after == (CLOUD, 2, "activation_pending", LOCAL)
+                        and launch == {**expected, **pin, "state": "prepared", "submission_id": None}
                         and self.path.read_bytes() == raw,
                         "controller reservation did not match the still-prepared intent")
             self.witness = {"prepared_sha256": hashlib.sha256(raw).hexdigest(),
@@ -84,12 +105,16 @@ class PreparedTrial(Trial):
 
     def continue_once(self, root, worker, env, native, controller, attempt):
         terminal = native("get", attempt["terminal"], "--json")
-        fail_unless(self.path.is_file() and json.loads(self.path.read_bytes()) ==
-                    {**self.prepared, "phase": "submitted", "terminal": attempt["terminal"]}
+        launch = controller("activation-launch-status", "--attempt", attempt["id"])
+        staged = json.loads(self.path.read_bytes())
+        fail_unless(self.launcher.scope_intent(staged) == self.launcher.scope_intent(self.prepared)
+                    and staged["phase"] == "submitted" and staged["terminal"] == attempt["terminal"]
+                    and launch["state"] == "ready" and launch["submission_id"] == self.submission_id
                     and self.launcher.matching_terminal(attempt, self.prepared, terminal),
                     "the native terminal did not match the exact prepared scope")
         result = super().continue_once(root, worker, env, native, controller, attempt)
-        return {**result, "pre_reservation_intent": {**self.witness, "matches_native_terminal": True}}
+        return {**result, "pre_reservation_intent": {**self.witness, "matches_native_terminal": True,
+                                                      "one_grant_before_native_launch": True}}
 
 
 def main():

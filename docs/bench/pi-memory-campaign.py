@@ -50,6 +50,16 @@ COMMON_CONTEXT = (
 )
 
 
+BARE_JSON_CONTEXT = (
+    "Your final visible reply is read by a strict JSON parser. "
+    "Return exactly one bare JSON object, starting with { and ending with }. "
+    "Do not wrap it in Markdown fences, add a label, or write any prose outside the object.\n"
+)
+
+
+def common_context(bare_json):
+    return COMMON_CONTEXT + BARE_JSON_CONTEXT if bare_json else COMMON_CONTEXT
+
 def require(condition, detail):
     if not condition:
         raise RuntimeError(detail)
@@ -111,13 +121,14 @@ def implementation_pins():
     return {str(path.relative_to(ROOT)): sha(path.read_bytes()) for path in paths}
 
 
-def prepare(out, package, models=None):
+def prepare(out, package, models=None, *, bare_json=False):
+    common = common_context(bare_json)
     pin, _ = package_pin(package)
     weights = GUFO["check_inputs"](out, IMAGE, models, "pi-memory") if models is not None else None
     packets = context_packets()
     retrieval_pins = {}
     for task, (packet, metadata) in packets.items():
-        retrieval_pins[task] = {**metadata, "context_sha256": sha((COMMON_CONTEXT + packet).encode())}
+        retrieval_pins[task] = {**metadata, "context_sha256": sha((common + packet).encode())}
     protocol = {
         "provider": "reserved-local-gufo" if models is not None else "scripted-cpu",
         "source_revision": REVISION, "runtime": pin, "image": IMAGE, "build": BUILD,
@@ -125,10 +136,10 @@ def prepare(out, package, models=None):
         "context": CONTEXT, "slots": 1, "quantization": "q4", "speculation": "mtp",
         "temperature": 0, "effort": "medium", "seed": PI["SEED"],
         "max_output_tokens": OUTPUT, "max_requests_per_arm": STEPS, "arm_timeout_s": TIMEOUT,
-        "tools": list(TOOLS), "cache_prompt": False, "cache_persist": False,
+        "tools": list(TOOLS), "cache_prompt": False, "cache_persist": False, "bare_json": bare_json,
         "implementation_sha256": implementation_pins(),
         "retrieval": {"method": "BM25 over frozen current-source windows", "max_source_bytes": retrieval.BYTE_BUDGET,
-                      "baseline_sha256": sha(COMMON_CONTEXT.encode()), "memory": retrieval_pins},
+                      "baseline_sha256": sha(common.encode()), "memory": retrieval_pins},
         "manual_handover": "outside scope of these cold source-evaluation turns",
     }
     with tempfile.TemporaryDirectory(prefix="hos-memory-prepare-") as temporary:
@@ -140,7 +151,7 @@ def prepare(out, package, models=None):
     (out / "runs").mkdir(mode=0o700)
     (out / "interrupted").mkdir(mode=0o700)
     for task, (packet, _) in packets.items():
-        (out / "memory" / f"{task}.txt").write_text(COMMON_CONTEXT + packet, encoding="utf-8")
+        (out / "memory" / f"{task}.txt").write_text(common + packet, encoding="utf-8")
     return result
 
 
@@ -153,6 +164,9 @@ def schedule(out, manifest_sha256):
     require(sha(protocol) == manifest["protocol_sha256"], "the frozen experiment protocol changed")
     protocol = json.loads(protocol)
     require(protocol["implementation_sha256"] == implementation_pins(), "the frozen benchmark implementation changed")
+    require(type(protocol["bare_json"]) is bool and
+            sha(common_context(protocol["bare_json"]).encode()) == protocol["retrieval"]["baseline_sha256"],
+            "the frozen baseline context changed")
     SCORER["campaign_pairs"](manifest, "baseline")
     require(manifest["arms"] == list(ARMS) and len(manifest["pairs"]) == len(TASKS)
             and [(pair["task"], pair["order"]) for pair in manifest["pairs"]]
@@ -435,6 +449,7 @@ def launch_batch(out, manifest, protocol, package, digest, limit, retry):
     require(not any(hos["shared_active"](key) for key in ("npu", "gpu")), "a shared accelerator is still active")
     floor = max(16, hos["mem_floor_gib"](hos["host_env"]()))
     source = archive()
+    common = common_context(protocol["bare_json"])
     sessions = {row["native_session"] for row in completed}
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, GUFO["interrupt"])
@@ -465,7 +480,7 @@ def launch_batch(out, manifest, protocol, package, digest, limit, retry):
             for pair, arm in chosen:
                 task = pair["task"]
                 prompt = (out / "prompts" / f"{task}.txt").read_text()
-                context = COMMON_CONTEXT if arm == "baseline" else (out / "memory" / f"{task}.txt").read_text()
+                context = common if arm == "baseline" else (out / "memory" / f"{task}.txt").read_text()
                 stage = out / "runs" / f".pending-{slot_id(pair, arm)}"
                 stage.mkdir(mode=0o700)
                 usage, elapsed, session, ids, reason = run_turn(
@@ -485,11 +500,12 @@ def launch_batch(out, manifest, protocol, package, digest, limit, retry):
     require(GUFO["check_inputs"](out, IMAGE, models, "pi-memory") == protocol["weights"], "model files changed during the batch")
 
 
-def scripted_smoke(package):
+def scripted_smoke(package, *, bare_json=False):
+    common = common_context(bare_json)
     _, extension = package_pin(package)
     with tempfile.TemporaryDirectory(prefix="pi-memory-smoke-") as directory:
         out = Path(directory) / "campaign"
-        pins = prepare(out, package)
+        pins = prepare(out, package, bare_json=bare_json)
         manifest, _ = schedule(out, pins["manifest_sha256"])
         pair = manifest["pairs"][0]
         task = pair["task"]
@@ -531,7 +547,7 @@ def scripted_smoke(package):
             thread.start()
             try:
                 for arm in pair["order"]:
-                    context = COMMON_CONTEXT if arm == "baseline" else (out / "memory" / f"{task}.txt").read_text()
+                    context = common if arm == "baseline" else (out / "memory" / f"{task}.txt").read_text()
                     stage = out / "runs" / f".pending-{slot_id(pair, arm)}"
                     stage.mkdir(mode=0o700)
                     usage, elapsed, session, ids, reason = run_turn(stage, source, package, extension, prompt, context,
@@ -574,6 +590,8 @@ def main():
             command.add_argument("--pi-package", type=Path, required=True)
         if name == "prepare":
             command.add_argument("--models", type=Path, required=True)
+        if name in {"prepare", "smoke"}:
+            command.add_argument("--bare-json", action="store_true", help="pin an explicit bare-JSON instruction in both arms")
         if name in {"run", "score"}:
             command.add_argument("--manifest-sha256", required=True)
         if name == "run":
@@ -584,11 +602,12 @@ def main():
         args.pi_package = args.pi_package.resolve(strict=True)
     os.umask(0o077)
     if args.mode == "smoke":
-        print(json.dumps(scripted_smoke(args.pi_package), indent=2))
+        print(json.dumps(scripted_smoke(args.pi_package, bare_json=args.bare_json), indent=2))
         return
     require(args.out.is_absolute() and args.out.resolve() == args.out, "use a canonical absolute campaign directory")
     if args.mode == "prepare":
-        print(json.dumps(prepare(args.out, args.pi_package, args.models.resolve(strict=True)), indent=2))
+        print(json.dumps(prepare(args.out, args.pi_package, args.models.resolve(strict=True),
+                                 bare_json=args.bare_json), indent=2))
         return
     manifest, protocol = schedule(args.out, args.manifest_sha256)
     descriptor = os.open(args.out / "campaign.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)

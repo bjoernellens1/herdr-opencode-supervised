@@ -51,6 +51,20 @@ class PiMemoryCampaignTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "retrieval packet changed"):
             CAMPAIGN["schedule"](self.out, self.digest)
 
+    def test_bare_json_opt_in_pins_the_same_instruction_in_both_arms(self):
+        separate = self.out.with_name("bare-json")
+        with patch.dict(CAMPAIGN["prepare"].__globals__, package_pin=lambda _: ({"pi_version": "fixture"}, b"")):
+            prepared = CAMPAIGN["prepare"](separate, Path("/unused"), bare_json=True)
+        manifest, protocol = CAMPAIGN["schedule"](separate, prepared["manifest_sha256"])
+        self.assertNotEqual(prepared["manifest_sha256"], self.digest)
+        self.assertEqual(manifest["pairs"], self.manifest["pairs"])
+        common = CAMPAIGN["common_context"](True)
+        self.assertTrue(protocol["bare_json"])
+        self.assertIn("Do not wrap it in Markdown fences", common)
+        self.assertEqual(protocol["retrieval"]["baseline_sha256"], CAMPAIGN["sha"](common.encode()))
+        for task in manifest["pairs"]:
+            self.assertTrue((separate / "memory" / f"{task['task']}.txt").read_text().startswith(common))
+
     def test_resume_publishes_sealed_slot_and_preserves_partial_attempt(self):
         pair = self.manifest["pairs"][0]
         baseline = self.seal(pair, "baseline")

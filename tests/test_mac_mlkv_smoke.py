@@ -8,10 +8,11 @@ import json
 from pathlib import Path
 import runpy
 import signal
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "docs/bench/mac-mlkv-smoke.py"
@@ -21,6 +22,7 @@ SPEC.loader.exec_module(MAC)
 ANE_SPEC = importlib.util.spec_from_file_location("mac_ane_bench", SCRIPT.with_name("mac-ane-bench.py"))
 ANE = importlib.util.module_from_spec(ANE_SPEC)
 ANE_SPEC.loader.exec_module(ANE)
+WARM_INSTANCE = "857060a2-537b-499e-9f7e-f2bf81a2b47a"
 
 
 class MacMLKVSmoke(unittest.TestCase):
@@ -225,6 +227,119 @@ class MacMLKVSmoke(unittest.TestCase):
                 MAC.score(native_line(result | changed))
         with self.assertRaisesRegex(ValueError, "one native generation result"):
             MAC.score("\n".join([native_line(result), native_line(result)]))
+
+    def test_warm_requests_require_one_instance_and_natural_idle_exit(self):
+        warm = MAC.WarmMarkers()
+        child = SimpleNamespace(pid=413, stdin=io.BytesIO())
+        identity = {"pid": child.pid, "instance": WARM_INSTANCE}
+        now = 100.0
+        with tempfile.TemporaryFile() as log, patch.object(MAC.time, "monotonic", side_effect=lambda: now):
+            def emit(tag, **row):
+                log.write((f"HOS_MLKV_WARM_{tag} " + json.dumps({**identity, **row}) + "\n").encode())
+                log.flush()
+
+            emit("READY")
+            warm.advance(log.fileno(), child)
+            self.assertEqual(child.stdin.getvalue(), b"first\n")
+            now += 1
+            emit("RESULT", request="first", prompt_tokens=40, token_ids=[1], answer="LIME")
+            warm.advance(log.fileno(), child)
+            self.assertEqual(child.stdin.getvalue(), b"first\n")
+            now += MAC.WARM_GAP_SECONDS
+            warm.advance(log.fileno(), child)
+            self.assertEqual(child.stdin.getvalue(), b"first\nsecond\n")
+            now += 1
+            emit("RESULT", request="second", prompt_tokens=41, token_ids=[2], answer="MINT")
+            warm.advance(log.fileno(), child)
+            with self.assertRaisesRegex(ValueError, "complete two-request"):
+                warm.evidence()
+            emit("IDLE", idle_ms=3001)
+            warm.capture(log.fileno(), child.pid)
+        receipt = warm.evidence()
+        self.assertEqual((receipt["pid"], receipt["instance"], receipt["idle_ms"]), (413, WARM_INSTANCE, 3001))
+        self.assertEqual([turn["answer"] for turn in receipt["requests"]], ["LIME", "MINT"])
+        self.assertEqual([turn["request_wall_seconds"] for turn in receipt["requests"]], [1, 1])
+        self.assertEqual(receipt["between_requests_seconds"], MAC.WARM_GAP_SECONDS)
+
+    def test_warm_protocol_refuses_new_instance_wrong_answer_and_early_eviction(self):
+        child = SimpleNamespace(pid=413, stdin=io.BytesIO())
+        identity = {"pid": child.pid, "instance": WARM_INSTANCE}
+        marker = {"request": "first", "prompt_tokens": 40, "token_ids": [1], "answer": "LIME"}
+        cases = (
+            ("READY", {}, "one exact native model instance"),
+            ("RESULT", {**marker, "instance": "95383359-b1cc-4ceb-89d4-62ab00c7f87a"}, "changed model instance"),
+            ("RESULT", {**marker, "answer": "MINT"}, "exact answer"),
+            ("IDLE", {"idle_ms": 3001}, "expected native idle expiry"),
+        )
+        for tag, row, detail in cases:
+            with self.subTest(tag=tag, row=row), tempfile.TemporaryFile() as log:
+                warm = MAC.WarmMarkers()
+                log.write(("HOS_MLKV_WARM_READY " + json.dumps(identity) + "\n").encode())
+                log.flush()
+                warm.advance(log.fileno(), child)
+                log.write((f"HOS_MLKV_WARM_{tag} " + json.dumps({**identity, **row}) + "\n").encode())
+                log.flush()
+                with self.assertRaisesRegex(ValueError, detail):
+                    warm.capture(log.fileno(), child.pid)
+
+    def test_warm_lease_loss_reaps_original_child_without_admitting_next_request(self):
+        scratch, evidence = self.root / "scratch", self.root / "evidence"
+        scratch.mkdir()
+        evidence.mkdir()
+        binary = self.root / "native"
+        runner_bytes = b"synthetic executable"
+        binary.write_bytes(runner_bytes)
+        receipt = {}
+        child = MagicMock(pid=91051)
+        child.__enter__.return_value = child
+        child.poll.side_effect = [None, None, -signal.SIGTERM, -signal.SIGTERM]
+        warm = Mock()
+        previous = self.root / "old-lease"
+
+        def replace_lease(pid):
+            self.assertEqual(pid, child.pid)
+            self.lease.rename(previous)
+            self.lease.mkdir()
+
+        with patch.object(MAC, "require_normal_pressure"), patch.object(MAC.subprocess, "Popen", return_value=child), \
+                patch.object(MAC.os, "killpg") as stopped:
+            with self.assertRaisesRegex(ValueError, "changed owner"), MAC.managed_admission() as admission:
+                MAC.run_child(binary, scratch, evidence, receipt, observe=replace_lease, admission=admission,
+                              warm=warm, runner_sha256=hashlib.sha256(runner_bytes).hexdigest())
+        self.assertTrue(receipt["child_reaped"])
+        self.assertTrue(self.lease.is_dir())
+        self.assertTrue(previous.is_dir())
+        warm.advance.assert_not_called()
+        stopped.assert_called_once_with(child.pid, signal.SIGTERM)
+
+    def test_warm_controller_reaps_its_private_scripted_runner_before_acceptance(self):
+        sandbox, runner = self.root / "sandbox", self.root / "runner"
+        sandbox.write_text(f"#!{sys.executable}\nimport os, sys\nos.execv(sys.argv[3], sys.argv[3:])\n")
+        runner.write_text(f"""#!{sys.executable}
+import json, os, sys, select
+assert sys.argv[-1] == "--warm-markers"
+identity = {{"pid": os.getpid(), "instance": "{WARM_INSTANCE}"}}
+def emit(tag, **row):
+    print("HOS_MLKV_WARM_" + tag, json.dumps(identity | row), flush=True)
+emit("READY")
+for request, answer in (("first", "LIME"), ("second", "MINT")):
+    assert sys.stdin.readline().strip() == request
+    emit("RESULT", request=request, answer=answer, prompt_tokens=40, token_ids=[1])
+assert not select.select([sys.stdin], [], [], 0.1)[0]
+emit("IDLE", idle_ms=3000)
+""")
+        sandbox.chmod(0o700)
+        runner.chmod(0o700)
+        args = SimpleNamespace(runner=runner, runner_sha256=hashlib.sha256(runner.read_bytes()).hexdigest(),
+                               evidence_dir=self.root / "evidence", model_dir=self.root, tokenizer_dir=self.root)
+        with patch.object(MAC, "SANDBOX", str(sandbox)), patch.object(MAC, "stage_files"), \
+                patch.object(MAC, "require_normal_pressure"):
+            MAC.warm_smoke(args)
+        receipt = json.loads((args.evidence_dir / "receipt.json").read_bytes())
+        self.assertTrue(all(receipt[key] for key in ("accepted", "child_reaped", "lease_released", "scratch_removed")))
+        self.assertEqual(receipt["warm"]["pid"], receipt["child_pid"])
+        self.assertEqual(receipt["warm"]["instance"], WARM_INSTANCE)
+        self.assertFalse(self.lease.exists())
 
     def test_manifest_has_only_the_selected_payload(self):
         pins = json.loads(MAC.PINS.read_text())

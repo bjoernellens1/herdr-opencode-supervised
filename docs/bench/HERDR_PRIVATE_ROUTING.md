@@ -1082,6 +1082,16 @@ python3 -B tests/fixtures/private_hc_authenticated_partition.py \
 The same run can include the patched loopback board with
 `--agenttrail-cli /absolute/path/to/agenttrail.mjs`.
 
+### Distributed authority release scope
+
+Keep one authoritative HOS ledger for remote workers. The physical Linux
+pair verified stale-holder rejection, one successor acknowledgment, and
+preserved original report provenance after a transport cut. The generation
+change was recorded by the original source ledger. Automatic transfer
+between independently running controllers remains disabled. Its acceptance
+requires proving that a replacement source can recover the same authority
+after a partition without permitting either side to dispatch twice.
+
 ## Authenticated physical route
 
 On 2026-12-12, a private Linux Herdr core connected to a private MacBook

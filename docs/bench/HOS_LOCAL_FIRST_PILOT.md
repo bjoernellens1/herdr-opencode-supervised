@@ -144,6 +144,22 @@ and verified the installed profile digest. The frozen verifier rejected the
 explorer's disallowed compound shell call, which HOS denied. The run stays
 rejected and outside the blinded comparison.
 
+### Delivery decision
+
+Keep cloud-first as the default. The strict physical Pi E1 arm was rejected.
+The physical S3 local-first arm completed two native Pi 1.10.0 requests with
+zero cloud requests during generation 1. It released the Gufo scope before
+the separate reservation, preserved the exact dirty patch and waiting
+experiment, fenced the old retry approval, and rejected the stale checkpoint.
+A scripted Codex provider then enrolled a fresh native session at generation
+2 and acknowledged the pending report. The redacted custody receipt SHA-256
+is `1fdb44b9cce8a86555f308aec4ae58d5e2bf1fad2e51c52e6852cb5e87538376`.
+
+The authenticated cloud-first S3 turn and the physical local-first custody
+check provide separate evidence. A matched comparison still needs an
+authenticated local-first G2 turn and independent grading against the frozen
+rubric. Resume that comparison when it can change the deployment decision.
+
 ## Run and score
 
 Use `cloud-only` for the cloud-first arm with the enrolled cloud supervisor at

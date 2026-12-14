@@ -550,6 +550,15 @@ Herdr 0.1.23 and OpenCode 2.5.1 with zero inference requests.
 
 ## Approved cloud handback (F6)
 
+Release the operator-approved handback path. The native Codex launcher resumed
+the original authenticated thread and acknowledged its pending report. A
+second run acknowledged a real worker report after that worker finished. Both
+used synthetic quota and takeover events in a private ledger. Keep automatic
+resume disabled for daily operation. Natural provider transitions and
+authenticated continuation with a still-running worker on the installed shared
+gateway remain unqualified.
+See [the linked authenticated runs](#linked-authenticated-codex-handback).
+
 Use the approved checkpoint to carry active assignments, native session IDs and pending decisions
 back to the cloud. The local holder saves it at its current generation with `handover-save`.
 Set `HOS_HANDOVER_ARTIFACT_ROOT` to the approved plan and evidence root for checkpoint verification.

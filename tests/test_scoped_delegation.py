@@ -1,8 +1,10 @@
 import hashlib
 import json
 import os
+import socketserver
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,22 +23,43 @@ root = Path(__file__).parent
 args = sys.argv[1:]
 if args[:2] == ['server', 'status']:
     print(json.dumps({'core': {'id': '0' * 32}}))
-elif args[0] == 'run':
-    row = {'address': 't42', 'name': args[args.index('--name') + 1], 'cwd': args[args.index('--cwd') + 1],
-           'argv': args[args.index('--') + 1:],
-           'parent': args[args.index('--parent') + 1] if '--parent' in args else None,
-           'labels': dict(args[i + 1].split('=', 1) for i in range(len(args)) if args[i] == '--label')}
-    with (root / 'runs').open('a') as log:
-        log.write(json.dumps(args) + '\\n')
-    (root / 't42.json').write_text(json.dumps(row))
-    if (root / 'lost-reply').exists():
-        sys.exit(1)
-    print(json.dumps({'address': 't42'}))
 elif args[0] == 'get':
     print((root / (args[1] + '.json')).read_text())
 else:
     sys.exit(2)
 '''
+
+
+class NativeSpawnPeer(socketserver.StreamRequestHandler):
+    def handle(self):
+        root = self.server.root
+        attested = False
+        while raw := self.rfile.readline():
+            request = json.loads(raw)
+            params = request["params"]
+            if request["method"] == "server.status":
+                result = {"core": {"id": self.server.core}}
+                attested = True
+                if replacement := getattr(self.server, "replacement", None):
+                    endpoint = Path(self.server.server_address)
+                    endpoint.rename(endpoint.with_name("retired.sock"))
+                    os.link(replacement, endpoint)
+                    self.server.replacement = None
+            elif request["method"] == "terminal.get":
+                result = json.loads((root / (params["terminal"] + ".json")).read_text())
+            elif request["method"] == "terminal.run":
+                if not attested or "on" in params:
+                    raise AssertionError("local spawn did not use an attested connection")
+                with (root / "runs").open("a") as log:
+                    print(json.dumps(params), file=log)
+                row = {**params, "address": "t42"}
+                (root / "t42.json").write_text(json.dumps(row))
+                if (root / "lost-reply").exists():
+                    return
+                result = {"address": "t42"}
+            else:
+                raise AssertionError(f"unexpected Herdr method {request['method']}")
+            self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode() + b"\n")
 
 
 class ScopedDelegation(SupBase):
@@ -61,6 +84,14 @@ class ScopedDelegation(SupBase):
         self.env.update(HOS_HC=str(native), HOS_SUPERVISOR_PROJECT=self.project,
                         HOS_SUPERVISOR_ID=self.holder, HOS_SUPERVISOR_GEN="1",
                         HOS_MCP_PROJECT_ROOT=str(self.checkout), HOS_MCP_DELEGATION_WORKTREE=str(self.worktree))
+        endpoint = self.root / "core.sock"
+        peer = socketserver.ThreadingUnixStreamServer(str(endpoint), NativeSpawnPeer)
+        peer.root, peer.core = self.root, "0" * 32
+        self.addCleanup(peer.server_close)
+        self.addCleanup(peer.shutdown)
+        threading.Thread(target=peer.serve_forever, kwargs={"poll_interval": .02}, daemon=True).start()
+        self.peer = peer
+        self.env["HC_SOCKET"] = str(endpoint)
         self.env.pop("HOS_MCP_LOCAL_SUPERVISOR", None)
         self.arguments = {"action_id": "spawn-0001", "role": "reviewer", "name": "review",
                           "task": "Review the checkout.", "expected_head": self.head}
@@ -135,14 +166,47 @@ class ScopedDelegation(SupBase):
             results = list(pool.map(lambda _: self.call()["result"], range(2)))
         self.assertTrue(all(not result["isError"] for result in results))
         self.assertEqual(len(self.runs()), 1)
-        argv = self.runs()[0]
-        self.assertEqual(argv[argv.index("--cwd") + 1], str(self.worktree))
-        self.assertIn("hos-project=" + self.project, argv)
-        self.assertIn("hos-action=" + self.arguments["action_id"], argv)
-        self.assertIn("Required checkout HEAD: " + self.head, argv[-1])
+        params = self.runs()[0]
+        self.assertEqual(params["cwd"], str(self.worktree))
+        self.assertEqual(params["labels"]["hos-project"], self.project)
+        self.assertEqual(params["labels"]["hos-action"], self.arguments["action_id"])
+        self.assertIn("Required checkout HEAD: " + self.head, params["argv"][-1])
+        self.assertTrue(params["no_parent"] and params["no_notify"])
+        self.assertNotIn("on", params)
         self.assertEqual(self.sup_json("action-status", self.arguments["action_id"])["reference"], "0" * 32 + ":t42")
         self.assertFalse(self.call()["result"]["isError"])
         self.assertEqual(len(self.runs()), 1)
+
+    def test_changed_herdr_peer_after_cli_preflight_leaves_the_effect_absent(self):
+        self.approve()
+        self.peer.core = "f" * 32
+        result = self.call()["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("connected Herdr core differs", result["content"][0]["text"])
+        self.assertEqual(self.runs(), [])
+        self.assertEqual(self.sup_json("action-status", self.arguments["action_id"])["state"], "absent")
+
+    def test_spawn_keeps_the_approved_connection_if_the_socket_path_is_replaced(self):
+        self.approve()
+        root = self.root / "replacement"
+        root.mkdir()
+        path = root / "core.sock"
+        with socketserver.ThreadingUnixStreamServer(str(path), NativeSpawnPeer) as replacement:
+            replacement.root, replacement.core = root, "f" * 32
+            worker = threading.Thread(target=replacement.serve_forever, kwargs={"poll_interval": .02})
+            worker.start()
+            try:
+                self.peer.replacement = path
+                result = self.call()["result"]
+                self.assertFalse(result["isError"], result)
+                self.assertIsNone(self.peer.replacement)
+                self.assertEqual(len(self.runs()), 1)
+                self.assertFalse((root / "runs").exists())
+                self.assertEqual(self.sup_json("action-status", self.arguments["action_id"])["reference"],
+                                 self.peer.core + ":t42")
+            finally:
+                replacement.shutdown()
+                worker.join()
 
     def test_lost_native_response_is_uncertain_and_never_redispatched(self):
         self.approve()
@@ -179,10 +243,12 @@ class ScopedDelegation(SupBase):
         (self.root / (native_id + ".json")).write_text(json.dumps(parent))
         launch = self.call(env=local_env)["result"]
         self.assertFalse(launch["isError"], launch)
-        argv = self.runs()[0]
-        self.assertEqual(argv[argv.index("--parent") + 1], native_id)
-        self.assertIn("_managed-worker", argv)
-        request = json.loads(argv[-1].removeprefix("--request="))
+        params = self.runs()[0]
+        self.assertEqual(params["parent"], native_id)
+        self.assertEqual(params["caller"], native_id)
+        self.assertTrue(params["outlive_parent"])
+        self.assertIn("_managed-worker", params["argv"])
+        request = json.loads(params["argv"][-1].removeprefix("--request="))
         self.assertEqual((request["mode"], request["expected_head"], request["activation_id"]),
                          ("shared-gpu-q8", self.head, attempt["id"]))
 
@@ -232,10 +298,10 @@ class ScopedDelegation(SupBase):
         self.approve(holder=env["HOS_SUPERVISOR_ID"], generation=2, local_parent=pin, **fields)
         received = self.call(args=args, env=env)["result"]
         self.assertFalse(received["isError"], received)
-        argv, = self.runs()
-        request = json.loads(argv[-1].removeprefix("--request="))
+        params, = self.runs()
+        request = json.loads(params["argv"][-1].removeprefix("--request="))
         self.assertEqual(request["local_parent"], pin)
-        self.assertEqual(argv[argv.index("--parent") + 1], pin["terminal"])
+        self.assertEqual(params["parent"], pin["terminal"])
         action = self.sup_json("action-status", args["action_id"])
         self.assertEqual(action["reference"], "0" * 32 + ":t42")
         self.assertEqual(hos.managed_worker_payload_digest(request), action["payload_sha256"])
@@ -257,7 +323,7 @@ class ScopedDelegation(SupBase):
                     hos.verify_managed_parent(request, activation, 2)
         parent_path.write_text(json.dumps({**parent, "pid": os.getppid()}))
         self.assertTrue(self.call(args=args, env=env)["result"]["isError"])
-        self.assertEqual(self.runs(), [argv])
+        self.assertEqual(self.runs(), [params])
 
     def test_native_npu_report_refuses_an_active_npu_parent(self):
         env, _, _, _, _ = self.native_npu_parent("npu")

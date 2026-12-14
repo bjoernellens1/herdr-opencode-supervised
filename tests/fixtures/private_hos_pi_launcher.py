@@ -735,20 +735,6 @@ def registration_headers(hos, name, token):
     return dict(zip(hos.PI_SHARED_HEADERS, (name, token)))
 
 
-def interrupted_scoped_spawn(argv):
-    if argv[:5] != ["run", "--json", "--bg", "--name", SCOPED_SEED_NAME]:
-        os.execv(HC, [HC, *argv])
-    caller = os.getppid()
-    result = run(HC, *argv)
-    checkpoint = Path.home() / ".pi-dispatch-before-reply.json"
-    with checkpoint.open("x") as stream:
-        json.dump({"argv": argv, "receipt": json.loads(result.stdout)}, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.kill(caller, signal.SIGKILL)
-    return 0
-
-
 def check_stale_owner(hos, host, checkout):
     owner = hos.pi_shared_owner()
     token = "9" * 32
@@ -770,6 +756,8 @@ def check_stale_owner(hos, host, checkout):
 
 def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight_worker_death=False,
                  same_owner_worker_death=False, report_commit_reply_loss=False, physical_handoff=False):
+    from private_hos_spawn_transport import spawn_fault
+
     project, cloud, local = "native-pi-fixture", "codex:pi-fixture", "local-supervisor"
     role = "explorer" if physical_handoff else "documenter"
     host.effort = "medium"
@@ -837,38 +825,38 @@ def scoped_trial(hos, host, repo, checkout, *, inflight_handback=False, inflight
             and not requests(), "A legacy approval authorized Pi without a candidate review")
     seed = arguments("pi-seed", SCOPED_SEED_NAME, SEED)
     approved = authorize(seed, cloud_env)
-    wrapper = Path.home() / "hc-drop-dispatch-reply"
-    wrapper.write_text(f'#!/bin/sh\nexec /usr/bin/python3 -B {SELF} --hc-dispatch-fault "$@"\n')
-    wrapper.chmod(0o700)
-    fault_env = dict(cloud_env, HOS_HC=str(wrapper))
-    spawn(seed, fault_env, interrupt=True)
-    checkpoint = json.loads((Path.home() / ".pi-dispatch-before-reply.json").read_text())
-    address = checkpoint["receipt"]["address"]
-    reference = f"{core}:{address}"
-    held = controller("action-status", seed["action_id"])
-    native = json.loads(run(HC, "get", address, "--json").stdout)
-    expected_labels = {"hos-project": project, "hos-action": seed["action_id"], "hos-worktree": target.split(":")[2]}
-    require(held["state"] == "reserved" and held["reference"] is None
-            and held["payload_sha256"] == approved["payload_sha256"]
-            and native["address"] == address and native["name"] == seed["name"] and native["cwd"] == str(checkout)
-            and native["state"] == "live" and native["labels"] == expected_labels
-            and native["argv"] == checkpoint["argv"][checkpoint["argv"].index("--") + 1:]
-            and json.loads(run(HC, "server", "status", "--json").stdout)["core"]["id"] == core,
-            "The pending approval did not match exactly one live native Pi dispatch")
-    wait_for(lambda: host.held(host.lease_names[-1]), "The live Pi worker did not acquire its private worktree lock")
-    require(spawn(seed, fault_env) == held
-            and controller("transfer", "--to", "codex:successor", check=False).returncode == 4
-            and not requests() and not hos.shared_registry() and not controller("inbox")
-            and controller("pi-custody", seed["action_id"], check=False).returncode == 2,
-            "An uncommitted Pi dispatch ran inference, published evidence, or allowed transfer")
-    pin = ("--holder", cloud, "--generation", "1")
-    resolution = ("action-resolve", seed["action_id"], *pin, "--outcome", "applied", "--reference", reference)
-    first = controller(*resolution)
-    require(first["state"] == "applied" and controller(*resolution) == first,
-            "Exact Pi dispatch reconciliation did not commit exactly once")
-    recovered = finished(first)
+    endpoint = Path.home() / "pi-dispatch.sock"
+    record = Path.home() / ".pi-dispatch-before-reply.json"
+    fault_env = dict(cloud_env, HC_SOCKET=str(endpoint))
+    with spawn_fault(endpoint, cloud_env["HC_SOCKET"], record, seed["action_id"]):
+        spawn(seed, fault_env, interrupt=True)
+        checkpoint = json.loads(record.read_text())
+        address = checkpoint["receipt"]["address"]
+        reference = f"{core}:{address}"
+        held = controller("action-status", seed["action_id"])
+        native = json.loads(run(HC, "get", address, "--json").stdout)
+        expected_labels = {"hos-project": project, "hos-action": seed["action_id"], "hos-worktree": target.split(":")[2]}
+        require(held["state"] == "reserved" and held["reference"] is None
+                and held["payload_sha256"] == approved["payload_sha256"]
+                and native["address"] == address and native["name"] == seed["name"] and native["cwd"] == str(checkout)
+                and native["state"] == "live" and native["labels"] == expected_labels
+                and checkpoint["forwarded"] and native["argv"] == checkpoint["params"]["argv"]
+                and json.loads(run(HC, "server", "status", "--json").stdout)["core"]["id"] == core,
+                "The pending approval did not match exactly one live native Pi dispatch")
+        wait_for(lambda: host.held(host.lease_names[-1]), "The live Pi worker did not acquire its private worktree lock")
+        require(spawn(seed, fault_env) == held
+                and controller("transfer", "--to", "codex:successor", check=False).returncode == 4
+                and not requests() and not hos.shared_registry() and not controller("inbox")
+                and controller("pi-custody", seed["action_id"], check=False).returncode == 2,
+                "An uncommitted Pi dispatch ran inference, published evidence, or allowed transfer")
+        pin = ("--holder", cloud, "--generation", "1")
+        resolution = ("action-resolve", seed["action_id"], *pin, "--outcome", "applied", "--reference", reference)
+        first = controller(*resolution)
+        require(first["state"] == "applied" and controller(*resolution) == first,
+                "Exact Pi dispatch reconciliation did not commit exactly once")
+        recovered = finished(first)
     terminals = json.loads(run(HC, "ls", "--all", "--label", f"hos-action={seed['action_id']}", "--json").stdout)
-    require(spawn(seed, fault_env) == first and recovered["pid"] == native["pid"]
+    require(spawn(seed, cloud_env) == first and recovered["pid"] == native["pid"]
             and [row["address"] for row in terminals["terminals"]] == [address],
             "Reconciliation, restart or retry duplicated the native Pi worker")
     dispatch_events = [row["event"] for row in controller("journal") if row["event"].startswith("action_")
@@ -1355,8 +1343,6 @@ def drop_committed_continuation_reply(command, barrier):
 def main():
     if sys.argv[0] == HOS:
         return standalone_cli()
-    if sys.argv[1:2] == ["--hc-dispatch-fault"]:
-        return interrupted_scoped_spawn(sys.argv[2:])
     if sys.argv[0] == SUPERVISOR:
         args = sys.argv[1:]
         command = [REAL_SUPERVISOR, *args]
@@ -1468,6 +1454,8 @@ def main():
     if args.scoped:
         files[REAL_SUPERVISOR] = files[SUPERVISOR]
         files[SUPERVISOR] = self
+        path = self.with_name("private_hos_spawn_transport.py")
+        files[f"/fixture/{path.name}"] = path
     if args.inflight_handback or args.same_owner_worker_death:
         path = self.with_name("private_hos_pi_inflight_handback.py")
         files[f"/fixture/{path.name}"] = path

@@ -15,7 +15,8 @@ import sys
 import tempfile
 import time
 
-from private_hos_recovery import SCRIPTS, fail_unless, install_dispatch_checkpoint
+from private_hos_recovery import SCRIPTS, fail_unless
+from private_hos_spawn_transport import spawn_fault
 
 
 PROJECT = "spawn-recovery-fixture"
@@ -24,31 +25,6 @@ ACTION = "private-spawn-crash"
 NAME = "private-worker"
 ROLE = "explorer"
 TASK = "Record the exact disposable command after the native spawn."
-
-
-def install_pre_delivery_checkpoint(root, hc, expected):
-    checkpoint = root / "native-run-before.json"
-    wrapper = root / "hc-crash-before-run"
-    wrapper.write_text(f"""#!{sys.executable}
-import json, os, signal, sys
-
-argv = sys.argv[1:]
-if argv == {list(expected)!r}:
-    try:
-        stream = open({str(checkpoint)!r}, "x")
-    except FileExistsError:
-        pass
-    else:
-        with stream:
-            json.dump(argv, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.kill(os.getppid(), signal.SIGKILL)
-        sys.exit(0)
-os.execv({hc!r}, [{hc!r}, *argv])
-""")
-    wrapper.chmod(0o700)
-    return wrapper, checkpoint
 
 
 def verify_worker(root, worker, native, core, address, labels, argv):
@@ -80,7 +56,8 @@ def recover_absent_spawn(root, worker, native, controller, core, labels, argv, p
                     and not (root / "worker-started.tmp").exists(),
                     "the native core changed or a worker appeared before new approval")
 
-    fail_unless(json.loads(checkpoint.read_text()) == list(expected), "pre-delivery checkpoint changed")
+    fail_unless(json.loads(checkpoint.read_text()) == {"params": expected, "forwarded": False, "receipt": None},
+                "pre-delivery checkpoint changed")
     assert_no_worker()
     pending = controller("action-status", ACTION)
     fail_unless(pending["state"] == "reserved" and pending["reference"] is None
@@ -132,31 +109,29 @@ def recover_spawn(root, worker, env, run, native, controller, *, before_delivery
     controller("action-approve", ACTION, *pin, *approval)
     labels = {"hos-project": PROJECT, "hos-action": ACTION, "hos-worktree": worktree_identity}
     approved_argv = [ROLE, f"{TASK}\n\nRequired checkout HEAD: {expected_head}. Verify before doing work."]
-    prefix = ("run", "--json", "--bg", "--name", NAME)
-    expected = (*prefix, "--cwd", str(worker), "--no-notify", "--no-parent",
-                *(arg for item in labels.items() for arg in ("--label", "=".join(item))), "--", *approved_argv)
-    if before_delivery:
-        wrapper, checkpoint = install_pre_delivery_checkpoint(root, env["HOS_HC"], expected)
-    else:
-        wrapper, checkpoint = install_dispatch_checkpoint(root, env["HOS_HC"], prefix)
-    mcp_env = {**env, "HOS_HC": str(wrapper)}
+    expected = {"name": NAME, "cwd": str(worker), "no_notify": True, "no_parent": True,
+                "argv": approved_argv, "labels": labels}
+    endpoint = root / "fault.sock"
+    checkpoint = root / "native-run-boundary.json"
 
-    def invoke(expect=0, *, action=ACTION):
+    def invoke(expect=0, *, action=ACTION, fault=False):
         request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                               "params": {"name": "hos_spawn", "arguments": {
                                   "action_id": action, "role": ROLE, "name": NAME, "task": TASK,
                                   "expected_head": expected_head,
                               }}})
-        result = run(sys.executable, "-B", str(SCRIPTS / "hos-mcp"), data=request + "\n", env=mcp_env, expect=expect)
+        launch_env = dict(env, HC_SOCKET=str(endpoint)) if fault else env
+        result = run(sys.executable, "-B", str(SCRIPTS / "hos-mcp"), data=request + "\n", env=launch_env, expect=expect)
         return json.loads(result.stdout)["result"] if result.stdout else None
 
-    fail_unless(invoke(expect=-signal.SIGKILL) is None, "terminated adapter returned an MCP reply")
+    with spawn_fault(endpoint, env["HC_SOCKET"], checkpoint, ACTION, before_delivery=before_delivery):
+        fail_unless(invoke(expect=-signal.SIGKILL, fault=True) is None, "terminated adapter returned an MCP reply")
     if before_delivery:
         return recover_absent_spawn(root, worker, native, controller, core, labels, approved_argv, pin,
                                     target, digest, checkpoint, expected, invoke)
-    dispatch, = [json.loads(line) for line in checkpoint.read_text().splitlines()]
-    fail_unless(dispatch["returncode"] == 0, "native spawn did not succeed")
-    address = json.loads(dispatch["receipt"])["address"]
+    dispatch = json.loads(checkpoint.read_text())
+    fail_unless(dispatch["forwarded"] and dispatch["params"] == expected, "native spawn did not match the approval")
+    address = dispatch["receipt"]["address"]
     reference = f"{core}:{address}"
     verify_worker(root, worker, native, core, address, labels, approved_argv)
 

@@ -568,7 +568,7 @@ def t_scoped_pi_worker_result(args):
     head, pi = request.get("expected_head"), request.get("pi")
     if (any(request.get(key) != value for key, value in expected.items()) or request.get("mode") != mode
             or not isinstance(pi, dict) or pi.get("package") != str(package) or not isinstance(head, str)
-            or not re.fullmatch(r"[a-f0-9]{40}", head) or not isinstance(request.get("name"), str)
+            or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", head) or not isinstance(request.get("name"), str)
             or not {"git_common_dir", "role", "task"} <= request.keys()):
         raise RuntimeError("Pi worker result does not match the approved dispatch")
     if scoped_worktree(project_root, head) != (str(checkout), request["git_common_dir"]):

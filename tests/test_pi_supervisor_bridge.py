@@ -35,7 +35,7 @@ class BridgeTests(SupBase):
             "PATH": "/usr/bin:/bin", "HOME": str(self.root), "HOS_SUPERVISOR_STATE_DIR": str(self.state),
             "HOS_SUPERVISOR_PROJECT": PROJECT, "HOS_SUPERVISOR_AUTO_FAILOVER": "1",
         }
-        self.git("init", "--quiet")
+        self.git("init", "--quiet", "--object-format=sha256")
         self.plan = self.repo / "PLAN.md"
         self.plan.write_text("# Fixture\n\n- [ ] Verify approved Pi handover.\n")
         self.git("add", "PLAN.md")
@@ -163,6 +163,7 @@ class BridgeTests(SupBase):
             self.sup("action-status", "unapproved", expect=2)
 
     def test_scoped_pi_result_checks_native_parent_checkout_custody_and_current_owner(self):
+        self.assertEqual(len(self.revision), 64)
         checkout, package = self.root / "worker", self.root / "package"
         self.git("worktree", "add", "--detach", str(checkout))
         package.mkdir()
@@ -241,6 +242,9 @@ class BridgeTests(SupBase):
                     terminal.update(parent="t1", cwd=str(self.repo))
                     self.assertIn("error", result())
                     terminal["cwd"] = str(checkout)
+                    wrong_head = "0" * 64
+                    terminal["argv"] = [*argv[:-1], "--request=" + json.dumps(dict(request, expected_head=wrong_head))]
+                    self.assertIn("error", result())
                     terminal["argv"] = [*argv[:-1], "--request=" + json.dumps(dict(request, task="Unapproved task."))]
                     self.assertIn("error", result())
                     terminal["argv"] = argv

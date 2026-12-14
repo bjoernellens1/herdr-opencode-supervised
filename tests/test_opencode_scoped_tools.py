@@ -39,7 +39,7 @@ class ScopedToolFixtureTests(unittest.TestCase):
             action = FIXTURE.controller(env, "action-status", FIXTURE.ACTION["spawn_action_id"])
             self.assertEqual((action["state"], action["reference"]), ("applied", FIXTURE.CORE + ":t2"))
             with self.assertRaises(ValueError):
-                FIXTURE.fake_hc(root, ["send", "--json", "--", f"{FIXTURE.CORE}/t1", FIXTURE.TASK])
+                FIXTURE.fake_native(root, "terminal.send", {"terminal": "t1", "caller": "t1", "text": FIXTURE.TASK})
             self.assertFalse((root / "native-effects").exists())
 
     def test_fake_provider_prescribes_the_call_and_then_stops(self):

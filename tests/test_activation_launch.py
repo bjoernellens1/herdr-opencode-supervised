@@ -15,6 +15,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -57,6 +58,12 @@ class NativeActivation(SupBase):
         self.wrong_record = False
         self.app = "opencode"
         self.core = "fixture-core"
+        self.cancel_calls = []
+        self.cancel_core = None
+        self.cancel_reply_lost = False
+        self.cancel_row_changes = {}
+        self.cancel_other_rows = []
+        self.cancel_connection = None
         self.bootstrap_revision = "a" * 40
         self.agent_lock = self.root / "agent-gpu.lock"
         self.fd = self.agent_lock.open("wb")
@@ -74,6 +81,8 @@ class NativeActivation(SupBase):
             port_open=lambda _backend: False, check_memory=lambda _profile, _env: None,
             require_local_gpu_model=lambda: None, record_path=lambda _name: self.record,
             proc_start=lambda _pid: "7" if self.child_alive else None,
+            authenticated_herdr_connection=self.cancellation_connection, herdr_status_call=self.cancellation_rpc,
+            herdr_source_core=lambda connection, deadline: self.cancellation_rpc(connection, "server.status", {}, deadline)["core"]["id"],
         )
         self.call("init", "--holder", "codex:main")
         self.call("signal", "--source", "codex", "--kind", "quota_exhausted", "--dedupe", "fixture")
@@ -114,7 +123,7 @@ class NativeActivation(SupBase):
                 return subprocess.CompletedProcess(["hc", *argv], 1, "", "lost response")
             self.candidate = {"address": "t9", "name": name, "state": "live", "labels": {launcher.LABEL: label},
                               "argv": child, "cwd": str(self.root), "keep": False,
-                              "pid": os.getpid() + int(self.wrong_slot),
+                              "pid": os.getpid() + int(self.wrong_slot), "created_ms": 1234,
                               "reported": True, "status": {"app": self.app, "state": "idle"}}
             record = {"name": name, "role": "local-supervisor", "worktree": str(self.root),
                       "interactive": True, "state": "running", "pid": 129, "start": "7", "backend": "gpu",
@@ -129,13 +138,37 @@ class NativeActivation(SupBase):
         elif command == "get":
             self.assertEqual(argv[1], "t9")
             payload = dict(self.candidate, address="t8") if self.wrong_get else self.candidate
-        elif command == "kill":
-            self.assertEqual(argv[1], "t9")
-            self.finish("killed")
-            payload = self.candidate
         else:
             self.fail(f"unexpected native command {argv}")
         return subprocess.CompletedProcess(["hc", *argv], code, json.dumps(payload), "")
+
+    @contextlib.contextmanager
+    def cancellation_connection(self, timeout):
+        self.assertGreater(timeout, 0)
+        self.assertIsNone(self.cancel_connection)
+        self.cancel_connection = object()
+        try:
+            yield self.cancel_connection, time.monotonic() + timeout
+        finally:
+            self.cancel_connection = None
+
+    def cancellation_rpc(self, connection, method, params, deadline, *, request_id=1):
+        self.assertIs(connection, self.cancel_connection)
+        self.assertGreater(deadline, time.monotonic())
+        self.cancel_calls.append((method, params, request_id))
+        if method == "server.status":
+            return {"core": {"id": self.cancel_core or self.core}}
+        if method == "terminal.list":
+            rows = [self.other, *self.cancel_other_rows] + ([self.candidate] if self.candidate else [])
+            return {"terminals": [row.copy() for row in rows]}
+        self.assertEqual(params, {"terminal": "t9"})
+        if method == "terminal.get":
+            return {**self.candidate, **self.cancel_row_changes}
+        self.assertEqual(method, "terminal.kill")
+        self.finish("killed")
+        if self.cancel_reply_lost:
+            raise OSError("fixture lost the cancellation reply")
+        return self.candidate.copy()
 
     def finish(self, reason="exited"):
         self.candidate.update(state="finished", reason=reason, pid=None)
@@ -888,12 +921,86 @@ class NativeActivation(SupBase):
     def test_scoped_cancel_rolls_back_after_finished_and_released(self):
         self.app = "hos"
         pending = self.start()
-        rolled_back = self.command("reconcile", "--attempt", pending["id"], "--cancel")
+        self.cancel_other_rows = [{"address": "peer/t9", "state": "starting", "name": "unrelated"}]
+        observed = []
+        real_controller = launcher.controller
+
+        def controller(project, action, *argv):
+            observed.append((action, [method for method, *_ in self.cancel_calls]))
+            return real_controller(project, action, *argv)
+
+        with patch.object(launcher, "controller", side_effect=controller):
+            rolled_back = self.command("reconcile", "--attempt", pending["id"], "--cancel")
+        observation = ["server.status", "terminal.list", "terminal.get"]
+        self.assertEqual(observed[:3], [("activation-status", []), ("activation-status", observation), ("owner", observation)])
         self.assertEqual(rolled_back["state"], "rolled_back")
         self.assertEqual(self.call("owner")["generation"], 3)
         self.assertEqual(self.call("owner")["holder"], "codex:main")
-        self.assertEqual([call for call in self.calls if call[0] == "kill"], [("kill", "t9", "--json")])
+        self.assertEqual(self.cancel_calls, [("server.status", {}, 1), ("terminal.list", {"all": True}, 2),
+                                             ("terminal.get", {"terminal": "t9"}, 3), ("terminal.kill", {"terminal": "t9"}, 4)])
+        self.assertFalse(any(call[0] == "kill" for call in self.calls))
         self.assertEqual(self.other["state"], "live")
+
+    def test_cancel_lost_authenticated_reply_observes_exit_without_retry(self):
+        self.app = "hos"
+        pending = self.start()
+        self.cancel_reply_lost = True
+        reconcile = ("reconcile", "--attempt", pending["id"], "--cancel")
+        rolled_back = self.command(*reconcile)
+        self.assertEqual(rolled_back["state"], "rolled_back")
+        self.assertEqual(self.command(*reconcile), rolled_back)
+        self.assertEqual([row for row in self.cancel_calls if row[0] == "terminal.kill"],
+                         [("terminal.kill", {"terminal": "t9"}, 4)])
+
+    def test_cancel_refuses_changed_core_or_process_before_dispatch(self):
+        self.app = "hos"
+        pending = self.start()
+        reconcile = ("reconcile", "--attempt", pending["id"], "--cancel")
+        with patch.object(self.hos, "authenticated_herdr_connection", side_effect=OSError("socket identity changed")):
+            self.assertIn("socket identity changed", self.command(*reconcile, status=1))
+        self.assertEqual(self.cancel_calls, [])
+        self.cancel_core = "replacement-core"
+        self.assertIn("recorded launch", self.command(*reconcile, status=1))
+        self.assertEqual(self.cancel_calls, [("server.status", {}, 1)])
+        self.cancel_core = None
+        for changes in ({"pid": self.candidate["pid"] + 1}, {"created_ms": self.candidate["created_ms"] + 1}):
+            with self.subTest(changes=changes):
+                self.cancel_row_changes = changes
+                self.assertIn("changed before cancellation", self.command(*reconcile, status=1))
+        self.assertFalse(any(row[0] == "terminal.kill" for row in self.cancel_calls))
+        self.assertEqual(self.candidate["state"], "live")
+        self.assertEqual(self.call("owner")["state"], "activation_pending")
+
+    def test_cancel_refuses_changed_reservation_owner_or_assignment(self):
+        self.app = "hos"
+        pending = self.start()
+        reconcile = ("reconcile", "--attempt", pending["id"], "--cancel")
+        real_controller = launcher.controller
+        for command, updates, message in (("activation-status", {"state": "active"}, "reservation changed"),
+                                          ("activation-status", {"generation": pending["generation"] + 1}, "reservation changed"),
+                                          ("activation-status", {"terminal": "t8"}, "reservation changed"),
+                                          ("owner", {"pending_holder": "different"}, "pending generation")):
+            with self.subTest(command=command, updates=updates):
+                status_queries = 0
+
+                def controller(project, action, *argv):
+                    nonlocal status_queries
+                    value = real_controller(project, action, *argv)
+                    if action == "activation-status":
+                        status_queries += 1
+                    if action == command and (action != "activation-status" or status_queries == 2):
+                        return {**value, **updates}
+                    return value
+
+                with patch.object(launcher, "controller", side_effect=controller):
+                    self.assertIn(message, self.command(*reconcile, status=1))
+        record = json.loads(self.record.read_text())
+        record["supervisor"]["terminal"] = "t8"
+        self.record.write_text(json.dumps(record))
+        self.assertIn("assignment changed", self.command(*reconcile, status=1))
+        self.assertFalse(any(row[0] == "terminal.kill" for row in self.cancel_calls))
+        self.assertEqual(self.candidate["state"], "live")
+        self.assertEqual(self.call("owner")["state"], "activation_pending")
 
     def test_native_address_conflict_fences_both_without_killing(self):
         self.wrong_get = True

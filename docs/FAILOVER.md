@@ -372,6 +372,14 @@ second launch for that attempt. Add `--cancel` to stop only the verified candida
 roll back after Herdr reports it finished and its slot and worktree are free. The cloud holder
 then uses the new generation.
 
+Cancellation verifies the recorded core, terminal, process and launch intent
+on the authenticated local Herdr connection used for delivery. It refreshes
+the exact pending reservation and owner under the project launcher lock
+immediately before submitting one cancellation. On a lost reply the launcher
+observes the terminal before settling the attempt. Direct controller
+finalization bypasses the launcher lock and can overlap the last ownership
+check and the terminal operation.
+
 ```bash
 HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-activate --project my-project reconcile \
   --attempt "$attempt_id"

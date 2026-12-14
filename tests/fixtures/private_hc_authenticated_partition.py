@@ -22,6 +22,7 @@ import threading
 import urllib.request
 import uuid
 
+from private_agenttrail_map_panel import start_map_panel
 from private_hc_delegation import (
     ACTION, APPROVED_BYTES, ORIGIN, OWNER, PARTIAL_BYTES, PROJECT, SCRIPTS, TASK_PATH, WORKER,
     canonical, fail_unless, install_partition_peer, resource_rpc, sha, stop_across_source_restart, wait_for,
@@ -225,15 +226,15 @@ def private_agenttrail(cli, plan, tasks, env, scratch, cleanup):
     cleanup.callback(retire)
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def read_board():
+    def read_board(path="/board-lite"):
         fail_unless(process.poll() is None, "the private Agenttrail daemon exited")
         try:
-            with http.open(f"http://127.0.0.1:{port}/board-lite", timeout=1) as response:
+            with http.open(f"http://127.0.0.1:{port}{path}", timeout=1) as response:
                 return json.load(response)
         except OSError:
             return None
 
-    return read_board
+    return port, read_board
 
 
 def reconcile_after_stop(scratch, args, source_env, ledger, source, peer, controller, approved, spawn_pin, worker):
@@ -701,7 +702,7 @@ def proof(args):
                 plan_repo.mkdir()
                 plan_task, other_task, plan_assignment = "scoped-worker", "other-worker", "private-remote"
                 (plan_repo / "PLAN.md").write_text(
-                    "# Private worker plan\n\n## Work\n"
+                    "# Private worker plan\n\n## Work {#work}\n"
                     f"- [~] Selected worker {{#{plan_task}}}\n  by: {plan_assignment}\n"
                     f"- [ ] Other task {{#{other_task}}}\n  by: {plan_assignment}\n"
                 )
@@ -819,26 +820,41 @@ def proof(args):
                 first_plan_observed_ms = expect_plan_attribution()
                 expect_plan_unavailable(other_task)
                 if args.agenttrail_cli:
-                    read_board = private_agenttrail(args.agenttrail_cli, plan_repo, (plan_task, other_task),
-                                                   dashboard_env, scratch, cleanup)
+                    board_port, read_board = private_agenttrail(args.agenttrail_cli, plan_repo, (plan_task, other_task),
+                                                               dashboard_env, scratch, cleanup)
 
-                    def board_has_expected_worker(sample):
+                    def board_with_expected_worker(sample):
                         board = read_board()
                         if board is None:
-                            return False
+                            return None
                         tasks = {node["id"]: node for node in board["plan"] if node["level"] == "task"}
                         if set(tasks) != {plan_task, other_task}:
-                            return False
+                            return None
                         fail_unless("hosRemoteWorker" not in tasks[other_task],
                                     "Agenttrail displayed the worker on an unrelated task")
-                        return tasks[plan_task].get("hosRemoteWorker") == sample
+                        if args.map_output_dir:
+                            fail_unless(board["project"] == panel["project"]
+                                        and all(task["parent"] == "work" for task in tasks.values()),
+                                        "Agenttrail did not place the two private tasks in the expected project and component")
+                        return board if tasks[plan_task].get("hosRemoteWorker") == sample else None
 
-                    def expect_board_sample():
+                    def expect_board_sample(phase=None):
                         observation = json.loads(plan_export(plan_task).stdout)["remote_worker"]
                         expected = {"assignment": plan_assignment, **observation}
-                        wait_for(lambda: board_has_expected_worker(expected), "Agenttrail did not show the approved worker", 19)
+                        board = wait_for(lambda: board_with_expected_worker(expected),
+                                         "Agenttrail did not show the approved worker", 19)
+                        if phase:
+                            capture_map(phase, board, expected)
+                        return expected["observed_unix_ms"]
 
-                    expect_board_sample()
+                    if args.map_output_dir:
+                        panel = wait_for(lambda: read_board("/panel"), "private Agenttrail project was unavailable", 12)
+                        fail_unless((panel["app"], panel["repoPath"], panel["port"])
+                                    == ("agenttrail", str(plan_repo), board_port),
+                                    "the private Agenttrail project differs from the fixture plan")
+                        capture_map = start_map_panel(args, scratch, plan_repo, board_port, cleanup)
+                        expect_dashboard_memory()
+                    first_plan_observed_ms = expect_board_sample("connected" if args.map_output_dir else None)
             denied = {"granted": False, "action": pending if args.drop_spawn_reply else applied}
             scope_evidence = {}
             if scope is not None:
@@ -887,6 +903,10 @@ def proof(args):
                     fail_unless(f"remote: {qualified}, worker scope memory unavailable" in disconnected_dashboard
                                 and not re.search(r"worker scope memory [0-9]", disconnected_dashboard),
                                 "the ordinary dashboard displayed worker memory during disconnect")
+                    if args.map_output_dir:
+                        board = wait_for(lambda: board_with_expected_worker(None),
+                                         "the private board retained the disconnected worker", 20)
+                        capture_map("disconnected", board, None)
                 remote("/usr/bin/touch", partition["finish"])
                 failed = wait_for(callbacks, "offline worker did not attempt its native callback",
                                   PROBE_TIMEOUT + 12 if mac_omlx else 10)
@@ -931,6 +951,8 @@ def proof(args):
                 expect_dashboard_memory()
                 fail_unless(expect_plan_attribution() > first_plan_observed_ms,
                             "the exporter did not show a new dashboard observation after reconnect")
+                if args.map_output_dir:
+                    expect_board_sample("reconnected")
             source("send", exact, "HOS-RETRY-PINNED-REPORT")
             try:
                 attempts = wait_for(lambda: (rows if (rows := callbacks()) and len(rows) >= 2 else None),
@@ -1179,8 +1201,10 @@ def proof(args):
                         combined_dashboard_no_worker_receipt_after_configuration_removed=True,
                     )
                 if args.agenttrail_cli:
-                    wait_for(lambda: board_has_expected_worker(None), "Agenttrail retained a removed worker observation", 22)
+                    wait_for(lambda: board_with_expected_worker(None), "Agenttrail retained a removed worker observation", 22)
                     scope_evidence["agenttrail_loopback_task_worker_verified"] = True
+                if args.map_output_dir:
+                    scope_evidence["agenttrail_focused_native_map_screenshots_captured"] = True
             stop_evidence = {}
             if args.remote_stop_reconcile:
                 stop_evidence = reconcile_after_stop(scratch, args, env, ledger, source, peer, controller,
@@ -1254,6 +1278,12 @@ def main():
                         help="also verify pinned host and scoped worker memory in the same native refresh")
     parser.add_argument("--agenttrail-cli", type=Path,
                         help="also check a private loopback board using this patched Agenttrail entry point")
+    parser.add_argument("--herdr-app", type=Path, help="pinned Herdr app 0.1.21 executable for the private Map")
+    parser.add_argument("--agenttrail-mod", type=Path, help="installed Map assets to copy into the disposable App")
+    parser.add_argument("--display-tools", type=Path, help="private Xvfb package root containing bin/ and lib64/")
+    parser.add_argument("--map-output-dir", type=Path, help="new absolute directory for private Map screenshots and receipts")
+    parser.add_argument("--vulkan-icd", type=Path, default=Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"),
+                        help="software Vulkan ICD for the private Map")
     parser.add_argument("--linux-worker-scope-memory", action="store_true",
                         help="attest and sample the exclusive worker cgroup using destination-local SSH control")
     parser.add_argument("--partial-edits", action="store_true",
@@ -1298,6 +1328,14 @@ def main():
     if args.agenttrail_cli and (not args.linux_worker_overview or not args.agenttrail_cli.is_absolute()
                                or not args.agenttrail_cli.is_file()):
         parser.error("--agenttrail-cli requires --linux-worker-overview and an absolute Agenttrail entry point")
+    map_paths = (args.herdr_app, args.agenttrail_mod, args.display_tools, args.map_output_dir)
+    if any(map_paths) and (not args.agenttrail_cli or not args.dispatch_remote_spawn
+                           or not all(path is not None and path.is_absolute() for path in map_paths)
+                           or not args.herdr_app.is_file() or not args.agenttrail_mod.is_dir()
+                           or not all((args.display_tools / "bin" / name).is_file() for name in ("Xvfb", "xdotool"))
+                           or args.map_output_dir.exists()
+                           or not args.vulkan_icd.is_absolute() or not args.vulkan_icd.is_file()):
+        parser.error("a private Map requires --agenttrail-cli, --dispatch-remote-spawn, absolute App, mod, display and new output paths, and an existing software Vulkan ICD")
     args.hc = args.hc.resolve(strict=True)
     if args.local and not args.outside_netns:
         wrapper = shutil.which("bwrap")

@@ -224,3 +224,28 @@ selector. Its private receipt is
 `5cb729ae775a0edc3e5c6120ea316a6be8ef1ad484666c6e41038a230fc39a05`.
 The authenticated cloud provider and ordinary installed route remain
 separate gates.
+
+### Native Q8 supervisor to the installed NPU worker
+
+The physical run on installed HOS `b1a3060` used a private Q8/MTP 256K
+one-slot parent under the GPU experiment reservation. Native OpenCode
+generated the exact approved Spawn action. The private Gufo invocation
+released before the installed FastFlowLM Light route admitted the worker.
+The worker generated one provenance-bound report under generation 2 and
+completed its tool follow-up. Neither model provider was scripted.
+
+The worker sent two task requests. The ordinary gateway also recorded
+two unclassified auxiliary attempts, including one successful retry
+after rejection. The owned FastFlowLM invocation accounted for 1,042
+XDNA completions in 151 positive samples. Available memory stayed at or
+above 62.729 GiB. Normal unload restored the NPU selector and released
+both accelerator leases. The installed Q4 profile and gateway invocation
+matched their original checks. This covers the installed NPU leg with a
+private Q8 parent. The receipt SHA-256 is `a8e8caa063f9c829762ecb5168b68798a3bd7ea9c73c8bd40e1e27a1b79dc838`.
+
+```bash
+hos experiment -- python3 -B tests/fixtures/private_hos_local_ordinary_npu.py \
+  --approved-ordinary-npu-window --hc /absolute/path/to/hc \
+  --opencode /absolute/path/to/opencode --gpu-profile /absolute/path/to/private/q8.env \
+  --output /absolute/path/to/fresh-receipt.json
+```

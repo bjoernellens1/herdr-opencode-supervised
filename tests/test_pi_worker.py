@@ -370,12 +370,21 @@ class PiWorkerTests(unittest.TestCase):
         typed = "Use the typed continuation marker"
         fcntl.ioctl(pane_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
         finished = threading.Event()
+        resized = threading.Event()
+        editor_rendered = threading.Event()
+        editor_before_submit = threading.Event()
         screen = bytearray()
 
         def capture_terminal():
             while not finished.is_set():
                 if select.select([input_fd], [], [], .1)[0]:
                     screen.extend(os.read(input_fd, 65536))
+                    frames = screen.split(b"\x1b[?2026l")
+                    for frame in frames[:-1]:
+                        if b"\x1b[2J" in frame and b"\x1b[12;1H" in frame and b"\x1b[13;1H" not in frame:
+                            resized.set()
+                        if resized.is_set() and typed.encode() in frame:
+                            editor_rendered.set()
 
         class FakeGufo(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -384,7 +393,12 @@ class PiWorkerTests(unittest.TestCase):
             def do_POST(self):
                 requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
                 if len(requests) == 1:
-                    os.write(input_fd, (typed + "\r").encode())
+                    fcntl.ioctl(pane_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 72, 0, 0))
+                    resized.wait(2)
+                    os.write(input_fd, typed.encode())
+                    if editor_rendered.wait(2):
+                        editor_before_submit.set()
+                    os.write(input_fd, b"\r")
                     time.sleep(.15)
                     delta = {"tool_calls": [{"index": 0, "id": "pane-read", "type": "function",
                                              "function": {"name": "read", "arguments": '{"path":"target.txt"}'}}]}
@@ -420,6 +434,8 @@ class PiWorkerTests(unittest.TestCase):
                 upstream.shutdown()
                 thread.join(2)
         self.assertEqual(result.status, 0)
+        self.assertTrue(resized.is_set(), "Pi did not redraw at the smaller pane size")
+        self.assertTrue(editor_before_submit.is_set(), "Pi did not render typed text before submission")
         self.assertIn(b"Read the sample.", screen)
         self.assertIn(b"Report after typed guidance.", screen)
         self.assertIn(typed, json.dumps(requests[1]["messages"]))

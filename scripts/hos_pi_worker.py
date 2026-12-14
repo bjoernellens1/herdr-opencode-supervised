@@ -1160,6 +1160,25 @@ def model_relay(path, spec, tools, session_id, timeout, *, target=None, image_di
             thread.join(2)
 
 
+RAW_TOOL_CALL = re.compile(r"<(?:tool_call>|function=[A-Za-z_][A-Za-z0-9_.-]*>)")
+
+
+def unexecuted_tool_text(text):
+    fence = None
+    for line in text.splitlines():
+        content = line.lstrip()
+        marker = re.match(r"`{3,}|~{3,}", content)
+        if marker:
+            delimiter = marker.group()
+            if fence is None:
+                fence = delimiter
+            elif delimiter.startswith(fence) and not content[marker.end():].strip():
+                fence = None
+        elif fence is None and RAW_TOOL_CALL.match(content):
+            return True
+    return False
+
+
 def normalized_output(lines, stream, session_id):
     error = False
     for line in lines:
@@ -1173,10 +1192,14 @@ def normalized_output(lines, stream, session_id):
         if message.get("role") != "assistant":
             continue
         error |= message.get("stopReason") in {"error", "aborted"} or bool(message.get("errorMessage"))
-        for part in message.get("content", []):
-            if part.get("type") == "text" and isinstance(part.get("text"), str):
-                print(json.dumps({"type": "text", "sessionID": session_id, "part": {"text": part["text"]}}),
-                      file=stream, flush=True)
+        parts = [part["text"] for part in message.get("content", [])
+                 if part.get("type") == "text" and isinstance(part.get("text"), str)]
+        if unexecuted_tool_text("\n".join(parts)):
+            error = True
+            parts = ["Pi emitted an unexecuted tool call as text. Assignment failed."]
+        for text in parts:
+            print(json.dumps({"type": "text", "sessionID": session_id, "part": {"text": text}}),
+                  file=stream, flush=True)
     return error
 
 

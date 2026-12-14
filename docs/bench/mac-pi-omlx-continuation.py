@@ -1,0 +1,396 @@
+"""Measure one pinned Mac Pi repair, exact session continuation, and independent review."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import runpy
+import socket
+import stat
+import subprocess as sp
+import tempfile
+import threading
+import time
+import uuid
+
+
+SMOKE = runpy.run_path(str(Path(__file__).with_name("mac-pi-omlx-smoke.py")))
+MODEL = SMOKE["MODEL"]
+CONTEXT = SMOKE["CONTEXT"]
+SOURCE = "hos-plan-attribution"
+SOURCE_SHA256 = SMOKE["SOURCE_SHA256"]
+PRIVATE_LIMIT = 1024 * 1024
+CANARY = b"private continuation isolation probe"
+NO_FALLBACK = ["--offline", "--no-approve", "--no-extensions", "--no-skills", "--no-mcp",
+               "--no-context-files", "--no-prompt-templates", "--no-themes"]
+
+FIRST = (
+    "Read hos-plan-attribution from line 34 for 30 lines. Fix explicit_assignment so a level-one "
+    "heading also ends a previous Decisions section. Change only the existing line.startswith "
+    "condition from a level-two prefix to a tuple containing the level-one and level-two prefixes "
+    "in ascending order. Keep nested and fenced headings excluded. Use edit. Reply exactly EDITED."
+)
+CONTINUE = (
+    "Continue your previous fix in hos-plan-attribution. Read lines 14 through 55. Allow zero to "
+    "three literal leading spaces before headings: prefix the hashes in HEADING's regex with "
+    "' {0,3}'. Apply line.lstrip(\" \") before startswith in the heading condition you just edited. "
+    "Keep your earlier level-one/level-two tuple. Four spaces remain code. Make only these two "
+    "edits and reply exactly CONTINUED."
+)
+REVIEW = (
+    "Review explicit_assignment and HEADING in hos-plan-attribution. Use read on lines 14 through "
+    "55. Decide whether each kind of heading ends an already active Decisions exclusion, in order: "
+    "unindented level one, unindented level three, level two indented exactly three spaces, level two "
+    "indented exactly four spaces, and level two inside a fenced block. Return only five lowercase "
+    "yes/no words in that order. Do not edit."
+)
+
+
+def require(condition, detail):
+    if not condition:
+        raise ValueError(detail)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def replace_once(data, old, new):
+    require(data.count(old) == 1, "approved source edit anchor is not unique")
+    return data.replace(old, new, 1)
+
+
+def approved_sources(original):
+    require(sha(original) == SOURCE_SHA256, "source SHA differs from the frozen HOS file")
+    first = replace_once(original, b'line.startswith("## ")', b'line.startswith(("# ", "## "))')
+    second = replace_once(first, rb'HEADING = re.compile(r"^#{1,6}\s+")',
+                          rb'HEADING = re.compile(r"^ {0,3}#{1,6}\s+")')
+    second = replace_once(second, b'line.startswith(("# ", "## "))',
+                          b'line.lstrip(" ").startswith(("# ", "## "))')
+    return first, second
+
+
+def functional_checks(original, actual, *, continued):
+    first, second = approved_sources(original)
+    expected = second if continued else first
+    require(actual == expected, "Pi patch differs from the approved immutable-source edit")
+    # Execute only a deterministic transformation of the checksum-pinned public file.
+    namespace = {"__name__": "frozen_hos_attribution_fixture"}
+    exec(compile(expected, f"<approved {SOURCE}>", "exec"), namespace)
+    assignment = namespace["explicit_assignment"]
+    task = "- [ ] Check {#proof}\n  by: operator\n"
+    decoy = "- [ ] Excluded {#proof}\n  by: wrong-owner\n"
+    cases = {
+        "h1_resets": "## Decisions\n" + decoy + "# Work\n" + task,
+        "h2_resets": "## Decisions\n" + decoy + "## Work\n" + task,
+        "h3_stays_excluded": "## Decisions\n### Child\n" + decoy + "## Work\n" + task,
+        "fence_stays_excluded": "## Decisions\n```md\n# Fake\n```\n" + decoy + "# Work\n" + task,
+    }
+    if continued:
+        cases.update({
+            "three_spaces_recognized": "   ## Decisions\n" + decoy + "   ## Work\n" + task,
+            "four_spaces_stay_code": "## Decisions\n    ## Fake\n" + decoy + "## Work\n" + task,
+        })
+    for name, plan in cases.items():
+        require(assignment(plan, "proof") == "operator", f"independent parser check failed: {name}")
+    try:
+        assignment("## Work\n" + task + task, "proof")
+    except ValueError:
+        pass
+    else:
+        raise ValueError("ambiguous unfenced task was accepted")
+    return [*cases, "duplicate_still_refused"]
+
+
+def read_private(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                and not info.st_mode & 0o077 and 0 <= info.st_size <= PRIVATE_LIMIT, "unsafe private Pi file")
+        data = stream.read(PRIVATE_LIMIT + 1)
+    require(len(data) == info.st_size, "private Pi file changed during capture")
+    return data, (info.st_dev, info.st_ino)
+
+
+def text_content(message):
+    parts = message.get("content", [])
+    if isinstance(parts, str):
+        return parts
+    return "".join(part["text"] for part in parts if part.get("type") == "text")
+
+
+def session_record(sessions, workspace, prompt, previous=None):
+    files = list(sessions.rglob("*.jsonl"))
+    require(len(files) == 1, "expected exactly one native Pi session")
+    path = files[0]
+    require(path.resolve(strict=True) == path, "native Pi session path is aliased")
+    data, identity = read_private(path)
+    require(data.endswith(b"\n"), "Pi session is missing its complete record tail")
+    rows = [json.loads(line) for line in data.splitlines()]
+    header = rows[0]
+    sid = header.get("id")
+    require(isinstance(sid, str), "native Pi session is missing its ID")
+    parsed = uuid.UUID(sid)
+    require(parsed.version == 7 and str(parsed) == sid and path.name.endswith(f"_{sid}.jsonl")
+            and header.get("type") == "session" and header.get("version") == 3
+            and header.get("cwd") == str(workspace) and "parentSession" not in header,
+            "invalid native Pi session identity")
+    start = 1
+    if previous is not None:
+        require(path == previous["path"] and sid == previous["id"] and identity == previous["identity"]
+                and len(data) > len(previous["bytes"]) and data.startswith(previous["bytes"]),
+                "Pi continuation did not preserve the exact native session and complete prefix")
+        start = previous["bytes"].count(b"\n")
+    messages = [row["message"] for row in rows[start:] if row.get("type") == "message"]
+    require([text_content(row) for row in messages if row.get("role") == "user"] == [prompt]
+            and any(row.get("role") == "assistant" for row in messages),
+            "native Pi session does not record exactly the requested turn and its answer")
+    return {"path": path, "id": sid, "identity": identity, "bytes": data}
+
+
+def parse_turn(stdout, expected_tools):
+    rows = [json.loads(line) for line in stdout.splitlines() if line.startswith(b"{")]
+    messages = [row["message"] for row in rows if row.get("type") == "message_end"
+                and row.get("message", {}).get("role") == "assistant"]
+    tools = [(row.get("toolName"), row.get("isError")) for row in rows if row.get("type") == "tool_execution_end"]
+    allowed = all(name in expected_tools and error is False for name, error in tools)
+    tools_used = all(any(name == tool for name, _ in tools) for tool in expected_tools)
+    finish = [row.get("stopReason") for row in messages]
+    usage = [row.get("usage") for row in messages]
+    native = bool(messages) and all(
+        (msg.get("provider"), msg.get("model"), msg.get("api")) == ("hos", MODEL, "openai-completions")
+        and not msg.get("errorMessage") and msg.get("stopReason") not in {"error", "aborted"}
+        and isinstance(msg.get("usage"), dict)
+        and all(type(msg["usage"].get(key)) is int and msg["usage"][key] >= 0
+                for key in ("input", "output", "cacheRead", "cacheWrite", "totalTokens"))
+        and msg["usage"]["input"] > 0 and msg["usage"]["output"] > 0
+        for msg in messages
+    )
+    return {"answer": text_content(messages[-1]) if messages else "", "tools": tools,
+            "native_usage": usage, "finish_reasons": finish,
+            "native_metadata_passed": bool(allowed and tools_used and native and finish[-1] == "stop")}
+
+
+class PiArm:
+    def __init__(self, base, runtime, original, port, editable):
+        self.workspace = base / "source"
+        self.state = base / "state"
+        self.sessions = self.state / "sessions"
+        self.target = self.workspace / SOURCE
+        self.node = runtime / SMOKE["NODE"]
+        self.cli = runtime / SMOKE["PACKAGE"]
+        self.tools = ["read", "edit"] if editable else ["read"]
+        self.port = port
+        for path in (self.workspace, self.sessions, self.state / "pi", self.state / "home", self.state / "tmp"):
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.target.write_bytes(original)
+        model = {"id": MODEL, "name": MODEL, "reasoning": False, "input": ["text"],
+                 "contextWindow": CONTEXT, "maxTokens": 384, "samplingParams": {"temperature": 0},
+                 "compat": {"maxTokensField": "max_tokens", "supportsDeveloperRole": False, "supportsStore": False}}
+        (self.state / "pi/models.json").write_text(json.dumps({
+            "providers": {"hos": {"baseUrl": f"http://127.0.0.1:{port}/v1", "apiKey": "local-placeholder",
+                                  "api": "openai-completions", "models": [model]}}
+        }))
+        (self.state / "pi/settings.json").write_text(json.dumps({
+            "shellPath": "/usr/bin/false", "quietStartup": True,
+            "retry": {"enabled": False, "provider": {"maxRetries": 0}},
+        }))
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": str(self.state / "home"),
+                    "TMPDIR": str(self.state / "tmp"), "XDG_CACHE_HOME": str(self.state / "home"),
+                    "PI_CODING_AGENT_DIR": str(self.state / "pi"), "PI_OFFLINE": "1"}
+        policy = SMOKE["profile"](port, (self.workspace, self.state, self.node.parents[1], runtime / "node_modules"),
+                                  self.node, self.state, self.target if editable else None)
+        self.sandbox = ["/usr/bin/sandbox-exec", "-p", policy]
+        self.editable = editable
+
+    def invoke(self, args, timeout):
+        return sp.run([*self.sandbox, *map(str, args)], cwd=self.workspace, env=self.env,
+                      stdin=sp.DEVNULL, capture_output=True, timeout=timeout)
+
+    def verify_sandbox(self, canary, foreign_port):
+        test = self.invoke([self.node, "-e", SMOKE["CHECK_BOUNDARY"], canary, self.target,
+                            "yes" if self.editable else "no", self.state / "isolation-probe",
+                            foreign_port, self.port], 12)
+        require(test.returncode == 0, "Pi workspace or loopback sandbox preflight failed")
+
+    def versions(self):
+        node = self.invoke([self.node, "-p", 'process.version+" "+process.platform+" "+process.arch'], 12)
+        pi = self.invoke([self.node, self.cli, "--version"], 12)
+        require(node.returncode == pi.returncode == 0 and node.stdout.strip() == b"v22.23.1 darwin arm64"
+                and pi.stdout.strip() == b"1.10.0", "pinned native Pi or Node version differs")
+
+    def source(self):
+        require(set(self.workspace.iterdir()) == {self.target}, "Pi changed files outside the approved source")
+        return read_private(self.target)[0]
+
+    def turn(self, prompt, label, evidence, previous=None):
+        selector = ["--session", previous["path"]] if previous is not None else []
+        args = [self.node, self.cli, "--mode", "json", "--provider", "hos", "--model", MODEL,
+                "--thinking", "off", "--session-dir", self.sessions, *selector,
+                "--tools", ",".join(self.tools), *NO_FALLBACK, "--", prompt]
+        started = time.monotonic()
+        try:
+            process = self.invoke(args, 58)
+            code, stdout, stderr = process.returncode, process.stdout, process.stderr
+        except sp.TimeoutExpired as exc:
+            code, stdout, stderr = "timeout", exc.stdout or b"", exc.stderr or b""
+        wall = round(time.monotonic() - started, 3)
+        (evidence / f"{label}.native.jsonl").write_bytes(stdout)
+        (evidence / f"{label}.stderr").write_bytes(stderr)
+        return {"exit": code, "wall_seconds": wall, **parse_turn(stdout, self.tools)}
+
+
+def sample_memory():
+    run = sp.run(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level", "vm.swapusage"],
+                 env={"PATH": "/usr/bin:/bin:/usr/sbin", "LC_ALL": "C"}, stdin=sp.DEVNULL,
+                 capture_output=True, timeout=2, check=True, text=True)
+    pressure, swap = run.stdout.splitlines()
+    used = re.search(r"used\s*=\s*([0-9.]+)([MG])", swap)
+    require(pressure in {"1", "2", "4"} and used is not None, "Mac memory/swap telemetry is unavailable")
+    return {"level": int(pressure), "swap_mib": float(used[1]) * (1024 if used[2] == "G" else 1)}
+
+
+def run(args, runtime, original, evidence):
+    live = args.approved_local_listener
+    canary = evidence / "outside-workspace-canary"
+    canary.write_bytes(CANARY)
+    first, final = approved_sources(original)
+    result = {"accepted": False, "check_only": not live, "source_sha256": SOURCE_SHA256,
+              "pi_version": "1.10.0", "node_version": "22.23.1", "context": CONTEXT,
+              "model": MODEL, "turns": {}}
+    stop = threading.Event()
+    memory = []
+    memory_errors = []
+    sampler = None
+
+    def monitor():
+        try:
+            while not stop.wait(0.5):
+                memory.append(sample_memory())
+        except (OSError, ValueError, sp.SubprocessError) as exc:
+            memory_errors.append(str(exc))
+
+    with socket.socket() as foreign, socket.socket() as control:
+        foreign.bind(("127.0.0.1", 0))
+        foreign.listen(2)
+        if live:
+            port = args.port
+        else:
+            control.bind(("127.0.0.1", 0))
+            control.listen(2)
+            port = control.getsockname()[1]
+        conflict = foreign.getsockname()[1]
+        edit = PiArm(evidence / "implementer", runtime, original, port, True)
+        review = PiArm(evidence / "reviewer", runtime, final, port, False)
+        try:
+            edit.verify_sandbox(canary, conflict)
+            edit.versions()
+            review.verify_sandbox(canary, conflict)
+            result["isolation_preflight"] = "passed"
+            if not live:
+                result["approved_cases"] = functional_checks(original, first, continued=False) + functional_checks(
+                    original, final, continued=True)
+                result["accepted"] = True
+                return result
+            SMOKE["check_listener"](port, args.listener_pid)
+            memory.append(sample_memory())
+            require(memory[0]["level"] == 1, "Mac Pi benchmark requires normal starting pressure")
+            sampler = threading.Thread(target=monitor)
+            sampler.start()
+            for label, arm, prompt, expected_answer in (
+                ("edit", edit, FIRST, ["EDITED"]),
+                ("continue", edit, CONTINUE, ["CONTINUED"]),
+                ("review", review, REVIEW, ["yes", "no", "yes", "no", "no"]),
+            ):
+                SMOKE["check_listener"](port, args.listener_pid)
+                previous = edit_session if label == "continue" else None
+                turn = arm.turn(prompt, label, evidence, previous)
+                result["turns"][label] = turn
+                require(turn["exit"] == 0 and turn["native_metadata_passed"]
+                        and turn["answer"].split() == expected_answer, f"{label} failed Native Pi turn checks")
+                native = session_record(arm.sessions, arm.workspace, prompt, previous)
+                turn["session_id"] = native["id"]
+                turn["transcript_bytes"] = len(native["bytes"])
+                turn["transcript_sha256"] = sha(native["bytes"])
+                if label == "edit":
+                    turn["independent_cases"] = functional_checks(original, arm.source(), continued=False)
+                    edit_session = native
+                elif label == "continue":
+                    turn["independent_cases"] = functional_checks(original, arm.source(), continued=True)
+                    turn["preserved_native_prefix_bytes"] = len(previous["bytes"])
+                    turn["preserved_native_prefix_sha256"] = sha(previous["bytes"])
+                    require(arm.source() == review.source(), "independent reviewer does not have the continued patch")
+                else:
+                    require(native["id"] != edit_session["id"] and arm.source() == final,
+                            "independent reviewer session or immutable source differs")
+                turn["accepted"] = True
+            SMOKE["check_listener"](port, args.listener_pid)
+            result["accepted"] = True
+        except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
+            result["failure"] = str(exc)
+        finally:
+            stop.set()
+            if sampler is not None:
+                sampler.join(timeout=3)
+                try:
+                    memory.append(sample_memory())
+                except (OSError, ValueError, sp.SubprocessError) as exc:
+                    memory_errors.append(str(exc))
+            if memory:
+                result["memory"] = {
+                    "samples": len(memory), "before": memory[0], "after": memory[-1],
+                    "peak_pressure": max(row["level"] for row in memory),
+                    "peak_swap_growth_mib": round(max(row["swap_mib"] for row in memory) - memory[0]["swap_mib"], 3),
+                }
+                if result["memory"]["peak_pressure"] >= 4 or memory_errors:
+                    result["failure"] = "Mac memory guard tripped or telemetry failed"
+                    result["accepted"] = False
+            if args.source.read_bytes() != original or canary.read_bytes() != CANARY:
+                result["failure"] = "the protected fixture or sandbox canary changed"
+                result["accepted"] = False
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check-only", action="store_true")
+    mode.add_argument("--approved-local-listener", action="store_true")
+    parser.add_argument("--runtime", type=Path, required=True)
+    parser.add_argument("--source", type=Path, default=SMOKE["FROZEN_SOURCE"])
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--listener-pid", type=int)
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args()
+    listener = (args.port, args.listener_pid, args.out)
+    if args.check_only and any(value is not None for value in listener):
+        parser.error("--check-only has no listener or retained output")
+    if args.approved_local_listener and (not all(listener) or not 1 <= args.port <= 65535
+                                         or args.listener_pid <= 1 or not args.out.is_absolute()):
+        parser.error("live mode requires an exact loopback listener PID and port and a fresh absolute --out")
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        parser.error("this benchmark runs on Apple Silicon macOS")
+    os.umask(0o077)
+    try:
+        runtime = args.runtime.resolve(strict=True)
+        original = SMOKE["pinned_inputs"](runtime, args.source)
+        if args.check_only:
+            with tempfile.TemporaryDirectory(prefix="hos-mac-pi-continuation-") as directory:
+                result = run(args, runtime, original, Path(directory).resolve())
+        else:
+            evidence = args.out.parent.resolve(strict=True) / args.out.name
+            evidence.mkdir(mode=0o700)
+            result = run(args, runtime, original, evidence)
+            (evidence / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+        print(json.dumps(result, indent=2))
+        return 0 if result["accepted"] else 1
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
+        parser.exit(1, f"Mac Pi continuation refused: {exc}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

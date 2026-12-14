@@ -618,6 +618,31 @@ python3 -B docs/bench/mac-pi-omlx-smoke.py --runtime "$runtime" \
   --out /absolute/path/to/new-trial-evidence
 ```
 
+#### Native Pi edit and continuation
+
+The M5 Pro completed the two bounded functional edits in one Pi 1.10.0
+session using Qwen4 through oMLX and Splash at the 8K API limit. The first
+edit took 20.153 seconds including cold model load. Continuation took
+1.600 seconds and retained the original session ID and all 10,450
+committed transcript bytes. The two edits passed five and seven
+independent behavior checks respectively.
+
+The fresh read-only reviewer failed in 4.517 seconds. Thirteen of its
+14 tool calls targeted directories or protected parent paths. The final
+successful read returned the entire approved edited file. The answer
+still misclassified the three-space heading. The review remains
+unqualified. Memory pressure stayed normal across 53 samples, sampled
+swap did not grow, and the private listener and both leases were
+released. The review trace SHA-256 is
+`c52815c917e9ffb976def1f10481222582b9e190fd16272967d13ef78052225d`.
+
+```bash
+python3 -B docs/bench/mac-pi-omlx-continuation.py \
+  --runtime "$runtime" --source "$frozen_fixture_source" \
+  --approved-local-listener --port "$port" --listener-pid "$listener_pid" \
+  --out /absolute/path/to/new-trial-evidence
+```
+
 #### Private Mac GPU service
 
 `scripts/hos-mac-gpu` manages the same Qwen4 GGUF and Splash profile in an

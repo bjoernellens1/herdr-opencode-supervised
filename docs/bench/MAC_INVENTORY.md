@@ -353,14 +353,49 @@ Observer promotion remains open. The campaign has one result per case per
 model. Energy per accepted case and incremental whole-system residency
 remain unmeasured. Use batch-aligned samples and an idle baseline during a
 repeat that also measures timing variability. The pinned Gemma 4 E2B main
-graph still needs native 2K calibration and a paired comparison. The
-pinned LFM2.5-350M load failed before prediction in both compute modes.
+graph passed its native marker smoke. Full 2K occupancy and the paired
+comparison remain open. The pinned LFM2.5-350M load failed before
+prediction in both compute modes.
 Thinking-mode comparison depends on support in the exact conversion.
 Actual compiled context occupancy and simultaneous GPU load have separate
 qualification gates. [LFM load check](#lfm-core-ml-load-check)
 
 The scored native `campaign.json` has SHA-256
 `785fac4d7a9ac13ddbfe803358c9efceadeb1066f74db8f50118248c2c8dad3b`.
+
+### Gemma 4 E2B native Core ML smoke
+
+On 2026-12-14, the M5 Pro verified all 43 selected files from Gemma 4 E2B
+revision `42673d74618367f8d90243a157b17db50ea29fdc`, totaling
+3,994,516,966 bytes. The four prefill weight paths shared their verified
+decode files. The pinned arm64 Core ML runtime at
+`930f45aa63490a0bf49e59fd1558254ec1d07cb7` ran once offline under the
+shared HOS Mac accelerator lease, with CPU and ANE allowed.
+
+The runtime allocated a 2,048-token KV cache and emitted the exact
+`LIME` marker with a 12-token generation cap. An offline check recovered
+the four characters from the two streamed chunks around interleaved
+runtime diagnostics. Cold load took 15.3 seconds and the full process took
+15.996 seconds. The runtime reported 37.14 decode tokens/s for this short
+reply. Memory pressure stayed normal, sampled swap use was 2,830.75 MiB
+before and after, and the runner exited and released the lease.
+
+The first process sample captured the ANE compiler validating the graph
+during cold load. The native runner log has SHA-256
+`2b310ba682c09708e09e391139933dbc0ff2a21db60bcdcb53f744346f0ba5e6`.
+
+A second leased run used the same binary and graph, with one repeated
+marker prompt and a 64-token cap. Sampling began while the fourth
+decode chunk was loading and covered generation. The exact runner's
+stack linked `CoreMLLLM.streamFromPrompt` and `ChunkedEngine.predictStep`
+to `ANE_ProgramSendRequest`, verifying ANE participation during token
+generation. The run completed in 17.540 seconds at a runtime-reported
+35.73 decode tokens/s. Pressure stayed normal, sampled swap use was
+unchanged, and the runner exited and released the lease. The native
+process sample has SHA-256
+`ccaa87b6ad6b6a3257254f2a6193c4b269ecdb645aa329b9d5fa9561486a1253`.
+Full context occupancy, paired task acceptance, energy, residency, and
+the distribution of work between CPU and ANE remain open.
 
 ## Next acceptance gates
 

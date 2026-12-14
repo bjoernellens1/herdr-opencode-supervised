@@ -657,6 +657,19 @@ Herdr qualification fixtures. Look in the state directory's
 `service-error.log` if startup is refused. Unresolved process or mount
 cleanup keeps the prior ownership record and leases for inspection.
 
+On 2026-12-14, the M5 Pro passed native launch and stop using the exact
+reviewed adapter. Two start calls resolved to the same loopback listener
+PID. A direct completion and a private Herdr worker each returned the
+expected marker using 45 prompt tokens and three completion tokens. The
+worker finished during a deliberately cut authenticated SSH route. After
+reconnect, one callback replay produced one durable acknowledged report.
+Stop and rollback removed the launchd job, scratch runtime, image mount
+and both leases. The final check found no matching listener or live
+scratch-owned process. This qualifies bounded text requests through the
+8K API setting. Sustained context and automatic idle eviction remain
+open. The private Herdr receipt SHA-256 is
+`b364bb48b6bd84e394514f450efd8728424798dec7c73b977ea71398c52700ab`.
+
 #### Matched native oMLX speculation benchmark
 
 [The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the

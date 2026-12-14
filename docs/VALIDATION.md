@@ -1,5 +1,7 @@
 # Acceptance plan
 
+> Delivery policy: [AGENTS.md](../AGENTS.md) defines the normal development gate. The procedures below are feature-specific reference protocols and historical evidence, not a mandatory rerun list. Reuse relevant recorded results, recheck changed behavior, and use the full comparison protocol only when the corresponding quantitative claim is needed. Keep evidence and unresolved limitations intact.
+
 Status 2026-12-09 on the target host: A passed (23 unit tests); B passed for the GPU worker (MTP, 32K and 128K) and the NPU explorer on all four profiles (read-only held); C BUSY/lease test passed; E: `hos validate` tooling added, not yet run on the host (earlier manual GPU+NPU serving test: TUNING.md); B2, D, F not yet run. DFlash2 not tested. Status 2026-12-11: workstream A offline verification redone on merged main `237e5ef` — 338 tests / 1156 subtests green, deployed checksums, backup and isolated-config reconciliation verified, two installer inventory gaps fixed with regression coverage (see log); GPU-bound validation deferred while another session holds the lease.
 
 Record date, git commit, kernel, BIOS, firmware, ROCm, XRT, Gufo image digest, FLM/OpenCode/Herdr versions, model revisions and quantizations. Keep private results outside this public repo.

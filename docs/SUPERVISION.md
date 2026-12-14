@@ -1,5 +1,7 @@
 # Supervisor protocol
 
+> [AGENTS.md](../AGENTS.md) is the active delivery policy. The examples below include historical OpenCode/mixed-harness workflows; consult [SETUP.md](SETUP.md) for Pi-only routing and [SCOPED_DELEGATION.md](SCOPED_DELEGATION.md) for managed approvals. Use the operator's actual policy; don't require delegation or a repeated full validation campaign for every routine change.
+
 Choose Claude Code with Opus or Codex CLI in a Herdr pane, not a second paid OpenCode supervisor. Both use the same hos CLI via their shell tool; no MCP server, terminal scraping or custom agent framework required. The installer places the Claude skill in its skills directory and the Codex skill in ~/.agents/skills/local-worker. Invoke /local-worker in Claude Code or $local-worker in Codex. To encourage automatic delegation, merge claude/CLAUDE.md or codex/AGENTS.md into the chosen supervisor's instructions (see CODEX.md). Keep normal approval and sandbox settings. Approve only the required scoped host operations; do not bypass the sandbox globally.
 
 ## Typical workflow

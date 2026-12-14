@@ -1,5 +1,14 @@
 name: Offline checks
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+# A PR push is checked by pull_request, not by a duplicate branch-push run.
+# Retain the full suite on PRs and main; cancel only superseded PR revisions.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:

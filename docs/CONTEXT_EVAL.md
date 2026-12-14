@@ -1,5 +1,7 @@
 # Context pack evaluation
 
+> Delivery policy: [AGENTS.md](../AGENTS.md) defines the normal development gate. The procedures below are feature-specific reference protocols and historical evidence, not a mandatory rerun list. Reuse relevant recorded results, recheck changed behavior, and use the full comparison protocol only when the corresponding quantitative claim is needed. Keep evidence and unresolved limitations intact.
+
 ## Goal
 
 Reduce cloud input/output tokens and manual handover burden **per accepted task**, preserving quality, provenance, resource isolation and user control. Measure memory first, then incremental context tools; don't add several overlapping hooks at once.

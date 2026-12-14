@@ -1,28 +1,11 @@
 # Task: short unique ID
 
-## Outcome
-One concrete change or question.
+Goal and acceptance: one useful outcome; exact expected behavior and relevant existing check.
 
-## Checkout preflight
-- Exact worktree path and full expected HEAD SHA (supervisor prepares the correct ref).
-- For PR review: exact base SHA, head SHA, and PR number; diff or local refs supplied.
-- First run `pwd`, `git rev-parse HEAD`, `git status --short`, then inspect the relevant diff. If the expected revision is absent, report BLOCKED immediately; do not repeatedly grep an unrelated checkout.
+Checkout: exact worktree + expected full HEAD (for PR: exact base/head SHA and slug/number). Verify once before editing. If wrong, stop and report.
 
-## Allowed scope
-- Exact files or directories
-- Read-only references
+Scope: writable files, read-only references, approved tools/backend and any real constraints. Keep existing project, ownership, permissions and resource rules; no unauthorized actions. Avoid redundant search/test loops.
 
-## Constraints
-- No GPU jobs, installs, commits or pushes. Only explicitly configured read-only PR access or approved offload commands may use network.
-- Preserve existing APIs and assertions unless explicitly requested.
-- No changes outside scope. Stop on ambiguity.
+Execution: implement the simplest working change; run relevant CPU checks and add a focused regression only for an uncovered new behavior/defect. Reuse existing evidence. Full CI remains the integration gate.
 
-## Acceptance
-- Exact behavior and expected regression coverage
-- Authorized CPU-only commands (supervisor independently verifies)
-
-## Report (at most 300 words)
-- DONE / PARTIAL / BLOCKED
-- Changed files or file:line findings
-- Commands actually executed and observed results
-- Remaining risks and unresolved questions
+Report: DONE / PARTIAL / BLOCKED; changed files, actual checks/results, remaining blocker or limitation. No duplicate logs or lengthy handover.

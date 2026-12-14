@@ -117,7 +117,7 @@ def profile(port, read_dirs, node, state, edit_target):
     ))
 
 
-def trial(root, runtime, node, original, port, name, canary, foreign_port, check_only):
+def trial(root, runtime, node, original, port, name, canary, foreign_port, check_only, model_id, context):
     workspace, state = root / 'source', root / 'state'
     for path in (workspace, state / 'pi', state / 'home', state / 'tmp', state / 'sessions'):
         path.mkdir(mode=0o700, parents=True)
@@ -126,8 +126,8 @@ def trial(root, runtime, node, original, port, name, canary, foreign_port, check
     target.write_bytes(original)
     payload = workspace / 'payload.txt'
     payload.write_bytes(b'hi')
-    model = {'id': MODEL, 'name': MODEL, 'reasoning': False, 'input': ['text'],
-             'contextWindow': CONTEXT, 'maxTokens': 384,
+    model = {'id': model_id, 'name': model_id, 'reasoning': False, 'input': ['text'],
+             'contextWindow': context, 'maxTokens': 384,
              'compat': {'maxTokensField': 'max_tokens',
                         'supportsDeveloperRole': False, 'supportsStore': False}}
     if not editable:
@@ -173,7 +173,7 @@ def trial(root, runtime, node, original, port, name, canary, foreign_port, check
         return {'isolation_preflight': 'ok'}
 
     started = time.monotonic()
-    code, stdout, stderr = invoke([node, runtime / PACKAGE, '--mode', 'json', '--provider', 'hos', '--model', MODEL,
+    code, stdout, stderr = invoke([node, runtime / PACKAGE, '--mode', 'json', '--provider', 'hos', '--model', model_id,
                                    '--thinking', 'off', '--session-dir', state / 'sessions',
                                    '--tools', 'read,edit' if editable else 'read', '--offline', '--no-approve',
                                    '--no-extensions', '--no-skills', '--no-mcp', '--no-context-files',
@@ -215,7 +215,7 @@ def trial(root, runtime, node, original, port, name, canary, foreign_port, check
             'assistant_usage': usage}
 
 
-def check_listener(port, pid):
+def check_listener(port, pid, model_id=MODEL, context=CONTEXT):
     listeners = subprocess.run(
         ['/usr/sbin/lsof', '-nP', f'-iTCP:{port}', '-sTCP:LISTEN', '-Fpn'],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
@@ -237,9 +237,9 @@ def check_listener(port, pid):
             raise ValueError('oMLX health PID does not match the owned listener')
         models = metadata('/v1/models').get('data', [])
         if len(models) != 1 or not any(
-                item.get('id') == MODEL and item.get('owned_by') == 'omlx'
-                and item.get('max_model_len') == CONTEXT for item in models):
-            raise ValueError('expected only the pinned Qwen4 model with the 8K oMLX profile')
+                item.get('id') == model_id and item.get('owned_by') == 'omlx'
+                and item.get('max_model_len') == context for item in models):
+            raise ValueError(f'expected only {model_id} with the pinned {context}-token oMLX profile')
 
 
 def pinned_inputs(runtime, source):
@@ -258,7 +258,7 @@ def pinned_inputs(runtime, source):
     return original
 
 
-def run(runtime, original, source, evidence, port, pid):
+def run(runtime, original, source, evidence, port, pid, *, model_id=MODEL, context=CONTEXT):
     check_only = pid is None
     canary = evidence / 'outside-workspace-canary'
     canary.write_bytes(b'private probe only')
@@ -272,14 +272,14 @@ def run(runtime, original, source, evidence, port, pid):
         result = {}
         for name in ('review', 'edit'):
             if not check_only:
-                check_listener(port, pid)
+                check_listener(port, pid, model_id, context)
             result[name] = trial(evidence / name, runtime, runtime / NODE, original, port,
-                                 name, canary, foreign.getsockname()[1], check_only)
+                                 name, canary, foreign.getsockname()[1], check_only, model_id, context)
         if not check_only:
-            check_listener(port, pid)
+            check_listener(port, pid, model_id, context)
     if source.read_bytes() != original or canary.read_bytes() != b'private probe only':
         raise RuntimeError('the protected fixture or sandbox canary changed')
-    return {'pi_version': '1.10.0', 'node_version': '22.23.1', 'context': CONTEXT,
+    return {'pi_version': '1.10.0', 'node_version': '22.23.1', 'context': context,
             'source_sha256': SOURCE_SHA256, 'lock_sha256': LOCK_SHA256,
             'check_only': check_only, 'trials': result}
 

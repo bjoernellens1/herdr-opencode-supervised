@@ -897,6 +897,26 @@ acknowledgments survived, and both successful launches removed their
 private receipt directories. Each replay used 26 scripted loopback requests.
 Natural provider quota transitions and automatic resume remain open.
 
+An operator or separately approved controller can use `hos-cloud-resume
+--once` after an explicit claim. Supply the exact resume scope, an
+absolute qualified Codex or Claude CLI, a nonempty headless prompt and
+`--approve`. One-shot mode exposes only the scoped handover, inbox and
+acknowledgment tools. It commits a single reservation per project and
+claimed generation after verifying the native launch. The reservation
+records the approved scope and launch digests. It remains if the launcher
+exits before completion or loses confirmation. A subsequent one-shot
+attempt refuses to start a native turn. Inspect the ledger and native
+session before deciding whether to approve an explicit manual recovery.
+
+Codex 0.177.4 completed one shot in each of two approved claims, at
+generations 3 and 5, with the original session, exact rollout prefix and
+both report acknowledgments. After each native process exited, the same
+prompt and a changed prompt were both refused without provider traffic.
+Claude Code 2.1.345 passed one-shot handback at generation 3 and refused
+the second launch. The private replays used 26 and 10 scripted loopback
+requests respectively. Automatic triggering and natural quota
+transitions remain open.
+
 The authenticated preflight passed with codex-cli 0.177.3 and `gpt-6.2-sol`
 on 2026-12-12. The normal launcher resumed the original thread and rollout
 through the OpenAI provider. The scoped handover and inbox tools succeeded,

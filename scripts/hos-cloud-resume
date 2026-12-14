@@ -132,6 +132,14 @@ def verified_client(explicit, provider):
     return path
 
 
+def executable_identity(path):
+    info = path.stat(follow_symlinks=False)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022
+            or not os.access(path, os.X_OK)):
+        raise ValueError("The one-shot resume executable must be an owner-controlled regular file")
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def private_json(path, value):
     raw = json.dumps(value).encode("utf-8")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -204,21 +212,39 @@ def codex_inspect(executable, request, checkout, env):
                 process.kill()
 
 
-def file_pin(path, owner):
+def file_pin(path, owner, *, label="Codex hook source", allow_empty=False):
     if not path.is_absolute() or path != path.resolve(strict=True):
-        raise ValueError("Codex hook source must be a canonical on-disk file")
+        raise ValueError(f"{label} must be a canonical on-disk file")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
+        minimum = 0 if allow_empty else 1
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022
-                or not 1 <= info.st_size <= 1024 * 1024):
-            raise ValueError("Codex hook source is not an owner-controlled regular file")
+                or not minimum <= info.st_size <= 1024 * 1024):
+            raise ValueError(f"{label} is not an owner-controlled regular file")
         raw = stream.read(1024 * 1024 + 1)
         after = os.fstat(fd)
         if (len(raw) != info.st_size or (after.st_mtime_ns, after.st_ctime_ns) != (info.st_mtime_ns, info.st_ctime_ns)
                 or path.stat() != after):
-            raise ValueError("Codex hook source changed during inspection")
+            raise ValueError(f"{label} changed during inspection")
         return (after.st_dev, after.st_ino, hashlib.sha256(raw).digest())
+
+
+def json_file_pin(pin):
+    device, inode, digest = pin
+    return (device, inode, digest.hex())
+
+
+def codex_user_config_pin(env):
+    home = Path(env.get("CODEX_HOME") or (Path.home() / ".codex"))
+    if not home.is_absolute():
+        raise ValueError("The one-shot Codex profile directory must be absolute")
+    config = home.resolve() / "config.toml"
+    try:
+        config.lstat()
+    except FileNotFoundError:
+        return (str(config), None)
+    return (str(config), json_file_pin(file_pin(config, os.geteuid(), label="Codex profile config", allow_empty=True)))
 
 
 def codex_expected_hook(checkout, env, manifest_path):
@@ -324,7 +350,32 @@ def claude_command(args, executable, approved, checkout, env, mcp_env, manifest_
     return command
 
 
-def launch(args, approved, executable, env, guard_fd, *, pi=None, npu=None):
+def reserve_once(args, approved, executable, identity, env, policy):
+    provider = approved["provider"]
+    if executable_identity(executable) != identity:
+        raise ValueError("The approved one-shot executable changed during verification")
+    if resume_preflight(args, env, provider) != approved:
+        raise ValueError("The approved one-shot handback changed during verification")
+    if provider == "codex" and codex_user_config_pin(env) != policy["config"]:
+        raise ValueError("The Codex profile config changed during launch verification")
+    approval = hashlib.sha256(json.dumps(approved, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    semantic = {"mode": "headless-cloud-resume-v1", "approval_sha256": approval, "executable": str(executable),
+                "executable_identity": identity, "model": args.model, "prompt": args.prompt, "tools": RESUME_NAMES,
+                "artifact_root": env["HOS_HANDOVER_ARTIFACT_ROOT"], "policy": policy,
+                "profile": env.get("CODEX_HOME" if provider == "codex" else "CLAUDE_CONFIG_DIR")}
+    digest = hashlib.sha256(json.dumps(semantic, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    try:
+        reserved = helper_json("hos-supervisor", ("--project", args.project, "cloud-session-resume-reserve",
+                               "--holder", args.holder, "--generation", str(args.generation), "--source", provider,
+                               "--attempt", args.attempt, "--expect-sequence", str(args.expect_sequence), "--approve",
+                               "--approval-sha256", approval, "--launch-sha256", digest), env)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("One-shot cloud resume reservation was refused or could not be confirmed") from exc
+    if reserved != dict(approved, approval_sha256=approval, launch_sha256=digest):
+        raise RuntimeError("The controller did not confirm the exact one-shot cloud resume reservation")
+
+
+def launch(args, approved, executable, env, guard_fd, *, pi=None, npu=None, once_identity=None):
     checkout = canonical_directory(Path(approved["worktree"]))
     provider, state = approved["provider"], env["HOS_SUPERVISOR_STATE_DIR"]
     env = {key: value for key, value in env.items() if key not in DELEGATION_MCP_ONLY}
@@ -346,12 +397,33 @@ def launch(args, approved, executable, env, guard_fd, *, pi=None, npu=None):
             raw = private_json(manifest_path.with_name("npu-delegation.json"), dict(npu, nonce=nonce))
             mcp_env.update({NPU_RESUME_ENV: "1", NPU_RESUME_SHA256: hashlib.sha256(raw).hexdigest()})
         if provider == "codex":
+            config_pin = codex_user_config_pin(env) if once_identity is not None else None
             command, env, expected_hook, hook_scope = codex_command(args, executable, approved, checkout, env,
                                                                    mcp_env, manifest_path)
         else:
             command = claude_command(args, executable, approved, checkout, env, mcp_env, manifest_path)
+        if once_identity is not None:
+            argv = list(map(str, command[1:-1]))
+            policy = {"argv": argv}
+            if provider == "codex":
+                key, native_hash, source, source_pin, helper_pin = hook_scope
+                policy.update(config=config_pin, hook=(key, native_hash, str(source),
+                                                       json_file_pin(source_pin), json_file_pin(helper_pin)))
+            else:
+                settings = argv.index("--settings") + 1
+                argv[settings] = argv[settings].replace(str(manifest_path), "<private manifest>")
+                argv[argv.index("--mcp-config") + 1] = "<private MCP configuration>"
+            reserve_once(args, approved, executable, once_identity, env, policy)
+            if provider == "codex":
+                if (codex_hook_scope(executable, checkout, env, expected_hook) != hook_scope
+                        or codex_user_config_pin(env) != config_pin):
+                    raise ValueError("The Codex hook or profile config changed after reserving the launch")
+            if executable_identity(executable) != once_identity:
+                raise ValueError("The approved one-shot executable changed after reserving the launch")
         result = subprocess.run(command, cwd=checkout, env=env, pass_fds=(guard_fd,))
         if result.returncode:
+            if once_identity is not None:
+                print("The one-shot cloud resume remains reserved. No automatic retry.", file=sys.stderr)
             return result.returncode if result.returncode > 0 else 128 - result.returncode
         if provider == "codex" and codex_hook_scope(executable, checkout, env, expected_hook) != hook_scope:
             raise ValueError("Codex hook scope changed during the approved resume")
@@ -374,6 +446,7 @@ def main(argv=None):
     parser.add_argument("--expect-sequence", required=True, type=int)
     parser.add_argument("--artifact-root", required=True, type=Path)
     parser.add_argument("--approve", required=True, action="store_true", help="approve this exact native resume launch")
+    parser.add_argument("--once", action="store_true", help="durably allow one approved headless launch per generation")
     engines = parser.add_mutually_exclusive_group()
     engines.add_argument("--claude", type=Path, help="absolute qualified Claude CLI path (default engine)")
     engines.add_argument("--codex", type=Path, help="absolute qualified Codex CLI path")
@@ -395,6 +468,10 @@ def main(argv=None):
     if args.pi_action is not None and args.npu_action is not None:
         parser.error("each resume can enable one worker route")
     provider = "codex" if args.codex is not None else "claude"
+    explicit = getattr(args, provider)
+    if args.once and (explicit is None or not explicit.is_absolute() or args.prompt is None or not args.prompt.strip()
+                      or args.pi_action is not None or args.npu_action is not None):
+        parser.error("--once requires an explicit absolute native CLI, a nonempty --prompt and no worker delegation")
     try:
         env = {key: value for key, value in os.environ.items() if key not in DELEGATION_MCP_ONLY}
         configured = env.get("HOS_SUPERVISOR_STATE_DIR", str(Path.home() / ".local/state/hos/supervisor"))
@@ -403,13 +480,19 @@ def main(argv=None):
         env["HOS_HANDOVER_ARTIFACT_ROOT"] = str(canonical_directory(args.artifact_root))
         approved = resume_preflight(args, env, provider)
         with session_guard(state, approved["session"], provider) as guard_fd:
+            once_identity = executable_identity(explicit.resolve(strict=True)) if args.once else None
             pi = pin_pi_delegation(approved, *pi_scope) if args.pi_action is not None else None
             npu = pin_npu_delegation(approved, *npu_scope) if args.npu_action is not None else None
-            return launch(args, approved, verified_client(getattr(args, provider), provider), env, guard_fd, pi=pi, npu=npu)
+            return launch(args, approved, verified_client(explicit, provider), env, guard_fd,
+                          pi=pi, npu=npu, once_identity=once_identity)
     except KeyboardInterrupt:
+        if args.once:
+            print("One-shot cloud resume interrupted. No automatic retry.", file=sys.stderr)
         return 130
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"HOS {provider.title()} resume: {exc}", file=sys.stderr)
+        if args.once:
+            print("No automatic retry for one-shot cloud resume.", file=sys.stderr)
         return 1
 
 

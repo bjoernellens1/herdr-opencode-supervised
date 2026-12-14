@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import os
 import runpy
 import stat
 import subprocess
@@ -150,6 +151,146 @@ class ResumeLauncherTests(unittest.TestCase):
                 pass
         with guard(self.state, session):
             pass
+
+    def test_one_shot_requires_headless_prompt_explicit_executable_and_no_delegation(self):
+        main = LAUNCH["main"]
+        common = ("--project", "fixture", "--holder", "claude:private", "--generation", "3",
+                  "--attempt", "a" * 32, "--expect-sequence", "4", "--approve", "--artifact-root", str(self.state),
+                  "--once")
+        npu = ("--npu-action", "other", "--npu-worktree", str(self.state), "--npu-opencode", "/opencode")
+        pi = ("--pi-action", "other", "--pi-worktree", str(self.state), "--pi-package", str(self.state))
+        for extra in (("--prompt", "Review"), ("--claude", "/cli"), ("--claude", "relative", "--prompt", "Review"),
+                      ("--claude", "/cli", "--prompt", "  "), ("--claude", "/cli", "--prompt", "Review", *pi),
+                      ("--claude", "/cli", "--prompt", "Review", *npu)):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as result:
+                    main([*common, *extra])
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn("--once requires", stderr.getvalue())
+
+    def test_one_shot_checks_native_profile_and_reserves_before_effect(self):
+        main = LAUNCH["main"]
+        executable = self.state / "claude"
+        executable.write_text("private CLI fixture")
+        executable.chmod(0o700)
+        common = ("--project", "fixture", "--holder", "claude:private", "--generation", "3",
+                  "--attempt", "a" * 32, "--expect-sequence", "4", "--approve", "--artifact-root", str(self.state),
+                  "--claude", str(executable), "--model", "fixture", "--once")
+        reservation = self.state / "reserved"
+        events, digests = [], []
+        valid = False
+
+        def preflight(*_args):
+            events.append("preflight")
+            return self.approved
+
+        def helper(program, argv, env, **_kwargs):
+            if program == "hos-cloud-session-hook":
+                events.append("profile")
+                if not valid:
+                    raise ValueError("unapproved profile fixture")
+                return {"hooks": {}}
+            events.append("reserve")
+            self.assertEqual(argv[2], "cloud-session-resume-reserve")
+            self.assertNotIn("Private prompt", argv)
+            with self.assertRaisesRegex(RuntimeError, "already resuming"), \
+                    LAUNCH["session_guard"](self.state, self.approved["session"]):
+                self.fail("reservation was written outside the native session guard")
+            approval, digest = argv[-3], argv[-1]
+            digests.append(digest)
+            if reservation.exists():
+                raise RuntimeError("already reserved")
+            reservation.write_text(digest)
+            return dict(self.approved, approval_sha256=approval, launch_sha256=digest)
+
+        def run(command, **_kwargs):
+            if command[-1] == "--version":
+                events.append("version")
+                return SimpleNamespace(returncode=0, stdout=LAUNCH["CLAUDE_VERSION"])
+            events.append("native")
+            self.assertTrue(reservation.exists())
+            self.assertEqual(command[-1], "Private prompt")
+            return SimpleNamespace(returncode=75)
+
+        with patch.dict(os.environ, self.env, clear=True), patch.dict(main.__globals__, resume_preflight=preflight,
+                                                                      helper_json=helper), \
+                patch.object(main.__globals__["subprocess"], "run", side_effect=run):
+            with redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(main([*common, "--prompt", "Private prompt"]), 1)
+            self.assertFalse(reservation.exists())
+            self.assertIn("unapproved profile", stderr.getvalue())
+            self.assertEqual(events, ["preflight", "version", "profile"])
+            events.clear()
+            valid = True
+            with redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(main([*common, "--prompt", "Private prompt"]), 75)
+            self.assertIn("No automatic retry", stderr.getvalue())
+            self.assertEqual(events, ["preflight", "version", "profile", "preflight", "reserve", "native"])
+            events.clear()
+            for prompt in ("Private prompt", "Changed prompt"):
+                with redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(main([*common, "--prompt", prompt]), 1)
+                self.assertIn("reservation was refused", stderr.getvalue())
+            self.assertNotIn("native", events)
+            self.assertEqual(digests[0], digests[1])
+            self.assertNotEqual(digests[0], digests[2])
+
+    def test_one_shot_codex_binds_and_rechecks_profile_and_hook(self):
+        launch = LAUNCH["launch"]
+        executable = self.state / "codex"
+        executable.write_text("private CLI fixture")
+        executable.chmod(0o700)
+        config = self.state / "config.toml"
+        self.assertEqual(LAUNCH["codex_user_config_pin"]({"CODEX_HOME": str(self.state)}), (str(config), None))
+        config.write_text("")
+        args = SimpleNamespace(project="fixture", holder="codex:private", generation=3, attempt="a" * 32,
+                               expect_sequence=4, model="fixture", prompt="Review once")
+        approved = dict(self.approved, holder=args.holder, provider="codex")
+        env = dict(self.env, CODEX_HOME=str(self.state))
+        identity = LAUNCH["executable_identity"](executable)
+        file_pin = (1, 2, b"a" * 32)
+        hook_scope = ("scope", "sha256:fixture", self.state / "hooks.json", file_pin, file_pin)
+        events, digests = [], []
+
+        def reserve(_program, argv, _env):
+            events.append("reserved")
+            digests.append(argv[-1])
+            self.assertNotIn("fixture-model-policy", " ".join(argv))
+            if change == "config":
+                config.write_text("fixture-model-policy=2")
+            return dict(approved, approval_sha256=argv[-3], launch_sha256=argv[-1])
+
+        def native(*_args, **_kwargs):
+            events.append("native")
+            return SimpleNamespace(returncode=75)
+
+        def hook(*_args):
+            events.append("hook")
+            return (*hook_scope[:-1], (1, 2, b"b" * 32)) if change == "hook" else hook_scope
+
+        def command(*_args):
+            if change == "preflight":
+                config.write_text("fixture-model-policy=1")
+            return [executable, "exec", "resume", args.prompt], env, None, hook_scope
+
+        callbacks = {"helper_json": reserve, "resume_preflight": lambda *_args: approved, "codex_command": command,
+                     "codex_hook_scope": hook}
+        with patch.dict(launch.__globals__, callbacks), patch.object(launch.__globals__["subprocess"], "run", native), \
+                LAUNCH["session_guard"](self.state, approved["session"], "codex") as fd:
+            change = "preflight"
+            with self.assertRaisesRegex(ValueError, "changed during launch verification"):
+                launch(args, approved, executable, env, fd, once_identity=identity)
+            self.assertEqual(events, [])
+            for change in ("config", "hook"):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "changed after reserving"):
+                    launch(args, approved, executable, env, fd, once_identity=identity)
+            self.assertEqual(events, ["reserved", "hook", "reserved", "hook"])
+            self.assertNotEqual(digests[0], digests[1])  # Same command under different profiles.
+            change = None
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(launch(args, approved, executable, env, fd, once_identity=identity), 75)
+            self.assertEqual(events[-3:], ["reserved", "hook", "native"])
+            self.assertEqual(digests[1], digests[2])
 
     def test_launch_passes_exact_scope_and_inherits_the_session_lock(self):
         with LAUNCH["session_guard"](self.state, self.approved["session"]) as guard_fd:

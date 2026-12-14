@@ -1,5 +1,6 @@
-"""Verify read-only admission of the original enrolled session after quota handback."""
+"""Verify admission of the original enrolled session after quota handback."""
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -172,6 +173,20 @@ class CloudResumeCheck(SupBase):
         return self.call("cloud-session-resume-check", *self.resume_flags(generation, sequence, attempt=attempt,
                                                                          approve=approve), expect=expect)
 
+    def reservation_flags(self, approved, digest="d" * 64, *, approval_digest=None, **changes):
+        expected = hashlib.sha256(json.dumps(approved, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        scope = dict(generation=approved["generation"], sequence=approved["checkpoint_sequence"],
+                     attempt=approved["attempt"])
+        scope.update(changes)
+        return ("cloud-session-resume-reserve", *self.resume_flags(**scope), "--approval-sha256",
+                approval_digest or expected, "--launch-sha256", digest)
+
+    def launch_reservations(self):
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db:
+            return db.execute("SELECT generation, holder, provider, attempt, checkpoint_sequence, enrollment, session, "
+                              "launch_sha256 FROM cloud_resume_launches WHERE project=? ORDER BY generation",
+                              (self.project,)).fetchall()
+
     def resume_flags(self, generation=3, sequence=2, *, holder=None, attempt=None, approve=True):
         return ("--holder", holder or self.cloud, "--source", self.provider, "--attempt", attempt or self.attempt,
                 "--generation", str(generation), "--expect-sequence", str(sequence), *(("--approve",) if approve else ()))
@@ -241,6 +256,62 @@ class CloudResumeCheck(SupBase):
         body = self.check(generation=4, sequence=3)
         self.assertEqual((body["original_generation"], body["enrollment"], body["session"]),
                          (1, self.enrollment, self.session))
+
+    def test_one_shot_reservation_excludes_competitors_and_survives_restart(self):
+        self.activate("codex")
+        self.stage()
+        claimed = self.handback("handback-claim")
+        agreed = self.check()
+        flags = self.reservation_flags(agreed)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            def reserve(_):
+                return subprocess.run([sys.executable, str(SUP), "--project", self.project, *flags],
+                                      env=self.env, capture_output=True, text=True, timeout=10)
+            won, refused = sorted(pool.map(reserve, range(2)), key=lambda result: result.returncode)
+        self.assertEqual((won.returncode, refused.returncode), (0, 4), (won.stderr, refused.stderr))
+        self.assertEqual(json.loads(won.stdout), dict(agreed, approval_sha256=flags[-3], launch_sha256=flags[-1]))
+        self.assertIn("already reserved", refused.stderr)
+
+        # No process records a native launch or result, as if its caller lost the committed response.
+        self.assertEqual(self.handback("handback-claim"), claimed)
+        self.assertEqual(self.check(), agreed)
+        self.assertIn("already reserved", self.call(*flags, expect=4))
+        self.assertIn("already reserved", self.call(*self.reservation_flags(agreed, "e" * 64), expect=4))
+        first = (3, self.cloud, self.provider, self.attempt, 2, self.enrollment, self.session, "d" * 64)
+        self.assertEqual(self.launch_reservations(), [first])
+        self.assertEqual(self.continuations(), [])
+        self.attest()
+
+        sequence = self.repeat_handback(2)
+        second = self.check(generation=5, sequence=sequence)
+        self.call(*self.reservation_flags(second, "e" * 64))
+        self.call(*flags, expect=3)
+        self.assertEqual(self.launch_reservations(), [first, (5, self.cloud, self.provider, self.attempt, sequence,
+                                                             self.enrollment, self.session, "e" * 64)])
+        reservations = [row for row in self.call("journal", "--tail", "100")
+                        if row["event"] == "cloud_resume_launch_reserved"]
+        self.assertEqual(len(reservations), 2)
+
+    def test_refused_one_shot_preflights_preserve_the_launch_slot(self):
+        self.activate("claude", publish=True)
+        self.stage()
+        pending = {"attempt": self.attempt, "generation": 3, "checkpoint_sequence": 2}
+        self.call(*self.reservation_flags(pending), expect=3)
+        self.handback("handback-claim")
+        approved = self.check()
+        self.call(*self.reservation_flags(approved, approve=False), expect=2)
+        self.call(*self.reservation_flags(approved, holder="claude:other"), expect=3)
+        self.call(*self.reservation_flags(approved, approval_digest="0" * 64), expect=4)
+        self.call(*self.reservation_flags(approved, digest="invalid"), expect=2)
+        self.call(*self.reservation_flags(approved, sequence=1), expect=3)
+        original = self.transcript.read_bytes()
+        self.transcript.write_bytes(original.replace(b"Private original assistant evidence", b"Rewritten assistant"))
+        self.assertIn("published capture prefix", self.call(*self.reservation_flags(approved), expect=4))
+        self.transcript.write_bytes(original)
+        self.assertEqual(self.launch_reservations(), [])
+        self.assertEqual(self.continuations(), [])
+        self.call(*self.reservation_flags(approved))
+        self.assertEqual(len(self.launch_reservations()), 1)
 
     def test_repeat_resume_preserves_published_prefix_and_original_enrollment(self):
         self.git("switch", "-qc", "approved", cwd=self.worktree)

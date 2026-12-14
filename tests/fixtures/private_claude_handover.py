@@ -243,6 +243,8 @@ class FixtureResumeMessages(FixtureMessages):
         self.wfile.write(data)
 
     def operator_attestation(self):
+        if getattr(self.server, "observe_reservation", None):
+            self.server.observe_reservation()
         receipts = list(self.server.launch_root.glob("hos-claude-resume-*/resume-attestation.json"))
         require(len(receipts) == 1, "operator launcher did not publish exactly one private attestation")
         artifact = receipts[0]
@@ -663,7 +665,7 @@ def probe(outside_netns):
 
 
 def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_refusal=False, pi_dispatch=False,
-                          physical_pi=False, npu_dispatch=False, npu_dispatch_type=None, lose_ack_reply=False):
+                          physical_pi=False, npu_dispatch=False, npu_dispatch_type=None, lose_ack_reply=False, once=False):
     require_private_runtime(outside_netns)
     native_dispatch = pi_dispatch or npu_dispatch
     operator = operator or pi_refusal or native_dispatch
@@ -766,10 +768,20 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
                           "--repo", str(repo), "--worktree", str(repo), "--provider-root", str(provider_root), "--approve")
 
     def operator_command(*, attempt=None, artifact_root=repo):
+        once_flag = ("--once",) if once else ()
         return (sys.executable, "-B", str(scripts / "hos-cloud-resume"), "--project", project, "--holder", cloud,
                 "--generation", "3", "--attempt", attempt or activation["id"], "--expect-sequence",
                 str(saved["sequence"]), "--artifact-root", str(artifact_root), "--approve", "--claude", "/claude",
-                "--model", MODEL, "--prompt", RESUME_TEXT, *worker_flags)
+                "--model", MODEL, "--prompt", RESUME_TEXT, *once_flag, *worker_flags)
+
+    def observe_reservation():
+        (receipt,) = [json.loads(row["detail"]) for row in supervisor("journal")
+                      if row["event"] == "cloud_resume_launch_reserved"]
+        keys = ("project", "generation", "holder", "provider", "attempt", "checkpoint_sequence", "enrollment", "session")
+        require(all(receipt[key] == approved[key] for key in keys)
+                and all(re.fullmatch(r"[a-f0-9]{64}", receipt[key]) for key in ("approval_sha256", "launch_sha256")),
+                "native Claude provider arrived before the exact committed reservation")
+        return receipt
 
     def refuse_operator(**changes):
         posts = provider.posts
@@ -902,6 +914,8 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         if operator:
             refuse_operator(attempt=uuid.uuid4().hex)
             refuse_operator(artifact_root=f"{repo}/../{repo.name}")
+        if once:
+            provider.observe_reservation = observe_reservation
 
         def resume_cli(*, fenced=False):
             provider.step, provider.error, provider.expect_fenced = 0, None, fenced
@@ -953,6 +967,13 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
             require(provider.requests == 1 and provider.step == 0 and supervisor("inbox", "--unacked")[0]["id"] == RESUME_REPORT,
                     "unknown session reached the provider or changed the report")
         nonce = resume(session)
+        if once:
+            reserved, rollout_before, posts = observe_reservation(), transcript.read_bytes(), provider.posts
+            duplicate = subprocess.run(operator_command(), capture_output=True, timeout=18, cwd=repo, env=operator_env)
+            require(duplicate.returncode == 1 and not duplicate.stdout
+                    and b"No automatic retry for one-shot cloud resume." in duplicate.stderr
+                    and provider.posts == posts and transcript.read_bytes() == rollout_before
+                    and observe_reservation() == reserved, "a second launcher replayed the native Claude turn")
         if operator:
             require(provider.operator_observed is not None, "provider did not observe the operator launch attestation")
             directory, _, nonce = provider.operator_observed
@@ -987,6 +1008,9 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         proof.update(operator_cli=True, preclaim_operator_launch_refused=True, stale_attempt_refused=True,
                      lexical_artifact_root_refused=True, private_attestation_observed_during_turn=True,
                      private_launch_directory_cleaned=True)
+    if once:
+        proof.update(one_shot_reserved_before_native_provider=True,
+                     one_shot_duplicate_blocked_after_launcher_exit=True)
     if pi_refusal:
         proof.pop("only_three_managed_tools_advertised")
         proof.update(opt_in_pi_spawn_advertised=True, mismatched_native_pi_action_refused=True,
@@ -1024,6 +1048,7 @@ def main():
     parser.add_argument("--live-q4", action="store_true", help="use one physical Pi request under hos experiment --exclusive")
     parser.add_argument("--opencode", type=Path, help="absolute native OpenCode 2.5.1 executable")
     parser.add_argument("--lose-ack-reply", action="store_true", help="drop the first committed native NPU worker acknowledgment reply")
+    parser.add_argument("--one-shot", action="store_true", help="require one durable launcher reservation")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.claude.is_absolute():
@@ -1032,6 +1057,8 @@ def main():
         parser.error("--live-q4 requires --operator-pi-dispatch")
     if args.lose_ack_reply and not args.operator_npu_dispatch:
         parser.error("--lose-ack-reply requires --operator-npu-dispatch")
+    if args.one_shot and not args.operator_handback_resume:
+        parser.error("--one-shot requires --operator-handback-resume")
     if args.outside_netns:
         if args.quota_handback or args.quota_repeat_exhaustion or args.enrolled_quota_handback:
             print(json.dumps(probe_quota(args.outside_netns, handback=True,
@@ -1046,7 +1073,7 @@ def main():
                                                    pi_dispatch=args.operator_pi_dispatch,
                                                    physical_pi=args.live_q4,
                                                    npu_dispatch=args.operator_npu_dispatch,
-                                                   lose_ack_reply=args.lose_ack_reply), indent=2))
+                                                   lose_ack_reply=args.lose_ack_reply, once=args.one_shot), indent=2))
             return 0
         run = probe_handback_resume if args.handback_resume else probe_quota if args.quota_transition else probe
         print(json.dumps(run(args.outside_netns), indent=2))
@@ -1079,6 +1106,8 @@ def main():
             argv.append("--attested-handback-resume")
         if args.operator_handback_resume:
             argv.append("--operator-handback-resume")
+        if args.one_shot:
+            argv.append("--one-shot")
         if args.operator_pi_refusal:
             argv.append("--operator-pi-refusal")
         if args.operator_pi_dispatch:

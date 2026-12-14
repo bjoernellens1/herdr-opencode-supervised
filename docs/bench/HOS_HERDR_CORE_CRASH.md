@@ -169,3 +169,27 @@ staged in an isolated runtime directory. The original process reported
 and the unrelated process, then restored generation 3 without write access to
 the scope. There were zero model requests. The private verification receipt
 has SHA-256 `ba9503b875e87e62c9bf23c7cca8585cbf7c6c1a8f80fe1f682f9b2a7fb6f8e0`.
+
+### Installed stock OpenCode candidate
+
+The same replay also passed with installed HOS and stock OpenCode 2.5.1
+using `--stock-opencode /absolute/path/to/opencode`. A private launcher
+interrupted the controller after real native readiness and before
+committing activation. The original OpenCode session completed its
+bounded turn against scripted loopback inference while activation was
+pending. The provider observed one primary request and one auxiliary
+request.
+
+After the exact Herdr holder disappeared, the early reconcile stayed
+fenced. The fixture released the exact candidate processes and a
+detached control kept the originally enrolled cgroup observable. The
+installed reconciler verified its scope exit and committed
+`anchored_cgroup_removed_after_kill`. It died before updating ownership.
+A fresh read-only reconcile reused the byte-identical receipt and rolled
+back once to generation 3. It retained one native launch, both original
+reports and the unrelated control, with no new model requests.
+
+The native receipt SHA-256 is
+`bcc44045c294ed06e1486e062a9d0f02a7995a52c899721f7a9ea6b2eeaa44f7`.
+The physical installed provider and already-active separately delegated
+worker recovery cases remain open.

@@ -71,6 +71,15 @@ CREATE TABLE IF NOT EXISTS local_bootstraps(
     local_holder TEXT NOT NULL, generation INTEGER NOT NULL, backend TEXT NOT NULL, profile TEXT NOT NULL,
     worktree TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL, terminal TEXT, reason TEXT,
     created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(project, request_id));
+CREATE TABLE IF NOT EXISTS activation_launches(
+    id TEXT NOT NULL, project TEXT NOT NULL, generation INTEGER NOT NULL,
+    local_holder TEXT NOT NULL, backend TEXT NOT NULL, profile TEXT NOT NULL,
+    core TEXT NOT NULL, intent_sha256 TEXT NOT NULL, state TEXT NOT NULL,
+    submission_id TEXT UNIQUE, observed_terminal TEXT, PRIMARY KEY(project, id),
+    CHECK ((state = 'prepared' AND submission_id IS NULL AND observed_terminal IS NULL)
+        OR (state = 'submitted' AND submission_id IS NOT NULL AND observed_terminal IS NULL)
+        OR (state = 'ready' AND submission_id IS NOT NULL AND observed_terminal IS NOT NULL)
+        OR (state = 'absent' AND (submission_id IS NULL) = (observed_terminal IS NULL))));
 CREATE TABLE IF NOT EXISTS activation_cancellations(
     project TEXT NOT NULL, id TEXT NOT NULL, generation INTEGER NOT NULL,
     local_holder TEXT NOT NULL, backend TEXT NOT NULL, profile TEXT NOT NULL,
@@ -165,6 +174,7 @@ CODEX_QUOTA_REACHED_TYPES = (
 ACTIVATION_PROFILES = {"gpu": {"q8"}, "npu": {"light", "balanced", "fast", "quality"}}
 ACTIVATION_PENDING = ("reserved", "needs_reconciliation")
 ACTIVATION_IDENTITY = ("id", "project", "generation", "local_holder", "backend", "profile")
+ACTIVATION_LAUNCH_PIN = (*ACTIVATION_IDENTITY, "core", "intent_sha256")
 ACTIVATION_CANCEL_PIN = (*ACTIVATION_IDENTITY, "core", "terminal", "pid", "created_ms", "intent_sha256")
 SUPERVISION_POLICIES = {
     "cloud-only": ("cloud", False, False),
@@ -1576,6 +1586,38 @@ def new_activation_id(db, requested):
     return attempt_id
 
 
+def activation_launch_pin(raw):
+    if raw is None:
+        return None
+    pin = activation_object(raw, "activation launch pin", unique=True)
+    if (pin.keys() != {"core", "intent_sha256"}
+            or not isinstance(pin["core"], str) or not re.fullmatch(r"[a-f0-9]{32}", pin["core"])
+            or not isinstance(pin["intent_sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", pin["intent_sha256"])):
+        raise Usage("invalid activation launch pin")
+    return pin
+
+
+def activation_launch_row(db, project, attempt_id):
+    return db.execute("SELECT * FROM activation_launches WHERE project=? AND id=?", (project, attempt_id)).fetchone()
+
+
+def record_activation_launch(db, attempt, pin):
+    if pin is None:
+        return
+    identity = tuple(attempt[key] for key in ACTIVATION_IDENTITY)
+    db.execute("INSERT INTO activation_launches (id, project, generation, local_holder, backend, profile, "
+               "core, intent_sha256, state) VALUES (?,?,?,?,?,?,?,?,'prepared')",
+               (*identity, pin["core"], pin["intent_sha256"]))
+    journal(db, attempt["project"], "activation_launch_prepared", {"id": attempt["id"], "generation": attempt["generation"]})
+
+
+def check_existing_launch_pin(db, attempt, pin):
+    if pin is not None:
+        launch = activation_launch_row(db, attempt["project"], attempt["id"])
+        if launch is not None and any(launch[key] != value for key, value in pin.items()):
+            raise Conflict("activation is already bound to another launch pin")
+
+
 def activation_provider(holder):
     provider, separator, label = holder.partition(":")
     if provider in ("claude", "codex") and (not separator or IDENTITY.fullmatch(label)):
@@ -1639,6 +1681,7 @@ def cmd_activation_reserve(args):
     activation_scope(args)
     require_policy_transition("quota_activation")
     lane, reason = check_activation_request(args)
+    launch_pin = activation_launch_pin(args.launch_pin)
     if args.signal_id < 1:
         raise Usage("activation requires a positive signal ID from activation-plan")
     with connect(args.project) as db:
@@ -1646,6 +1689,7 @@ def cmd_activation_reserve(args):
         prior = db.execute("SELECT * FROM activations WHERE project=? AND signal_id=?",
                            (args.project, args.signal_id)).fetchone()
         if prior is not None:
+            check_existing_launch_pin(db, prior, launch_pin)
             if args.verified_feed and db.execute("SELECT 1 FROM verified_activation_feeds WHERE attempt_id=?",
                                                  (prior["id"],)).fetchone() is None:
                 decision = {"status": "idle", "reason": "unverified_quota_feed"}
@@ -1675,6 +1719,7 @@ def cmd_activation_reserve(args):
                     reservation["observed_signal_id"] = decision["observed_signal_id"]
                 journal(db, args.project, "activation_reserved", reservation)
                 attempt = db.execute("SELECT * FROM activations WHERE id=?", (attempt_id,)).fetchone()
+                record_activation_launch(db, attempt, launch_pin)
                 decision = {"status": "reserved", "attempt": activation_attempt(attempt)}
     print(json.dumps(decision))
     return EXIT_OK
@@ -1724,6 +1769,7 @@ def bootstrap_request(args):
 def cmd_bootstrap(args):
     expected, reason = bootstrap_request(args)
     reserve = args.cmd == "bootstrap-reserve"
+    launch_pin = activation_launch_pin(args.launch_pin) if reserve else None
     with connect(args.project) as db:
         db.execute("BEGIN IMMEDIATE" if reserve else "BEGIN")
         prior = db.execute("SELECT * FROM local_bootstraps WHERE project=? AND request_id=?",
@@ -1731,6 +1777,7 @@ def cmd_bootstrap(args):
         if prior is not None:
             if any(prior[key] != value for key, value in expected.items()):
                 raise Conflict("bootstrap approval ID is bound to another owner, checkout or lane")
+            check_existing_launch_pin(db, prior, launch_pin)
             decision = {"status": "already_attempted", "attempt": activation_attempt(prior)}
         else:
             owner = owner_row(db, args.project)
@@ -1757,6 +1804,7 @@ def cmd_bootstrap(args):
                 journal(db, args.project, "bootstrap_reserved", {"id": attempt_id, "request_id": args.request_id,
                                                                   "generation": generation, "revision": args.revision})
                 attempt, _ = find_activation(db, args.project, attempt_id)
+                record_activation_launch(db, attempt, launch_pin)
                 decision = {"status": "reserved", "attempt": activation_attempt(attempt)}
     print(json.dumps(decision))
     return EXIT_OK
@@ -1852,8 +1900,119 @@ def cmd_activation_finalize(args):
             require_policy_transition("local_bootstrap" if table == "local_bootstraps" else "quota_activation")
         if any(receipt[key] != attempt[key] for key in identity_keys):
             raise Conflict("launch receipt does not match the reserved project, generation and lane")
+        launch = activation_launch_row(db, args.project, attempt["id"])
+        if launch is not None:
+            if outcome != "unknown":
+                raise Conflict("managed activation requires an exact launch finalization receipt")
+            if terminal is not None and (launch["state"] != "submitted" or not NATIVE_TERMINAL.fullmatch(terminal)):
+                raise Conflict("unknown observation does not match the managed launch terminal")
         result = activation_attempt(activate_outcome(db, attempt, table, outcome, terminal, time.time()))
     print(json.dumps(result))
+    return EXIT_OK
+
+
+def activation_launch_receipt(args, *, finalizing=False):
+    activation_scope(args)
+    receipt = activation_object(args.receipt, "activation launch receipt", unique=True)
+    fields = (*ACTIVATION_LAUNCH_PIN, "submission_id", "outcome", "terminal", "observed_terminal") if finalizing else ACTIVATION_LAUNCH_PIN
+    native_id = re.compile(r"[a-f0-9]{32}")
+    if (receipt.keys() != set(fields) or receipt["project"] != args.project
+            or not all(handover_match(receipt[key], native_id) for key in ("id", "core"))
+            or not handover_match(receipt["intent_sha256"], HANDOVER_DIGEST)
+            or any(not isinstance(receipt[key], str) for key in ("local_holder", "backend", "profile"))
+            or type(receipt["generation"]) is not int or not 1 <= receipt["generation"] < 2**63):
+        raise Usage("invalid activation launch receipt")
+    if finalizing:
+        outcome, terminal, observed = (receipt[key] for key in ("outcome", "terminal", "observed_terminal"))
+        submission = receipt["submission_id"]
+        if ((submission is not None and not handover_match(submission, native_id))
+                or any(value is not None and not handover_match(value, NATIVE_TERMINAL) for value in (terminal, observed))
+                or outcome not in ("ready", "absent")
+                or (outcome == "ready" and (terminal is None or terminal != observed))
+                or (outcome == "absent" and terminal is not None)):
+            raise Usage("invalid activation launch outcome")
+    return receipt
+
+
+def activation_launch(row):
+    return {key: row[key] for key in (*ACTIVATION_LAUNCH_PIN, "state", "submission_id")}
+
+
+def matching_activation_launch(db, receipt):
+    attempt, table = find_activation(db, receipt["project"], receipt["id"])
+    launch = activation_launch_row(db, receipt["project"], receipt["id"])
+    if attempt is None or launch is None:
+        raise NotFound("activation has no managed launch in this project")
+    if (any(attempt[key] != receipt[key] for key in ACTIVATION_IDENTITY)
+            or any(launch[key] != receipt[key] for key in ACTIVATION_LAUNCH_PIN)):
+        raise Conflict("receipt does not match the exact managed activation launch")
+    return attempt, table, launch
+
+
+def cmd_activation_launch_status(args):
+    activation_scope(args)
+    if not re.fullmatch(r"[a-f0-9]{32}", args.attempt):
+        raise Usage("invalid activation attempt ID")
+    with connect(args.project) as db:
+        launch = activation_launch_row(db, args.project, args.attempt)
+    print(json.dumps(activation_launch(launch) if launch is not None else None))
+    return EXIT_OK
+
+
+def cmd_activation_launch_grant(args):
+    receipt = activation_launch_receipt(args)
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        attempt, table, launch = matching_activation_launch(db, receipt)
+        granted = launch["state"] == "prepared"
+        if launch["state"] in ("prepared", "submitted"):
+            if attempt["state"] not in ACTIVATION_PENDING:
+                raise Conflict("managed launch no longer belongs to a pending activation")
+            activation_previous_owner(db, attempt, table)
+        if granted:
+            require_policy_transition("local_bootstrap" if table == "local_bootstraps" else "quota_activation")
+            if attempt["terminal"] is not None:
+                raise Conflict("prepared launch already has a native terminal")
+            submission = uuid.uuid4().hex
+            db.execute("UPDATE activation_launches SET state='submitted', submission_id=? WHERE project=? AND id=?",
+                       (submission, args.project, attempt["id"]))
+            journal(db, args.project, "activation_launch_granted", {"id": attempt["id"], "submission_id": submission})
+            launch = activation_launch_row(db, args.project, attempt["id"])
+    print(json.dumps({"granted": granted, "launch": activation_launch(launch)}))
+    return EXIT_OK
+
+
+def settle_activation_launch(db, launch, outcome, observed):
+    db.execute("UPDATE activation_launches SET state=?, observed_terminal=? WHERE project=? AND id=?",
+               (outcome, observed, launch["project"], launch["id"]))
+    journal(db, launch["project"], "activation_launch_settled",
+            {"id": launch["id"], "submission_id": launch["submission_id"], "outcome": outcome, "observed_terminal": observed})
+
+
+def cmd_activation_launch_finalize(args):
+    receipt = activation_launch_receipt(args, finalizing=True)
+    outcome, terminal, observed = (receipt[key] for key in ("outcome", "terminal", "observed_terminal"))
+    final = "active" if outcome == "ready" else "rolled_back"
+    with connect(args.project) as db:
+        db.execute("BEGIN IMMEDIATE")
+        attempt, table, launch = matching_activation_launch(db, receipt)
+        if receipt["submission_id"] != launch["submission_id"]:
+            raise Conflict("launch outcome does not match the exact submission ID")
+        if launch["state"] in ("ready", "absent"):
+            if (launch["state"], launch["observed_terminal"], attempt["state"], attempt["terminal"]) != (outcome, observed, final, terminal):
+                raise Conflict("activation launch has a different settled receipt")
+        else:
+            if launch["state"] == "prepared":
+                if outcome != "absent" or observed is not None or attempt["terminal"] is not None:
+                    raise Conflict("prepared launch can only settle absent without a native terminal")
+            elif observed is None or attempt["terminal"] not in (None, observed):
+                raise Conflict("submitted launch requires evidence for its exact native terminal")
+            if outcome == "ready":
+                require_policy_transition("local_bootstrap" if table == "local_bootstraps" else "quota_activation")
+            attempt = activate_outcome(db, attempt, table, outcome, terminal, time.time())
+            if attempt["state"] == final:
+                settle_activation_launch(db, launch, outcome, observed)
+    print(json.dumps(activation_attempt(attempt)))
     return EXIT_OK
 
 
@@ -1889,6 +2048,15 @@ def cancellation_attempt(db, receipt):
     return attempt, table
 
 
+def cancellation_launch(db, receipt, state):
+    launch = activation_launch_row(db, receipt["project"], receipt["id"])
+    if launch is not None and (launch["state"] != state
+                               or any(launch[key] != receipt[key] for key in ACTIVATION_LAUNCH_PIN)
+                               or (state == "absent" and launch["observed_terminal"] != receipt["terminal"])):
+        raise Conflict("activation cancellation does not match the managed launch submission")
+    return launch
+
+
 def cmd_activation_cancel_reserve(args):
     receipt = activation_cancel_receipt(args)
     with connect(args.project) as db:
@@ -1897,6 +2065,7 @@ def cmd_activation_cancel_reserve(args):
         if attempt["state"] not in ACTIVATION_PENDING:
             raise Conflict("cancellation requires an exact pending activation")
         activation_previous_owner(db, attempt, table)
+        cancellation_launch(db, receipt, "submitted")
         row = activation_cancellation_row(db, args.project, receipt["id"])
         granted = row is None
         if granted:
@@ -1938,12 +2107,16 @@ def cmd_activation_cancel_resolve(args):
         if row["state"] == "resolved":
             if row["exit_sha256"] != receipt["exit_sha256"] or attempt["state"] != "rolled_back" or attempt["terminal"] is not None:
                 raise Conflict("activation cancellation has a different settled receipt")
+            cancellation_launch(db, receipt, "absent")
         else:
             if attempt["state"] not in ACTIVATION_PENDING:
                 raise Conflict("cancellation resolution requires the original pending activation")
+            launch = cancellation_launch(db, receipt, "submitted")
             db.execute("UPDATE activation_cancellations SET state='resolved', exit_sha256=? WHERE project=? AND id=?",
                        (receipt["exit_sha256"], args.project, receipt["id"]))
             attempt = activate_outcome(db, attempt, table, "absent", None, time.time())
+            if launch is not None:
+                settle_activation_launch(db, launch, "absent", receipt["terminal"])
             journal(db, args.project, "activation_cancel_resolved", {"id": receipt["id"], "cancel_id": receipt["cancel_id"],
                                                                     "exit_sha256": receipt["exit_sha256"]})
     print(json.dumps(activation_attempt(attempt)))
@@ -3720,10 +3893,17 @@ def main(argv=None):
         if command == "activation-reserve":
             s.add_argument("--signal-id", required=True, type=int, help="exhaustion ID from activation-plan")
             s.add_argument("--attempt-id", type=reservation_attempt_id, help="prepared launcher attempt ID")
+            s.add_argument("--launch-pin", help="managed native core and launch intent digest as JSON")
     s = sub.add_parser("activation-status", help="inspect the latest or a named staged activation")
     s.add_argument("--attempt", help="inspect this activation ID")
     s = sub.add_parser("activation-finalize", help="reconcile a trusted launch outcome")
     s.add_argument("--receipt", required=True, help="identity-bound JSON from the launcher or reconciler")
+    s = sub.add_parser("activation-launch-status", help="inspect a named managed activation launch")
+    s.add_argument("--attempt", required=True)
+    s = sub.add_parser("activation-launch-grant", help="issue one native submission grant for the exact prepared launch")
+    s.add_argument("--receipt", required=True, help="activation identity and launch pin as JSON")
+    s = sub.add_parser("activation-launch-finalize", help="settle a managed launch from exact observed evidence")
+    s.add_argument("--receipt", required=True, help="launch identity, submission and observed outcome as JSON")
     s = sub.add_parser("activation-cancel-reserve", help="reserve one exact native cancellation for a pending activation")
     s.add_argument("--receipt", required=True, help="exact activation and native terminal identity as JSON")
     s = sub.add_parser("activation-cancel-status", help="inspect a named activation cancellation")
@@ -3744,6 +3924,7 @@ def main(argv=None):
         if command == "bootstrap-reserve":
             s.add_argument("--approve", required=True, action="store_true", help="approve the pinned checkout and lane")
             s.add_argument("--attempt-id", type=reservation_attempt_id, help="prepared launcher attempt ID")
+            s.add_argument("--launch-pin", help="managed native core and launch intent digest as JSON")
     s = sub.add_parser("activation-rebind", help="audit or verify an aborted-handback rebind")
     s.add_argument("--proof", required=True, help="native identity proof from the project-scoped adapter")
     s.add_argument("--check-only", action="store_true", help="require an existing audit record")
@@ -3875,6 +4056,8 @@ def main(argv=None):
                 "activation-reserve": cmd_activation_reserve, "activation-status": cmd_activation_status,
                 "bootstrap-plan": cmd_bootstrap, "bootstrap-reserve": cmd_bootstrap,
                 "activation-finalize": cmd_activation_finalize, "activation-rebind": cmd_activation_rebind,
+                "activation-launch-status": cmd_activation_launch_status, "activation-launch-grant": cmd_activation_launch_grant,
+                "activation-launch-finalize": cmd_activation_launch_finalize,
                 "activation-cancel-reserve": cmd_activation_cancel_reserve, "activation-cancel-status": cmd_activation_cancel_status,
                 "activation-cancel-resolve": cmd_activation_cancel_resolve,
                 "handover-save": cmd_handover_save, "handover-memory-attach": cmd_handover_memory_attach,

@@ -322,6 +322,16 @@ matched after ordinary idle unload. Both GPU locks released, with
 73.680 GiB minimum sampled available memory. The receipt SHA-256 is
 `6f7cf8bc4eb8a6535df12a7f55725534b15fc944c745c32e0b595fc774a0cff7`.
 
+The same native proof passed on installed HOS `00c7a7f` after the
+managed Spawn transport update. The three physical requests used the
+ordinary gateway and one Gufo lease across the approved generation-3
+transfer. The successor kept the Pi UUID and transcript inode. The
+original Codex rollout acknowledged the exact successor report with
+five scripted loopback responses. Gufo request IDs `r24`, `r76` and
+`r98` were confirmed after idle unload. Both GPU locks released and
+minimum sampled available memory was 71.656 GiB. The receipt SHA-256
+is `fb85bf38dc05a83586f4ecaa7e49ded8879a152741db55a31a0879fa0af9e6de`.
+
 ## Gateway-owned process loss with a native Pi worker
 
 Use a separately approved ordinary managed benchmark window for the fault

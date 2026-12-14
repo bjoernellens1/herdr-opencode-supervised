@@ -699,6 +699,31 @@ to reproduce the file-scoped review. Repository-wide discovery had tool
 errors in both separate arms above. The passing result receipt SHA-256 is
 `59bd2fe1eab9287db9efa806af816e68f7d905c0105fbee805b57573a34e3e2a`.
 
+#### Combined edit, resume, and file-scoped review
+
+Run the same native Pi continuation command with
+`--combined-explicit-source`. On the M5 Pro, one private 8K Qwen4
+GGUF oMLX/Splash listener handled the whole workflow. Stock Pi 1.10.0
+passed five checks for the first edit and seven after continuation. The
+continuation kept the same native UUID and transcript inode and preserved
+the first 10,550 transcript bytes exactly. A fresh read-only session
+reviewed the resulting file, read lines 14–55 byte for byte and returned
+all five expected answers with zero tool errors.
+
+| Turn | Wall time | Functional checks |
+| --- | ---: | ---: |
+| Cold edit | 18.875 s | 5/5 |
+| Saved-session continuation | 1.763 s | 7/7 |
+| Fresh file-scoped review | 1.424 s | 5/5 |
+
+The largest request used 2,557 total tokens, including output. All
+45 pressure samples were normal, sampled swap stayed flat, and the
+private listener, leases and temporary image cleared. The combined
+result supports Qwen4 GGUF on oMLX/Splash with one 8K text slot for
+file-scoped Mac coding and review. Larger windows, broad discovery and
+persistent observation retain their separate gates.
+Receipt SHA-256 `6327cf4745dd7aa85277b9ca43581414d9f51c3cc58036a01a4c2ed1c8da6e63`.
+
 #### Private Mac GPU service
 
 `scripts/hos-mac-gpu` manages the same Qwen4 GGUF and Splash profile in an

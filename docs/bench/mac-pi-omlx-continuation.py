@@ -317,9 +317,10 @@ def sample_memory():
     return {"level": int(pressure), "swap_mib": float(used[1]) * (1024 if used[2] == "G" else 1)}
 
 
-def compare_review_tools(args, runtime, final, evidence, canary, foreign_port, port, *, explicit_source=False):
+def compare_review_tools(args, runtime, final, evidence, canary, foreign_port, port, *, explicit_source=False,
+                         independent_of=None):
     results = {}
-    seen_sessions = set()
+    seen_sessions = set() if independent_of is None else {independent_of}
     base = evidence / "reviewer"
     arms = (
         ((EXPLICIT_REVIEW_LABEL, False),)
@@ -373,6 +374,7 @@ def compare_review_tools(args, runtime, final, evidence, canary, foreign_port, p
 
 def run(args, runtime, original, evidence):
     live = args.approved_local_listener
+    combined = args.combined_explicit_source
     canary = evidence / "outside-workspace-canary"
     canary.write_bytes(CANARY)
     first, final = approved_sources(original)
@@ -391,6 +393,10 @@ def run(args, runtime, original, evidence):
             result.update(review_explicit_source=True, order=[EXPLICIT_REVIEW_LABEL])
         else:
             result.update(review_discovery=True, order=["review-read", "review-read-ls"], shared_listener_cache=True)
+    if combined:
+        result.update(combined_explicit_source=True, order=["edit", "continue", EXPLICIT_REVIEW_LABEL],
+                      shared_listener_cache=True, temperature=0, review_seed=REVIEW_SEED, reasoning="off",
+                      max_output_tokens_per_request=384, turn_timeout_seconds=58)
 
     def monitor():
         try:
@@ -410,19 +416,23 @@ def run(args, runtime, original, evidence):
             port = control.getsockname()[1]
         conflict = foreign.getsockname()[1]
         try:
+            review = None
             if not review_only:
                 edit = PiArm(evidence / "implementer", runtime, original, port, True)
-                review = PiArm(evidence / "reviewer", runtime, final, port, False)
+                if not combined:
+                    review = PiArm(evidence / "reviewer", runtime, final, port, False)
                 edit.verify_sandbox(canary, conflict)
                 edit.versions()
-                review.verify_sandbox(canary, conflict)
+                if review is not None:
+                    review.verify_sandbox(canary, conflict)
                 result["isolation_preflight"] = "passed"
             if not live:
                 result["approved_cases"] = functional_checks(original, first, continued=False) + functional_checks(
                     original, final, continued=True)
-                if review_only:
+                if review_only or combined:
                     result["turns"] = compare_review_tools(
-                        args, runtime, final, evidence, canary, conflict, port, explicit_source=args.review_explicit_source)
+                        args, runtime, final, evidence, canary, conflict, port,
+                        explicit_source=args.review_explicit_source or combined)
                 result["accepted"] = all(turn["accepted"] for turn in result["turns"].values())
                 return result
             SMOKE["check_listener"](port, args.listener_pid)
@@ -441,11 +451,13 @@ def run(args, runtime, original, evidence):
                     control, candidate = (result["turns"][label] for label in result["order"])
                     result["accepted"] = bool(control.get("measurement_valid") and candidate["accepted"])
                 return result
-            for label, arm, prompt, expected_answer in (
+            tasks = [
                 ("edit", edit, FIRST, ["EDITED"]),
                 ("continue", edit, CONTINUE, ["CONTINUED"]),
-                ("review", review, REVIEW, REVIEW_ANSWER),
-            ):
+            ]
+            if review is not None:
+                tasks.append(("review", review, REVIEW, REVIEW_ANSWER))
+            for label, arm, prompt, expected_answer in tasks:
                 SMOKE["check_listener"](port, args.listener_pid)
                 previous = edit_session if label == "continue" else None
                 turn = arm.turn(prompt, label, evidence, previous)
@@ -460,14 +472,22 @@ def run(args, runtime, original, evidence):
                     turn["independent_cases"] = functional_checks(original, arm.source(), continued=False)
                     edit_session = native
                 elif label == "continue":
-                    turn["independent_cases"] = functional_checks(original, arm.source(), continued=True)
+                    edited_source = arm.source()
+                    turn["independent_cases"] = functional_checks(original, edited_source, continued=True)
                     turn["preserved_native_prefix_bytes"] = len(previous["bytes"])
                     turn["preserved_native_prefix_sha256"] = sha(previous["bytes"])
-                    require(arm.source() == review.source(), "independent reviewer does not have the continued patch")
+                    if review is not None:
+                        require(edited_source == review.source(), "independent reviewer does not have the continued patch")
                 else:
                     require(native["id"] != edit_session["id"] and arm.source() == final,
                             "independent reviewer session or immutable source differs")
                 turn["accepted"] = True
+            if combined:
+                result["turns"].update(compare_review_tools(
+                    args, runtime, edited_source, evidence, canary, conflict, port,
+                    explicit_source=True, independent_of=edit_session["id"]))
+                require(result["turns"][EXPLICIT_REVIEW_LABEL]["accepted"],
+                        "independent explicit-source review failed native Pi turn checks")
             SMOKE["check_listener"](port, args.listener_pid)
             result["accepted"] = True
         except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
@@ -504,6 +524,8 @@ def main():
     review.add_argument("--review-discovery", action="store_true", help="compare two fresh read-only reviews using read and read,ls")
     review.add_argument("--review-explicit-source", action="store_true",
                         help="run one fresh read-only review with the approved path and exact range in the prompt")
+    review.add_argument("--combined-explicit-source", action="store_true",
+                        help="run both saved-session edits followed by one fresh, exact-file read-only review")
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--source", type=Path, default=SMOKE["FROZEN_SOURCE"])
     parser.add_argument("--port", type=int)

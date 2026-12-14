@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = runpy.run_path(str(ROOT / "docs/bench/mac-pi-omlx-continuation.py"))
 SOURCE = ROOT / "scripts/hos-plan-attribution"
 SESSION = "01a269f8-6f84-719e-930f-a4c5803ba2c4"
+REVIEW_SESSION = "01a269f8-6f85-71a7-98e9-937a2649b241"
 
 
 def lines(*records):
@@ -249,6 +250,105 @@ class MacPiContinuationTest(unittest.TestCase):
                 self.assertEqual(saved, json.loads(json.dumps(receipt)))
                 digest = saved.pop("receipt_sha256")
                 self.assertEqual(digest, FIXTURE["sha"](json.dumps(saved, sort_keys=True, separators=(",", ":")).encode()))
+
+    def test_combined_gate_reviews_the_resumed_edit_in_a_distinct_native_session(self):
+        original = SOURCE.read_bytes()
+        first, final = FIXTURE["approved_sources"](original)
+        edit, continued = FIXTURE["FIRST"], FIXTURE["CONTINUE"]
+        explicit = FIXTURE["EXPLICIT_REVIEW"]
+        review_label = FIXTURE["EXPLICIT_REVIEW_LABEL"]
+        native_usage = {"input": 312, "output": 4, "cacheRead": 101, "cacheWrite": 0, "totalTokens": 417}
+        source_lines = final.decode().split("\n")
+        selected = "\n".join(source_lines[13:55])
+        selected += f"\n\n[{len(source_lines) - 55} more lines in file. Use offset=56 to continue.]"
+
+        for case, reviewer, patch_bytes in (("passing", REVIEW_SESSION, final), ("same-session", SESSION, final),
+                                             ("changed-patch", REVIEW_SESSION, final + b"\n")):
+            with self.subTest(case=case):
+                evidence = self.root / case
+                evidence.mkdir()
+                invocations = []
+
+                def turn(arm, prompt, label, directory, previous=None, *, required_tools=None):
+                    self.assertEqual(directory, evidence)
+                    invocations.append((label, prompt, arm.workspace))
+                    session = reviewer if label == review_label else SESSION
+                    transcript = arm.sessions / f"native_{session}.jsonl"
+                    if label == review_label:
+                        self.assertEqual((arm.target.read_bytes(), required_tools, previous), (final, ("read",), None))
+                        self.assertFalse(arm.editable)
+                        self.assertEqual(arm.tools, ["read"])
+                        answer = "yes no yes no no"
+                        events = [
+                            {"type": "tool_execution_start", "toolName": "read", "toolCallId": "source",
+                             "args": {"path": SOURCE.name, "offset": 14, "limit": 42}},
+                            {"type": "tool_execution_end", "toolName": "read", "toolCallId": "source", "isError": False,
+                             "result": {"content": [{"type": "text", "text": selected}]}},
+                        ]
+                    else:
+                        self.assertTrue(arm.editable)
+                        self.assertEqual(arm.tools, ["read", "edit"])
+                        if label == "edit":
+                            self.assertIsNone(previous)
+                            self.assertEqual(arm.target.read_bytes(), original)
+                            arm.target.write_bytes(first)
+                            answer = "EDITED"
+                        else:
+                            self.assertEqual((arm.target.read_bytes(), previous["path"], previous["id"]),
+                                             (first, transcript, SESSION))
+                            self.assertEqual(transcript.read_bytes(), previous["bytes"])
+                            arm.target.write_bytes(patch_bytes)
+                            answer = "CONTINUED"
+                        events = [{"type": "tool_execution_end", "toolName": name, "isError": False}
+                                  for name in arm.tools]
+                    arm.target.chmod(0o600)
+                    if previous is None:
+                        self.assertEqual(list(arm.sessions.iterdir()), [])
+                        transcript.write_bytes(lines({"type": "session", "id": session, "version": 3,
+                                                      "cwd": str(arm.workspace)}))
+                        transcript.chmod(0o600)
+                    with transcript.open("ab") as stream:
+                        stream.write(lines(user(prompt), assistant(answer)))
+                    message = dict(assistant(answer)["message"], provider="hos", model=FIXTURE["MODEL"],
+                                   api="openai-completions", stopReason="stop", usage=native_usage)
+                    stdout = lines(*events, {"type": "message_end", "message": message})
+                    (directory / f"{label}.native.jsonl").write_bytes(stdout)
+                    return {"exit": 0, "wall_seconds": 1.0,
+                            **FIXTURE["parse_turn"](stdout, required_tools or arm.tools, allowed_tools=arm.tools)}
+
+                args = SimpleNamespace(approved_local_listener=True, listener_pid=123, port=18990, source=SOURCE,
+                                       review_discovery=False, review_explicit_source=False, combined_explicit_source=True)
+                arm_class = FIXTURE["PiArm"]
+                namespace = FIXTURE["run"].__globals__
+                with patch.object(arm_class, "turn", autospec=True, side_effect=turn), \
+                        patch.object(arm_class, "versions"), patch.object(arm_class, "verify_sandbox"), \
+                        patch.dict(namespace, sample_memory=lambda: {"level": 1, "swap_mib": 0}), \
+                        patch.dict(namespace["SMOKE"], check_listener=Mock()):
+                    result = FIXTURE["run"](args, self.root, original, evidence)
+
+                self.assertEqual(result["accepted"], case == "passing")
+                self.assertEqual(result["order"], ["edit", "continue", review_label])
+                self.assertEqual([item[1] for item in invocations[:2]], [edit, continued])
+                self.assertEqual(invocations[0][2], invocations[1][2])
+                self.assertEqual(result["turns"]["edit"]["session_id"], SESSION)
+                self.assertEqual(result["turns"]["continue"]["session_id"], SESSION)
+                if case == "changed-patch":
+                    self.assertEqual(len(invocations), 2)
+                    self.assertNotIn(review_label, result["turns"])
+                    continue
+                self.assertEqual((len(invocations), invocations[2][1]), (3, explicit))
+                self.assertNotEqual(invocations[2][2], invocations[1][2])
+                self.assertEqual(result["turns"]["continue"]["preserved_native_prefix_sha256"],
+                                 result["turns"]["edit"]["transcript_sha256"])
+                self.assertEqual(len(result["turns"]["continue"]["independent_cases"]), 7)
+                receipt = result["turns"][review_label]
+                self.assertEqual(receipt["native_usage"], [native_usage])
+                self.assertEqual(receipt["source_sha256"], FIXTURE["sha"](final))
+                self.assertEqual(receipt["accepted"], case == "passing")
+                if case == "passing":
+                    self.assertEqual(receipt["session_id"], REVIEW_SESSION)
+                else:
+                    self.assertIn("reused another trial", receipt["failure"])
 
 
 if __name__ == "__main__":

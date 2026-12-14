@@ -164,6 +164,42 @@ def mod_manifest(root):
     return result
 
 
+def installed_evidence(library):
+    commands = installed_commands(library)
+    return commands, {
+        "installed_assets_sha256": verified_assets(library),
+        "installed_command_paths": [str(commands / name) for name in INSTALLED_COMMANDS],
+    }
+
+
+def verify_installed_panel_receipt(result, output, evidence, manifest):
+    require(all(result.get(key) == value for key, value in evidence.items()),
+            "native panel did not use the exact verified installed HOS assets and commands")
+    mod = json.loads((output / "installed-mod-sha256.json").read_text())
+    editor = {name: manifest[name] for name in GENERATED_EDITOR_FILES if name in manifest}
+    runtime = {name: digest for name, digest in manifest.items() if name not in editor}
+    require(result.get("installed_mod_matches_builder") is True
+            and mod == {"runtime": runtime, "generated_editor": editor},
+            "native panel did not use the exact verified installed Agent Chat mod")
+
+
+def probe_panel(args):
+    upstream = {}
+    if args.live_q4 or args.live_npu or args.live_installed_pi_q4:
+        backend, relay = ("npu", LIVE_NPU_SOCKET) if args.live_npu else ("gpu", LIVE_SOCKET)
+        require(relay.is_socket(), "live fixture requires the private host model relay")
+        upstream = {"backend": backend, "unix_upstream": relay}
+    installed, evidence = {}, {}
+    if args.installed_lib:
+        commands, evidence = installed_evidence(args.installed_lib)
+        installed = {"scripts": args.installed_lib, "commands": commands}
+    result = probe(args.hc, args.opencode, drive=panel_driver(args), pi_package=args.pi_package,
+                   **upstream, **installed)
+    if installed:
+        result.update(evidence, installed_mod_matches_builder=True)
+    return result
+
+
 def panel_driver(args):
     def drive(*, stack, env, checkout, worker, invocation, request, approve, gateway):
         root = checkout.parent / "panel"
@@ -351,8 +387,8 @@ def panel_driver(args):
 
 
 @contextmanager
-def reserved_gufo():
-    hos = runpy.run_path(str(SCRIPTS / "hos"))
+def reserved_gufo(scripts=SCRIPTS):
+    hos = runpy.run_path(str(scripts / "hos"))
     hos["require_exclusive_experiment_fds"]("hardware-backed Agent Chat fixture")
     require(not os.environ.get("HOS_HOST_ENV"), "use the installed host profile for the Q4 benchmark")
     config = hos["CONFIG"] / "host.env"
@@ -558,19 +594,28 @@ def hardware_npu_panel(argv, output):
     return 0
 
 
-def hardware_panel(argv, output, *, pi_chat=False):
-    with reserved_gufo() as (hos, epoch, floor), tempfile.TemporaryDirectory(prefix="hos-panel-relay-") as directory:
+def hardware_panel(argv, output, *, pi_chat=False, installed=None):
+    scripts = SCRIPTS
+    if installed:
+        scripts, mod = installed
+        _, evidence = installed_evidence(scripts)
+        manifest = mod_manifest(mod)
+    with reserved_gufo(scripts) as (hos, epoch, floor), tempfile.TemporaryDirectory(prefix="hos-panel-relay-") as directory:
         scratch = Path(directory)
         relay_path = scratch / "gufo.sock"
-        role_config = scratch / "opencode.json"
-        config = json.loads((SCRIPTS.parent / "config/opencode.json").read_text())
-        config["agents"]["hos-light-editor"]["system"] = (
-            "You write a complete draft in chat from the user's requirements. "
-            "This is a documentation example for a streaming benchmark. Start the draft immediately. "
-            "The example does not need repository inspection, tool calls, or any file edits."
-        )
-        role_config.write_text(json.dumps(config))
-        relay_factory = runpy.run_path(str(SCRIPTS / "hos-managed-chat-sandbox"))["GatewayRelay"]
+        mounts = ["--ro-bind", str(relay_path), str(LIVE_SOCKET)]
+        mode = "--live-installed-pi-q4" if installed else "--live-q4"
+        if not installed:
+            role_config = scratch / "opencode.json"
+            config = json.loads((SCRIPTS.parent / "config/opencode.json").read_text())
+            config["agents"]["hos-light-editor"]["system"] = (
+                "You write a complete draft in chat from the user's requirements. "
+                "This is a documentation example for a streaming benchmark. Start the draft immediately. "
+                "The example does not need repository inspection, tool calls, or any file edits."
+            )
+            role_config.write_text(json.dumps(config))
+            mounts.extend(("--ro-bind", str(role_config), "/hos/config/opencode.json"))
+        relay_factory = runpy.run_path(str(scripts / "hos-managed-chat-sandbox"))["GatewayRelay"]
         require(gpu_drained(hos), "the managed GPU did not start idle")
         with ExitStack() as cleanup:
             relay = cleanup.enter_context(relay_factory(str(relay_path), hos["PORTS"]["gpu"], hos["MODELS"]["gpu"]))
@@ -579,8 +624,7 @@ def hardware_panel(argv, output, *, pi_chat=False):
             cleanup.callback(thread.join, 2)
             cleanup.callback(relay.shutdown)
             command = argv.index("--")
-            argv = [*argv[:command], "--ro-bind", str(relay_path), str(LIVE_SOCKET),
-                    "--ro-bind", str(role_config), "/hos/config/opencode.json", *argv[command:], "--live-q4"]
+            argv = [*argv[:command], *mounts, *argv[command:], mode]
             panel = sp.Popen(argv)
             cleanup.callback(terminate, panel)
             readings, active_samples, idle_samples = [], [], []
@@ -621,6 +665,14 @@ def hardware_panel(argv, output, *, pi_chat=False):
                    "primary_requests": 1, "same_native_session_and_execution": True}
         if pi_chat:
             receipt.update(same_pi_session_continued=True, exact_live_pi_markers=True, native_gpu_idle_between_turns=True)
+    if installed:
+        require(installed_evidence(scripts)[1] == evidence and mod_manifest(mod) == manifest,
+                "installed HOS assets or Agent Chat mod changed during the benchmark")
+        verify_installed_panel_receipt(result, output, evidence, manifest)
+        manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        receipt.update(evidence, installed_mod_matches_builder=True,
+                       installed_mod_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+                       native_pi_session=result["native_session"])
     receipt["managed_gpu_released"] = True
     (output / "hardware-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt, indent=2))
@@ -643,12 +695,18 @@ def main():
     live = parser.add_mutually_exclusive_group()
     live.add_argument("--live-q4", action="store_true", help="use the installed Q4/MTP service under hos experiment --exclusive")
     live.add_argument("--live-npu", action="store_true", help="use FastFlowLM light under hos experiment --exclusive")
+    live.add_argument("--live-installed-pi-q4", action="store_true",
+                      help="qualify installed HOS and Agent Chat with native Pi on the reserved Q4/MTP service")
     parser.add_argument("--installed-lib", type=absolute_path, help="verify and mount the actual installed HOS library")
     parser.add_argument("--installed-mod", type=absolute_path, help="verify and copy the actual installed Agent Chat mod")
     parser.add_argument("--outside-netns", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if bool(args.installed_lib) != bool(args.installed_mod) or (args.installed_lib and (args.live_q4 or args.live_npu)):
-        parser.error("installed-library panel mode needs both installed paths and uses a scripted upstream")
+    if bool(args.installed_lib) != bool(args.installed_mod):
+        parser.error("installed-library panel mode needs both installed paths")
+    if args.live_installed_pi_q4 and (not args.pi_package or not args.installed_lib):
+        parser.error("--live-installed-pi-q4 requires --pi-package, --installed-lib and --installed-mod")
+    if args.installed_lib and (args.live_q4 or args.live_npu):
+        parser.error("use --live-installed-pi-q4 to pair installed assets with live inference")
     if args.pi_package and args.live_npu:
         parser.error("--pi-package does not support the live NPU route")
     runtime = args.pi_package or args.opencode
@@ -659,20 +717,7 @@ def main():
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
                 "fixture requires private loopback and no accelerator nodes")
-        if args.live_q4 or args.live_npu:
-            backend, relay = ("npu", LIVE_NPU_SOCKET) if args.live_npu else ("gpu", LIVE_SOCKET)
-            require(relay.is_socket(), "live fixture requires the private host model relay")
-            result = probe(args.hc, args.opencode, drive=panel_driver(args), backend=backend, unix_upstream=relay,
-                           pi_package=args.pi_package)
-        elif args.installed_lib:
-            commands = installed_commands(args.installed_lib)
-            assets = verified_assets(args.installed_lib)
-            result = probe(args.hc, args.opencode, drive=panel_driver(args), pi_package=args.pi_package,
-                           scripts=args.installed_lib, commands=commands)
-            result.update(installed_assets_sha256=assets, installed_command_paths=[str(commands / name) for name in INSTALLED_COMMANDS],
-                          installed_mod_matches_builder=True)
-        else:
-            result = probe(args.hc, args.opencode, drive=panel_driver(args), pi_package=args.pi_package)
+        result = probe_panel(args)
         (EVIDENCE / "verification.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result, indent=2))
         return 0
@@ -711,13 +756,14 @@ def main():
             "--hc", "/hc", runtime_arg, runtime_mount, "--herdr-app", "/herdr-app", "--mod", "/upstream-agent-chat",
             "--display-tools", "/display-tools", "--vulkan-icd", "/software-icd.json", "--output-dir", str(EVIDENCE),
             *installed_args, "--outside-netns", os.readlink("/proc/self/ns/net")]
-    if args.live_q4 or args.live_npu:
+    if args.live_q4 or args.live_npu or args.live_installed_pi_q4:
         signals = (signal.SIGTERM, signal.SIGHUP)
         previous = {sig: signal.signal(sig, interrupted) for sig in signals}
         try:
             if args.live_npu:
                 return hardware_npu_panel(argv, args.output_dir)
-            return hardware_panel(argv, args.output_dir, pi_chat=args.pi_package is not None)
+            installed = (args.installed_lib, args.installed_mod) if args.live_installed_pi_q4 else None
+            return hardware_panel(argv, args.output_dir, pi_chat=args.pi_package is not None, installed=installed)
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)

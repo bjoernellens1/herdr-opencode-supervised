@@ -3588,6 +3588,8 @@ def managed_gpu_status():
     if (status.get("backend") != "gpu" or type(status.get("held")) is not bool
             or type(status.get("passthrough_active")) is not int or status["passthrough_active"] != 0):
         raise RuntimeError("managed GPU gateway cannot establish ownership")
+    if status.get("retiring", False) is not False:
+        raise RuntimeError("managed GPU gateway model cleanup is pending")
     return status
 
 

@@ -885,6 +885,39 @@ class SharedLifecycle(unittest.TestCase):
                 for lock in (*locks, "admission", "agent-gpu", "npu", "agent-npu"):
                     self.assertEqual(hos.lease_status(lock), "free", lock)
 
+    def test_pending_stop_keeps_lease_and_fences_requests_until_cleanup(self):
+        with self.fixture() as (fixture, _):
+            lane, hos = fixture.lane, fixture.hos
+            fixture.allow_ready.set()
+            self.assertFalse(lane.begin("hos-qwen4"))
+            lane.end()
+            original_epoch = lane.pi_epoch
+            fixture.elapsed = 121
+
+            with patch.object(hos, "stop", side_effect=RuntimeError("cleanup unverified")):
+                with self.assertRaisesRegex(RuntimeError, "cleanup unverified"):
+                    lane.reap()
+                self.assertEqual(hos.lease_status("gpu"), "held")
+                self.assertEqual(lane.pi_epoch, original_epoch)
+                self.assertTrue(lane.status()["retiring"])
+                with self.assertRaisesRegex(RuntimeError, "cleanup is pending"):
+                    hos.managed_gpu_status()
+                with self.assertRaisesRegex(gw.Unavailable, "cleanup is pending"):
+                    lane.begin("hos-qwen4")
+                with self.assertRaisesRegex(gw.Unavailable, "cleanup is pending"):
+                    lane.pi_owner()
+
+            with patch.object(hos, "shared_active", return_value=True):
+                # A stale registration cannot resume or hold up a retirement already underway.
+                self.assertTrue(lane.reap())
+            self.assertFalse(lane.held)
+            self.assertFalse(lane.status()["retiring"])
+            self.assertEqual(hos.lease_status("gpu"), "free")
+            self.assertIsNone(lane.pi_epoch)
+            self.assertFalse(lane.begin("hos-qwen4"))
+            self.assertNotEqual(lane.pi_epoch, original_epoch)
+            lane.end()
+
     def test_experiment_prunes_stale_registry_and_fails_closed_when_status_unknown(self):
         with self.fixture() as (fixture, _):
             hos = fixture.hos

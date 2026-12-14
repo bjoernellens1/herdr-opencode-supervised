@@ -248,7 +248,7 @@ class SharedLifecycle(unittest.TestCase):
         self.assertTrue(first.startswith(b"data: "), first)
         return json.loads(first[6:])
 
-    def register_pi(self, fixture, stack, checkout=None):
+    def register_pi(self, fixture, stack, checkout=None, *, context=None):
         hos = fixture.hos
         invocation = {"unit": ["a" * 32, os.getpid(), hos.proc_start(os.getpid()), "/private/hos-gpu.service"],
                       "gufo": ["b" * 64, os.getpid(), hos.proc_start(os.getpid()), "/private/gufo"]}
@@ -261,11 +261,27 @@ class SharedLifecycle(unittest.TestCase):
         checkout = checkout or hos.STATE.parent
         info = checkout.stat()
         token = "d" * 32
-        name = hos.shared_attach("gpu", SimpleNamespace(name="pi"), hos.MODELS["gpu"], pi_pin={
-            "owner": owner, "token": token, "worktree": str(checkout), "checkout": [info.st_dev, info.st_ino],
-        })
+        pin = {"owner": owner, "token": token, "worktree": str(checkout), "checkout": [info.st_dev, info.st_ino]}
+        if context is not None:
+            pin["context"] = context
+        name = hos.shared_attach("gpu", SimpleNamespace(name="pi"), hos.MODELS["gpu"], pi_pin=pin)
         stack.callback(hos.shared_unregister, name, token=token)
         return dict(zip(gw.PI_SHARED_HEADERS, (name, token)))
+
+    def test_scoped_pi_q8_requires_a_matching_registration_context(self):
+        for context in (None, 262144):
+            with self.subTest(context=context), self.fixture() as (fixture, stack):
+                fixture.hos.host_env = lambda: {"HOS_GPU_CONTEXT": "262144"}
+                headers = self.register_pi(fixture, stack, context=context)
+                if context is not None:
+                    fixture.scripts["slow"].feed("headers", TERMINAL + USAGE + DONE, "finish")
+                with fixture.request(stack, "slow", path=gw.PI_SHARED_CHAT, headers=headers).getresponse() as response:
+                    self.assertEqual(response.status, 200 if context is not None else 503)
+                    if context is None:
+                        self.assertIn(b"registered context changed", response.read())
+                    else:
+                        self.assertEqual(response.read(), TERMINAL + USAGE + DONE)
+                self.assertEqual(fixture.receipts, [] if context is None else [PROMPTS["slow"]])
 
     def test_scoped_pi_never_starts_a_cold_or_external_owner_lane(self):
         with self.fixture() as (fixture, stack), contextlib.ExitStack() as owner:

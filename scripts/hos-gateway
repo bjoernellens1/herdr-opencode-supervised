@@ -173,8 +173,9 @@ class Lane:
                 raise Unavailable("shared Pi model does not match the owned lane")
             pin = self.pi_registration(registration)
             owner = self.pi_owner_locked()
-            if pin["owner"] != owner:
-                raise Unavailable("shared Pi GPU owner changed")
+            if (pin["owner"] != owner or
+                    pin.get("context", 131072) != self.hos.gpu_context(self.hos.host_env())):
+                raise Unavailable("shared Pi GPU owner or registered context changed")
             self.require_pi_owner()
             self.active += 1
             return owner

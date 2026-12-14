@@ -41,6 +41,7 @@ ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter"
 WORKER_HARNESSES = ("opencode", "pi")
 WORKER_HARNESS_POLICY = "HOS_WORKER_HARNESS_POLICY"
 PI_READ_ONLY_ROLES = {"explorer", "reviewer", "triage"}
+SCOPED_PI_CONTEXTS = {"shared-gpu-q4-pi": 131072, "shared-gpu-q8-pi": 262144}
 # Older gateways reject unknown endpoints in this namespace before taking a model lease.
 PI_SHARED_OWNER = "/observer/pi-shared/owner"
 PI_SHARED_CHAT = "/observer/pi-shared/v1/chat/completions"
@@ -505,7 +506,7 @@ def pi_shared_owner():
         conn.request("GET", PI_SHARED_OWNER)
         response = conn.getresponse()
         if response.status != 200:
-            raise RuntimeError("Shared Pi requires a compatible gateway with an already-active owned Q4/MTP lane")
+            raise RuntimeError("Shared Pi requires a compatible gateway with an already-active owned text lane")
         owner = managed_object(response.read(4096))
     epoch = owner.get("lease")
     gufo = owner.get("gufo")
@@ -530,7 +531,7 @@ def pi_gpu_settings():
 
 def pi_shared_gpu_profile():
     """Attest the running GPU unit independently of the gateway admission state."""
-    return attest_pi_gpu_profile(pi_gpu_settings(), 131072)
+    return attest_pi_gpu_profile(*pi_chat_gpu_profile(host_env()))
 
 def pi_chat_gpu_profile(settings):
     """Return the exact one-slot text model and context for native managed Pi."""
@@ -1336,8 +1337,6 @@ def pi_gpu_worker_options(args, settings, package, images, writable, shared):
     else:
         model = pi_q4_text_model(settings)
         if model is None:
-            if shared:
-                raise ValueError("Shared Pi requires the pinned single-slot Q4/MTP 128K text profile")
             model = pi_q8_text_model(settings)
     context = gpu_context(settings)
     effort, output = gpu_reasoning(args.role, getattr(args, "effort", None))
@@ -1406,7 +1405,7 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
     task = read_task(args.task) if task_text is None else task_text
     resume = getattr(args, "resume_session", None)
     harness = worker_harness(args)
-    scoped_pi = managed is not None and managed.get("mode") == "shared-gpu-q4-pi"
+    scoped_pi = managed is not None and managed.get("mode") in SCOPED_PI_CONTEXTS
     pi_intent = None
     if harness == "pi" and managed is None and args.backend != "auto":
         options = pi_worker_options(args, root)
@@ -1453,7 +1452,8 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
                 owner = pi_shared_owner()
                 token = uuid.uuid4().hex
                 checkout = root.stat()
-                pin = dict(token=token, owner=owner, worktree=str(root), checkout=[checkout.st_dev, checkout.st_ino])
+                pin = dict(token=token, owner=owner, context=pi_spec.context,
+                           worktree=str(root), checkout=[checkout.st_dev, checkout.st_ino])
                 if scoped_pi:
                     pin["authority"] = managed_pi_authority(managed)
                 shared_identity = shared_attach(backend, args, MODELS["gpu"], pi_pin=pin)
@@ -2357,12 +2357,17 @@ def agent(args):
         env = local_env()
         if local_supervisor:
             env["HOS_MCP_LOCAL_SUPERVISOR"] = "1"
+            scoped_package = launch_env.get("HOS_MCP_PI_PACKAGE")
+            if not scoped_package and worker_harness_policy(launch_env) == "pi-only":
+                scoped_package = launch_env.get("HOS_PI_PACKAGE")
             if backend == "gpu":
                 env.pop("HOS_MCP_PI_PACKAGE", None)
+                if lane_profile == "q8" and delegation is not None and scoped_package:
+                    env["HOS_MCP_PI_PACKAGE"] = scoped_package
                 if native_npu_opencode is not None:
                     env[LOCAL_GPU_NPU_OPENCODE] = native_npu_opencode
-            elif package := launch_env.get("HOS_MCP_PI_PACKAGE"):
-                env["HOS_MCP_PI_PACKAGE"] = package
+            elif scoped_package:
+                env["HOS_MCP_PI_PACKAGE"] = scoped_package
         elif managed_chat:
             settings = host_env()
             settings.pop("HOS_GH_READ_REPOS", None)
@@ -3056,7 +3061,7 @@ def managed_controller(request, command, *args):
 
 def managed_worker_payload_digest(request):
     payload = {key: request[key] for key in ("cwd", "git_common_dir", "expected_head", "name", "role", "task", "mode")}
-    if request["mode"] == "shared-gpu-q4-pi":
+    if request["mode"] in SCOPED_PI_CONTEXTS:
         payload["pi"] = request["pi"]
     if request["mode"] == "native-npu-report":
         payload.update(opencode=request["opencode"], profile=request["profile"])
@@ -3077,7 +3082,7 @@ def verify_managed_worker(request, root, *, applied=False):
         raise RuntimeError("native worker requires current managed ownership")
     event = managed_controller(request, "action-status", request["action_id"])
     digest = managed_worker_payload_digest(request)
-    scoped_pi = request["mode"] == "shared-gpu-q4-pi"
+    scoped_pi = request["mode"] in SCOPED_PI_CONTEXTS
     target = f"worktree:{request['core']}:{worktree_identity}"
     authority = {key: request[key] for key in ("project", "holder", "generation")}
     authority.update(id=request["action_id"], kind="spawn", target=target, payload_sha256=digest)
@@ -3092,8 +3097,9 @@ def verify_managed_worker(request, root, *, applied=False):
     if request["activation_id"]:
         activation = managed_controller(request, "activation-status", "--attempt", request["activation_id"])
         expected = {"id": request["activation_id"], "project": request["project"], "local_holder": request["holder"],
-                    "state": "active", "terminal": request["parent"], "backend": "npu" if scoped_pi else "gpu"}
-        if not scoped_pi:
+                    "state": "active", "terminal": request["parent"],
+                    "backend": "npu" if request["mode"] == "shared-gpu-q4-pi" else "gpu"}
+        if expected["backend"] == "gpu":
             expected["profile"] = "q8"
         launch_generation = activation.get("generation")
         if (type(launch_generation) is not int or not 1 <= launch_generation <= request["generation"]
@@ -3270,6 +3276,8 @@ def prepare_managed_pi(args, root, request):
     pi = request["pi"]
     source, resume = pi["resume_action_id"], pi["session_id"]
     options = pi_worker_options(args, root)
+    if options["context"] != SCOPED_PI_CONTEXTS[request["mode"]]:
+        raise RuntimeError("The live Pi profile differs from the approved scoped dispatch")
     if source is None:
         return prepare_pi_job(root, args.role, job, options), None, None, None
     prior = managed_controller(request, "pi-custody", source)
@@ -3532,7 +3540,8 @@ def managed_worker(raw):
     request = managed_object(raw)
     keys = {"cwd", "git_common_dir", "expected_head", "name", "role", "task", "mode", "project",
             "holder", "generation", "core", "action_id", "parent", "activation_id"}
-    scoped_pi = request.get("mode") == "shared-gpu-q4-pi"
+    mode = request.get("mode")
+    scoped_pi = isinstance(mode, str) and mode in SCOPED_PI_CONTEXTS
     native_report = request.get("mode") == "native-npu-report"
     extras = {"pi"} if scoped_pi else {"opencode", "profile"} if native_report else set()
     if native_report and "local_parent" in request:
@@ -3549,6 +3558,7 @@ def managed_worker(raw):
             or not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", request[key])
                        for key in ("project", "holder", "action_id"))
             or not re.fullmatch(r"[a-f0-9]{32}", request["core"])
+            or (mode == "shared-gpu-q8-pi" and not request["activation_id"])
             or (not ((scoped_pi or native_report) and request["activation_id"] == request["parent"] == "")
                 and (not re.fullmatch(r"[a-f0-9]{32}", request["activation_id"])
                      or not re.fullmatch(r"t[0-9a-z]+", request["parent"])))):

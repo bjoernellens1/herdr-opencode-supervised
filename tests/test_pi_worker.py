@@ -173,7 +173,7 @@ class PiWorkerTests(unittest.TestCase):
         pi.check_leases(self.worktree, (worktree,), shared=True)
         with self.assertRaisesRegex(ValueError, "only its exact"):
             pi.check_leases(self.worktree, (gpu, worktree), shared=True)
-        spec = replace(self.spec, shared=True)
+        spec = replace(self.spec, shared=True, context=131072)
         registration = ("test", "a" * 32)
         owner = {"lease": "b" * 32}
         verify = Mock(return_value={"owner": owner})
@@ -183,6 +183,12 @@ class PiWorkerTests(unittest.TestCase):
             self.assertEqual(pi.shared_route(spec, registration), (18090, hos["PI_SHARED_CHAT"],
                                                                    {"worker": "test", "token": "a" * 32}))
             verify.assert_called_once_with(*registration, parent=os.getppid(), worktree=self.worktree)
+            q8 = replace(spec, context=262144)
+            with self.assertRaisesRegex(ValueError, "registered Pi context changed"):
+                pi.shared_route(q8, registration)
+            verify.return_value["context"] = 262144
+            self.assertEqual(pi.shared_route(q8, registration)[0], 18090)
+            verify.return_value.pop("context")
             hos["pi_shared_owner"] = lambda: {"lease": "c" * 32}
             with self.assertRaisesRegex(ValueError, "owner changed"):
                 pi.shared_route(spec, registration)

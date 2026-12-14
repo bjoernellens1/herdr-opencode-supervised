@@ -217,7 +217,6 @@ def validate(spec):
             and type(spec.output_limit) is int and 1 <= spec.output_limit <= 32768
             and type(spec.step_limit) is int and 1 <= spec.step_limit <= 200,
             "unsupported Pi context, reasoning or role limits")
-    require(not spec.shared or spec.context == 131072, "Shared Pi requires a 128K context")
     if spec.backend is PiBackend.NPU:
         require(not spec.shared and not spec.image_files and isinstance(spec.npu_profile, str),
                 "Pi NPU requires its standalone text profile")
@@ -319,6 +318,7 @@ def shared_route(spec, registration):
     require(isinstance(registration, tuple) and len(registration) == 2, "Shared Pi requires its launcher registration")
     hos = runpy.run_path(str(SCRIPTS / "hos"))
     pin = hos["pi_shared_registration"](*registration, parent=os.getppid(), worktree=spec.worktree)
+    require(pin.get("context", 131072) == spec.context, "The registered Pi context changed before launch")
     require(hos["pi_shared_owner"]() == pin["owner"], "The shared Pi GPU owner changed before launch")
     return hos["GATEWAY_PORTS"]["gpu"], hos["PI_SHARED_CHAT"], dict(zip(hos["PI_SHARED_HEADERS"], registration))
 

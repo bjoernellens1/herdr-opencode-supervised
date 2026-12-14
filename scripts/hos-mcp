@@ -119,6 +119,8 @@ def t_agents(a):
 
 def t_spawn(a):
     require_current()
+    if native_herdr_transport()["worker_harness_policy"]() == "pi-only":
+        raise RuntimeError("Pi-only worker dispatch requires an approved named-project Pi spawn")
     role, name, task = a.get("role"), need_name(a), a.get("task", "")
     if role not in ROLES:
         raise ValueError("role must be one of " + ", ".join(ROLES))
@@ -321,6 +323,9 @@ def t_scoped_spawn(a, *, resumed=None):
     optional = {"harness", "writable_files", "resume_action_id", "session_id", "native_report"}
     if not isinstance(a, dict) or not required <= a.keys() <= required | optional:
         raise ValueError("managed spawn requires action_id, role, name, task and expected_head")
+    if (native_herdr_transport()["worker_harness_policy"]() == "pi-only"
+            and (a.get("harness") != "pi" or "native_report" in a)):
+        raise RuntimeError("Pi-only worker dispatch requires harness=pi")
     action_id, role, name, task, expected = (a[k] for k in ("action_id", "role", "name", "task", "expected_head"))
     if not all(isinstance(a[key], str) for key in required):
         raise ValueError("managed spawn arguments must be strings")
@@ -367,7 +372,8 @@ def t_scoped_spawn(a, *, resumed=None):
             local_report_parent = local_npu_parent_pin(activation, parent)
             payload["local_parent"] = local_report_parent
     if pi is not None:
-        payload.update(mode="shared-gpu-q4-pi", pi=pi)
+        mode = "shared-gpu-q8-pi" if activation and activation.get("backend") == "gpu" else "shared-gpu-q4-pi"
+        payload.update(mode=mode, pi=pi)
     if managed_share or pi is not None or native_report:
         if managed_share and pi is None:
             if activation.get("profile") != "q8":
@@ -472,8 +478,9 @@ def scoped_pi_inputs(args, activation, *, package=None):
         return None
     if harness != "pi":
         raise ValueError("Unknown managed worker harness")
-    if activation and activation.get("backend") != "npu":
-        raise RuntimeError("Scoped Pi requires an independent Q4 gateway lane; this local activation owns the GPU")
+    if activation and activation.get("backend") != "npu" and (
+            activation.get("backend"), activation.get("profile")) != ("gpu", "q8"):
+        raise RuntimeError("Scoped Pi requires an independent Q4 lane or an active qualified Q8 supervisor")
     package = Path(os.environ.get(SCOPED_PI_PACKAGE, "") if package is None else package)
     if not package.is_absolute() or package != package.resolve(strict=True) or not package.is_dir():
         raise ValueError(f"Scoped Pi requires an operator-configured absolute {SCOPED_PI_PACKAGE}")

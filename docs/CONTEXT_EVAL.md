@@ -428,6 +428,50 @@ Missing total usage, invalid duration, duplicate usage and failed or incomplete
 streams yield no row. Record those runs in the coverage report. The importer runs
 offline, and the separate reviewer receipt records task acceptance.
 
+### Twenty matched local Pi pairs
+
+Pi 1.10.0 ran all 20 frozen tasks at revision `d285212` with Qwen4
+Q4/MTP, 128K context, one Gufo slot and one fresh session per arm.
+Both arms used the same user prompts, read-only tools, zero temperature,
+medium reasoning and cache bypass. The retrieval arm added up to 4,096
+bytes of BM25 windows from the frozen source. The reported wall time
+covers the native turn. Gufo startup and unload occurred outside it.
+
+| Metric | Baseline | Current-source retrieval |
+| --- | ---: | ---: |
+| Strict acceptance | 0/20 | 0/20 |
+| Native input tokens | 753,143 | 261,717 |
+| Native output tokens | 22,646 | 10,347 |
+| Total local tokens | 775,789 | 272,064 |
+| Median turn time | 14.467 s | 7.979 s |
+| Exact source citations after diagnostic JSON extraction | 31/40 | 33/40 |
+| Fully correct objects after diagnostic JSON extraction | 13/20 | 13/20 |
+
+Retrieval used 64.93% fewer total tokens and completed the median turn
+44.85% faster in this run. Each answer contained a Markdown-fenced JSON
+object. A separate offline diagnostic supplied the single fenced object
+to the existing frozen grader and preserved the original sealed grades.
+With zero strict accepts, tokens per accepted task are undefined.
+Manual handover and authenticated cloud token savings remain open.
+Both accelerator leases released at the end of the run.
+
+```bash
+pi="$HOME/.local/share/hos/pi/1.10.0"
+out="$(mktemp -d "$HOME/.local/state/hos/benchmarks/pi-memory.XXXXXXXX")/campaign"
+python3 -B docs/bench/pi-memory-campaign.py prepare --out "$out" \
+  --pi-package "$pi" --models "$HOME/.local/share/hos/models"
+digest="$(cat "$out/manifest.sha256")"
+hos experiment --exclusive -- python3 -B docs/bench/pi-memory-campaign.py run \
+  --out "$out" --manifest-sha256 "$digest" --pi-package "$pi" --pairs 4
+python3 -B docs/bench/pi-memory-campaign.py score --out "$out" --manifest-sha256 "$digest"
+```
+
+Repeat the bounded run command until all 20 pairs are sealed before
+scoring. Use `--retry-incomplete` only after preserving and inspecting
+an interrupted arm. This physical campaign needed no retries.
+The manifest, score and separate format diagnostic SHA-256 digests are
+`cdaa8c82f0a548cdc0add5564ec19155a79a9da0ec69a78fb31ce082137a2d00`, `f77cd79dc4e796bfd3f09731b3df73850819bea17fd499fd1223fbd15939836e` and `1f6dddfb40ec8d65d0405be9b392e1f3776c12baa29990b2e1caf9a2040779cf`.
+
 ### First authenticated matched pair
 
 The initial cold campaign froze 20 source tasks and counterbalanced the two

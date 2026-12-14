@@ -53,6 +53,11 @@ installed gateway to be cold and already set to the approved Q8/MTP 256K
 one-slot text profile. Profile selection and restoration are separate
 operator steps.
 
+The historical local E1 capture uses OpenCode and requires mixed harness
+policy. A Pi-only profile or inherited Pi-only gateway policy stops the
+capture before the private Herdr server starts. The frozen-input
+`--check-only` mode remains available for Pi-only hosts.
+
 ```bash
 python3 -B tests/fixtures/private_hos_e1_cloud.py --check-only --codex "$pinned_codex"
 python3 -B docs/bench/hos-local-first-e1.py --check-only \

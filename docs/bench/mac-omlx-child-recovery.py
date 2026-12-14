@@ -1,4 +1,4 @@
-"""Qualify explicit restart after loss of one disposable Mac oMLX child."""
+"""Qualify readiness and recovery of one disposable Mac oMLX service."""
 
 import argparse
 import ctypes
@@ -97,6 +97,12 @@ def process(pid):
     return Process(*(int(item) for item in fields[:3]), born, fields[8], executable_path(pid))
 
 
+def is_stopped(pid):
+    observed = run_command(PS, "-p", str(pid), "-o", "stat=", timeout=4).stdout.strip()
+    require(re.fullmatch(r"[A-Za-z][A-Za-z0-9+<>-]*", observed), "native process state is unavailable")
+    return observed.startswith("T")
+
+
 def supervisor_matches(supervisor, argv):
     interpreter = Path(argv[0])
     choices = [interpreter]
@@ -138,9 +144,13 @@ class Fixture:
         self.global_lease = adapter["benchmark_lease"]()
         self.compat_lease = args.model_dir.resolve(strict=True).parent / ".qwen4-ane-coexistence-lock"
 
-    def cli(self, action, *options):
+    def adapter_command(self, action, *options, timeout=300, check=True):
         argv = (sys.executable, "-I", "-B", str(self.args.adapter), "--state", str(self.state), action, *options)
-        result = run_command(*argv, timeout=300)
+        return run_command(*argv, timeout=timeout, check=check)
+
+    def cli(self, action, *options):
+        result = self.adapter_command(action, *options, check=False)
+        require(result.returncode == 0, f"private adapter {action} exited {result.returncode}: {result.stderr[-512:].strip()}")
         return json.loads(result.stdout) if result.stdout else None
 
     def prepare(self):
@@ -269,6 +279,60 @@ class Fixture:
         require(self.cli("status") == {"state": "registered", "model": self.model, "context": self.context},
                 "the interrupted private job did not retain an idle registration")
 
+    def lease_identity(self):
+        return tuple((info.st_dev, info.st_ino)
+                     for info in (self.global_lease.lstat(), self.compat_lease.lstat())
+                     if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid())
+
+    def supervisor_signal(self, supervisor, signum):
+        require(self.agent.job() == {"pid": supervisor.pid} and process(supervisor.pid) == supervisor,
+                "the verified supervisor identity changed before signaling")
+        os.kill(supervisor.pid, signum)
+
+    def wait_supervisor(self, supervisor, *, stopped):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            require(self.agent.job() == {"pid": supervisor.pid} and process(supervisor.pid) == supervisor,
+                    "the original supervisor identity changed during the suspension trial")
+            if is_stopped(supervisor.pid) == stopped:
+                return
+            time.sleep(0.1)
+        raise RuntimeError("the original supervisor did not reach the expected native process state")
+
+    def qualify_suspended_supervisor(self, report, pins):
+        status = self.cli("start")
+        runtime = self.runtime(status, pins)
+        supervisor, child, _ = runtime
+        leases = self.lease_identity()
+        runs = self.run_count()
+        require(len(leases) == 2 and runs == 1 and not self.loaded(),
+                "the one disposable listener must start unloaded and own both accelerator leases")
+        try:
+            self.supervisor_signal(supervisor, signal.SIGSTOP)
+            self.wait_supervisor(supervisor, stopped=True)
+            # The child can still respond while its supervisor is frozen.
+            self.probe["verify_listener"](child.pid, self.port)
+            require(process(child.pid) == child and not self.loaded(), "the original unloaded listener did not survive")
+            for action in ("status", "start", "stop", "rollback"):
+                result = self.adapter_command(action, timeout=8, check=False)
+                require(result.returncode == 1 and not result.stdout
+                        and all(word in result.stderr.casefold() for word in ("supervisor", "suspended")),
+                        f"{action} did not refuse the suspended supervisor")
+            require(self.run_count() == runs and self.lease_identity() == leases and not self.loaded(),
+                    "a refused operation changed launchd custody, lease ownership or model residency")
+        finally:
+            self.supervisor_signal(supervisor, signal.SIGCONT)
+        self.wait_supervisor(supervisor, stopped=False)
+        require(self.runtime(status, pins) == runtime and self.run_count() == runs
+                and self.lease_identity() == leases and not self.loaded(),
+                "the original unloaded service did not regain readiness")
+        self.cli("stop")
+        self.resources_gone(runtime)
+        report.update(native_supervisor_suspension_verified=True, unloaded_listener_unchanged=True,
+                      status_and_start_refused=True, stop_and_rollback_refused=True, original_leases_retained=True,
+                      original_job_ready_after_continue=True, launchd_runs=runs, model_requests=0,
+                      stop_released_listener_and_leases=True)
+
     def qualify(self, report, pins):
         first_status = self.cli("start")
         first = self.runtime(first_status, pins)
@@ -323,7 +387,9 @@ class Fixture:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--approved-private-child-loss", action="store_true", required=True)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--approved-private-child-loss", action="store_true")
+    modes.add_argument("--approved-private-supervisor-suspend", action="store_true")
     for name in ("adapter", "probe", "state", "out", *INPUT_FILES):
         parser.add_argument(f"--{name.replace('_', '-')}", type=Path, required=True)
     parser.add_argument("--adapter-sha256", required=True)
@@ -344,7 +410,7 @@ def main():
                 "pinned marker probe and adapter model profiles disagree")
         fixture = Fixture(args, adapter, probe)
     except (OSError, ValueError, RuntimeError) as exc:
-        parser.exit(1, f"Mac oMLX child recovery refused: {exc}\n")
+        parser.exit(1, f"Mac oMLX lifecycle fixture refused: {exc}\n")
 
     report = {"accepted": False, "adapter_sha256": args.adapter_sha256, "probe_sha256": args.probe_sha256,
               "profile": adapter["MODEL"], "port": args.port, "private_state": str(args.state), "cleanup": False}
@@ -353,7 +419,10 @@ def main():
         pins = fixture.prepare()
         report["prepared_profile_sha256"] = hashlib.sha256(pins[0]).hexdigest()
         report["prepared_plist_sha256"] = hashlib.sha256(pins[1]).hexdigest()
-        fixture.qualify(report, pins)
+        if args.approved_private_supervisor_suspend:
+            fixture.qualify_suspended_supervisor(report, pins)
+        else:
+            fixture.qualify(report, pins)
         report["accepted"] = True
     except errors as exc:
         report["failure"] = str(exc)

@@ -743,6 +743,23 @@ rolled back cleanly. The scope was child loss with the private launchd
 supervisor intact. The private evidence receipt SHA-256 is
 `6ca339475ee228c91c79ef56cf9d95fdedd66f0c45b9e11cfaea40a63c62e21f`.
 
+#### oMLX supervisor suspension
+
+The M5 Pro reproduced a readiness error with the previous adapter. The
+disposable oMLX listener still answered a metadata request while its exact
+launchd supervisor was stopped, and `status` returned ready. The updated
+adapter refused status, repeated start, stop and rollback until that same
+supervisor continued. It preserved both accelerator leases and the original
+launchd run. The same unloaded listener became ready again after continuation,
+then stopped and rolled back cleanly. The probe made zero inference requests.
+One early candidate startup failed before suspension. Two subsequent candidate
+starts verified suspension and returned to a clean state.
+
+The private [lifecycle fixture](mac-omlx-child-recovery.py) provides the
+`--approved-private-supervisor-suspend` arm. It verifies executable and
+process birth before stopping or continuing the exact supervisor. Whole-host
+sleep and loss of the supervisor process remain separate acceptance checks.
+
 #### Matched native oMLX speculation benchmark
 
 [The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the

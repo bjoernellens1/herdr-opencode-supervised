@@ -143,6 +143,35 @@ class MacChildRecoveryTest(unittest.TestCase):
                 stdout=f"\tpath = {self.fixture.agent.plist}\n\truns = 1\n")):
             self.assertEqual(self.fixture.run_count(), 1)
 
+    def test_suspension_signals_only_the_original_supervisor(self):
+        self.fixture.agent.job = lambda: {"pid": self.owned.pid}
+        with patch.object(MAC, "process", return_value=self.owned), patch.object(MAC.os, "kill") as send:
+            self.fixture.supervisor_signal(self.owned, signal.SIGSTOP)
+            send.assert_called_once_with(self.owned.pid, signal.SIGSTOP)
+        reused = MAC.Process(self.owned.pid, 1, os.getuid(), self.child.born, self.owned.command, self.owned.executable)
+        with patch.object(MAC, "process", return_value=reused), patch.object(MAC.os, "kill") as send:
+            with self.assertRaisesRegex(ValueError, "identity changed"):
+                self.fixture.supervisor_signal(self.owned, signal.SIGCONT)
+            send.assert_not_called()
+
+    def test_suspension_continues_exact_supervisor_even_when_status_check_fails(self):
+        self.fixture.probe = {"verify_listener": Mock()}
+        self.fixture.port = 17929
+        self.fixture.cli = Mock(return_value=self.status)
+        with patch.object(self.fixture, "runtime", return_value=self.original), \
+                patch.object(self.fixture, "run_count", return_value=1), \
+                patch.object(self.fixture, "lease_identity", return_value=((1, 2), (1, 3))), \
+                patch.object(self.fixture, "loaded", return_value=False), \
+                patch.object(self.fixture, "supervisor_signal") as send, \
+                patch.object(self.fixture, "wait_supervisor"), \
+                patch.object(MAC, "process", return_value=self.child), \
+                patch.object(self.fixture, "adapter_command", return_value=SimpleNamespace(
+                    returncode=0, stdout="unexpected readiness", stderr="")):
+            with self.assertRaisesRegex(ValueError, "status did not refuse"):
+                self.fixture.qualify_suspended_supervisor({}, self.pins)
+            self.assertEqual([call.args for call in send.call_args_list],
+                             [(self.owned, signal.SIGSTOP), (self.owned, signal.SIGCONT)])
+
 
 if __name__ == "__main__":
     unittest.main()

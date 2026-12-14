@@ -77,7 +77,7 @@ def owned_transcript(path, session):
     return (path, info.st_dev, info.st_ino), data, messages
 
 
-def committed_marker(events, marker, *, phase="native Pi"):
+def committed_answer(events):
     require(events.endswith(b"\n"), "missing or incomplete native Pi transcript append")
     assistants = []
     for line in events.splitlines():
@@ -92,7 +92,11 @@ def committed_marker(events, marker, *, phase="native Pi"):
             "invalid native Pi assistant content")
     text = [part.get("text") for part in parts if part.get("type") == "text"]
     require(all(isinstance(value, str) for value in text), "invalid native Pi assistant text")
-    answer = "".join(text).strip()
+    return "".join(text).strip()
+
+
+def committed_marker(events, marker, *, phase="native Pi"):
+    answer = committed_answer(events)
     if answer != marker:
         code_fence = answer.startswith("```")
         raise RuntimeError(f"{phase} transcript is missing the exact assistant marker "

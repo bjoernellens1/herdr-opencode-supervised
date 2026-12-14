@@ -155,10 +155,41 @@ A scripted Codex provider then enrolled a fresh native session at generation
 2 and acknowledged the pending report. The redacted custody receipt SHA-256
 is `1fdb44b9cce8a86555f308aec4ae58d5e2bf1fad2e51c52e6852cb5e87538376`.
 
-The authenticated cloud-first S3 turn and the physical local-first custody
-check provide separate evidence. A matched comparison still needs an
-authenticated local-first G2 turn and independent grading against the frozen
-rubric. Resume that comparison when it can change the deployment decision.
+The matched S3 pair used the same frozen revision, source index, assignment,
+fixture and partial diff. The local-first arm ran two physical Pi/Q8 MTP
+requests at G1 with zero cloud requests, then closed the private Gufo
+container and relay before a separate authenticated Codex G2 turn. G2
+bound a fresh native session to checkpoint sequence 3 and acknowledged the
+original pending report. The stale checkpoint and approval were fenced.
+The original dirty diff and waiting experiment survived the claim. All
+accelerator reservations released at exit. The completion receipt SHA-256
+is `09f7031057c2494371676565205e7a44970c37b90b6b96e0777fc70220a5af27`.
+
+The independent blinded review passed the cloud-first final answer. It
+rejected the initial Pi disposition because it ordered a new shared GPU
+request before observed release of the waiting experiment. It scored the
+local-first Codex final answer insufficient because it omitted fresh
+positive admission before retrying. The custody checks passed separately.
+Together with the rejected strict Pi E1 arm, this keeps local-first opt-in.
+
+| S3 capture | Log creation to receipt seal | Native cloud interval | Cloud input (cached) | Cloud output |
+|---|---:|---:|---:|---:|
+| Cloud-first | 52.287 s | 50.916 s native turn | 232,591 (198,784) | 1,931 |
+| Local-first plus approved handback | 125.403 s | 58.022 s from G2 claim check to reply | 200,093 (164,352) | 2,307 |
+
+The capture times use file timestamps and include staging. Cloud-first
+preserved the pending report while local-first included the G2 claim and
+acknowledgment. The local arm also recorded 2,440 prompt tokens, including
+808 cached, and 2,367 generated tokens, including 1,435 reasoning tokens.
+Keep these results scoped to the one frozen pair.
+
+For the isolated split-G2 runner, make the host scratch an empty owner-only
+directory on runtime tmpfs, such as a directory created by `mktemp -d` under
+`$XDG_RUNTIME_DIR`. The output capture can remain in persistent storage. The
+launcher compares the exact owner and device/inode from `/proc/locks`
+against the lockfile. On the workstation's Btrfs home, the device numbers
+differ even for the same file and kernel lock, so the G1 bootstrap fails
+before inference. The same check passes on runtime tmpfs.
 
 ## Run and score
 

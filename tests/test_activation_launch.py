@@ -149,6 +149,8 @@ class NativeActivation(SupBase):
                   "supervisor": {"project": self.project, "holder": "local-supervisor",
                                  "generation": int(variables["HOS_SUPERVISOR_GEN"]),
                                  "attempt": label, "profile": "q8", "terminal": "t8" if self.wrong_record else "t9"}}
+        if "--harness" in child:
+            record["harness"] = child[child.index("--harness") + 1]
         self.record.write_text(json.dumps(record))
         fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.lock_held = True
@@ -394,6 +396,103 @@ class NativeActivation(SupBase):
         self.assertEqual(self.call("owner")["holder"], "local-supervisor")
         self.assertEqual(self.start()["reason"], "owner_changed")
         self.assertEqual(self.command("reconcile", "--attempt", result["id"]), result)
+        self.assertEqual(len(self.run_calls), 1)
+
+    def strict_pi_assets(self):
+        source = launcher.HERE
+        assets = self.root / "installed"
+        assets.mkdir()
+        package = self.root / "pi-package"
+        package.mkdir()
+        (assets / "hos-supervisor").symlink_to(source / "hos-supervisor")
+        (assets / "hos-supervisor.mjs").write_bytes((source.parent / "pi-extensions/hos-supervisor.mjs").read_bytes())
+        runtime = launcher.load_hos()
+        settings = {"HOS_WORKER_HARNESS_POLICY": "pi-only", "HOS_FAILOVER_GPU_QUALIFIED": "1",
+                    "HOS_FAILOVER_NPU_PROFILE": "quality", "HOS_PI_PACKAGE": str(package),
+                    "HOS_GPU_QUANTIZATION": "q8", "HOS_GPU_CONTEXT": "262144",
+                    "GUFO_MODEL_REL": "qwen4-35b-a3b-ud-q8_k_xl-00001-of-00002.gguf"}
+        self.hos.host_env = lambda: dict(settings)
+        self.hos.worker_harness_policy = runtime.worker_harness_policy
+        self.hos.pi_chat_gpu_profile = runtime.pi_chat_gpu_profile
+        self.hos.MODELS = runtime.MODELS
+        self.enterContext(patch.object(launcher, "HERE", assets))
+        return assets, package, settings
+
+    def test_strict_pi_qualification_refuses_missing_assets_and_ineligible_lanes(self):
+        assets, package, settings = self.strict_pi_assets()
+        self.assertEqual(launcher.qualified_lanes(self.hos)[1], {})
+        (assets / "hos-pi-supervisor").write_text("private fixture asset")
+        self.assertEqual(launcher.qualified_lanes(self.hos), (settings, {"gpu": "q8"}))
+        for key, value in (("HOS_FAILOVER_GPU_QUALIFIED", "0"), ("HOS_PI_PACKAGE", str(package / "missing")),
+                           ("HOS_PI_PACKAGE", "relative"), ("HOS_GPU_CONTEXT", "131072"),
+                           ("GUFO_SPECULATIVE", "dflash2"), ("HOS_GPU_SESSIONS", "2")):
+            with self.subTest(key=key, value=value):
+                original = self.hos.host_env
+                with patch.object(self.hos, "host_env", lambda: {**original(), key: value}):
+                    self.assertEqual(launcher.qualified_lanes(self.hos)[1], {})
+        settings.update(HOS_GPU_QUANTIZATION="q4", HOS_GPU_CONTEXT="131072",
+                        GUFO_MODEL_REL="qwen4-35b-a3b-ud-q4_k_xl-00001-of-00002.gguf")
+        queued = self.start()
+        self.assertEqual((queued["status"], queued["reason"]), ("queued", "no_compatible_lane"))
+        self.assertIsNone(self.call("activation-status"))
+        self.assertEqual(self.run_calls, [])
+
+    def test_strict_pi_cannot_handoff_until_the_exact_native_receipt_is_ready(self):
+        assets, package, settings = self.strict_pi_assets()
+        (assets / "hos-pi-supervisor").write_text("private fixture asset")
+        self.app = "pi"
+        starts = {129: "7", 141: "17", 159: "19"}
+        self.hos.proc_start = lambda pid, **_kw: starts.get(pid)
+        self.hos.foreground_ancestry = lambda child, pid, start: child in (141, 159) and (pid, start) == (129, "7")
+        pending = self.start()
+        self.assertEqual((pending["state"], pending["terminal"]), ("needs_reconciliation", "t9"))
+        attempt = pending["id"]
+        argv = self.run_calls[0]["argv"]
+        index = argv.index("--harness")
+        self.assertEqual(argv[index:index + 4], ["--harness", "pi", "--pi-package", str(package)])
+        intent = json.loads((self.state / "launches" / (attempt + ".json")).read_text())
+        self.assertEqual(intent["harness"], "pi")
+        session = self.hos.STATE / "pi-supervisors" / attempt / "session"
+        session.mkdir(parents=True, mode=0o700)
+        marker = session / "ready.json"
+        exact = {"version": 1, "id": attempt, "project": self.project, "local_holder": "local-supervisor",
+                 "generation": 2, "terminal": "t9", "harness": "pi", "backend": "gpu", "profile": "q8",
+                 "provider": "hos", "model": self.hos.MODELS["gpu"], "launcher": {"pid": 129, "start": "7"},
+                 "session_id": "01a2731e-117a-7773-ace9-23a468303a27",
+                 "extension_sha256": hashlib.sha256((assets / "hos-supervisor.mjs").read_bytes()).hexdigest(),
+                 "sandbox": {"pid": 141, "start": "17"}, "native": {"pid": 159, "start": "19"}}
+        reconcile = ("reconcile", "--attempt", attempt)
+
+        def fenced():
+            self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+            owner = self.call("owner")
+            self.assertEqual((owner["holder"], owner["state"]), ("codex:main", "activation_pending"))
+
+        def publish(data, mode=0o600):
+            marker.write_text(json.dumps(data))
+            marker.chmod(mode)
+
+        fenced()
+        for key, value in (("generation", 1), ("terminal", "t8"), ("model", "different-model"),
+                           ("launcher", {"pid": 129, "start": "6"}), ("native", {"pid": 159, "start": "18"}),
+                           ("extension_sha256", "0" * 64), ("session_id", None)):
+            with self.subTest(key=key):
+                publish({**exact, key: value})
+                fenced()
+        publish(exact, mode=0o644)
+        fenced()
+        publish(exact)
+        self.candidate["status"]["app"] = "opencode"
+        fenced()
+        self.candidate["status"]["app"] = "pi"
+        with patch.object(self.hos, "foreground_ancestry", return_value=False):
+            fenced()
+        settings["HOS_GPU_CONTEXT"] = "131072"
+        fenced()
+        settings["HOS_GPU_CONTEXT"] = "262144"
+        active = self.command(*reconcile)
+        self.assertEqual((active["state"], active["terminal"]), ("active", "t9"))
+        self.assertEqual(self.call("owner")["holder"], "local-supervisor")
         self.assertEqual(len(self.run_calls), 1)
 
     def test_scoped_launch_attests_canonical_worker_and_reconcile_uses_saved_argv(self):

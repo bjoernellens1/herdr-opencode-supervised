@@ -546,9 +546,14 @@ def verify_and_crash(current):
                       "scope_exit_sha256": hashlib.sha256(receipt.read_bytes()).hexdigest()}), flush=True)
     os.kill(os.getpid(), signal.SIGKILL)
 
-def crash(current, outcome, address=None):
+def crash(current, outcome, address=None, *, launch=None, observed_terminal=None):
     if outcome != "absent" or address is not None:
-        raise RuntimeError("unexpected legacy finalization at the private crash boundary")
+        raise RuntimeError("unexpected launch finalization at the private crash boundary")
+    if launch is not None:
+        intent = api["launch_dir"]() / (attempt + ".json")
+        witness = api["scoped_json"](api["scope_witness_path"](intent))
+        if launch["state"] != "submitted" or observed_terminal != witness["terminal"]:
+            raise RuntimeError("managed launch finalization did not match the private scope")
     verify_and_crash(current)
 
 def crash_cancellation(current, cancellation, evidence):

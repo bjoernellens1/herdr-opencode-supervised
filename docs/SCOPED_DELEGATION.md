@@ -5,6 +5,13 @@ It also keeps the project's durable inbox, handover reader, acknowledgement and 
 The named-project interface omits commands that would address a worker by a global Herdr name.
 An unmanaged adapter and the legacy default-project interface keep their previous behavior.
 
+For a Pi assignment that edits files, give the worker one change, the relevant source
+ranges and a targeted acceptance check. HOS limits discovery output between successful
+edits so a burst of reads leaves room for implementation. If the worker runs out of
+inspection budget, it can make the next approved edit or report the evidence it still
+needs. When the provider stops generation at its limit, HOS records a failed turn
+with `output_limit` in the assignment.
+
 ## Cancel an approved worker
 
 Pass `action_id` for the newly approved cancellation and `spawn_action_id` for the worker's

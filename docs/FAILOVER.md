@@ -20,18 +20,24 @@ increasing `generation`. Ownership can be active, pending handback or pending ac
 | `activation-status` / `activation-finalize` | inspect the latest or a named reservation and apply a trusted launch observation |
 
 ## Fencing in the HOS MCP server
-`HOS_SUPERVISOR_ID` makes a `hos-mcp` server *managed*: `hos_spawn`, `hos_send`, `hos_cancel`, `hos_ack` run `check` first
-and never reach `hc` when fenced; an unreadable store or a missing owner row also fences (fail closed). Read-only tools
-are never fenced. A server adopts the current generation at startup if it is the holder; after a handback it calls
-`hos_claim`. Without `HOS_SUPERVISOR_ID` the server is unmanaged (legacy behaviour).
+Set `HOS_SUPERVISOR_ID` and an explicitly named non-default
+`HOS_SUPERVISOR_PROJECT` to select the project-scoped MCP tools. Scoped
+`hos_spawn`, `hos_send` and `hos_cancel` require the current holder and one
+committed reservation for the approved native action. `hos_ack` checks the
+current holder and generation before recording an acknowledgment. A missing
+owner row or unreadable store fences consequential calls. The holder adopts
+the current generation at startup and calls `hos_claim` after handback.
 
 ## What cannot be fenced (explicit)
-- Native terminal actions: `hc run/send/kill/attach` typed by a human or issued by an agent's own shell, Claude/Codex built-in
-  shell tools, and any `hos` CLI call outside the MCP server. The controller fences only the managed HOS interfaces.
-  Mitigation: a local fallback supervisor's permissions deny `hc` mutation outside HOS tools.
-- Check-then-act window: the fence check and the `hc` call are separate processes, so one in-flight dispatch authorised just
-  before a transfer can still execute (bounded to one action; every later call is fenced). Closing it would need `hc` to
-  revalidate the generation at action time.
+
+- Raw `hc run/send/kill/attach` from a terminal or shell tool and operator
+  commands such as `hos steer` and `hos cancel` operate outside the managed
+  action ledger. A local fallback supervisor's permissions deny raw `hc`
+  mutation outside HOS tools.
+- Legacy default-project MCP checks the generation before dispatch but does
+  not reserve the action. A call that already passed the check can reach
+  Herdr after transfer. Subsequent checks fence the retired generation.
+  Without `HOS_SUPERVISOR_ID`, the legacy MCP tools are unmanaged.
 
 ### Interactive OpenCode operator actions
 
@@ -1285,9 +1291,9 @@ sequence of approved aborts for that same bootstrap. Earlier action approvals re
 
 ## Managed action reservations (F7)
 
-The action ledger provides a transaction boundary for external effects such as spawning or
-sending to a worker. It is available to trusted local callers. The legacy MCP adapter still
-uses the check described above until project-scoped target authorization is wired in.
+The action ledger provides a transaction boundary for native Spawn, Send and
+Stop in explicitly named managed projects. The scoped MCP adapter and the
+operator's `hos dispatch-remote-spawn` command use the same ledger.
 
 1. A trusted operator uses `action-approve ID --holder H --generation G --kind KIND --target T
    --payload-sha256 HASH` with an explicit logical project. Approval binds the stable action
@@ -1308,9 +1314,9 @@ uses the check described above until project-scoped target authorization is wire
 
 Approval, reservation, resolution and their journal entries use SQLite transactions. While
 an effect is pending, manual transfer, handback and staged local activation cannot advance
-ownership. Other projects have independent reservations. An unexposed grant after a process
-failure can still require reconciliation. Direct `hc` and CLI operations outside the managed
-adapter remain outside this guarantee.
+ownership. Other projects have independent reservations. A process can die
+before it returns a committed grant. The reservation still requires
+reconciliation before another action can receive a delivery grant.
 
 A resumed Pi spawn reserves with `--expect-sequence` to pin the approved
 checkpoint in the same transaction. The controller holds that checkpoint

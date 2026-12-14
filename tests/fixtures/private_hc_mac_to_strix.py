@@ -76,7 +76,9 @@ def managed_dispatch(args, *, local, destination, local_env, pin, source, strix,
 
     expected = git_text("-C", str(args.managed_repository), "rev-parse", "--verify", revision + "^{commit}")
     fail_unless(expected == revision, "Strix does not contain the exact reviewed commit")
-    remote(*git, "clone", "-q", "--no-hardlinks", "--no-checkout", "--", args.managed_repository, repo)
+    remote(*git, "clone", "-q", "--shared", "--no-checkout", "--", args.managed_repository, repo)
+    borrowed = git_text("-C", repo, "rev-parse", "--verify", revision + "^{commit}")
+    fail_unless(borrowed == revision, "the private repository could not read the exact reviewed commit")
     remote(*git, "-C", repo, "worktree", "add", "-q", "--detach", checkout, revision)
     fail_unless(git_text("-C", checkout, "rev-parse", "--show-toplevel") == checkout,
                 "the private reviewed checkout changed identity")

@@ -8,6 +8,11 @@ Herdr-core (`hc`) owns agent orchestration: starting agents, the parent/child tr
 
 `scripts/install.sh` copies `herdr/templates/*.md` into `~/.config/herdr-core/templates/` (existing files are kept). Roles: `implementer tester reviewer` (GPU), `explorer triage documenter` (NPU), `local-chat` (NPU), plus `supervisor-claude` / `supervisor-codex`.
 
+The following legacy worker-template example uses the mixed OpenCode policy. On
+a Pi-only host, submit a linked-worktree task with `hos assign --harness pi`, or
+use the exact approved managed Pi spawn. Grant any writes by listing existing
+files with `--pi-writable-file`. `local-chat` remains available for conversation.
+
 ```sh
 hc run --bg --name impl --cwd /path/to/worktree implementer "Add the regression test. Report with hos report when done."
 hc send impl "Preserve the existing API."   # steer

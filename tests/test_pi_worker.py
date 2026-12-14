@@ -204,6 +204,35 @@ class PiWorkerTests(unittest.TestCase):
         self.assertTrue(pi.normalized_output(lines, output, UUID))
         self.assertEqual(json.loads(output.getvalue()), {"type": "text", "sessionID": UUID, "part": {"text": "partial"}})
 
+    def test_raw_tool_call_text_fails_the_worker_turn(self):
+        raw_call = '<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>'
+        for answer, rejected in (
+            (raw_call, True),
+            ("I will inspect the worktree.\n" + raw_call, True),
+            ("Example markup:\n```xml\n" + raw_call + "\n```", False),
+            ("Reviewed the supplied source. The validation still rejects a mismatch.", False),
+        ):
+            with self.subTest(answer=answer):
+                rows = [json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+                                   "content": [{"type": "text", "text": answer}]}})]
+                output = io.StringIO()
+                self.assertEqual(pi.normalized_output(rows, output, UUID), rejected)
+                message = json.loads(output.getvalue())["part"]["text"]
+                if rejected:
+                    self.assertIn("unexecuted tool call", message)
+                    self.assertNotIn("<function", message)
+                else:
+                    self.assertEqual(message, answer)
+
+    def test_pi_turn_requires_a_final_assistant_report(self):
+        for stop_reason, answer in (("stop", ""), ("toolUse", "I will inspect the worktree.")):
+            with self.subTest(stop_reason=stop_reason):
+                rows = [json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": stop_reason,
+                                   "content": [{"type": "text", "text": answer}]}})]
+                output = io.StringIO()
+                self.assertTrue(pi.normalized_output(rows, output, UUID))
+                self.assertIn("without a final assistant report", output.getvalue())
+
     def test_only_exact_initial_user_images_cross_the_relay(self):
         def image(url):
             return {"type": "image_url", "image_url": {"url": url}}

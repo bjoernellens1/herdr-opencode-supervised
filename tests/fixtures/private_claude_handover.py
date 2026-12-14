@@ -666,30 +666,31 @@ def probe(outside_netns):
 
 def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_refusal=False, pi_dispatch=False,
                           physical_pi=False, npu_dispatch=False, npu_dispatch_type=None, lose_ack_reply=False, once=False,
-                          ordinary_pi=None):
+                          ordinary=None):
     require_private_runtime(outside_netns)
-    require(ordinary_pi is None or pi_dispatch and not physical_pi, "ordinary Claude dispatch needs one Pi worker")
+    require(ordinary is None or (not physical_pi and pi_dispatch != npu_dispatch),
+            "ordinary Claude dispatch needs exactly one worker route")
     native_dispatch = pi_dispatch or npu_dispatch
     operator = operator or pi_refusal or native_dispatch
     attested = attested or operator
-    root = Path("/scratch") if ordinary_pi is None else ordinary_pi.root
-    home, repo = Path.home(), root / ("resume-checkout" if ordinary_pi is None else "repo")
+    root = Path("/scratch") if ordinary is None else ordinary.root
+    home, repo = Path.home(), root / ("resume-checkout" if ordinary is None else "repo")
     home.mkdir()
-    if ordinary_pi is None:
+    if ordinary is None:
         repo.mkdir()
     project, cloud, local = "native-claude-handback", "claude:private-resume", "fixture-local"
-    scripts = ordinary_pi.installed if ordinary_pi else Path("/candidate/lib") if pi_dispatch else SCRIPTS
+    scripts = ordinary.installed if ordinary else Path("/candidate/lib") if pi_dispatch else SCRIPTS
     env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
            "HOS_SUPERVISOR_STATE_DIR": str(root / "supervisor"), "HOS_SUPERVISOR_AUTO_FAILOVER": "1",
            "HOS_SUPERVISOR_PROJECT": project, "HOS_HANDOVER_ARTIFACT_ROOT": str(repo)}
-    if npu_dispatch:
+    if npu_dispatch and ordinary is None:
         from private_claude_npu_dispatch import OPEN_CODE, NpuDispatch, private_npu_env
         env.update(private_npu_env())
         npu_dispatch_type = npu_dispatch_type or NpuDispatch
 
     def run(*argv, data=None, expected=0, command_env=env):
         result = subprocess.run(argv, text=True, capture_output=True, input=data,
-                                timeout=65 if ordinary_pi else 55 if physical_pi else 45 if native_dispatch else 18,
+                                timeout=65 if ordinary else 55 if physical_pi else 45 if native_dispatch else 18,
                                 cwd=repo, env=command_env)
         require(result.returncode == expected,
                 f"private command expected exit {expected}, got {result.returncode}: "
@@ -730,8 +731,8 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
     worker_flags = ()
     if pi_dispatch or pi_refusal:
         pi_action, pi_worker, pi_package = "fixture-approved-pi", root / "pi-worker", root / "pi-package"
-        if ordinary_pi:
-            pi_worker, pi_package, PI_TASK = root / "checkout", ordinary_pi.package, ordinary_pi.task
+        if ordinary:
+            pi_worker, pi_package, PI_TASK = root / "checkout", ordinary.package, ordinary.task
             git("-C", str(pi_worker), "checkout", "--detach", revision)
         elif pi_dispatch:
             from private_claude_pi_dispatch import PACKAGE, TASK as PI_TASK, PiDispatch
@@ -739,13 +740,18 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         else:
             # The wrong action is rejected before the adapter resolves a core or opens a Pi package.
             pi_package.mkdir(mode=0o700)
-        if ordinary_pi is None:
+        if ordinary is None:
             git("worktree", "add", "--detach", str(pi_worker), revision)
         worker_flags = ("--pi-action", pi_action, "--pi-worktree", str(pi_worker), "--pi-package", str(pi_package))
     if npu_dispatch:
-        npu_action, npu_worker = "fixture-approved-npu", Path("/scratch/worker")
-        git("worktree", "add", "--detach", str(npu_worker), revision)
-        worker_flags = ("--npu-action", npu_action, "--npu-worktree", str(npu_worker), "--npu-opencode", str(OPEN_CODE))
+        npu_action = "fixture-approved-npu"
+        if ordinary is None:
+            npu_worker, opencode = Path("/scratch/worker"), OPEN_CODE
+            git("worktree", "add", "--detach", str(npu_worker), revision)
+        else:
+            npu_worker, opencode = root / "checkout", ordinary.opencode
+            git("-C", str(npu_worker), "checkout", "--detach", revision)
+        worker_flags = ("--npu-action", npu_action, "--npu-worktree", str(npu_worker), "--npu-opencode", str(opencode))
     session = str(uuid.uuid4())
     supervisor("init", "--holder", cloud)
     checkpoint = {
@@ -831,7 +837,7 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
         claude_env = {**env, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{provider.server_port}",
                       "ANTHROPIC_API_KEY": "synthetic-private-fixture-key", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                       "CLAUDE_CODE_MAX_RETRIES": "0",
-                      "API_TIMEOUT_MS": "45000" if ordinary_pi else "25000" if native_dispatch else "5000"}
+                      "API_TIMEOUT_MS": "45000" if ordinary else "25000" if native_dispatch else "5000"}
         if operator:
             launch_root = root / "launcher-tmp"
             launch_root.mkdir(mode=0o700)
@@ -890,8 +896,8 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
                      "task": PI_TASK if pi_dispatch else "Return a synthetic result only.", "expected_head": revision}
             core = "a" * 32
             if pi_dispatch:
-                if ordinary_pi:
-                    provider.worker_trial = ordinary_pi.trial(run, supervisor, git, project, pi_worker, spawn,
+                if ordinary:
+                    provider.worker_trial = ordinary.trial(run, supervisor, git, project, pi_worker, spawn,
                                                                saved["sequence"])
                 else:
                     provider.worker_trial = stack.enter_context(PiDispatch(run, supervisor, git, project, pi_worker, spawn,
@@ -909,8 +915,8 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
             if pi_dispatch:
                 provider.worker_trial.approval = approved_pi
         if npu_dispatch:
-            trial = npu_dispatch_type(run, supervisor, git, project, npu_worker, npu_action, cloud, revision,
-                                      saved["sequence"])
+            dispatch = npu_dispatch_type if ordinary is None else ordinary.trial
+            trial = dispatch(run, supervisor, git, project, npu_worker, npu_action, cloud, revision, saved["sequence"])
             provider.worker_trial = stack.enter_context(trial.serve())
             provider.worker_spawn = provider.worker_trial.spawn
 
@@ -1033,13 +1039,13 @@ def probe_handback_resume(outside_netns, *, attested=False, operator=False, pi_r
     if pi_dispatch:
         proof.pop("only_three_managed_tools_advertised")
         proof.update(opt_in_pi_spawn_advertised=True, native_pi_report_read_and_acknowledged=True, **worker_proof)
-    if ordinary_pi:
+    if ordinary:
         report_id = provider.worker_report["id"]
         acks = [json.loads(row["detail"]) for row in supervisor("journal") if row["event"] == "ack"]
         require([entry for entry in acks if entry["id"] == report_id] == [{"id": report_id, "by": cloud, "generation": 3}],
-                "ordinary Pi report did not have one exact Claude acknowledgment")
+                "ordinary worker report did not have one exact Claude acknowledgment")
         proof.update(claude_session=session, claude_transcript_sha256=hashlib.sha256(final_bytes).hexdigest(),
-                     ordinary_pi_report_acknowledgment=True)
+                     **{f"ordinary_{'pi' if pi_dispatch else 'npu'}_report_acknowledgment": True})
     if npu_dispatch:
         proof.pop("only_three_managed_tools_advertised")
         proof.update(opt_in_npu_spawn_advertised=True, native_npu_report_read_and_acknowledged=True, **worker_proof)

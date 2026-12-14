@@ -25,6 +25,7 @@ import time
 
 ENV = {"PATH": "/usr/bin:/bin:/usr/sbin", "LC_ALL": "C"}
 PS = "/bin/ps"
+CODESIGN = "/usr/bin/codesign"
 INPUT_FILES = ("image", "splash_archive", "model_dir", "draft_dir")
 OMLX_EXECUTABLE = "oMLX.app/Contents/Resources/Python/cpython-3.11/bin/python3.11"
 RECOVERY_SECONDS = 75
@@ -432,8 +433,19 @@ class Fixture:
             time.sleep(.15)
         raise RuntimeError("launchd did not observe the original supervisor exit")
 
-    def await_preparing(self, profile, pins):
+    def pre_ready_supervisor(self, pins, job, record):
         argv = plistlib.loads(pins[1])["ProgramArguments"]
+        pid = record["supervisor"]["pid"]
+        require(type(pid) is int and pid > 1 and job == {"pid": pid, "runs": 1} and record["runs"] == 1,
+                "the checkpoint does not identify the first disposable launchd run")
+        supervisor = process(pid)
+        born = datetime.datetime.strptime(supervisor.born, "%a %b %d %H:%M:%S %Y").isoformat()
+        stamp = {"pid": pid, "parent": supervisor.ppid, "born": born, "executable": supervisor.executable}
+        require(supervisor.uid == os.getuid() and supervisor_matches(supervisor, argv) and record["supervisor"] == stamp,
+                "the checkpoint does not match the pinned executable, arguments and birth receipt")
+        return supervisor
+
+    def await_preparing(self, profile, pins):
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             job = self.agent.job(with_runs=True)
@@ -441,16 +453,7 @@ class Fixture:
             if self.agent.recovery_file.exists() or self.agent.recovery_file.is_symlink():
                 record = self.agent.read_recovery(profile)
                 require(record["phase"] == "preparing", "startup advanced past preparing before the fault window")
-                pid = record["supervisor"]["pid"]
-                require(type(pid) is int and pid > 1 and job == {"pid": pid, "runs": 1} and record["runs"] == 1,
-                        "the preparing receipt does not identify the first disposable launchd run")
-                supervisor = process(pid)
-                born = datetime.datetime.strptime(supervisor.born, "%a %b %d %H:%M:%S %Y").isoformat()
-                stamp = {"pid": pid, "parent": supervisor.ppid, "born": born, "executable": supervisor.executable}
-                require(supervisor.uid == os.getuid() and supervisor_matches(supervisor, argv)
-                        and record["supervisor"] == stamp,
-                        "the preparing process does not match the pinned executable, arguments and birth receipt")
-                return supervisor, record
+                return self.pre_ready_supervisor(pins, job, record), record
             time.sleep(0.05)
         raise RuntimeError("the disposable job did not publish its preparing receipt")
 
@@ -487,8 +490,7 @@ class Fixture:
             time.sleep(0.25)
         raise RuntimeError("the resumed disposable start did not settle for rollback")
 
-    def qualify_preparing_loss(self, report, pins):
-        profile = self.agent.prepared()
+    def kickstart_fresh(self, pins):
         self.pins_unchanged(pins)
         self.require_no_private_stage()
         launchctl = self.adapter["LAUNCHCTL"]
@@ -502,6 +504,10 @@ class Fixture:
         require(self.agent.job(with_runs=True) == {"pid": None, "runs": 0},
                 "bootstrap did not preserve the prepared job as registered and idle")
         run_command(launchctl, "kickstart", self.agent.target, timeout=12)
+
+    def qualify_preparing_loss(self, report, pins):
+        profile = self.agent.prepared()
+        self.kickstart_fresh(pins)
         supervisor, record = self.await_preparing(profile, pins)
         generation = record["generation"]
 
@@ -550,6 +556,104 @@ class Fixture:
         report.update(native_preparing_loss_verified=True, preparing_generation=generation,
                       no_scratch_mount_or_listener_before_fault=True, both_original_leases_retained=True,
                       exact_reconciliation_verified=True, explicit_cold_restart_verified=True, model_requests=0,
+                      launchd_runs_before_explicit_restart=1, launchd_runs_after_explicit_restart=2)
+
+    def mounted_signer(self, parent_pid, mount):
+        expected = f"{CODESIGN} --verify --strict {mount / 'oMLX.app'}"
+        output = run_command(PS, "-axww", "-o", "pid=", "-o", "ppid=", "-o", "uid=", "-o", "command=", timeout=4).stdout
+        matches = []
+        for line in output.splitlines():
+            fields = line.split(maxsplit=3)
+            if (len(fields) == 4 and all(field.isdigit() for field in fields[:3])
+                    and int(fields[1]) == parent_pid and int(fields[2]) == os.getuid() and fields[3] == expected):
+                matches.append(int(fields[0]))
+        require(len(matches) <= 1, "more than one signer matches the disposable runtime")
+        if not matches:
+            return None
+        pid, = matches
+        try:
+            signer = process(pid)
+        except (ValueError, sp.SubprocessError):
+            if not present_pid(pid):
+                return None
+            raise
+        require(signer.ppid == parent_pid and signer.uid == os.getuid() and signer.command == expected
+                and signer.executable == str(Path(CODESIGN).resolve(strict=True)),
+                "the native signer does not match the exact private app invocation")
+        return signer
+
+    def await_mounted_signing(self, profile, pins):
+        deadline = time.monotonic() + self.adapter["START_SECONDS"]
+        while time.monotonic() < deadline:
+            if self.agent.recovery_file.exists() or self.agent.recovery_file.is_symlink():
+                record = self.adapter["read_json"](self.agent.recovery_file)
+                require(record["phase"] in ("preparing", "staging"), "startup passed the mounted signing window")
+                scratch = [path for path in self.state.iterdir() if path.name.startswith("run-")]
+                require(len(scratch) <= 1, "the fresh mounted trial has ambiguous private scratch")
+                if record["phase"] == "staging" and scratch:
+                    scratch, = scratch
+                    identity = self.adapter["directory_identity"](scratch)
+                    owner_pid = record["supervisor"]["pid"]
+                    require(type(owner_pid) is int and owner_pid > 1, "the staging supervisor PID is unavailable")
+                    signer = self.mounted_signer(owner_pid, scratch / "image")
+                    if signer is not None:
+                        require(self.agent.read_recovery(profile) == record, "the staging receipt changed during observation")
+                        supervisor = self.pre_ready_supervisor(pins, self.agent.job(with_runs=True), record)
+                        return supervisor, signer, scratch, identity, record
+            elif self.agent.job(with_runs=True) == {"pid": None, "runs": 1}:
+                raise RuntimeError("the disposable job exited before its signing verifier was observed")
+            time.sleep(0.1)
+        raise RuntimeError("the disposable job did not expose a live mounted signature verifier")
+
+    def qualify_mounted_signing_interrupt(self, report, pins):
+        profile = self.agent.prepared()
+        self.kickstart_fresh(pins)
+        supervisor, signer, scratch, identity, record = self.await_mounted_signing(profile, pins)
+        mount = scratch / "image"
+        paused = interrupted = False
+        try:
+            self.supervisor_signal(supervisor, signal.SIGSTOP)
+            paused = True
+            self.wait_supervisor(supervisor, stopped=True)
+            require(self.agent.read_recovery(profile) == record and self.adapter["directory_identity"](scratch) == identity
+                    and not self.agent.ready_file.exists() and not self.agent.ready_file.is_symlink()
+                    and all(record[key] is None for key in ("listener", "scratch", "scratch_identity", "mount_device")),
+                    "the paused job has already advanced beyond its unwitnessed staging checkpoint")
+            self.pins_unchanged(pins)
+            self.agent.verify_recovery_leases(profile, record, resuming=False)
+            device = self.adapter["image_attachment"](mount, self.args.image)
+            require(device is not None and not self.adapter["live_runtime_processes"](scratch, signer.pid),
+                    "the exact private mount is missing or an inference runtime is already present")
+            self.require_listener_closed()
+            require(self.mounted_signer(supervisor.pid, mount) == signer and is_stopped(supervisor.pid),
+                    "the exact native verifier did not survive through the paused observation")
+            self.supervisor_signal(supervisor, signal.SIGTERM)
+            interrupted = True
+        finally:
+            if paused:
+                self.supervisor_signal(supervisor, signal.SIGCONT)
+                if not interrupted:
+                    self.await_unwindable_start(supervisor)
+
+        self.wait_for_dead_supervisor(supervisor, timeout=RECOVERY_SECONDS)
+        require(not present_pid(signer.pid) and not self.adapter["live_runtime_processes"](scratch, signer.pid)
+                and self.adapter["image_attachment"](mount, self.args.image, device) is None,
+                "the owned verifier, mounted image or private runtime remains after graceful interruption")
+        self.require_no_private_stage()
+        self.pins_unchanged(pins)
+        require(self.agent.job(with_runs=True) == {"pid": None, "runs": 1} and not self.agent.has_run_records()
+                and all(not path.exists() and not path.is_symlink() for path in (self.global_lease, self.compat_lease)),
+                "graceful signing interruption did not release its leases and retain the original idle registration")
+        restarted = self.runtime(self.cli("start"), pins)
+        require(self.run_count() == 2 and {supervisor.pid, signer.pid}.isdisjoint({restarted[0].pid, restarted[1].pid})
+                and restarted[2] != scratch and not self.loaded(), "the explicit restart did not obtain a new cold runtime")
+        self.cli("stop")
+        self.resources_gone(restarted)
+        self.require_no_private_stage()
+        report.update(native_mounted_signing_interrupt_verified=True, staging_generation=record["generation"],
+                      exact_read_only_mount_observed=True, owned_codesign_child_observed=True,
+                      supervisor_and_signer_absent_after_graceful_stop=True, released_mount_scratch_and_leases=True,
+                      explicit_cold_restart_verified=True, model_requests=0,
                       launchd_runs_before_explicit_restart=1, launchd_runs_after_explicit_restart=2)
 
     def retire_disposable_orphan(self, child, scratch, leases):
@@ -746,6 +850,7 @@ def main():
     modes.add_argument("--approved-private-supervisor-loss", action="store_true")
     modes.add_argument("--approved-private-partial-retirement", action="store_true")
     modes.add_argument("--approved-private-preparing-loss", action="store_true")
+    modes.add_argument("--approved-private-mounted-signing-interrupt", action="store_true")
     for name in ("adapter", "probe", "state", "out", *INPUT_FILES):
         parser.add_argument(f"--{name.replace('_', '-')}", type=Path, required=True)
     parser.add_argument("--adapter-sha256", required=True)
@@ -793,6 +898,8 @@ def main():
             fixture.qualify_partial_retirement(report, pins, stage)
         elif args.approved_private_preparing_loss:
             fixture.qualify_preparing_loss(report, pins)
+        elif args.approved_private_mounted_signing_interrupt:
+            fixture.qualify_mounted_signing_interrupt(report, pins)
         else:
             fixture.qualify(report, pins)
         report["accepted"] = True

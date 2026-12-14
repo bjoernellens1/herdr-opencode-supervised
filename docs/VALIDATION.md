@@ -775,3 +775,14 @@ same invocation and both accelerator lanes were idle and unreserved. The
 71-entry rollback inventory verified. Its SHA-256 is
 `ece1e86a49d66ad9a84e49c2b7916dba0a1ba401c666a26da3b1710f5e2fd404`.
 [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49184252999)
+
+### Published transcript guard activation, 2026-12-14
+
+The Linux workstation activated reviewed main
+`eafcf2524b7ac19edb5fd69aa0904da79fa62b93`. The offline suite and
+`hos doctor` passed. All 34 installed runtime scripts and both
+configuration files matched. The gateway retained the same invocation
+and both lanes remained idle. All 71 rollback entries verified. The
+rollback inventory SHA-256 is
+`65faa068779d5e272b13f258d584597d06128f3f6bf4dea0843fb2fca00b38bb`.
+[Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49187608211)

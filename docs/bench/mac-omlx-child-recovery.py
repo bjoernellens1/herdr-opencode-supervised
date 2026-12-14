@@ -1,0 +1,375 @@
+"""Qualify explicit restart after loss of one disposable Mac oMLX child."""
+
+import argparse
+import ctypes
+from dataclasses import asdict, dataclass
+import datetime
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import re
+import runpy
+import signal
+import socket
+import stat
+import subprocess as sp
+import sys
+import time
+
+
+ENV = {"PATH": "/usr/bin:/bin:/usr/sbin", "LC_ALL": "C"}
+PS = "/bin/ps"
+INPUT_FILES = ("image", "splash_archive", "model_dir", "draft_dir")
+OMLX_EXECUTABLE = "oMLX.app/Contents/Resources/Python/cpython-3.11/bin/python3.11"
+RECOVERY_SECONDS = 75
+NO_RESTART_SECONDS = 3
+
+
+def require(condition, detail):
+    if not condition:
+        raise ValueError(detail)
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def checked_module(path, sha256):
+    require(path.is_file() and path.resolve(strict=True) == path
+            and re.fullmatch(r"[a-f0-9]{64}", sha256) and digest(path) == sha256,
+            "fixture module must be a canonical file with its exact reviewed SHA-256")
+    return runpy.run_path(str(path))
+
+
+def fresh_path(path):
+    require(path.is_absolute() and path.parent.resolve(strict=True) / path.name == path
+            and not path.exists() and not path.is_symlink(),
+            "private state and receipt paths must be canonical and absent")
+    info = path.parent.stat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
+            "private state and receipt parents must be user-owned directories with mode 0700")
+
+
+def run_command(*args, timeout, check=True):
+    return sp.run(args, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=timeout, check=check, env=ENV)
+
+
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    ppid: int
+    uid: int
+    born: str
+    command: str
+    executable: str
+
+
+def executable_path(pid):
+    # libproc reads the actual image even when a Python process changes its title.
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    pidpath = libproc.proc_pidpath
+    pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    pidpath.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(4096)
+    length = pidpath(pid, buffer, len(buffer))
+    require(0 < length < len(buffer) and buffer.value, "could not read the native process executable")
+    path = Path(os.fsdecode(buffer.value))
+    require(path.is_absolute(), "native process executable is not absolute")
+    return str(path.resolve(strict=True))
+
+
+def process(pid):
+    require(type(pid) is int and pid > 1, "native process query requires a positive non-system PID")
+    output = run_command(PS, "-ww", "-p", str(pid), "-o", "pid=", "-o", "ppid=", "-o", "uid=",
+                         "-o", "lstart=", "-o", "command=", timeout=4)
+    rows = output.stdout.strip().splitlines()
+    require(len(rows) == 1, "native process query did not return one record")
+    fields = rows[0].split(maxsplit=8)
+    require(len(fields) == 9 and all(item.isdigit() for item in fields[:3])
+            and int(fields[0]) == pid, "native process identity is malformed")
+    born = " ".join(fields[3:8])
+    datetime.datetime.strptime(born, "%a %b %d %H:%M:%S %Y")
+    return Process(*(int(item) for item in fields[:3]), born, fields[8], executable_path(pid))
+
+
+def supervisor_matches(supervisor, argv):
+    interpreter = Path(argv[0])
+    choices = [interpreter]
+    version = interpreter.parent.parent
+    if (interpreter.parent.name == "bin" and version.parent.name == "Versions"
+            and version.parent.parent.name == "Python.framework"
+            and re.fullmatch(r"[0-9]+\.[0-9]+", version.name)
+            and interpreter.name == f"python{version.name}"):
+        # The CPython framework launcher execs this exact companion and changes argv[0].
+        companion = version / "Resources/Python.app/Contents/MacOS/Python"
+        if companion.is_file() and companion.resolve(strict=True).is_relative_to(version):
+            choices.append(companion)
+    return any(supervisor.command == " ".join((str(candidate), *argv[1:]))
+               and supervisor.executable == str(candidate.resolve(strict=True)) for candidate in choices)
+
+
+def verify_image(mount, image):
+    require(mount.is_mount() and os.statvfs(mount).f_flag & os.ST_RDONLY,
+            "the private signed image is not mounted read-only")
+    raw = run_command("/usr/bin/hdiutil", "info", "-plist", timeout=10).stdout
+    listing = plistlib.loads(raw.encode())
+    mounted = [row for row in listing["images"]
+               if any(entity.get("mount-point") == str(mount) for entity in row.get("system-entities", ()))]
+    require(len(mounted) == 1 and isinstance(mounted[0].get("image-path"), str)
+            and Path(mounted[0]["image-path"]).resolve(strict=True) == image.resolve(strict=True),
+            "the private mount does not belong to the approved signed image")
+
+
+class Fixture:
+    def __init__(self, args, adapter, probe):
+        self.args = args
+        self.adapter = adapter
+        self.probe = probe
+        self.state = args.state
+        self.agent = adapter["LaunchAgent"](self.state)
+        self.model = adapter["MODEL"]
+        self.context = adapter["CONTEXT"]
+        self.port = args.port
+        self.global_lease = adapter["benchmark_lease"]()
+        self.compat_lease = args.model_dir.resolve(strict=True).parent / ".qwen4-ane-coexistence-lock"
+
+    def cli(self, action, *options):
+        argv = (sys.executable, "-I", "-B", str(self.args.adapter), "--state", str(self.state), action, *options)
+        result = run_command(*argv, timeout=300)
+        return json.loads(result.stdout) if result.stdout else None
+
+    def prepare(self):
+        require(not self.global_lease.exists() and not self.compat_lease.exists() and self.agent.job() is None,
+                "another Mac accelerator owner is present")
+        self.require_listener_closed()
+        require(self.adapter["memory_pressure"]() == 1, "private Mac interruption proof requires normal starting pressure")
+        options = [item for name in INPUT_FILES
+                   for item in (f"--{name.replace('_', '-')}", str(getattr(self.args, name)))]
+        self.cli("prepare", *options, "--port", str(self.port))
+        require(self.cli("status") == {"state": "stopped", "model": self.model, "context": self.context},
+                "fixture preparation unexpectedly started a service")
+        return self.agent.profile_file.read_bytes(), self.agent.plist.read_bytes()
+
+    def pins_unchanged(self, pins):
+        require((self.agent.profile_file.read_bytes(), self.agent.plist.read_bytes()) == pins,
+                "the private profile or property list changed between launch generations")
+        require(digest(self.args.adapter) == self.args.adapter_sha256,
+                "adapter bytes changed between launch generations")
+
+    def runtime(self, status, pins):
+        self.pins_unchanged(pins)
+        pid = status["pid"]
+        require(type(pid) is int and pid > 1 and status == {"state": "ready", "model": self.model,
+                "context": self.context, "port": self.port, "pid": pid} and self.cli("status") == status,
+                "candidate PID is not the exact ready private listener")
+        job = self.agent.job()
+        require(job is not None and type(job["pid"]) is int and job["pid"] > 1 and job["pid"] != pid,
+                "native supervisor identity is missing or equals the listener")
+        supervisor = process(job["pid"])
+        plist = plistlib.loads(pins[1])
+        require(supervisor.uid == os.getuid() and supervisor_matches(supervisor, plist["ProgramArguments"]),
+                "the live launchd supervisor command does not match the owned job")
+        scratch = [path for path in self.state.iterdir() if path.name.startswith("run-")]
+        require(len(scratch) == 1, "expected exactly one private runtime scratch directory")
+        scratch, = scratch
+        self.adapter["require_owned"](scratch, stat.S_ISDIR, private=True)
+        mount = scratch / "image"
+        verify_image(mount, self.args.image)
+        expected = mount / OMLX_EXECUTABLE
+        child = process(pid)
+        require(child.pid == pid and child.ppid == supervisor.pid and child.uid == os.getuid()
+                and child.command == "omlx-server"
+                and expected.resolve(strict=True) == expected and child.executable == str(expected),
+                "the listener is not the exact private oMLX child")
+        self.probe["verify_listener"](pid, self.port)
+        return supervisor, child, scratch
+
+    def loaded(self):
+        payload = self.adapter["get_json"](self.port, "/v1/models/status")
+        rows = payload
+        if isinstance(payload, dict):
+            rows = payload.get("models") or payload.get("data")
+        require(isinstance(rows, list) and len(rows) == 1 and rows[0].get("id") == self.model
+                and type(rows[0].get("loaded")) is bool,
+                "the pinned model's native loaded state is unavailable")
+        return rows[0]["loaded"]
+
+    def completion(self, child):
+        receipt = self.probe["probe"](self.probe["listener_pin"](child.pid, self.port))
+        require(self.loaded(), "the exact native marker did not load the Mac GPU model")
+        return receipt
+
+    def require_listener_closed(self):
+        result = run_command("/usr/sbin/lsof", "-nP", f"-iTCP:{self.port}", "-sTCP:LISTEN", "-Fpn",
+                             timeout=5, check=False)
+        require(result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip(),
+                "the selected private loopback port is not proven free")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as witness:
+            witness.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            witness.bind(("127.0.0.1", self.port))
+
+    def run_count(self):
+        state = run_command(self.adapter["LAUNCHCTL"], "print", self.agent.target, timeout=8).stdout
+        counters = re.findall(r"^\s*runs = ([0-9]+)$", state, re.M)
+        paths = re.findall(r"^\s*path = ([^\r\n]+)$", state, re.M)
+        require(len(counters) == 1 and paths == [str(self.agent.plist)],
+                "launchd did not expose a run count for the exact private job")
+        return int(counters[0])
+
+    def resources_gone(self, runtime):
+        _, child, scratch = runtime
+        require(not self.adapter["live_runtime_processes"](scratch, child.pid),
+                "private oMLX or Splash still owns runtime resources")
+        require(not (scratch / "image").is_mount() and not scratch.exists() and not scratch.is_symlink(),
+                "the private runtime scratch or image mount remains")
+        require(not any(path.exists() or path.is_symlink() for path in (
+            self.agent.active_file, self.agent.ready_file, self.global_lease, self.compat_lease)),
+            "the prior private service receipts or accelerator leases remain")
+        self.require_listener_closed()
+
+    def crash_only_child(self, runtime, pins, status):
+        supervisor, child, scratch = runtime
+        require(self.adapter["memory_pressure"]() in (1, 2), "native memory guard must be clear before interruption")
+        require(self.loaded() and any(pid != child.pid for pid in
+                self.adapter["live_runtime_processes"](scratch, child.pid)),
+                "the private model has no observed detached Splash runtime")
+        require(self.runtime(status, pins) == runtime,
+                "the owned supervisor or listener birth identity changed before interruption")
+        require(process(supervisor.pid) == supervisor and process(child.pid) == child
+                and child.pid != supervisor.pid and child.ppid == supervisor.pid,
+                "the final PID state no longer authorizes exact child loss")
+        os.kill(child.pid, signal.SIGKILL)
+
+    def await_registered_idle(self, runtime, pins):
+        deadline = time.monotonic() + RECOVERY_SECONDS
+        while time.monotonic() < deadline:
+            job = self.agent.job()
+            require(job is not None and job["pid"] in (None, runtime[0].pid),
+                    "the launchd job disappeared or restarted without explicit authorization")
+            if job["pid"] is None:
+                self.resources_gone(runtime)
+                self.pins_unchanged(pins)
+                return
+            time.sleep(0.25)
+        raise RuntimeError("private oMLX child loss did not settle to a cleared launchd registration")
+
+    def prove_no_auto_restart(self, runtime, pins):
+        deadline = time.monotonic() + NO_RESTART_SECONDS
+        while time.monotonic() < deadline:
+            require(self.agent.job() == {"pid": None},
+                    "launchd unexpectedly removed or restarted the private job")
+            time.sleep(0.25)
+        self.resources_gone(runtime)
+        self.pins_unchanged(pins)
+        require(self.cli("status") == {"state": "registered", "model": self.model, "context": self.context},
+                "the interrupted private job did not retain an idle registration")
+
+    def qualify(self, report, pins):
+        first_status = self.cli("start")
+        first = self.runtime(first_status, pins)
+        require(not self.loaded(), "the first private listener did not start unloaded")
+        report["first_marker"] = self.completion(first[1])
+        report["first_identity"] = {"supervisor": asdict(first[0]), "child": asdict(first[1]),
+                                    "scratch": str(first[2])}
+        runs = self.run_count()
+        require(runs == 1, "the fresh private job has more than one launchd run")
+        report["launchd_runs_before_fault"] = runs
+        started = time.monotonic()
+        self.crash_only_child(first, pins, first_status)
+        report["affected_child_pid"] = first[1].pid
+        self.await_registered_idle(first, pins)
+        report["time_to_registered_idle_seconds"] = round(time.monotonic() - started, 3)
+        self.prove_no_auto_restart(first, pins)
+        report["launchd_runs_after_idle"] = self.run_count()
+        require(report["launchd_runs_after_idle"] == runs, "launchd ran the private job again before authorization")
+        report["autostart_observation_seconds"] = NO_RESTART_SECONDS
+        report["model_replayed_before_explicit_restart"] = False
+        second_status = self.cli("start")
+        second = self.runtime(second_status, pins)
+        report["launchd_runs_after_restart"] = self.run_count()
+        require(report["launchd_runs_after_restart"] == runs + 1, "explicit restart did not run exactly once")
+        require({first[0].pid, first[1].pid}.isdisjoint({second[0].pid, second[1].pid})
+                and first[2] != second[2] and not self.loaded(),
+                "explicit restart did not get new identities or began with a loaded model")
+        report["restarted_identity"] = {"supervisor": asdict(second[0]), "child": asdict(second[1]),
+                                        "scratch": str(second[2])}
+        report["restarted_marker"] = self.completion(second[1])
+        require(report["first_marker"]["completion_id"] != report["restarted_marker"]["completion_id"],
+                "the post-restart request did not produce a distinct completion")
+        report["pressure_after_restart"] = self.adapter["memory_pressure"]()
+        require(report["pressure_after_restart"] in (1, 2), "Mac GPU memory pressure reached critical")
+        self.pins_unchanged(pins)
+        self.cli("stop")
+        self.resources_gone(second)
+
+    def rollback(self):
+        if not self.state.exists():
+            return
+        self.cli("rollback")
+        require(self.agent.job() is None and not any(
+            path.exists() or path.is_symlink() for path in
+            (self.agent.active_file, self.agent.ready_file, self.agent.profile_file, self.agent.plist))
+            and not any(path.name.startswith("run-") for path in self.state.iterdir()),
+            "rollback left native registration or private scratch and ownership")
+        require(not self.global_lease.exists() and not self.compat_lease.exists(),
+                "rollback did not confirm both accelerator leases were released")
+        self.require_listener_closed()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--approved-private-child-loss", action="store_true", required=True)
+    for name in ("adapter", "probe", "state", "out", *INPUT_FILES):
+        parser.add_argument(f"--{name.replace('_', '-')}", type=Path, required=True)
+    parser.add_argument("--adapter-sha256", required=True)
+    parser.add_argument("--probe-sha256", required=True)
+    parser.add_argument("--port", type=int, required=True)
+    args = parser.parse_args()
+    if platform.system() != "Darwin" or platform.machine() != "arm64" or os.getuid() == 0:
+        parser.error("this private fixture requires the logged-in Apple Silicon macOS user")
+    os.umask(0o077)
+    try:
+        require(1024 <= args.port <= 65535 and args.state != args.out,
+                "use an unprivileged private loopback port and separate state and evidence")
+        fresh_path(args.state)
+        fresh_path(args.out)
+        adapter = checked_module(args.adapter, args.adapter_sha256)
+        probe = checked_module(args.probe, args.probe_sha256)
+        require(probe["MODEL"] == adapter["MODEL"] and probe["CONTEXT"] == adapter["CONTEXT"],
+                "pinned marker probe and adapter model profiles disagree")
+        fixture = Fixture(args, adapter, probe)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.exit(1, f"Mac oMLX child recovery refused: {exc}\n")
+
+    report = {"accepted": False, "adapter_sha256": args.adapter_sha256, "probe_sha256": args.probe_sha256,
+              "profile": adapter["MODEL"], "port": args.port, "private_state": str(args.state), "cleanup": False}
+    errors = (OSError, ValueError, RuntimeError, sp.SubprocessError, http.client.HTTPException)
+    try:
+        pins = fixture.prepare()
+        report["prepared_profile_sha256"] = hashlib.sha256(pins[0]).hexdigest()
+        report["prepared_plist_sha256"] = hashlib.sha256(pins[1]).hexdigest()
+        fixture.qualify(report, pins)
+        report["accepted"] = True
+    except errors as exc:
+        report["failure"] = str(exc)
+    finally:
+        try:
+            fixture.rollback()
+            report["cleanup"] = True
+        except errors as exc:
+            report["accepted"] = False
+            report["cleanup_error"] = str(exc)
+        with args.out.open("x") as stream:
+            json.dump(report, stream, indent=2)
+            stream.write("\n")
+    print(json.dumps(report, indent=2))
+    return 0 if report["accepted"] and report["cleanup"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

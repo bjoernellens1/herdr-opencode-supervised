@@ -715,6 +715,21 @@ released both leases and rollback removed the private runtime. The
 native status check observes eviction on oMLX's polling cadence. The
 private verification receipt SHA-256 is `be049ae9e6c7071d7ddc7333fad6b8e14d75cd798fe70bf71f8cf8bd1caa1dad`.
 
+#### Native oMLX child-loss recovery
+
+The M5 Pro completed a controlled interruption with the pinned Qwen4
+GGUF profile. After a marker reply, the fixture independently verified
+the exact private oMLX listener, its parent, process birth, and both
+kernel-reported executable paths. It signaled only the listener child.
+The job released the listener, detached Splash, removed its signed
+image mount and released both accelerator leases in 3.154 seconds.
+Launchd retained one registered run during the following three-second
+observation. One explicit restart registered a second run with a
+different PID, returned the same expected marker, and then stopped and
+rolled back cleanly. The scope was child loss with the private launchd
+supervisor intact. The private evidence receipt SHA-256 is
+`6ca339475ee228c91c79ef56cf9d95fdedd66f0c45b9e11cfaea40a63c62e21f`.
+
 #### Matched native oMLX speculation benchmark
 
 [The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the

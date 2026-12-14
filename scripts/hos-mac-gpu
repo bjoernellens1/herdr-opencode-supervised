@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import ctypes
 from datetime import datetime
 import fcntl
 import hashlib
@@ -24,6 +25,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import uuid
 
 MODEL = "Qwen4-35B-A3B-UD-IQ2_XXS"
 CONTEXT = 8192
@@ -52,6 +54,8 @@ SPLASH_ROOT = "splash-1.8.1-arm64-macos26"
 SPLASH_LAUNCHER = "splash-launcher"
 MAX_IDLE_SECONDS = 86400
 IDLE_ENV = "HOS_MAC_GPU_IDLE_SECONDS"
+OMLX_EXECUTABLE = "oMLX.app/Contents/Resources/Python/cpython-3.11/bin/python3.11"
+GENERATION = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
 
 
 class CleanupFailed(RuntimeError):
@@ -67,18 +71,21 @@ def require_owned(path, mode_test, private=False):
     return info
 
 
-def write_private(path, data):
+def write_private(path, data, *, durable=False):
     fd, temp = tempfile.mkstemp(prefix=".write-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
+            if durable:
+                stream.flush()
+                os.fsync(stream.fileno())
         os.replace(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
 
 
-def write_json(path, value):
-    write_private(path, (json.dumps(value, sort_keys=True) + "\n").encode())
+def write_json(path, value, *, durable=False):
+    write_private(path, (json.dumps(value, sort_keys=True) + "\n").encode(), durable=durable)
 
 
 def read_json(path):
@@ -214,15 +221,76 @@ def benchmark_lease():
     return home / ".local/state/hos/benchmarks/native-mac-accelerator.lease"
 
 
-@contextlib.contextmanager
-def mac_leases(model_dir):
-    with contextlib.ExitStack() as cleanup:
-        for path in (benchmark_lease(), model_dir.parent / ".qwen4-ane-coexistence-lock"):
-            require_owned(path.parent, stat.S_ISDIR)
-            path.mkdir(mode=0o700)
-            cleanup.callback(path.rmdir)
+def lease_paths(model_dir):
+    return benchmark_lease(), model_dir.parent / ".qwen4-ane-coexistence-lock"
+
+
+def directory_identity(path):
+    info = require_owned(path, stat.S_ISDIR, private=True)
+    return [info.st_dev, info.st_ino]
+
+
+def claim_lease(path, generation):
+    marker = {"generation": generation, "token": str(uuid.uuid4())}
+    try:
+        identity = directory_identity(path)
+    except (OSError, ValueError) as exc:
+        raise CleanupFailed("the new Mac accelerator lease could not be identified") from exc
+    try:
+        write_json(path / "owner.json", marker, durable=True)
+    except (OSError, ValueError, RuntimeError):
         try:
-            yield
+            if directory_identity(path) != identity or any(path.iterdir()):
+                raise ValueError("the new reservation is no longer the same empty directory")
+            path.rmdir()
+        except (OSError, ValueError) as cleanup:
+            raise CleanupFailed("could not safely retire the failed Mac accelerator claim") from cleanup
+        raise
+    return {"path": str(path), "identity": identity, **marker}
+
+
+def verify_lease(claim, path, generation):
+    if (not isinstance(claim, dict) or set(claim) != {"path", "identity", "generation", "token"}
+            or claim["path"] != str(path) or claim["generation"] != generation
+            or not isinstance(claim["token"], str) or not GENERATION.fullmatch(claim["token"])
+            or directory_identity(path) != claim["identity"]
+            or read_json(path / "owner.json") != {"generation": generation, "token": claim["token"]}
+            or {entry.name for entry in path.iterdir()} != {"owner.json"}):
+        raise ValueError("the Mac accelerator lease does not belong to this ready generation")
+
+
+def release_lease(claim):
+    path = Path(claim["path"])
+    # Remove the named reservation atomically, carrying its ownership token
+    # along. An interrupted release can't leave a now-untagged lock at path.
+    try:
+        with tempfile.TemporaryDirectory(prefix=".hos-lease-release-", dir=path.parent) as retired:
+            verify_lease(claim, path, claim["generation"])
+            path.rename(Path(retired) / "lease")
+    except (OSError, ValueError) as exc:
+        raise CleanupFailed(f"could not retire the owned Mac accelerator lease at {path}") from exc
+
+
+def release_claims(claims):
+    for claim in reversed(claims):
+        release_lease(claim)
+
+
+@contextlib.contextmanager
+def mac_leases(model_dir, *, generation=None):
+    claims = []
+    with contextlib.ExitStack() as cleanup:
+        if generation is not None:
+            cleanup.callback(release_claims, claims)
+        try:
+            for path in lease_paths(model_dir):
+                require_owned(path.parent, stat.S_ISDIR)
+                path.mkdir(mode=0o700)
+                if generation is None:
+                    cleanup.callback(path.rmdir)
+                else:
+                    claims.append(claim_lease(path, generation))
+            yield claims
         except CleanupFailed:
             cleanup.pop_all()
             raise
@@ -278,6 +346,57 @@ def runnable_process(pid, name):
     except ValueError as exc:
         raise ValueError(f"{name} process birth is unavailable") from exc
     return pid, int(fields[1]), born
+
+
+def process_stamp(pid, name):
+    observed, parent, born = runnable_process(pid, name)
+    if observed != pid:
+        raise ValueError(f"{name} process identity changed")
+    # Read the kernel executable independently of the visible process title.
+    lookup = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidpath
+    lookup.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    lookup.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(4096)
+    if not 0 < lookup(pid, buffer, len(buffer)) < len(buffer) or not buffer.value:
+        raise ValueError(f"{name} kernel executable is unavailable")
+    path = Path(os.fsdecode(buffer.value))
+    if not path.is_absolute():
+        raise ValueError(f"{name} kernel executable is not absolute")
+    if runnable_process(pid, name) != (observed, parent, born):
+        raise ValueError(f"{name} process changed during executable inspection")
+    return {"pid": pid, "parent": parent, "born": born.isoformat(), "executable": str(path.resolve(strict=True))}
+
+
+def image_attachment(mount, image, old_device=None):
+    listing = plistlib.loads(command(HDIUTIL, "info", "-plist", timeout=10).stdout.encode())
+    if not isinstance(listing, dict) or not isinstance(listing.get("images"), list):
+        raise ValueError("the native image attachment inventory is unavailable")
+    mounted = []
+    for row in listing["images"]:
+        for entity in row.get("system-entities", ()):
+            if entity.get("mount-point") == str(mount):
+                mounted.append((row.get("image-path"), entity.get("dev-entry")))
+            elif old_device is not None and entity.get("dev-entry") == old_device and row.get("image-path") == str(image):
+                raise ValueError("the previously approved image device is still attached elsewhere")
+    if not mounted and not mount.is_mount():
+        return None
+    if len(mounted) != 1 or not mount.is_mount() or not os.statvfs(mount).f_flag & os.ST_RDONLY:
+        raise ValueError("the private runtime mount is not an exact read-only image")
+    source, device = mounted[0]
+    if (not isinstance(source, str) or Path(source).resolve(strict=True) != image
+            or not isinstance(device, str) or not re.fullmatch(r"/dev/disk[0-9]+(?:s[0-9]+)*", device)):
+        raise ValueError("the private runtime mount is not backed by the pinned image and device")
+    return device
+
+
+def pid_is_absent(pid):
+    result = command("/bin/ps", "-p", str(pid), "-o", "pid=", check=False, timeout=4)
+    return result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip()
+
+
+def listener_is_absent(port):
+    result = command("/usr/sbin/lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpn", check=False, timeout=4)
+    return result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip()
 
 
 def verify_unloaded(port):
@@ -392,6 +511,7 @@ class LaunchAgent:
         self.profile_file = state / "profile.json"
         self.ready_file = state / "ready.json"
         self.active_file = state / "active.json"
+        self.recovery_file = state / "recovery.json"
         self.plist = state / "agent.plist"
         self.label = "local.hos.mac-gpu." + hashlib.sha256(os.fsencode(state)).hexdigest()[:24]
         self.domain = f"gui/{os.getuid()}"
@@ -428,7 +548,7 @@ class LaunchAgent:
             "StandardErrorPath": str(self.state / "service-error.log"),
         })
 
-    def job(self):
+    def job(self, *, with_runs=False):
         result = command(LAUNCHCTL, "print", self.target, check=False)
         if result.returncode:
             if "Could not find service" in result.stderr and self.label in result.stderr:
@@ -440,7 +560,13 @@ class LaunchAgent:
         pids = re.findall(r"^\s*pid = ([1-9][0-9]*)$", result.stdout, re.M)
         if len(pids) > 1:
             raise ValueError("launchd has ambiguous service process identity")
-        return {"pid": int(pids[0]) if pids else None}
+        job = {"pid": int(pids[0]) if pids else None}
+        if with_runs:
+            runs = re.findall(r"^\s*runs = ([0-9]+)$", result.stdout, re.M)
+            if len(runs) != 1:
+                raise ValueError("launchd did not expose one run count for the private job")
+            job["runs"] = int(runs[0])
+        return job
 
     def prepare(self, args):
         self.require_idle(self.job())
@@ -461,8 +587,14 @@ class LaunchAgent:
         write_json(self.profile_file, profile)
         write_private(self.plist, self.plist_bytes(profile))
 
+    def run_records(self):
+        return self.ready_file, self.recovery_file, self.active_file
+
+    def has_run_records(self):
+        return any(path.exists() or path.is_symlink() for path in self.run_records())
+
     def require_idle(self, job):
-        if job is not None or any(path.exists() or path.is_symlink() for path in (self.active_file, self.ready_file)):
+        if job is not None or self.has_run_records():
             raise RuntimeError("the Mac GPU service is running or has unresolved prior state")
 
     def snapshot(self, profile, job):
@@ -473,6 +605,8 @@ class LaunchAgent:
         supervisor_pid = job["pid"]
         supervisor = runnable_process(supervisor_pid, "Mac GPU supervisor") if supervisor_pid else None
         if not self.ready_file.exists():
+            if supervisor is None:
+                self.require_idle(None)
             return {"state": "starting" if supervisor else "registered", **details}
         active, ready = read_json(self.active_file), read_json(self.ready_file)
         expected = {"supervisor_pid": supervisor_pid, "port": profile["port"], **idle_fields(profile)}
@@ -510,7 +644,7 @@ class LaunchAgent:
             if job is None:
                 raise RuntimeError("approved launchd job disappeared")
             if job["pid"] is None:
-                if any(path.exists() or path.is_symlink() for path in (self.active_file, self.ready_file)):
+                if self.has_run_records():
                     raise RuntimeError("launchd service has stale process state")
                 command(LAUNCHCTL, "kickstart", self.target)
             deadline = time.monotonic() + START_SECONDS
@@ -541,7 +675,7 @@ class LaunchAgent:
         command(LAUNCHCTL, "bootout", self.target, timeout=EXIT_SECONDS + 10)
         # bootout may return before the supervisor finishes native teardown.
         deadline = time.monotonic() + EXIT_SECONDS
-        while self.active_file.exists() or self.ready_file.exists():
+        while self.has_run_records():
             if time.monotonic() >= deadline:
                 raise RuntimeError("launchd job stopped without a clean exit receipt")
             time.sleep(0.25)
@@ -558,6 +692,144 @@ class LaunchAgent:
         self.plist.unlink(missing_ok=True)
         self.profile_file.unlink(missing_ok=True)
 
+    def record_ready_generation(self, profile, active, scratch, pid, generation, leases):
+        owner = process_stamp(active["supervisor_pid"], "Mac GPU supervisor")
+        leaf = process_stamp(pid, "oMLX listener")
+        job = self.job(with_runs=True)
+        mount = scratch / "image"
+        device = image_attachment(mount, Path(profile["image"]))
+        if (job is None or job["pid"] != owner["pid"] or job["runs"] < 1 or leaf["parent"] != owner["pid"]
+                or leaf["executable"] != str(mount / OMLX_EXECUTABLE) or device is None):
+            raise RuntimeError("could not bind the exact recovery generation to the running service")
+        paths = lease_paths(Path(profile["model_dir"]))
+        if len(leases) != len(paths):
+            raise RuntimeError("could not bind both Mac accelerator leases to the running service")
+        for claim, path in zip(leases, paths):
+            verify_lease(claim, path, generation)
+        write_json(self.recovery_file, {
+            "version": 1, "generation": generation, "target": self.target, "runs": job["runs"], "phase": "ready",
+            "profile_sha256": digest(self.profile_file), "plist_sha256": digest(self.plist),
+            "supervisor": owner, "listener": leaf,
+            "scratch": scratch.name, "scratch_identity": directory_identity(scratch), "mount_device": device,
+            "leases": leases,
+        }, durable=True)
+
+    def reconcile(self, profile, generation):
+        approved = None
+        try:
+            record = read_json(self.recovery_file)
+            if (not isinstance(record, dict) or set(record) != {
+                    "version", "generation", "target", "runs", "phase", "profile_sha256", "plist_sha256", "supervisor",
+                    "listener", "scratch", "scratch_identity", "mount_device", "leases"}
+                    or type(record["version"]) is not int or record["version"] != 1
+                    or not isinstance(record["generation"], str) or not GENERATION.fullmatch(record["generation"])
+                    or record["phase"] not in ("ready", "reconciling")
+                    or record["target"] != self.target or type(record["runs"]) is not int or record["runs"] < 1
+                    or record["profile_sha256"] != digest(self.profile_file) or record["plist_sha256"] != digest(self.plist)
+                    or profile["adapter"] != str(ADAPTER) or profile["adapter_sha256"] != digest(ADAPTER)):
+                raise ValueError("the private recovery receipt is incomplete or changed")
+            approved = record["generation"]
+            if generation is not None and generation != approved:
+                raise ValueError("the explicitly approved recovery generation does not match")
+            resources = self.recovery_resources(profile, record)
+            if generation is not None:
+                if record["phase"] == "ready":
+                    record["phase"] = "reconciling"
+                    write_json(self.recovery_file, record, durable=True)
+                self.settle_generation(profile, record, *resources)
+                return {"state": "reconciled", "generation": approved}
+            return {"state": "reconcilable", "generation": approved}
+        except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
+            if generation is not None:
+                raise
+            return {"state": "blocked", "generation": approved, "reason": str(exc)}
+
+    def recovery_resources(self, profile, record):
+        owner, leaf = (record[key] for key in ("supervisor", "listener"))
+        for process in (owner, leaf):
+            if (not isinstance(process, dict) or set(process) != {"pid", "parent", "born", "executable"}
+                    or type(process["pid"]) is not int or process["pid"] <= 1
+                    or type(process["parent"]) is not int or process["parent"] <= 0
+                    or not isinstance(process["born"], str) or datetime.fromisoformat(process["born"]).isoformat() != process["born"]
+                    or not isinstance(process["executable"], str) or not Path(process["executable"]).is_absolute()):
+                raise ValueError("the native recovery process identity is incomplete")
+        if (not isinstance(record["scratch"], str) or not re.fullmatch(r"run-[a-zA-Z0-9_-]+", record["scratch"])
+                or not isinstance(record["mount_device"], str)
+                or not re.fullmatch(r"/dev/disk[0-9]+(?:s[0-9]+)*", record["mount_device"])):
+            raise ValueError("the recovery scratch or image device receipt is invalid")
+        scratch = self.state / record["scratch"]
+        mount = scratch / "image"
+        resuming = record["phase"] == "reconciling"
+        active = {"supervisor_pid": owner["pid"], "port": profile["port"], **idle_fields(profile)}
+        if (owner["pid"] == leaf["pid"] or leaf["parent"] != owner["pid"]
+                or leaf["executable"] != str(mount / OMLX_EXECUTABLE)):
+            raise ValueError("the prior active and ready receipts do not match the recorded generation")
+        for path, expected in ((self.active_file, active), (self.ready_file, {**active, "pid": leaf["pid"]})):
+            if (not resuming or path.exists() or path.is_symlink()) and read_json(path) != expected:
+                raise ValueError("the prior active and ready receipts do not match the recorded generation")
+        if ((not resuming or scratch.exists() or scratch.is_symlink())
+                and directory_identity(scratch) != record["scratch_identity"]):
+            raise ValueError("the private runtime scratch directory changed identity")
+        image = Path(profile["image"])
+        device = image_attachment(mount, image, record["mount_device"])
+        if device is not None and device != record["mount_device"]:
+            raise ValueError("the exact recovery mount changed device")
+        paths = lease_paths(Path(profile["model_dir"]))
+        claims = record["leases"]
+        if not isinstance(claims, list) or len(claims) != len(paths):
+            raise ValueError("the recovery lease receipts are incomplete")
+        for claim, path in zip(claims, paths):
+            if not resuming or path.exists() or path.is_symlink():
+                verify_lease(claim, path, record["generation"])
+        self.prove_generation_gone(profile, record, scratch)
+        time.sleep(0.25)
+        self.prove_generation_gone(profile, record, scratch)
+        return scratch, device
+
+    def prove_generation_gone(self, profile, record, scratch):
+        if self.job(with_runs=True) != {"pid": None, "runs": record["runs"]}:
+            raise ValueError("the original launchd job is live, absent or replaced")
+        owner, leaf = record["supervisor"]["pid"], record["listener"]["pid"]
+        if not pid_is_absent(owner) or not pid_is_absent(leaf):
+            raise ValueError("the recorded supervisor or oMLX listener process has not been proven absent")
+        if live_runtime_processes(scratch, leaf) or not listener_is_absent(profile["port"]):
+            raise ValueError("a runtime process or private-port listener is still present or unverified")
+
+    def settle_generation(self, profile, record, scratch, device):
+        if read_json(self.recovery_file) != record:
+            raise ValueError("the private recovery receipt changed before reconciliation")
+        self.prove_generation_gone(profile, record, scratch)
+        mount = scratch / "image"
+        image = Path(profile["image"])
+        current = image_attachment(mount, image, record["mount_device"])
+        if current != device:
+            raise ValueError("the recovery mount changed after inspection")
+        if device is not None:
+            command(HDIUTIL, "detach", str(mount), timeout=20)
+            if image_attachment(mount, image, record["mount_device"]) is not None:
+                raise CleanupFailed("the recorded private image did not detach")
+        if scratch.exists() or scratch.is_symlink():
+            if directory_identity(scratch) != record["scratch_identity"]:
+                raise ValueError("the recovery scratch changed before removal")
+            shutil.rmtree(scratch)
+        paths = lease_paths(Path(profile["model_dir"]))
+        for claim, path in reversed(list(zip(record["leases"], paths))):
+            if path.exists() or path.is_symlink():
+                verify_lease(claim, path, record["generation"])
+                release_lease(claim)
+        for path in (self.ready_file, self.active_file, self.recovery_file):
+            path.unlink(missing_ok=True)
+
+    def reject_unresolved_start(self):
+        # A raw launchctl replacement of the same plist can reset its run count.
+        # Fence that attempted native launch even if it exits before inspection.
+        if self.recovery_file.exists():
+            record = read_json(self.recovery_file)
+            if isinstance(record, dict) and record.get("phase") in ("ready", "reconciling"):
+                record["phase"] = "conflict"
+                write_json(self.recovery_file, record, durable=True)
+        raise RuntimeError("previous Mac GPU run has unresolved state")
+
     def serve(self, profile):
         if self.job() != {"pid": os.getpid()}:
             raise ValueError("the service entry point requires the exact launchd job")
@@ -565,8 +837,8 @@ class LaunchAgent:
             raise ValueError("adapter bytes changed since preparation")
         if "idle_seconds" in profile and os.environ.get(IDLE_ENV) != str(profile["idle_seconds"]):
             raise ValueError("launchd did not supply the prepared Mac GPU idle period")
-        if any(path.exists() or path.is_symlink() for path in (self.active_file, self.ready_file)):
-            raise RuntimeError("previous Mac GPU run has unresolved state")
+        if self.has_run_records():
+            self.reject_unresolved_start()
         stopping = threading.Event()
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(signum, lambda *_: stopping.set())
@@ -574,20 +846,22 @@ class LaunchAgent:
         write_json(self.active_file, active)
         clean = True
         try:
+            generation = str(uuid.uuid4())
             model_dir = Path(profile["model_dir"])
-            with mac_leases(model_dir):
+            with mac_leases(model_dir, generation=generation) as leases:
                 if memory_pressure() != 1:
                     raise RuntimeError("Mac GPU startup requires normal native memory pressure")
-                self.run_model(profile, active, stopping)
+                self.run_model(profile, active, stopping, generation, leases)
         except CleanupFailed:
             clean = False
             raise
         finally:
-            self.ready_file.unlink(missing_ok=True)
             if clean:
+                self.ready_file.unlink(missing_ok=True)
+                self.recovery_file.unlink(missing_ok=True)
                 self.active_file.unlink()
 
-    def run_model(self, profile, active, stopping):
+    def run_model(self, profile, active, stopping, generation, leases):
         paths = validate_inputs(profile, hashes=True, stopping=stopping)
         if stopping.is_set():
             return
@@ -612,7 +886,8 @@ class LaunchAgent:
             proc = sp.Popen(args, cwd=scratch, env=child_environment(scratch), stdin=sp.DEVNULL,
                             start_new_session=True)
             try:
-                self.watch_model(proc, active, stopping)
+                self.watch_model(proc, active, stopping, attest=lambda: self.record_ready_generation(
+                    profile, active, scratch, proc.pid, generation, leases))
             finally:
                 stop_child(proc)
                 verify_runtime_stopped(scratch, proc.pid)
@@ -626,9 +901,12 @@ class LaunchAgent:
                         command(HDIUTIL, "detach", str(mount), timeout=20)
                     except (OSError, sp.SubprocessError) as exc:
                         raise CleanupFailed(f"could not detach private runtime mount at {mount}") from exc
-                shutil.rmtree(scratch)
+                try:
+                    shutil.rmtree(scratch)
+                except OSError as exc:
+                    raise CleanupFailed(f"could not remove owned private runtime scratch at {scratch}") from exc
 
-    def watch_model(self, proc, active, stopping):
+    def watch_model(self, proc, active, stopping, *, attest=None):
         port = active["port"]
         deadline = time.monotonic() + 75
         ready = False
@@ -646,6 +924,8 @@ class LaunchAgent:
                 except (OSError, ValueError, sp.SubprocessError, http.client.HTTPException):
                     stopping.wait(0.25)
                     continue
+                if attest is not None:
+                    attest()
                 write_json(self.ready_file, {**active, "pid": proc.pid})
                 ready = True
             stopping.wait(0.5)
@@ -660,6 +940,8 @@ def main(argv=None):
         prepare.add_argument(f"--{key.replace('_', '-')}", type=Path, required=True)
     prepare.add_argument("--port", type=int, default=17929)
     prepare.add_argument("--idle-seconds", type=int, help=f"native model eviction after 1–{MAX_IDLE_SECONDS} idle seconds")
+    reconcile = sub.add_parser("reconcile", help="inspect a stopped ready generation without signaling any process")
+    reconcile.add_argument("--generation", help="apply reconciliation only to this exact generation")
     for action in ("start", "status", "stop", "rollback", "_serve"):
         sub.add_parser(action)
     args = parser.parse_args(argv)
@@ -680,7 +962,8 @@ def main(argv=None):
         if args.action == "_serve":
             agent.serve(agent.prepared())
             return
-        fd = os.open(args.state / "control.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        create = os.O_CREAT if args.action != "reconcile" else 0
+        fd = os.open(args.state / "control.lock", create | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args.action == "prepare":
@@ -695,6 +978,8 @@ def main(argv=None):
                     print(json.dumps(agent.snapshot(profile, agent.job())))
                 elif args.action == "stop":
                     agent.stop()
+                elif args.action == "reconcile":
+                    print(json.dumps(agent.reconcile(profile, args.generation)))
     except (OSError, ValueError, RuntimeError, sp.SubprocessError, http.client.HTTPException) as exc:
         parser.exit(1, f"Mac GPU service refused: {exc}\n")
 

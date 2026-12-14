@@ -4354,22 +4354,22 @@ def observe_remote_stop(pin, project, spawn_id, worktree, reference, pid, create
         raise RuntimeError("remote Stop has no matching stopped native worker record")
 
 
-def reconcile_remote_stop(args):
+def require_remote_stop_holder(args):
+    owner = managed_controller({"project": args.project}, "check", "--holder", args.holder,
+                               "--generation", str(args.generation))
+    if (owner.get("managed") is not True or owner.get("ok") is not True
+            or (owner.get("holder"), owner.get("generation"), owner.get("state"))
+            != (args.holder, args.generation, "active")):
+        raise RuntimeError("remote Stop requires its active project holder")
+
+
+def remote_stop_approval(args):
     if (args.action_id == args.spawn_action_id or not 1 <= args.generation < 2**63
             or not 1 < args.worker_pid < 2**31 or not 0 < args.worker_created_ms < 2**63):
         raise ValueError("remote Stop requires distinct action IDs and a positive generation, worker PID and creation time")
     pin, digest = read_remote_spawn_pin(args.spawn_pin)
     request = {"project": args.project}
-    holder = ("--holder", args.holder, "--generation", str(args.generation))
-
-    def require_active_holder():
-        owner = managed_controller(request, "check", *holder)
-        if (owner.get("managed") is not True or owner.get("ok") is not True
-                or (owner.get("holder"), owner.get("generation"), owner.get("state"))
-                != (args.holder, args.generation, "active")):
-            raise RuntimeError("remote Stop reconciliation requires its active project holder")
-
-    require_active_holder()
+    require_remote_stop_holder(args)
     worktree = hashlib.sha256(os.fsencode(pin["cwd"])).hexdigest()
     spawn = managed_controller(request, "action-status", args.spawn_action_id)
     expected_spawn = {"project": args.project, "id": args.spawn_action_id, "kind": "spawn", "state": "applied",
@@ -4380,19 +4380,36 @@ def reconcile_remote_stop(args):
             or type(generation) is not int or not 1 <= generation <= args.generation
             or (generation == args.generation and spawn.get("holder") != args.holder)):
         raise RuntimeError("the remote Stop pin does not match the recorded applied spawn")
-    payload = {"spawn_action_id": args.spawn_action_id, "reference": reference}
+    legacy = {"spawn_action_id": args.spawn_action_id, "reference": reference}
+    legacy_digest = hashlib.sha256(json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    payload = dict(legacy, version=2, spawn_pin_sha256=digest, worker_pid=args.worker_pid,
+                   worker_created_ms=args.worker_created_ms)
     stop_digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     exact = {"project": args.project, "id": args.action_id, "holder": args.holder, "generation": args.generation,
              "kind": "cancel", "target": f"terminal:{reference}", "payload_sha256": stop_digest}
+    return pin, worktree, reference, exact, legacy_digest
+
+
+def reconcile_remote_stop(args):
+    pin, worktree, reference, exact, legacy_digest = remote_stop_approval(args)
+    request = {"project": args.project}
+    holder = ("--holder", args.holder, "--generation", str(args.generation))
     stop = managed_controller(request, "action-status", args.action_id)
-    if any(stop.get(key) != value for key, value in exact.items()):
+    if any(stop.get(key) != value for key, value in exact.items() if key != "payload_sha256"):
         raise RuntimeError("the recorded Stop does not match the approved worker and holder")
     applied = stop.get("state") == "applied" and stop.get("reference") == reference
+    approved_digest = stop.get("payload_sha256")
+    if approved_digest != exact["payload_sha256"]:
+        if approved_digest != legacy_digest:
+            raise RuntimeError("the recorded Stop does not match the approved worker, holder and process identity")
+        if not applied:
+            raise RuntimeError("legacy Stop approval lacks an exact process identity; independently reconcile any pending action "
+                               "before approving a fresh Stop")
     if not applied and (stop.get("state") not in {"reserved", "uncertain"} or stop.get("reference") is not None):
         raise RuntimeError("remote Stop requires a pending reserved or uncertain action")
     observe_remote_stop(pin, args.project, args.spawn_action_id, worktree, reference, args.worker_pid, args.worker_created_ms)
     if applied:
-        require_active_holder()
+        require_remote_stop_holder(args)
         print(json.dumps(stop))
         return
     receipt = managed_controller(request, "action-resolve", args.action_id, *holder,
@@ -5937,15 +5954,19 @@ def main():
     reconcile.add_argument("--pin-file", type=Path, required=True)
     reconcile.add_argument("--replacement-source-core", metavar="CORE_ID",
                            help="inspect the original spawn from this explicit replacement Herdr source core")
-    reconcile_stop = subs.add_parser("reconcile-remote-stop", help="settle an approved Stop from the exact native stopped record")
-    reconcile_stop.add_argument("project")
-    reconcile_stop.add_argument("action_id")
-    reconcile_stop.add_argument("--spawn-action-id", required=True)
-    reconcile_stop.add_argument("--holder", required=True)
-    reconcile_stop.add_argument("--generation", type=int, required=True)
-    reconcile_stop.add_argument("--spawn-pin", type=Path, required=True, help="original approved remote spawn pin")
-    reconcile_stop.add_argument("--worker-pid", type=int, required=True, help="native worker PID recorded before Stop")
-    reconcile_stop.add_argument("--worker-created-ms", type=int, required=True, help="native terminal created_ms recorded before Stop")
+    for stop_command, purpose in (
+        ("remote-stop-approval", "print the exact process-bound scope for a remote Stop approval"),
+        ("reconcile-remote-stop", "settle an approved Stop from the exact native stopped record"),
+    ):
+        stop = subs.add_parser(stop_command, help=purpose)
+        stop.add_argument("project")
+        stop.add_argument("action_id")
+        stop.add_argument("--spawn-action-id", required=True)
+        stop.add_argument("--holder", required=True)
+        stop.add_argument("--generation", type=int, required=True)
+        stop.add_argument("--spawn-pin", type=Path, required=True, help="original approved remote spawn pin")
+        stop.add_argument("--worker-pid", type=int, required=True, help="native worker PID recorded before Stop")
+        stop.add_argument("--worker-created-ms", type=int, required=True, help="native terminal created_ms recorded before Stop")
     w = subs.add_parser("worktree")
     w.add_argument("repo"); w.add_argument("task"); w.add_argument("--ref", default="HEAD")
     gp = subs.add_parser("gpu-profile", help="Show GPU context, queue limit, steps, cache and memory admission")
@@ -6108,6 +6129,9 @@ def main():
             doctor(remote_memory=remote_resource_snapshot(*args.remote_memory, include_route=True, **remote_sample_options))
         elif args.cmd == "dispatch-remote-spawn": dispatch_remote_spawn(args)
         elif args.cmd == "reconcile-remote-spawn": reconcile_remote_spawn(args)
+        elif args.cmd == "remote-stop-approval":
+            _, _, _, approval, _ = remote_stop_approval(args)
+            print(json.dumps({"version": 2, **approval}))
         elif args.cmd == "reconcile-remote-stop": reconcile_remote_stop(args)
         elif args.cmd in {"doctor","status"}: doctor()
         elif args.cmd == "worktree": make_worktree(args.repo,args.task,args.ref)

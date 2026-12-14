@@ -214,6 +214,7 @@ with (scratch / "server.log").open("xb") as log:
          "--no-cache", "--headless", "--log-level", "info"],
         cwd=scratch, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
     )
+    receipt.update(listener_port=port, service_pid=proc.pid)
     samples = []
     stopping = threading.Event()
     def monitor():
@@ -308,8 +309,13 @@ with (scratch / "server.log").open("xb") as log:
             original = fixture["pinned_inputs"](runtime, source)
             evidence = scratch / "pi-probe"
             evidence.mkdir(mode=0o700)
+            prior_drafts = len(native_drafts((scratch / "server.log").read_text(errors="replace")))
             receipt["pi"] = fixture["run"](runtime, original, source, evidence, port, proc.pid,
                                             model_id=model_id, context=4096)
+            pi_drafts = native_drafts((scratch / "server.log").read_text(errors="replace"))[prior_drafts:]
+            receipt["pi"]["active_draft_summaries"] = sum(
+                row["cycles"] > 0 and row["depth_proposed"] > 0 for row in pi_drafts
+            )
     finally:
         stopping.set()
         try:

@@ -1,6 +1,7 @@
 """Qualify readiness and recovery of one disposable Mac oMLX service."""
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 from dataclasses import asdict, dataclass
 import datetime
@@ -13,6 +14,7 @@ import platform
 import plistlib
 import re
 import runpy
+import shutil
 import signal
 import socket
 import stat
@@ -144,6 +146,74 @@ def verify_image(mount, image):
             "the private mount does not belong to the approved signed image")
 
 
+def clone_file(source, destination):
+    # Native clonefile fails on an unsupported volume. It never falls back to copying the weights.
+    clone = ctypes.CDLL(None, use_errno=True).clonefile
+    clone.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
+    clone.restype = ctypes.c_int
+    if clone(os.fsencode(source), os.fsencode(destination), 0):
+        error = ctypes.get_errno()
+        raise OSError(error, f"APFS clone of {source.name} failed: {os.strerror(error)}")
+
+
+class CloneStage:
+    def __init__(self, path):
+        self.path = path
+        self.fd = None
+
+    def populate(self, args, adapter):
+        inputs = {name: str(getattr(args, name)) for name in INPUT_FILES}
+        paths = adapter["validate_inputs"](inputs, hashes=False)
+        model, draft = paths["model_dir"], paths["draft_dir"]
+        require(all(path.stat().st_dev == self.path.parent.stat().st_dev for path in (model, draft)),
+                "the fresh clone stage and model and draft sources must share an APFS volume")
+        for lease in adapter["lease_paths"](model):
+            require(not lease.exists() and not lease.is_symlink(), "another Mac accelerator owner is present")
+        self.path.mkdir(mode=0o700)
+        self.fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.verify(0o700)
+        for source, target, names in ((model, self.path / "model", adapter["GGUF"]),
+                                      (draft, self.path / "draft", ("config.json", "model.safetensors"))):
+            target.mkdir(mode=0o700)
+            for name in names:
+                original = adapter["require_owned"](source / name, stat.S_ISREG)
+                clone_file(source / name, target / name)
+                cloned = adapter["require_owned"](target / name, stat.S_ISREG)
+                require(cloned.st_dev == original.st_dev and cloned.st_ino != original.st_ino
+                        and cloned.st_size == original.st_size, "clone did not create an independent private file")
+        args.model_dir, args.draft_dir = self.path / "model", self.path / "draft"
+
+    def verify(self, mode):
+        observed, pinned = self.path.lstat(), os.fstat(self.fd)
+        require(stat.S_ISDIR(observed.st_mode) and observed.st_uid == os.getuid()
+                and stat.S_IMODE(observed.st_mode) == mode
+                and (observed.st_dev, observed.st_ino) == (pinned.st_dev, pinned.st_ino),
+                "the pinned private clone stage changed identity or mode")
+
+    @contextmanager
+    def deny_write(self):
+        self.verify(0o700)
+        os.fchmod(self.fd, 0o500)
+        try:
+            self.verify(0o500)
+            require(not os.access(self.path, os.W_OK), "the clone stage must refuse new lease tombstones")
+            yield
+        finally:
+            os.fchmod(self.fd, 0o700)
+            self.verify(0o700)
+
+    def remove(self):
+        if self.fd is not None:
+            self.verify(0o700)
+            shutil.rmtree(self.path)
+        else:
+            require(not self.path.exists() and not self.path.is_symlink(), "the clone stage was never pinned for cleanup")
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+
+
 class Fixture:
     def __init__(self, args, adapter, probe):
         self.args = args
@@ -156,6 +226,7 @@ class Fixture:
         self.port = args.port
         self.global_lease = adapter["benchmark_lease"]()
         self.compat_lease = args.model_dir.resolve(strict=True).parent / ".qwen4-ane-coexistence-lock"
+        self.retirement_generation = None
 
     def adapter_command(self, action, *options, timeout=300, check=True):
         argv = (sys.executable, "-I", "-B", str(self.args.adapter), "--state", str(self.state), action, *options)
@@ -256,11 +327,15 @@ class Fixture:
         self.require_listener_closed()
 
     def crash_only_child(self, runtime, pins, status):
-        supervisor, child, scratch = runtime
-        require(self.adapter["memory_pressure"]() in (1, 2), "native memory guard must be clear before interruption")
+        _, child, scratch = runtime
         require(self.loaded() and any(pid != child.pid for pid in
                 self.adapter["live_runtime_processes"](scratch, child.pid)),
                 "the private model has no observed detached Splash runtime")
+        self.interrupt_exact_child(runtime, pins, status)
+
+    def interrupt_exact_child(self, runtime, pins, status):
+        supervisor, child, _ = runtime
+        require(self.adapter["memory_pressure"]() in (1, 2), "native memory guard must be clear before interruption")
         require(self.runtime(status, pins) == runtime,
                 "the owned supervisor or listener birth identity changed before interruption")
         require(process(supervisor.pid) == supervisor and process(child.pid) == child
@@ -346,8 +421,8 @@ class Fixture:
                       original_job_ready_after_continue=True, launchd_runs=runs, model_requests=0,
                       stop_released_listener_and_leases=True)
 
-    def wait_for_dead_supervisor(self, supervisor):
-        deadline = time.monotonic() + 10
+    def wait_for_dead_supervisor(self, supervisor, *, timeout=10):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             job = self.agent.job()
             require(job is not None and job["pid"] in (None, supervisor.pid),
@@ -432,6 +507,63 @@ class Fixture:
                       passive_reconciliation_verified=True, original_leases_preserved_before_apply=True,
                       launchd_runs_before_explicit_restart=runs, launchd_runs_after_explicit_restart=runs + 1)
 
+    def qualify_partial_retirement(self, report, pins, stage):
+        status = self.cli("start")
+        first = self.runtime(status, pins)
+        supervisor, child, scratch = first
+        profile = self.agent.prepared()
+        ready = self.agent.read_recovery(profile)
+        leases = self.lease_identity()
+        runs = self.run_count()
+        require(len(leases) == 2 and runs == 1 and ready["phase"] == "ready" and not self.loaded()
+                and self.agent.recovery_resources(profile, ready) == (scratch, ready["mount_device"]),
+                "the fresh unloaded service did not attest its exact runtime and both native leases")
+        require(self.compat_lease.parent == stage.path and not self.state.is_relative_to(stage.path),
+                "the compatibility lease fault must stay within the disposable weight clones")
+        generation = ready["generation"]
+        self.retirement_generation = generation
+        receipts = (self.agent.active_file.read_bytes(), self.agent.ready_file.read_bytes())
+        with stage.deny_write():
+            self.interrupt_exact_child(first, pins, status)
+            self.wait_for_dead_supervisor(supervisor, timeout=RECOVERY_SECONDS)
+            self.wait_for_private_runtime_exit(child, scratch)
+            require(self.agent.read_recovery(profile) == {**ready, "phase": "retiring"}
+                    and self.run_count() == runs and self.lease_identity() == leases
+                    and receipts == (self.agent.active_file.read_bytes(), self.agent.ready_file.read_bytes()),
+                    "the retiring generation did not retain the exact job, receipts and lease identities")
+            require(not scratch.exists() and not scratch.is_symlink()
+                    and self.adapter["image_attachment"](scratch / "image", self.args.image, ready["mount_device"]) is None,
+                    "the original private scratch and signed image did not clear before lease release failed")
+            for claim, path in zip(ready["leases"], (self.global_lease, self.compat_lease), strict=True):
+                self.adapter["verify_lease"](claim, path, generation)
+            service_error = self.state / "service-error.log"
+            self.adapter["require_owned"](service_error, stat.S_ISREG, private=True)
+            with service_error.open() as stream:
+                require(f"could not retire the owned Mac accelerator lease at {self.compat_lease}" in stream.read(65536),
+                        "the runtime did not report the injected private compatibility-lease failure")
+
+        self.reconcile_retirement()
+        self.resources_gone(first)
+        require(self.agent.job() == {"pid": None} and self.run_count() == runs
+                and not self.agent.recovery_file.exists(), "cleanup changed the original idle job registration")
+        second = self.runtime(self.cli("start"), pins)
+        require(self.run_count() == runs + 1 and {supervisor.pid, child.pid}.isdisjoint({second[0].pid, second[1].pid})
+                and second[2] != scratch and not self.loaded(), "one explicit restart must create a new cold runtime")
+        self.cli("stop")
+        self.resources_gone(second)
+        report.update(native_partial_retirement_verified=True, retirement_generation=generation,
+                      exact_lease_release_failed=True, native_runtime_gone_before_reconcile=True,
+                      both_original_leases_retained=True, explicit_cold_restart_verified=True, model_requests=0,
+                      launchd_runs_before_explicit_restart=runs, launchd_runs_after_explicit_restart=runs + 1)
+
+    def reconcile_retirement(self):
+        generation = self.retirement_generation
+        require(self.cli("reconcile") == {"state": "reconcilable", "generation": generation},
+                "the interrupted private retirement is not reconcilable")
+        require(self.cli("reconcile", "--generation", generation) == {"state": "reconciled", "generation": generation},
+                "the exact private retirement did not reconcile")
+        self.retirement_generation = None
+
     def qualify(self, report, pins):
         first_status = self.cli("start")
         first = self.runtime(first_status, pins)
@@ -473,10 +605,12 @@ class Fixture:
     def rollback(self):
         if not self.state.exists():
             return
+        if self.retirement_generation is not None and self.agent.job() == {"pid": None}:
+            self.reconcile_retirement()
         self.cli("rollback")
         require(self.agent.job() is None and not any(
             path.exists() or path.is_symlink() for path in
-            (self.agent.active_file, self.agent.ready_file, self.agent.profile_file, self.agent.plist))
+            (self.agent.active_file, self.agent.ready_file, self.state / "recovery.json", self.agent.profile_file, self.agent.plist))
             and not any(path.name.startswith("run-") for path in self.state.iterdir()),
             "rollback left native registration or private scratch and ownership")
         require(not self.global_lease.exists() and not self.compat_lease.exists(),
@@ -490,11 +624,13 @@ def main():
     modes.add_argument("--approved-private-child-loss", action="store_true")
     modes.add_argument("--approved-private-supervisor-suspend", action="store_true")
     modes.add_argument("--approved-private-supervisor-loss", action="store_true")
+    modes.add_argument("--approved-private-partial-retirement", action="store_true")
     for name in ("adapter", "probe", "state", "out", *INPUT_FILES):
         parser.add_argument(f"--{name.replace('_', '-')}", type=Path, required=True)
     parser.add_argument("--adapter-sha256", required=True)
     parser.add_argument("--probe-sha256", required=True)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--clone-stage", type=Path)
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64" or os.getuid() == 0:
         parser.error("this private fixture requires the logged-in Apple Silicon macOS user")
@@ -504,18 +640,27 @@ def main():
                 "use an unprivileged private loopback port and separate state and evidence")
         fresh_path(args.state)
         fresh_path(args.out)
+        require(args.approved_private_partial_retirement == (args.clone_stage is not None),
+                "provide a fresh --clone-stage only with --approved-private-partial-retirement")
+        if args.clone_stage is not None:
+            require(args.clone_stage not in (args.state, args.out), "give the clone stage its own private path")
+            fresh_path(args.clone_stage)
         adapter = checked_module(args.adapter, args.adapter_sha256)
         probe = checked_module(args.probe, args.probe_sha256)
         require(probe["MODEL"] == adapter["MODEL"] and probe["CONTEXT"] == adapter["CONTEXT"],
                 "pinned marker probe and adapter model profiles disagree")
-        fixture = Fixture(args, adapter, probe)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"Mac oMLX lifecycle fixture refused: {exc}\n")
 
     report = {"accepted": False, "adapter_sha256": args.adapter_sha256, "probe_sha256": args.probe_sha256,
               "profile": adapter["MODEL"], "port": args.port, "private_state": str(args.state), "cleanup": False}
     errors = (OSError, ValueError, RuntimeError, sp.SubprocessError, http.client.HTTPException)
+    stage = CloneStage(args.clone_stage) if args.clone_stage is not None else None
+    fixture = None
     try:
+        if stage is not None:
+            stage.populate(args, adapter)
+        fixture = Fixture(args, adapter, probe)
         pins = fixture.prepare()
         report["prepared_profile_sha256"] = hashlib.sha256(pins[0]).hexdigest()
         report["prepared_plist_sha256"] = hashlib.sha256(pins[1]).hexdigest()
@@ -523,6 +668,8 @@ def main():
             fixture.qualify_suspended_supervisor(report, pins)
         elif args.approved_private_supervisor_loss:
             fixture.qualify_dead_supervisor(report, pins)
+        elif args.approved_private_partial_retirement:
+            fixture.qualify_partial_retirement(report, pins, stage)
         else:
             fixture.qualify(report, pins)
         report["accepted"] = True
@@ -530,11 +677,17 @@ def main():
         report["failure"] = str(exc)
     finally:
         try:
-            fixture.rollback()
+            if fixture is not None:
+                fixture.rollback()
+            if stage is not None:
+                stage.remove()
             report["cleanup"] = True
         except errors as exc:
             report["accepted"] = False
             report["cleanup_error"] = str(exc)
+        finally:
+            if stage is not None:
+                stage.close()
         with args.out.open("x") as stream:
             json.dump(report, stream, indent=2)
             stream.write("\n")

@@ -24,6 +24,7 @@ import uuid
 HERE = Path(__file__).resolve().parent
 PENDING = {"reserved", "needs_reconciliation"}
 IDENTITY = ("id", "project", "generation", "local_holder", "backend", "profile")
+CANCEL_PIN = (*IDENTITY, "core", "terminal", "pid", "created_ms", "intent_sha256")
 ATTEMPT_ID = re.compile(r"[a-f0-9]{32}")
 PROJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 TERMINAL = re.compile(r"t[0-9a-z]+")
@@ -559,6 +560,7 @@ def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
         return None
     witness, location = scope_exit_witness(path, intent, row)
     witness_digest = hashlib.sha256(scope_json(witness).encode()).hexdigest()
+    cancellation = activation_cancellation(attempt, intent)
     try:
         saved = scoped_json(receipt)
     except FileNotFoundError:
@@ -582,6 +584,11 @@ def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
         if "revision" in intent and not checkout_matches(hos, root, intent["revision"], clean_env=True):
             return None
         if saved is None:
+            pin = cancellation_pin(attempt, intent, row, witness["pid"])
+            if cancellation is None:
+                cancellation, _ = reserve_cancellation(attempt, intent, pin)
+            if any(cancellation[key] != value for key, value in pin.items()):
+                raise scope_failure("scope exit does not match the reserved cancellation")
             observation = scope_cancel_tree(attempt, intent, row, path, witness, location, deadline,
                                             witness_digest=witness_digest)
             if observation is None:
@@ -602,6 +609,10 @@ def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
                 or (rec is not None and (not matching_assignment(attempt, intent, address, rec) or running_pid(hos, rec)))
                 or hos.port_open(backend)):
             return None
+        if cancellation is not None:
+            if cancellation["pid"] != witness["pid"] or not cancelled_terminal(hos, attempt, intent, cancellation):
+                raise scope_failure("scope exit does not match the reserved terminal")
+            return resolve_cancellation(attempt, cancellation, {"scope": witness_digest, "observation": observation})
         return finalize(attempt, "absent")
 
 
@@ -782,25 +793,95 @@ def finalize(attempt, outcome, address=None):
                       json.dumps(dict(receipt, outcome=outcome, terminal=address)))
 
 
-def verify_cancellation_reservation(attempt, address):
-    project = attempt["project"]
-    current = controller(project, "activation-status", "--attempt", attempt["id"])
-    bootstrap = attempt.get("trigger") == "bootstrap"
-    previous_field = "previous_holder" if bootstrap else "cloud_holder"
-    fields = (*IDENTITY, "launch_name", "trigger", previous_field)
-    if bootstrap:
-        fields += ("worktree", "revision")
-    if (not isinstance(current, dict) or any(current.get(key) != attempt.get(key) for key in fields)
-            or type(current.get("generation")) is not int or not isinstance(current.get("state"), str)
-            or current["state"] not in PENDING
-            or "terminal" not in current or current["terminal"] not in (None, address)
-            or previous_field not in current):
-        raise RuntimeError("activation reservation changed before cancellation")
-    owner = controller(project, "owner")
-    if (not isinstance(owner, dict) or type(owner.get("generation")) is not int or "holder" not in owner
-            or (owner.get("project"), owner["holder"], owner.get("pending_holder"), owner["generation"], owner.get("state"))
-            != (project, current[previous_field], current["local_holder"], current["generation"], "activation_pending")):
-        raise RuntimeError("activation no longer owns the pending generation for cancellation")
+def cancellation_pin(attempt, intent, terminal, pid):
+    observed_pid, created = terminal.get("pid"), terminal.get("created_ms")
+    if (type(pid) is not int or pid < 1 or type(created) is not int or created < 1
+            or (observed_pid is not None and (type(observed_pid) is not int or observed_pid != pid))):
+        raise RuntimeError("terminal has no matching process identity for cancellation")
+    return {**{key: attempt[key] for key in IDENTITY}, "core": intent["core"],
+            "terminal": terminal["address"], "pid": pid, "created_ms": created,
+            "intent_sha256": hashlib.sha256(scope_intent(intent).encode()).hexdigest()}
+
+
+def verify_cancellation(attempt, intent, cancellation):
+    if (not isinstance(cancellation, dict) or cancellation.keys() != set(CANCEL_PIN) | {"cancel_id", "state"}
+            or not isinstance(cancellation["cancel_id"], str) or not ATTEMPT_ID.fullmatch(cancellation["cancel_id"])
+            or cancellation["state"] != "reserved" or not isinstance(cancellation["terminal"], str)
+            or not TERMINAL.fullmatch(cancellation["terminal"]) or type(cancellation["generation"]) is not int
+            or attempt.get("terminal") not in (None, cancellation["terminal"])
+            or intent.get("terminal") not in (None, cancellation["terminal"])):
+        raise RuntimeError("cancellation does not match the pending activation")
+    pin = cancellation_pin(attempt, intent, {"address": cancellation["terminal"], "created_ms": cancellation["created_ms"]},
+                           cancellation["pid"])
+    if any(cancellation[key] != value for key, value in pin.items()):
+        raise RuntimeError("cancellation does not match the recorded launch intent")
+    return cancellation
+
+
+def activation_cancellation(attempt, intent):
+    observed = controller(attempt["project"], "activation-cancel-status", "--attempt", attempt["id"])
+    return None if observed is None else verify_cancellation(attempt, intent, observed)
+
+
+def reserve_cancellation(attempt, intent, pin):
+    result = controller(attempt["project"], "activation-cancel-reserve", "--receipt", json.dumps(pin))
+    if not isinstance(result, dict) or type(result.get("granted")) is not bool:
+        raise RuntimeError("controller returned no cancellation grant")
+    cancellation = verify_cancellation(attempt, intent, result.get("cancellation"))
+    if any(cancellation[key] != value for key, value in pin.items()):
+        raise RuntimeError("controller reserved a different cancellation")
+    return cancellation, result["granted"]
+
+
+def resolve_cancellation(attempt, cancellation, evidence):
+    receipt = {key: cancellation[key] for key in (*CANCEL_PIN, "cancel_id")}
+    receipt["exit_sha256"] = hashlib.sha256(scope_json(evidence).encode()).hexdigest()
+    return controller(attempt["project"], "activation-cancel-resolve", "--receipt", json.dumps(receipt))
+
+
+def cancelled_terminal(hos, attempt, intent, cancellation):
+    with hos.authenticated_herdr_connection(5) as (connection, deadline):
+        if hos.herdr_source_core(connection, deadline) != cancellation["core"]:
+            return None
+        address = cancellation["terminal"]
+        row = hos.herdr_status_call(connection, "terminal.get", {"terminal": address}, deadline, request_id=2)
+    if not isinstance(row, dict) or row.get("address") != address or not matching_terminal(attempt, intent, row):
+        return None
+    reason = row.get("reason")
+    verified_exit = reason in ("exited", "killed", "signaled", "stopped_by_restart")
+    if row.get("state") != "finished" or not (verified_exit or (reason == "holder_lost" and scope_requested(intent))):
+        return None
+    expected = cancellation_pin(attempt, intent, row, cancellation["pid"])
+    return row if all(cancellation[key] == value for key, value in expected.items()) else None
+
+
+def reconcile_cancelled_terminal(hos, attempt, intent, cancellation):
+    with contextlib.ExitStack() as guards:
+        backend = attempt["backend"]
+        hos.acquire(guards, ["agent-" + backend, backend])
+        root = str(hos.check_worktree(intent["root"]))
+        if root != intent["root"] or hos.preempt_requested(backend) or hos.port_open(backend):
+            return None
+        hos.worktree_lock(guards, Path(root))
+        address = cancellation["terminal"]
+        rec = assignment(hos, attempt["launch_name"])
+        if (hos.proc_start(cancellation["pid"]) is not None
+                or (rec is not None and (not matching_assignment(attempt, intent, address, rec) or running_pid(hos, rec)))):
+            return None
+        row = cancelled_terminal(hos, attempt, intent, cancellation)
+        if row is not None:
+            return resolve_cancellation(attempt, cancellation, {"reason": row["reason"], "terminal": address})
+
+
+def live_cancel_candidate(row, attempt, intent, address, pid, created):
+    if (not isinstance(row, dict) or row.get("address") != address or not matching_terminal(attempt, intent, row)
+            or type(row.get("created_ms")) is not int or row["created_ms"] != created):
+        raise RuntimeError("native terminal changed before cancellation")
+    if row.get("state") == "finished":
+        return False
+    if row.get("state") != "live" or type(row.get("pid")) is not int or row["pid"] != pid:
+        raise RuntimeError("native terminal process changed before cancellation")
+    return True
 
 
 def cancel_native_candidate(hos, attempt, intent):
@@ -834,16 +915,17 @@ def cancel_native_candidate(hos, attempt, intent):
             raise RuntimeError("supervisor assignment changed before cancellation")
         params = {"terminal": address}
         row = hos.herdr_status_call(connection, "terminal.get", params, deadline, request_id=3)
-        if (not isinstance(row, dict) or row.get("address") != address or not matching_terminal(attempt, intent, row)
-                or type(row.get("created_ms")) is not int or row["created_ms"] != created):
-            raise RuntimeError("native terminal changed before cancellation")
-        if row.get("state") == "finished":
+        if not live_cancel_candidate(row, attempt, intent, address, pid, created):
             return
-        if row.get("state") != "live" or type(row.get("pid")) is not int or row["pid"] != pid:
-            raise RuntimeError("native terminal process changed before cancellation")
-        verify_cancellation_reservation(attempt, address)
+        pin = cancellation_pin(attempt, intent, row, pid)
+        _, granted = reserve_cancellation(attempt, intent, pin)
+        if not granted:
+            return
+        current = hos.herdr_status_call(connection, "terminal.get", params, deadline, request_id=4)
+        if not live_cancel_candidate(current, attempt, intent, address, pid, created):
+            return
         try:
-            hos.herdr_status_call(connection, "terminal.kill", params, deadline, request_id=4)
+            hos.herdr_status_call(connection, "terminal.kill", params, deadline, request_id=5)
         except (OSError, ValueError, RuntimeError, TypeError, AttributeError, RecursionError, sp.SubprocessError):
             pass  # Observe the exact terminal after an uncertain or lost reply.
 
@@ -890,6 +972,16 @@ def reconcile(hos, attempt, intent, wait, *, cancel=False, cancel_scope=False, l
                     if settled is not None:
                         return settled
                     force_once = False
+                cancellation = activation_cancellation(attempt, intent) if outcome != "unknown" else None
+                if cancellation is not None:
+                    if outcome == "absent" and not scope_requested(intent):
+                        try:
+                            settled = reconcile_cancelled_terminal(hos, attempt, intent, cancellation)
+                        except (hos.Busy, OSError, RuntimeError, ValueError, sp.SubprocessError):
+                            settled = None
+                        if settled is not None:
+                            return settled
+                    outcome, address = "unknown", cancellation["terminal"]
                 if (cancel or cancel_scope) and outcome == "ready":
                     outcome = "unknown"
                 if lock and outcome != "absent" and not watch_allowed(controller(attempt["project"], "policy")):

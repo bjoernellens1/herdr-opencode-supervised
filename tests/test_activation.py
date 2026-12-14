@@ -9,6 +9,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 from test_supervisor import SupBase
 
@@ -46,6 +47,10 @@ class ActivationController(SupBase):
     def outcome(self, attempt, outcome, terminal=None, **changes):
         receipt = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
         return json.dumps(dict(receipt, outcome=outcome, terminal=terminal, **changes))
+
+    def cancellation_pin(self, attempt):
+        pin = {key: attempt[key] for key in ("id", "project", "generation", "local_holder", "backend", "profile")}
+        return dict(pin, core="a" * 32, terminal="t9", pid=1042, created_ms=123456, intent_sha256="e" * 64)
 
     def verify_owner(self, holder, generation, state="active", pending=None):
         owner = self.call("owner")
@@ -257,6 +262,132 @@ class ActivationController(SupBase):
         self.verify_owner("local-supervisor", 2)
         self.call("check", "--holder", "local-supervisor", "--generation", "2")
         self.call("check", "--holder", "codex:default", "--generation", "1", expect=3)
+
+    def test_exact_cancellation_grant_fences_ready_and_absent_and_replays_resolution(self):
+        attempt = self.reserve(self.signal("cancel"))["attempt"]
+        pin = self.cancellation_pin(attempt)
+        status = ("activation-cancel-status", "--attempt", attempt["id"])
+        reserve = ("activation-cancel-reserve", "--receipt", json.dumps(pin))
+        self.assertIsNone(self.call(*status))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            reservations = list(pool.map(lambda _: self.call(*reserve), range(4)))
+        granted, = [result["cancellation"] for result in reservations if result["granted"]]
+        self.assertEqual(granted, {**pin, "state": "reserved", "cancel_id": granted["cancel_id"]})
+        self.assertEqual([item["cancellation"] for item in reservations], [granted] * 4)
+        self.assertEqual(self.call(*status), granted)
+        self.call("activation-finalize", "--receipt", self.outcome(attempt, "ready", "t9"), expect=4)
+        self.call("activation-finalize", "--receipt", self.outcome(attempt, "absent"), expect=4)
+        self.call("activation-finalize", "--receipt", self.outcome(attempt, "unknown", "t8"), expect=4)
+        unknown = self.call("activation-finalize", "--receipt", self.outcome(attempt, "unknown", "t9"))
+        self.assertEqual((unknown["state"], unknown["terminal"]), ("needs_reconciliation", "t9"))
+        self.assertEqual(self.call(*reserve), {"granted": False, "cancellation": granted})
+        self.assertEqual(self.call(*status), granted)
+        self.verify_owner("codex:default", 2, "activation_pending", "local-supervisor")
+
+        receipt = dict(pin, cancel_id=granted["cancel_id"], exit_sha256="f" * 64)
+        command = "activation-cancel-resolve"
+        for stale in ({"terminal": "t8"}, {"pid": 9999}, {"core": "c" * 32}, {"intent_sha256": "0" * 64},
+                      {"created_ms": 123457}, {"cancel_id": "b" * 32}, {"generation": 3}):
+            self.call(command, "--receipt", json.dumps({**receipt, **stale}), expect=4)
+        rolled_back = self.call(command, "--receipt", json.dumps(receipt))
+        self.assertEqual((rolled_back["state"], rolled_back["terminal"]), ("rolled_back", None))
+        self.verify_owner("codex:default", 3)
+        self.assertEqual(self.call(*status), {**granted, "state": "resolved"})
+        self.call("transfer", "--to", "codex:next")
+        before = self.call("journal", "--tail", "100")
+        self.assertEqual(self.call(command, "--receipt", json.dumps(receipt)), rolled_back)
+        self.call(command, "--receipt", json.dumps({**receipt, "exit_sha256": "0" * 64}), expect=4)
+        self.assertEqual(self.call("journal", "--tail", "100"), before)
+        self.assertEqual(sum(event["event"] == "activation_cancel_reserved" for event in before), 1)
+        self.assertEqual(sum(event["event"] == "activation_cancel_resolved" for event in before), 1)
+        self.verify_owner("codex:next", 4)
+
+    def test_concurrent_cancel_reservation_and_direct_finalize_have_one_winner(self):
+        for outcome in ("ready", "absent"):
+            with self.subTest(outcome=outcome):
+                self.project = "cancel-race-" + outcome
+                self.call("init", "--holder", "codex:default")
+                attempt = self.reserve(self.signal("cancel-race"))["attempt"]
+                terminal = "t9" if outcome == "ready" else None
+                gate = Barrier(2)
+
+                def race(command, receipt):
+                    gate.wait(timeout=5)
+                    return self.sup("--project", self.project, command, "--receipt", receipt, expect=None)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    cancelling = pool.submit(race, "activation-cancel-reserve", json.dumps(self.cancellation_pin(attempt)))
+                    finalizing = pool.submit(race, "activation-finalize", self.outcome(attempt, outcome, terminal))
+                    reserved, finalized = cancelling.result(), finalizing.result()
+                self.assertEqual(sorted((reserved.returncode, finalized.returncode)), [0, 4], (reserved, finalized))
+                if reserved.returncode == 0:
+                    self.assertTrue(json.loads(reserved.stdout)["granted"])
+                    self.verify_owner("codex:default", 2, "activation_pending", "local-supervisor")
+                else:
+                    self.assertIsNone(self.call("activation-cancel-status", "--attempt", attempt["id"]))
+                    self.assertEqual(json.loads(finalized.stdout)["state"], "active" if outcome == "ready" else "rolled_back")
+
+    def test_cancel_reserve_reply_lost_after_commit_never_grants_again(self):
+        attempt = self.reserve(self.signal("cancel-lost-grant"))["attempt"]
+        pin = self.cancellation_pin(attempt)
+        reserve = ("activation-cancel-reserve", "--receipt", json.dumps(pin))
+        argv = [sys.executable, "-B", "-u", str(RECOVERY_CHILD), "after-commit", str(self.state.parent),
+                "--project", self.project, *reserve]
+        with subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 10)[0], "reservation never committed")
+                boundary = json.loads(process.stdout.readline())
+                self.assertTrue(boundary["value"]["granted"])
+                process.kill()
+                self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=5)
+        self.assertEqual(self.call(*reserve), {**boundary["value"], "granted": False})
+        self.call("activation-finalize", "--receipt", self.outcome(attempt, "ready", "t9"), expect=4)
+        self.call("activation-finalize", "--receipt", self.outcome(attempt, "absent"), expect=4)
+
+    def test_bootstrap_cancellation_pins_terminal_and_restores_unowned_generation(self):
+        self.project = "cancel-bootstrap"
+        self.env["HOS_SUPERVISOR_POLICY"] = "local-first"
+        attempt = self.call("bootstrap-reserve", "--request-id", "cancel-fresh", "--generation", "0",
+                            "--local-holder", "local-supervisor", "--worktree", "/private/worktree",
+                            "--revision", "a" * 40, "--backend", "gpu", "--profile", "q8",
+                            "--lanes", json.dumps({"gpu": self.gpu}), "--approve")["attempt"]
+        self.call("activation-finalize", "--receipt", self.outcome(attempt, "unknown", "t9"))
+        pin = self.cancellation_pin(attempt)
+        reserve = "activation-cancel-reserve"
+        self.call(reserve, "--receipt", json.dumps({**pin, "terminal": "t8"}), expect=4)
+        self.call(reserve, "--receipt", json.dumps({**pin, "pid": True}), expect=2)
+        self.call(reserve, "--receipt", json.dumps(pin)[:-1] + ', "pid": 42}', expect=2)
+        result = self.call(reserve, "--receipt", json.dumps(pin))
+        self.call(reserve, "--receipt", json.dumps({**pin, "created_ms": 2}), expect=4)
+        self.call("activation-finalize", "--receipt", self.outcome(attempt, "absent"), expect=4)
+        receipt = dict(pin, cancel_id=result["cancellation"]["cancel_id"], exit_sha256="f" * 64)
+        rolled_back = self.call("activation-cancel-resolve", "--receipt", json.dumps(receipt))
+        self.assertEqual((rolled_back["trigger"], rolled_back["state"]), ("bootstrap", "rolled_back"))
+        self.verify_owner(None, 2, "unowned")
+
+    def test_existing_ledger_finalizes_without_cancellation_and_then_refuses_a_grant(self):
+        attempt = self.reserve(self.signal("legacy-ledger"))["attempt"]
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("DROP TABLE activation_cancellations")
+        finalized = self.call("activation-finalize", "--receipt", self.outcome(attempt, "ready", "t9"))
+        self.assertEqual(finalized["state"], "active")
+        self.assertIsNone(self.call("activation-cancel-status", "--attempt", attempt["id"]))
+        self.call("activation-cancel-reserve", "--receipt", json.dumps(self.cancellation_pin(attempt)), expect=4)
+
+    def test_cancel_resolution_failure_leaves_the_reservation_pending(self):
+        attempt = self.reserve(self.signal("cancel-resolve-rollback"))["attempt"]
+        pin = self.cancellation_pin(attempt)
+        reservation = self.call("activation-cancel-reserve", "--receipt", json.dumps(pin))["cancellation"]
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE owner SET pending_holder='local-other' WHERE project=?", (self.project,))
+        receipt = dict(pin, cancel_id=reservation["cancel_id"], exit_sha256="f" * 64)
+        self.call("activation-cancel-resolve", "--receipt", json.dumps(receipt), expect=4)
+        self.assertEqual(self.call("activation-cancel-status", "--attempt", attempt["id"]), reservation)
+        self.assertEqual(self.call("activation-status", "--attempt", attempt["id"]), attempt)
 
     def test_finalize_recovers_exact_result_after_commit_before_reply_sigkill(self):
         attempt = self.reserve(self.signal("lost-finalize-reply"))["attempt"]

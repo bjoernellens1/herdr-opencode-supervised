@@ -57,7 +57,7 @@ class NativeActivation(SupBase):
         self.wrong_get = False
         self.wrong_record = False
         self.app = "opencode"
-        self.core = "fixture-core"
+        self.core = "b" * 32
         self.cancel_calls = []
         self.cancel_core = None
         self.cancel_reply_lost = False
@@ -540,6 +540,8 @@ class NativeActivation(SupBase):
         def finish(fd, payload):
             self.assertEqual(os.fstat(fd).st_ino, kill.stat().st_ino)
             self.assertFalse(receipt.exists())
+            cancellation = self.call("activation-cancel-status", "--attempt", attempt["id"])
+            self.assertEqual((cancellation["state"], cancellation["terminal"]), ("reserved", "t9"))
             events.write_text("populated 0\nfrozen 0\n")
             return write(fd, payload)
 
@@ -632,7 +634,7 @@ class NativeActivation(SupBase):
         receipt = launcher.scope_exit_path(path)
         reached_unload = False
         native_write, native_empty = os.write, launcher.scope_empty
-        native_properties, native_finalize = launcher.scope_properties, launcher.finalize
+        native_properties = launcher.scope_properties
 
         def finish(fd, payload):
             nonlocal reached_unload
@@ -654,17 +656,19 @@ class NativeActivation(SupBase):
                 return {"LoadState": "not-found", "ActiveState": "inactive"}
             return native_properties(unit)
 
-        def interrupt_finalization(current, outcome, address=None):
-            if outcome == "absent":
-                self.assertEqual(launcher.scoped_json(receipt)["observation"], launcher.SCOPE_EXIT_REMOVED)
-                raise RuntimeError("fixture interrupted before controller finalization")
-            return native_finalize(current, outcome, address)
+        def interrupt_finalization(current, cancellation, evidence):
+            self.assertEqual(current["id"], attempt["id"])
+            self.assertEqual(cancellation["state"], "reserved")
+            self.assertEqual(evidence["observation"], launcher.SCOPE_EXIT_REMOVED)
+            self.assertEqual(launcher.scoped_json(receipt)["observation"], launcher.SCOPE_EXIT_REMOVED)
+            raise RuntimeError("fixture interrupted before controller finalization")
 
         with patch.object(launcher.os, "write", side_effect=finish) as stop, \
                 patch.object(launcher, "scope_empty", side_effect=empty), \
                 patch.object(launcher, "scope_properties", side_effect=properties):
-            with patch.object(launcher, "finalize", side_effect=interrupt_finalization):
+            with patch.object(launcher, "resolve_cancellation", side_effect=interrupt_finalization):
                 self.assertEqual(self.command(*reconcile, "--cancel-scope")["state"], "needs_reconciliation")
+            self.assertEqual(self.call("activation-cancel-status", "--attempt", attempt["id"])["state"], "reserved")
             self.assertEqual(self.command(*reconcile)["state"], "rolled_back")
             stop.assert_called_once()
         self.assertEqual(self.call("owner")["generation"], 3)
@@ -932,12 +936,14 @@ class NativeActivation(SupBase):
         with patch.object(launcher, "controller", side_effect=controller):
             rolled_back = self.command("reconcile", "--attempt", pending["id"], "--cancel")
         observation = ["server.status", "terminal.list", "terminal.get"]
-        self.assertEqual(observed[:3], [("activation-status", []), ("activation-status", observation), ("owner", observation)])
+        self.assertEqual(observed[:2], [("activation-status", []), ("activation-cancel-reserve", observation)])
         self.assertEqual(rolled_back["state"], "rolled_back")
         self.assertEqual(self.call("owner")["generation"], 3)
         self.assertEqual(self.call("owner")["holder"], "codex:main")
         self.assertEqual(self.cancel_calls, [("server.status", {}, 1), ("terminal.list", {"all": True}, 2),
-                                             ("terminal.get", {"terminal": "t9"}, 3), ("terminal.kill", {"terminal": "t9"}, 4)])
+                                             ("terminal.get", {"terminal": "t9"}, 3), ("terminal.get", {"terminal": "t9"}, 4),
+                                             ("terminal.kill", {"terminal": "t9"}, 5),
+                                             ("server.status", {}, 1), ("terminal.get", {"terminal": "t9"}, 2)])
         self.assertFalse(any(call[0] == "kill" for call in self.calls))
         self.assertEqual(self.other["state"], "live")
 
@@ -950,7 +956,7 @@ class NativeActivation(SupBase):
         self.assertEqual(rolled_back["state"], "rolled_back")
         self.assertEqual(self.command(*reconcile), rolled_back)
         self.assertEqual([row for row in self.cancel_calls if row[0] == "terminal.kill"],
-                         [("terminal.kill", {"terminal": "t9"}, 4)])
+                         [("terminal.kill", {"terminal": "t9"}, 5)])
 
     def test_cancel_refuses_changed_core_or_process_before_dispatch(self):
         self.app = "hos"
@@ -971,29 +977,19 @@ class NativeActivation(SupBase):
         self.assertEqual(self.candidate["state"], "live")
         self.assertEqual(self.call("owner")["state"], "activation_pending")
 
-    def test_cancel_refuses_changed_reservation_owner_or_assignment(self):
+    def test_cancel_refuses_corrupt_grant_or_changed_assignment(self):
         self.app = "hos"
         pending = self.start()
         reconcile = ("reconcile", "--attempt", pending["id"], "--cancel")
         real_controller = launcher.controller
-        for command, updates, message in (("activation-status", {"state": "active"}, "reservation changed"),
-                                          ("activation-status", {"generation": pending["generation"] + 1}, "reservation changed"),
-                                          ("activation-status", {"terminal": "t8"}, "reservation changed"),
-                                          ("owner", {"pending_holder": "different"}, "pending generation")):
-            with self.subTest(command=command, updates=updates):
-                status_queries = 0
+        def controller(project, action, *argv):
+            value = real_controller(project, action, *argv)
+            if action == "activation-cancel-reserve":
+                value["cancellation"]["pid"] += 1
+            return value
 
-                def controller(project, action, *argv):
-                    nonlocal status_queries
-                    value = real_controller(project, action, *argv)
-                    if action == "activation-status":
-                        status_queries += 1
-                    if action == command and (action != "activation-status" or status_queries == 2):
-                        return {**value, **updates}
-                    return value
-
-                with patch.object(launcher, "controller", side_effect=controller):
-                    self.assertIn(message, self.command(*reconcile, status=1))
+        with patch.object(launcher, "controller", side_effect=controller):
+            self.assertIn("reserved a different cancellation", self.command(*reconcile, status=1))
         record = json.loads(self.record.read_text())
         record["supervisor"]["terminal"] = "t8"
         self.record.write_text(json.dumps(record))
@@ -1001,6 +997,54 @@ class NativeActivation(SupBase):
         self.assertFalse(any(row[0] == "terminal.kill" for row in self.cancel_calls))
         self.assertEqual(self.candidate["state"], "live")
         self.assertEqual(self.call("owner")["state"], "activation_pending")
+
+    def test_cancel_reserves_before_effect_and_fences_direct_finalization(self):
+        self.app = "hos"
+        pending = self.start()
+        identity = {key: pending[key] for key in launcher.IDENTITY}
+        rpc = self.hos.herdr_status_call
+
+        def check_reserved(connection, method, params, deadline, *, request_id=1):
+            if method == "terminal.kill":
+                cancellation = self.call("activation-cancel-status", "--attempt", pending["id"])
+                self.assertEqual((cancellation["state"], cancellation["terminal"]), ("reserved", "t9"))
+                for outcome, terminal in (("ready", "t9"), ("absent", None)):
+                    receipt = json.dumps(dict(identity, outcome=outcome, terminal=terminal))
+                    self.sup("--project", self.project, "activation-finalize", "--receipt", receipt, expect=4)
+            return rpc(connection, method, params, deadline, request_id=request_id)
+
+        with patch.object(self.hos, "herdr_status_call", side_effect=check_reserved):
+            rolled_back = self.command("reconcile", "--attempt", pending["id"], "--cancel")
+        self.assertEqual(rolled_back["state"], "rolled_back")
+        self.assertEqual(self.call("activation-cancel-status", "--attempt", pending["id"])["state"], "resolved")
+
+    def test_cancel_lost_grant_never_dispatches_and_requires_exact_exit(self):
+        self.app = "hos"
+        pending = self.start()
+        real_controller = launcher.controller
+
+        def controller(project, action, *argv):
+            value = real_controller(project, action, *argv)
+            if action == "activation-cancel-reserve":
+                self.assertTrue(value["granted"])
+                raise RuntimeError("fixture lost the committed cancellation grant")
+            return value
+
+        reconcile = ("reconcile", "--attempt", pending["id"])
+        with patch.object(launcher, "controller", side_effect=controller):
+            self.assertIn("lost the committed cancellation grant", self.command(*reconcile, "--cancel", status=1))
+        self.assertEqual(self.command(*reconcile, "--cancel")["state"], "needs_reconciliation")
+        self.assertFalse(any(row[0] == "terminal.kill" for row in self.cancel_calls))
+        created = self.candidate["created_ms"]
+        self.finish("holder_lost")
+        self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+        self.candidate["reason"] = "exited"
+        self.cancel_row_changes = {"created_ms": created + 1}
+        self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+        self.assertEqual(self.call("owner")["state"], "activation_pending")
+        self.cancel_row_changes = {}
+        self.assertEqual(self.command(*reconcile)["state"], "rolled_back")
+        self.assertFalse(any(row[0] == "terminal.kill" for row in self.cancel_calls))
 
     def test_native_address_conflict_fences_both_without_killing(self):
         self.wrong_get = True

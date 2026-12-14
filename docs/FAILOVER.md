@@ -373,12 +373,27 @@ roll back after Herdr reports it finished and its slot and worktree are free. Th
 then uses the new generation.
 
 Cancellation verifies the recorded core, terminal, process and launch intent
-on the authenticated local Herdr connection used for delivery. It refreshes
-the exact pending reservation and owner under the project launcher lock
-immediately before submitting one cancellation. On a lost reply the launcher
-observes the terminal before settling the attempt. Direct controller
-finalization bypasses the launcher lock and can overlap the last ownership
-check and the terminal operation.
+on the authenticated local Herdr connection used for delivery. The
+controller transaction reserves the exact pending attempt and owner before
+delivery. The fresh grant authorizes one terminal cancellation on that
+connection after rechecking the native process. Direct ready and absent
+finalization are fenced while the cancellation is reserved.
+
+On a lost grant or cancellation reply, reconcile the same attempt. An
+existing reservation allows observation. The launcher waits for the exact
+native exit and free resources, then settles the reservation and rolls back
+ownership in the same transaction. A submitted cancellation with an empty
+inventory stays pending. Settling a terminal holder loss requires independent
+exit proof for the exact enrolled Linux scope.
+
+A private Herdr 0.1.23 and OpenCode 2.5.1 replay held the original
+activation pending at its ready observation. The ordinary cancellation
+command committed one grant. Direct ready and absent finalizers were
+refused before the native kill. The exact terminal finished, its PID
+and leases cleared, and generation 3 restored the original scripted
+holder. Replay sent zero Herdr requests. This project-scoped test used
+zero model requests. The receipt SHA-256 is
+`b1f301d3042a7908d24fbede52bd0ac69622f0b7f1eea609825b7931aa0e686e`.
 
 ```bash
 HOS_SUPERVISOR_AUTO_FAILOVER=1 hos-activate --project my-project reconcile \
@@ -392,8 +407,10 @@ sending SIGKILL and records recursive population zero before rolling back. When
 systemd immediately unloads the scope after the kernel accepts the kill, the
 launcher instead requires proof that the pinned kernel directory was unlinked
 and its original path is absent. It holds the worktree and lane leases through
-rollback. A missing, replaced or unverified scope at the start stays pending
-unless the exact exit was already recorded. Plain `--cancel` retains
+rollback. Before writing to the anchored scope, the launcher uses the same
+exact cancellation reservation. An explicit `--cancel-scope` can reassert
+cleanup on that same verified cgroup. A missing, replaced or unverified
+scope stays pending unless the exact exit was already recorded. Plain `--cancel` retains
 terminal-only cancellation.
 
 A lost launch response followed by an empty inventory leaves both holders fenced because Herdr

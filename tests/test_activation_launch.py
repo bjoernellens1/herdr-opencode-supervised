@@ -422,6 +422,8 @@ class NativeActivation(SupBase):
         assets, package, settings = self.strict_pi_assets()
         self.assertEqual(launcher.qualified_lanes(self.hos)[1], {})
         (assets / "hos-pi-supervisor").write_text("private fixture asset")
+        self.assertEqual(launcher.qualified_lanes(self.hos)[1], {})
+        (assets / "hos-pi-supervisor-bridge").write_text("private fixture asset")
         self.assertEqual(launcher.qualified_lanes(self.hos), (settings, {"gpu": "q8"}))
         for key, value in (("HOS_FAILOVER_GPU_QUALIFIED", "0"), ("HOS_PI_PACKAGE", str(package / "missing")),
                            ("HOS_PI_PACKAGE", "relative"), ("HOS_GPU_CONTEXT", "131072"),
@@ -440,6 +442,7 @@ class NativeActivation(SupBase):
     def test_strict_pi_cannot_handoff_until_the_exact_native_receipt_is_ready(self):
         assets, package, settings = self.strict_pi_assets()
         (assets / "hos-pi-supervisor").write_text("private fixture asset")
+        (assets / "hos-pi-supervisor-bridge").write_text("private fixture asset")
         self.app = "pi"
         starts = {129: "7", 141: "17", 159: "19"}
         self.hos.proc_start = lambda pid, **_kw: starts.get(pid)
@@ -457,7 +460,8 @@ class NativeActivation(SupBase):
         marker = session / "ready.json"
         exact = {"version": 1, "id": attempt, "project": self.project, "local_holder": "local-supervisor",
                  "generation": 2, "terminal": "t9", "harness": "pi", "backend": "gpu", "profile": "q8",
-                 "provider": "hos", "model": self.hos.MODELS["gpu"], "launcher": {"pid": 129, "start": "7"},
+                 "provider": "hos", "model": self.hos.MODELS["gpu"], "effort": "xhigh",
+                 "launcher": {"pid": 129, "start": "7"},
                  "session_id": "01a2731e-117a-7773-ace9-23a468303a27",
                  "extension_sha256": hashlib.sha256((assets / "hos-supervisor.mjs").read_bytes()).hexdigest(),
                  "sandbox": {"pid": 141, "start": "17"}, "native": {"pid": 159, "start": "19"}}
@@ -475,7 +479,8 @@ class NativeActivation(SupBase):
         fenced()
         for key, value in (("generation", 1), ("terminal", "t8"), ("model", "different-model"),
                            ("launcher", {"pid": 129, "start": "6"}), ("native", {"pid": 159, "start": "18"}),
-                           ("extension_sha256", "0" * 64), ("session_id", None)):
+                           ("extension_sha256", "0" * 64), ("session_id", None), ("version", True),
+                           ("effort", "low"), ("native", exact["sandbox"])):
             with self.subTest(key=key):
                 publish({**exact, key: value})
                 fenced()
@@ -493,6 +498,21 @@ class NativeActivation(SupBase):
         active = self.command(*reconcile)
         self.assertEqual((active["state"], active["terminal"]), ("active", "t9"))
         self.assertEqual(self.call("owner")["holder"], "local-supervisor")
+        self.assertEqual(len(self.run_calls), 1)
+
+    def test_strict_pi_does_not_handoff_to_an_incomplete_old_opencode_launch(self):
+        self.app = "hos"
+        pending = self.start()
+        self.assertEqual(pending["state"], "needs_reconciliation")
+        self.candidate["status"]["app"] = "opencode"
+        assets, _, settings = self.strict_pi_assets()
+        for name in ("hos-pi-supervisor", "hos-pi-supervisor-bridge"):
+            (assets / name).write_text("private fixture asset")
+        reconcile = ("reconcile", "--attempt", pending["id"])
+        self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+        self.assertEqual(self.call("owner")["holder"], "codex:main")
+        settings["HOS_WORKER_HARNESS_POLICY"] = "mixed"
+        self.assertEqual(self.command(*reconcile)["state"], "active")
         self.assertEqual(len(self.run_calls), 1)
 
     def test_scoped_launch_attests_canonical_worker_and_reconcile_uses_saved_argv(self):

@@ -44,9 +44,11 @@ digest with `scripts/hos-supervisor --project team-hos native-report-source REPO
 That command returns metadata without the report body. Older report IDs keep
 their existing behavior and cannot be republished as native provenance.
 
-`hos report` stores a copy before sending it to the parent terminal. The default durable ID
-uses the project, the Herdr terminal ID when available, and the message text. A retry resolves
-to the same ID even when the first attempt could only use the terminal ID as the worker name.
+`hos report` requires a confirmed durable receipt before sending to the
+parent terminal for a named project. The default project uses best-effort
+storage. The default durable ID uses the project, the Herdr terminal ID
+when available, and the message text. A retry resolves to the same ID even
+when the first attempt could only use the terminal ID as the worker name.
 Direct `hos-supervisor report` calls use the worker name by default and accept a stable producer
 identity through `--producer`.
 
@@ -55,6 +57,15 @@ and text to retry one event. Reusing the ID with different text returns a confli
 retries preserve the original worker name, generation, and acknowledgement. Earlier reports
 keep their existing IDs. A retry can resend the parent-terminal notification because `hc send`
 has no idempotency key.
+
+A private native Herdr 0.1.23 replay forced the report transaction to roll
+back at the journal write. The ordinary worker command reported failure
+with zero attempted parent notifications. After removing the private
+fault, retrying the same ID wrote one durable row and journal event and
+sent one notification. The separate lost-notification-reply replay kept
+one durable record and one acknowledgment across generation transfer.
+Both replays used zero model requests. Write-failure receipt SHA-256
+`f5fcb758ccc986af720846240c25745689692ccfb1d4ee137d414c8c9ff28a58`.
 
 A private Herdr 0.1.23 replay verified this boundary with the normal
 `hos report` command. The generation-1 report was already in SQLite when

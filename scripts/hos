@@ -1728,10 +1728,12 @@ def result(args):
         raise ValueError(f"No saved result for {args.name!r} (agents save one when they auto-close).")
     sys.stdout.write(path.read_text())
 
-def durable_report(worker, text, *, producer=None, report_id=None):
-    """Store a copy of the report in the supervisor store (best effort). Returns the report id, or None on failure."""
-    command = [sys.executable, str(Path(__file__).resolve().with_name("hos-supervisor")),
-               "report", "--worker", worker, f"--text={text}"]
+def durable_report(worker, text, *, producer=None, report_id=None, project="default"):
+    """Return the committed report ID when the controller confirms storage."""
+    command = [sys.executable, str(Path(__file__).resolve().with_name("hos-supervisor"))]
+    if project != "default":
+        command.extend(("--project", project))
+    command.extend(("report", "--worker", worker, f"--text={text}"))
     if report_id is not None:
         command.append(f"--id={report_id}")
     elif producer:
@@ -1739,16 +1741,25 @@ def durable_report(worker, text, *, producer=None, report_id=None):
     try:
         res = sp.run(command, capture_output=True, text=True, timeout=30)
         if res.returncode == 0:
-            return json.loads(res.stdout).get("id")
+            receipt = json.loads(res.stdout)
+            if not isinstance(receipt, dict):
+                return None
+            if project == "default":
+                return receipt.get("id")
+            # Use the controller's stable report identity, including on an implicit-ID retry.
+            sender = ("producer", producer) if producer else ("worker", worker)
+            key = ["hos-report-v1", project, sender, text]
+            expected = report_id or hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()[:32]
+            if receipt.get("id") == expected and type(receipt.get("duplicate")) is bool:
+                return expected
         if res.returncode == 4:
             raise RuntimeError(res.stderr.strip() or "report identity conflict")
-    except (OSError, ValueError, sp.SubprocessError):
+    except (OSError, ValueError, RecursionError, sp.SubprocessError):
         pass
     return None
 
 def report(args):
-    """Worker -> its parent agent: send a short message to the terminal that started this one. A durable copy is
-    stored FIRST in the supervisor store, so an hc delivery failure never loses the report."""
+    """Store a report and notify the parent. Named projects require confirmed storage before notification."""
     text = " ".join(args.text).strip()
     if not text or len(text.encode()) > 4000:
         raise ValueError("Give 1-4000 bytes of plain text: hos report \"message\"")
@@ -1765,8 +1776,11 @@ def report(args):
         raise ValueError("Report ID must be nonempty")
     # A retry can resolve the worker name even if the first attempt could only
     # read its terminal ID. Keep the durable identity independent of that lookup.
+    project = os.environ.get("HOS_SUPERVISOR_PROJECT") or "default"
     report_id = durable_report(info.get("name") or me or "unknown", text,
-                               producer=f"herdr:{me}" if me else None, report_id=requested_id)
+                               producer=f"herdr:{me}" if me else None, report_id=requested_id, project=project)
+    if project != "default" and report_id is None:
+        raise RuntimeError("could not confirm durable report storage; retry the same hos report command")
     parent = info.get("parent")
     if parent_unknown:
         raise RuntimeError(f"could not determine the parent terminal; report stored as {report_id}" if report_id

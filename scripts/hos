@@ -39,6 +39,7 @@ ASSIGNMENTS = HOME / ".local/state/hos/assignments"
 METRICS = HOME / ".local/state/hos/metrics.jsonl"
 ROLES = ("implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor")
 WORKER_HARNESSES = ("opencode", "pi")
+WORKER_HARNESS_POLICY = "HOS_WORKER_HARNESS_POLICY"
 PI_READ_ONLY_ROLES = {"explorer", "reviewer", "triage"}
 # Older gateways reject unknown endpoints in this namespace before taking a model lease.
 PI_SHARED_OWNER = "/observer/pi-shared/owner"
@@ -1208,17 +1209,33 @@ def pi_q8_text_model(settings):
     return pi_q8_model(settings)
 
 
+def worker_harness_policy(settings=None):
+    settings = host_env() if settings is None else settings
+    policy = settings.get(WORKER_HARNESS_POLICY, os.environ.get(WORKER_HARNESS_POLICY, "mixed"))
+    if policy not in ("mixed", "pi-only"):
+        raise ValueError(f"{WORKER_HARNESS_POLICY} must be mixed or pi-only")
+    return policy
+
+
 def select_new_worker_harness(args):
     """Resolve operator policy only for new public worker and assign invocations."""
+    settings = host_env()
+    pi_only = worker_harness_policy(settings) == "pi-only"
+    if pi_only and (args.harness == "opencode" or args.opencode is not None):
+        raise ValueError(f"{WORKER_HARNESS_POLICY}=pi-only forbids OpenCode for new worker and assign jobs")
     if getattr(args, "pi_image", None) and args.harness != "pi":
         raise ValueError("--pi-image requires explicit --harness pi")
+    if pi_only:
+        if not args.share and share_mode():
+            raise ValueError("Pi workers require explicit --share for gateway sharing")
+        args.harness = "pi"
+        return
     if args.harness is not None:
         return
     args.harness = "opencode"
     if (args.backend != "gpu" or args.opencode is not None or args.npu_profile is not None
             or (args.role not in PI_READ_ONLY_ROLES and not args.pi_writable_file)):
         return
-    settings = host_env()
     policy = settings.get("HOS_GPU_WORKER_HARNESS", os.environ.get("HOS_GPU_WORKER_HARNESS", "opencode"))
     if policy not in WORKER_HARNESSES and not args.share:
         raise ValueError("HOS_GPU_WORKER_HARNESS must be opencode or pi")
@@ -6191,9 +6208,9 @@ def main():
                         "assignment, so it runs alongside e.g. hos chat instead of failing BUSY")
     for headless in (w, a):
         headless.add_argument("--harness", choices=WORKER_HARNESSES,
-                              help="override the harness policy for this new job. The Pi policy prefers Pi on eligible "
-                                   "Q4/MTP 128K single-slot text jobs. With --share, an already-owned gateway lane "
-                                   "is required for implicit Pi selection. Cold or externally owned lanes select OpenCode")
+                              help="choose the harness for this new job. HOS_WORKER_HARNESS_POLICY=pi-only requires Pi "
+                                   "and does not fall back. In mixed mode, HOS_GPU_WORKER_HARNESS=pi prefers Pi on eligible "
+                                   "Q4/MTP jobs, including --share with an already-owned compatible gateway lane")
         headless.add_argument("--pi-package", help="absolute npm prefix for pinned Pi 1.10.0")
         headless.add_argument("--pi-writable-file", action="append",
                               help="existing file relative to the worktree that Pi may edit (repeatable)")

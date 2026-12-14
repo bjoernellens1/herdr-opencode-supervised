@@ -553,6 +553,70 @@ class PiHeadless(Base):
                 else:
                     connect.assert_not_called()
 
+    def test_pi_only_uses_pi_without_changing_backend_or_eagerly_probing_shared_owner(self):
+        settings = self.q4 | {"HOS_WORKER_HARNESS_POLICY": "pi-only", "HOS_GPU_WORKER_HARNESS": "opencode"}
+        for command in ("worker", "assign"):
+            role = ["light-editor"] if command == "assign" else ["--role", "light-editor"]
+            for backend, flags in (("gpu", []), ("gpu", ["--share"]), ("npu", ["--harness", "pi"]),
+                                   ("auto", ["--share"])):
+                argv = ["hos", command, *role, "--backend", backend, "--worktree", str(self.worktree),
+                        "--task", str(self.task), "--pi-writable-file", "editable.txt", *flags]
+                with (
+                    self.subTest(command=command, backend=backend, flags=flags),
+                    patch.dict(os.environ, {"HOS_SHARE": "off", "HOS_WORKER_HARNESS_POLICY": "mixed"}),
+                    patch.object(sys, "argv", argv),
+                    patch.object(signal, "signal"),
+                    patch.object(hos, command) as launch,
+                    patch.object(hos, "host_env", return_value=settings),
+                    patch.object(hos, "pi_shared_owner") as owner,
+                ):
+                    hos.main()
+                    args, = launch.call_args.args
+                    self.assertEqual((args.backend, args.harness, args.share), (backend, "pi", "--share" in flags))
+                    self.assertEqual(args.pi_writable_file, ["editable.txt"])
+                    owner.assert_not_called()
+
+    def test_pi_only_refuses_open_code_and_environment_only_sharing_before_launch(self):
+        for command in ("worker", "assign"):
+            role = ["explorer"] if command == "assign" else ["--role", "explorer"]
+            for flags, env_share, policy, message in (
+                    (["--harness", "opencode"], "off", "pi-only", "pi-only forbids OpenCode"),
+                    (["--opencode", "/usr/bin/opencode"], "off", "pi-only", "pi-only forbids OpenCode"),
+                    (["--pi-image", "sample.png"], "off", "pi-only", "requires explicit --harness pi"),
+                    ([], "gpu", "pi-only", "require explicit --share"),
+                    ([], "off", "pionly", "must be mixed or pi-only")):
+                argv = ["hos", command, *role, "--worktree", str(self.worktree), "--task", str(self.task), *flags]
+                output = io.StringIO()
+                with (
+                    self.subTest(command=command, flags=flags, env_share=env_share, policy=policy),
+                    patch.dict(os.environ, {"HOS_SHARE": env_share, "HOS_WORKER_HARNESS_POLICY": policy}),
+                    patch.object(sys, "argv", argv),
+                    patch.object(signal, "signal"),
+                    patch.object(hos, command) as launch,
+                    contextlib.redirect_stderr(output),
+                ):
+                    self.assertEqual(hos.main(), 1)
+                    self.assertIn(message, output.getvalue())
+                    launch.assert_not_called()
+
+    def test_pi_only_reports_backend_refusal_without_retrying_as_open_code(self):
+        settings = self.q4 | {"HOS_WORKER_HARNESS_POLICY": "pi-only"}
+        argv = ["hos", "worker", "--role", "explorer", "--share", "--worktree", str(self.worktree),
+                "--task", str(self.task)]
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {"HOS_SHARE": "off"}),
+            patch.object(sys, "argv", argv),
+            patch.object(signal, "signal"),
+            patch.object(hos, "worker", side_effect=RuntimeError("no compatible shared owner")) as launch,
+            patch.object(hos, "host_env", return_value=settings),
+            contextlib.redirect_stderr(output),
+        ):
+            self.assertEqual(hos.main(), 1)
+            self.assertIn("no compatible shared owner", output.getvalue())
+            self.assertEqual(launch.call_count, 1)
+            self.assertEqual(launch.call_args.args[0].harness, "pi")
+
     def test_operator_default_leaves_unavailable_shared_owner_to_opencode(self):
         for status, body in ((503, b"{}"), (404, b"{}"), (200, b"{}"), (200, b"not JSON")):
             with self.subTest(status=status, body=body), patch.object(hos.http.client, "HTTPConnection") as connect:

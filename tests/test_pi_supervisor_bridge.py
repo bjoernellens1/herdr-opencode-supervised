@@ -1,0 +1,250 @@
+import contextlib
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import subprocess
+import threading
+import time
+
+from test_supervisor import SupBase
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BRIDGE = ROOT / "scripts/hos-pi-supervisor-bridge"
+EXTENSION = ROOT / "pi-extensions/hos-supervisor.mjs"
+PROJECT, CLOUD, LOCAL = "pi-bridge-fixture", "codex:fixture", "local-fixture"
+MODEL = "fixture-supervisor"
+
+
+class BridgeTests(SupBase):
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self.tmp.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.env = {
+            "PATH": "/usr/bin:/bin", "HOME": str(self.root), "HOS_SUPERVISOR_STATE_DIR": str(self.state),
+            "HOS_SUPERVISOR_PROJECT": PROJECT, "HOS_SUPERVISOR_AUTO_FAILOVER": "1",
+        }
+        self.git("init", "--quiet")
+        self.plan = self.repo / "PLAN.md"
+        self.plan.write_text("# Fixture\n\n- [ ] Verify approved Pi handover.\n")
+        self.git("add", "PLAN.md")
+        self.git("commit", "-qm", "approved fixture")
+        self.revision = self.git("rev-parse", "HEAD")
+        self.sup_json("init", "--holder", CLOUD)
+        checkpoint = {
+            "repository": "fixture/hos", "revision": self.revision,
+            "plan": {"path": "PLAN.md", "sha256": sha256(self.plan.read_bytes()).hexdigest()},
+            "tasks": [{"id": "HOS-123456", "title": "Verify scoped handover", "state": "active",
+                       "acceptance": ["Observe the exact verified Pi tool result."]}],
+            "assignments": [], "pending_decisions": [], "evidence": [],
+        }
+        subprocess.run(
+            [ROOT / "scripts/hos-supervisor", "handover-save", "--holder", CLOUD, "--generation", "1",
+             "--expect-sequence", "0"], env=self.env, input=json.dumps(checkpoint),
+            capture_output=True, text=True, timeout=5, check=True,
+        )
+        signal = self.sup_json("signal", "--source", "codex", "--kind", "quota_exhausted", "--dedupe", "fixture")
+        lanes = {"npu": {"state": "ready", "profile": "light", "qualified": True}}
+        attempt = self.sup_json("activation-reserve", "--source", "codex", "--signal-id", str(signal["id"]),
+                                "--cloud-holder", CLOUD, "--local-holder", LOCAL,
+                                "--generation", "1", "--lanes", json.dumps(lanes))["attempt"]
+        keys = ("id", "project", "generation", "local_holder", "backend", "profile")
+        receipt = dict({key: attempt[key] for key in keys}, outcome="ready", terminal="t1")
+        self.sup_json("activation-finalize", "--receipt", json.dumps(receipt))
+        self.env.update(HOS_SUPERVISOR_ID=LOCAL, HOS_SUPERVISOR_GEN="2", HOS_MCP_LOCAL_SUPERVISOR="1",
+                        HOS_SUPERVISOR_ACTIVATION_ID=attempt["id"], HC_TERMINAL_ID="t1")
+        native = {"address": "t1", "name": attempt["launch_name"], "labels": {"hos-activation": attempt["id"]},
+                  "state": "live", "keep": False, "cwd": str(self.repo), "argv": ["/fixture/hos", str(self.repo)]}
+        self.fake_hc = self.root / "hc"
+        self.fake_hc.write_text("#!/usr/bin/python3 -I\nimport sys\n"
+                                f"if sys.argv[1:] == ['get', 't1', '--json']: print({json.dumps(native)!r})\n"
+                                "elif sys.argv[1:] == ['server', 'status', '--json']:\n"
+                                f"    print({json.dumps({'core': {'id': 'a' * 32}})!r})\n"
+                                "else: sys.exit('UNEXPECTED_HC_CALL')\n")
+        self.fake_hc.chmod(0o700)
+        self.env["HOS_HC"] = str(self.fake_hc)
+        self.path = self.root / "bridge.sock"
+
+    def git(self, *args):
+        cmd = ["git", "-C", str(self.repo), "-c", "user.name=HOS fixture",
+               "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false",
+               "-c", "core.hooksPath=/dev/null", *args]
+        return subprocess.check_output(cmd, env=self.env, text=True, timeout=5).strip()
+
+    @contextlib.contextmanager
+    def server(self, *arguments):
+        with subprocess.Popen([BRIDGE, self.path, *arguments], cwd=self.repo, env=self.env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                deadline = time.monotonic() + 4
+                while not self.path.is_socket():
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        self.fail(f"Pi bridge failed to bind (exit {process.poll()})")
+                    time.sleep(0.01)
+                self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+                yield
+            finally:
+                process.terminate()
+                try:
+                    code = process.wait(timeout=5)
+                    self.assertEqual(code, 0, process.stderr.read())
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                    raise
+        self.assertFalse(self.path.exists())
+
+    def exchange(self, row):
+        if not isinstance(row, bytes):
+            row = (json.dumps(row) + "\n").encode()
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(4)
+            connection.connect(os.fspath(self.path))
+            connection.sendall(row)
+            connection.shutdown(socket.SHUT_WR)
+            with connection.makefile() as stream:
+                return json.load(stream)
+
+    def call(self, tool, **kwargs):
+        return self.exchange({"method": "tools/call", "name": tool, "arguments": kwargs})
+
+    def test_exact_verified_receipt_and_checkout_fence(self):
+        with self.server():
+            listing = self.exchange({"method": "tools/list"})["tools"]
+            self.assertEqual([row["name"] for row in listing], ["hos_handover", "hos_rebind"])
+            receipt = json.loads(self.call("hos_handover", verify=True)["text"])
+            self.assertEqual(receipt["verification"]["plan"], {"status": "verified"})
+            self.assertEqual(receipt["handover"]["checkpoint"]["revision"], self.revision)
+            for name, args in (
+                ("hos_handover", {"verify": False}),
+                ("hos_handover", {"verify": True, "artifact_root": "/tmp"}),
+                ("hos_rebind", {"generation": True}),
+                ("hos_spawn", {"harness": "pi"}),
+                ("bash", {"command": "ignored"}),
+            ):
+                with self.subTest(name=name, args=args):
+                    self.assertIn("error", self.call(name, **args))
+            self.assertIn("error", self.exchange(b'{"method":"tools/list","method":"tools/list"}\n'))
+            self.assertIn("error", self.exchange(b'{"method":"tools/list"}\n{}\n'))
+            self.plan.write_text("changed after approval\n")
+            self.assertIn("error", self.call("hos_handover", verify=True))
+
+    def test_pi_spawn_scope_and_approval_are_required(self):
+        checkout = self.root / "worker"
+        self.git("worktree", "add", "--detach", str(checkout))
+        package = self.root / "package"
+        package.mkdir()
+        self.env.update(HOS_MCP_DELEGATION_WORKTREE=str(checkout), HOS_MCP_PI_PACKAGE=str(package))
+        request = {"action_id": "unapproved", "role": "reviewer", "name": "review",
+                   "task": "Review the fixture.", "expected_head": self.revision}
+        with self.server("--delegate-pi"):
+            listing = self.exchange({"method": "tools/list"})["tools"]
+            self.assertEqual({row["name"] for row in listing},
+                             {"hos_handover", "hos_rebind", "hos_spawn", "hos_cancel", "hos_send"})
+            spawn = next(row["parameters"] for row in listing if row["name"] == "hos_spawn")
+            self.assertEqual(spawn["properties"]["harness"]["enum"], ["pi"])
+            self.assertNotIn("native_report", spawn["properties"])
+            for request_args in (request, dict(request, harness="opencode"),
+                                 dict(request, harness="pi", native_report=True), dict(request, harness="pi")):
+                with self.subTest(request=request_args):
+                    self.assertIn("error", self.call("hos_spawn", **request_args))
+            self.sup("action-status", "unapproved", expect=2)
+
+    def test_existing_socket_path_is_preserved(self):
+        self.path.write_text("keep this file")
+        result = subprocess.run([BRIDGE, self.path], cwd=self.repo, env=self.env,
+                                capture_output=True, timeout=4)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.path.read_text(), "keep this file")
+
+    def test_pinned_native_pi_consumes_verified_handover(self):
+        prefix = os.environ.get("HOS_TEST_PI_PREFIX")
+        if not prefix:
+            self.skipTest("set HOS_TEST_PI_PREFIX to the pinned Pi 1.10.0 npm directory")
+        package = Path(prefix).resolve(strict=True) / "node_modules/@earendil-works/pi-coding-agent"
+        metadata = json.loads((package / "package.json").read_text())
+        self.assertEqual((metadata["name"], metadata["version"]), ("@earendil-works/pi-coding-agent", "1.10.0"))
+        with self.server():
+            fixture = json.loads(self.call("hos_handover", verify=True)["text"])
+            requests, errors = [], []
+
+            class Provider(BaseHTTPRequestHandler):
+                def log_message(self, *_):
+                    pass
+
+                def do_POST(self):
+                    try:
+                        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                        assert self.path == "/v1/chat/completions" and body["model"] == MODEL and body["stream"] is True
+                        assert self.headers.get("Authorization") == "Bearer local-unused"
+                        tools = {item["function"]["name"]: item["function"]["parameters"] for item in body["tools"]}
+                        assert set(tools) == {"hos_handover", "hos_rebind"}
+                        assert tools["hos_handover"]["properties"]["verify"]["enum"] == [True]
+                        results = [message for message in body["messages"] if message["role"] == "tool"]
+                        requests.append(len(results))
+                        if not results:
+                            delta = {"tool_calls": [{"index": 0, "id": "call_handover", "type": "function",
+                                                    "function": {"name": "hos_handover", "arguments": '{"verify":true}'}}]}
+                            finish = "tool_calls"
+                        else:
+                            assert len(results) == 1 and results[0]["tool_call_id"] == "call_handover"
+                            content = results[0]["content"]
+                            if isinstance(content, list):
+                                content = content[0]["text"]
+                            assert json.loads(content) == fixture
+                            delta, finish = {"content": "Verified HOS-123456"}, "stop"
+                        event = {"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 1,
+                                 "model": MODEL, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.end_headers()
+                        self.wfile.write(f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode())
+                    except (AssertionError, KeyError, ValueError, OSError) as exc:
+                        errors.append(repr(exc))
+                        self.send_error(400)
+
+            agent = self.root / "pi"
+            agent.mkdir(mode=0o700)
+            with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
+                model = {"id": MODEL, "name": MODEL, "reasoning": False, "input": ["text"],
+                         "contextWindow": 8192, "maxTokens": 256}
+                (agent / "models.json").write_text(json.dumps({"providers": {"fixture": {
+                    "baseUrl": f"http://127.0.0.1:{provider.server_port}/v1", "apiKey": "local-unused",
+                    "api": "openai-completions", "models": [model]}}}))
+                thread = threading.Thread(target=provider.serve_forever)
+                thread.start()
+                try:
+                    # The Pi namespace receives the single socket mount, the package and
+                    # a private agent directory. Keep only the test's scripted loopback reachable.
+                    command = [
+                        "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns",
+                        "--assert-userns-disabled", "--share-net", "--die-with-parent", "--clearenv",
+                        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                        "--ro-bind", prefix, "/package", "--ro-bind", str(EXTENSION), "/extension.mjs",
+                        "--ro-bind", str(self.path), "/bridge.sock", "--bind", str(agent), "/pi",
+                        "--ro-bind", str(self.repo), "/work", "--chdir", "/work",
+                        "--setenv", "HOME", "/pi", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "PI_OFFLINE", "1",
+                        "--setenv", "HOS_PI_SUPERVISOR_BRIDGE", "/bridge.sock", "--",
+                        "/usr/bin/node", "/package/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+                        "--provider", "fixture", "--model", MODEL, "--thinking", "off", "--agent-dir", "/pi",
+                        "--no-session", "--no-builtin-tools", "--no-extensions", "--extension", "/extension.mjs",
+                        "--no-mcp", "--offline", "--no-approve", "--no-skills", "--no-prompt-templates",
+                        "--no-context-files", "--print", "Call the verified handover tool.",
+                    ]
+                    result = subprocess.run(
+                        command, env=self.env, text=True, capture_output=True, timeout=20,
+                    )
+                finally:
+                    provider.shutdown()
+                    thread.join(timeout=3)
+            self.assertEqual((result.returncode, errors), (0, []), result.stderr)
+            self.assertEqual(requests, [0, 1], (result.stdout, result.stderr))
+            self.assertIn("Verified HOS-123456", result.stdout)

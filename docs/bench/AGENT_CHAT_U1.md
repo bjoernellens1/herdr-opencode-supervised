@@ -277,6 +277,20 @@ the private runtime was removed, and the fixture unloaded its owned Gufo
 invocation. The operator's Herdr layout was outside the private trial.
 
 
+### Exact installed Pi panel with physical Q4
+
+Use `--live-installed-pi-q4` with `--installed-lib` and
+`--installed-mod` to combine the installed-file and physical Pi checks
+under `hos experiment --exclusive`. The fixture validates the installed
+mod against the pinned source builder and compares 11 runtime files.
+On December 14 the native window approved Send, Stop and continuation on
+one Pi 1.10.0 UUID and one Gufo Q4/MTP 128K slot. Both markers matched.
+The native slot was processing before Stop and idle before continuation.
+The owned GPU and private runtime released. Minimum available RAM was
+75.65 GiB against a 16 GiB floor. This exercised a private focused window.
+The hardware receipt SHA-256 is
+`87d59538b0d33bab8c15d9934b3dcdbc17d416b225130fb42cc3dec34f6168b4`.
+
 ### Managed FastFlowLM hardware test
 
 Run the same private panel against the installed physical NPU under an

@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 
 with patch.object(sys, "path", [str(Path(__file__).parent / "fixtures"), *sys.path]):
+    import private_hos_managed_chat_panel as panel
     from private_hos_managed_chat import LIVE_PROMPT, LiveUpstream
     from private_hos_managed_chat_panel import matching_stop_scope, score_npu_stop
 
@@ -124,6 +125,63 @@ class FixtureStreamEvidence(unittest.TestCase):
             self.assertEqual(response.status, 400)
             response.read()
         self.assertEqual(len(observed), 1)
+
+
+class InstalledPiPanelEvidence(unittest.TestCase):
+    def test_explicit_mode_routes_installed_commands_through_private_q4_relay(self):
+        args = SimpleNamespace(hc=Path("/hc"), opencode=None, pi_package=Path("/pi"), installed_lib=Path("/lib/hos"),
+                               live_q4=False, live_npu=False, live_installed_pi_q4=True)
+        commands = Path("/bin")
+        installed = {"installed_assets_sha256": {"hos": "hash"}, "installed_command_paths": ["/bin/hos"]}
+        with patch.object(panel, "LIVE_SOCKET") as relay, patch.object(panel, "panel_driver") as driver, \
+                patch.object(panel, "installed_evidence", return_value=(commands, installed)) as verify, \
+                patch.object(panel, "probe", return_value={"same_pi_session_continued": True}) as probe:
+            relay.is_socket.return_value = True
+            observed = panel.probe_panel(args)
+        verify.assert_called_once_with(args.installed_lib)
+        probe.assert_called_once_with(args.hc, None, drive=driver.return_value, pi_package=args.pi_package,
+                                      backend="gpu", unix_upstream=relay, scripts=args.installed_lib, commands=commands)
+        self.assertEqual(observed, {"same_pi_session_continued": True, **installed, "installed_mod_matches_builder": True})
+
+    def test_explicit_mode_rejects_missing_assets_and_opencode(self):
+        common = ["panel", "--hc", "/hc", "--herdr-app", "/app", "--mod", "/mod",
+                  "--display-tools", "/display", "--output-dir", "/proof"]
+        installed = ["--installed-lib", "/lib/hos", "--installed-mod", "/installed-mod"]
+        for options, message in (
+            (["--live-installed-pi-q4", "--pi-package", "/pi"], "requires --pi-package, --installed-lib"),
+            (["--live-installed-pi-q4", "--opencode", "/oc", *installed], "requires --pi-package, --installed-lib"),
+            (["--live-q4", "--pi-package", "/pi", *installed], "use --live-installed-pi-q4"),
+            (["--live-npu", "--opencode", "/oc", *installed], "use --live-installed-pi-q4"),
+        ):
+            with self.subTest(options=options), patch.object(sys, "argv", [*common, *options]), \
+                    patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
+                with self.assertRaises(SystemExit) as failure:
+                    panel.main()
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn(message, stderr.getvalue())
+
+    def test_hardware_receipt_requires_same_installed_assets_commands_and_mod(self):
+        installed = {"installed_assets_sha256": {"hos": "hash"}, "installed_command_paths": ["/bin/hos"]}
+        result = {**installed, "installed_mod_matches_builder": True}
+        runtime = {"agent-chat.js": "runtime", "lib": None, "lib/widget.js": "widget"}
+        editor = {"jsconfig.json": "editor"}
+        manifest = {**runtime, **editor}
+        with tempfile.TemporaryDirectory() as output:
+            output = Path(output)
+            mod = output / "installed-mod-sha256.json"
+            mod.write_text(json.dumps({"runtime": runtime, "generated_editor": editor}))
+            panel.verify_installed_panel_receipt(result, output, installed, manifest)
+            for key, changed in (("installed_assets_sha256", {}), ("installed_command_paths", ["/hos/scripts/hos"])):
+                with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "exact verified installed HOS"):
+                    panel.verify_installed_panel_receipt({**result, key: changed}, output, installed, manifest)
+            with self.assertRaisesRegex(RuntimeError, "exact verified installed Agent Chat"):
+                panel.verify_installed_panel_receipt(installed, output, installed, manifest)
+            for modified in ({"runtime": editor, "generated_editor": runtime},
+                             {"runtime": runtime, "generated_editor": {}},
+                             {"runtime": {**runtime, "agent-chat.js": "changed"}, "generated_editor": editor}):
+                mod.write_text(json.dumps(modified))
+                with self.assertRaisesRegex(RuntimeError, "exact verified installed Agent Chat"):
+                    panel.verify_installed_panel_receipt(result, output, installed, manifest)
 
 
 class NpuStopEvidence(unittest.TestCase):

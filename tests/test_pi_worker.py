@@ -205,7 +205,10 @@ class PiWorkerTests(unittest.TestCase):
                  "content": [{"type": "thinking", "thinking": "private"}, {"type": "text", "text": "partial"}]}})]
         output = io.StringIO()
         self.assertTrue(pi.normalized_output(lines, output, UUID))
-        self.assertEqual(json.loads(output.getvalue()), {"type": "text", "sessionID": UUID, "part": {"text": "partial"}})
+        partial, failure = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual(partial, {"type": "text", "sessionID": UUID, "part": {"text": "partial"}})
+        self.assertEqual(failure["type"], "pi_failure")
+        self.assertTrue(failure["part"]["text"].startswith("model_error:"))
 
     def test_raw_tool_call_text_fails_the_worker_turn(self):
         raw_call = '<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>'
@@ -458,6 +461,15 @@ class PiWorkerTests(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, self.headers["X-Session-Id"], body))
+                if len(requests) == 3:
+                    error = {"message": "Prompt does not fit in the context window: 39283 new prompt tokens "
+                                        "on top of the 2348 already held exceed the context length of 32768 tokens",
+                             "type": "invalid_request_error", "code": 400, "param": "private provider detail"}
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(error).encode())
+                    return
                 packet = {"id": "native-pi-npu", "object": "chat.completion.chunk", "created": 1,
                           "model": spec.npu_model, "choices": [{"index": 0, "finish_reason": "stop",
                                                                "delta": {"content": "verified private NPU turn"}}]}
@@ -485,9 +497,17 @@ class PiWorkerTests(unittest.TestCase):
             prefix = transcript.read_bytes()
             second = pi.run(spec, "Recall the first turn", io.StringIO(), logs, timeout=16,
                             lease_fds=leases, session_id=first.session_id)
+            failure_log = io.StringIO()
+            failed = pi.run(spec, "Trigger a scripted context overflow", failure_log, logs, timeout=16,
+                            lease_fds=leases, session_id=first.session_id)
         self.assertEqual(second, first)
+        self.assertNotEqual(failed.status, 0)
+        self.assertEqual(failed.session_id, first.session_id)
+        self.assertIn("context_exhausted: The model needed 41,631 tokens for a 32,768-token context.",
+                      failure_log.getvalue())
+        self.assertNotIn("private provider detail", failure_log.getvalue())
         self.assertTrue(transcript.read_bytes().startswith(prefix))
-        self.assertEqual(len(requests), 2)
+        self.assertEqual(len(requests), 3)
         for route, session, body in requests:
             self.assertEqual((route, session), ("/v1/chat/completions", first.session_id))
             self.assertEqual((body["model"], body["max_tokens"], body["chat_template_kwargs"]),

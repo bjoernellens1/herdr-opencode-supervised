@@ -856,6 +856,10 @@ def configure(control, spec):
     config = control / "pi"
     config.mkdir(mode=0o700)
     role_prompt = policy["system"]
+    if spec.backend is PiBackend.NPU:
+        role_prompt += ("\n\nKeep reads small on the NPU. Search for relevant lines first, then use read with "
+                        "offset and limit (start with 80 lines). Inspect one source at a time and write or "
+                        "report incrementally. Avoid reading many complete files before taking action.")
     if spec.role in WRITE_ROLES:
         scope = json.dumps([path.as_posix() for path in spec.writable_files])
         role_prompt += (f"\n\nYou may edit only the paths in this list {scope}. "
@@ -1153,7 +1157,7 @@ class ModelRelay(BaseHTTPRequestHandler):
                 if turn != self.server.turn:
                     self.server.turn, self.server.requests = turn, 0
             if self.server.requests >= self.server.spec.step_limit + 1:
-                return self.send_error(429)
+                return self.send_error(429, "HOS Pi step limit reached")
             self.server.requests += 1
             self.forward(request)
         finally:
@@ -1296,10 +1300,28 @@ def pi_notice(stream, session_id, text, kind="text"):
           file=stream, flush=True)
 
 
+def pi_request_failure(stop, detail):
+    """Classify native request errors without copying provider response bodies."""
+    detail = detail if isinstance(detail, str) else ""
+    overflow = re.search(
+        r"Prompt does not fit in the context window: (\d{1,9}) new prompt tokens on top of the "
+        r"(\d{1,9}) already held exceed the context length of (\d{1,9}) tokens", detail)
+    if overflow:
+        new, held, limit = map(int, overflow.groups())
+        return (f"context_exhausted: The model needed {new + held:,} tokens for a {limit:,}-token context. "
+                "Reduce the amount of source read or use a profile with a larger context.")
+    if "HOS Pi step limit reached" in detail:
+        return "step_limit: The assignment used its available model requests."
+    if stop == "aborted":
+        return "aborted: Pi aborted the turn."
+    return "model_error: Pi's model request failed. See the native session for the provider detail."
+
+
 def normalized_output(lines, stream, session_id, *, require_settled=False):
     error = False
     reported = False
     settled = False
+    request_failure = None
 
     def emit(text, kind="text"):
         pi_notice(stream, session_id, text, kind)
@@ -1327,7 +1349,10 @@ def normalized_output(lines, stream, session_id, *, require_settled=False):
         if message.get("role") != "assistant":
             continue
         stop = message.get("stopReason")
-        error |= stop in {"error", "aborted"} or bool(message.get("errorMessage"))
+        detail = message.get("errorMessage")
+        if stop in {"error", "aborted"} or detail:
+            error = True
+            request_failure = pi_request_failure(stop, detail)
         parts = [part["text"] for part in message.get("content", [])
                  if part.get("type") == "text" and isinstance(part.get("text"), str)]
         if unexecuted_tool_text("\n".join(parts)):
@@ -1339,8 +1364,10 @@ def normalized_output(lines, stream, session_id, *, require_settled=False):
             error |= "\n".join(parts).lstrip().startswith("BLOCKED:")
         for text in parts:
             emit(text)
+    if request_failure:
+        emit(request_failure, "pi_failure")
     if not reported and not error:
-        emit("Pi ended without a final assistant report. Assignment failed.")
+        emit("missing_report: Pi ended without a final assistant report.", "pi_failure")
     if require_settled and not settled:
         emit("Pi closed before the assignment settled.")
     return error or not reported or (require_settled and not settled)
@@ -1473,6 +1500,8 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
                 error = True
                 status = 1
             except sp.TimeoutExpired:
+                report = f"timeout: Pi exceeded the assignment deadline of {timeout:g} seconds."
+                pi_notice(stdout, session_id, report, "pi_failure")
                 error = True
                 status = 124
             finally:

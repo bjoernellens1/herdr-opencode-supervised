@@ -204,6 +204,10 @@ back to `mixed` and restart the gateway to restore mixed routing.
   A filesystem permission denial from Pi's edit or write tool stops that turn
   with a `BLOCKED` report.
   Shared admission requires `--share` and a compatible gateway-owned GPU invocation.
+- On the 32K NPU profile, assign a bounded set of source excerpts and give the
+  worker the relevant paths. Use the GPU for repo-wide reading. If FastFlowLM
+  rejects an oversized prompt, `hos logs` and the assignment record show
+  `context_exhausted` with the requested and allowed token counts.
 - `hos chat` and the `local-chat` Herdr template open a tool-free Pi conversation
   on the active supported GPU profile. Legacy auto-closing worker templates such
   as `hc run implementer <task>` are rejected before launch if they select Pi.

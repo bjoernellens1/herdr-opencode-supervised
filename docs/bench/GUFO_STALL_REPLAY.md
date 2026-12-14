@@ -624,7 +624,31 @@ hos experiment --managed-gateway -- python3 -B docs/bench/gufo-managed-q4-sharin
 
 The checked-in command also passed on the installed profile. Its receipt
 SHA-256 is `d23b6072ada31650015552393bb6239525c6f21afb624ce2588ea4b301ff29b3`.
-The healthy request checks the live setting and cleanup. The expiry and
-process-local HIP replays above provide the fault evidence. A native fault
-through the ordinary installed gateway and a physical PCI reset remain
-separate acceptance gates.
+The healthy request checks the live setting and cleanup. The earlier expiry
+and process-local HIP replays provide the private-lane fault evidence.
+
+### Native HIP loss through the ordinary installed gateway
+
+The Linux workstation passed a real Gufo Q4/MTP 128K fault and recovery on
+the ordinary installed HOS gateway from `31a71d8`. The test used the
+examined process-local helper in a one-shot managed GPU launcher. The
+faulted invocation had reasoning and both retention caches disabled. It
+returned HTTP 503 with `device_lost` on request `r5` and exited 75. After
+the temporary runtime override was removed, the next request started a
+stock managed Gufo invocation and generated 32 tokens on the original
+gateway GPU lease. The native journals accounted for two original requests
+and one replacement request. Normal idle unload freed both GPU locks. The
+verified receipt SHA-256 is
+`e0e32203ad0377131b1a2737103190bca527c2cc3fba3d9acfb89048ee0e99b3`.
+
+An earlier test using the ordinary retention settings wedged after the
+injected fault and required stopping its exact Gufo unit. Cache-enabled
+fault behavior and a physical PCI reset remain open. The fault run uses
+raw synthetic completions. The registered Pi continuity evidence is in the
+private replay above.
+
+```bash
+hos experiment --managed-gateway -- python3 -B docs/bench/gufo-ordinary-hip-recovery.py \
+  --approved-managed-window --library /absolute/private/libdevice_loss_faults.so \
+  --sha256 <reviewed-helper-sha256> --output /absolute/private/new-receipt
+```

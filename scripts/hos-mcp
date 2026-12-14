@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import stat
 import subprocess as sp
 import sys
@@ -415,26 +416,45 @@ def t_scoped_spawn(a, *, resumed=None):
         raise RuntimeError("managed spawn preflight failed before dispatch; issue a new approval after review") from exc
 
     labels = {"hos-project": project, "hos-action": action_id, "hos-worktree": worktree_identity}
-    label_args = [arg for key, value in labels.items() for arg in ("--label", f"{key}={value}")]
-    ancestry = ("--parent", parent, "--outlive-parent") if parent else ("--no-parent",)
+    params = {"name": name, "cwd": cwd, "argv": argv, "labels": labels, "no_notify": True}
+    if parent:
+        params.update(caller=parent, parent=parent, outlive_parent=True)
+    else:
+        params["no_parent"] = True
+    submitted = False
     try:
-        created = json_object(hc("run", "--json", "--bg", "--name", name, "--cwd", cwd, "--no-notify",
-                                 *ancestry, *label_args, "--", *argv))
-        address = created.get("address")
-        if not isinstance(address, str) or not TERMINAL.fullmatch(address) or native_core() != core:
-            raise RuntimeError("native spawn receipt lacks a stable terminal identity")
-        observed = json_object(hc("get", address, "--json", timeout=5))
+        native = runpy.run_path(str(Path(__file__).resolve().with_name("hos")))
+        call = native["herdr_status_call"]
+        with native["authenticated_herdr_connection"](60) as (connection, deadline):
+            if native["herdr_source_core"](connection, deadline) != core:
+                raise RuntimeError("the connected Herdr core differs from the approved spawn")
+            if parent:
+                observed_parent = call(connection, "terminal.get", {"terminal": parent}, deadline, request_id=2) or {}
+                parent_labels = observed_parent.get("labels")
+                if (observed_parent.get("address") != parent or observed_parent.get("state") != "live"
+                        or observed_parent.get("cwd") != str(project_root) or not isinstance(parent_labels, dict)
+                        or parent_labels.get("hos-activation") != activation["id"]
+                        or (local_report_parent is not None and observed_parent.get("pid") != local_report_parent["pid"])):
+                    raise RuntimeError("the connected Herdr parent differs from the approved supervisor")
+            # Keep the verified connection across dispatch. An `on` selector can resolve a machine alias.
+            submitted = True
+            created = call(connection, "terminal.run", params, deadline, request_id=3) or {}
+            address = created.get("address")
+            if not isinstance(address, str) or not TERMINAL.fullmatch(address):
+                raise RuntimeError("native spawn receipt lacks a stable terminal identity")
+            observed = call(connection, "terminal.get", {"terminal": address}, deadline, request_id=4) or {}
         observed_labels = observed.get("labels")
         if (observed.get("address") != address or observed.get("name") != name or observed.get("cwd") != cwd or
-                not isinstance(observed_labels, dict) or any(observed_labels.get(k) != v for k, v in labels.items())):
+                observed.get("parent") != parent or not isinstance(observed_labels, dict)
+                or any(observed_labels.get(k) != v for k, v in labels.items())):
             raise RuntimeError("native spawn receipt does not match the approved worker")
         if (managed_share or pi is not None or native_report) and observed.get("argv") != argv:
             raise RuntimeError("native spawn command does not match the approved managed worker")
-        if native_report and (local_report_parent is not None or resumed is not None) and observed.get("parent") != parent:
-            raise RuntimeError("native NPU worker does not have the approved supervisor parent")
-    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
-        project_action(project, "action-resolve", action_id, *pin, "--outcome", "unknown")
-        raise RuntimeError("managed spawn outcome is uncertain; reconcile the recorded action before retrying") from exc
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError, RecursionError, sp.SubprocessError) as exc:
+        project_action(project, "action-resolve", action_id, *pin, "--outcome", "unknown" if submitted else "absent")
+        if submitted:
+            raise RuntimeError("managed spawn outcome is uncertain; reconcile the recorded action before retrying") from exc
+        raise RuntimeError(f"managed spawn refused before dispatch: {exc}") from exc
     return json.dumps(project_action(project, "action-resolve", action_id, *pin,
                                      "--outcome", "applied", "--reference", f"{core}:{address}"))
 

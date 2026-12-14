@@ -1,6 +1,7 @@
 """Qualify explicit restart after loss of one disposable Mac oMLX child."""
 
 import argparse
+import ctypes
 from dataclasses import asdict, dataclass
 import datetime
 import hashlib
@@ -23,6 +24,7 @@ import time
 ENV = {"PATH": "/usr/bin:/bin:/usr/sbin", "LC_ALL": "C"}
 PS = "/bin/ps"
 INPUT_FILES = ("image", "splash_archive", "model_dir", "draft_dir")
+OMLX_EXECUTABLE = "oMLX.app/Contents/Resources/Python/cpython-3.11/bin/python3.11"
 RECOVERY_SECONDS = 75
 NO_RESTART_SECONDS = 3
 
@@ -64,6 +66,21 @@ class Process:
     uid: int
     born: str
     command: str
+    executable: str
+
+
+def executable_path(pid):
+    # libproc reads the actual image even when a Python process changes its title.
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    pidpath = libproc.proc_pidpath
+    pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    pidpath.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(4096)
+    length = pidpath(pid, buffer, len(buffer))
+    require(0 < length < len(buffer) and buffer.value, "could not read the native process executable")
+    path = Path(os.fsdecode(buffer.value))
+    require(path.is_absolute(), "native process executable is not absolute")
+    return str(path.resolve(strict=True))
 
 
 def process(pid):
@@ -77,7 +94,35 @@ def process(pid):
             and int(fields[0]) == pid, "native process identity is malformed")
     born = " ".join(fields[3:8])
     datetime.datetime.strptime(born, "%a %b %d %H:%M:%S %Y")
-    return Process(*(int(item) for item in fields[:3]), born, fields[8])
+    return Process(*(int(item) for item in fields[:3]), born, fields[8], executable_path(pid))
+
+
+def supervisor_matches(supervisor, argv):
+    interpreter = Path(argv[0])
+    choices = [interpreter]
+    version = interpreter.parent.parent
+    if (interpreter.parent.name == "bin" and version.parent.name == "Versions"
+            and version.parent.parent.name == "Python.framework"
+            and re.fullmatch(r"[0-9]+\.[0-9]+", version.name)
+            and interpreter.name == f"python{version.name}"):
+        # The CPython framework launcher execs this exact companion and changes argv[0].
+        companion = version / "Resources/Python.app/Contents/MacOS/Python"
+        if companion.is_file() and companion.resolve(strict=True).is_relative_to(version):
+            choices.append(companion)
+    return any(supervisor.command == " ".join((str(candidate), *argv[1:]))
+               and supervisor.executable == str(candidate.resolve(strict=True)) for candidate in choices)
+
+
+def verify_image(mount, image):
+    require(mount.is_mount() and os.statvfs(mount).f_flag & os.ST_RDONLY,
+            "the private signed image is not mounted read-only")
+    raw = run_command("/usr/bin/hdiutil", "info", "-plist", timeout=10).stdout
+    listing = plistlib.loads(raw.encode())
+    mounted = [row for row in listing["images"]
+               if any(entity.get("mount-point") == str(mount) for entity in row.get("system-entities", ()))]
+    require(len(mounted) == 1 and isinstance(mounted[0].get("image-path"), str)
+            and Path(mounted[0]["image-path"]).resolve(strict=True) == image.resolve(strict=True),
+            "the private mount does not belong to the approved signed image")
 
 
 class Fixture:
@@ -127,18 +172,20 @@ class Fixture:
                 "native supervisor identity is missing or equals the listener")
         supervisor = process(job["pid"])
         plist = plistlib.loads(pins[1])
-        require(supervisor.uid == os.getuid() and supervisor.command == " ".join(plist["ProgramArguments"]),
+        require(supervisor.uid == os.getuid() and supervisor_matches(supervisor, plist["ProgramArguments"]),
                 "the live launchd supervisor command does not match the owned job")
         scratch = [path for path in self.state.iterdir() if path.name.startswith("run-")]
         require(len(scratch) == 1, "expected exactly one private runtime scratch directory")
         scratch, = scratch
         self.adapter["require_owned"](scratch, stat.S_ISDIR, private=True)
         mount = scratch / "image"
-        require(mount.is_mount(), "the private signed image is not mounted")
-        expected = self.adapter["launch_arguments"](mount, scratch, self.args.model_dir.resolve(strict=True), self.port)
+        verify_image(mount, self.args.image)
+        expected = mount / OMLX_EXECUTABLE
         child = process(pid)
         require(child.pid == pid and child.ppid == supervisor.pid and child.uid == os.getuid()
-                and child.command == " ".join(expected[3:]), "the listener is not the exact private oMLX child")
+                and child.command == "omlx-server"
+                and expected.resolve(strict=True) == expected and child.executable == str(expected),
+                "the listener is not the exact private oMLX child")
         self.probe["verify_listener"](pid, self.port)
         return supervisor, child, scratch
 

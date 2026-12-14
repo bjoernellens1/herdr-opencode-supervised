@@ -447,6 +447,16 @@ stale or conflicting according to their evidence, with the original context inta
 An unrelated logical project returns no checkpoint or reports. Raw transcript and memory
 prose stay out of the verified context.
 
+On 2026-12-14, all 22 capture tests passed on reviewed revision `26f4c0c`.
+The lifecycle test compared the entire checkpoint in each state, including
+the repository, revision, plan, acceptance criteria, pending decision,
+assignment, session and exact evidence. Fresh native H1 replays for Codex
+and Claude passed against Herdr 0.1.23 and OpenCode 2.5.1 with scripted
+providers. Each refused a same-commit branch alias and preserved the
+earlier report acknowledgment. This completes the F5 persistence gate.
+Authenticated provider publication and installed shared-gateway continuation
+retain their F6 and production acceptance gates.
+
 For an activated local supervisor, the MCP handler rechecks the owner,
 generation and checkpoint sequence after verifying the artifact and native
 checkout. If the owner saves a newer checkpoint during that verification,

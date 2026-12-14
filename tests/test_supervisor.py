@@ -359,8 +359,10 @@ class HosReportDurable(SupBase):
         self.fake_hc.chmod(self.fake_hc.stat().st_mode | stat.S_IEXEC)
 
     def run_report(self, text="done task", terminal="t3", fail_send=False, broken_state=False, fail_get=False,
-                   report_id=None):
-        env = dict(os.environ, HOS_HC=str(self.fake_hc), HOS_SUPERVISOR_STATE_DIR=str(self.state))
+                   report_id=None, project=None):
+        env = dict(self.env, HOS_HC=str(self.fake_hc))
+        if project is not None:
+            env["HOS_SUPERVISOR_PROJECT"] = project
         if terminal:
             env["HC_TERMINAL_ID"] = terminal
         else:
@@ -429,6 +431,38 @@ class HosReportDurable(SupBase):
         out = self.run_report(broken_state=True)
         self.assertEqual(out.strip(), "reported to t1")  # best effort: hc delivery still happens
         self.assertFalse(self.state.exists())  # the broken state dir was never created (makedirs failed)
+
+    def test_managed_report_only_sends_after_the_expected_controller_receipt(self):
+        env = dict(self.env, HC_TERMINAL_ID="t3", HOS_SUPERVISOR_PROJECT="managed-project")
+        args = argparse.Namespace(text=["done task"], id="original-report")
+        terminal = subprocess.CompletedProcess([], 0, json.dumps({"parent": "t1", "name": "worker-1"}), "")
+        outcomes = (
+            subprocess.CompletedProcess([], 1, "", "storage failed"),
+            subprocess.TimeoutExpired("hos-supervisor", 30),
+            subprocess.CompletedProcess([], 0, "not-json", ""),
+            subprocess.CompletedProcess([], 0, '{"id":"different-report","duplicate":false}', ""),
+            subprocess.CompletedProcess([], 0, '{"id":"original-report","duplicate":0}', ""),
+        )
+        for outcome in outcomes:
+            with self.subTest(outcome=outcome), patch.dict(os.environ, env, clear=True), \
+                    patch.object(hos_mod, "hc", return_value=terminal) as native, \
+                    patch.object(hos_mod.sp, "run", side_effect=[outcome]) as storage:
+                with self.assertRaisesRegex(RuntimeError, "confirm durable report storage; retry the same hos report command"):
+                    hos_mod.report(args)
+                native.assert_called_once_with("get", "t3", "--json")
+                self.assertEqual(storage.call_args.args[0][2:],
+                                 ["--project", "managed-project", "report", "--worker", "worker-1",
+                                  "--text=done task", "--id=original-report"])
+
+    def test_managed_implicit_report_identity_survives_a_duplicate_retry(self):
+        project = "managed-project"
+        self.assertEqual(self.run_report(project=project).strip(), "reported to t1")
+        original, = self.sup_json("--project", project, "inbox")
+        self.assertEqual((original["worker"], original["body"]), ("worker-1", "done task"))
+        self.assertEqual(self.run_report(project=project).strip(), "reported to t1")
+        self.assertEqual(self.sup_json("--project", project, "inbox"), [original])
+        self.assertEqual(self.sup_json("inbox"), [])
+        self.assertEqual(self.log.read_text().count("send t1 "), 2)
 
 
 if __name__ == "__main__":

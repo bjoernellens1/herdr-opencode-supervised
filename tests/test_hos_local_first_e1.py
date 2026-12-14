@@ -265,9 +265,9 @@ class LocalFirstE1ReviewTests(unittest.TestCase):
                              visible_result_sha256=sha(local_answer.encode()))
         (self.local / "receipt.json").write_text(json.dumps(local_receipt))
 
-    def prepare(self):
+    def prepare(self, local_pi_assignment=None):
         (self.cloud / "receipt.json").write_text(json.dumps(self.cloud_receipt))
-        REVIEW["prepare"](self.cloud, self.local, ROOT, self.output)
+        REVIEW["prepare"](self.cloud, self.local, ROOT, self.output, local_pi_assignment)
 
     def test_only_opaque_answers_in_review_directory(self):
         self.prepare()
@@ -291,3 +291,34 @@ class LocalFirstE1ReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "differs from its native export"):
             self.prepare()
         self.assertFalse(self.output.exists())
+
+    def test_physical_pi_requires_the_verified_capture_and_matching_cleanup(self):
+        assignment = self.local.parent / "assignment.txt"
+        window = b"sealed window"
+        (self.local / "window.json").write_bytes(window)
+        sha = DRIVER["sha"]
+        answer = (self.local / "answer.txt").read_bytes()
+        physical = {"container_id": "c" * 64, "sha256": "d" * 64}
+        verified = {"physical": physical, "source_index_sha256": self.cloud_receipt["source_index_sha256"],
+                    "native_requests": 8, "answer_sha256": sha(answer)}
+        completion = {"state": "private_physical_capture", "container_id": physical["container_id"],
+                      "host_owned_sha256": physical["sha256"], "window_sha256": sha(window), "requests": 8,
+                      "container_released": False, "installed_profile_unchanged": True}
+        receipt = self.local / "host-completion.json"
+        receipt.write_text(json.dumps(completion))
+        with patch.dict(REVIEW["prepare"].__globals__, PI_VERIFY=lambda *_: verified):
+            with self.assertRaisesRegex(RuntimeError, "physical Pi E1 capture and cleanup"):
+                self.prepare(assignment)
+            self.assertFalse(self.output.exists())
+            completion["container_released"] = True
+            receipt.write_text(json.dumps(completion))
+            (self.local / "answer.txt").write_bytes(b"Changed after verification")
+            with self.assertRaisesRegex(RuntimeError, "verified transcript"):
+                self.prepare(assignment)
+        (self.local / "answer.txt").write_bytes(answer)
+        verify = self.enterContext(patch.dict(REVIEW["prepare"].__globals__, PI_VERIFY=Mock(return_value=verified)))
+        self.prepare(assignment)
+        verify["PI_VERIFY"].assert_called_once_with(self.local, ROOT, assignment)
+        key = json.loads((self.output / "operator-key.json").read_text())
+        local = next(row for row in key.values() if row["arm"] == "local-first")
+        self.assertEqual(local["receipt_sha256"], sha(receipt.read_bytes()))

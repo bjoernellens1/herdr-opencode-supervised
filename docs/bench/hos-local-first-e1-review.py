@@ -15,6 +15,7 @@ import uuid
 
 HERE = Path(__file__).resolve().parent
 DRIVER = runpy.run_path(str(HERE / "hos-local-first-e1.py"))
+PI_VERIFY = runpy.run_path(str(HERE / "hos-local-first-e1-pi-verify.py"))["verify"]
 EVAL = runpy.run_path(str(HERE.parents[1] / "scripts/hos-context-eval"))
 require, sha = DRIVER["require"], DRIVER["sha"]
 
@@ -76,26 +77,48 @@ def verify_local(receipt, capture, checkout, prompt):
     return answer
 
 
-def prepare(cloud, local, checkout, output):
+def verify_physical_pi(capture, checkout, assignment, index):
+    verified = PI_VERIFY(capture, checkout, assignment)
+    window_digest = sha(read(capture / "window.json", 65536))
+    raw = read(capture / "host-completion.json", 65536)
+    completion = json.loads(raw, object_pairs_hook=EVAL["unique_fields"])
+    physical = verified.get("physical")
+    require(verified["source_index_sha256"] == index and isinstance(physical, dict)
+            and completion.get("state") == "private_physical_capture"
+            and completion.get("container_id") == physical["container_id"]
+            and completion.get("window_sha256") == window_digest
+            and completion.get("host_owned_sha256") == physical["sha256"]
+            and type(completion.get("requests")) is int and completion["requests"] == verified["native_requests"]
+            and completion.get("container_released") is True
+            and completion.get("installed_profile_unchanged") is True,
+            "expected one verified physical Pi E1 capture and cleanup")
+    answer = read(capture / "answer.txt", 131072)
+    require(verified["answer_sha256"] == sha(answer), "saved Pi answer differs from its verified transcript")
+    return raw, answer
+
+
+def prepare(cloud, local, checkout, output, local_pi_assignment=None):
     require(output.is_absolute() and output.parent.resolve(strict=True) == output.parent
             and not any(os.path.lexists(parent / ".git") for parent in output.parents),
             "place the fresh review packet outside Git checkouts")
     index = DRIVER["frozen_checkout"](checkout)
     rows = []
     for arm, capture in (("cloud-first", cloud), ("local-first", local)):
-        raw = read(capture / "receipt.json", 65536)
-        receipt = json.loads(raw, object_pairs_hook=EVAL["unique_fields"])
-        require(isinstance(receipt, dict) and receipt.get("checkout_unchanged") is True
-                and receipt.get("source_revision") == DRIVER["REVISION"]
-                and receipt.get("prompt_sha256") == DRIVER["PROMPT"]
-                and receipt.get("source_index_sha256") == index, "receipt differs from the clean frozen E1 inputs")
-        if arm == "cloud-first":
-            prompt, answer = verify_cloud(receipt, capture)
-            prefix = b"/scratch/checkout/"
+        prefix = b"/scratch/checkout/" if arm == "cloud-first" else os.fsencode(checkout) + b"/"
+        if arm == "local-first" and local_pi_assignment is not None:
+            raw, answer = verify_physical_pi(capture, checkout, local_pi_assignment, index)
         else:
-            answer = verify_local(receipt, capture, checkout, prompt)
-            prefix = os.fsencode(checkout) + b"/"
-        require(receipt.get("visible_result_sha256") == sha(answer), "saved answer differs from its receipt digest")
+            raw = read(capture / "receipt.json", 65536)
+            receipt = json.loads(raw, object_pairs_hook=EVAL["unique_fields"])
+            require(isinstance(receipt, dict) and receipt.get("checkout_unchanged") is True
+                    and receipt.get("source_revision") == DRIVER["REVISION"]
+                    and receipt.get("prompt_sha256") == DRIVER["PROMPT"]
+                    and receipt.get("source_index_sha256") == index, "receipt differs from the clean frozen E1 inputs")
+            if arm == "cloud-first":
+                prompt, answer = verify_cloud(receipt, capture)
+            else:
+                answer = verify_local(receipt, capture, checkout, prompt)
+            require(receipt.get("visible_result_sha256") == sha(answer), "saved answer differs from its receipt digest")
         review_copy = answer.replace(b"file://" + prefix, b"").replace(prefix, b"")
         rows.append((review_copy, {"arm": arm, "capture": str(capture.resolve()),
                                    "receipt_sha256": sha(raw), "visible_result_sha256": sha(answer),
@@ -120,9 +143,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("cloud-capture", "local-capture", "local-checkout", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--local-pi-assignment", type=Path,
+                        help="frozen assignment file for a physical Pi local capture")
     args = parser.parse_args()
     try:
-        prepare(args.cloud_capture, args.local_capture, args.local_checkout, args.output)
+        prepare(args.cloud_capture, args.local_capture, args.local_checkout, args.output, args.local_pi_assignment)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"E1 review packet refused: {error}\n")
 

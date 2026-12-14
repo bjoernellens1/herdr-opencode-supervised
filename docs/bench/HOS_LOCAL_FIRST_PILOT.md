@@ -94,12 +94,23 @@ check, and matches both answers to native evidence. It requires a completed
 live cloud turn and native local gateway requests. The review copies omit
 absolute checkout prefixes from citations and use random filenames.
 
+For a strict Pi local capture from a private physical Gufo container, pass the
+same `--local-capture` and `--local-checkout` flags plus
+`--local-pi-assignment "$pilot/E1/assignment.txt"`. This option verifies the
+Pi and Gufo evidence together with the host's container-release record before
+creating the review packet.
+
 Share only `review/` and the frozen rubric, and check the answers for any
 self-identifying wording before sharing. Keep `operator-key.json` private.
 It maps the review IDs to their captures and records the original and review
 copy digests. Record the independent verdicts before unblinding model,
 timing and token counts. The provider-free and scripted controls qualify the
 tooling only.
+
+On December 14, 2026, the authenticated cloud E1 arm completed one enrolled
+Codex 0.177.3 turn in 44.65 seconds with its frozen checkout unchanged.
+Native usage recorded 168,110 input tokens, including 136,576 cached, and
+1,722 output tokens. The answer remains in the private capture for scoring.
 
 ### Physical local E1 capture and verifier recovery
 

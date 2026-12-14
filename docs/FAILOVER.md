@@ -851,12 +851,29 @@ The checkpoint stayed unchanged. Gufo kept the same invocation, the slot and
 queue drained, and both accelerator services were inactive afterward. Available
 memory reached a low of 76.909 GiB. The admission floor was 16 GiB. The private stdout receipt has SHA-256
 `dc06b2aa0e1eb57f643450981295d382ec08af798bc49ec138702122bf6098be`.
-Authenticated Claude and the ordinary installed shared gateway remain separate
-qualification gates.
+Authenticated Claude provider transitions retain a separate qualification gate.
 
 ```bash
 hos experiment --exclusive -- python3 -B tests/fixtures/private_claude_handover.py \
   --operator-pi-dispatch --live-q4 --claude /absolute/path/to/claude \
+  --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
+```
+
+The ordinary installed-gateway replay passed on HOS `6ee59f4`. The
+original attested Claude Code 2.1.345 session used its private scripted
+provider, dispatched one approved Pi 1.10.0 worker and acknowledged its
+exact report under generation 3. The checkpoint stayed unchanged. The
+ordinary Gufo Q4/MTP 128K single-slot lane recognized the exact worker
+registration and served one request. The journal retained request `r187`
+through idle unload. Available memory stayed at or above 69.874 GiB
+against the 16 GiB admission floor. The private core and checkout lease
+cleared. Both GPU locks released after the experiment wrapper exited, and
+the host configuration and gateway invocation matched their original pins.
+Receipt SHA-256 `d3aeb12ab002711891fec1482a46243875b9708de32e679e7c23992b2b1cce37`.
+
+```bash
+hos experiment --managed-gateway -- python3 -B docs/bench/gufo-managed-q4-sharing.py \
+  --approved-managed-window --pi-claude-dispatch /absolute/path/to/claude \
   --hc /absolute/path/to/hc --pi-prefix /absolute/path/to/pinned/pi/package
 ```
 

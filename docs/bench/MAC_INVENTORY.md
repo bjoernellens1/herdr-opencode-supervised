@@ -1192,3 +1192,18 @@ source, tool profiles and acceptance checks as the measured 8K GGUF
 oMLX/Splash fallback. They run against the exact loopback listener inside
 their own sandbox. The comparison receipt reports their acceptance and
 usage separately from the native decode and tool checks.
+
+### Bounded Qwen4 regression edit, 2026-12-14
+
+Stock Pi 1.10.0 used the one-slot 8K Qwen4 GGUF/DFlash2 oMLX profile
+and its existing sandbox to edit one file in a disposable checkout of
+`9ab4db1`. The two tools completed without error in 19.927 seconds.
+The independent check reproduced the collector failure with the new
+test on the old parser and passed after the repair. The listener stopped
+and both Mac leases released.
+
+The operator used the pinned SSH route. The Strix Herdr source had no
+configured peer for managed dispatch and report acknowledgment. The
+collector repair recovers the saved Gemma reply without changing its
+score. The reply failed the bare-JSON rubric, leaving one scored case
+and eleven unrun.

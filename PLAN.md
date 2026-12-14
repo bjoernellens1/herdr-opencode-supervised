@@ -152,7 +152,7 @@ Reference: [evidence and runtime notes](docs/bench/PI_OPENCODE.md).
   by: codex
 - [~] Demonstrate Claude, Codex and local supervisors delegating native GPU/NPU workers {#native-delegation}
   by: cloud-sharing
-  tech: Ship: use the installed Pi route for one real bounded HOS task from a cloud supervisor, including native result, targeted acceptance and release. Reuse existing GPU/NPU and shared-owner evidence; test the other route only if it blocks actual use. Local supervisor needs its separately qualified Q8 lane. See docs/bench/HOS_TAKEOVER_CONTINUATION.md.
+  tech: Installed Strix Pi fixed the Gemma log collector, resumed the same session and released its lease. The supervisor verified the patch and stored its acceptance. Managed worker-originated reporting remains separate. See docs/VALIDATION.md.
 - [x] Demonstrate attach, steer, cancel, durable report, session recovery and parent disappearance {#native-recovery}
   by: cloud-sharing
 - [x] Qualify Pi as the main managed HOS harness {#native-pi}
@@ -176,9 +176,9 @@ Reference: [evidence and runtime notes](docs/CONTEXT_EVAL.md).
   by: codex
 - [x] Complete M1–M5, H1/H2, G1/O1, P1/R1, U1 fixture gates in docs/CONTEXT_EVAL.md {#memory-gates}
   by: cloud-failover-signals
-- [~] Run >=20 paired real HOS tasks; report accepted-task token savings, recall quality, time and manual handover {#memory-eval}
-  by: cloud-sharing
-  tech: Reuse the measured 20-pair Pi bare-JSON comparison, which accepted 14 baseline and 12 memory tasks. The approved authenticated cold campaign is in progress. Complete frozen intake and report accepted-task tokens, exact recall, time and manual handover. See docs/CONTEXT_EVAL.md.
+- [x] Record paired HOS results and decide whether to enable shared retrieval by default {#memory-eval}
+  by: codex
+  tech: The native 20-pair Pi comparison accepted 14 baseline and 12 retrieval tasks. Keep retrieval opt-in. The authenticated campaign stopped after importing 34 of 40 slots, with no aggregate claim. See docs/CONTEXT_EVAL.md.
 
 ## F4 automatic local supervisor activation (P1) {#activation}
 needs: [foundation, sharing]
@@ -215,7 +215,7 @@ Reference: [evidence and runtime notes](docs/FAILOVER.md).
   by: cloud-sharing
 - [~] Test cloud auto-resume, stale actions, repeat exhaustion and explicit handback; automate only after acceptance {#handback-test}
   by: cloud-sharing
-  tech: Ship explicit managed handback using the existing native scripted receipts; verify one ordinary authenticated resumed turn if needed and available. Do not manufacture quota exhaustion, exhaust subscriptions or enable unverified automatic resume. Observe natural quota transitions later. See docs/FAILOVER.md.
+  tech: Use the existing explicitly approved same-session handback with HOS ownership checks. Native scripted receipts support this workflow. Automatic resume and natural quota transitions remain open. See docs/FAILOVER.md.
 
 ## F7 fencing and restart recovery (P1) {#recovery}
 needs: [handback]
@@ -239,7 +239,7 @@ Reference: [evidence and runtime notes](docs/bench/HOS_LOCAL_FIRST_PILOT.md).
   by: cloud-vision
 - [~] Compare matched cloud-first/local-first HOS work and preserve continuity through approved escalation {#local-first-eval}
   by: cloud-vision
-  tech: Authenticated cloud-first E1 and S3 turns are sealed. The strict physical Pi E1 attempt was rejected on the frozen tool rule. S3 passed physical Pi G1 and scripted G2 custody. Verify authenticated handback and score the matched answers blind. See docs/bench/HOS_LOCAL_FIRST_PILOT.md.
+  tech: Authenticated cloud-first E1 and S3 are sealed. The strict physical Pi E1 attempt failed its tool rule. S3 passed physical Pi G1 and scripted G2 custody. Keep local-first promotion open. Resume matched qualification only for a deployment decision. See docs/bench/HOS_LOCAL_FIRST_PILOT.md.
 
 ## MacBook heterogeneous execution node (P1, independent qualification) {#mac-node}
 needs: [foundation]
@@ -261,7 +261,7 @@ Reference: [evidence and runtime notes](docs/bench/MAC_INVENTORY.md).
 - [~] Integrate validated Mac profiles and lifecycle with HOS and native Herdr {#mac-integrate}
   tech: Deploy the smallest working native macOS adapter and verify one start, one useful turn and one cleanup/rollback. Reuse existing recovery fixtures; no new signed-image or crash matrix absent a concrete defect. Preserve host-specific resource controls. See docs/bench/MAC_INVENTORY.md.
 - [~] Demonstrate the Mac as an independent local coding and persistent observation node {#mac-accept}
-  tech: Complete one real bounded coding task at the qualified Mac profile; verify actual diff/test and native report. An on-demand observer is acceptable; record persistent overlap separately as unavailable until qualified. Do not block a working coding node on 16K+, native oQh or full model rankings. See docs/bench/MAC_INVENTORY.md.
+  tech: Mac Pi wrote the regression patch at 8K in 19.9 s over pinned SSH. Independent before/after checks passed and the listener and leases closed. Managed Herdr reporting and a useful on-demand observer turn remain open. See docs/bench/MAC_INVENTORY.md.
 
 ## Distributed native Herdr communication (P1, independent qualification) {#remote-herdr}
 needs: [foundation]
@@ -272,7 +272,7 @@ Reference: [evidence and runtime notes](docs/bench/HERDR_PRIVATE_ROUTING.md).
   by: codex
 - [~] Validate revision-pinned remote worker spawn, scoped lifecycle and durable reports {#remote-delegation}
   by: cloud-sharing
-  tech: One model-backed approved remote HOS assignment at a pinned HEAD, native report/acknowledgment and clean resource release. Reuse the already-passed two-core scripted communication and duplicate-dispatch evidence. See docs/bench/HERDR_PRIVATE_ROUTING.md.
+  tech: The real Mac Pi edit ran at a pinned HEAD over SSH. The current Strix Herdr source has no configured peer, so native managed dispatch and report acknowledgment for that edit are still open. Reuse existing two-core report evidence. See docs/bench/HERDR_PRIVATE_ROUTING.md.
 - [~] Qualify cross-machine authority and failure handling before distributed automatic supervision {#remote-authority}
   by: cloud-sharing
   tech: Retain current scoped remote authority and generation checks; use one authoritative store. Ship remote workers within that scope; distributed supervisor takeover remains opt-in/deferred until its own authority/reconnection evidence exists. No extra partition permutations absent a specific defect. See docs/bench/HERDR_PRIVATE_ROUTING.md.

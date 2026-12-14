@@ -1064,7 +1064,10 @@ its own report. The replay refused the stale generation-3 preflight, an
 altered published prefix, and a different existing thread. Both report
 acknowledgments survived, and both successful launches removed their
 private receipt directories. Each replay used 26 scripted loopback requests.
-Natural provider quota transitions and automatic resume remain open.
+The verified delivery scope is explicitly approved handback to the original
+session. Use the existing controller and scoped acknowledgment, with automatic
+resume and distributed takeover disabled. Natural provider quota transitions
+remain open.
 
 An operator or separately approved controller can use `hos-cloud-resume
 --once` after an explicit claim. Supply the exact resume scope, an

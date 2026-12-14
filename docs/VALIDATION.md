@@ -914,3 +914,15 @@ The listener stopped and the Mac accelerator lease released. This
 qualifies the bounded fallback. The selected native oQh run remains
 separate. Receipt SHA-256
 `bb63a4c1cf16e40c7446cafcfff81a2fedd5a93abebf7495fad5c67855ff91ed`.
+
+## Daily Pi workflow, 2026-12-14
+
+The installed Strix Q4/MTP worker repaired the Gemma observer collector
+in a scoped checkout at `9ab4db1`. Its initial turn and `hos steer`
+follow-up used the same native Pi session. The old collector rejected the
+sealed Mac log. The repaired collector recovered exactly the 73 characters
+reported by the runner, and its focused tests passed. The worker exited
+and released its GPU lease. The supervisor stored and acknowledged the
+acceptance receipt using the installed controller in a private ledger.
+The standalone assignment retains its native transcript and log.
+A worker-originated managed report was outside this assignment path.

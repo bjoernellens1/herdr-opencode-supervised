@@ -11,12 +11,13 @@ hos cancel NAME                     # stop worker, release lease, unload model
 hc attach NAME                      # watch the terminal (ctrl+\ detaches); optional
 ```
 
-Pi assignments show startup, tool activity and assistant messages in their
-Herdr terminal as they run. Type a message and press Enter in that terminal
-to steer the active Pi turn within its existing scope. Ctrl+C cancels the
-assignment. The same events are available from `hos logs NAME --follow`.
-To resume a completed turn, use `hos steer NAME "message"` from the
-supervisor terminal. It resumes the assignment's pinned Pi session.
+Open a Pi assignment's Herdr terminal to use Pi's native coding interface.
+Pi's editor accepts steering and queued follow-ups while the assignment is
+active. HOS keeps the same writable-file scope and releases the accelerator
+when the assignment and queued work settle. Use `hos logs NAME --follow`
+for the separate event log, and `hos steer NAME "message"` to resume the
+assignment's pinned session after it exits. `hos cancel NAME` stops a running
+assignment from the supervisor terminal.
 
 ## How the lease stays correct
 

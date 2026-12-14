@@ -26,6 +26,7 @@ import struct
 import subprocess as sp
 import sys
 import tempfile
+import termios
 import threading
 import time
 import urllib.request
@@ -1493,7 +1494,7 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
         if live_pane:
             print(f"Starting the {backend.upper()} Pi worker.", flush=True)
             if interactive_pane:
-                print("Type a message and press Enter to steer this Pi turn. Ctrl+C cancels the assignment.", flush=True)
+                print("Opening the native Pi terminal interface for this assignment.", flush=True)
             print(f"From a supervisor terminal, use hos steer {args.name} \"message\".", flush=True)
         track("starting", backend=backend)
         offset = log.stat().st_size if log.exists() else 0
@@ -1530,7 +1531,7 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
                       "Do not launch GPU/NPU jobs or background processes (accelerators are hidden from your shell).\n\n" + task)
             with contextlib.ExitStack() as output:
                 out = output.enter_context(log.open("a" if getattr(args, "log", None) else "x"))
-                if live_pane:
+                if live_pane and not interactive_pane:
                     output.enter_context(follow_pi_pane(log, offset))
                     output.callback(out.flush)
                 if harness == "pi":
@@ -1543,6 +1544,7 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
                         if interactive_pane:
                             pane_fd = os.dup(sys.stdin.fileno())
                             output.callback(os.close, pane_fd)
+                            output.callback(termios.tcsetattr, pane_fd, termios.TCSANOW, termios.tcgetattr(pane_fd))
                             command.extend(("--pane-fd", str(pane_fd)))
                             inherited.append(pane_fd)
                         if pi_intent is not None:
@@ -1579,9 +1581,9 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
                 except (ValueError, AttributeError):
                     continue
         text = "".join(snippets)[-4000:] or "No recognized text events; inspect the local log."
-        if not live_pane:
+        if not live_pane or interactive_pane:
             print("worker_report (untrusted, verify against diff/tests):")
-            print(text)
+            print(pane_text(text) if interactive_pane else text)
         if scoped_pi and rc == 0:
             finish_managed_pi(managed, root, pi_spec, text, pi_intent)
         if harness == "pi" and capture_pi is not None and rc == 0:
@@ -5496,6 +5498,10 @@ def render_event(line):
     tool = part.get("tool") if isinstance(part, dict) else None
     return f"[{event.get('type')}] {tool}" if tool else f"[{event.get('type')}]"
 
+def pane_text(text):
+    return "".join(char for char in text if char.isprintable() or char in "\n\t")
+
+
 @contextlib.contextmanager
 def follow_pi_pane(log, offset):
     """Render the current turn into its pane while retaining the event log."""
@@ -5509,8 +5515,7 @@ def follow_pi_pane(log, offset):
                 position = stream.tell()
                 line = stream.readline()
                 if line.endswith(b"\n") or (line and finished):
-                    view = render_event(line.decode(errors="replace"))
-                    safe = "".join(char for char in view if char.isprintable() or char in "\n\t")
+                    safe = pane_text(render_event(line.decode(errors="replace")))
                     if safe:
                         print(safe, flush=True)
                     continue

@@ -12,11 +12,13 @@ import json
 import os
 from pathlib import Path
 import pty
+import select
 import signal
 import struct
 import subprocess as sp
 import sys
 import tempfile
+import termios
 import threading
 import time
 import unittest
@@ -364,15 +366,16 @@ class PiWorkerTests(unittest.TestCase):
         input_fd, pane_fd = pty.openpty()
         for descriptor in (input_fd, pane_fd):
             self.stack.callback(os.close, descriptor)
-        accepted = threading.Event()
-        requests, accepted_during_request = [], []
+        requests = []
         typed = "Use the typed continuation marker"
+        fcntl.ioctl(pane_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+        finished = threading.Event()
+        screen = bytearray()
 
-        class Output(io.StringIO):
-            def write(self, text):
-                if "Pi accepted your message." in text:
-                    accepted.set()
-                return super().write(text)
+        def capture_terminal():
+            while not finished.is_set():
+                if select.select([input_fd], [], [], .1)[0]:
+                    screen.extend(os.read(input_fd, 65536))
 
         class FakeGufo(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -381,8 +384,8 @@ class PiWorkerTests(unittest.TestCase):
             def do_POST(self):
                 requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
                 if len(requests) == 1:
-                    os.write(input_fd, (typed + "\n").encode())
-                    accepted_during_request.append(accepted.wait(3))
+                    os.write(input_fd, (typed + "\r").encode())
+                    time.sleep(.15)
                     delta = {"tool_calls": [{"index": 0, "id": "pane-read", "type": "function",
                                              "function": {"name": "read", "arguments": '{"path":"target.txt"}'}}]}
                     reason = "tool_calls"
@@ -400,20 +403,25 @@ class PiWorkerTests(unittest.TestCase):
         with ThreadingHTTPServer(("127.0.0.1", 0), FakeGufo) as upstream:
             thread = threading.Thread(target=upstream.serve_forever)
             thread.start()
+            display = threading.Thread(target=capture_terminal)
+            display.start()
             relay = pi.model_relay
 
             def fixture(*args, target, **kwargs):
                 return relay(*args, target=(upstream.server_port, "/v1/chat/completions", {}), **kwargs)
 
             try:
-                output = Output()
-                with patch.object(pi, "model_relay", side_effect=fixture), tempfile.TemporaryFile() as logs:
+                output = io.StringIO()
+                with patch.object(pi, "model_relay", side_effect=fixture), tempfile.TemporaryFile(mode="w+") as logs:
                     result = pi.run(spec, "Read the sample.", output, logs, timeout=15, lease_fds=leases, pane_fd=pane_fd)
             finally:
+                finished.set()
+                display.join(2)
                 upstream.shutdown()
                 thread.join(2)
         self.assertEqual(result.status, 0)
-        self.assertEqual(accepted_during_request, [True])
+        self.assertIn(b"Read the sample.", screen)
+        self.assertIn(b"Report after typed guidance.", screen)
         self.assertIn(typed, json.dumps(requests[1]["messages"]))
         self.assertIn("Report after typed guidance.", output.getvalue())
 

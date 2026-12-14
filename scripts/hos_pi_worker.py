@@ -108,6 +108,32 @@ if effect != "allow":
     refuse()
 os.execvpe(args[0], args, os.environ)
 '''
+TUI_EVENTS = r'''
+export default function (pi) {
+    const emit = (event) => process.stderr.write("HOS_PI_EVENT " + JSON.stringify(event) + "\n");
+    for (const name of ["session_before_switch", "session_before_fork", "session_before_tree"]) {
+        pi.on(name, () => ({ cancel: true }));
+    }
+    pi.on("agent_start", () => emit({ type: "agent_start" }));
+    pi.on("message_end", ({ message }) => {
+        if (message.role === "assistant") {
+            const { stopReason, errorMessage, content } = message;
+            emit({ type: "message_end", message: { role: "assistant", stopReason, errorMessage,
+                content: content.filter(({ type }) => type === "text") } });
+        }
+    });
+    pi.on("tool_execution_start", ({ toolName }) => emit({ type: "tool_execution_start", toolName }));
+    pi.on("tool_execution_end", ({ toolName, isError, result }) => {
+        if (isError && (toolName === "edit" || toolName === "write")) {
+            emit({ type: "tool_execution_end", toolName, isError, result });
+        }
+    });
+    pi.on("agent_settled", ({ aborted }, ctx) => {
+        emit({ type: "agent_settled", aborted });
+        ctx.shutdown();
+    });
+}
+'''
 
 
 class PiBackend(Enum):
@@ -916,7 +942,7 @@ def snapshot_workspace(spec, view, policy, mounts, *, initial_images=False):
     return omitted, writable
 
 
-def sandbox(spec, control, argv, relay=None, *, writable=None, test_packages=()):
+def sandbox(spec, control, argv, relay=None, *, writable=None, test_packages=(), interactive=False):
     args = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled",
             "--die-with-parent", "--new-session", "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
             "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local", "--symlink", "usr/bin", "/bin",
@@ -930,7 +956,8 @@ def sandbox(spec, control, argv, relay=None, *, writable=None, test_packages=())
         require((control / "work" / path).is_file() and not (control / "work" / path).is_symlink(),
                 "Pi writable file was excluded by the workspace policy")
         args += ["--bind", f"/proc/self/fd/{descriptor}", "/work/" + str(path)]
-    env = {"HOME": "/home/pi", "LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "TERM": "dumb", "PI_OFFLINE": "1",
+    env = {"HOME": "/home/pi", "LANG": "C.UTF-8", "PATH": "/usr/bin:/bin",
+           "TERM": "xterm-256color" if interactive else "dumb", "PI_OFFLINE": "1",
            "PI_CODING_AGENT_DIR": "/agent", "XDG_CACHE_HOME": "/tmp", "XDG_STATE_HOME": "/tmp",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
            "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
@@ -1264,9 +1291,11 @@ def pi_notice(stream, session_id, text, kind="text"):
           file=stream, flush=True)
 
 
-def normalized_output(lines, stream, session_id):
+def normalized_output(lines, stream, session_id, *, require_settled=False):
     error = False
     reported = False
+    settled = False
+
     def emit(text, kind="text"):
         pi_notice(stream, session_id, text, kind)
 
@@ -1278,6 +1307,8 @@ def normalized_output(lines, stream, session_id):
         if not isinstance(row, dict):
             continue
         kind = row.get("type")
+        if kind == "agent_settled":
+            settled = row.get("aborted") is False
         if kind == "agent_start":
             emit("Pi is running the assignment.", "pi_progress")
         elif kind == "tool_execution_start" and row.get("toolName") in (*BASE_TOOLS, "edit", "write"):
@@ -1305,77 +1336,38 @@ def normalized_output(lines, stream, session_id):
             emit(text)
     if not reported and not error:
         emit("Pi ended without a final assistant report. Assignment failed.")
-    return error or not reported
+    if require_settled and not settled:
+        emit("Pi closed before the assignment settled.")
+    return error or not reported or (require_settled and not settled)
 
 
-def pi_event_lines(child, deadline, timeout, *, pane_fd=None, initial=None, notice=None):
-    """Read native output incrementally without spooling tool output to disk."""
-    fd = child.stdout.fileno()
+def pi_event_lines(stream, args, deadline, timeout, *, diagnostics=None):
+    """Read native events incrementally from the headless or terminal channel."""
+    fd = stream.fileno()
     pending = b""
-    pane_pending = b""
-    started = False
-    sequence = 0
-    requests = {}
+    prefix = b"HOS_PI_EVENT "
 
-    def send(command, **fields):
-        nonlocal sequence
-        sequence += 1
-        request = str(sequence)
-        payload = {"id": request, "type": command, **fields}
-        child.stdin.write(json.dumps(payload).encode() + b"\n")
-        child.stdin.flush()
-        requests[request] = command
+    def event(line):
+        if diagnostics is None:
+            return line
+        if line.startswith(prefix):
+            return line[len(prefix):]
+        print(line.decode(errors="replace"), file=diagnostics, flush=True)
+        return b""
 
-    if initial is not None:
-        send("prompt", **initial)
     while True:
         remaining = deadline - time.monotonic()
-        inputs = [fd] + ([pane_fd] if pane_fd is not None and started else [])
-        ready = select.select(inputs, [], [], remaining)[0] if remaining > 0 else []
-        if not ready:
-            raise sp.TimeoutExpired(child.args, timeout)
-        if fd in ready:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                require(initial is None, "Pi RPC closed before the assignment settled")
-                if pending:
-                    yield pending
-                return
-            *lines, pending = (pending + chunk).split(b"\n")
-            require(len(pending) <= MAX_JSON and all(len(line) <= MAX_JSON for line in lines),
-                    "Pi emitted a native event beyond the supported size")
-            for line in lines:
-                row = json.loads(line) if initial is not None else None
-                if isinstance(row, dict) and row.get("type") == "response":
-                    expected = requests.pop(row.get("id"), None)
-                    require(expected is not None and row.get("command") == expected,
-                            "Pi returned an unexpected assignment RPC response")
-                    if expected == "prompt":
-                        require(row.get("success") is True and row.get("data", {}).get("disposition") == "started",
-                                "Pi did not start the approved assignment")
-                        started = True
-                    else:
-                        notice("Pi accepted your message." if row.get("success") is True else "Pi declined your message.")
-                elif isinstance(row, dict) and row.get("type") == "agent_settled":
-                    require(started and row.get("aborted") is False, "Pi assignment did not settle normally")
-                    return
-                else:
-                    yield line
-        if pane_fd in ready:
-            chunk = os.read(pane_fd, 4096)
-            if not chunk:
-                pane_fd = None
-                continue
-            *lines, pane_pending = (pane_pending + chunk).split(b"\n")
-            require(len(pane_pending) <= 32000, "Pi pane input exceeds the supported size")
-            for line in lines:
-                message = line.decode(errors="replace").strip()
-                if message and len(line) <= 32000 and len(requests) < 4 and all(
-                    char.isprintable() or char == "\t" for char in message
-                ):
-                    send("steer", message=message)
-                elif message:
-                    notice("Pi did not accept that pane input.")
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            raise sp.TimeoutExpired(args, timeout)
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            if pending:
+                yield event(pending)
+            return
+        *lines, pending = (pending + chunk).split(b"\n")
+        require(len(pending) <= MAX_JSON and all(len(line) <= MAX_JSON for line in lines),
+                "Pi emitted a native event beyond the supported size")
+        yield from map(event, lines)
 
 
 def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fds=(), shared_registration=None,
@@ -1444,35 +1436,34 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
         tools = BASE_TOOLS + (("edit", "write") if spec.writable_files else ())
         selector = ["--session", "/session/" + previous.name] if previous is not None else ["--session-id", session_id]
         interactive = pane_fd is not None
-        initial = None
-        if interactive:
-            initial = {"message": prompt, "images": [
-                {"type": "image", "mimeType": "image/png",
-                 "data": base64.b64encode((control / "images" / Path(argument).name).read_bytes()).decode()}
-                for argument in file_arguments
-            ]}
-        cli = [*pi, "--mode", "rpc" if interactive else "json", "--provider", "hos", "--model", model_id(spec), "--thinking", spec.effort,
+        cli = [*pi, "--provider", "hos", "--model", model_id(spec), "--thinking", spec.effort,
                "--append-system-prompt", "/control/role.txt", "--session-dir", "/session", *selector,
                "--tools", ",".join(tools), "--offline", "--no-approve", "--no-extensions",
                "--extension", "/control/hos-numbered-read.mjs", "--no-skills",
                "--no-mcp", "--no-context-files", "--no-prompt-templates", "--no-themes"]
-        if not interactive:
-            cli.extend([*file_arguments, "--", prompt])
+        if interactive:
+            (control / "hos-terminal-events.mjs").write_text(TUI_EVENTS)
+            cli.extend(("--extension", "/control/hos-terminal-events.mjs"))
+        else:
+            cli.extend(("--mode", "json"))
+        cli.extend([*file_arguments, "--", prompt])
         relay = Path(directory) / "model.sock"
         with model_relay(relay, spec, tools, session_id, timeout, target=target, image_digests=image_digests,
                          require_images=bool(file_arguments)):
-            command = sandbox(spec, control, cli, relay, writable=writable, test_packages=test_packages)
-            child = sp.Popen(command, stdin=sp.PIPE if interactive else sp.DEVNULL,
-                             stdout=sp.PIPE, stderr=stderr, env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
+            command = sandbox(spec, control, cli, relay, writable=writable, test_packages=test_packages,
+                              interactive=interactive)
+            child = sp.Popen(command, stdin=pane_fd if interactive else sp.DEVNULL,
+                             stdout=pane_fd if interactive else sp.PIPE,
+                             stderr=sp.PIPE if interactive else stderr,
+                             env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
                              pass_fds=tuple(writable.values()))
             deadline = time.monotonic() + timeout
+            events = child.stderr if interactive else child.stdout
             try:
-                def notice(message):
-                    pi_notice(stdout, session_id, message, "pi_progress")
-
-                events = pi_event_lines(child, deadline, timeout, pane_fd=pane_fd, initial=initial, notice=notice)
-                error = normalized_output(events, stdout, session_id)
-                status = (child.poll() or 0) if interactive else child.wait(timeout=max(0, deadline - time.monotonic()))
+                lines = pi_event_lines(events, child.args, deadline, timeout,
+                                       diagnostics=stderr if interactive else None)
+                error = normalized_output(lines, stdout, session_id, require_settled=interactive)
+                status = child.wait(timeout=max(0, deadline - time.monotonic()))
             except PiWriteBlocked:
                 error = True
                 status = 1
@@ -1480,8 +1471,6 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
                 error = True
                 status = 124
             finally:
-                if child.stdin is not None:
-                    child.stdin.close()
                 if child.poll() is None:
                     child.terminate()
                     try:
@@ -1489,7 +1478,7 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
                     except sp.TimeoutExpired:
                         child.kill()
                         child.wait()
-                child.stdout.close()
+                events.close()
         attested = native_session(sessions, session_id)
         if previous is not None:
             require(attested == previous and transcript_prefix(attested, prefix[0]) == prefix,

@@ -75,7 +75,7 @@ def fake_hc(root, args):
         return {"core": {"id": CORE}}
     if args[:1] == ["get"] and args[1] in ("t1", "t2"):
         return json.loads((root / (args[1] + ".json")).read_text())
-    if args[:4] == ["send", "--json", "--", "t2"] and args[4:] == [TASK]:
+    if args[:4] == ["send", "--json", "--", f"{CORE}/t2"] and args[4:] == [TASK]:
         with (root / "native-effects").open("a") as stream:
             stream.write("send t2\n")
         return {"turn": 7}

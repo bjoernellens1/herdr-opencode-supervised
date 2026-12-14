@@ -122,7 +122,7 @@ def recover_send(root, worker, env, native, controller, attempt, *, before_deliv
     digest = sha(json_bytes({"spawn_action_id": SPAWN, "reference": reference, "message_sha256": sha(MESSAGE.encode())}))
     approval = (SEND, *local_pin, "--kind", "send", "--target", target, "--payload-sha256", digest)
     controller("action-approve", *approval)
-    send_argv = ("send", "--json", "--", address, MESSAGE)
+    send_argv = ("send", "--json", "--", f"{core}/{address}", MESSAGE)
     if before_delivery:
         original_turn = observe_worker()["turn"]
         wrapper, dispatches = install_pre_delivery_send_checkpoint(root, env["HOS_HC"], send_argv)

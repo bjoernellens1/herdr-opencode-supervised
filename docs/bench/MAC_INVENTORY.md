@@ -452,6 +452,23 @@ with the pinned 0.8B files, the verified offline Swift runner and a fresh
 private state directory. A claim that was interrupted after launch remains
 unresolved until inspected. The result SHA-256 is `ce5b50e9f73cb2155814cc3b6a54940c514de6909041774e16df7670d6c36d3f`.
 
+#### Private warm Core ML process and idle eviction
+
+On the M5 Pro, one pinned Qwen3.5-0.8B MLKV process answered independent
+40-token requests with the exact `LIME` and `MINT` markers. The second
+request carried the first marker as a decoy. Both used the same native
+process and model instance, and the requests took 0.785 and 0.783 seconds.
+The idle timer fired after 3.002 seconds. The child exited cleanly and the
+fixture reaped it and released its scratch space and accelerator lease.
+
+Build the pinned Swift runner with the offline smoke procedure above,
+then use `mac-mlkv-smoke.py warm --approved-private-warm-markers` with
+the verified model, tokenizer, runner digest and a fresh evidence path.
+The normal pressure and owned-lease guards apply throughout. This
+qualifies a bounded warm lifecycle. Placement for this run, unattended
+serving and observer quality remain open. The receipt SHA-256 is
+`5b70f73c0d0583509d8012e4cd920669b5873a744ceeaf833fc9f2d0573eb005`.
+
 The original Qwen3.5-2B control also passed after all its files were
 reverified. It returned `Paris.` with 16 token IDs in 9.804 seconds
 including compilation and loading. Native pressure stayed normal

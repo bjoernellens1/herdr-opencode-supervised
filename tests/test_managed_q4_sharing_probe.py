@@ -320,6 +320,15 @@ class ManagedQ4SharingProbeTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "process arguments differ"):
             probe.verify_gpu_process(gpu, "q4", env, launch + ["--sessions", "2"], home, None, relative)
 
+    def test_native_watchdog_requires_one_exact_process_flag(self):
+        command = ["gufo", "serve", "llm"]
+        flag = ["--stall-timeout-ms", "300000"]
+        probe.verify_native_watchdog(command + flag, 300000)
+        for bad in (command, command + flag[:-1], command + flag + flag, command + flag + flag[:-1],
+                    command + ["--stall-timeout-ms", "60000"]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeError, "approved native watchdog timeout"):
+                probe.verify_native_watchdog(bad, 300000)
+
 
 if __name__ == "__main__":
     unittest.main()

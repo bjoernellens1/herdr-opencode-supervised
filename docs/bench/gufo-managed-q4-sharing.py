@@ -259,10 +259,18 @@ def verify_gpu_process(gpu, invocation, process_env, argv, home, override, relat
                 for flag, value in expected.items()), "the running GPU process arguments differ from the frozen profile")
 
 
+def verify_native_watchdog(argv, expected_ms):
+    flags = [value for option, value in zip(argv, argv[1:]) if option == "--stall-timeout-ms"]
+    require(argv.count("--stall-timeout-ms") == 1 and flags == [str(expected_ms)],
+            "the exact Gufo process did not receive the approved native watchdog timeout")
+
+
 def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cache=False,
                process_loss=None, shared_pi=None, opencode_loss=None, operator_default=False, inflight_pi=None,
-               codex_ack=None, claude_pi=None, codex_pi=None):
-    require(sum(bool(mode) for mode in (cancel_pending, process_loss, shared_pi, opencode_loss, inflight_pi, claude_pi, codex_pi)) <= 1,
+               codex_ack=None, claude_pi=None, codex_pi=None, native_watchdog_ms=None):
+    watchdog = native_watchdog_ms is not None
+    require(sum(bool(mode) for mode in (cancel_pending, process_loss, shared_pi, opencode_loss, inflight_pi,
+                                        claude_pi, codex_pi, watchdog)) <= 1,
             "choose one managed sharing benchmark mode")
     dispatch_pi = claude_pi or codex_pi
     native_pi = process_loss or shared_pi or inflight_pi or dispatch_pi
@@ -279,8 +287,9 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
             "ordinary cloud dispatch requires hos experiment --managed-gateway")
     agent_fd = None
     if inherited_agent_slot is not None:
-        require(shared_pi or inflight_pi or dispatch_pi,
-                "hos experiment --managed-gateway requires the healthy --shared-pi arm, Pi handback or ordinary cloud dispatch")
+        require(shared_pi or inflight_pi or dispatch_pi or watchdog,
+                "hos experiment --managed-gateway requires the healthy --shared-pi arm, Pi handback, ordinary cloud "
+                "dispatch or --native-watchdog-ms")
         agent_fd = hos["require_managed_gateway_experiment_fd"](inherited_agent_slot)
     if inflight_pi:
         handback = runpy.run_path(str(Path(__file__).with_name("gufo-managed-pi-handback.py")))
@@ -306,6 +315,15 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
 
     initial_gateway = gateway_epoch()
     gateway_env = process_environment(initial_gateway[1])
+    if watchdog:
+        preflight = runpy.run_path(str(Path(__file__).with_name("gufo-managed-worker-preflight.py")))
+        installed = hos["HOME"] / ".local/lib/herdr-opencode-supervised"
+        for name in ("hos", "hos-gateway", "gpu-server"):
+            require((installed / name).read_bytes() == (ROOT / "scripts" / name).read_bytes(),
+                    f"the installed {name} differs from the checked-out benchmark release")
+        command = Path(f"/proc/{initial_gateway[1]}/cmdline").read_bytes().split(b"\0")
+        require(os.fsencode(installed / "hos-gateway") in command,
+                "the running gateway does not use the installed entry point")
     asset_options = {"scoped": True} if inflight_pi or dispatch_pi else {}
     if codex_ack or dispatch_pi:
         asset_options["cloud_resume"] = True
@@ -352,6 +370,10 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
     os.environ["HOS_HOST_ENV"] = str(profile)
     os.environ.pop("HOS_WARM_TTL", None)
     env = hos["host_env"]()
+    if watchdog:
+        require(60000 <= native_watchdog_ms <= 2147483647
+                and hos["gpu_stall_timeout_ms"](env) == native_watchdog_ms,
+                "the selected profile does not match the requested positive native watchdog timeout")
     require(not operator_default or env.get("HOS_GPU_WORKER_HARNESS") == "pi",
             "the selected profile must opt in to the Pi operator default")
     if verify_overflow:
@@ -376,7 +398,7 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                 and hos["lease_status"]("gpu") == "free" and not hos["preempt_requested"]("gpu")
                 and not hos["shared_active"]("gpu"), "GPU lane is not cold, free and unreserved")
         hos["assert_off"]("gpu")
-        if native_worker:
+        if native_worker or watchdog:
             holders = subprocess.run(["/usr/bin/fuser", "/dev/kfd"], capture_output=True, timeout=5)
             require(holders.returncode == 1 and not (holders.stdout or holders.stderr),
                     "the cold GPU has unrelated or unverifiable HIP holders")
@@ -447,7 +469,20 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                     counts["task_id"] = hos["telemetry_json"](slots)[0].get("id_task")
                 return counts
 
-            if dispatch_pi:
+            if watchdog:
+                owner = hos["pi_shared_gpu_identity"]()
+                require(owner["unit"][0] == invocation, "Gufo belongs to a different unit invocation")
+                native_pid = owner["gufo"][1]
+                argv = os.fsdecode(Path(f"/proc/{native_pid}/cmdline").read_bytes()).rstrip("\0").split("\0")
+                verify_native_watchdog(argv, native_watchdog_ms)
+                require(hos["pi_shared_gpu_identity"]() == owner, "Gufo changed during watchdog attestation")
+                result = marker_request(gateway_port, f"HOS-WATCHDOG-A-{nonce}", records=64, minimum_tokens=256)
+                counts = sample()
+                require(hos["pi_shared_gpu_identity"]() == owner
+                        and all(counts[key] == 0 for key in ("active", "processing", "pending")),
+                        "the attested Gufo invocation changed or did not drain after the marker")
+                result.update(native_watchdog_ms=native_watchdog_ms, timer_expiry_exercised=False)
+            elif dispatch_pi:
                 cli = {"claude" if claude_pi else "codex": supervisor_cli}
                 result = exercise_ordinary(restart=preflight["RESTART"], hos=hos, installed=installed, hc=hc,
                                            package=executable, profile=profile, runtime=runtime, invocation=invocation,
@@ -480,7 +515,7 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
                     else:
                         result = measure_pair(sample, lambda marker: marker_request(gateway_port, marker), nonce)
             require(not hos["shared_active"]("gpu"), "shared worker registration remains after the probe")
-            require_idle_unreserved = bool(shared_pi or opencode_loss or inflight_pi or dispatch_pi)
+            require_idle_unreserved = bool(shared_pi or opencode_loss or inflight_pi or dispatch_pi or watchdog)
         finally:
             # Release the registration before waiting. The gateway owns the model and unloads through its normal TTL.
             def assert_released():
@@ -501,6 +536,8 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
             result["request_ids_verified_after_unload"] = True
             if agent_fd is not None:
                 result["managed_gateway_experiment_agent_slot"] = True
+        if watchdog:
+            result["request_id"], = preflight["RESTART"]["request_ids"](invocation, 1)
         if opencode_loss:
             for leg in ("old", "replacement"):
                 identifiers = result[f"{leg}_request_ids"]
@@ -534,6 +571,7 @@ def main():
     parser.add_argument("--approved-managed-window", action="store_true", help="confirm a dedicated live HOS benchmark window")
     parser.add_argument("--profile", type=Path, help="optionally assert the absolute profile path selected by both units")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--native-watchdog-ms", type=int, help="attest a positive timeout in Gufo and verify one marker")
     modes.add_argument("--cancel-pending", action="store_true", help="qualify cancellation of one queued request")
     parser.add_argument("--verify-overflow", action="store_true", help="also require 429 from a private one-request queue")
     modes.add_argument("--process-loss", action="store_true", help="cut only the test Gufo process during a native Pi turn")
@@ -601,6 +639,8 @@ def main():
             extra_mode["claude_pi"] = (args.hc, args.pi_prefix, args.pi_claude_dispatch)
         if args.pi_codex_dispatch:
             extra_mode["codex_pi"] = (args.hc, args.pi_prefix, args.pi_codex_dispatch)
+        if args.native_watchdog_ms is not None:
+            extra_mode["native_watchdog_ms"] = args.native_watchdog_ms
         report = live_probe(args.profile, args.cancel_pending, args.verify_overflow,
                             process_loss=process_loss, shared_pi=shared_pi, operator_default=args.operator_default,
                             **extra_mode)

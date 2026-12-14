@@ -56,6 +56,7 @@ MAX_IDLE_SECONDS = 86400
 IDLE_ENV = "HOS_MAC_GPU_IDLE_SECONDS"
 OMLX_EXECUTABLE = "oMLX.app/Contents/Resources/Python/cpython-3.11/bin/python3.11"
 GENERATION = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
+RECOVERY_PHASES = ("ready", "retiring", "reconciling")
 
 
 class CleanupFailed(RuntimeError):
@@ -735,29 +736,53 @@ class LaunchAgent:
             "leases": leases,
         }, durable=True)
 
+    def read_recovery(self, profile):
+        record = read_json(self.recovery_file)
+        if (not isinstance(record, dict) or set(record) != {
+                "version", "generation", "target", "runs", "phase", "profile_sha256", "plist_sha256", "supervisor",
+                "listener", "scratch", "scratch_identity", "mount_device", "leases"}
+                or type(record["version"]) is not int or record["version"] != 1
+                or not isinstance(record["generation"], str) or not GENERATION.fullmatch(record["generation"])
+                or record["phase"] not in RECOVERY_PHASES
+                or record["target"] != self.target or type(record["runs"]) is not int or record["runs"] < 1
+                or record["profile_sha256"] != digest(self.profile_file) or record["plist_sha256"] != digest(self.plist)
+                or profile["adapter"] != str(ADAPTER) or profile["adapter_sha256"] != digest(ADAPTER)):
+            raise ValueError("the private recovery receipt is incomplete or changed")
+        return record
+
+    def record_retirement(self, profile, scratch, pid, generation):
+        if not self.ready_file.exists() and not self.ready_file.is_symlink():
+            return
+        try:
+            record = self.read_recovery(profile)
+            verified_scratch, _ = self.recovery_resources(profile, record)
+            if (record["phase"] != "ready" or record["generation"] != generation
+                    or record["supervisor"]["pid"] != os.getpid() or record["listener"]["pid"] != pid
+                    or verified_scratch != scratch or not listener_is_absent(profile["port"])):
+                raise ValueError("the exact generation or its retired listener is unverified")
+            # The child has been reaped. Record the start of teardown before
+            # removing any journaled resource that an interrupted run may need to reconcile.
+            record["phase"] = "retiring"
+            write_json(self.recovery_file, record, durable=True)
+        except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
+            raise CleanupFailed("could not checkpoint the exact Mac GPU retirement") from exc
+
     def reconcile(self, profile, generation):
         approved = None
         try:
-            record = read_json(self.recovery_file)
-            if (not isinstance(record, dict) or set(record) != {
-                    "version", "generation", "target", "runs", "phase", "profile_sha256", "plist_sha256", "supervisor",
-                    "listener", "scratch", "scratch_identity", "mount_device", "leases"}
-                    or type(record["version"]) is not int or record["version"] != 1
-                    or not isinstance(record["generation"], str) or not GENERATION.fullmatch(record["generation"])
-                    or record["phase"] not in ("ready", "reconciling")
-                    or record["target"] != self.target or type(record["runs"]) is not int or record["runs"] < 1
-                    or record["profile_sha256"] != digest(self.profile_file) or record["plist_sha256"] != digest(self.plist)
-                    or profile["adapter"] != str(ADAPTER) or profile["adapter_sha256"] != digest(ADAPTER)):
-                raise ValueError("the private recovery receipt is incomplete or changed")
+            record = self.read_recovery(profile)
             approved = record["generation"]
             if generation is not None and generation != approved:
                 raise ValueError("the explicitly approved recovery generation does not match")
-            resources = self.recovery_resources(profile, record)
+            scratch, device = self.recovery_resources(profile, record)
+            self.prove_generation_gone(profile, record, scratch)
+            time.sleep(0.25)
+            self.prove_generation_gone(profile, record, scratch)
             if generation is not None:
-                if record["phase"] == "ready":
+                if record["phase"] != "reconciling":
                     record["phase"] = "reconciling"
                     write_json(self.recovery_file, record, durable=True)
-                self.settle_generation(profile, record, *resources)
+                self.settle_generation(profile, record, scratch, device)
                 return {"state": "reconciled", "generation": approved}
             return {"state": "reconcilable", "generation": approved}
         except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
@@ -780,7 +805,7 @@ class LaunchAgent:
             raise ValueError("the recovery scratch or image device receipt is invalid")
         scratch = self.state / record["scratch"]
         mount = scratch / "image"
-        resuming = record["phase"] == "reconciling"
+        resuming = record["phase"] in ("retiring", "reconciling")
         active = {"supervisor_pid": owner["pid"], "port": profile["port"], **idle_fields(profile)}
         if (owner["pid"] == leaf["pid"] or leaf["parent"] != owner["pid"]
                 or leaf["executable"] != str(mount / OMLX_EXECUTABLE)):
@@ -802,9 +827,6 @@ class LaunchAgent:
         for claim, path in zip(claims, paths):
             if not resuming or path.exists() or path.is_symlink():
                 verify_lease(claim, path, record["generation"])
-        self.prove_generation_gone(profile, record, scratch)
-        time.sleep(0.25)
-        self.prove_generation_gone(profile, record, scratch)
         return scratch, device
 
     def prove_generation_gone(self, profile, record, scratch):
@@ -846,7 +868,7 @@ class LaunchAgent:
         # Fence that attempted native launch even if it exits before inspection.
         if self.recovery_file.exists():
             record = read_json(self.recovery_file)
-            if isinstance(record, dict) and record.get("phase") in ("ready", "reconciling"):
+            if isinstance(record, dict) and record.get("phase") in RECOVERY_PHASES:
                 record["phase"] = "conflict"
                 write_json(self.recovery_file, record, durable=True)
         raise RuntimeError("previous Mac GPU run has unresolved state")
@@ -879,8 +901,8 @@ class LaunchAgent:
         finally:
             if clean:
                 self.ready_file.unlink(missing_ok=True)
-                self.recovery_file.unlink(missing_ok=True)
                 self.active_file.unlink()
+                self.recovery_file.unlink(missing_ok=True)
 
     def run_model(self, profile, active, stopping, generation, leases):
         paths = validate_inputs(profile, hashes=True, stopping=stopping)
@@ -912,6 +934,7 @@ class LaunchAgent:
             finally:
                 stop_child(proc)
                 verify_runtime_stopped(scratch, proc.pid)
+                self.record_retirement(profile, scratch, proc.pid, generation)
         except CleanupFailed:
             clean = False
             raise

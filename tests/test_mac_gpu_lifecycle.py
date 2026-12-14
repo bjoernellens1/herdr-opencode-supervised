@@ -566,6 +566,94 @@ class MacGpuLifecycle(unittest.TestCase):
         effects.assert_not_called()
         self.assertFalse(any(path.exists() for path in (native, compat, *self.agent.run_records())))
 
+    def test_native_retirement_checkpoint_allows_reconcile_after_late_lease_failure(self):
+        profile = self.prepare()
+        native = self.root / "native-mac-accelerator.lease"
+        compat = self.root / ".qwen4-ane-coexistence-lock"
+        foreign_lock = self.root / "foreign-lock"
+        foreign_lock.mkdir(mode=0o700)
+        foreign_scratch = self.root / "foreign-scratch"
+        foreign_scratch.mkdir(mode=0o700)
+        proc = SimpleNamespace(pid=437)
+        owner_pid = os.getpid()
+        mount = None
+        attached = False
+        real_release = MAC.release_lease
+        stopped = []
+
+        def image_command(*args, **kwargs):
+            nonlocal mount, attached
+            if args[:2] == (MAC.HDIUTIL, "attach"):
+                mount = Path(args[args.index("-mountpoint") + 1])
+                attached = True
+            else:
+                self.assertEqual(args, (MAC.HDIUTIL, "detach", str(mount)))
+                self.assertEqual(stopped, [proc, (mount.parent, proc.pid)])
+                self.assertEqual(MAC.read_json(self.agent.recovery_file)["phase"], "retiring")
+                self.assertTrue(mount.is_dir() and native.is_dir() and compat.is_dir())
+                attached = False
+            return self.output()
+
+        def stamp(pid, _):
+            return {"pid": pid, "parent": 1 if pid == owner_pid else owner_pid,
+                    "born": "2026-12-14T01:53:13", "executable": "/pinned/python" if pid == owner_pid else
+                    str(mount / MAC.OMLX_EXECUTABLE)}
+
+        def watch(_proc, active, _stopping, *, attest):
+            attest()
+            MAC.write_json(self.agent.ready_file, {**active, "pid": proc.pid})
+            raise RuntimeError("simulated oMLX exit after readiness")
+
+        def release(claim):
+            if claim["path"] == str(native):
+                self.assertFalse(attached or mount.parent.exists() or compat.exists())
+                raise MAC.CleanupFailed("simulated failure releasing the native lease")
+            real_release(claim)
+
+        def running_job(*, with_runs=False):
+            return {"pid": owner_pid, "runs": 1} if with_runs else {"pid": owner_pid}
+
+        with patch.object(MAC, "benchmark_lease", return_value=native), \
+                patch.object(MAC, "image_attachment", side_effect=lambda *_: "/dev/disk99s1" if attached else None):
+            with patch.object(self.agent, "job", side_effect=running_job), \
+                    patch.object(MAC.signal, "signal"), patch.object(MAC, "memory_pressure", return_value=1), \
+                    patch.object(MAC, "command", side_effect=image_command), patch.object(MAC, "stage_splash"), \
+                    patch.object(MAC, "verify_signature", return_value=True), patch.object(MAC, "write_settings"), \
+                    patch.object(MAC.sp, "Popen", return_value=proc), patch.object(MAC, "process_stamp", side_effect=stamp), \
+                    patch.object(self.agent, "watch_model", side_effect=watch), \
+                    patch.object(MAC, "stop_child", side_effect=stopped.append), \
+                    patch.object(MAC, "verify_runtime_stopped", side_effect=lambda *args: stopped.append(args)), \
+                    patch.object(MAC, "listener_is_absent", return_value=True), \
+                    patch.object(MAC, "release_lease", side_effect=release):
+                with self.assertRaisesRegex(MAC.CleanupFailed, "failure releasing the native lease"):
+                    self.agent.serve(profile)
+
+            evidence = self.agent.recovery_file.read_bytes()
+            generation = json.loads(evidence)["generation"]
+            self.assertTrue(native.is_dir())
+            with self.dead_generation(), patch.object(MAC, "command") as effects:
+                for other_job in (None, {"pid": None, "runs": 2}):
+                    with patch.object(self.agent, "job", return_value=other_job):
+                        self.assertEqual(self.agent.reconcile(profile, None)["state"], "blocked")
+                        with self.assertRaisesRegex(ValueError, "absent or replaced"):
+                            self.agent.reconcile(profile, generation)
+                foreign_lock.rename(compat)
+                self.assertEqual(self.agent.reconcile(profile, None)["state"], "blocked")
+                with self.assertRaisesRegex(ValueError, "lease does not belong"):
+                    self.agent.reconcile(profile, generation)
+                compat.rename(foreign_lock)
+                foreign_scratch.rename(mount.parent)
+                with self.assertRaisesRegex(ValueError, "scratch directory changed identity"):
+                    self.agent.reconcile(profile, generation)
+                mount.parent.rename(foreign_scratch)
+                self.assertEqual(self.agent.recovery_file.read_bytes(), evidence)
+                self.assertEqual(self.agent.reconcile(profile, None), {"state": "reconcilable", "generation": generation})
+                self.assertEqual(self.agent.reconcile(profile, generation), {"state": "reconciled", "generation": generation})
+                effects.assert_not_called()
+        self.assertFalse(any(path.exists() for path in (native, compat, *self.agent.run_records())))
+        self.assertTrue(foreign_lock.is_dir() and foreign_scratch.is_dir())
+        self.assertEqual(self.agent.prepared(), profile)
+
     def test_conflicting_native_launch_invalidates_stale_journal_and_keeps_old_ownership(self):
         profile, generation, scratch = self.recovery_fixture()
         native, compat = MAC.lease_paths(self.model)

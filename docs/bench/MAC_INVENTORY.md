@@ -805,6 +805,29 @@ The successful candidate waits for the first ready receipt after its
 explicit kickstart, then uses the full process and health checks. Whole-host
 sleep, reboot and incomplete pre-readiness receipts retain separate gates.
 
+#### Reconcile an interruption during input hashing
+
+The adapter records the exact launchd supervisor and both lease claims
+before hashing assets. It closes the preparing phase durably before any
+scratch, mount or child operation. An incomplete staging phase remains
+fenced. Reconciliation during the preparing phase requires the same idle
+registration and two clean observations of the old supervisor, private
+port and absent runtime scratch.
+
+On the M5 Pro, the private fixture paused its verified supervisor while
+the preparing receipt was still current, confirmed there was no private
+scratch, mount or listener, and interrupted only that exact supervisor.
+The idle registration retained both leases. Explicit reconciliation
+released them, and a cold restart advanced the same job from run 1 to 2.
+Rollback released the new listener and both leases. The temporary image
+was removed. The fixture used zero inference requests and exposes this
+test through `--approved-private-preparing-loss`. The receipt SHA-256 is
+`74ff778a7dad7a28ad3bce311954a66fad065bd8c22c1ee4013fe956b6789ebe`.
+
+The first attempt hit the previous eight-second launchctl timeout after
+reconciliation. The successful candidate allows up to 30 seconds for
+kickstart within the original 240-second readiness deadline.
+
 #### Matched native oMLX speculation benchmark
 
 [The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the

@@ -94,6 +94,11 @@ CREATE TABLE IF NOT EXISTS cloud_session_continuations(
     project TEXT NOT NULL, generation INTEGER NOT NULL, attempt TEXT NOT NULL,
     checkpoint_sequence INTEGER NOT NULL, enrollment TEXT NOT NULL, original_generation INTEGER NOT NULL,
     PRIMARY KEY(project, generation), CHECK (original_generation >= 1 AND original_generation < generation - 1));
+CREATE TABLE IF NOT EXISTS cloud_resume_launches(
+    project TEXT NOT NULL, generation INTEGER NOT NULL, holder TEXT NOT NULL, provider TEXT NOT NULL,
+    attempt TEXT NOT NULL, checkpoint_sequence INTEGER NOT NULL, enrollment TEXT NOT NULL, session TEXT NOT NULL,
+    approval_sha256 TEXT NOT NULL, launch_sha256 TEXT NOT NULL, reserved REAL NOT NULL,
+    PRIMARY KEY(project, generation));
 CREATE TABLE IF NOT EXISTS cloud_capture_publications(
     project TEXT NOT NULL, generation INTEGER NOT NULL, enrollment TEXT NOT NULL, publication TEXT NOT NULL,
     PRIMARY KEY(project, generation));
@@ -2736,7 +2741,31 @@ def resume_transcript_identity(path, digest=None):
         os.close(directory)
 
 
-def verified_cloud_resume(args, event=None):
+def reserve_cloud_resume(args, approved, snapshot, verify_files, filesystem):
+    """Consume the launch allowance even if the caller loses the commit response."""
+    digest = hashlib.sha256(json.dumps(approved, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if digest != args.approval_sha256:
+        raise Conflict("approved native resume changed before reserving its launch")
+    with closing(connect(args.project)) as db, db:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        if cloud_resume_snapshot(db, args) != snapshot:
+            raise Conflict("claimed handback or enrollment changed before reserving its launch")
+        if db.execute("SELECT 1 FROM cloud_resume_launches WHERE project=? AND generation=?",
+                      (args.project, args.generation)).fetchone() is not None:
+            raise Conflict("one-shot cloud resume already reserved for this generation")
+        if verify_files() != filesystem:
+            raise Conflict("original enrollment checkout or transcript identity changed")
+        receipt = {key: approved[key] for key in ("project", "generation", "holder", "provider", "attempt",
+                                                 "checkpoint_sequence", "enrollment", "session")}
+        receipt.update(approval_sha256=digest, launch_sha256=args.launch_sha256)
+        db.execute("INSERT INTO cloud_resume_launches (project, generation, holder, provider, attempt, "
+                   "checkpoint_sequence, enrollment, session, approval_sha256, launch_sha256, reserved) "
+                   "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (*receipt.values(), time.time()))
+        journal(db, args.project, "cloud_resume_launch_reserved", receipt)
+
+
+def verified_cloud_resume(args, event=None, *, reserve_launch=False):
     cloud_scope(args)
     require_policy_transition("cloud_handback")
     if (args.generation < 3 or not re.fullmatch(r"[a-f0-9]{32}", args.attempt)
@@ -2771,15 +2800,18 @@ def verified_cloud_resume(args, event=None):
         except (OSError, RuntimeError):
             raise Conflict("original native transcript is unavailable") from None
 
+    approved = {"project": args.project, "holder": args.holder, "provider": args.source,
+                "generation": args.generation, "attempt": args.attempt, "checkpoint_sequence": row["sequence"],
+                "original_generation": original["generation"], "enrollment": original["id"],
+                "session": original["session"], "worktree": pins["worktree"], "revision": pins["revision"]}
     filesystem = verify_files()
     if event is not None:
         record_cloud_continuation(args, snapshot, verify_files, filesystem)
+    elif reserve_launch:
+        reserve_cloud_resume(args, approved, snapshot, verify_files, filesystem)
     elif read_cloud_resume_snapshot(args) != snapshot:
         raise Conflict("claimed handback or enrollment changed during resume verification")
-    return {"project": args.project, "holder": args.holder, "provider": args.source,
-            "generation": args.generation, "attempt": args.attempt, "checkpoint_sequence": row["sequence"],
-            "original_generation": original["generation"], "enrollment": original["id"],
-            "session": original["session"], "worktree": pins["worktree"], "revision": pins["revision"]}
+    return approved
 
 
 def cmd_cloud_resume_check(args):
@@ -2792,6 +2824,14 @@ def cmd_cloud_resume_attest(args):
         raise Usage("cloud resume nonce must be 32 lowercase hexadecimal characters")
     event = read_cloud_hook(resume=True)
     print(json.dumps(dict(verified_cloud_resume(args, event=event), nonce=args.nonce)))
+    return EXIT_OK
+
+
+def cmd_cloud_resume_reserve(args):
+    if not all(handover_match(digest, HANDOVER_DIGEST) for digest in (args.approval_sha256, args.launch_sha256)):
+        raise Usage("cloud resume reservation requires exact approval and launch SHA-256 digests")
+    approved = verified_cloud_resume(args, reserve_launch=True)
+    print(json.dumps(dict(approved, approval_sha256=args.approval_sha256, launch_sha256=args.launch_sha256)))
     return EXIT_OK
 
 
@@ -3508,6 +3548,7 @@ def main(argv=None):
     for command, purpose, sources in (
         ("cloud-session-resume-check", "verify the original native session of an approved quota handback", ("codex", "claude")),
         ("cloud-session-resume-attest", "match a native resume hook on stdin to the approved quota handback", ("codex", "claude")),
+        ("cloud-session-resume-reserve", "reserve one approved native launch after an exact quota handback", ("codex", "claude")),
     ):
         s = sub.add_parser(command, help=purpose)
         s.add_argument("--holder", required=True)
@@ -3518,6 +3559,9 @@ def main(argv=None):
         s.add_argument("--approve", action="store_true", required=True, help="review this exact resume")
         if command == "cloud-session-resume-attest":
             s.add_argument("--nonce", required=True, help="32 lowercase hexadecimal characters identifying the launch")
+        elif command == "cloud-session-resume-reserve":
+            s.add_argument("--approval-sha256", required=True)
+            s.add_argument("--launch-sha256", required=True)
     for command, purpose in (
         ("cloud-capture-propose", "print a checkpoint proposal from a published capture receipt on stdin"),
         ("cloud-capture-attach", "apply one explicitly approved published capture receipt from stdin"),
@@ -3583,6 +3627,7 @@ def main(argv=None):
                 "handover-read": cmd_handover_read, "handover-context": cmd_handover_read,
                 "cloud-session-enroll": cmd_cloud_enroll, "cloud-session-bind": cmd_cloud_bind,
                 "cloud-session-resume-check": cmd_cloud_resume_check, "cloud-session-resume-attest": cmd_cloud_resume_attest,
+                "cloud-session-resume-reserve": cmd_cloud_resume_reserve,
                 "cloud-capture-propose": cmd_cloud_capture_propose, "cloud-capture-attach": cmd_cloud_capture_attach,
                 "handback-stage": cmd_managed_handback, "handback-claim": cmd_managed_handback,
                 "handback-abort": cmd_managed_handback,

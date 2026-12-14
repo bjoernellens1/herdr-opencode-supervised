@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import os
 import runpy
 import stat
 import subprocess
@@ -150,6 +151,89 @@ class ResumeLauncherTests(unittest.TestCase):
                 pass
         with guard(self.state, session):
             pass
+
+    def test_one_shot_requires_headless_prompt_explicit_executable_and_no_delegation(self):
+        main = LAUNCH["main"]
+        common = ("--project", "fixture", "--holder", "claude:private", "--generation", "3",
+                  "--attempt", "a" * 32, "--expect-sequence", "4", "--approve", "--artifact-root", str(self.state),
+                  "--once")
+        npu = ("--npu-action", "other", "--npu-worktree", str(self.state), "--npu-opencode", "/opencode")
+        pi = ("--pi-action", "other", "--pi-worktree", str(self.state), "--pi-package", str(self.state))
+        for extra in (("--prompt", "Review"), ("--claude", "/cli"), ("--claude", "relative", "--prompt", "Review"),
+                      ("--claude", "/cli", "--prompt", "  "), ("--claude", "/cli", "--prompt", "Review", *pi),
+                      ("--claude", "/cli", "--prompt", "Review", *npu)):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as result:
+                    main([*common, *extra])
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn("--once requires", stderr.getvalue())
+
+    def test_one_shot_checks_native_profile_and_reserves_before_effect(self):
+        main = LAUNCH["main"]
+        executable = self.state / "claude"
+        executable.write_text("private CLI fixture")
+        executable.chmod(0o700)
+        common = ("--project", "fixture", "--holder", "claude:private", "--generation", "3",
+                  "--attempt", "a" * 32, "--expect-sequence", "4", "--approve", "--artifact-root", str(self.state),
+                  "--claude", str(executable), "--model", "fixture", "--once")
+        reservation = self.state / "reserved"
+        events, digests = [], []
+        valid = False
+
+        def preflight(*_args):
+            events.append("preflight")
+            return self.approved
+
+        def helper(program, argv, env, **_kwargs):
+            if program == "hos-cloud-session-hook":
+                events.append("profile")
+                if not valid:
+                    raise ValueError("unapproved profile fixture")
+                return {"hooks": {}}
+            events.append("reserve")
+            self.assertEqual(argv[2], "cloud-session-resume-reserve")
+            self.assertNotIn("Private prompt", argv)
+            with self.assertRaisesRegex(RuntimeError, "already resuming"), \
+                    LAUNCH["session_guard"](self.state, self.approved["session"]):
+                self.fail("reservation was written outside the native session guard")
+            approval, digest = argv[-3], argv[-1]
+            digests.append(digest)
+            if reservation.exists():
+                raise RuntimeError("already reserved")
+            reservation.write_text(digest)
+            return dict(self.approved, approval_sha256=approval, launch_sha256=digest)
+
+        def run(command, **_kwargs):
+            if command[-1] == "--version":
+                events.append("version")
+                return SimpleNamespace(returncode=0, stdout=LAUNCH["CLAUDE_VERSION"])
+            events.append("native")
+            self.assertTrue(reservation.exists())
+            self.assertEqual(command[-1], "Private prompt")
+            return SimpleNamespace(returncode=75)
+
+        with patch.dict(os.environ, self.env, clear=True), patch.dict(main.__globals__, resume_preflight=preflight,
+                                                                      helper_json=helper), \
+                patch.object(main.__globals__["subprocess"], "run", side_effect=run):
+            with redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(main([*common, "--prompt", "Private prompt"]), 1)
+            self.assertFalse(reservation.exists())
+            self.assertIn("unapproved profile", stderr.getvalue())
+            self.assertEqual(events, ["preflight", "version", "profile"])
+            events.clear()
+            valid = True
+            with redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(main([*common, "--prompt", "Private prompt"]), 75)
+            self.assertIn("No automatic retry", stderr.getvalue())
+            self.assertEqual(events, ["preflight", "version", "profile", "preflight", "reserve", "native"])
+            events.clear()
+            for prompt in ("Private prompt", "Changed prompt"):
+                with redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(main([*common, "--prompt", prompt]), 1)
+                self.assertIn("reservation was refused", stderr.getvalue())
+            self.assertNotIn("native", events)
+            self.assertEqual(digests[0], digests[1])
+            self.assertNotEqual(digests[0], digests[2])
 
     def test_launch_passes_exact_scope_and_inherits_the_session_lock(self):
         with LAUNCH["session_guard"](self.state, self.approved["session"]) as guard_fd:

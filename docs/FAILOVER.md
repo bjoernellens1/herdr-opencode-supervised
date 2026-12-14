@@ -922,7 +922,34 @@ tool call unchanged. The worker's final response was scripted.
 Both trials restored the NPU selector and released the managed service and
 leases. The Claude verification receipt has SHA-256
 `6d40da7ff51ef88dd8b5e0913bf2938847d1b54b56b54f36ba69042281ba9636`.
-Ordinary installed routing and authenticated cloud-model delegation remain open.
+The ordinary installed Claude-to-NPU replay passed on HOS `9505483`.
+Claude Code 2.1.345 reopened its original attested session with a scripted
+loopback provider. One approved OpenCode 2.5.1 explorer used FastFlowLM
+`qwen3.5:4b` through the installed gateway. It published one
+provenance-bound report from its native shell tool and completed its follow-up.
+The same Claude session read and acknowledged the report under generation 3
+with the checkpoint unchanged.
+
+The gateway recorded four generation requests. Two were the successful
+worker steps. The other two were auxiliary requests, including one HTTP 400
+followed by a successful retry without reasoning effort. Their exact purpose
+was unavailable in gateway metrics. The owned FastFlowLM invocation accounted
+for 1,053 XDNA completions in 102 positive in-request intervals. Available
+memory stayed at or above 98.692 GiB. Normal idle unload restored the original
+NPU selector bytes and mode and released the worker, checkout and accelerator
+leases. The installed gateway invocation and checked configuration matched
+the original pins. Ordinary installed NPU routing from Codex and local
+supervisors, and authenticated cloud-model delegation, remain open.
+
+```bash
+hos experiment -- python3 -B tests/fixtures/private_claude_ordinary_npu.py \
+  --approved-ordinary-npu-window --claude /absolute/path/to/claude \
+  --hc /absolute/path/to/hc --opencode /absolute/path/to/opencode \
+  --output /absolute/path/to/fresh-receipt.json
+```
+
+The fixture expects its reviewed runtime files to match the installed
+release. Receipt SHA-256 `99c048c2047b934db8cdf9e77ccfb6b54495b8b12e59d968d8925f464df8e693`.
 
 On 2026-12-14, the reserved worker-survival replay made one physical
 FastFlowLM light call. It took 3.752 seconds and recorded 515 attributed XDNA

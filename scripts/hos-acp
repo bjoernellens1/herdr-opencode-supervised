@@ -10,7 +10,9 @@ conversation can be opened with `hc attach` (human takeover) or driven by other 
 Limits: output is the terminal screen (not structured tool events); one prompt per session at a time."""
 import json
 import os
+from pathlib import Path
 import re
+import runpy
 import subprocess as sp
 import sys
 import threading
@@ -62,14 +64,22 @@ class Agent:
     def __init__(self):
         self.sessions = {}   # id -> {"cwd", "role", "started", "cancel": Event}
         self.role = os.environ.get("HOS_ACP_ROLE", "implementer")
+        self.worker_harness_policy = runpy.run_path(str(Path(__file__).resolve().with_name("hos")))["worker_harness_policy"]
+
+    def require_legacy_route(self):
+        if self.worker_harness_policy() == "pi-only":
+            raise RuntimeError("Public ACP is unavailable under HOS_WORKER_HARNESS_POLICY=pi-only. "
+                               "Use the approved managed Pi Agent Chat route.")
 
     def initialize(self, p):
+        self.require_legacy_route()
         return {"protocolVersion": PROTOCOL_VERSION,
                 "agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": False, "audio": False,
                                                                                     "embeddedContext": True}},
                 "agentInfo": {"name": "hos-acp", "title": "HOS local workers (Herdr-core)", "version": "1"}}
 
     def session_new(self, p):
+        self.require_legacy_route()
         role = (p.get("_meta") or {}).get("role", self.role)
         if role not in ROLES:
             raise ValueError("role must be one of " + ", ".join(ROLES))
@@ -78,6 +88,7 @@ class Agent:
         return {"sessionId": sid}
 
     def session_load(self, p):
+        self.require_legacy_route()
         sid = p.get("sessionId", "")
         if not SESSION.fullmatch(sid):
             raise ValueError("unknown session")
@@ -87,6 +98,7 @@ class Agent:
         return None
 
     def prompt(self, p):
+        self.require_legacy_route()
         sid = p.get("sessionId")
         sess = self.sessions.get(sid)
         if not sess:
@@ -97,6 +109,7 @@ class Agent:
         sess["cancel"].clear()
         before = hc("read", sid, check=False) if sess["started"] else ""
         if sess["started"]:
+            self.require_legacy_route()
             hc("send", sid, text)
         else:
             hc("run", "--bg", "--name", sid, "--cwd", sess["cwd"], sess["role"], text)

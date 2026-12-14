@@ -22,7 +22,10 @@ class Acp(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         fake = Path(self.tmp.name) / "hc"; fake.write_text(FAKE_HC); fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
-        self.env = dict(os.environ, HOS_HC=str(fake), FAKE_DIR=self.tmp.name, HOS_ACP_POLL="0.05", HOS_ACP_START_GRACE="0.2")
+        self.host_env = Path(self.tmp.name) / "host.env"
+        self.host_env.write_text("HOS_WORKER_HARNESS_POLICY=mixed\n")
+        self.env = dict(os.environ, HOS_HC=str(fake), FAKE_DIR=self.tmp.name, HOS_ACP_POLL="0.05",
+                        HOS_ACP_START_GRACE="0.2", HOS_HOST_ENV=str(self.host_env))
         self.log = Path(self.tmp.name) / "calls.log"
 
     def session(self, *msgs, wait=1.0):
@@ -46,6 +49,33 @@ class Acp(unittest.TestCase):
         self.assertTrue(res[0]["result"]["agentCapabilities"]["loadSession"])
         self.assertRegex(res[1]["result"]["sessionId"], r"^acp-[0-9a-f]{8}$")
         self.assertFalse(self.log.exists())  # nothing spawned until the first prompt
+
+    def test_pi_only_refuses_public_acp_before_contacting_herdr(self):
+        self.host_env.write_text("HOS_WORKER_HARNESS_POLICY=pi-only\n")
+        replies = self.session(self.rq(1, "initialize", protocolVersion=1), self.rq(2, "session/new", cwd="/wt"),
+                               self.rq(3, "session/load", sessionId="acp-0123abcd"),
+                               self.rq(4, "session/prompt", sessionId="acp-0123abcd",
+                                       prompt=[{"type": "text", "text": "run"}]))
+        self.assertEqual({reply["id"] for reply in replies}, {1, 2, 3, 4})
+        for reply in replies:
+            self.assertIn("pi-only", reply["error"]["message"])
+        self.assertFalse(self.log.exists())
+
+    def test_existing_acp_connection_cannot_send_after_switching_to_pi_only(self):
+        sid = "acp-0123abcd"
+        with subprocess.Popen([sys.executable, str(SCRIPTS / "hos-acp")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True, env=self.env) as proc:
+            proc.stdin.write(json.dumps(self.rq(1, "session/load", sessionId=sid, cwd="/wt")) + "\n")
+            proc.stdin.flush()
+            self.assertIsNone(json.loads(proc.stdout.readline())["result"])
+            self.host_env.write_text("HOS_WORKER_HARNESS_POLICY=pi-only\n")
+            proc.stdin.write(json.dumps(self.rq(2, "session/prompt", sessionId=sid,
+                                                prompt=[{"type": "text", "text": "run"}])) + "\n")
+            proc.stdin.flush()
+            self.assertIn("pi-only", json.loads(proc.stdout.readline())["error"]["message"])
+            proc.stdin.close()
+            proc.wait(timeout=20)
+        self.assertEqual(self.log.read_text().splitlines(), [f"get {sid}"])
 
     def prompt_flow(self, role=None):
         extra = {"_meta": {"role": role}} if role else {}

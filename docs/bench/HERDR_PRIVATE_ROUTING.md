@@ -512,6 +512,27 @@ The source reconciles one applied event and retains the acknowledged report
 and same-address source terminal. This exercises the operator-led ledger
 and native Stop over a private byte pipe.
 
+### Stop receipt after the original source core crashes and restarts
+
+```bash
+HOS_TEST_HC="$(command -v hc)" /usr/bin/python3 -B -m unittest discover \
+  -s tests -p test_remote_stop_reconcile.py -v
+```
+
+The opt-in test uses Linux pidfds, Bubblewrap, and two disposable Herdr 0.1.23
+cores on one host. The fixture discards the reply to its one approved native
+Stop. The pending reservation blocks redelivery and transfer. A pidfd confirms
+the exact private source process exited, and reconciliation refuses while it
+is down. Restarting restores the same core identity, terminal holder, live
+parent and approved route with a new core process PID.
+
+The real `hos reconcile-remote-stop` command verifies the original destination
+process ID and creation time, records one applied receipt, and returns it again
+on retry. The original spawn, report, acknowledgment, clean pinned checkout and
+unrelated source terminal survive. Both private cores and scratch are removed.
+This verifies restart of the original core on one physical host. Authenticated
+cross-host replacement with a different source core remains a separate gate.
+
 ### Stop receipt after source core replacement
 
 ```bash

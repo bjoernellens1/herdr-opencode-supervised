@@ -216,6 +216,15 @@ class TerminalInput(FramedInput):
         if not self.pasting:
             self.escape.clear()
 
+    def interrupt(self):
+        # Parse one bounded read of already queued bytes without delivering
+        # any returned lines. Preserve a split marker so its subsequent
+        # bytes cannot be mistaken for an unframed prompt.
+        if self.open and select.select([self.fd], [], [], 0)[0]:
+            self.read()
+        self.pending.clear()
+        self.refused = self.pasting or bool(self.escape)
+
     def read(self):
         chunk = os.read(self.fd, 65536)
         if not chunk:
@@ -270,7 +279,8 @@ def prompt_input(fd):
     before = termios.tcgetattr(fd)
     modes = termios.tcgetattr(fd)
     modes[0] &= ~(termios.IGNCR | termios.ICRNL | termios.INLCR | termios.ISTRIP | termios.IXON | termios.IXOFF)
-    modes[3] = (modes[3] & ~(termios.ICANON | termios.IEXTEN)) | termios.ISIG | termios.ECHOCTL
+    modes[3] = ((modes[3] & ~(termios.ICANON | termios.IEXTEN))
+                | termios.ISIG | termios.ECHOCTL | termios.NOFLSH)
     modes[6][termios.VMIN], modes[6][termios.VTIME] = 1, 0
     keys = [before[6][key][0] for key in (termios.VERASE, termios.VKILL, termios.VEOF)]
     termios.tcsetattr(fd, termios.TCSANOW, modes)
@@ -386,12 +396,12 @@ def terminal(worker, rpc, args, session, sessions, signals, source):
         if signals.interrupt:
             signals.interrupt = False
             queued.clear()
-            if isinstance(source, TerminalInput):
-                source.discard()
             if active and not cancelling:
                 waiting[rpc.send("abort")] = "abort"
                 cancelling = True
                 deadline = time.monotonic() + 8
+            if isinstance(source, TerminalInput):
+                source.interrupt()
         if not active and not waiting:
             if queued:
                 waiting[rpc.send("prompt", message=queued.popleft())] = "prompt"

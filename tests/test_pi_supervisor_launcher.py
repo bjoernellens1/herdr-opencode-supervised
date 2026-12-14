@@ -12,6 +12,7 @@ from socketserver import ThreadingUnixStreamServer
 import stat
 import subprocess
 import tempfile
+import termios
 import threading
 import time
 import unittest
@@ -145,6 +146,19 @@ class PiSupervisor(unittest.TestCase):
             self.assertEqual(source.feed(b"private tail\n" + end + b"\r"), [])
         self.assertEqual(source.feed(b"after interrupt\r"), [b"after interrupt"])
 
+    def test_ctrl_c_discards_a_paste_whose_opening_bracket_is_still_queued(self):
+        terminal_input = runpy.run_path(str(LAUNCHER))["TerminalInput"]
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        source = terminal_input(reader, 24, 127, 21, 4)
+        os.write(writer, source.BEGIN[:3])
+        source.interrupt()
+        with patch("builtins.print") as diagnostic:
+            self.assertEqual(source.feed(source.BEGIN[3:] + b"abandoned\ntext" + source.END + b"\r"), [])
+        diagnostic.assert_called_once()
+        self.assertEqual(source.feed(b"fresh input\r"), [b"fresh input"])
+
     def test_stock_pi_private_session_and_interrupt(self):
         prefix = os.environ.get("HOS_TEST_PI_PREFIX")
         if not prefix:
@@ -194,6 +208,7 @@ class PiSupervisor(unittest.TestCase):
                     self.assertEqual(provider.prompts, [])
                     self.assertFalse((state / "ready.json").exists())
                     self.assertIn(b"\x1b[?2004h", stdout.read_bytes())
+                    self.assertTrue(termios.tcgetattr(slave)[3] & termios.NOFLSH)
                     os.write(master, b"\x1b[200~" + MULTILINE.encode() + b"\x1b[201~")
                     self.assertEqual(provider.prompts, [])
                     os.write(master, b"\r")

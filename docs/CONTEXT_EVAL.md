@@ -657,3 +657,42 @@ hos-context observer stats
 The exploratory evaluator validates observed identities, nonnegative known counters and complete pairing within the supplied rows. It stratifies model/provider/cache condition and reports token volume, acceptance, evidence recall, paired pass/fail regressions and tokens per accepted task. Use the frozen campaign mode above for registration and independent acceptance. No billing estimates or claims from unpaired data. Save raw run records and references privately. Record skipped/incomplete usage coverage, failed setup tests and confounds separately. Suggested adoption gate: zero permission/privacy/experiment violations, no critical baseline-pass/candidate-fail regressions, at least 95% recall of required evidence and no false verified claim, meaningful reduction in cloud tokens per accepted task (initial target 20% for combined), lower manual handover burden, and no unacceptable wall-time/latency regressions. Treat this as a proposed threshold, not a result.
 
 For real hardware record NPU observer load and memory profile; compare baseline GPU workload versus overlap with `hos validate overlap` using the existing host protocol. For strict runs use `hos experiment --exclusive` and suspend CPU-heavy indexing. Measure actual observer-induced foreground delay and upstream drop count. If the NPU is usually occupied by an idle agent slot, schedule manual cataloging windows rather than claim continuous processing.
+
+### Physical Pi rerun with a bare JSON response contract
+
+This second cold campaign kept the 20 prompts, independent source grader,
+counterbalanced arm order and native Q4/MTP 128K single-slot profile.
+Both arms received the same explicit instruction to return a bare JSON
+object. The original campaign and its strict grades are preserved.
+
+| Measurement | Baseline | Retrieval |
+| --- | ---: | ---: |
+| Accepted tasks | 14/20 | 12/20 |
+| Correct source citations | 33/40 | 31/40 |
+| Local input and output tokens | 878,650 | 423,759 |
+| Local tokens per accepted task | 62,761 | 35,313 |
+| Median turn time | 16.50 s | 6.93 s |
+| Sum of turn time | 489.39 s | 243.24 s |
+
+Retrieval used 43.73% fewer scored tokens per accepted task. It regressed
+the duplicate-cancel review and cache-namespace review. It gained no
+acceptance where baseline failed. Keep the candidate opt-in. The result
+covers native local inference. Manual handover and cloud token costs
+were outside the measured workload.
+
+One review issue exceeded the frozen 12-request limit twice during the
+initial collection. Both attempts remain unscored and separately reported.
+Together they used 234,647 provider tokens and 99.99 seconds. Charging
+those two attempts to retrieval raises its tokens per accepted task to
+54,867, or 12.58% below baseline. The pinned continuation verified and
+reused the first 22 seals, measured the remaining 18 turns and rejected
+the review in both arms. It did not raise the request cap. The driver
+seals a capped attempt as a rejection when all admitted requests, the
+native session and usage verify, while unrelated failures stop the batch.
+
+The original manifest SHA-256 is
+`16edb366b6a20e0c8bd6af6a989322b5d6fd13f17de7d0ab770246183978047c`.
+The explicit continuation record SHA-256 is
+`b301fe441abc25ce09486c3a079958783990dd17ccbf098ece4e302b2b14d72f`.
+The final strict score SHA-256 is
+`7b7c1fb992dc082652db72bd14da750763b20ab04614b2ca1a5b4ff7b55d9702`.

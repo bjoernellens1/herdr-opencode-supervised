@@ -815,6 +815,15 @@ dashboard rechecks both readings against one authenticated inventory and
 withholds the affected reading when a route, scope, or selection changes.
 Agenttrail continues to attribute only the approved worker scope to its task.
 
+On a Mac source, the scoped JSON resource command verifies the effective
+peer UID of the owned Herdr socket with Darwin `getpeereid`, then rechecks
+the original inode and owner. Linux uses `SO_PEERCRED`. The real M5 Pro
+socket round trip passed. Its private authenticated route to Strix matched
+an independent destination memory read, withheld the sample on a wrong
+transport and during a private SSH cut, and reported a newer sample after
+reconnect to the same core and worker. Both cores and scratch were removed.
+The private receipt SHA-256 is `e8111220dc30496778d1264134383c97e740c1687b7364054b15226e1b9edaec`.
+
 ### Memory across two physical Linux hosts
 
 On 2026-12-13, Herdr 0.1.23 used the already pinned OpenSSH key of the

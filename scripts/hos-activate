@@ -782,6 +782,72 @@ def finalize(attempt, outcome, address=None):
                       json.dumps(dict(receipt, outcome=outcome, terminal=address)))
 
 
+def verify_cancellation_reservation(attempt, address):
+    project = attempt["project"]
+    current = controller(project, "activation-status", "--attempt", attempt["id"])
+    bootstrap = attempt.get("trigger") == "bootstrap"
+    previous_field = "previous_holder" if bootstrap else "cloud_holder"
+    fields = (*IDENTITY, "launch_name", "trigger", previous_field)
+    if bootstrap:
+        fields += ("worktree", "revision")
+    if (not isinstance(current, dict) or any(current.get(key) != attempt.get(key) for key in fields)
+            or type(current.get("generation")) is not int or not isinstance(current.get("state"), str)
+            or current["state"] not in PENDING
+            or "terminal" not in current or current["terminal"] not in (None, address)
+            or previous_field not in current):
+        raise RuntimeError("activation reservation changed before cancellation")
+    owner = controller(project, "owner")
+    if (not isinstance(owner, dict) or type(owner.get("generation")) is not int or "holder" not in owner
+            or (owner.get("project"), owner["holder"], owner.get("pending_holder"), owner["generation"], owner.get("state"))
+            != (project, current[previous_field], current["local_holder"], current["generation"], "activation_pending")):
+        raise RuntimeError("activation no longer owns the pending generation for cancellation")
+
+
+def cancel_native_candidate(hos, attempt, intent):
+    with hos.authenticated_herdr_connection(10) as (connection, deadline):
+        if hos.herdr_source_core(connection, deadline) != intent["core"]:
+            raise RuntimeError("Herdr server does not match the recorded launch for cancellation")
+        snapshot = hos.herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=2)
+        rows = snapshot.get("terminals") if isinstance(snapshot, dict) else None
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise RuntimeError("Herdr terminal inventory unavailable for cancellation")
+        candidates = [row for row in rows if row.get("name") == attempt["launch_name"]
+                      or (isinstance(row.get("labels"), dict) and row["labels"].get(LABEL) == attempt["id"])]
+        if not candidates:
+            return
+        if len(candidates) != 1 or not matching_terminal(attempt, intent, candidates[0]):
+            raise RuntimeError("conflicting native terminal identity for cancellation")
+        candidate, = candidates
+        address = candidate["address"]
+        if (sum(row.get("address") == address for row in rows) != 1
+                or any(value not in (None, address) for value in (attempt.get("terminal"), intent.get("terminal")))):
+            raise RuntimeError("terminal address does not match the recorded launch for cancellation")
+        if candidate.get("state") == "finished":
+            return
+        pid, created = candidate.get("pid"), candidate.get("created_ms")
+        if (candidate.get("state") != "live" or type(pid) is not int or pid <= 0
+                or type(created) is not int or created <= 0):
+            raise RuntimeError("native terminal has no exact live process identity for cancellation")
+
+        rec = assignment(hos, attempt["launch_name"])
+        if rec is not None and not matching_assignment(attempt, intent, address, rec):
+            raise RuntimeError("supervisor assignment changed before cancellation")
+        params = {"terminal": address}
+        row = hos.herdr_status_call(connection, "terminal.get", params, deadline, request_id=3)
+        if (not isinstance(row, dict) or row.get("address") != address or not matching_terminal(attempt, intent, row)
+                or type(row.get("created_ms")) is not int or row["created_ms"] != created):
+            raise RuntimeError("native terminal changed before cancellation")
+        if row.get("state") == "finished":
+            return
+        if row.get("state") != "live" or type(row.get("pid")) is not int or row["pid"] != pid:
+            raise RuntimeError("native terminal process changed before cancellation")
+        verify_cancellation_reservation(attempt, address)
+        try:
+            hos.herdr_status_call(connection, "terminal.kill", params, deadline, request_id=4)
+        except (OSError, ValueError, RuntimeError, TypeError, AttributeError, RecursionError, sp.SubprocessError):
+            pass  # Observe the exact terminal after an uncertain or lost reply.
+
+
 def reconcile(hos, attempt, intent, wait, *, cancel=False, cancel_scope=False, lock=None):
     if not isinstance(intent, dict) or any(intent.get(key) != attempt[key] for key in IDENTITY):
         raise RuntimeError("launch intent does not match the reserved project and generation")
@@ -795,15 +861,11 @@ def reconcile(hos, attempt, intent, wait, *, cancel=False, cancel_scope=False, l
     if attempt["state"] not in PENDING:
         return attempt
     if cancel and intent["phase"] == "submitted":
-        row = native_candidate(attempt, intent)
-        if row is not None and row["state"] == "live":
-            # Addresses stay stable in this core. Keep the terminal and its final status for reconciliation.
-            if core_id() != intent["core"]:
-                raise RuntimeError("Herdr server changed before cancellation")
-            try:
-                hc("kill", row["address"], "--json")
-            except (OSError, sp.SubprocessError):
-                pass  # Verify the terminal's observed outcome even after a lost response.
+        # The CLI already holds the project launch lock when no watch lock is passed.
+        with launch_lock(lock) if lock else contextlib.nullcontext(True) as acquired:
+            if not acquired:
+                raise RuntimeError("launcher busy before activation cancellation")
+            cancel_native_candidate(hos, attempt, intent)
     deadline = time.monotonic() + wait
     force_once = cancel_scope
     while True:

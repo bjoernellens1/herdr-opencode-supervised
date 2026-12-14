@@ -305,8 +305,7 @@ line and escalation flag. First-token latency and turn time come from the
 same native monotonic clock. Occupied time includes each batch's Core ML
 compile and model load, and excludes staging the pinned input files.
 Process RSS is a sampled host measurement. System memory and swap samples
-describe whole-machine headroom. The benchmark records no per-device
-energy attribution.
+describe whole-machine headroom.
 
 On the M5 Pro, both pinned models completed all 12 cases at normal
 memory pressure. The per-case prompt token counts matched at 147–183
@@ -317,20 +316,51 @@ or timing and agreed with every acceptance decision.
 | --- | ---: | ---: |
 | Accepted cases | 3/12 | 1/12 |
 | Valid case schema | 8/12 | 5/12 |
-| Required escalations proposed in valid answers | 1/6 | 0/6 |
+| Correct state in a bare response | 4/12 | 2/12 |
+| Correct source line in a bare response | 5/12 | 4/12 |
+| Escalation precision among valid proposals | 1/1 | 0/1 |
+| Escalation recall on required cases | 1/6 | 0/6 |
+| Accepted cases per occupied hour | 235.95 | 35.92 |
 | Median time to first token | 2.44 s | 5.90 s |
 | Median turn time | 2.85 s | 7.00 s |
+| Median decode time per token | 14.19 ms | 35.54 ms |
+| Median generated tokens | 27.5 | 32 |
 | Occupied time per accepted case | 15.26 s | 100.24 s |
 | Peak sampled process RSS | 537 MiB | 1,101 MiB |
 | Minimum reported system memory free | 72% | 62% |
 | Sampled swap growth | 0 | 0 |
 
-Both models recommended continuing on the case where the newest guard
-reported warning. Nine responses used code fences and each also missed
-at least one required answer field. Keep both models as benchmark
-candidates. A production observer needs materially stronger authority,
-provenance and escalation decisions. Thinking mode, other conversions,
-compiled context utilization and simultaneous GPU load remain open.
+| Run order | Cases | Model | Occupied time | Sum of turn times |
+| ---: | --- | --- | ---: | ---: |
+| 1 | 1–6 | Qwen3.5-0.8B MLKV | 23.288 s | 17.133 s |
+| 2 | 1–6 | Qwen3.5-2B | 50.250 s | 41.800 s |
+| 3 | 7–12 | Qwen3.5-2B | 49.985 s | 41.589 s |
+| 4 | 7–12 | Qwen3.5-0.8B MLKV | 22.484 s | 16.741 s |
+
+An offline audit of the same captured answers included JSON inside code fences
+for diagnostics. The strict acceptance rubric still requires a bare response.
+
+| Response diagnostic | Qwen3.5-0.8B MLKV | Qwen3.5-2B |
+| --- | ---: | ---: |
+| Incorrect state from the allowed enum | 5/12 | 6/12 |
+| State outside the allowed enum | 2/12 | 1/12 |
+| In-range citation pointing to the wrong line | 7/12 | 5/12 |
+| Missing or out-of-range citation | 0/12 | 2/12 |
+| JSON wrapped in a code fence | 2/12 | 7/12 |
+
+Both models recommended continuing when the newest guard reported warning.
+Observer promotion remains open. The campaign has one result per case per
+model. Energy per accepted case and incremental whole-system residency
+remain unmeasured. Use batch-aligned samples and an idle baseline during a
+repeat that also measures timing variability. The pinned Gemma 4 E2B main
+graph still needs native 2K calibration and a paired comparison. The
+pinned LFM2.5-350M load failed before prediction in both compute modes.
+Thinking-mode comparison depends on support in the exact conversion.
+Actual compiled context occupancy and simultaneous GPU load have separate
+qualification gates. [LFM load check](#lfm-core-ml-load-check)
+
+The scored native `campaign.json` has SHA-256
+`785fac4d7a9ac13ddbfe803358c9efceadeb1066f74db8f50118248c2c8dad3b`.
 
 ## Next acceptance gates
 

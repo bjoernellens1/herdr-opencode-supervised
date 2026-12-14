@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+NATIVE_HERDR = os.environ.get("HOS_TEST_HC")
 PROJECT, SPAWN, STOP = "private-project", "approved-spawn", "approved-stop"
 OLD, HOLDER = "codex:private-first", "codex:private-successor"
 SOURCE, DESTINATION = "a" * 32, "b" * 32
@@ -26,6 +27,21 @@ PID, CREATED = 1957, 1797180727620
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+class NativeRemoteStopReconcile(unittest.TestCase):
+    @unittest.skipUnless(NATIVE_HERDR, "set HOS_TEST_HC to the pinned Herdr-core 0.1.23 executable")
+    def test_same_source_crash_preserves_the_original_remote_stop(self):
+        fixture = Path(__file__).with_name("fixtures") / "private_hc_authenticated_partition.py"
+        result = subprocess.run([sys.executable, "-B", fixture, "--hc", NATIVE_HERDR, "--local", "--dispatch-remote-spawn",
+                                 "--remote-stop-reconcile", "--same-source-crash"], capture_output=True, text=True, timeout=110)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["remote_stop_native_deliveries"], 1)
+        self.assertEqual(receipt["durable_reports"], 1)
+        for field in ("verified", "same_core_restarted_after_exact_source_process_exit", "original_holder_and_parent_restored",
+                      "remote_stop_settled_by_operator_cli", "pending_stop_fenced_retry_and_transfer", "private_teardown_complete"):
+            self.assertIs(receipt[field], True, field)
 
 
 class RemoteStopReconcile(unittest.TestCase):

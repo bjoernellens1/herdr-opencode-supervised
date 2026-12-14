@@ -9,8 +9,8 @@ For a Pi assignment that edits files, give the worker one change, the relevant s
 ranges and a targeted acceptance check. HOS limits discovery output between successful
 edits so a burst of reads leaves room for implementation. If the worker runs out of
 inspection budget, it can make the next approved edit or report the evidence it still
-needs. HOS marks a turn that uses its entire generation budget as failed and
-records `output_limit` in the assignment.
+needs. When the provider stops generation at its limit, HOS records a failed turn
+with `output_limit` in the assignment.
 
 ## Cancel an approved worker
 

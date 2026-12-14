@@ -454,6 +454,7 @@ class PiWorkerTests(unittest.TestCase):
         self.assertIn(b"Read the sample.", screen)
         self.assertIn(b"Report after typed guidance.", screen)
         self.assertIn(typed, json.dumps(requests[1]["messages"]))
+        self.assertIn("Pi is reading target.txt.", output.getvalue())
         self.assertIn("Report after typed guidance.", output.getvalue())
 
     @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")

@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 from types import SimpleNamespace
 
@@ -195,6 +196,92 @@ class FramedInput:
         return lines
 
 
+class TerminalInput(FramedInput):
+    """Keep a bracketed paste intact until the operator's separate Enter."""
+
+    BEGIN = b"\x1b[200~"
+    END = b"\x1b[201~"
+
+    def __init__(self, fd, limit, erase, kill, eof):
+        super().__init__(fd, limit)
+        self.erase, self.kill, self.eof = erase, kill, eof
+        self.escape = bytearray()
+        self.pasting = self.refused = False
+
+    def discard(self):
+        self.pending.clear()
+        # A Ctrl-C during a paste must not turn its remaining lines into
+        # ordinary prompts. Keep consuming it through its closing bracket.
+        self.refused = self.pasting
+        if not self.pasting:
+            self.escape.clear()
+
+    def read(self):
+        chunk = os.read(self.fd, 65536)
+        if not chunk:
+            self.open = False
+            self.discard()
+        return self.feed(chunk)
+
+    def feed(self, chunk):
+        lines = []
+        for byte in chunk:
+            if self.escape or byte == 27:
+                # Escape alone is an ambiguous prefix. Wait for more bytes
+                # instead of guessing that a partial paste was an interrupt.
+                self.escape.append(byte)
+                marker = self.END if self.pasting else self.BEGIN
+                if self.escape == marker:
+                    self.pasting = not self.pasting
+                    self.escape.clear()
+                elif not marker.startswith(self.escape):
+                    self.refused = True
+                    self.escape.clear()
+            elif not self.pasting and byte in (10, 13, self.eof):
+                if byte == self.eof and not self.pending and not self.refused:
+                    self.open = False
+                    break
+                if self.refused:
+                    print("\nPi supervisor input refused.", file=sys.stderr, flush=True)
+                elif self.pending:
+                    lines.append(bytes(self.pending))
+                self.discard()
+            elif not self.pasting and byte in (self.erase, self.kill):
+                if byte == self.kill:
+                    self.discard()
+                elif self.pending and not self.refused:
+                    while len(self.pending) > 1 and self.pending[-1] & 0xC0 == 0x80:
+                        self.pending.pop()
+                    self.pending.pop()
+            elif not self.refused:
+                if len(self.pending) == self.limit:
+                    self.refused = True
+                    self.pending.clear()
+                else:
+                    self.pending.append(byte)
+        return lines
+
+
+@contextlib.contextmanager
+def prompt_input(fd):
+    if not os.isatty(fd):
+        yield FramedInput(fd, PROMPT_LIMIT)
+        return
+    before = termios.tcgetattr(fd)
+    modes = termios.tcgetattr(fd)
+    modes[0] &= ~(termios.IGNCR | termios.ICRNL | termios.INLCR | termios.ISTRIP | termios.IXON | termios.IXOFF)
+    modes[3] = (modes[3] & ~(termios.ICANON | termios.IEXTEN)) | termios.ISIG | termios.ECHOCTL
+    modes[6][termios.VMIN], modes[6][termios.VTIME] = 1, 0
+    keys = [before[6][key][0] for key in (termios.VERASE, termios.VKILL, termios.VEOF)]
+    termios.tcsetattr(fd, termios.TCSANOW, modes)
+    try:
+        print("\x1b[?2004h", end="", flush=True)
+        yield TerminalInput(fd, PROMPT_LIMIT, *keys)
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+        print("\x1b[?2004l", end="", flush=True)
+
+
 class NativeRPC:
     def __init__(self, child):
         self.child = child
@@ -288,8 +375,7 @@ class Signals:
             self.stop = True
 
 
-def terminal(worker, rpc, args, session, sessions, signals):
-    source = FramedInput(sys.stdin.fileno(), PROMPT_LIMIT)
+def terminal(worker, rpc, args, session, sessions, signals, source):
     queued = deque()
     waiting = {}
     active = False
@@ -300,6 +386,8 @@ def terminal(worker, rpc, args, session, sessions, signals):
         if signals.interrupt:
             signals.interrupt = False
             queued.clear()
+            if isinstance(source, TerminalInput):
+                source.discard()
             if active and not cancelling:
                 waiting[rpc.send("abort")] = "abort"
                 cancelling = True
@@ -317,10 +405,16 @@ def terminal(worker, rpc, args, session, sessions, signals):
         readable = select.select(reads, [], [], 0.1)[0] if not rpc.incoming else []
         if source.fd in readable:
             lines = source.read()
-            if not source.open and source.pending:
+            if not isinstance(source, TerminalInput) and not source.open and source.pending:
                 lines.append(source.pending)
             for line in lines:
-                text = line.decode().rstrip("\r")
+                try:
+                    text = line.decode()
+                    if not isinstance(source, TerminalInput):
+                        text = text.rstrip("\r")
+                except UnicodeDecodeError:
+                    print("\nPi supervisor input refused.", file=sys.stderr, flush=True)
+                    continue
                 if text.strip() and "\0" not in text and len(queued) < 4:
                     queued.append(text)
                 elif text.strip():
@@ -383,7 +477,7 @@ def launch(args, worker, signals):
     sessions = state / "sessions"
     sessions.mkdir(mode=0o700)
     spec = SimpleNamespace(package_prefix=package, state_dir=state)
-    with tempfile.TemporaryDirectory(prefix="hos-pi-supervisor-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="pi-control-", dir=model.parent) as directory:
         control = Path(directory)
         configure(worker, control, extension, args)
         command, native = build_command(worker, spec, control, args, model, bridge)
@@ -414,9 +508,10 @@ def launch(args, worker, signals):
                         worker["publish_private_bytes"](fd, "ready.json", (json.dumps(receipt, sort_keys=True) + "\n").encode())
                     finally:
                         os.close(fd)
-                report("idle")
-                print("Pi ready." if args.interactive else "Pi supervisor ready.", flush=True)
-                return terminal(worker, rpc, args, session, sessions, signals)
+                with prompt_input(sys.stdin.fileno()) as source:
+                    report("idle")
+                    print("Pi ready." if args.interactive else "Pi supervisor ready.", flush=True)
+                    return terminal(worker, rpc, args, session, sessions, signals, source)
             finally:
                 with contextlib.suppress(OSError):
                     child.stdin.close()

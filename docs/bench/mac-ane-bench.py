@@ -220,17 +220,33 @@ def run_comparison(args, guard, admission):
         (args.output / "campaign.json").write_text(json.dumps(campaign, indent=2) + "\n")
 
 
-def score(args):
-    cases = prompts(args.cases, rubric=True)
-    expected = {row["id"]: (row["expected"], row["states"]) for row in cases}
-    campaign = parse_unique(args.campaign.read_text())
+def grade_cases(cases, answers):
+    if answers.keys() != {row["id"] for row in cases}:
+        raise ValueError("Model did not cover the frozen cases exactly once")
+    checks = {}
+    for row in cases:
+        case, truth, states = row["id"], row["expected"], row["states"]
+        try:
+            decision = parse_unique(answers[case])
+        except ValueError:
+            decision = None
+        bare = bare_decision(decision)
+        valid = schema_decision(decision, states)
+        checks[case] = {"bare_json": bare, "schema": valid, "accepted": valid and decision == truth,
+                        "state_correct": bare and decision["state"] == truth["state"],
+                        "line_correct": bare and decision["line"] == truth["line"],
+                        "escalation": decision["escalate"] if valid else None}
+    return checks
+
+
+def validated_campaign(cases, campaign):
     if campaign.get("verified") is not True or [b["model"] for b in campaign["batches"]] != [*MODELS, *MODELS[::-1]]:
         raise ValueError("Expected all four counterbalanced batches")
     if campaign.get("prompts_sha256") != hashlib.sha256(frozen_inputs(cases).encode()).hexdigest():
         raise ValueError("Native campaign does not use this frozen prompt set")
     pins = load_pins()
     runner_digests = set()
-    ids = list(expected)
+    ids = [row["id"] for row in cases]
     for index, batch in enumerate(campaign["batches"]):
         begin = 6 * (index // 2)
         model, receipt = batch["model"], batch["receipt"]
@@ -247,24 +263,20 @@ def score(args):
         validate_native(receipt.get("load"), receipt.get("turns"), ids[begin:begin + 6])
     if len(runner_digests) != 1:
         raise ValueError("Native campaign used different runners")
+    return campaign["batches"]
+
+
+def score(args):
+    cases = prompts(args.cases, rubric=True)
+    expected = {row["id"]: (row["expected"], row["states"]) for row in cases}
+    batches_in_order = validated_campaign(cases, parse_unique(args.campaign.read_text()))
     summaries = {}
     for model in MODELS:
-        batches = [b["receipt"] for b in campaign["batches"] if b["model"] == model]
+        batches = [b["receipt"] for b in batches_in_order if b["model"] == model]
         turns = {row["id"]: row for batch in batches for row in batch["turns"]}
-        if turns.keys() != expected.keys() or sum(len(batch["turns"]) for batch in batches) != len(expected):
+        if sum(len(batch["turns"]) for batch in batches) != len(expected):
             raise ValueError("Model did not cover the frozen cases exactly once")
-        checks = {}
-        for case, (truth, states) in expected.items():
-            try:
-                decision = parse_unique(turns[case]["answer"])
-            except ValueError:
-                decision = None
-            bare = bare_decision(decision)
-            valid = schema_decision(decision, states)
-            checks[case] = {"bare_json": bare, "schema": valid, "accepted": valid and decision == truth,
-                            "state_correct": bare and decision["state"] == truth["state"],
-                            "line_correct": bare and decision["line"] == truth["line"],
-                            "escalation": decision["escalate"] if valid else None}
+        checks = grade_cases(cases, {case: turn["answer"] for case, turn in turns.items()})
         tested = list(turns.values())
         accepted = sum(row["accepted"] for row in checks.values())
         elapsed = sum(row["elapsed_ms"] for row in tested)

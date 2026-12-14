@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from contextlib import chdir
+from contextlib import chdir, nullcontext
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -237,6 +237,49 @@ class CloudResumeTools(unittest.TestCase):
             self.assertTrue(self.call("hos_spawn", args)["isError"])
             hc.assert_not_called()
             self.assertTrue(all(call.args[2] == "handover-context" for call in supervisor.call_args_list))
+
+    def test_resume_pi_rechecks_launch_mode_before_dispatching_worker_profile(self):
+        delegation, args = self.pi_scope()
+        self.write(self.receipt_path, self.receipt)
+        core, terminal = "a" * 32, "t1"
+        native_calls = []
+        resolutions = []
+        terminal_row = {"address": terminal, "parent": None}
+
+        def native_call(_connection, method, params, _deadline, *, request_id):
+            native_calls.append(method)
+            if method == "terminal.run":
+                request = json.loads(params["argv"][-1].removeprefix("--request="))
+                self.assertEqual(request["mode"], "shared-gpu-q4-pi")
+                self.assertEqual(request["pi"]["package"], delegation["package"])
+                terminal_row.update({key: params[key] for key in ("name", "cwd", "labels", "argv")})
+            return terminal_row
+
+        def action(project, command, action_id, *parameters):
+            if command == "action-reserve":
+                return {"granted": True, "action": {
+                    "id": action_id, "project": project, "holder": self.receipt["holder"], "generation": 3,
+                    "kind": "spawn", "state": "reserved", "target": parameters[parameters.index("--target") + 1],
+                    "payload_sha256": parameters[-1], "checkpoint_sequence": 4,
+                }}
+            self.assertEqual(command, "action-resolve")
+            resolutions.append(parameters[parameters.index("--outcome") + 1])
+            return {"state": resolutions[-1]}
+
+        transport = {"worker_harness_policy": lambda: "pi-only", "herdr_status_call": native_call,
+                     "authenticated_herdr_connection": lambda _: nullcontext((object(), 0)),
+                     "herdr_source_core": lambda *_: core}
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(self.handover))
+        with patch.dict(os.environ, self.pi_env), \
+                patch.object(self.mcp, "supervisor", return_value=result), \
+                patch.object(self.mcp, "scoped_worktree", return_value=(delegation["worktree"], "/git/common")), \
+                patch.object(self.mcp, "native_core", return_value=core), \
+                patch.object(self.mcp, "native_herdr_transport", return_value=transport), \
+                patch.object(self.mcp, "project_action", side_effect=action):
+            reply = self.call("hos_spawn", args)
+        self.assertFalse(reply.get("isError"), reply)
+        self.assertEqual(native_calls, ["terminal.run", "terminal.get"])
+        self.assertEqual(resolutions, ["applied"])
 
     def test_resume_pi_scope_change_after_sequence_bound_reserve_resolves_absent(self):
         delegation, args = self.pi_scope()

@@ -372,8 +372,8 @@ def t_scoped_spawn(a, *, resumed=None):
             local_report_parent = local_npu_parent_pin(activation, parent)
             payload["local_parent"] = local_report_parent
     if pi is not None:
-        mode = "shared-gpu-q8-pi" if activation and activation.get("backend") == "gpu" else "shared-gpu-q4-pi"
-        payload.update(mode=mode, pi=pi)
+        worker_mode = "shared-gpu-q8-pi" if activation and activation.get("backend") == "gpu" else "shared-gpu-q4-pi"
+        payload.update(mode=worker_mode, pi=pi)
     if managed_share or pi is not None or native_report:
         if managed_share and pi is None:
             if activation.get("profile") != "q8":

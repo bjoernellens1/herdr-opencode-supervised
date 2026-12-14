@@ -84,7 +84,7 @@ def recover(root, worker, env, native, controller, attempt, *, before_delivery=F
     target = f"terminal:{reference}"
     authorization = (*pin, "--kind", "cancel", "--target", target, "--payload-sha256", digest)
     controller("action-approve", action, *authorization)
-    kill_argv = ("kill", address, "--json")
+    kill_argv = ("kill", f"{core}/{address}", "--json")
     wrapper, checkpoint = install_dispatch_checkpoint(root, env["HOS_HC"], kill_argv, exact=True,
                                                       before_delivery=before_delivery)
     mcp_env = {**env, "HOS_HC": str(wrapper), "HOS_MCP_LOCAL_SUPERVISOR": "1", "HC_TERMINAL_ID": attempt["terminal"],

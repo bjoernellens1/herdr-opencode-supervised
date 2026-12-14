@@ -559,15 +559,17 @@ def scoped_worker_action(args, kind):
         raise RuntimeError(f"managed {kind} refused before delivery: {exc}") from exc
 
     if state == "live":
+        # A replacement core can reuse the bare address after the preflight.
+        qualified_address = f"{core}/{address}"
         try:
             if kind == "cancel":
-                hc("kill", address, "--json", timeout=10)
+                hc("kill", qualified_address, "--json", timeout=10)
                 if observed_spawn_worker(project, spawn_id, core, address, worktree)["state"] != "finished":
                     raise RuntimeError("worker has no verified terminal exit after cancellation")
             else:
                 # Herdr can hold a person's draft for up to 60 seconds. A
                 # successful receipt reports submission, which may precede any agent turn.
-                receipt = json_object(hc("send", "--json", "--", address, text, timeout=70))
+                receipt = json_object(hc("send", "--json", "--", qualified_address, text, timeout=70))
                 turn = receipt.get("turn")
                 if type(turn) is not int or not 0 <= turn < 2**64 or native_core() != core:
                     raise RuntimeError("send did not return a verified Herdr submission receipt")

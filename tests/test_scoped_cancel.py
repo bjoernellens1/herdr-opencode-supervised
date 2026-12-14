@@ -22,24 +22,34 @@ args = sys.argv[1:]
 with (root / 'calls').open('a') as log:
     log.write(json.dumps(args) + '\\n')
 terminal = root / 'terminal.json'
+core = root / 'core'
 if args[:2] == ['server', 'status']:
-    print(json.dumps({'core': {'id': (root / 'core').read_text()}}))
+    print(json.dumps({'core': {'id': core.read_text()}}))
 elif args[:2] == ['get', 't42']:
     print(terminal.read_text())
-elif args == ['kill', 't42', '--json']:
+elif ((len(args) == 3 and args[0] == 'kill' and args[2] == '--json')
+      or (len(args) == 5 and args[:3] == ['send', '--json', '--'])):
+    if (root / 'replace-before-mutation').exists():
+        core.write_text('b' * 32)
+    target = args[1] if args[0] == 'kill' else args[3]
+    if target not in ('t42', core.read_text() + '/t42'):
+        sys.exit(4)
+    with (root / 'effects').open('a') as log:
+        print(core.read_text(), args[0], file=log)
+    if args[0] == 'send':
+        if (root / 'lost-reply').exists():
+            sys.exit(1)
+        if (root / 'malformed-receipt').exists():
+            print(json.dumps({'started': True}))
+        else:
+            print(json.dumps({'turn': 17, 'started': True, 'status': 'working'}))
+        sys.exit(0)
     row = json.loads(terminal.read_text())
     row.update(state='finished', reason='killed')
     terminal.write_text(json.dumps(row))
     if (root / 'lost-reply').exists():
         sys.exit(1)
     print(json.dumps(row))
-elif args[:4] == ['send', '--json', '--', 't42'] and len(args) == 5:
-    if (root / 'lost-reply').exists():
-        sys.exit(1)
-    if (root / 'malformed-receipt').exists():
-        print(json.dumps({'started': True}))
-    else:
-        print(json.dumps({'turn': 17, 'started': True, 'status': 'working'}))
 else:
     sys.exit(2)
 '''
@@ -130,7 +140,7 @@ class ScopedCancel(SupBase):
             results = list(pool.map(lambda _: self.command(), range(2)))
         self.assertTrue(all(not result["isError"] for result in results))
         self.assertEqual(self.action_state(), "applied")
-        self.assertEqual(self.kills(), [["kill", "t42", "--json"]])
+        self.assertEqual(self.kills(), [["kill", f"{self.core}/t42", "--json"]])
 
     def test_matching_finished_worker_needs_no_kill_and_retry_survives_pruning(self):
         self.approve()
@@ -169,7 +179,24 @@ class ScopedCancel(SupBase):
         self.assertIn("uncertain", result["content"][0]["text"])
         self.assertEqual(self.action_state(), "uncertain")
         self.assertFalse(self.command()["isError"])
-        self.assertEqual(self.kills(), [["kill", "t42", "--json"]])
+        self.assertEqual(self.kills(), [["kill", f"{self.core}/t42", "--json"]])
+
+    def test_core_replacement_after_stop_preflight_cannot_kill_its_reused_terminal(self):
+        self.approve()
+        (self.root / "replace-before-mutation").touch()
+        result = self.command()
+        self.assertIn("outcome is uncertain", result["content"][0]["text"])
+        self.assertEqual(self.action_state(), "uncertain")
+        self.assertFalse((self.root / "effects").exists())
+        self.assertEqual(json.loads((self.root / "terminal.json").read_text())["state"], "live")
+
+    def test_core_replacement_after_send_preflight_cannot_deliver_to_reused_terminal(self):
+        request = self.prepare_send("original core only")
+        (self.root / "replace-before-mutation").touch()
+        result = self.command(request, tool="hos_send")
+        self.assertIn("outcome is uncertain", result["content"][0]["text"])
+        self.assertEqual(self.action_state(request["action_id"]), "uncertain")
+        self.assertFalse((self.root / "effects").exists())
 
     def test_timed_out_native_delivery_is_uncertain(self):
         self.approve()
@@ -196,7 +223,7 @@ class ScopedCancel(SupBase):
         self.env.update(HOS_SUPERVISOR_ID="claude:new", HOS_SUPERVISOR_GEN="2")
         self.approve()
         self.assertFalse(self.command()["isError"])
-        self.assertEqual(self.kills(), [["kill", "t42", "--json"]])
+        self.assertEqual(self.kills(), [["kill", f"{self.core}/t42", "--json"]])
 
     def test_send_binds_exact_text_and_records_submission_once_without_claiming_activity(self):
         text = "--force is part of the message.\nPrüfe den Befund."
@@ -216,7 +243,7 @@ class ScopedCancel(SupBase):
         durable = self.sup_json("action-status", "send-42")
         self.assertEqual((durable["state"], durable["reference"]), ("applied", row["reference"]))
         self.assertNotIn("Prüfe den Befund.", json.dumps(durable, ensure_ascii=False))
-        self.assertEqual(self.sends(), [["send", "--json", "--", "t42", text]])
+        self.assertEqual(self.sends(), [["send", "--json", "--", f"{self.core}/t42", text]])
 
     def test_send_refuses_finished_headless_and_wrong_project_before_delivery(self):
         cases = ({"template": None}, {"state": "finished", "reason": "exited"},

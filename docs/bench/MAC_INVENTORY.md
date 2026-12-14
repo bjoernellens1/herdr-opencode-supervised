@@ -969,6 +969,24 @@ This qualifies the bounded native Chat API exchange through 13,229 total
 tokens. Larger windows and sustained agent sessions remain open.
 The receipt SHA-256 is `bd87b02421488790bff3f166bf06f62dde9e2c5a5c5a22a23e199455d8bcf3f3`.
 
+#### Private 16K Pi saved-session continuation
+
+One M5 Pro benchmark used the pinned 16K Qwen4 GGUF and DFlash2 listener,
+Pi 1.10.0 and the frozen combined edit and review fixture. The first
+edit passed. The first continued request used 10,394 prompt tokens,
+including 1,696 cached tokens. Offline verification of the preserved
+source confirmed the exact two edits and all seven functional cases.
+The continuation's answer was `CONTINUED CURRENT`. The frozen ledger
+requires `CONTINUED BRONZE`, so the combined workflow failed and the
+fresh review was skipped.
+
+Pressure remained normal across 52 samples with no sampled swap growth.
+The private listener, mount and leases cleared, and the temporary
+image was removed. Use `--combined-16k-context` with the exact staged
+16K adapter and its SHA-256 for another private run. The installed 8K
+profile remains the qualified choice for this bounded Pi workflow.
+The native result SHA-256 is `523874e685e56256d6ded75dd4e04cd45b4c2d87a2d85fb2fa6a482e064b9244`.
+
 #### Interrupt startup while the signed image is being checked
 
 The M5 Pro fixture observed the exact read-only image device and its

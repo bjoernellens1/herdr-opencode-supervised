@@ -104,52 +104,23 @@ def discard_spawn_reply(path, source_socket, expected):
             fail_unless(not thread.is_alive(), "private spawn reply relay survived cleanup")
 
 
-def reconcile_replacement_spawn(reconcile, controller, replacement_id, native_parent, original_parent,
-                                pending, approval, report_id, report_args, report_text, reference):
-    """Apply only when the replacement observation carries the original native parent."""
-    for observer in (None, "f" * 32):
-        missing = reconcile(observer, expect=1)
-        fail_unless(not missing.stdout and b"does not match the expected remote spawn observer" in missing.stderr,
-                    "an unselected or incorrectly selected replacement was allowed to reconcile")
+def reconcile_replacement_spawn(reconcile, controller, replacement_id, pending, approval, report_args):
+    """Withhold settlement even when a native display parent looks core-qualified."""
+    missing = reconcile(expect=1)
+    fail_unless(not missing.stdout and b"does not match the expected remote spawn observer" in missing.stderr,
+                "an unselected replacement was allowed to reconcile")
+    wrong = "f" * 32 if replacement_id != "f" * 32 else "e" * 32
+    for observer in (wrong, replacement_id):
+        refused = reconcile(observer, expect=1)
+        fail_unless(not refused.stdout and b"requires native launch-time parent evidence" in refused.stderr,
+                    "a replacement was allowed to reconcile without launch-time parent evidence")
     fail_unless(controller("action-reserve", *approval) == {"granted": False, "action": pending}
-                and controller("action-status", ACTION) == pending and not controller("inbox"),
-                "the replacement observation changed the original approval before reconciliation")
-
-    attributed = native_parent == original_parent
-    result = reconcile(replacement_id, expect=0 if attributed else 1)
-    if not attributed:
-        fail_unless(not result.stdout and b"remote spawn has no unique matching native terminal" in result.stderr
-                    and controller("action-status", ACTION) == pending
-                    and controller("action-reserve", *approval) == {"granted": False, "action": pending}
-                    and controller(*report_args, *PIN, expect=3) is None
-                    and controller("transfer", "--to", "codex:private-foreign-replacement", expect=4) is None
-                    and not controller("inbox"),
-                    "ambiguous native parent evidence released the spawn or report custody")
-        return {"replacement_outcome": "refused-unattributable-parent", "spawn_state": "uncertain",
-                "applied_spawn_receipts": 0, "durable_reports": 0, "durable_acknowledgments": 0}
-
-    applied = json.loads(result.stdout)
-    fail_unless(applied == json.loads(reconcile(replacement_id).stdout) == controller("action-status", ACTION)
-                and (applied["state"], applied["reference"], applied["payload_sha256"])
-                == ("applied", reference, pending["payload_sha256"])
-                and controller("action-reserve", *approval) == {"granted": False, "action": applied},
-                "the selected replacement did not settle the same original spawn exactly once")
-    first, replay = controller(*report_args, *PIN), controller(*report_args, *PIN)
-    ack = ("ack", report_id, *PIN)
-    fail_unless(first["id"] == replay["id"] == report_id and not first["duplicate"] and replay["duplicate"]
-                and controller(*ack)["acked"] and controller(*ack)["already_acked"],
-                "the original report or acknowledgment was duplicated")
-    stored, = controller("inbox")
-    provenance = controller("native-report-source", report_id)
-    fail_unless((stored["id"], stored["body"], stored["acked_by"], stored["acked_generation"])
-                == (report_id, report_text, OWNER, 1)
-                and (provenance["project"], provenance["action_id"], provenance["reference"], provenance["holder"],
-                     provenance["generation"], provenance["target"], provenance["payload_sha256"], provenance["report_sha256"])
-                == (PROJECT, ACTION, reference, OWNER, 1, applied["target"], pending["payload_sha256"], sha(report_text.encode()))
-                and not controller("inbox", "--unacked"),
-                "the receipt or report lost original custody after reconciliation")
-    return {"replacement_outcome": "applied-original-parent", "spawn_state": "applied",
-            "applied_spawn_receipts": 1, "durable_reports": 1, "durable_acknowledgments": 1}
+                and controller("action-status", ACTION) == pending
+                and controller(*report_args, *PIN, expect=3) is None
+                and controller("transfer", "--to", "codex:private-foreign-replacement", expect=4) is None
+                and not controller("inbox"), "replacement observation released pending spawn or report custody")
+    return {"replacement_outcome": "refused-unattributable-parent", "spawn_state": "uncertain",
+            "applied_spawn_receipts": 0, "durable_reports": 0, "durable_acknowledgments": 0}
 
 
 def dashboard_publications(path, refresh):
@@ -1029,17 +1000,11 @@ def proof(args):
                                     "--pin-file", spawn_pin, *selection], replacement_ledger, expect=expect)
 
                 original_parent = f"{local_core}/{parent}"
-                result = reconcile_replacement_spawn(reconcile, controller, replacement_id, observed.get("parent"),
-                                                     original_parent, pending, approval, report_id, report_args,
-                                                     report_text, reference)
+                result = reconcile_replacement_spawn(reconcile, controller, replacement_id, pending, approval, report_args)
                 retry = command([SCRIPTS / "hos", "dispatch-remote-spawn", PROJECT, ACTION, *PIN, "--pin-file", spawn_pin],
-                                replacement_ledger, expect=0 if result["applied_spawn_receipts"] else 1)
-                if result["applied_spawn_receipts"]:
-                    fail_unless(json.loads(retry.stdout) == controller("action-status", ACTION),
-                                "dispatch retry did not retain the settled receipt")
-                else:
-                    fail_unless(not retry.stdout and controller("action-status", ACTION) == pending,
-                                "dispatch retried delivery under the unresolved replacement")
+                                replacement_ledger, expect=1)
+                fail_unless(not retry.stdout and controller("action-status", ACTION) == pending,
+                            "dispatch retried delivery under the unresolved replacement")
                 launched = (peer("get", row["address"]) for row in peer("ls", "--all")["terminals"]
                             if re.fullmatch(r"t[0-9a-z]+", row["address"]))
                 workers = [row for row in launched if row["labels"] == labels]
@@ -1275,6 +1240,9 @@ def proof(args):
                                       "--worker-created-ms", str(original["created_ms"]), *observe], command_env, expect=expect)
                     if expect:
                         fail_unless(not result.stdout, "a refused replacement produced a Stop receipt")
+                        if observer is not None:
+                            fail_unless(b"requires native launch-time parent evidence" in result.stderr,
+                                        "replacement Stop was refused outside the parent evidence gate")
                         return None
                     return json.loads(result.stdout)
 

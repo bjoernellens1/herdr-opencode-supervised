@@ -129,6 +129,7 @@ class RemoteDispatch(unittest.TestCase):
             self.assertEqual(self.main(), expect, stderr.getvalue())
         if expect:
             self.assertEqual(stdout.getvalue(), "")
+            return stderr.getvalue()
         else:
             return json.loads(stdout.getvalue())
 
@@ -212,7 +213,7 @@ class RemoteDispatch(unittest.TestCase):
                 self.assertEqual(self.outcomes(), ["unknown"])
                 self.assertEqual(len(self.run_params), 1)
 
-    def test_replacement_source_requires_exact_original_parent_on_finished_worker(self):
+    def test_replacement_source_refuses_even_exact_looking_original_parent_on_finished_worker(self):
         self.native_reply = None
         self.invoke(expect=1)
         self.assertEqual((self.record["state"], self.record["reference"]), ("uncertain", None))
@@ -220,20 +221,26 @@ class RemoteDispatch(unittest.TestCase):
         self.source = replacement
         self.worker.update(state="finished", reason="exited", exit_code=0)
 
-        for parent in (None, "t1", "old-source/t1", f"{replacement}/t1"):
+        for parent in (None, "t1", "old-source/t1", f"{replacement}/t1", f"{SOURCE}/t1"):
             with self.subTest(parent=parent):
                 self.worker["parent"] = parent
-                self.invoke(expect=1, command="reconcile-remote-spawn", replacement_source=replacement)
+                before = len(self.events)
+                error = self.invoke(expect=1, command="reconcile-remote-spawn", replacement_source=replacement)
+                self.assertIn("requires native launch-time parent evidence", error)
+                self.assertEqual([method for method, _ in self.events[before:]], ["check", "action-status"])
                 self.assertEqual((self.record["state"], self.record["reference"]), ("uncertain", None))
                 self.assertEqual(self.outcomes(), ["unknown"])
                 self.assertEqual(len(self.run_params), 1)
 
-        self.worker["parent"] = f"{SOURCE}/t1"
         self.invoke(expect=1, command="reconcile-remote-spawn")
-        self.invoke(expect=1, command="reconcile-remote-spawn", replacement_source="d" * 32)
-        result = self.invoke(command="reconcile-remote-spawn", replacement_source=replacement)
+        self.source = SOURCE
+        self.worker["parent"] = "t1"
+        result = self.invoke(command="reconcile-remote-spawn")
         self.assertEqual(result, dict(self.approval, state="applied", reference=REFERENCE))
+        self.source = replacement
+        before = len(self.events)
         self.assertEqual(self.invoke(command="reconcile-remote-spawn", replacement_source=replacement), result)
+        self.assertEqual([method for method, _ in self.events[before:]], ["check", "action-status"])
         self.assertEqual(self.outcomes(), ["unknown", "applied"])
         self.assertEqual(len(self.run_params), 1)
 

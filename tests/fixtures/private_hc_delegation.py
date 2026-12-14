@@ -709,33 +709,29 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
             operator_stop("reconcile-remote-stop", replacement, action, expect=1)
             wrong_core = "0" * 32 if replacement_id != "0" * 32 else "1" * 32
             operator_stop("reconcile-remote-stop", replacement, action, observer=wrong_core, expect=1)
+            operator_stop("reconcile-remote-stop", replacement, action, observer=replacement_id, expect=1)
         require_pending()
-        if observed.get("parent") == lookalike and parents == [lookalike]:
-            # A bare address on the replacement core supplies no original parent authority.
-            if operator_stop is not None:
-                operator_stop("reconcile-remote-stop", replacement, action, observer=replacement_id, expect=1)
-                require_pending()
+        if operator_stop is not None or (observed.get("parent") == lookalike and parents == [lookalike]):
+            # Neither a bare ID nor a qualified-looking display parent is launch-time evidence.
+            fail_unless(parents == [observed.get("parent")], "replacement parent presentations disagree")
             events = sorted(row["event"] for row in controller("journal") if json.loads(row["detail"]).get("id") == action)
             current_ledger = ledger.stat()
             fail_unless(events == ["action_approved", "action_reserved"]
                         and (current_ledger.st_dev, current_ledger.st_ino) == (ledger_info.st_dev, ledger_info.st_ino)
                         and controller("check", *pin) == owned,
                         "the ambiguous route changed the source ledger or settled the Stop")
-            return {"verified": False, "reason": "replacement_parent_unqualified",
+            return {"verified": operator_stop is not None, "reason": "replacement_parent_unattested",
                     "source_core_replaced_while_stop_unresolved": True, "destination_tombstone_unchanged": True,
                     "replacement_get_parent": observed["parent"], "replacement_inventory_parent": parents[0],
                     "expected_parent": expected_parent, "destination_record_parent": after_stop.get("parent"),
+                    **({"remote_stop_replacement_operator_refused": True} if operator_stop is not None else {}),
                     "unresolved_stop_fenced_grant_and_transfer": True, "stop_native_deliveries": 1,
                     "original_source_ledger_and_report_preserved": True,
                     "wrong_or_missing_stop_receipt_and_stale_generation_refused": True}
         fail_unless(observed.get("parent") == expected_parent and parents == [expected_parent],
                     "the replacement inventory did not confirm the original core-qualified parent")
-        if operator_stop is None:
-            resolve = ("action-resolve", action, *pin, "--outcome", "applied", "--reference", applied["reference"])
-            settled, replayed = controller(*resolve), controller(*resolve)
-        else:
-            settled = operator_stop("reconcile-remote-stop", replacement, action, observer=replacement_id)
-            replayed = operator_stop("reconcile-remote-stop", replacement, action, observer=replacement_id)
+        resolve = ("action-resolve", action, *pin, "--outcome", "applied", "--reference", applied["reference"])
+        settled, replayed = controller(*resolve), controller(*resolve)
         retry = controller("action-reserve", *approval)
         events = sorted(row["event"] for row in controller("journal") if json.loads(row["detail"]).get("id") == action)
         current_ledger = ledger.stat()
@@ -748,7 +744,6 @@ def stop_across_source_restart(root, source_env, destination_env, native, collis
                     "reconciliation did not preserve one source ledger and exactly one committed Stop")
         return {"source_core_replaced_while_stop_unresolved": True, "replacement_source_core": replacement_id,
                 "same_destination_stop_reconciled_without_redelivery": True,
-                **({"remote_stop_settled_by_replacement_operator_cli": True} if operator_stop is not None else {}),
                 "unresolved_stop_fenced_grant_and_transfer": True, "stop_native_deliveries": 1,
                 "original_source_ledger_and_report_preserved": True, "replacement_source_parent_address_isolated": True,
                 "wrong_or_missing_stop_receipt_and_stale_generation_refused": True}
@@ -952,21 +947,20 @@ def delegation(root, source_env, destination_env, source_core, destination_core,
                                 and controller("action-reserve", *approval) == {"granted": False, "action": pending}
                                 and controller("transfer", "--to", "codex:unexpected-takeover", expect=4) is None,
                                 "replacement observation changed the original identity or reopened pending authority")
-                    settled = product_reconcile(pin_path, observer_env=replacement, replacement_core=replacement_id)
-                    replayed = product_reconcile(pin_path, observer_env=replacement, replacement_core=replacement_id)
+                    refused = product_reconcile(pin_path, observer_env=replacement, replacement_core=replacement_id, expected=1)
                     events = [row["event"] for row in controller("journal") if json.loads(row["detail"]).get("id") == ACTION]
-                    fail_unless(settled == replayed == controller("action-status", ACTION)
-                                and (settled["state"], settled["reference"], settled["payload_sha256"]) == ("applied", reference, digest)
-                                and events.count("action_applied") == 1 and controller("inbox") == []
-                                and controller("action-reserve", *approval) == {"granted": False, "action": settled}
+                    fail_unless(refused is None and controller("action-status", ACTION) == pending
+                                and "action_applied" not in events and controller("inbox") == []
+                                and controller("action-reserve", *approval) == {"granted": False, "action": pending}
                                 and native(destination_env, "get", sentinel) == original
                                 and native(destination_env, "server", "status")["pid"] == destination_status["pid"]
                                 and evidence.read_bytes().splitlines() == [canonical(result)]
                                 and "HOS-RESULT-" not in screen(replacement, lookalike),
-                                "replacement settlement did not preserve the exact terminal, parent, or single effect")
+                                "replacement refusal did not preserve the exact terminal, parent, or single effect")
                     return {"hc": run(replacement, "-V"), "source_core": source_core, "replacement_source_core": replacement_id,
                             "destination_core": destination_core, "destination_worker": qualified, "native_original_parent": old_parent,
-                            "applied_spawn_receipts": 1, "destination_effects": 1, "original_parent_callbacks": 1,
+                            "applied_spawn_receipts": 0, "replacement_operator_refused": True,
+                            "destination_effects": 1, "original_parent_callbacks": 1,
                             "replacement_parent_id_collision_isolated": True, "verified": True}
                 finally:
                     native(replacement, "server", "stop")

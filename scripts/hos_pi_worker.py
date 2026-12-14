@@ -1,4 +1,4 @@
-"""Opt-in native Pi adapter for an already-owned HOS GPU worker."""
+"""Native Pi adapter for an already-owned HOS worker."""
 
 import argparse
 import base64
@@ -109,6 +109,7 @@ os.execvpe(args[0], args, os.environ)
 
 class PiBackend(Enum):
     GPU = "gpu"
+    NPU = "npu"
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,8 @@ class PiWorkerSpec:
     backend: PiBackend = PiBackend.GPU
     shared: bool = False
     image_files: tuple[Path, ...] = ()
+    npu_profile: str | None = None
+    npu_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -160,12 +163,24 @@ def private(path, directory, *, mode=None):
     return info
 
 
-def role_policy(role):
+def runtime_policy():
     source = SCRIPTS.parent / "config/opencode.json"
     if not source.is_file():
         source = SCRIPTS / "context/managed-chat-opencode.json"
     require(source.is_file(), "trusted HOS role policy is missing")
-    return json.loads(canonical(source).read_text())["agents"]["hos-" + role]
+    return json.loads(canonical(source).read_text())
+
+
+def role_policy(role):
+    return runtime_policy()["agents"]["hos-" + role]
+
+
+def npu_policy(profile):
+    return runtime_policy()["providers"]["hos-npu"]["models"][profile]
+
+
+def model_id(spec):
+    return spec.npu_model if spec.backend is PiBackend.NPU else MODEL
 
 
 def numbered_read_extension():
@@ -196,13 +211,24 @@ def readable(policy, relative, *, directory=False):
 
 
 def validate(spec):
-    require(spec.backend is PiBackend.GPU and spec.role in ROLES and type(spec.shared) is bool,
+    require(isinstance(spec.backend, PiBackend) and spec.role in ROLES and type(spec.shared) is bool,
             "unsupported Pi backend, role, or sharing mode")
-    require(spec.context in {131072, 262144} and spec.effort in {"off", "low", "medium", "high", "xhigh"}
+    require(spec.context in {32768, 131072, 262144} and spec.effort in {"off", "low", "medium", "high", "xhigh"}
             and type(spec.output_limit) is int and 1 <= spec.output_limit <= 32768
             and type(spec.step_limit) is int and 1 <= spec.step_limit <= 200,
             "unsupported Pi context, reasoning or role limits")
     require(not spec.shared or spec.context == 131072, "Shared Pi requires a 128K context")
+    if spec.backend is PiBackend.NPU:
+        require(not spec.shared and not spec.image_files and isinstance(spec.npu_profile, str),
+                "Pi NPU requires its standalone text profile")
+        model = npu_policy(spec.npu_profile)
+        require((spec.npu_model, spec.context, spec.output_limit, spec.effort) ==
+                (model["modelID"], model["limit"]["context"], model["limit"]["output"],
+                 model.get("body", {}).get("reasoning_effort", "off")),
+                "Pi NPU does not match the pinned FastFlowLM model and limits")
+    else:
+        require(spec.context in {131072, 262144} and spec.npu_profile is None and spec.npu_model is None,
+                "Pi GPU requires its pinned Gufo context and model")
     worktree, package = canonical(spec.worktree), canonical(spec.package_prefix)
     state = Path(spec.state_dir)
     require(state.is_absolute() and canonical(state.parent) / state.name == state,
@@ -238,6 +264,8 @@ def validate(spec):
                 "pi_version": VERSION,
                 "role_policy_sha256": hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest(),
                 "numbered_read_sha256": hashlib.sha256(numbered_read_extension()).hexdigest()}
+    if spec.backend is PiBackend.NPU:
+        identity.update(npu_profile=spec.npu_profile, npu_model=spec.npu_model)
     if spec.shared:
         identity["shared"] = True
     if images:
@@ -264,13 +292,14 @@ def check_mounts(root):
             require(not stat.S_ISSOCK((Path(directory) / name).lstat().st_mode), "Pi workspace contains a Unix socket")
 
 
-def check_leases(worktree, fds, *, shared=False):
+def check_leases(worktree, fds, *, shared=False, backend=PiBackend.GPU):
     state = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hos"
     worktree_id = hashlib.sha1(str(worktree).encode()).hexdigest()[:16]
     expected = set()
     if shared:
         require(len(fds) == 1, "Shared Pi inherits only its exact HOS worktree lease")
-    names = ("wt-" + worktree_id,) if shared else ("gpu", "agent-gpu", "wt-" + worktree_id)
+    lane = backend.value
+    names = ("wt-" + worktree_id,) if shared else (lane, "agent-" + lane, "wt-" + worktree_id)
     for name in names:
         info = (state / (name + ".lock")).lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid(),
@@ -281,7 +310,8 @@ def check_leases(worktree, fds, *, shared=False):
         lines = Path(f"/proc/self/fdinfo/{fd}").read_text()
         if re.search(r"^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+", lines, re.MULTILINE):
             expected.discard((info.st_dev, info.st_ino))
-    detail = "Shared Pi requires the HOS worktree lease" if shared else "Pi candidate requires the HOS GPU, agent-gpu and worktree leases"
+    detail = ("Shared Pi requires the HOS worktree lease" if shared else
+              f"Pi candidate requires the HOS {lane.upper()}, agent-{lane} and worktree leases")
     require(not expected, detail)
 
 
@@ -764,7 +794,7 @@ def configure(control, spec):
     if spec.image_files:
         settings["images"] = {"autoResize": False}
     write_json(config / "settings.json", settings)
-    model = {"id": MODEL, "name": MODEL, "reasoning": spec.effort != "off", "input": ["text"],
+    model = {"id": model_id(spec), "name": model_id(spec), "reasoning": spec.effort != "off", "input": ["text"],
              "contextWindow": spec.context, "maxTokens": spec.output_limit}
     if spec.image_files:
         model["input"].append("image")
@@ -984,7 +1014,7 @@ class ModelRelay(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/v1/models":
             return self.send_error(404)
-        body = json.dumps({"object": "list", "data": [{"id": MODEL, "object": "model"}]}).encode()
+        body = json.dumps({"object": "list", "data": [{"id": self.server.model, "object": "model"}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -1004,7 +1034,7 @@ class ModelRelay(BaseHTTPRequestHandler):
             request = json.loads(raw)
             tools = request.get("tools") or []
             names = [entry["function"]["name"] for entry in tools]
-            valid = (len(raw) == size and request.get("model") == MODEL and request.get("stream") is True
+            valid = (len(raw) == size and request.get("model") == self.server.model and request.get("stream") is True
                      and valid_messages(request.get("messages"), self.server.image_digests,
                                         require_images=self.server.require_images)
                      and len(set(names)) == len(names)
@@ -1028,8 +1058,8 @@ class ModelRelay(BaseHTTPRequestHandler):
         # The worker does not select endpoint, model, reasoning level or completed output bound.
         request = {key: request[key] for key in ("model", "messages", "tools", "stream", "tool_choice",
                                                  "parallel_tool_calls") if key in request}
-        request.update(reasoning_effort="none" if spec.effort == "off" else spec.effort,
-                       max_tokens=spec.output_limit, stream_options={"include_usage": True})
+        request.update(max_tokens=spec.output_limit, stream_options={"include_usage": True})
+        request.update(self.server.model_args)
         started = False
         peer = None
         port, route, shared_headers = self.server.target
@@ -1089,9 +1119,17 @@ def model_relay(path, spec, tools, session_id, timeout, *, target=None, image_di
     transport = runpy.run_path(str(SCRIPTS / "hos-gateway"))
     with PrivateRelay(str(path), ModelRelay) as server:
         server.spec, server.tools, server.session_id = spec, set(tools), session_id
+        server.model = model_id(spec)
+        if spec.backend is PiBackend.NPU:
+            server.model_args = ({"chat_template_kwargs": {"enable_thinking": False}} if spec.effort == "off"
+                                 else {"reasoning_effort": spec.effort})
+            require(target is None, "Pi NPU uses only its local FastFlowLM endpoint")
+            server.target = (18081, "/v1/chat/completions", {})
+        else:
+            server.model_args = {"reasoning_effort": "none" if spec.effort == "off" else spec.effort}
+            server.target = target or (18080, "/v1/chat/completions", {})
         server.image_digests, server.require_images = image_digests, require_images
         server.response_class, server.stream_class = transport["PiHTTPResponse"], transport["PiSSEStream"]
-        server.target = target or (18080, "/v1/chat/completions", {})
         server.requests, server.admit, server.upstream_timeout = 0, threading.Lock(), timeout
         server.connections, server.connections_lock, server.closing = set(), threading.Lock(), False
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .025}, daemon=True)
@@ -1142,7 +1180,7 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
     require(spec.shared == (shared_registration is not None), "Pi sharing mode does not match the launcher registration")
     require(managed_continuation is None or (spec.shared and session_id is not None and
             re.fullmatch(r"[a-f0-9]{64}", managed_continuation)), "invalid scoped Pi continuation pin")
-    check_leases(spec.worktree, lease_fds, shared=spec.shared)
+    check_leases(spec.worktree, lease_fds, shared=spec.shared, backend=spec.backend)
     target = shared_route(spec, shared_registration) if spec.shared else None
     check_mounts(spec.worktree)
     pi = package_cli(spec.package_prefix)
@@ -1194,7 +1232,7 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
         print(json.dumps({"type": "pi_session", "sessionID": session_id}), file=stdout, flush=True)
         tools = BASE_TOOLS + (("edit", "write") if spec.writable_files else ())
         selector = ["--session", "/session/" + previous.name] if previous is not None else ["--session-id", session_id]
-        cli = [*pi, "--mode", "json", "--provider", "hos", "--model", MODEL, "--thinking", spec.effort,
+        cli = [*pi, "--mode", "json", "--provider", "hos", "--model", model_id(spec), "--thinking", spec.effort,
                "--append-system-prompt", "/control/role.txt", "--session-dir", "/session", *selector,
                "--tools", ",".join(tools), "--offline", "--no-approve", "--no-extensions",
                "--extension", "/control/hos-numbered-read.mjs", "--no-skills",
@@ -1237,6 +1275,9 @@ def main():
     parser.add_argument("--effort", required=True)
     parser.add_argument("--output-limit", type=int, required=True)
     parser.add_argument("--step-limit", type=int, required=True)
+    parser.add_argument("--backend", choices=[backend.value for backend in PiBackend], default="gpu")
+    parser.add_argument("--npu-profile")
+    parser.add_argument("--npu-model")
     parser.add_argument("--lease-fd", type=int, action="append", default=[])
     parser.add_argument("--writable-file", type=Path, action="append", default=[])
     parser.add_argument("--image-file", type=Path, action="append", default=[])
@@ -1252,7 +1293,8 @@ def main():
     registration = (args.shared_worker, args.shared_registration) if shared else None
     spec = PiWorkerSpec(args.worktree, args.state_dir, args.package_prefix, args.role, args.context,
                         args.effort, args.output_limit, args.step_limit, tuple(args.writable_file),
-                        shared=shared, image_files=tuple(args.image_file))
+                        backend=PiBackend(args.backend), shared=shared, image_files=tuple(args.image_file),
+                        npu_profile=args.npu_profile, npu_model=args.npu_model)
     try:
         prompt = sys.stdin.buffer.read(32001).decode("utf-8")
         result = run(spec, prompt, sys.stdout, sys.stderr, session_id=args.session_id,

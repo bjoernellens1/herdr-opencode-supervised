@@ -385,9 +385,12 @@ if truncated:
 }
 
 run_activation_tests() {
-  local log status
+  local log status test_profile="$scratch/test-host.env"
+  # Offline tests exercise both harnesses independently of the installed policy.
+  ( umask 077; : >"$test_profile" ) || die "cannot create the private test profile"
   log=$(mktemp -- "$backup/activation-tests.XXXXXX.log") || die "cannot create the private test log"
-  if ( cd "$repo" && TMPDIR="$scratch/tmp" python3 -B -m unittest discover -s tests ) 2>&1 | filter_test_diagnostics >"$log"; then
+  if ( cd "$repo" && TMPDIR="$scratch/tmp" HOS_HOST_ENV="$test_profile" \
+      HOS_WORKER_HARNESS_POLICY=mixed python3 -B -m unittest discover -s tests ) 2>&1 | filter_test_diagnostics >"$log"; then
     rm -f -- "$log" || true
   else
     status=("${PIPESTATUS[@]}")

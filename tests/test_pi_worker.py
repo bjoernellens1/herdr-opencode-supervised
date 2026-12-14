@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import pty
 import signal
 import struct
 import subprocess as sp
@@ -352,6 +353,69 @@ class PiWorkerTests(unittest.TestCase):
         for args in (["init", "-q"], ["add", "."],
                      ["-c", "user.name=Pi fixture", "-c", "user.email=pi@example.invalid", "commit", "-qm", "seed"]):
             sp.run(["git", *args], cwd=self.worktree, check=True, timeout=10)
+
+    @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
+    def test_native_assignment_accepts_a_typed_message_while_working(self):
+        spec = replace(self.spec, package_prefix=Path(PI_TEST_PACKAGE), effort="off")
+        self.initialize_repo()
+        leases = self.locks()
+        for descriptor in leases:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        input_fd, pane_fd = pty.openpty()
+        for descriptor in (input_fd, pane_fd):
+            self.stack.callback(os.close, descriptor)
+        accepted = threading.Event()
+        requests, accepted_during_request = [], []
+        typed = "Use the typed continuation marker"
+
+        class Output(io.StringIO):
+            def write(self, text):
+                if "Pi accepted your message." in text:
+                    accepted.set()
+                return super().write(text)
+
+        class FakeGufo(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if len(requests) == 1:
+                    os.write(input_fd, (typed + "\n").encode())
+                    accepted_during_request.append(accepted.wait(3))
+                    delta = {"tool_calls": [{"index": 0, "id": "pane-read", "type": "function",
+                                             "function": {"name": "read", "arguments": '{"path":"target.txt"}'}}]}
+                    reason = "tool_calls"
+                else:
+                    delta, reason = {"content": "Report after typed guidance."}, "stop"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for values in ({"delta": delta}, {"delta": {}, "finish_reason": reason}):
+                    row = {"id": "pane-test", "object": "chat.completion.chunk", "created": 1, "model": pi.MODEL,
+                           "choices": [{"index": 0, "finish_reason": None, **values}]}
+                    self.wfile.write(f"data: {json.dumps(row)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), FakeGufo) as upstream:
+            thread = threading.Thread(target=upstream.serve_forever)
+            thread.start()
+            relay = pi.model_relay
+
+            def fixture(*args, target, **kwargs):
+                return relay(*args, target=(upstream.server_port, "/v1/chat/completions", {}), **kwargs)
+
+            try:
+                output = Output()
+                with patch.object(pi, "model_relay", side_effect=fixture), tempfile.TemporaryFile() as logs:
+                    result = pi.run(spec, "Read the sample.", output, logs, timeout=15, lease_fds=leases, pane_fd=pane_fd)
+            finally:
+                upstream.shutdown()
+                thread.join(2)
+        self.assertEqual(result.status, 0)
+        self.assertEqual(accepted_during_request, [True])
+        self.assertIn(typed, json.dumps(requests[1]["messages"]))
+        self.assertIn("Report after typed guidance.", output.getvalue())
 
     @unittest.skipUnless(PI_TEST_PACKAGE, "set HOS_TEST_PI_PACKAGE to exercise the pinned local Pi")
     def test_native_npu_uses_fastflowlm_wire_and_continues_exact_session(self):

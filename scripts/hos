@@ -1489,8 +1489,12 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
         log = Path(args.log) if getattr(args, "log", None) else LOGS / (uuid.uuid4().hex + ".log")
         print(f"log={log}", flush=True)
         live_pane = harness == "pi" and getattr(args, "live_pane", False)
+        interactive_pane = live_pane and sys.stdin.isatty()
         if live_pane:
-            print(f"Starting the {backend.upper()} Pi worker. Use hos steer {args.name} from a supervisor terminal.", flush=True)
+            print(f"Starting the {backend.upper()} Pi worker.", flush=True)
+            if interactive_pane:
+                print("Type a message and press Enter to steer this Pi turn. Ctrl+C cancels the assignment.", flush=True)
+            print(f"From a supervisor terminal, use hos steer {args.name} \"message\".", flush=True)
         track("starting", backend=backend)
         offset = log.stat().st_size if log.exists() else 0
         try:
@@ -1536,6 +1540,11 @@ def worker(args, track=None, *, task_text=None, managed=None, capture_pi=None):
                         data.write(prompt)
                         data.seek(0)
                         command = pi_worker_command(pi_spec, resume, args.timeout, inherited, pi_registration)
+                        if interactive_pane:
+                            pane_fd = os.dup(sys.stdin.fileno())
+                            output.callback(os.close, pane_fd)
+                            command.extend(("--pane-fd", str(pane_fd)))
+                            inherited.append(pane_fd)
                         if pi_intent is not None:
                             verify_managed_worker(managed, root, applied=True)
                             command.extend(("--managed-continuation", begin_managed_pi(managed, pi_spec, pi_intent, pi_custody)))
@@ -4567,7 +4576,8 @@ def pack_remote_checkout(source, head):
                 raise ValueError("remote source transfer requires submodules to be provisioned separately")
             objects.add(oid)
     with tempfile.TemporaryFile() as output:
-        sp.run(commands + ["pack-objects", "--stdout"], input=b"\n".join(sorted(objects)) + b"\n",
+        sp.run(commands + ["pack-objects", "--stdout", "--window=0", "--no-reuse-object", "--no-reuse-delta"],
+               input=b"\n".join(sorted(objects)) + b"\n",
                stdout=output, env=env, check=True, timeout=60)
         output.seek(0)
         pack = output.read(REMOTE_CHECKOUT_LIMIT + 1)

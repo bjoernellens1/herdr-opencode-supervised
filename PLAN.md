@@ -150,9 +150,9 @@ Reference: [evidence and runtime notes](docs/bench/PI_OPENCODE.md).
   by: codex
 - [x] Validate GPU+NPU concurrent operation, memory admission and exclusive reservation {#native-hybrid}
   by: codex
-- [~] Demonstrate managed Pi work and worker-originated reporting on installed Strix {#native-delegation}
+- [x] Verify managed Pi work and worker-originated reporting on installed Strix {#native-delegation}
   by: codex
-  tech: Fixed a resumed Pi dispatch preflight regression. The native CPU source-review fixture passed durable report and acknowledgment. One physical Q4/MTP run on the updated installation remains. See docs/VALIDATION.md.
+  tech: The installed Q4/MTP worker completed a source review. The resumed native Codex session acknowledged the exact worker report once, and the original gateway unloaded and released its lease. See docs/VALIDATION.md.
 - [x] Demonstrate attach, steer, cancel, durable report, session recovery and parent disappearance {#native-recovery}
   by: cloud-sharing
 - [x] Qualify Pi as the main managed HOS harness {#native-pi}
@@ -297,9 +297,9 @@ Reference: [evidence and runtime notes](docs/CONTEXT_EVAL.md).
 needs: [context, native, memory, recovery, local-first, plan-ui, structured]
 files: [docs/VALIDATION.md, docs/bench/**, PLAN.md]
 Reference: [evidence and runtime notes](docs/VALIDATION.md).
-- [~] Verify the installed HOS workflow with a worker-originated report {#acceptance-e2e}
+- [x] Verify the installed HOS workflow with a worker-originated report {#acceptance-e2e}
   by: codex
-  tech: Daily Pi implementation and same-session continuation, Mac native reporting, interrupted-action recovery and explicit authenticated handback have receipts. Finish the physical installed Strix run after activation. Optional automatic paths retain their own gates. See docs/VALIDATION.md.
+  tech: Released managed Strix Pi reporting, bounded Mac Pi, interrupted-action recovery, and explicit handback. The physical Strix run verified one request, one report acknowledgment, and normal unload. Optional automatic paths retain their own gates. See docs/VALIDATION.md.
 - [x] Publish verified settings, rollback, CI, measured productivity and remaining limitations {#acceptance-report}
   by: codex
 

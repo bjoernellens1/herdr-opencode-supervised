@@ -961,3 +961,20 @@ gateway matched the release. The host profile and isolated OpenCode
 configuration digests matched their preflight values. The user gateway
 restarted under a new systemd invocation and `hos doctor` passed.
 [Milestone CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49263273952)
+
+The physical Strix check used the installed Q4/MTP 128K gateway and
+stock Pi 1.10.0. The bounded worker reviewed the Gemma diagnostic
+filter and exact response-length check. The original Codex 0.177.4
+thread resumed against the private scripted provider, replayed the
+approved dispatch without creating another worker, and acknowledged
+the exact report once at generation 3. The native Pi session and report
+digests matched the controller receipt. Gufo recorded one request.
+The private core, checkout lock, and both GPU leases released through
+normal idle unload. Minimum available RAM was
+67.813 GiB.
+
+The fixture-only correction at `b1eaeaa` accepts an exact
+leading verdict followed by a brief explanation. Use the existing
+`TMPDIR="$XDG_RUNTIME_DIR"` convention for this private Codex check to
+keep its fixture home outside system `/tmp`. The physical receipt
+SHA-256 is `4d1ba65e9bf4ee0ee208fffd0b18e952643cf181783dca6681176377827b32f6`.

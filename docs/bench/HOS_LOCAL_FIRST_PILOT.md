@@ -279,3 +279,16 @@ assignment before enrollment succeeds. The existing interrupted assignment,
 verified artifacts, and unacknowledged report remain intact until the G2 holder
 acknowledges the report after the native turn. This control uses scripted
 inference and does not measure local or cloud model quality.
+
+Add `--s3-pi-disposition` alongside `--s3-codex` to rehearse one exact frozen
+Pi G1 turn before handback. Stock Pi reads the verified checkpoint and pending
+report through its native handover tool. The G1 supervisor's visible
+recommendation and native transcript and usage digests bind checkpoint
+sequence 2. Staging against sequence 1 must fail. The adopted G2 owner verifies
+the same disposition, enrolls fresh Codex at sequence 3 and acknowledges the
+original report after its scripted turn.
+
+This rehearsal uses private loopback for both providers. Its synthetic
+waiting-experiment reservation exercises custody through the claim. A physical
+replay needs an independently reserved inference lane because the ordinary
+gateway defers requests on a lane with an active experiment reservation.

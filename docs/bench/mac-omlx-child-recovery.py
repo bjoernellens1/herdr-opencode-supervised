@@ -226,7 +226,7 @@ class Fixture:
         self.port = args.port
         self.global_lease = adapter["benchmark_lease"]()
         self.compat_lease = args.model_dir.resolve(strict=True).parent / ".qwen4-ane-coexistence-lock"
-        self.retirement_generation = None
+        self.recovery_generation = None
 
     def adapter_command(self, action, *options, timeout=300, check=True):
         argv = (sys.executable, "-I", "-B", str(self.args.adapter), "--state", str(self.state), action, *options)
@@ -432,6 +432,126 @@ class Fixture:
             time.sleep(.15)
         raise RuntimeError("launchd did not observe the original supervisor exit")
 
+    def await_preparing(self, profile, pins):
+        argv = plistlib.loads(pins[1])["ProgramArguments"]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            job = self.agent.job(with_runs=True)
+            require(job is not None and job["runs"] in (0, 1), "the fresh idle registration changed during kickstart")
+            if self.agent.recovery_file.exists() or self.agent.recovery_file.is_symlink():
+                record = self.agent.read_recovery(profile)
+                require(record["phase"] == "preparing", "startup advanced past preparing before the fault window")
+                pid = record["supervisor"]["pid"]
+                require(type(pid) is int and pid > 1 and job == {"pid": pid, "runs": 1} and record["runs"] == 1,
+                        "the preparing receipt does not identify the first disposable launchd run")
+                supervisor = process(pid)
+                born = datetime.datetime.strptime(supervisor.born, "%a %b %d %H:%M:%S %Y").isoformat()
+                stamp = {"pid": pid, "parent": supervisor.ppid, "born": born, "executable": supervisor.executable}
+                require(supervisor.uid == os.getuid() and supervisor_matches(supervisor, argv)
+                        and record["supervisor"] == stamp,
+                        "the preparing process does not match the pinned executable, arguments and birth receipt")
+                return supervisor, record
+            time.sleep(0.05)
+        raise RuntimeError("the disposable job did not publish its preparing receipt")
+
+    def require_no_private_stage(self):
+        require(not self.agent.ready_file.exists() and not self.agent.ready_file.is_symlink()
+                and not any(path.name.startswith("run-") for path in self.state.iterdir()),
+                "the preparing run has an unexpected readiness receipt or scratch")
+        raw = run_command("/usr/bin/hdiutil", "info", "-plist", timeout=10).stdout
+        inventory = plistlib.loads(raw.encode())
+        require(isinstance(inventory, dict) and isinstance(inventory.get("images"), list),
+                "the native mount inventory is unavailable")
+        for image in inventory["images"]:
+            for entity in image.get("system-entities", ()):
+                point = entity.get("mount-point")
+                if point is not None:
+                    require(isinstance(point, str) and Path(point).is_absolute()
+                            and not Path(point).resolve().is_relative_to(self.state),
+                            "an image mount is present under the private preparing state")
+        self.require_listener_closed()
+
+    def await_unwindable_start(self, supervisor):
+        # A late observation may catch an in-flight image operation. Let this
+        # resumed run settle so the normal fixture rollback can reap it safely.
+        deadline = time.monotonic() + self.adapter["START_SECONDS"]
+        while time.monotonic() < deadline:
+            job = self.agent.job(with_runs=True)
+            require(job is not None and job["runs"] == 1 and job["pid"] in (None, supervisor.pid),
+                    "the disposable launch changed while unwinding the missed fault window")
+            if job["pid"] is None:
+                return
+            result = self.adapter_command("status", timeout=12, check=False)
+            if result.returncode == 0 and json.loads(result.stdout).get("state") == "ready":
+                return
+            time.sleep(0.25)
+        raise RuntimeError("the resumed disposable start did not settle for rollback")
+
+    def qualify_preparing_loss(self, report, pins):
+        profile = self.agent.prepared()
+        self.pins_unchanged(pins)
+        self.require_no_private_stage()
+        launchctl = self.adapter["LAUNCHCTL"]
+        for name in ("service.log", "service-error.log"):
+            (self.state / name).touch(mode=0o600, exist_ok=False)
+        require(self.agent.job() is None and not self.agent.has_run_records()
+                and self.adapter["memory_pressure"]() == 1, "the fresh disposable job is not safe to start")
+        # Bootstrap once as idle, then kickstart directly. There is no waiting
+        # adapter process that could boot out this registration after the fault.
+        run_command(launchctl, "bootstrap", self.agent.domain, str(self.agent.plist), timeout=12)
+        require(self.agent.job(with_runs=True) == {"pid": None, "runs": 0},
+                "bootstrap did not preserve the prepared job as registered and idle")
+        run_command(launchctl, "kickstart", self.agent.target, timeout=12)
+        supervisor, record = self.await_preparing(profile, pins)
+        generation = record["generation"]
+
+        paused = killed = False
+        try:
+            self.supervisor_signal(supervisor, signal.SIGSTOP)
+            paused = True
+            self.wait_supervisor(supervisor, stopped=True)
+            require(self.agent.read_recovery(profile) == record,
+                    "startup advanced past preparing before the exact supervisor paused")
+            require(self.agent.recovery_resources(profile, record) == (None, None),
+                    "the preparing run is missing its exact active and lease receipts")
+            self.pins_unchanged(pins)
+            self.require_no_private_stage()
+            leases = self.lease_identity()
+            active = self.agent.active_file.read_bytes()
+            require(len(leases) == 2 and is_stopped(supervisor.pid)
+                    and self.agent.job(with_runs=True) == {"pid": supervisor.pid, "runs": 1}
+                    and self.agent.read_recovery(profile) == record,
+                    "the stopped supervisor no longer has the exact preparing generation")
+            self.supervisor_signal(supervisor, signal.SIGKILL)
+            killed = True
+            self.recovery_generation = generation
+        finally:
+            if paused and not killed:
+                self.supervisor_signal(supervisor, signal.SIGCONT)
+                self.await_unwindable_start(supervisor)
+
+        self.wait_for_dead_supervisor(supervisor)
+        self.require_no_private_stage()
+        require(self.agent.job(with_runs=True) == {"pid": None, "runs": 1}
+                and self.agent.read_recovery(profile) == record and self.lease_identity() == leases
+                and self.agent.active_file.read_bytes() == active,
+                "the exact idle registration or preparing custody did not survive the fault")
+        self.reconcile_generation()
+        require(self.agent.job(with_runs=True) == {"pid": None, "runs": 1} and not self.agent.has_run_records()
+                and all(not path.exists() and not path.is_symlink() for path in (self.global_lease, self.compat_lease)),
+                "exact reconciliation did not clear both leases while keeping the original idle registration")
+        self.require_no_private_stage()
+        restarted = self.runtime(self.cli("start"), pins)
+        require(self.run_count() == 2 and supervisor.pid not in (restarted[0].pid, restarted[1].pid)
+                and not self.loaded(), "one explicit restart did not create a new cold runtime")
+        self.cli("stop")
+        self.resources_gone(restarted)
+        self.require_no_private_stage()
+        report.update(native_preparing_loss_verified=True, preparing_generation=generation,
+                      no_scratch_mount_or_listener_before_fault=True, both_original_leases_retained=True,
+                      exact_reconciliation_verified=True, explicit_cold_restart_verified=True, model_requests=0,
+                      launchd_runs_before_explicit_restart=1, launchd_runs_after_explicit_restart=2)
+
     def retire_disposable_orphan(self, child, scratch, leases):
         actual = observed_process(child.pid)
         if actual is None:
@@ -521,7 +641,7 @@ class Fixture:
         require(self.compat_lease.parent == stage.path and not self.state.is_relative_to(stage.path),
                 "the compatibility lease fault must stay within the disposable weight clones")
         generation = ready["generation"]
-        self.retirement_generation = generation
+        self.recovery_generation = generation
         receipts = (self.agent.active_file.read_bytes(), self.agent.ready_file.read_bytes())
         with stage.deny_write():
             self.interrupt_exact_child(first, pins, status)
@@ -542,7 +662,7 @@ class Fixture:
                 require(f"could not retire the owned Mac accelerator lease at {self.compat_lease}" in stream.read(65536),
                         "the runtime did not report the injected private compatibility-lease failure")
 
-        self.reconcile_retirement()
+        self.reconcile_generation()
         self.resources_gone(first)
         require(self.agent.job() == {"pid": None} and self.run_count() == runs
                 and not self.agent.recovery_file.exists(), "cleanup changed the original idle job registration")
@@ -556,13 +676,13 @@ class Fixture:
                       both_original_leases_retained=True, explicit_cold_restart_verified=True, model_requests=0,
                       launchd_runs_before_explicit_restart=runs, launchd_runs_after_explicit_restart=runs + 1)
 
-    def reconcile_retirement(self):
-        generation = self.retirement_generation
+    def reconcile_generation(self):
+        generation = self.recovery_generation
         require(self.cli("reconcile") == {"state": "reconcilable", "generation": generation},
-                "the interrupted private retirement is not reconcilable")
+                "the interrupted private generation is not reconcilable")
         require(self.cli("reconcile", "--generation", generation) == {"state": "reconciled", "generation": generation},
-                "the exact private retirement did not reconcile")
-        self.retirement_generation = None
+                "the exact private generation did not reconcile")
+        self.recovery_generation = None
 
     def qualify(self, report, pins):
         first_status = self.cli("start")
@@ -605,8 +725,8 @@ class Fixture:
     def rollback(self):
         if not self.state.exists():
             return
-        if self.retirement_generation is not None and self.agent.job() == {"pid": None}:
-            self.reconcile_retirement()
+        if self.recovery_generation is not None and self.agent.job() == {"pid": None}:
+            self.reconcile_generation()
         self.cli("rollback")
         require(self.agent.job() is None and not any(
             path.exists() or path.is_symlink() for path in
@@ -625,6 +745,7 @@ def main():
     modes.add_argument("--approved-private-supervisor-suspend", action="store_true")
     modes.add_argument("--approved-private-supervisor-loss", action="store_true")
     modes.add_argument("--approved-private-partial-retirement", action="store_true")
+    modes.add_argument("--approved-private-preparing-loss", action="store_true")
     for name in ("adapter", "probe", "state", "out", *INPUT_FILES):
         parser.add_argument(f"--{name.replace('_', '-')}", type=Path, required=True)
     parser.add_argument("--adapter-sha256", required=True)
@@ -670,6 +791,8 @@ def main():
             fixture.qualify_dead_supervisor(report, pins)
         elif args.approved_private_partial_retirement:
             fixture.qualify_partial_retirement(report, pins, stage)
+        elif args.approved_private_preparing_loss:
+            fixture.qualify_preparing_loss(report, pins)
         else:
             fixture.qualify(report, pins)
         report["accepted"] = True

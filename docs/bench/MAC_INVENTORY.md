@@ -647,8 +647,9 @@ writes the private profile and launchd definition. Startup verifies the
 pinned files, takes both leases under normal memory pressure and waits for
 the exact healthy loopback listener with the model initially unloaded. The
 first inference loads the model. The service runs offline with private
-settings and no automatic restart. Stop reaps its child, detaches the image
-and releases both leases. Rollback removes the private job definition and
+settings and no automatic restart. Stop reaps its oMLX child and checks that
+the private Splash processes have exited before detaching the image and
+releasing both leases. Rollback removes the private job definition and
 profile. The original weights and private service logs are retained.
 
 The ready status supplies the PID and port used by the private Pi and native

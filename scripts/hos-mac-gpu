@@ -46,6 +46,8 @@ INPUT_PATHS = ("image", "splash_archive", "model_dir", "draft_dir")
 OUTPUT_LIMIT = 65536
 SIGNATURE_SECONDS = 75
 START_SECONDS = 240
+EXIT_SECONDS = 65
+SPLASH_ROOT = "splash-1.8.1-arm64-macos26"
 
 
 class CleanupFailed(RuntimeError):
@@ -143,7 +145,7 @@ def stage_splash(archive, scratch):
     # engine, Metal libraries, server code and wheels together.
     with tarfile.open(archive, "r:gz") as package:
         package.extractall(scratch, filter="data")
-    root = scratch / "splash-1.8.1-arm64-macos26"
+    root = scratch / SPLASH_ROOT
     runner = root / "python/bin/python3.13"
     cli = root / "install/launcher.py"
     if not os.access(runner, os.X_OK) or not cli.is_file():
@@ -276,8 +278,13 @@ def verify_signature(app, stopping):
 
 def stop_child(proc):
     for signum, timeout in ((signal.SIGTERM, 12), (signal.SIGKILL, 6)):
-        with contextlib.suppress(ProcessLookupError):
+        try:
             os.killpg(proc.pid, signum)
+        except ProcessLookupError:
+            pass
+        except PermissionError as exc:
+            if proc.poll() is None:
+                raise CleanupFailed("could not signal the owned oMLX process") from exc
         try:
             proc.wait(timeout)
         except sp.TimeoutExpired:
@@ -287,10 +294,53 @@ def stop_child(proc):
         while time.monotonic() < until:
             try:
                 os.killpg(proc.pid, 0)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
+                # macOS returns EPERM for zombie-only groups after their leader exits.
                 return
             time.sleep(0.05)
     raise CleanupFailed("could not reap the owned oMLX process group")
+
+
+def live_runtime_processes(scratch, parent_pid):
+    """Observe the run's extracted executables and oMLX's detached Splash watchdog."""
+    snapshot = command("/bin/ps", "-axww", "-o", "pid=", "-o", "stat=", "-o", "command=", timeout=2).stdout
+    package = str(scratch / SPLASH_ROOT) + "/"
+    image = str(scratch / "image/oMLX.app") + "/"
+    launcher = str(scratch / "splash")
+    watchdog = f"splash-watchdog {parent_pid} {launcher} serve "
+    pids = []
+    own_process = False
+    for row in snapshot.splitlines():
+        fields = row.split(maxsplit=2)
+        if len(fields) != 3 or not fields[0].isdigit():
+            continue
+        pid, state, argv = fields
+        own_process |= int(pid) == os.getpid()
+        if state.startswith("Z"):
+            continue
+        if (argv.startswith((package, image, f"/bin/sh {launcher} serve "))
+                or (argv.startswith("/bin/sh -c ") and watchdog in argv)):
+            pids.append(int(pid))
+    if not own_process:
+        raise RuntimeError("native process snapshot omitted the running Mac GPU supervisor")
+    return pids
+
+
+def verify_runtime_stopped(scratch, parent_pid):
+    # Splash starts a separate group. Let the signed oMLX stop path or its
+    # watchdog reap it, then require two clean observations before release.
+    deadline = time.monotonic() + 12
+    clean = False
+    try:
+        while time.monotonic() < deadline:
+            pids = live_runtime_processes(scratch, parent_pid)
+            if not pids and clean:
+                return
+            clean = not pids
+            time.sleep(0.25)
+    except (OSError, RuntimeError, sp.SubprocessError) as exc:
+        raise CleanupFailed("could not inspect owned Splash teardown") from exc
+    raise CleanupFailed(f"could not confirm owned Splash teardown in {scratch}")
 
 
 class LaunchAgent:
@@ -324,7 +374,7 @@ class LaunchAgent:
         return plistlib.dumps({
             "Label": self.label, "ProgramArguments": [
                 profile["python"], "-I", "-B", profile["adapter"], "--state", str(self.state), "_serve"],
-            "RunAtLoad": False, "KeepAlive": False, "ExitTimeOut": 45,
+            "RunAtLoad": False, "KeepAlive": False, "ExitTimeOut": EXIT_SECONDS,
             "WorkingDirectory": str(self.state), "Umask": 0o077,
             "EnvironmentVariables": SYSTEM_ENV,
             "StandardOutPath": str(self.state / "service.log"),
@@ -425,7 +475,7 @@ class LaunchAgent:
         if job is None:
             self.require_idle(job)
             return
-        command(LAUNCHCTL, "bootout", self.target, timeout=55)
+        command(LAUNCHCTL, "bootout", self.target, timeout=EXIT_SECONDS + 10)
         deadline = time.monotonic() + 8
         while self.active_file.exists() or self.ready_file.exists():
             if time.monotonic() >= deadline:
@@ -499,6 +549,7 @@ class LaunchAgent:
                 self.watch_model(proc, active, stopping)
             finally:
                 stop_child(proc)
+                verify_runtime_stopped(scratch, proc.pid)
         except CleanupFailed:
             clean = False
             raise

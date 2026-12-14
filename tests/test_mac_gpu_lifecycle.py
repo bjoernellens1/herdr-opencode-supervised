@@ -198,7 +198,7 @@ class MacGpuLifecycle(unittest.TestCase):
         with patch.object(self.agent, "job", side_effect=[{"pid": 412}, None, None]), patch.object(MAC, "command") as run:
             self.agent.rollback()
             self.agent.rollback()
-            run.assert_called_once_with(MAC.LAUNCHCTL, "bootout", self.agent.target, timeout=55)
+            run.assert_called_once_with(MAC.LAUNCHCTL, "bootout", self.agent.target, timeout=MAC.EXIT_SECONDS + 10)
         self.assertFalse(self.agent.plist.exists())
         self.assertFalse(self.agent.profile_file.exists())
         self.assertEqual(keep.read_bytes(), b"keep")
@@ -272,6 +272,30 @@ class MacGpuLifecycle(unittest.TestCase):
             with self.assertRaisesRegex(MAC.CleanupFailed, "owned signature verifier"):
                 MAC.verify_signature(self.root / "oMLX.app", stopping)
             process.kill.assert_called_once_with()
+
+    def test_splash_teardown_matches_only_this_native_runtime_and_watchdog(self):
+        scratch = self.root / "run-private with spaces"
+        package = scratch / MAC.SPLASH_ROOT
+        out = self.output("\n".join([
+            f"{os.getpid()} S /opt/homebrew/bin/python3 service",
+            f"900001 S {package}/python/bin/python3.13 runner",
+            f"900002 Z {package}/python/bin/python3.13 runner",
+            f"900003 S /usr/bin/tail {package}/server/debug.log",
+            f"900004 S /bin/sh -c while true; sleep 1; done splash-watchdog 412 {scratch}/splash serve --port 8",
+            f"900005 S /bin/sh -c other splash-watchdog 999 {scratch}/splash serve --port 9",
+            f"900006 S /bin/sh {scratch}/splash serve --port 8",
+        ]))
+        with patch.object(MAC, "command", return_value=out):
+            self.assertEqual(MAC.live_runtime_processes(scratch, 412), [900001, 900004, 900006])
+
+    def test_splash_teardown_requires_consecutive_clean_native_observations(self):
+        with patch.object(MAC, "live_runtime_processes", side_effect=[[], [900001], [], []]) as probe, \
+                patch.object(MAC.time, "sleep"):
+            MAC.verify_runtime_stopped(self.root, 412)
+        self.assertEqual(probe.call_count, 4)
+        with patch.object(MAC, "command", return_value=self.output("stale or empty snapshot")):
+            with self.assertRaisesRegex(MAC.CleanupFailed, "inspect owned Splash teardown"):
+                MAC.verify_runtime_stopped(self.root, 412)
 
 
 if __name__ == "__main__":

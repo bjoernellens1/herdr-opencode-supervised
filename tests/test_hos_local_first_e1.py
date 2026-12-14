@@ -4,6 +4,7 @@ import copy
 import json
 from pathlib import Path
 import runpy
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -40,6 +41,9 @@ class LocalFirstE1Tests(unittest.TestCase):
         self.assertEqual(result, b"Read-only result.")
         self.assertEqual(digest, DRIVER["sha"](PROMPT.rstrip()))
         data = example_export()
+        data["messages"][0]["text"] = PROMPT.decode().rstrip() + " "
+        self.assertEqual(self.answer(data)[1], DRIVER["sha"](PROMPT.rstrip() + b" "))
+        data = example_export()
         data["messages"][1]["content"][0]["state"]["status"] = "error"
         self.assertEqual(self.answer(data)[0], result)
 
@@ -65,6 +69,30 @@ class LocalFirstE1Tests(unittest.TestCase):
                     data["messages"][-2]["rawFinish"] = "length"
                 with self.assertRaises(RuntimeError):
                     self.answer(data)
+
+    def test_only_exact_tracked_instruction_injection_is_allowed_in_native_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory).resolve()
+            policy = checkout / "AGENTS.md"
+            policy.write_text("Use read-only tools.\n")
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            data = example_export()
+            data["info"]["location"]["directory"] = str(checkout)
+            row = {"type": "synthetic", "description": "Loaded AGENTS.md",
+                   "metadata": {"instruction": {"paths": [str(policy)]}},
+                   "text": f"Instructions from: {policy}\n{policy.read_text()}"}
+            data["messages"].insert(2, row)
+
+            def answer():
+                return DRIVER["response"](data, SID, checkout, PROMPT, {"read"})[0]
+
+            with self.assertRaisesRegex(RuntimeError, "does not match the tracked source"):
+                answer()
+            subprocess.run(["git", "-C", str(checkout), "add", "--", "AGENTS.md"], check=True)
+            self.assertEqual(answer(), b"Read-only result.")
+            row["text"] += "Hidden second prompt."
+            with self.assertRaisesRegex(RuntimeError, "does not match the tracked source"):
+                answer()
 
     def test_interrupted_turn_keeps_elapsed_and_unknown_usage(self):
         proof = {"state": "native_turn_started", "local_prompt_tokens": None}

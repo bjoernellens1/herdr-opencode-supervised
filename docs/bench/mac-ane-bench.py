@@ -133,7 +133,7 @@ def read_native(path, ids):
     return {"load": load[0], "turns": turns}
 
 
-def run_batch(guard, binary, group, files, inputs, evidence):
+def run_batch(guard, binary, group, files, inputs, evidence, *, admission=None):
     evidence.mkdir(mode=0o700)
     data = {"inputs": input_revisions(files), "verified": False}
     samples = []
@@ -164,7 +164,7 @@ def run_batch(guard, binary, group, files, inputs, evidence):
                     sampler = observer
 
             try:
-                guard["run_child"](binary, scratch, evidence, data, observe=observe)
+                guard["run_child"](binary, scratch, evidence, data, observe=observe, admission=admission)
             finally:
                 stop_sampling.set()
                 if sampler is not None:
@@ -187,7 +187,16 @@ def run_batch(guard, binary, group, files, inputs, evidence):
 
 def run(args):
     guard = runpy.run_path(str(HERE / "mac-mlkv-smoke.py"))
-    guard["require_normal_pressure"]()
+    try:
+        with guard["managed_admission"]() as admission:
+            run_comparison(args, guard, admission)
+    except (guard["PressureStop"], guard["AcceleratorBusy"]) as exc:
+        print(f"mac-ane-bench: {exc}", file=sys.stderr)
+        return 75
+    return 0
+
+
+def run_comparison(args, guard, admission):
     binary = args.runner.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError("Supply the runner built with the pinned Swift runtime")
@@ -204,7 +213,7 @@ def run(args):
             for model in order:
                 guard["require_normal_pressure"]()
                 receipt = run_batch(guard, binary, roots[model], pins[model], selected,
-                                    args.output / f"{batch + 1}-{model}")
+                                    args.output / f"{batch + 1}-{model}", admission=admission)
                 campaign["batches"].append({"model": model, "receipt": receipt})
         campaign["verified"] = True
     finally:
@@ -298,9 +307,12 @@ def main():
     evaluate.add_argument("--campaign", required=True, type=Path)
     evaluate.set_defaults(action=score)
     args = parser.parse_args()
-    args.action(args)
+    try:
+        return args.action(args)
+    except KeyboardInterrupt:
+        parser.exit(1, "mac-ane-bench: Interrupted\n")
 
 
 if __name__ == "__main__":
     os.umask(0o077)
-    main()
+    sys.exit(main())

@@ -156,3 +156,16 @@ The observed scope exit receipt hash is
 
 If a reconciler dies before publishing exact exit proof, a missing cgroup
 path alone still leaves the activation pending.
+
+The scoped launcher now saves the receipt with the exact cgroup observation
+still pinned. A CPU regression removed the cgroup path after the post-observation
+manager check and before reopening its events. The same receipt survived, and
+read-only replay rolled back once without a second kill. A separate control
+with only a missing cgroup stayed fenced.
+
+The private native crash fixture passed again with the candidate launcher
+staged in an isolated runtime directory. The original process reported
+`holder_lost`. Replay preserved the one native launch, both durable reports
+and the unrelated process, then restored generation 3 without write access to
+the scope. There were zero model requests. The private verification receipt
+has SHA-256 `ba9503b875e87e62c9bf23c7cca8585cbf7c6c1a8f80fe1f682f9b2a7fb6f8e0`.

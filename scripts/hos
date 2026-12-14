@@ -53,6 +53,8 @@ SCOPED_MCP_SERVER = "hos-scope"
 LOCAL_GPU_NPU_OPENCODE = "HOS_MCP_LOCAL_GPU_NATIVE_NPU_OPENCODE"
 SCOPED_MCP_ACTIONS = tuple(f"{SCOPED_MCP_SERVER}_{tool}"
                            for tool in ("hos_spawn", "hos_send", "hos_cancel", "hos_rebind"))
+DASHBOARD_HOST_SETTING = "HOS_DASH_REMOTE_HOST"
+DASHBOARD_WORKER_SETTING = "HOS_DASH_REMOTE_WORKER"
 STRICT_SCOPED_SETTING = "HOS_OPENCODE_STRICT_SCOPED_GPU"
 STRICT_SCOPED_MANIFEST = "HOS_OPENCODE_STRICT_SCOPED_MANIFEST"
 STRICT_SCOPED_PLUGIN = Path(__file__).resolve().with_name("hos-strict-scoped-gpu")
@@ -2658,7 +2660,8 @@ def host_env():
         return {}
     settings_env = dict(os.environ)
     settings_env.pop(LOCAL_GPU_NPU_OPENCODE, None)
-    settings_env.pop("HOS_DASH_REMOTE_WORKER", None)
+    settings_env.pop(DASHBOARD_HOST_SETTING, None)
+    settings_env.pop(DASHBOARD_WORKER_SETTING, None)
     out = sp.run(["bash","-c",'set -a; source "$1" >/dev/null; env -0',"_",str(path)],
                  check=True, capture_output=True, timeout=15, env=settings_env).stdout
     return dict(item.split("=",1) for item in out.decode().split("\0") if "=" in item)
@@ -4001,11 +4004,19 @@ def connected_resource_route(snapshot, alias, core):
     return target, via, session
 
 
-def read_remote_route_pin(path, *, extra_fields=frozenset()):
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+def read_remote_route_pin(path, *, extra_fields=frozenset(), private=False):
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
+    if private:
+        if not Path(path).is_absolute():
+            raise ValueError("dashboard host pin requires an absolute path")
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
     with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError("remote route pin requires a regular file")
+        if private and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            raise ValueError("dashboard host pin must be private")
         raw = stream.read(32769)
     if len(raw) > 32768:
         raise ValueError("remote route pin exceeds 32 KiB")
@@ -4612,38 +4623,40 @@ def remote_overview_from_snapshot(snapshot):
     return result
 
 
-def remote_status_lines(*, remote_memory=None, remote_worker_memory=None):
-    report = remote_memory if remote_memory is not None else remote_worker_memory
-    snapshot = report.get("inventory") if report is not None else None
-    if snapshot is None:
-        snapshot = herdr_status_snapshot()
-    overview = remote_overview_from_snapshot(snapshot)
-    fallback = []
+def remote_status_lines(*, remote_memory=None, remote_worker_memory=None, inventory=None):
+    if inventory is None:
+        report = remote_memory if remote_memory is not None else remote_worker_memory
+        inventory = report.get("inventory") if report is not None else None
+    if inventory is None:
+        inventory = herdr_status_snapshot()
+    overview = remote_overview_from_snapshot(inventory)
+    host_fallback = []
+    worker_fallback = []
     samples = None
     if remote_memory is not None:
         alias, core = remote_memory["peer"], remote_memory["core"]
-        fallback = [f"remote: {alias} ({core}), host memory unavailable"]
+        host_fallback = [f"remote: {alias} ({core}), host memory unavailable"]
         route = remote_memory.get("route")
-        if route is not None and connected_resource_route(snapshot, alias, core) == route:
+        if route is not None and connected_resource_route(inventory, alias, core) == route:
             samples = remote_memory["resources"]
     if remote_worker_memory is not None:
         who = remote_worker_memory["address"] or remote_worker_memory["peer"]
         worker_amount = remote_worker_memory["memory_current_bytes"]
         worker_memory_text = (f"worker scope memory {worker_amount / (1 << 20):.1f} MiB"
-                              if type(worker_amount) is int and report.get("inventory") is not None
+                              if type(worker_amount) is int and remote_worker_memory.get("inventory") is not None
                               else "worker scope memory unavailable")
-        fallback = [f"remote: {who}, {worker_memory_text}"]
+        worker_fallback = [f"remote: {who}, {worker_memory_text}"]
     if overview["peer_inventory"] == "unavailable":
-        return ["remote: Herdr peer inventory unavailable", *fallback]
+        return ["remote: Herdr peer inventory unavailable", *host_fallback, *worker_fallback]
     if not overview["peers"]:
-        return ["remote: no configured Herdr peers", *fallback]
+        return ["remote: no configured Herdr peers", *host_fallback, *worker_fallback]
     lines = []
     for peer in overview["peers"]:
         name, resources = peer["name"], "resources unavailable"
         if remote_memory is not None and (name, peer["core"]) == (alias, core):
             name = f"{name} ({core})"
             resources = remote_memory_text(samples)
-            fallback = []
+            host_fallback = []
         suffix = ", live worker list limited" if peer["workers_truncated"] else ""
         lines.append(f"remote: {name} {peer['connection']}, worker inventory {peer['worker_inventory']}{suffix}, {resources}")
         for worker in peer["workers"]:
@@ -4658,12 +4671,11 @@ def remote_status_lines(*, remote_memory=None, remote_worker_memory=None):
                     resource = f", {worker_memory_text}"
                 else:
                     resource = ", worker scope memory unavailable"
-                fallback = []
+                worker_fallback = []
             lines.append(f"remote: {worker['address']}{name} ({status}{managed}{resource})")
-    return lines + fallback
+    return lines + host_fallback + worker_fallback
 
 
-DASHBOARD_WORKER_SETTING = "HOS_DASH_REMOTE_WORKER"
 DASHBOARD_OBSERVATION_TTL_MS = 20_000
 
 
@@ -4756,23 +4768,94 @@ def dashboard_worker_attribution(repo, task, assignment):
         return None
 
 
-def remote_dashboard_lines():
-    path = host_env().get(DASHBOARD_WORKER_SETTING)
-    if not path:
-        return remote_status_lines()
+def dashboard_inventory():
+    """Recheck both measurements against one current authenticated inventory."""
     try:
-        selection, binding = read_dashboard_worker(path)
-        measurement = remote_worker_memory_snapshot(*selection)
-        lines = remote_status_lines(remote_worker_memory=measurement)
-        if (host_env().get(DASHBOARD_WORKER_SETTING) == path
-                and read_dashboard_worker(path) == (selection, binding)):
-            publish_dashboard_observation(selection, binding, measurement)
-            if binding is None or (host_env().get(DASHBOARD_WORKER_SETTING) == path
-                                   and read_dashboard_worker(path) == (selection, binding)):
-                return lines
+        with authenticated_herdr_connection(1) as (connection, deadline):
+            core = herdr_source_core(connection, deadline)
+            inventory = herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=2)
+            return core, inventory
+    except (OSError, ValueError, TypeError, AttributeError, ImportError, RecursionError):
+        return None, None
+
+
+def dashboard_worker_matches(core, inventory, selection, sample):
+    project, action, pin, digest, _fingerprint = selection
+    if core != pin["source_core"] or sample.get("inventory") is None:
+        return False
+    worktree = hashlib.sha256(os.fsencode(pin["cwd"])).hexdigest()
+    address = sample["address"]
+    reference = f"{pin['core']}:{address.split('/', 1)[1]}"
+    try:
+        return (exact_remote_worker(inventory, pin, project, action, worktree, address)
+                == (sample["pid"], sample["created_ms"])
+                and applied_remote_worker_action(project, action)
+                == (f"worktree:{pin['core']}:{worktree}", reference, digest))
+    except (RuntimeError, sqlite3.Error):
+        return False
+
+
+def dashboard_selection_current(setting, path, read, selection):
+    try:
+        return host_env().get(setting) == path and read(path) == selection
     except (OSError, ValueError, RecursionError):
-        pass
-    return remote_status_lines() + ["remote: configured worker sampling unavailable"]
+        return False
+
+
+def remote_dashboard_lines():
+    settings = host_env()
+    host_path = settings.get(DASHBOARD_HOST_SETTING)
+    worker_path = settings.get(DASHBOARD_WORKER_SETTING)
+    if not host_path and not worker_path:
+        return remote_status_lines()
+
+    def read_host(path):
+        return read_remote_route_pin(path, private=True)
+
+    host_pin = worker_config = host = worker = inventory = None
+    if host_path:
+        try:
+            host_pin = read_host(host_path)
+            host = remote_resource_snapshot(host_pin["peer"], host_pin["core"], include_route=True, route_pin=host_pin)
+        except (OSError, ValueError, RecursionError):
+            pass
+    if worker_path:
+        try:
+            worker_config = read_dashboard_worker(worker_path)
+            worker = remote_worker_memory_snapshot(*worker_config[0])
+        except (OSError, ValueError, RecursionError):
+            pass
+
+    if host is not None and worker is not None:
+        source, inventory = dashboard_inventory()
+        if (source != host_pin["source_core"]
+                or connected_resource_route(inventory, host_pin["peer"], host_pin["core"]) != tuple(host_pin["route"])):
+            host = dict(host, route=None, inventory=None, resources=None)
+        if not dashboard_worker_matches(source, inventory, worker_config[0], worker):
+            worker = dict(worker, inventory=None, memory_current_bytes=None)
+
+    # A changed configuration can only discard a reading. Reformat the remaining
+    # readings after discarding one so that each is checked after formatting.
+    published = False
+    while True:
+        lines = remote_status_lines(remote_memory=host, remote_worker_memory=worker, inventory=inventory)
+        if worker is not None:
+            selection, binding = worker_config
+            if not dashboard_selection_current(DASHBOARD_WORKER_SETTING, worker_path, read_dashboard_worker, worker_config):
+                worker = None
+                continue
+            if binding is not None and not published:
+                publish_dashboard_observation(selection, binding, worker)
+                published = True
+                continue
+        if host is not None and not dashboard_selection_current(DASHBOARD_HOST_SETTING, host_path, read_host, host_pin):
+            host = None
+            continue
+        if host_path and host is None:
+            lines.append("remote: configured host sampling unavailable")
+        if worker_path and worker is None:
+            lines.append("remote: configured worker sampling unavailable")
+        return lines
 
 
 def agents(args):
@@ -5767,7 +5850,7 @@ def main():
     remote_status = status.add_mutually_exclusive_group()
     remote_status.add_argument("--remote-json", action="store_true", help="show the read-only Herdr peer and worker overview")
     remote_status.add_argument("--remote-dashboard", action="store_true",
-                               help="include the explicitly configured dashboard worker sample when available")
+                               help="include explicitly configured dashboard host and worker memory when available")
     remote_status.add_argument("--remote-resources", nargs=2, metavar=("PEER", "CORE_ID"),
                                help="sample Linux or macOS host memory once on this trusted, already-connected Herdr peer")
     remote_status.add_argument("--remote-memory", nargs=2, metavar=("PEER", "CORE_ID"),

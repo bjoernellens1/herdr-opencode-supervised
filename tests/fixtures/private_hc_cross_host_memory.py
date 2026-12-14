@@ -166,7 +166,33 @@ def run_probe(hc, host, installed):
         pin_path.write_text(json.dumps(pin))
         wrong_pin = root / "wrong-route.json"
         wrong_pin.write_text(json.dumps({**pin, "route": ["another-transport", *pin["route"][1:]]}))
+        for route_file in (pin_path, wrong_pin):
+            route_file.chmod(0o600)
         mem_total = int(remote("awk", '$1 == "MemTotal:" { print $2 }', "/proc/meminfo")) * 1024
+        host_config = root / "dashboard-host.env"
+        dashboard_env = dict(source_env, HOS_HOST_ENV=str(host_config))
+
+        def dashboard_sample(path, *, available):
+            setting = f"HOS_DASH_REMOTE_HOST={shlex.quote(str(path))}\n" if path else ""
+            host_config.write_text(setting)
+            host_config.chmod(0o600)
+            lines = command([installed / "hos-dash"], env=dashboard_env).splitlines()
+            rows = [line for line in lines if line.startswith("remote:")]
+            fail_unless(all(peer["target"] not in line for line in rows),
+                        "the dashboard exposed the private transport")
+            if available:
+                expected_total = f"of {mem_total / (1 << 30):.1f} GiB available"
+                fail_unless(any(expected_total in line and "GiB available" in line for line in rows),
+                            "the configured dashboard did not show the verified host total")
+            else:
+                fail_unless(not any("GiB available" in line for line in rows),
+                            "the dashboard displayed memory without the approved live route")
+                if path:
+                    fail_unless(any("host memory unavailable" in line for line in rows),
+                                "the refused dashboard did not report unavailable host memory")
+                else:
+                    fail_unless(not any("host memory" in line for line in rows),
+                                "the unconfigured dashboard queried memory")
 
         def sample(path, available):
             args = ("peer", destination_core, "--remote-route-pin", path)
@@ -190,13 +216,17 @@ def run_probe(hc, host, installed):
                             and peer["target"] not in rows[0], "the human overview does not match the memory status")
             return counts
 
+        dashboard_sample(None, available=False)
         first = sample(pin_path, True)
+        dashboard_sample(pin_path, available=True)
         sample(wrong_pin, False)
+        dashboard_sample(wrong_pin, available=False)
         cut, lost = (root / name for name in ("partition-peer", "partition-observed"))
         cut.touch()
         wait_for(lost.is_file, "private SSH relay did not close")
         wait_for(lambda: machine()["state"] != "connected", "native peer did not disconnect")
         sample(pin_path, False)
+        dashboard_sample(pin_path, available=False)
         remote_during_cut = remote_native("get", remote_address)
         fail_unless(remote_during_cut["pid"] == original["pid"] and remote_during_cut["state"] == "live",
                     "the original destination terminal did not survive the private transport cut")
@@ -204,6 +234,8 @@ def run_probe(hc, host, installed):
         wait_for(lambda: machine()["state"] == "connected", "native SSH route did not reconnect", seconds=15)
         verify_worker()
         second = sample(pin_path, True)
+        dashboard_sample(pin_path, available=True)
+        dashboard_sample(None, available=False)
         fail_unless(second["observed_unix_ms"] > first["observed_unix_ms"], "the reconnect reused an old memory reading")
 
     return {"verified": True, "hc": hc_version, "distinct_linux_hosts": True, "installed_commands_verified": True,
@@ -212,6 +244,8 @@ def run_probe(hc, host, installed):
             "available_before_bytes": first["available_memory_bytes"],
             "available_after_bytes": second["available_memory_bytes"],
             "wrong_pin_and_disconnect_unavailable": True, "fresh_reconnect_sample": True,
+            "ordinary_dashboard_host_memory_with_pinned_route": True,
+            "ordinary_dashboard_inventory_only_after_removal": True,
             "remote_scratch_removed": True}
 
 

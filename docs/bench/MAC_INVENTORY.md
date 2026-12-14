@@ -356,8 +356,8 @@ repeat that also measures timing variability. The pinned Gemma 4 E2B main
 graph still needs native 2K calibration and a paired comparison. The
 pinned LFM2.5-350M load failed before prediction in both compute modes.
 Thinking-mode comparison depends on support in the exact conversion.
-Actual compiled context occupancy and
-simultaneous GPU load have separate qualification gates. [LFM load check](#lfm-core-ml-load-check)
+Actual compiled context occupancy and simultaneous GPU load have separate
+qualification gates. [LFM load check](#lfm-core-ml-load-check)
 
 The scored native `campaign.json` has SHA-256
 `785fac4d7a9ac13ddbfe803358c9efceadeb1066f74db8f50118248c2c8dad3b`.

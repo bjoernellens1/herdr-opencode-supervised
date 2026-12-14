@@ -60,7 +60,7 @@ def reject_retired_registration(hos, registration):
 def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocation, nonce, keep_owner, sample):
     project = f"pi-handback-{nonce.lower()}"
     cloud, local = "codex:pi-handback-fixture", "local-supervisor"
-    marker, retired_marker = f"HOS-HANDBACK-{nonce}", f"HOS-RETIRED-{nonce}"
+    marker, retired_marker = f"HOS-RESTART-{nonce}", f"HOS-RETIRED-{nonce}"
     no_tools = ("HOS has already verified the exact checkout and Git revision. This is a read-only chat response test "
                 "and needs no repository information. Do not call tools, open files, or run commands. ")
 
@@ -148,18 +148,18 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
         restart["request_ids"](invocation, 0)
         controller("init", "--holder", cloud)
         cloud_env = dict(base, HOS_SUPERVISOR_ID=cloud, HOS_SUPERVISOR_GEN="1")
-        seed = arguments("seed-pi", no_tools + f"Remember the verification key {marker}. Reply with only that exact key.")
+        seed = arguments("seed-pi", restart["seed_marker_prompt"](marker, padded=True))
         finished(spawn(cloud_env, seed), succeeds=True)
         drained()
         first_ids = restart["request_ids"](invocation, 1)
         custody = controller("pi-custody", seed["action_id"])
         seed_report, = controller("inbox", "--unacked")
         session, job = custody["session"], custody["job"]
-        require(seed_report["id"] == custody["report_id"] and seed_report["generation"] == 1 and marker in seed_report["body"],
-                "the seed did not publish its exact generation-1 custody report")
         transcript, = (root / "home/.local/state/hos/assignments/.pi" / job / "sessions").iterdir()
         identity, original, messages = restart["owned_transcript"](transcript, session)
-        restart["committed_marker"](messages, marker)
+        restart["committed_marker"](messages, marker, phase="handback seed")
+        require(seed_report["id"] == custody["report_id"] and seed_report["generation"] == 1 and marker in seed_report["body"],
+                "the seed did not publish its exact generation-1 custody report")
         require(custody["evidence"] == [len(original), *identity[1:], sha256(original)], "seed transcript does not match custody")
 
         exhaustion = controller("signal", "--source", "codex", "--kind", "quota_exhausted")
@@ -203,6 +203,8 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
             task = active_task(row)
             if task is None:
                 return None
+            require(hos["lease_status"]("gpu") == "held" and not hos["preempt_requested"]("gpu"),
+                    "the ordinary gateway GPU lease changed during the processing sample")
             worker = terminal(old_action)
             registration, = [entry for entry in hos["shared_registry"]() if entry["backend"] == "gpu"]
             pin = registration["pi"]
@@ -241,7 +243,7 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
         approved = mcp(successor_env, "hos_handover", {"verify": True})
         require(approved["handover"]["checkpoint"] == checkpoint and approved["verification"]["plan"]["status"] == "verified",
                 "the successor did not recover the approved checkpoint")
-        successor = arguments("recall-pi", no_tools + "Return only the exact verification key from the original seed.",
+        successor = arguments("recall-pi", restart["recall_marker_prompt"](),
                               source=seed["action_id"], session=session)
         new_action = spawn(successor_env, successor)
         finished(new_action, succeeds=True)
@@ -249,7 +251,7 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
         restored, final, _ = restart["owned_transcript"](transcript, session)
         require(restored == identity and final.startswith(original) and retired_marker.encode() not in final,
                 "the successor did not extend the restored seed on its original transcript inode")
-        restart["committed_marker"](final[len(original):], marker)
+        restart["committed_marker"](final[len(original):], marker, phase="handback successor")
         current = controller("pi-custody", successor["action_id"])
         previous, new_report = controller("inbox", "--unacked")
         report_id = new_report["id"]

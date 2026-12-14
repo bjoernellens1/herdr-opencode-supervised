@@ -1,5 +1,6 @@
 """CPU checks for the installed Pi handback acceptance boundary."""
 
+import json
 import os
 from pathlib import Path
 import runpy
@@ -10,9 +11,25 @@ from unittest.mock import Mock, patch
 BENCH = Path(__file__).resolve().parents[1] / "docs/bench"
 HANDOFF = runpy.run_path(str(BENCH / "gufo-managed-pi-handback.py"))
 SHARING = runpy.run_path(str(BENCH / "gufo-managed-q4-sharing.py"))
+RESTART = runpy.run_path(str(BENCH / "gufo-managed-worker-restart.py"))
 
 
 class PhysicalHandbackGate(unittest.TestCase):
+    def test_seed_diagnostic_keeps_exact_matching_and_hides_the_response(self):
+        marker = "HOS-RESTART-1234ABCD"
+        prompt = RESTART["seed_marker_prompt"](marker, padded=True)
+        self.assertTrue(prompt.startswith(f"Remember verification key {marker}. \nSeed archive 0:"))
+        self.assertTrue(prompt.endswith("Reply with only that key and use no tools.\n"))
+
+        def append(answer):
+            return (json.dumps({"type": "message", "message": {"role": "assistant", "stopReason": "stop",
+                                "content": [{"type": "text", "text": answer}]}}) + "\n").encode()
+
+        RESTART["committed_marker"](append(marker), marker, phase="handback seed")
+        with self.assertRaisesRegex(RuntimeError, r"handback seed .* marker .*marker_offset=4, code_fence=True") as error:
+            RESTART["committed_marker"](append(f"```\n{marker}\n```\nprivate fixture phrase"), marker, phase="handback seed")
+        self.assertNotIn("private fixture phrase", str(error.exception))
+
     def test_requires_wrapper_before_gateway_access(self):
         run = SHARING["live_probe"]
         with patch.dict(os.environ, {"HOS_MANAGED_GATEWAY_EXPERIMENT_FD": ""}):

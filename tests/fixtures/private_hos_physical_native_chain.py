@@ -2,7 +2,7 @@
 """Run one private serial Q8 spawn and NPU native report under exclusive host leases."""
 
 import argparse
-from contextlib import closing, ExitStack, suppress
+from contextlib import closing, ExitStack, nullcontext, suppress
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler
@@ -61,8 +61,8 @@ def request_contract(lane, raw):
     return body
 
 
-def model_request(host, lane, raw):
-    with host.owned(lane) as owned:
+def model_request(host, lane, raw, *, owned=None):
+    with (host.owned(lane) if owned is None else nullcontext(owned)) as owned:
         identity, verify = owned[:2]
         sample = owned[2] if lane == "npu" else None
         samples, errors = [], []

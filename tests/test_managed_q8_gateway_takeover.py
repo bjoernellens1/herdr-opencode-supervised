@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 from private_hos_managed_q8_gateway import (InstalledLane, gpu_receipts_after, managed_handback, metric_boundary,
                                            owns_gpu_lock, verify_export)
 from private_hos_continuation import HANDOVER_TOOL, prompt_for, receipt_for
-from private_hos_scoped_q8_worker import done_report, verify_worker_export, worker_payload
+from private_hos_scoped_q8_worker import (PARENT_REPLY, SPAWN_TOOL, done_report, spawn_prompt, verify_parent_spawn,
+                                         verify_worker_export, worker_payload)
 
 
 MARKER = "HOS-553181"
@@ -43,6 +44,27 @@ def transcript():
 class ManagedQ8GatewayTakeover(unittest.TestCase):
     def test_exact_native_verified_tool_and_visible_final(self):
         verify_export(transcript(), SESSION, CHECKOUT, MARKER, HANDOVER)
+
+    def test_native_spawn_requires_exact_arguments_and_applied_receipt(self):
+        request = {"action_id": "native-spawn", "role": "tester", "name": "worker", "task": "Check HEAD",
+                   "expected_head": "a" * 40}
+        grant = {"id": "native-spawn", "state": "applied", "reference": "fixture:t2"}
+        prompt = spawn_prompt(request)
+        snapshot = transcript()
+        user, dispatch, reply, _ = snapshot["messages"]
+        user["text"] = prompt
+        tool, = dispatch["content"]
+        tool["name"] = SPAWN_TOOL
+        tool["state"] = {"status": "completed", "input": dict(request),
+                         "content": [{"type": "text", "text": json.dumps(grant)}]}
+        reply["content"] = [{"type": "text", "text": PARENT_REPLY}]
+        verify_parent_spawn(snapshot, SESSION, CHECKOUT, prompt, request, grant)
+
+        with patch.dict(tool["state"]["input"], task="Another task"):
+            with self.assertRaisesRegex(RuntimeError, "exact applied action"):
+                verify_parent_spawn(snapshot, SESSION, CHECKOUT, prompt, request, grant)
+        with self.assertRaisesRegex(RuntimeError, "exact applied action"):
+            verify_parent_spawn(snapshot, SESSION, CHECKOUT, prompt, request, {**grant, "reference": "fixture:t3"})
 
     def test_refuses_wrong_path_model_tool_or_reasoning_only_receipt(self):
         for failure in ("alternate_checkout", "wrong_model", "unverified", "stale_checkpoint", "secondary_tool",

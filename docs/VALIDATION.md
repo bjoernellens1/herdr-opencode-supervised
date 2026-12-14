@@ -834,3 +834,16 @@ pre-activation checks. Both lanes were idle and unreserved. The
 71-entry rollback inventory SHA-256 is
 `5722e25fdff3bcb2595551a5d36295c63a458c31bbd5c6b817925dd914f654bf`.
 [Main CI](https://github.com/bjoernellens1/herdr-opencode-supervised/actions/runs/49207537007)
+
+### Installed interactive operator identity release, 2026-12-14
+
+The Linux workstation activated reviewed main `b1a3060` after exact main
+CI and the local offline suite passed. All 34 runtime files matched and
+the sealed rollback inventory verified 71 entries. The two configuration
+digests and the gateway invocation matched the pre-activation snapshot.
+Both backends were idle, `hos doctor` passed, and the private native
+preflight verified Pi's allocated UUID and the worktree lease lifecycle.
+A later private installed Codex replay sent one native Pi request on
+physical Gufo and acknowledged its report. A separate Codex replay sent
+the approved OpenCode explorer to physical FastFlowLM Light. Both used
+scripted Codex providers. See [failover verification](FAILOVER.md).

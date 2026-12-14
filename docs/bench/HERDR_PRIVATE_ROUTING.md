@@ -755,9 +755,8 @@ hos-dash --remote-memory peer "$approved_core_id"
 
 Both commands show the memory sample alongside the inventory for that exact
 connected core. A failed sample shows host memory as unavailable and leaves
-the native worker inventory visible. Ordinary dashboard refreshes use
-inventory alone. Each explicitly pinned invocation runs one bounded request
-and displays host memory for that refresh.
+the native worker inventory visible. Each explicit invocation runs one bounded
+request and displays host memory for that refresh.
 
 The private Linux fixture checked both displays before disconnect, during
 the cut, after reconnect, and when the registered peer returned a different
@@ -802,8 +801,19 @@ python3 -B tests/fixtures/private_hc_routing.py --hc "$(command -v hc)" --privat
 Two private Linux cores on one host verified new readings in both
 views before and after pinned OpenSSH reattachment. A mismatched route
 pin and a replacement SSH host key left memory unavailable. This
-exercises explicit polling in the test. Ordinary dashboard refreshes
-remain inventory-only.
+exercises explicit polling in the test.
+
+To sample the same approved host on ordinary dashboard refreshes, make the
+route pin above a private user-owned file with mode `0600`. Set
+`HOS_DASH_REMOTE_HOST` in the source host's HOS `host.env` to the pin's
+absolute path. The existing background dashboard uses the same refresh.
+Removing the setting disables host probes. Plain `hos status` and
+`hos status --remote-json` continue to read inventory without probing memory.
+
+The host setting can be used alongside `HOS_DASH_REMOTE_WORKER`. The
+dashboard rechecks both readings against one authenticated inventory and
+withholds the affected reading when a route, scope, or selection changes.
+Agenttrail continues to attribute only the approved worker scope to its task.
 
 ### Memory across two physical Linux hosts
 
@@ -888,9 +898,9 @@ the recorded fingerprint.
 
 `hos-dash` reads this configuration on each refresh and obtains one fresh
 worker sample. The existing background dashboard uses the same command.
-Removing the setting returns the dashboard to inventory-only refreshes.
-To observe a different worker, update the config with its own approved
-spawn pin and enrolled fingerprint.
+Removing the setting disables worker probes. To observe a different
+worker, update the config with its own approved spawn pin and enrolled
+fingerprint.
 
 ```bash
 python3 -B tests/fixtures/private_hc_authenticated_partition.py \

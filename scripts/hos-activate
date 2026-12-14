@@ -839,7 +839,8 @@ def observe(hos, attempt, intent, launch):
     rec = assignment(hos, attempt["launch_name"])
     if row is None:
         # A durable submission can still arrive after an empty inventory.
-        prepared = launch["state"] == "prepared" if launch is not None else intent["phase"] == "prepared"
+        prepared = (launch["state"] == "prepared" and intent.get("terminal") is None
+                    if launch is not None else intent["phase"] == "prepared")
         return ("absent", None, None) if prepared and rec is None else ("unknown", None, None)
     if intent["phase"] != "submitted" or launch is not None and launch["state"] != "submitted":
         return "unknown", None, None

@@ -418,20 +418,27 @@ class NativeActivation(SupBase):
         self.assertEqual(len(self.run_calls), 1)
 
     def test_absent_scope_clears_native_environment_and_old_intent_still_reconciles(self):
-        self.app = "hos"
-        attempt = self.start()
+        signal_id = self.call("quota-status", "--source", "codex")["signal_id"]
+        attempt = self.call("activation-reserve", "--source", "codex", "--cloud-holder", "codex:main",
+                            "--local-holder", "local-supervisor", "--generation", "1", "--signal-id", str(signal_id),
+                            "--lanes", '{"gpu":{"profile":"q8","state":"ready","qualified":true}}')["attempt"]
         path = self.intent_path(attempt)
-        old = json.loads(path.read_text())
-        self.assertEqual(old["argv"][:3], ["/usr/bin/env", "-u", launcher.DELEGATION_SCOPE])
-        check = subprocess.run([*old["argv"][:3], sys.executable, "-c",
+        with patch.dict(os.environ, self.env, clear=True):
+            argv = launcher.launch_argv(attempt, str(self.root), self.call("policy"), None)
+        self.assertEqual(argv[:3], ["/usr/bin/env", "-u", launcher.DELEGATION_SCOPE])
+        check = subprocess.run([*argv[:3], sys.executable, "-c",
                                 f"import os; assert {launcher.DELEGATION_SCOPE!r} not in os.environ"],
                                env={**self.env, launcher.DELEGATION_SCOPE: "/inherited-by-herdr"},
                                capture_output=True, check=True, timeout=5)
         self.assertEqual(check.stdout, b"")
-        del old["argv"][1:3]
-        path.write_text(json.dumps(old))
-        self.candidate["argv"] = old["argv"]
-        self.candidate["status"]["app"] = "opencode"
+        del argv[1:3]
+        old = {key: attempt[key] for key in launcher.IDENTITY}
+        old.update(core=self.core, root=str(self.root), argv=argv, phase="submitted", terminal="t9")
+        self.run_terminal({"name": attempt["launch_name"], "cwd": str(self.root), "argv": argv,
+                           "labels": {launcher.LABEL: attempt["id"]}, "no_parent": True, "no_notify": True})
+        path.parent.mkdir(mode=0o700)
+        launcher.save_intent(path, old)
+        self.assertIsNone(self.call("activation-launch-status", "--attempt", attempt["id"]))
         self.assertEqual(self.command("reconcile", "--attempt", attempt["id"])["state"], "active")
 
     def test_invalid_scope_refuses_before_native_launch_or_ownership_change(self):
@@ -529,7 +536,8 @@ class NativeActivation(SupBase):
                 self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
         proof.write_text(json.dumps(witness))
         launcher.save_intent(path, {key: value for key, value in intent.items() if key != "scope"})
-        self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+        self.assertIn("does not match the durable launch intent", self.command(*reconcile, status=1))
+        self.assertEqual(self.call("owner")["state"], "activation_pending")
         launcher.save_intent(path, intent)
         self.assertEqual(self.command(*reconcile, "--cancel-scope")["state"], "needs_reconciliation")
         self.assertEqual(self.command(*reconcile)["state"], "active")
@@ -891,6 +899,24 @@ class NativeActivation(SupBase):
         self.assertEqual(self.start(), {"status": "idle", "reason": "activation_pending"})
         self.assertEqual(self.command("reconcile", "--attempt", attempt["id"], "--cancel")["state"], "needs_reconciliation")
         self.assertEqual(self.call("owner")["generation"], 2)
+        self.assertEqual(self.run_calls, [])
+
+    def test_prepared_launch_with_staged_local_phase_can_roll_back_without_a_grant(self):
+        real_controller = launcher.controller
+
+        def stop_before_grant(project, action, *argv):
+            if action == "activation-launch-grant":
+                raise RuntimeError("fixture stopped before reserving native submission")
+            return real_controller(project, action, *argv)
+
+        with patch.object(launcher, "controller", side_effect=stop_before_grant):
+            self.assertIn("stopped before reserving native submission", self.start(status=1))
+        attempt = self.call("activation-status")
+        self.assertEqual(json.loads(self.intent_path(attempt).read_text())["phase"], "submitted")
+        prepared = self.call("activation-launch-status", "--attempt", attempt["id"])
+        self.assertEqual((prepared["state"], prepared["submission_id"]), ("prepared", None))
+        self.assertEqual(self.command("reconcile", "--attempt", attempt["id"])["state"], "rolled_back")
+        self.assertEqual(self.call("owner")["generation"], 3)
         self.assertEqual(self.run_calls, [])
 
     def test_native_launch_requires_exact_parent_or_independently_observed_parent_exit(self):

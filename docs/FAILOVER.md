@@ -319,6 +319,10 @@ See [supervision policies](SUPERVISION.md). The current owner generation
 must match the generation passed to the planner. Reports from the same source that arrive less
 than six hours apart and have no intervening recovery count as one exhaustion episode.
 
+The following controller commands describe legacy attempts reserved directly
+through the controller. The installed native launcher uses the managed path
+described below.
+
 1. Call `activation-plan` with `--source`, `--cloud-holder`, `--generation`, `--local-holder` and
    `--lanes`. The lanes parameter is a JSON object keyed by `gpu` and/or `npu`. Each includes
    `state` (`ready`, `busy`, `blocked` or `unavailable`), a named `profile` and a boolean
@@ -365,6 +369,19 @@ Herdr terminal with the reserved name, full attempt label, command, and worktree
 assignment identity and live child PID and confirms that the terminal process holds the HOS agent
 slot. Herdr must report native OpenCode readiness. A returned terminal address or a HOS idle
 status alone leaves ownership pending.
+
+The managed launcher records the exact intent before reservation. The
+controller permits one dispatch from that reservation. The launcher verifies
+the native core, current inventory, and any parent on the authenticated
+connection used to submit the launch. Finalization uses independent native
+readback and the same intent and grant. Before a grant, a verified empty
+inventory allows rollback. After a grant, an empty inventory leaves the
+attempt pending for reconciliation.
+
+SQLite keeps the pending owner fenced across a code rollback. A controller
+from before the grant protocol can record an unknown observation. Moving
+ownership still requires reconciliation through the managed launcher and
+controller.
 
 If launch returns `needs_reconciliation`, use the same project and attempt ID to inspect it again.
 The launcher checks the recorded Herdr server instance and candidate identity. It never issues a

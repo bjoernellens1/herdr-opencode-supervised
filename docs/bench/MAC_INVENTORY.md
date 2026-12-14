@@ -828,6 +828,52 @@ The first attempt hit the previous eight-second launchctl timeout after
 reconciliation. The successful candidate allows up to 30 seconds for
 kickstart within the original 240-second readiness deadline.
 
+#### Two high-occupancy turns through the private 8K service
+
+On the M5 Pro, oMLX 0.8.6rc1 and Splash 1.8.1 served two pinned Qwen4
+GGUF requests on the same private listener. The second answer joined a
+routing key at the top of the original ledger with its authoritative
+token near the end. An appended correction changed a different key and
+the model returned the exact result for the requested key.
+
+| Turn | Prompt tokens | Output tokens | Cached prompt tokens | Wall time |
+| --- | ---: | ---: | ---: | ---: |
+| Cold ledger | 6,839 | 3 | 0 | 18.934 s |
+| Appended lookup | 6,902 | 4 | 6,816 | 0.187 s |
+
+All 44 memory samples showed normal pressure and no sampled swap growth.
+The private listener, mount and both leases were released, and the
+temporary image was removed. The request with 8,359 prompt tokens was
+refused at the 8,192-token API limit in an earlier calibration. A
+subsequent in-range attempt returned the exact first answer before a
+transient native wait state interrupted the fixture's readiness
+inspection. The passing fixture rechecks readiness briefly on that state
+and requires the same supervisor and listener identities throughout.
+
+Run `mac-omlx-context-probe.py --approved-private-8k-window` with the
+pinned adapter, lifecycle fixture and marker probe. The fixture accepts
+their absolute paths and SHA-256 digests and creates fresh private state
+and receipt paths. This verifies two text turns up to 6,906 total tokens.
+Model-backed tool use at that occupancy and longer sessions remain open.
+The receipt SHA-256 is `c5b6a002c13ed0a415b01bba93c30ff1dc467a50e66ad7a9e91c7eb548a15d8e`.
+
+#### Interrupt startup while the signed image is being checked
+
+The M5 Pro fixture observed the exact read-only image device and its
+owned `codesign` verifier while the disposable supervisor was staging.
+It paused and re-attested that supervisor, queued SIGTERM and resumed it.
+The adapter reaped the verifier before starting an oMLX listener.
+The image detached, scratch and both accelerator leases were removed,
+and the same launchd registration stayed idle until one explicit cold
+restart. The fixture sent zero inference requests. It uses
+`--approved-private-mounted-signing-interrupt` and declines the trial
+if the signer has already left the verified window.
+
+This qualifies graceful shutdown during mounted signature verification.
+Abrupt death after staging begins still requires a complete runtime
+witness before reconciliation can release resources. The receipt
+SHA-256 is `cac635f2f70fd334c2da755ca691a41e9b6baa2dfc95edb8e277f10fe3cfd142`.
+
 #### Matched native oMLX speculation benchmark
 
 [The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the

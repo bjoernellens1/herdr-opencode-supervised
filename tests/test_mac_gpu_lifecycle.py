@@ -241,6 +241,38 @@ class MacGpuLifecycle(unittest.TestCase):
             probe.assert_not_called()
         self.assertFalse(self.agent.ready_file.exists())
 
+    def test_native_signature_check_reaps_verifier_when_the_service_is_stopped(self):
+        stopping = threading.Event()
+        with patch.object(MAC.sp, "Popen") as start:
+            process = start.return_value
+            process.poll.return_value = None
+
+            def cancel_on_wait(timeout):
+                if stopping.is_set():
+                    self.assertEqual(timeout, 6)
+                    return None, ""
+                self.assertLessEqual(timeout, 0.25)
+                stopping.set()
+                raise MAC.sp.TimeoutExpired("codesign", timeout)
+
+            process.communicate.side_effect = cancel_on_wait
+            self.assertFalse(MAC.verify_signature(self.root / "oMLX.app", stopping))
+            process.kill.assert_called_once_with()
+        with patch.object(MAC.sp, "Popen") as start:
+            self.assertFalse(MAC.verify_signature(self.root / "oMLX.app", stopping))
+            start.assert_not_called()
+
+    def test_native_signature_check_retains_ownership_when_verifier_cannot_be_reaped(self):
+        stopping = threading.Event()
+        with patch.object(MAC.sp, "Popen") as start, patch.object(
+                MAC.time, "monotonic", side_effect=[0, MAC.SIGNATURE_SECONDS + 1]):
+            process = start.return_value
+            process.poll.return_value = None
+            process.communicate.side_effect = MAC.sp.TimeoutExpired("codesign", 6)
+            with self.assertRaisesRegex(MAC.CleanupFailed, "owned signature verifier"):
+                MAC.verify_signature(self.root / "oMLX.app", stopping)
+            process.kill.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

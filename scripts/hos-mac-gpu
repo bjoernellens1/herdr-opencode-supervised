@@ -44,6 +44,8 @@ SANDBOX = ('(version 1) (allow default) (deny network*) '
 ADAPTER = Path(__file__).resolve()
 INPUT_PATHS = ("image", "splash_archive", "model_dir", "draft_dir")
 OUTPUT_LIMIT = 65536
+SIGNATURE_SECONDS = 75
+START_SECONDS = 240
 
 
 class CleanupFailed(RuntimeError):
@@ -244,6 +246,34 @@ def verify_unloaded(port):
         raise ValueError("oMLX did not attest the measured model was unloaded")
 
 
+def verify_signature(app, stopping):
+    argv = ["/usr/bin/codesign", "--verify", "--strict", str(app)]
+    if stopping.is_set():
+        return False
+    process = sp.Popen(argv, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.PIPE, text=True, env=SYSTEM_ENV)
+    deadline = time.monotonic() + SIGNATURE_SECONDS
+    try:
+        while not stopping.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"oMLX signature verification exceeded {SIGNATURE_SECONDS} seconds")
+            try:
+                _, stderr = process.communicate(timeout=min(0.25, remaining))
+            except sp.TimeoutExpired:
+                continue
+            if process.returncode:
+                raise RuntimeError(f"oMLX signature verification failed: {stderr[:4096].strip()}")
+            return True
+        return False
+    finally:
+        if process.poll() is None:
+            process.kill()
+            try:
+                process.communicate(timeout=6)
+            except sp.TimeoutExpired as exc:
+                raise CleanupFailed("could not reap the owned signature verifier") from exc
+
+
 def stop_child(proc):
     for signum, timeout in ((signal.SIGTERM, 12), (signal.SIGKILL, 6)):
         with contextlib.suppress(ProcessLookupError):
@@ -374,7 +404,7 @@ class LaunchAgent:
                 if any(path.exists() or path.is_symlink() for path in (self.active_file, self.ready_file)):
                     raise RuntimeError("launchd service has stale process state")
                 command(LAUNCHCTL, "kickstart", self.target)
-            deadline = time.monotonic() + 180
+            deadline = time.monotonic() + START_SECONDS
             registration_grace = time.monotonic() + 3
             while time.monotonic() < deadline:
                 result = self.snapshot(profile, self.job())
@@ -455,7 +485,8 @@ class LaunchAgent:
             command(HDIUTIL, "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount),
                     str(paths["image"]), timeout=25)
             mounted = True
-            command("/usr/bin/codesign", "--verify", "--strict", str(mount / "oMLX.app"), timeout=15)
+            if not verify_signature(mount / "oMLX.app", stopping):
+                return
             write_settings(scratch, launcher, paths["draft_dir"])
             if stopping.is_set():
                 return

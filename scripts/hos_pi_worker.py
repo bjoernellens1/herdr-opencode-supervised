@@ -110,6 +110,11 @@ os.execvpe(args[0], args, os.environ)
 '''
 TUI_EVENTS = r'''
 export default function (pi) {
+    // The sandbox has a separate session, so terminal resizes only signal
+    // the outer pane. Refresh Node's TTY size when the shared PTY changes.
+    const resize = setInterval(() => process.emit("SIGWINCH"), 250).unref();
+    pi.on("session_shutdown", () => clearInterval(resize));
+
     const emit = (event) => process.stderr.write("HOS_PI_EVENT " + JSON.stringify(event) + "\n");
     for (const name of ["session_before_switch", "session_before_fork", "session_before_tree"]) {
         pi.on(name, () => ({ cancel: true }));

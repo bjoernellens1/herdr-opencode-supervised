@@ -33,6 +33,22 @@ are never fenced. A server adopts the current generation at startup if it is the
   before a transfer can still execute (bounded to one action; every later call is fenced). Closing it would need `hc` to
   revalidate the generation at action time.
 
+### Interactive OpenCode operator actions
+
+On Linux, an interactive OpenCode assignment started inside Herdr records its original
+local core, terminal birth and process identity. `hos steer` verifies that the worker
+still belongs to that terminal and counts the steer after Herdr returns a submission
+turn. `hos cancel` verifies the terminal's final record and original process exit
+before marking the assignment cancelled. Run these commands against the same
+local core. Use the original pane for assignments that lack a verified terminal pin.
+
+A private Herdr 0.1.23 replay used an inert foreground worker. A second core reused
+its terminal ID. Steer and cancel against that core both refused the operation and
+preserved the unrelated terminal and assignment. Against the original core, one
+steer reached the worker and cancel verified its exit. No model requests ran.
+These operator commands have terminal identity checks. Supervisor generations
+and durable delivery reconciliation apply through the managed action ledger.
+
 ## Durable report retries
 
 Trusted native publishers can pass `--native-provenance` to `scripts/hos-supervisor

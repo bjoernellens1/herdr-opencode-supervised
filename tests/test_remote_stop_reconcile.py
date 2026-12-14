@@ -81,8 +81,11 @@ class RemoteStopReconcile(unittest.TestCase):
         return json.loads(result.stdout)
 
     def approve(self, *, reserve=True, payload=None):
+        if payload is None:
+            payload = {"version": 2, "spawn_action_id": SPAWN, "reference": REFERENCE,
+                       "spawn_pin_sha256": digest(self.pin), "worker_pid": PID, "worker_created_ms": CREATED}
         approval = (STOP, "--holder", HOLDER, "--generation", "2", "--kind", "cancel", "--target", f"terminal:{REFERENCE}",
-                    "--payload-sha256", digest(payload if payload is not None else {"spawn_action_id": SPAWN, "reference": REFERENCE}))
+                    "--payload-sha256", digest(payload))
         approved = self.controller("action-approve", *approval)
         if not reserve:
             return approved
@@ -90,8 +93,8 @@ class RemoteStopReconcile(unittest.TestCase):
         self.assertTrue(reserved["granted"])
         return reserved["action"]
 
-    def invoke(self, *, expect=0, holder=HOLDER, generation="2", pid=PID, created=CREATED):
-        args = ["hos", "reconcile-remote-stop", PROJECT, STOP, "--spawn-action-id", SPAWN, "--holder", holder,
+    def invoke(self, *, command="reconcile-remote-stop", expect=0, holder=HOLDER, generation="2", pid=PID, created=CREATED):
+        args = ["hos", command, PROJECT, STOP, "--spawn-action-id", SPAWN, "--holder", holder,
                 "--generation", generation, "--spawn-pin", str(self.pin_path), "--worker-pid", str(pid),
                 "--worker-created-ms", str(created)]
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -101,6 +104,18 @@ class RemoteStopReconcile(unittest.TestCase):
             self.assertEqual(stdout.getvalue(), "")
             return stderr.getvalue()
         return json.loads(stdout.getvalue())
+
+    def test_prepared_approval_binds_the_exact_process_and_spawn_pin_without_writes(self):
+        journal = self.controller("journal")
+        expected = digest({"version": 2, "spawn_action_id": SPAWN, "reference": REFERENCE,
+                           "spawn_pin_sha256": digest(self.pin), "worker_pid": PID, "worker_created_ms": CREATED})
+        self.assertEqual(self.invoke(command="remote-stop-approval"),
+                         {"version": 2, "project": PROJECT, "id": STOP, "holder": HOLDER, "generation": 2,
+                          "kind": "cancel", "target": f"terminal:{REFERENCE}", "payload_sha256": expected})
+        self.assertNotEqual(self.invoke(command="remote-stop-approval", pid=PID + 10)["payload_sha256"], expected)
+        self.assertNotEqual(self.invoke(command="remote-stop-approval", created=CREATED + 10)["payload_sha256"], expected)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.controller("journal"), journal)
 
     def test_exact_tombstone_reconciles_once_under_successor(self):
         self.approve()
@@ -153,8 +168,8 @@ class RemoteStopReconcile(unittest.TestCase):
             self.machines = [machine]
             self.assertIn("route is unavailable or changed", self.invoke(expect=1))
         self.machines = [self.machine]
-        self.assertIn("stopped native worker record", self.invoke(expect=1, pid=PID + 10))
-        self.assertIn("stopped native worker record", self.invoke(expect=1, created=CREATED + 10))
+        self.assertIn("approved worker, holder and process identity", self.invoke(expect=1, pid=PID + 10))
+        self.assertIn("approved worker, holder and process identity", self.invoke(expect=1, created=CREATED + 10))
         self.requests.clear()
         self.source = "e" * 32
         self.assertIn("original Herdr source core", self.invoke(expect=1))
@@ -176,6 +191,39 @@ class RemoteStopReconcile(unittest.TestCase):
         self.assertIn("does not match the recorded applied spawn", self.invoke(expect=1))
         self.assertEqual(self.requests, [])
         self.assertEqual(self.controller("action-status", STOP), pending)
+
+    def test_unresolved_legacy_stop_refuses_replacement_identity_without_native_reads(self):
+        pending = self.approve(payload={"spawn_action_id": SPAWN, "reference": REFERENCE})
+        self.machines = [self.machine]
+        self.rows = [{**self.row, "pid": PID + 10, "created_ms": CREATED + 10}]
+        self.assertIn("legacy Stop approval lacks an exact process identity",
+                      self.invoke(expect=1, pid=PID + 10, created=CREATED + 10))
+        self.assertEqual(self.controller("action-status", STOP), pending)
+        uncertain = self.controller("action-resolve", STOP, "--holder", HOLDER, "--generation", "2", "--outcome", "unknown")
+        self.assertIn("legacy Stop approval lacks an exact process identity",
+                      self.invoke(expect=1, pid=PID + 10, created=CREATED + 10))
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.controller("action-status", STOP), uncertain)
+
+    def test_process_bound_stop_refuses_when_arguments_and_tombstone_are_swapped_together(self):
+        pending = self.approve()
+        self.machines = [self.machine]
+        self.rows = [{**self.row, "pid": PID + 10, "created_ms": CREATED + 10}]
+        self.assertIn("approved worker, holder and process identity", self.invoke(expect=1, pid=PID + 10, created=CREATED + 10))
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.controller("action-status", STOP), pending)
+        self.rows = [self.row]
+        self.assertEqual(self.invoke()["state"], "applied")
+
+    def test_applied_legacy_receipt_replays_without_rewriting_history(self):
+        self.approve(payload={"spawn_action_id": SPAWN, "reference": REFERENCE})
+        receipt = self.controller("action-resolve", STOP, "--holder", HOLDER, "--generation", "2", "--outcome", "applied",
+                                  "--reference", REFERENCE)
+        journal = self.controller("journal")
+        self.machines, self.rows = [self.machine], [self.row]
+        self.assertEqual(self.invoke(), receipt)
+        self.assertEqual(self.controller("action-status", STOP), receipt)
+        self.assertEqual(self.controller("journal"), journal)
 
 
 if __name__ == "__main__":

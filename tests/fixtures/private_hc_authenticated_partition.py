@@ -246,8 +246,16 @@ def reconcile_after_stop(scratch, args, source_env, ledger, source, peer, contro
     pid, created = before["pid"], before["created_ms"]
     fail_unless(pid == worker["pid"] and type(pid) is int and pid > 1 and type(created) is int and created > 0,
                 "cannot pin the original native worker before Stop")
+    scope = [PROJECT, action_id, "--spawn-action-id", ACTION, *PIN, "--spawn-pin", spawn_pin,
+             "--worker-pid", str(pid), "--worker-created-ms", str(created)]
+    prepared = json.loads(command([SCRIPTS / "hos", "remote-stop-approval", *scope], ledger).stdout)
+    expected = sha(canonical({"version": 2, "spawn_action_id": ACTION, "reference": reference,
+                              "spawn_pin_sha256": sha(canonical(json.loads(spawn_pin.read_text()))),
+                              "worker_pid": pid, "worker_created_ms": created}))
+    fail_unless(prepared["version"] == 2 and prepared["target"] == f"terminal:{reference}"
+                and prepared["payload_sha256"] == expected, "Stop approval did not bind the exact worker process")
     approval = (action_id, *PIN, "--kind", "cancel", "--target", f"terminal:{reference}",
-                "--payload-sha256", sha(canonical({"spawn_action_id": ACTION, "reference": reference})))
+                "--payload-sha256", expected)
     controller("action-approve", *approval)
     reservation = controller("action-reserve", *approval)
     fail_unless(reservation["granted"], "the original holder did not reserve the exact approved Stop")

@@ -239,8 +239,19 @@ cross-machine transport and production remote mutation require live qualificatio
 
 Retain the original approved remote spawn pin and capture the exact
 worker PID and `created_ms` from the native terminal before dispatching
-the approved Stop. If the reply is lost, keep the Stop pending until the
-original source core can observe the worker again on its approved route.
+the approved Stop. Prepare the version-2 approval scope using those
+values and the current holder.
+
+```bash
+hos remote-stop-approval PROJECT STOP_ACTION --spawn-action-id SPAWN_ACTION \
+  --holder HOLDER --generation GENERATION --spawn-pin FILE \
+  --worker-pid PID --worker-created-ms CREATED_MS
+```
+
+Approve the Stop using the returned target and payload digest with the
+existing action ledger. The digest binds the exact spawn pin, terminal,
+PID and creation time. If the reply is lost, keep the Stop pending until
+the original source core can observe the worker on its approved route.
 
 ```bash
 hos reconcile-remote-stop PROJECT STOP_ACTION --spawn-action-id SPAWN_ACTION \
@@ -255,6 +266,12 @@ the pinned parent, PID and creation time, recorded by Herdr as
 `finished/killed`. A successful repeat verifies the same evidence and
 returns the existing receipt. Replacement source cores require separate
 parent evidence.
+
+Applied legacy approvals remain readable with their original digests
+and matching native evidence. Legacy unresolved Stops stay fenced under
+their existing ledger rows. An unused legacy approval can be replaced
+with a fresh version-2 action ID. Resolve any prior reserved or
+uncertain delivery independently before issuing another approval.
 
 ```bash
 python3 -B tests/fixtures/private_hc_authenticated_partition.py \

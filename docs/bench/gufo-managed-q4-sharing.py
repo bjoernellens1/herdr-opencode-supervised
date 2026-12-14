@@ -260,17 +260,20 @@ def verify_gpu_process(gpu, invocation, process_env, argv, home, override, relat
 
 
 def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cache=False,
-               process_loss=None, shared_pi=None, opencode_loss=None, operator_default=False, inflight_pi=None):
+               process_loss=None, shared_pi=None, opencode_loss=None, operator_default=False, inflight_pi=None,
+               codex_ack=None):
     require(sum(bool(mode) for mode in (cancel_pending, process_loss, shared_pi, opencode_loss, inflight_pi)) <= 1,
             "choose one managed sharing benchmark mode")
     native_pi = process_loss or shared_pi or inflight_pi
     native_worker = native_pi or opencode_loss
     require(not native_worker or not q8_cache, "installed native recovery requires the Q4 benchmark profile")
     require(not operator_default or shared_pi, "operator default requires healthy shared Pi")
+    require(not codex_ack or (inflight_pi and codex_ack.is_absolute() and codex_ack.is_file() and os.access(codex_ack, os.X_OK)),
+            "native Codex acknowledgment requires the in-flight Pi arm and the absolute executable")
     hos = runpy.run_path(str(ROOT / "scripts/hos"))
     inherited_agent_slot = os.environ.pop(hos["MANAGED_GATEWAY_EXPERIMENT_FD"], None)
     require(not inflight_pi or inherited_agent_slot is not None,
-            "--pi-inflight-handback requires hos experiment --managed-gateway")
+            "the in-flight Pi handback requires hos experiment --managed-gateway")
     agent_fd = None
     if inherited_agent_slot is not None:
         require(shared_pi or inflight_pi,
@@ -301,6 +304,8 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
     initial_gateway = gateway_epoch()
     gateway_env = process_environment(initial_gateway[1])
     asset_options = {"scoped": True} if inflight_pi else {}
+    if codex_ack:
+        asset_options["codex"] = True
     if native_worker:
         installed = hos["HOME"] / ".local/lib/herdr-opencode-supervised"
         preflight = runpy.run_path(str(Path(__file__).with_name("gufo-managed-worker-preflight.py")))
@@ -429,7 +434,8 @@ def live_probe(requested, cancel_pending=False, verify_overflow=False, *, q8_cac
             if inflight_pi:
                 result = handback["exercise"](restart=preflight["RESTART"], hos=hos, installed=installed,
                                               hc=hc, package=executable, profile=profile, runtime=runtime,
-                                              invocation=invocation, nonce=nonce, keep_owner=keep_owner, sample=sample)
+                                              invocation=invocation, nonce=nonce, keep_owner=keep_owner, sample=sample,
+                                              codex_ack=codex_ack)
             elif native_pi:
                 result = preflight["RESTART"]["exercise"](
                     hos=hos, installed=installed, hc=hc, package=executable, profile=profile, runtime=runtime,
@@ -508,6 +514,8 @@ def main():
     modes.add_argument("--shared-pi", action="store_true", help="verify two healthy native Pi turns on one installed invocation")
     modes.add_argument("--pi-inflight-handback", action="store_true",
                        help="verify one approved handback during native Pi inference on the installed gateway")
+    modes.add_argument("--pi-codex-ack", type=Path, metavar="CODEX",
+                       help="verify Pi handback and acknowledge its report with an isolated native Codex resume")
     modes.add_argument("--process-loss-opencode", action="store_true",
                        help="cut only the test Gufo process during a native OpenCode turn")
     parser.add_argument("--operator-default", action="store_true", help="omit --harness in the healthy shared Pi arm")
@@ -519,6 +527,8 @@ def main():
         parser.error("requires an approved managed window and an absolute --profile when supplied")
     if args.operator_default and not args.shared_pi:
         parser.error("--operator-default requires --shared-pi")
+    if args.pi_codex_ack is not None and not args.pi_codex_ack.is_absolute():
+        parser.error("--pi-codex-ack requires the absolute native Codex executable")
     if args.process_loss_opencode:
         if args.verify_overflow or args.pi_prefix is not None or not all(
             path is not None and path.is_absolute() for path in (args.hc, args.opencode)
@@ -526,7 +536,7 @@ def main():
             parser.error("--process-loss-opencode requires absolute --hc and --opencode")
     elif args.opencode is not None:
         parser.error("--opencode requires --process-loss-opencode")
-    elif args.process_loss or args.shared_pi or args.pi_inflight_handback:
+    elif args.process_loss or args.shared_pi or args.pi_inflight_handback or args.pi_codex_ack:
         if args.verify_overflow or not all(
             path is not None and path.is_absolute() for path in (args.hc, args.pi_prefix)
         ):
@@ -548,8 +558,10 @@ def main():
         extra_mode = {}
         if args.process_loss_opencode:
             extra_mode["opencode_loss"] = (args.hc, args.opencode)
-        if args.pi_inflight_handback:
+        if args.pi_inflight_handback or args.pi_codex_ack:
             extra_mode["inflight_pi"] = (args.hc, args.pi_prefix)
+        if args.pi_codex_ack:
+            extra_mode["codex_ack"] = args.pi_codex_ack
         report = live_probe(args.profile, args.cancel_pending, args.verify_overflow,
                             process_loss=process_loss, shared_pi=shared_pi, operator_default=args.operator_default,
                             **extra_mode)

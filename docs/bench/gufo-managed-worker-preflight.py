@@ -31,11 +31,14 @@ ASSETS = {
 FALLBACK_SOURCES = {"config/opencode.json", "pi-extensions/hos-numbered-read.mjs"}
 
 
-def verify_assets(installed, *, scoped=False):
+def verify_assets(installed, *, scoped=False, codex=False):
     require(installed.is_absolute() and installed.resolve(strict=True) == installed and installed.is_dir(),
             "use the canonical installed HOS directory")
     hashes = {}
     assets = {**ASSETS, "hos-mcp": "scripts/hos-mcp", "hos-supervisor": "scripts/hos-supervisor"} if scoped else ASSETS
+    if codex:
+        assets = {**assets, "hos-cloud-resume": "scripts/hos-cloud-resume",
+                  "hos-cloud-session-hook": "scripts/hos-cloud-session-hook"}
     for relative, source in assets.items():
         setup = installed / relative
         require(setup.is_file() and setup.resolve(strict=True) == setup, f"installed asset absent or linked: {relative}")

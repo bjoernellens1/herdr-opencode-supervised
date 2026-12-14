@@ -5,6 +5,8 @@ import hashlib
 import http.client
 import json
 import os
+from pathlib import Path
+import runpy
 import stat
 import sys
 import time
@@ -57,7 +59,8 @@ def reject_retired_registration(hos, registration):
                 "the retired Pi registration did not receive the ordinary gateway's stale-registration refusal")
 
 
-def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocation, nonce, keep_owner, sample):
+def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocation, nonce, keep_owner, sample,
+             codex_ack=None):
     project = f"pi-handback-{nonce.lower()}"
     cloud, local = "codex:pi-handback-fixture", "local-supervisor"
     marker, retired_marker = f"HOS-RESTART-{nonce}", f"HOS-RETIRED-{nonce}"
@@ -70,6 +73,14 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
 
     with restart["worker_scope"](hc, profile, runtime, after_stop=after_stop) as (root, checkout, core, native, run):
         repository = root / "repo"
+        plan = (repository if codex_ack else root) / "PLAN.md"
+        plan.write_text("# Pi custody benchmark\n\n- [~] Recall the approved seed {#recall}\n")
+        if codex_ack:
+            run("git", "add", "PLAN.md")
+            run("git", "-c", "user.name=HOS fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "Pin private native Codex checkpoint")
+            run("git", "checkout", "--detach", run("git", "rev-parse", "HEAD"), cwd=checkout)
+            invoke_codex = runpy.run_path(str(Path(__file__).with_name("gufo-managed-codex-ack.py")))["invoke"]
         state = root / "supervisor"
         state.mkdir(mode=0o700)
         base = {"HOS_SUPERVISOR_STATE_DIR": str(state), "HOS_SUPERVISOR_PROJECT": project,
@@ -81,6 +92,11 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
         target = f"worktree:{core}:{sha256(os.fsencode(checkout))}"
         checkout_lock = checkout_slot(checkout)
         observed_memory = []
+        checkpoint = {"repository": "fixture/hos", "revision": head,
+                      "plan": {"path": plan.name, "sha256": sha256(plan.read_bytes())},
+                      "tasks": [{"id": "recall", "title": "Recall the seed", "state": "active",
+                                 "acceptance": ["Preserve the committed Pi UUID and seed key."]}],
+                      "assignments": [], "pending_decisions": [], "evidence": []}
 
         def controller(*args, expected=0, data=None):
             call = run(sys.executable, "-B", installed / "hos-supervisor", "--project", project, *args,
@@ -148,6 +164,26 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
         restart["request_ids"](invocation, 0)
         controller("init", "--holder", cloud)
         cloud_env = dict(base, HOS_SUPERVISOR_ID=cloud, HOS_SUPERVISOR_GEN="1")
+        previous_sequence = "0"
+        codex_result = {}
+        if codex_ack:
+            assignment = {"name": "codex-review", "task": "recall", "source": "codex", "session": None}
+            checkpoint["assignments"].append(assignment)
+            saved = controller("handover-save", "--holder", cloud, "--generation", "1", "--expect-sequence", "0",
+                               data=json.dumps(checkpoint))
+            previous_sequence = str(saved["sequence"])
+            enrollment_args = ("cloud-session-enroll", "--holder", cloud, "--generation", "1", "--source", "codex",
+                               "--expect-sequence", previous_sequence, "--task", "recall", "--assignment", assignment["name"],
+                               "--repo", str(repository), "--worktree", str(repository),
+                               "--provider-root", str(root / "codex-home/.codex/sessions"), "--approve")
+            (root / "codex-home/.codex/sessions").mkdir(parents=True, mode=0o700)
+            enrollment = controller(*enrollment_args)["id"]
+            original_codex = invoke_codex("seed", root, installed, codex_ack, project=project, holder=cloud,
+                                          enrollment=enrollment)
+            bound = controller(*enrollment_args)
+            require(bound["id"] == enrollment and bound["session"] == original_codex["session"] and bound["path_bound"],
+                    "the native Codex startup hook did not durably bind the original thread")
+            assignment["session"] = original_codex["session"]
         seed = arguments("seed-pi", restart["seed_marker_prompt"](marker, padded=True))
         finished(spawn(cloud_env, seed), succeeds=True)
         drained()
@@ -174,15 +210,8 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
         activated = controller("activation-finalize", "--receipt",
                                json.dumps(dict(proof, outcome="ready", terminal=parent["address"])))
         require((activated["state"], activated["generation"]) == ("active", 2), "private local takeover did not activate")
-        plan = root / "PLAN.md"
-        plan.write_text("# Pi custody benchmark\n\n- [~] Recall the approved seed {#recall}\n")
-        checkpoint = {"repository": "fixture/hos", "revision": head,
-                      "plan": {"path": plan.name, "sha256": sha256(plan.read_bytes())},
-                      "tasks": [{"id": "recall", "title": "Recall the seed", "state": "active",
-                                 "acceptance": ["Preserve the committed Pi UUID and seed key."]}],
-                      "assignments": [{"name": seed["name"], "task": "recall", "session": session, "source": "pi"}],
-                      "pending_decisions": [], "evidence": []}
-        saved = controller("handover-save", *local_pin, "--expect-sequence", "0", data=json.dumps(checkpoint))
+        checkpoint["assignments"].append({"name": seed["name"], "task": "recall", "session": session, "source": "pi"})
+        saved = controller("handover-save", *local_pin, "--expect-sequence", previous_sequence, data=json.dumps(checkpoint))
         recovery = controller("signal", "--source", "codex", "--kind", "quota_recovered",
                               "--expect-exhausted", str(attempt["signal_id"]))
         transfer = ("--attempt", attempt["id"], "--generation", "2", "--checkpoint-sequence", str(saved["sequence"]), "--approve")
@@ -239,7 +268,7 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
                 "the retired Pi turn published a report or changed seed custody")
         controller("pi-custody", retired["action_id"], expected=2)
 
-        successor_env = dict(cloud_env, HOS_SUPERVISOR_GEN="3", HOS_HANDOVER_ARTIFACT_ROOT=str(root))
+        successor_env = dict(cloud_env, HOS_SUPERVISOR_GEN="3", HOS_HANDOVER_ARTIFACT_ROOT=str(plan.parent))
         approved = mcp(successor_env, "hos_handover", {"verify": True})
         require(approved["handover"]["checkpoint"] == checkpoint and approved["verification"]["plan"]["status"] == "verified",
                 "the successor did not recover the approved checkpoint")
@@ -260,9 +289,16 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
                 and current["job"] == job and current["session"] == session
                 and current["evidence"] == [len(final), *identity[1:], sha256(final)], "generation-3 Pi report changed custody")
         controller("ack", report_id, *local_pin, expected=3)
-        require(mcp(successor_env, "hos_ack", {"id": report_id}) == {"id": report_id, "acked": True}
-                and mcp(successor_env, "hos_ack", {"id": report_id}) == {"id": report_id, "already_acked": True}
-                and controller("inbox", "--unacked") == [seed_report], "the approved successor did not acknowledge the report once")
+        if codex_ack:
+            codex_result = invoke_codex("ack", root, installed, codex_ack, project=project, holder=cloud, enrollment=enrollment,
+                                        seed=original_codex, attempt=attempt["id"], sequence=saved["sequence"], checkpoint=checkpoint,
+                                        pending_reports=[seed_report, new_report])
+            require(codex_result["native_codex_acknowledged_report"] == report_id, "native Codex acknowledged a different Pi report")
+        else:
+            require(mcp(successor_env, "hos_ack", {"id": report_id}) == {"id": report_id, "acked": True}
+                    and mcp(successor_env, "hos_ack", {"id": report_id}) == {"id": report_id, "already_acked": True},
+                    "the approved successor did not acknowledge the report once")
+        require(controller("inbox", "--unacked") == [seed_report], "the acknowledgment affected a different pending report")
         events = [entry["event"] for entry in controller("journal") if entry["event"] in {"report", "ack"}
                   and json.loads(entry["detail"]).get("id") == report_id]
         first_report, acknowledged = controller("inbox")
@@ -272,11 +308,13 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
                 "the durable report, ordinary gateway owner or clean checkout changed")
         posts = restart["request_ids"](invocation, 3)
         require(posts[:2] == retired_ids and len(set(posts)) == 3, "unexpected Gufo request identities across handback")
-    return {"scope": "installed native Pi handback with scripted cloud controller", "request_ids": posts,
+    scope = ("installed native Pi handback with Codex acknowledgment over scripted loopback" if codex_ack else
+             "installed native Pi handback with scripted cloud controller")
+    return {"scope": scope, "request_ids": posts,
             "same_gateway_lease": True, "native_session": session, "handback_generation": 3,
             "native_task_id_across_claim": in_flight[0], "claim_monotonic_ns": claim_times,
             "retired_registration_refused": True, "retired_report_fenced": True,
             "retired_transcript_sha256": sha256(archived), "same_transcript_inode": True,
             "successor_report": report_id, "successor_ack_journal": events,
             "private_herdr_stopped": True, "queue_and_scope_released": True,
-            "minimum_available_gib": round(min(observed_memory), 3)}
+            "minimum_available_gib": round(min(observed_memory), 3), **codex_result}

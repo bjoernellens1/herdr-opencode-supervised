@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import signal
 import socket
 import socketserver
 import stat
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -146,6 +148,57 @@ def reconcile_replacement_spawn(reconcile, controller, replacement_id, native_pa
                 "the receipt or report lost original custody after reconciliation")
     return {"replacement_outcome": "applied-original-parent", "spawn_state": "applied",
             "applied_spawn_receipts": 1, "durable_reports": 1, "durable_acknowledgments": 1}
+
+
+def dashboard_publications(path, refresh):
+    """Count atomic worker-receipt replacements during one private dashboard run."""
+    moved_from, moved_to, queue_overflow = 0x40, 0x80, 0x4000
+    event = struct.Struct("iIII")
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    try:
+        # Observe both halves of each same-directory rename so repeated
+        # destination events cannot coalesce in the unread kernel queue.
+        if libc.inotify_add_watch(fd, os.fsencode(path.parent), moved_from | moved_to) < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        view = refresh()
+        count = 0
+        while True:
+            try:
+                events = os.read(fd, 65536)
+            except BlockingIOError:
+                return view, count
+            offset = 0
+            while offset < len(events):
+                _watch, mask, _cookie, length = event.unpack_from(events, offset)
+                offset += event.size
+                name = events[offset:offset + length].rstrip(b"\0")
+                offset += length
+                fail_unless(not mask & queue_overflow, "private dashboard publication watch overflowed")
+                if mask & moved_to and name == os.fsencode(path.name):
+                    count += 1
+    finally:
+        os.close(fd)
+
+
+def verify_combined_dashboard(view, *, qualified, core, total, host_available, worker_available):
+    remote_lines = [line for line in view.splitlines() if line.startswith("remote:")]
+    host_rows = [line for line in remote_lines if "host memory" in line]
+    worker_rows = [line for line in remote_lines if "worker scope memory" in line]
+    fail_unless(len(host_rows) == len(worker_rows) == 1, "the dashboard did not render each resource exactly once")
+    host, = host_rows
+    worker, = worker_rows
+    fail_unless(host.startswith(f"remote: peer ({core})") and worker.startswith((f"remote: {qualified} ", f"remote: {qualified},")),
+                "the dashboard attributed a resource to a different host or worker")
+    scope = re.search(r"worker scope memory ([0-9]+\.[0-9]) MiB", worker)
+    expected_total = f"of {total / (1 << 30):.1f} GiB available"
+    fail_unless((host.endswith(expected_total) if host_available else host.endswith("host memory unavailable"))
+                and (scope and float(scope[1]) > 0 if worker_available else worker.rstrip(")").endswith("worker scope memory unavailable")),
+                "the dashboard did not independently verify the host and worker readings")
 
 
 def private_agenttrail(cli, plan, tasks, env, scratch, cleanup):
@@ -653,12 +706,45 @@ def proof(args):
                 empty_assignments = scratch / "empty-plan-assignments"
                 empty_assignments.mkdir()
                 observation_pin = Path(ledger["HOS_SUPERVISOR_STATE_DIR"]) / "remote-dashboard-observation.json"
+                if args.combined_remote_dashboard:
+                    route_pin = {key: spawn_data[key] for key in ("source_core", "peer", "core", "route")}
+                    host_pin = scratch / "dashboard-host-route.json"
+                    wrong_host_pin = scratch / "dashboard-wrong-host-route.json"
+                    host_pin.write_bytes(canonical(route_pin))
+                    wrong_host_pin.write_bytes(canonical({**route_pin, "route": ["unapproved-route", *route_pin["route"][1:]]}))
+                    host_pin.chmod(0o600)
+                    wrong_host_pin.chmod(0o600)
+                    host_total = int(output(remote("awk", '$1 == "MemTotal:" { print $2 }', "/proc/meminfo"))) * 1024
+                    fail_unless(host_total > 0, "the destination did not report a positive host memory total")
 
-                def refresh_dashboard():
-                    view = output(command([SCRIPTS / "hos-dash"], dashboard_env))
-                    fail_unless(all(value not in view for value in (str(dashboard_pin), str(spawn_pin), fingerprint, worker_command[-1])),
-                                "the ordinary dashboard displayed private worker settings")
+                def refresh_dashboard(*, publications=1):
+                    def refresh():
+                        return output(command([SCRIPTS / "hos-dash"], dashboard_env,
+                                              timeout=30 if args.combined_remote_dashboard else 12))
+
+                    private_settings = {"worker pin path": str(dashboard_pin), "spawn pin path": str(spawn_pin),
+                                        "worker fingerprint": fingerprint, "worker command": worker_command[-1]}
+                    if args.combined_remote_dashboard:
+                        view, writes = dashboard_publications(observation_pin, refresh)
+                        fail_unless(writes == publications, f"expected {publications} worker receipt publications, saw {writes}")
+                        private_settings.update({"host pin path": str(host_pin), "wrong host pin path": str(wrong_host_pin)})
+                        resource_lines = [line for line in view.splitlines() if line.startswith("remote:")]
+                        fail_unless(all(via_command not in line for line in resource_lines),
+                                    "HOS remote resource rows displayed the native route command")
+                    else:
+                        view = refresh()
+                    displayed = [name for name, value in private_settings.items() if value in view]
+                    fail_unless(not displayed, f"the ordinary dashboard displayed private settings: {', '.join(displayed)}")
                     return view
+
+                def expect_combined_readings(view, *, host_available, worker_available):
+                    if args.combined_remote_dashboard:
+                        verify_combined_dashboard(view, qualified=qualified, core=remote_core, total=host_total,
+                                                  host_available=host_available, worker_available=worker_available)
+                        receipt = json.loads(observation_pin.read_bytes())
+                        amount = receipt.get("memory_current_bytes")
+                        fail_unless((type(amount) is int and amount > 0) if worker_available else amount is None,
+                                    "the dashboard published a worker sample without the approved scope")
 
                 def dashboard_worker_row(view):
                     rows = [line for line in view.splitlines() if line.startswith(f"remote: {qualified} ")]
@@ -667,17 +753,22 @@ def proof(args):
                     return rows[0]
 
                 def expect_dashboard_inventory_only():
-                    view = refresh_dashboard()
+                    view = refresh_dashboard(publications=0)
                     dashboard_worker_row(view)
-                    fail_unless("worker scope memory" not in view, "an unconfigured dashboard displayed worker memory")
+                    fail_unless(not any("worker scope memory" in row or "host memory" in row
+                                        for row in view.splitlines() if row.startswith("remote:")),
+                                "an unconfigured dashboard displayed remote memory")
 
-                def configure_dashboard(binding):
+                def configure_dashboard(binding, *, host_selection=None):
                     dashboard_pin.write_bytes(canonical({"version": 2, "project": PROJECT, "action_id": ACTION,
                                                          "spawn_pin": str(spawn_pin), "scope_fingerprint": binding,
                                                          "plan_repo": str(plan_repo), "plan_task": plan_task,
                                                          "plan_assignment": plan_assignment, "plan_revision": plan_revision}))
                     dashboard_pin.chmod(0o600)
-                    dashboard_host_env.write_text(f"HOS_DASH_REMOTE_WORKER={shlex.quote(str(dashboard_pin))}\n")
+                    settings = f"HOS_DASH_REMOTE_WORKER={shlex.quote(str(dashboard_pin))}\n"
+                    if args.combined_remote_dashboard:
+                        settings += f"HOS_DASH_REMOTE_HOST={shlex.quote(str(host_selection or host_pin))}\n"
+                    dashboard_host_env.write_text(settings)
 
                 def plan_export(task, expect=0):
                     return command([SCRIPTS / "hos-plan-attribution", "--repo", plan_repo, "--task", task,
@@ -703,12 +794,18 @@ def proof(args):
                     fail_unless(not unavailable_export.stdout, "the exporter displayed a rejected worker observation")
 
                 def expect_dashboard_memory():
-                    row = dashboard_worker_row(refresh_dashboard())
+                    view = refresh_dashboard()
+                    row = dashboard_worker_row(view)
                     sample = re.search(r"worker scope memory ([0-9]+\.[0-9]) MiB\)$", row)
                     fail_unless(sample and float(sample[1]) > 0, "the ordinary dashboard did not display scoped worker memory")
+                    expect_combined_readings(view, host_available=True, worker_available=True)
 
                 dashboard_host_env.write_text("")
                 expect_dashboard_inventory_only()
+                if args.combined_remote_dashboard:
+                    configure_dashboard(fingerprint, host_selection=wrong_host_pin)
+                    expect_combined_readings(refresh_dashboard(), host_available=False, worker_available=True)
+                    expect_plan_attribution()
                 configure_dashboard(fingerprint)
                 expect_dashboard_memory()
                 first_plan_observed_ms = expect_plan_attribution()
@@ -778,6 +875,7 @@ def proof(args):
                     fail_unless(f"remote: {qualified}, worker scope memory unavailable" in disconnected,
                                 "a disconnected worker displayed memory")
                     disconnected_dashboard = refresh_dashboard()
+                    expect_combined_readings(disconnected_dashboard, host_available=False, worker_available=False)
                     fail_unless(f"remote: {qualified}, worker scope memory unavailable" in disconnected_dashboard
                                 and not re.search(r"worker scope memory [0-9]", disconnected_dashboard),
                                 "the ordinary dashboard displayed worker memory during disconnect")
@@ -1042,6 +1140,9 @@ def proof(args):
                 configure_dashboard(wrong)
                 expect_plan_unavailable()
                 refused_dashboard = refresh_dashboard()
+                expect_combined_readings(refused_dashboard, host_available=True, worker_available=False)
+                if args.combined_remote_dashboard:
+                    expect_plan_unavailable()
                 fail_unless("worker scope memory unavailable" in dashboard_worker_row(refused_dashboard)
                             and not re.search(r"worker scope memory [0-9]", refused_dashboard),
                             "the ordinary dashboard displayed memory with a changed fingerprint")
@@ -1060,6 +1161,15 @@ def proof(args):
                                   "ordinary_dashboard_inventory_only_without_config": True,
                                   "agenttrail_task_bound_remote_worker_receipt_verified": True,
                                   "worker_scope_unloaded": True}
+                if args.combined_remote_dashboard:
+                    scope_evidence.update(
+                        combined_dashboard_host_total_bytes=host_total,
+                        combined_dashboard_both_readings_in_one_refresh=True,
+                        combined_dashboard_rejects_each_wrong_pin_independently=True,
+                        combined_dashboard_withholds_both_on_cut_and_restores_both=True,
+                        combined_dashboard_exactly_one_worker_receipt_per_configured_refresh=True,
+                        combined_dashboard_no_worker_receipt_after_configuration_removed=True,
+                    )
                 if args.agenttrail_cli:
                     wait_for(lambda: board_has_expected_worker(None), "Agenttrail retained a removed worker observation", 22)
                     scope_evidence["agenttrail_loopback_task_worker_verified"] = True
@@ -1132,6 +1242,8 @@ def main():
                         help="replace the source after the one late worker exits and require native original-parent evidence")
     parser.add_argument("--linux-worker-overview", action="store_true",
                         help="exercise the installed-layout HOS scoped launcher and overview on two Linux hosts")
+    parser.add_argument("--combined-remote-dashboard", action="store_true",
+                        help="also verify pinned host and scoped worker memory in the same native refresh")
     parser.add_argument("--agenttrail-cli", type=Path,
                         help="also check a private loopback board using this patched Agenttrail entry point")
     parser.add_argument("--linux-worker-scope-memory", action="store_true",
@@ -1173,6 +1285,8 @@ def main():
         parser.error("--linux-worker-scope-memory requires --linux-ssh without the source restart arm")
     if args.linux_worker_overview and (not args.linux_ssh or args.linux_worker_scope_memory or args.source_restart_after_stop):
         parser.error("--linux-worker-overview requires --linux-ssh and runs as its own arm")
+    if args.combined_remote_dashboard and not (args.linux_worker_overview and args.dispatch_remote_spawn):
+        parser.error("--combined-remote-dashboard requires --linux-worker-overview and --dispatch-remote-spawn")
     if args.agenttrail_cli and (not args.linux_worker_overview or not args.agenttrail_cli.is_absolute()
                                or not args.agenttrail_cli.is_file()):
         parser.error("--agenttrail-cli requires --linux-worker-overview and an absolute Agenttrail entry point")

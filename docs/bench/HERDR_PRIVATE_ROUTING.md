@@ -974,6 +974,21 @@ changed fingerprint, and returned to inventory-only after removing the
 setting. Production peer enrollment and task-level Agenttrail attribution
 remain open.
 
+The combined arm verifies both measurements in the same ordinary dashboard
+refresh across two physical Linux hosts. The host total matched an independent
+destination read of 125.56 GiB. A wrong host route pin withheld only host
+memory. A wrong worker fingerprint withheld only worker memory. A private
+SSH cut withheld both, and reconnect to the same core and worker restored
+both. Each configured refresh published exactly one atomic worker receipt.
+Removing the configuration produced inventory-only output and no new receipt.
+The approved worker's single report and acknowledgment survived the cut.
+
+```bash
+python3 -B tests/fixtures/private_hc_authenticated_partition.py \
+  --linux-ssh --dispatch-remote-spawn --linux-worker-overview --combined-remote-dashboard \
+  --hc /absolute/path/to/hc --ssh-host approved-linux-alias
+```
+
 ### Preserve a partial edit through a transport cut
 
 ```bash

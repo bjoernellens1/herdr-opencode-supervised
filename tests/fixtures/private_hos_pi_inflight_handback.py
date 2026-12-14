@@ -331,7 +331,7 @@ def kill_after_append(hos, host, worker, started, registration, transcript, orig
 
 def same_owner_trial(*, hos, host, checkout, controller, authorize, arguments, finished,
                      owner_env, seed, report, custody, transcript, original):
-    """Recover an interrupted, uncommitted append through a fresh approval within the same generation."""
+    """Fence a pending Stop and recover an interrupted Pi append within the same generation."""
     project, holder, generation = (owner_env[key] for key in ("HOS_SUPERVISOR_PROJECT", "HOS_SUPERVISOR_ID",
                                                                "HOS_SUPERVISOR_GEN"))
     pin = ("--holder", holder, "--generation", generation)
@@ -384,6 +384,21 @@ def same_owner_trial(*, hos, host, checkout, controller, authorize, arguments, f
                     and intent["generation"] == int(generation)
                     and intent["payload_sha256"] == running["payload_sha256"],
                     "the durable native append intent did not pin the original custody and worker")
+            stop_id = "pi-interrupted-same-owner-stop"
+            stop = {"action_id": stop_id, "spawn_action_id": follow["action_id"]}
+            stop_payload = {"reference": running["reference"], "spawn_action_id": follow["action_id"]}
+            stop_digest = sha(json.dumps(stop_payload, sort_keys=True, separators=(",", ":")).encode())
+            stop_args = (stop_id, *pin, "--kind", "cancel", "--target", f"terminal:{running['reference']}",
+                         "--payload-sha256", stop_digest)
+            require(controller("action-approve", *stop_args)["state"] == "approved",
+                    "the separate Stop did not receive its exact approval")
+            grant = controller("action-reserve", *stop_args)
+            pending = grant["action"]
+            transfer = controller("transfer", "--to", "codex:successor", check=False)
+            require(grant["granted"] is True and pending["state"] == "reserved" and pending["reference"] is None
+                    and call("hos_cancel", stop) == pending and worker()["state"] == "live"
+                    and not host.continue_reply.is_set() and transfer.returncode == 4 and stop_id in transfer.stderr,
+                    "a spent Stop grant interrupted the held request or failed to fence transfer")
             appended = kill_after_append(hos, host, worker, started, registration, transcript, original, unfenced_custody)
             tombstone = finished(running, succeeds=False)
             require(tombstone["state"] == "finished" and tombstone["reason"] in {"exited", "killed"}
@@ -396,6 +411,23 @@ def same_owner_trial(*, hos, host, checkout, controller, authorize, arguments, f
                     and controller("action-status", retry["action_id"], check=False).returncode == 2,
                     "worker death restored early, changed intent, redelivered, or silently approved recovery")
             unfenced_custody()
+            require(call("hos_cancel", stop) == pending and controller("action-status") == pending,
+                    "observing the original terminal exit consumed or redelivered the pending Stop")
+            hos.verify_managed_pi_worker_death(intent, checkout)
+            settlement = ("action-resolve", stop_id, *pin, "--outcome", "applied", "--reference", running["reference"])
+            wrong_reference = f"{running['reference'].split(':')[0]}:{'t0' if address != 't0' else 't1'}"
+            wrong = controller(*settlement[:-1], wrong_reference, check=False)
+            require(wrong.returncode != 0 and controller("action-status") == pending,
+                    "a different terminal resolved the pending Stop")
+            settled = controller(*settlement)
+            require(settled["state"] == "applied" and settled["reference"] == running["reference"]
+                    and controller(*settlement) == call("hos_cancel", stop) == settled
+                    and controller("action-status") is None and worker() == tombstone,
+                    "Stop settlement changed the original native terminal or delivered twice")
+            stop_events = [row["event"] for row in controller("journal") if row["event"].startswith("action_")
+                           and json.loads(row["detail"]).get("id") == stop_id]
+            require(stop_events == ["action_approved", "action_reserved", "action_applied"],
+                    "Stop retry recorded a duplicate grant or settlement")
 
             consent = authorize(retry, owner_env)
             require(consent["state"] == "approved" and consent["holder"] == holder and consent["generation"] == int(generation),
@@ -444,6 +476,14 @@ def same_owner_trial(*, hos, host, checkout, controller, authorize, arguments, f
                     and not hos.shared_registry() and not host.held(host.lease_names[-1])
                     and not run("git", "status", "--porcelain", cwd=checkout).stdout,
                     "fresh approval did not recover exact native Pi custody within the same owner generation")
+            report_ids = [item["id"] for item in reports]
+            for report_id in report_ids:
+                require(controller("ack", report_id, *pin) == {"id": report_id, "acked": True}
+                        and controller("ack", report_id, *pin) == {"id": report_id, "already_acked": True},
+                        "the original or recovered report did not acknowledge idempotently")
+            acknowledgments = [json.loads(row["detail"])["id"] for row in controller("journal") if row["event"] == "ack"]
+            require(acknowledgments == report_ids and not controller("inbox", "--unacked"),
+                    "report acknowledgment changed custody or produced a duplicate journal event")
     finally:
         host.continue_reply.set()
 
@@ -451,7 +491,9 @@ def same_owner_trial(*, hos, host, checkout, controller, authorize, arguments, f
             "unchanged_owner": True, "tombstone_reason": tombstone["reason"], "tombstone_exit_code": tombstone["exit_code"],
             "interrupted_reference": running["reference"], "applied_retry_reference": resumed["reference"],
             "interrupted_report_absent": True, "late_retired_report_fenced": True,
+            "pending_stop_replayed_without_delivery": True, "settled_stop_id": stop_id, "stop_journal": stop_events,
             "committed_report": report["id"], "recovered_report": recovered["report_id"],
+            "acknowledged_reports": acknowledgments,
             "fresh_approval_recovered_once": True, "underlying_requests": len(host.requests),
             "committed_prefix": {"bytes": len(original), "sha256": sha(original)},
             "sealed_uncommitted_append": {"bytes": len(appended), "sha256": sha(appended)}}

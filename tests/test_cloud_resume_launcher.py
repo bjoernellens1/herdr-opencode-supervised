@@ -292,6 +292,69 @@ class ResumeLauncherTests(unittest.TestCase):
             self.assertEqual(events[-3:], ["reserved", "hook", "native"])
             self.assertEqual(digests[1], digests[2])
 
+    def test_watch_waits_for_exact_claim_and_aborts_if_withdrawn_before_debit(self):
+        main = LAUNCH["main"]
+        executable = self.state / "claude"
+        executable.write_text("private CLI fixture")
+        executable.chmod(0o700)
+        args = ("--project", "fixture", "--holder", "claude:private", "--generation", "3",
+                "--attempt", "a" * 32, "--expect-sequence", "4", "--approve", "--artifact-root", str(self.state),
+                "--claude", str(executable), "--model", "fixture", "--watch-claim", "--watch-timeout", "10",
+                "--poll-interval", "1", "--prompt", "Review once")
+
+        def preflight(*_args, staged=False):
+            events.append("staged-preflight" if staged else "claimed-preflight")
+            return self.approved
+
+        def helper(program, argv, _env, **_kwargs):
+            if program == "hos-cloud-session-hook":
+                return {"hooks": {}}
+            action = argv[2].removeprefix("cloud-session-resume-")
+            intent = argv[argv.index("--intent") + 1]
+            events.append(action)
+            if action == "arm":
+                self.assertNotIn("Review once", " ".join(argv))
+                with LAUNCH["session_guard"](self.state, self.approved["session"]):
+                    pass
+                return dict(self.approved, intent=intent, approval_sha256=argv[-3], launch_sha256=argv[-1], state="armed")
+            if action == "watch-status":
+                return {"intent": intent, "state": next(statuses)}
+            if action == "withdraw":
+                return {"intent": intent, "state": "withdrawn" if cancelled else "consumed"}
+            self.assertEqual(action, "reserve")
+            with self.assertRaisesRegex(RuntimeError, "already resuming"), \
+                    LAUNCH["session_guard"](self.state, self.approved["session"]):
+                self.fail("watched reservation was written outside the native session guard")
+            if cancelled:
+                raise RuntimeError("concurrent withdrawal won")
+            return dict(self.approved, intent=intent, approval_sha256=argv[-3], launch_sha256=argv[-1])
+
+        def run(command, **_kwargs):
+            if command[-1] == "--version":
+                return SimpleNamespace(returncode=0, stdout=LAUNCH["CLAUDE_VERSION"])
+            events.append("native")
+            self.assertEqual(command[-1], "Review once")
+            return SimpleNamespace(returncode=75)
+
+        with patch.dict(os.environ, self.env, clear=True), patch.dict(main.__globals__, resume_preflight=preflight,
+                                                                      helper_json=helper), \
+                patch.object(main.__globals__["subprocess"], "run", side_effect=run), \
+                patch.object(main.__globals__["time"], "sleep"), redirect_stderr(io.StringIO()):
+            events = []
+            self.state.chmod(0o770)
+            try:
+                self.assertEqual(main(args), 1)
+                self.assertEqual(events, [])
+            finally:
+                self.state.chmod(0o700)
+            for cancelled, state in ((False, "claimed"), (True, "claimed"), (True, "withdrawn")):
+                events = []
+                statuses = iter(("staged", state))
+                self.assertEqual(main(args), 1 if cancelled else 75)
+                self.assertEqual(events[:4], ["staged-preflight", "arm", "watch-status", "watch-status"])
+                following = ["claimed-preflight", "reserve"] if state == "claimed" else []
+                self.assertEqual(events[4:], [*following, *(("native",) if not cancelled else ()), "withdraw"])
+
     def test_launch_passes_exact_scope_and_inherits_the_session_lock(self):
         with LAUNCH["session_guard"](self.state, self.approved["session"]) as guard_fd:
             pi = {"action_id": "chosen:pi-1", "worktree": "/private/linked", "package": "/private/pi",

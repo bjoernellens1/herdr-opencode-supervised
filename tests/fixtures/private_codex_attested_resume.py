@@ -270,7 +270,8 @@ class Trial:
         path, = self.sessions.rglob(f"*{session}.jsonl")
         return session, path, path.stat().st_ino
 
-    def claim_handback(self, session, server, *, quota=None, worker=None, cloud_generation=1, previous=1, report_id=REPORT):
+    def claim_handback(self, session, server, *, quota=None, worker=None, cloud_generation=1, previous=1,
+                       report_id=REPORT, before_claim=None):
         local_generation = cloud_generation + 1
         resumed_generation = cloud_generation + 2
         signal = ("signal", "--source", "codex")
@@ -304,11 +305,16 @@ class Trial:
             self.refuse_operator(server, {"attempt": activation["id"], "checkpoint_sequence": sequence,
                                           "generation": resumed_generation},
                                  error="hos-supervisor refused", report_id=report_id)
-        claimed = self.controller("handback-claim", *common, "--holder", CLOUD, "--approve")
+        wait_for_claim = contextlib.nullcontext()
+        if before_claim is not None:
+            wait_for_claim = before_claim(activation["id"], sequence, resumed_generation, report_id)
+        with wait_for_claim:
+            claimed = self.controller("handback-claim", *common, "--holder", CLOUD, "--approve")
         return claimed, activation["id"], sequence
 
-    def handback(self, session, server, *, quota=None, worker=None):
-        _, activation, sequence = self.claim_handback(session, server, quota=quota, worker=worker)
+    def handback(self, session, server, *, quota=None, worker=None, before_claim=None):
+        _, activation, sequence = self.claim_handback(session, server, quota=quota, worker=worker,
+                                                      before_claim=before_claim)
         return self.resume_check(activation, sequence)
 
     def resume_check(self, activation, sequence, *, generation=3, expected=0):
@@ -356,12 +362,14 @@ class Trial:
                     and json.loads(server.receipt.read_bytes()) == dict(approved, nonce=nonce), "native receipt did not match approved scope")
         return nonce
 
-    def operator_args(self, approved, *, attempt=None, prompt=PROMPT):
+    def operator_args(self, approved, *, attempt=None, prompt=PROMPT, watch=False):
         command = (sys.executable, "-B", str(SCRIPTS / "hos-cloud-resume"), "--codex", "/codex", "--project", PROJECT,
                 "--holder", CLOUD, "--generation", str(approved["generation"]), "--expect-sequence", str(approved["checkpoint_sequence"]),
                 "--attempt", attempt or approved["attempt"], "--approve", "--artifact-root", str(self.repo),
                 "--model", CODEX_MODEL)
-        if self.once:
+        if watch:
+            command = (*command, "--watch-claim", "--watch-timeout", "60", "--poll-interval", "1")
+        elif self.once:
             command = (*command, "--once")
         return command if prompt is None else (*command, "--prompt", prompt)
 
@@ -491,7 +499,7 @@ class Trial:
                     and not list(self.launch_temp.glob("hos-codex-resume-*")),
                     "a new launcher process replayed or replaced the consumed one-shot launch")
 
-    def prepare_handback(self, server):
+    def prepare_handback(self, server, *, watch=False, withdraw=False):
         server.phase, server.checkpoint = "seed", self.checkpoint
         server.posts, server.operator_scope, server.operator_observed = 0, None, None
         server.allow_title, server.title_requests = self.interactive, 0
@@ -536,9 +544,106 @@ stream_max_retries = 0
         other = self.seed()
         require(original[0] != other[0] and server.requests == 2 and self.enroll() == dict(enrolled, session=original[0], path_bound=True),
                 "the startup hook did not durably bind exactly one original native thread")
-        approved = self.handback(original[0], server)
+        self.seeded = original
+        self.enrollment = enrolled["id"]
+        before_claim = self.watch_claim(server, withdraw=withdraw) if watch else None
+        approved = self.handback(original[0], server, before_claim=before_claim)
         require(approved["enrollment"] == enrolled["id"] and approved["session"] == original[0], "incorrect original enrollment selected")
         return original, other, approved
+
+    def trigger_events(self, event, expected, *, field="attempt"):
+        rows = [(row["seq"], json.loads(row["detail"])) for row in self.controller("journal") if row["event"] == event]
+        return [(sequence, detail) for sequence, detail in rows if detail.get(field) == expected]
+
+    def watch_claim(self, server, *, withdraw=False):
+        @contextlib.contextmanager
+        def watch(attempt, sequence, generation, report_id):
+            session, rollout, inode = self.seeded
+            approved = {"project": PROJECT, "holder": CLOUD, "provider": "codex", "generation": generation,
+                        "attempt": attempt, "checkpoint_sequence": sequence, "original_generation": 1,
+                        "enrollment": self.enrollment, "session": session, "worktree": str(self.repo),
+                        "revision": self.checkpoint["revision"]}
+            server.operator_scope, server.launch_temp = approved, self.launch_temp
+            server.operator_observed = None
+            server.phase, server.step, server.error, server.fenced = "resume", 0, None, False
+            server.resumed_generation, server.report_id = generation, report_id
+            posts, previous = server.posts, rollout.read_bytes()
+            env = dict(self.env, TMPDIR=str(self.launch_temp))
+            launcher = subprocess.Popen(self.operator_args(approved, watch=True), cwd=self.repo, env=env,
+                                        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    rows = self.trigger_events("cloud_resume_intent_armed", attempt)
+                    if rows:
+                        armed_sequence, armed = rows[0]
+                        break
+                    if launcher.poll() is not None:
+                        _, stderr = launcher.communicate()
+                        raise RuntimeError(f"private watcher exited before arming: {stderr[:400]}")
+                    time.sleep(.1)
+                else:
+                    raise RuntimeError("private watcher did not durably arm before the claim")
+                require(len(rows) == 1 and armed["generation"] == generation and armed["checkpoint_sequence"] == sequence
+                        and len(armed["intent"]) == 32 and server.posts == posts and launcher.poll() is None
+                        and not any(row[0] == generation for row in once_launches()),
+                        "watcher reached its provider or reserved a launch before claim")
+                if withdraw:
+                    self.controller("cloud-session-resume-withdraw", "--source", "codex", "--holder", CLOUD,
+                                    "--generation", str(generation), "--attempt", attempt, "--expect-sequence", str(sequence),
+                                    "--intent", armed["intent"], "--approve")
+                yield  # The existing controller commits the separately approved claim here.
+                stdout, stderr = launcher.communicate(timeout=70)
+                if withdraw:
+                    withdrawn, = self.trigger_events("cloud_resume_intent_withdrawn", armed["intent"], field="intent")
+                    require(launcher.returncode != 0 and not stdout and withdrawn[1]["intent"] == armed["intent"]
+                            and withdrawn[0] > armed_sequence and server.posts == posts and rollout.read_bytes() == previous
+                            and not any(row[0] == generation for row in once_launches()),
+                            "withdrawn watcher had a native effect after the explicit claim")
+                else:
+                    (claimed_sequence, _), = self.trigger_events("managed_handback_claimed", attempt, field="activation_id")
+                    (reserved_sequence, reserved), = self.trigger_events("cloud_resume_launch_reserved", attempt)
+                    records = [json.loads(line) for line in stdout.splitlines()]
+                    native_reply = any(row.get("item", {}).get("text") == REPLY for row in records)
+                    require(launcher.returncode == 0 and server.error is None and server.step == 4
+                            and server.posts == posts + 4 and armed_sequence < claimed_sequence < reserved_sequence
+                            and reserved["intent"] == armed["intent"] and native_reply
+                            and any(row.get("thread_id") == session for row in records)
+                            and rollout.stat().st_ino == inode and rollout.read_bytes().startswith(previous),
+                            f"watcher did not complete the exact native resume after claim: {stderr[:400]}")
+                    require(server.operator_observed is not None and not server.operator_observed[0].exists(),
+                            "the watched native launcher retained its temporary attestation")
+                    self.refuse_once_replays(server, approved, rollout)
+            finally:
+                if launcher.poll() is None:
+                    launcher.terminate()
+                    try:
+                        launcher.communicate(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        launcher.kill()
+                        launcher.communicate()
+                launcher.stdout.close()
+                launcher.stderr.close()
+        return watch
+
+    def probe_watch(self, server, *, withdraw):
+        original, _, approved = self.prepare_handback(server, watch=True, withdraw=withdraw)
+        if withdraw:
+            pending, = self.controller("inbox", "--unacked")
+            require(pending["id"] == REPORT and server.posts == server.requests == 2,
+                    "the withdrawn watcher changed the preserved pending report or requested inference")
+            return {"codex": self.version, "withdrawn_before_claim": True, "claim_committed": True,
+                    "pending_report_preserved": True, "native_resume_requests": 0}
+        second_report = REPORT + "-second"
+        self.claim_handback(original[0], server, cloud_generation=3, previous=approved["checkpoint_sequence"],
+                            report_id=second_report, before_claim=self.watch_claim(server))
+        require([row[0] for row in once_launches()] == [3, 5]
+                and {row["id"]: (row["acked_by"], row["acked_generation"]) for row in self.controller("inbox")}
+                == {REPORT: (CLOUD, 3), second_report: (CLOUD, 5)}
+                and server.posts == server.requests == 10, "watched handbacks did not complete on the same thread")
+        return {"codex": self.version, "explicit_claim_before_native_turn": True, "watched_generations": [3, 5],
+                "original_native_session_preserved": True, "both_report_acknowledgments_preserved": True,
+                "duplicate_launches_refused": True, "scripted_loopback_requests": server.requests}
 
     def verify_published_prefix(self, server, original, approved):
         _, rollout, inode = original
@@ -651,6 +756,8 @@ def main():
     parser.add_argument("--published-prefix", action="store_true", help="exercise the published transcript guard with --operator")
     parser.add_argument("--repeat-handback", action="store_true", help="exercise an additional claimed handback and native resume")
     parser.add_argument("--one-shot", action="store_true", help="require one durable launcher reservation per native handback")
+    parser.add_argument("--watch-claim", action="store_true", help="arm a native watcher before each explicit claim")
+    parser.add_argument("--withdraw-watch", action="store_true", help="withdraw the exact armed intent before the explicit claim")
     parser.add_argument("--hc", type=Path, help="absolute native Herdr CLI path for a worker dispatch")
     parser.add_argument("--pi-prefix", type=Path, help="absolute pinned Pi package prefix for --operator-pi")
     parser.add_argument("--opencode", type=Path, help="absolute OpenCode 2.5.1 binary for --operator-npu")
@@ -662,6 +769,10 @@ def main():
         parser.error("--repeat-handback requires --published-prefix")
     if args.one_shot and not args.repeat_handback:
         parser.error("--one-shot requires --repeat-handback")
+    if args.watch_claim and (not args.published_prefix or args.one_shot or args.repeat_handback):
+        parser.error("--watch-claim requires --published-prefix and runs its own two-cycle replay")
+    if args.withdraw_watch and not args.watch_claim:
+        parser.error("--withdraw-watch requires --watch-claim")
     if args.outside_netns:
         require(args.outside_netns != os.readlink("/proc/self/ns/net") and {name for _, name in socket.if_nameindex()} == {"lo"}
                 and Path.home() == ROOT / "fixture-home" and not any(Path("/dev", name).exists() for name in ("dri", "kfd", "accel")),
@@ -677,9 +788,11 @@ def main():
             print(json.dumps(run(restart_supervisor=args.operator_npu_restart), indent=2))
             return 0
         with provider(ResumeResponses) as server:
-            print(json.dumps(Trial(operator=args.operator, interactive=args.operator_interactive,
-                                   published_prefix=args.published_prefix, once=args.one_shot)
-                             .probe(server, repeat=args.repeat_handback), indent=2))
+            trial = Trial(operator=args.operator, interactive=args.operator_interactive,
+                          published_prefix=args.published_prefix, once=args.one_shot or args.watch_claim)
+            result = (trial.probe_watch(server, withdraw=args.withdraw_watch) if args.watch_claim
+                      else trial.probe(server, repeat=args.repeat_handback))
+            print(json.dumps(result, indent=2))
         return 0
     bwrap = shutil.which("bwrap")
     if not bwrap or not args.codex.is_absolute():
@@ -704,6 +817,10 @@ def main():
             argv.append("--repeat-handback")
         if args.one_shot:
             argv.append("--one-shot")
+        if args.watch_claim:
+            argv.append("--watch-claim")
+        if args.withdraw_watch:
+            argv.append("--withdraw-watch")
         if args.operator_interactive:
             argv.append("--operator-interactive")
         if args.operator_pi:

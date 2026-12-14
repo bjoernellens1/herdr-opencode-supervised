@@ -187,6 +187,14 @@ class CloudResumeCheck(SupBase):
                               "launch_sha256 FROM cloud_resume_launches WHERE project=? ORDER BY generation",
                               (self.project,)).fetchall()
 
+    def watch_flags(self, action, scope, *, intent=None, extra=()):
+        return (f"cloud-session-resume-{action}", *scope, "--intent", intent or self.nonce, *extra)
+
+    def arm_watch(self, approved, scope, *, expect=0, intent=None):
+        flags = self.reservation_flags(approved)
+        return self.call(*self.watch_flags("arm", scope, intent=intent, extra=("--watch-seconds", "60", *flags[-4:])),
+                         expect=expect)
+
     def resume_flags(self, generation=3, sequence=2, *, holder=None, attempt=None, approve=True):
         return ("--holder", holder or self.cloud, "--source", self.provider, "--attempt", attempt or self.attempt,
                 "--generation", str(generation), "--expect-sequence", str(sequence), *(("--approve",) if approve else ()))
@@ -312,6 +320,107 @@ class CloudResumeCheck(SupBase):
         self.assertEqual(self.continuations(), [])
         self.call(*self.reservation_flags(approved))
         self.assertEqual(len(self.launch_reservations()), 1)
+
+    def test_exact_staged_watch_cannot_launch_until_the_explicit_claim_commits(self):
+        self.activate("codex", publish=True)
+        scope = self.resume_flags()
+        self.call("cloud-session-resume-watch-check", *scope, expect=3)
+        self.stage()
+        approved = self.call("cloud-session-resume-watch-check", *scope)
+        armed = self.arm_watch(approved, scope)
+        self.assertEqual((armed["state"], armed["intent"]), ("armed", self.nonce))
+        self.arm_watch(approved, scope, expect=4, intent="a" * 32)
+        status = self.watch_flags("watch-status", scope)
+        reserve = (*self.reservation_flags(approved), "--intent", self.nonce)
+        self.assertEqual(self.call(*status)["state"], "staged")
+        self.call(*reserve, expect=3)
+        self.assertEqual(self.launch_reservations(), [])
+        self.call("handback-claim", "--attempt", self.attempt, "--holder", self.cloud, "--generation", "2",
+                  "--checkpoint-sequence", "2", expect=2)
+        self.assertEqual(self.call(*status)["state"], "staged")
+        self.handback("handback-claim")
+        self.assertEqual(self.call(*status)["state"], "claimed")
+        self.call(*self.reservation_flags(approved, "b" * 64), "--intent", self.nonce, expect=3)
+        self.call(*self.reservation_flags(approved), "--intent", "b" * 32, expect=3)
+        self.assertEqual(self.launch_reservations(), [])
+        first = self.call(*reserve)
+        self.assertEqual(first["intent"], self.nonce)
+        self.assertEqual(self.call(*self.watch_flags("withdraw", scope))["state"], "consumed")
+        self.assertEqual(self.call(*status)["state"], "consumed")
+        self.assertIn("already reserved", self.call(*reserve, expect=4))
+        self.assertEqual(len(self.launch_reservations()), 1)
+
+    def test_withdrawal_wins_without_spending_the_one_shot_launch(self):
+        self.activate("claude")
+        self.stage()
+        scope = self.resume_flags()
+        approved = self.call("cloud-session-resume-watch-check", *scope)
+        self.arm_watch(approved, scope)
+        self.handback("handback-claim")
+        withdraw = self.watch_flags("withdraw", scope)
+        self.assertEqual(self.call(*withdraw)["state"], "withdrawn")
+        self.assertEqual(self.call(*withdraw)["state"], "withdrawn")
+        self.call(*self.reservation_flags(approved), "--intent", self.nonce, expect=3)
+        self.assertEqual(self.call(*self.watch_flags("watch-status", scope))["state"], "withdrawn")
+        self.assertEqual(self.launch_reservations(), [])
+        self.assertEqual(self.call("owner")["holder"], self.cloud)
+        self.call(*self.reservation_flags(approved))
+        self.assertEqual(len(self.launch_reservations()), 1)
+
+    def test_watch_withdrawal_and_reservation_linearize_in_the_ledger(self):
+        self.activate("codex")
+        self.stage()
+        scope = self.resume_flags()
+        approved = self.call("cloud-session-resume-watch-check", *scope)
+        self.arm_watch(approved, scope)
+        self.handback("handback-claim")
+        commands = ((*self.reservation_flags(approved), "--intent", self.nonce), self.watch_flags("withdraw", scope))
+
+        def run(flags):
+            return subprocess.run([sys.executable, str(SUP), "--project", self.project, *flags],
+                                  env=self.env, capture_output=True, text=True, timeout=10)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reservation, withdrawal = pool.map(run, commands)
+        self.assertIn(reservation.returncode, (0, 3), reservation.stderr)
+        self.assertEqual(withdrawal.returncode, 0, withdrawal.stderr)
+        did_reserve = reservation.returncode == 0
+        self.assertEqual(json.loads(withdrawal.stdout)["state"], "consumed" if did_reserve else "withdrawn")
+        self.assertEqual(len(self.launch_reservations()), int(did_reserve))
+
+    def test_existing_manual_native_attestation_fences_a_waiting_trigger(self):
+        self.activate("codex")
+        self.stage()
+        scope = self.resume_flags()
+        approved = self.call("cloud-session-resume-watch-check", *scope)
+        self.arm_watch(approved, scope)
+        self.handback("handback-claim")
+        self.assertEqual(self.attest(), dict(approved, nonce=self.nonce))
+        refusal = self.call(*self.reservation_flags(approved), "--intent", self.nonce, expect=3)
+        self.assertIn("already has a native resume attestation", refusal)
+        self.assertEqual(self.launch_reservations(), [])
+        self.assertEqual(self.call(*self.watch_flags("withdraw", scope))["state"], "withdrawn")
+        self.assertEqual(self.attest(), dict(approved, nonce=self.nonce))
+
+    def test_watch_expiry_or_aborted_handback_fences_the_original_claim(self):
+        self.activate("codex")
+        self.stage()
+        scope = self.resume_flags()
+        approved = self.call("cloud-session-resume-watch-check", *scope)
+        self.arm_watch(approved, scope)
+        self.handback("handback-abort")
+        self.assertEqual(self.call(*self.watch_flags("watch-status", scope))["state"], "stale")
+        self.save(self.local, 3, 2)
+        self.handback("handback-stage", generation=3, sequence=3)
+        next_scope = self.resume_flags(generation=4, sequence=3)
+        replacement = self.call("cloud-session-resume-watch-check", *next_scope)
+        self.arm_watch(replacement, next_scope, intent="f" * 32)
+        self.handback("handback-claim", generation=3, sequence=3)
+        with closing(sqlite3.connect(self.state / "supervisor.db")) as db, db:
+            db.execute("UPDATE cloud_resume_intents SET expires=0 WHERE generation=4")
+        self.assertEqual(self.call(*self.watch_flags("watch-status", next_scope, intent="f" * 32))["state"], "expired")
+        self.call(*self.reservation_flags(replacement), "--intent", "f" * 32, expect=3)
+        self.assertEqual(self.launch_reservations(), [])
 
     def test_repeat_resume_preserves_published_prefix_and_original_enrollment(self):
         self.git("switch", "-qc", "approved", cwd=self.worktree)

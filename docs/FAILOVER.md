@@ -914,8 +914,32 @@ both report acknowledgments. After each native process exited, the same
 prompt and a changed prompt were both refused without provider traffic.
 Claude Code 2.1.345 passed one-shot handback at generation 3 and refused
 the second launch. The private replays used 26 and 10 scripted loopback
-requests respectively. Automatic triggering and natural quota
-transitions remain open.
+requests respectively.
+
+For a bounded post-claim trigger, run the approved headless resume command
+with `--watch-claim` while the exact handback is staged. Set `--generation`
+to the expected successor cloud generation. The launcher binds the staged
+attempt, checkpoint, original native session and verified launch policy.
+It records a `cloud_resume_intent_armed` journal event and waits for the
+operator to claim the exact handback. It reserves one turn only after the
+claim commits and the selected cloud owner is active. The default watch
+window is five minutes.
+
+An operator can withdraw the armed intent with
+`cloud-session-resume-withdraw`, the same explicit project, holder,
+provider, generation, attempt and checkpoint sequence, the recorded
+`--intent` and `--approve`. Withdrawal and the launch reservation use
+the same transaction boundary. If the reservation wins, the allowance
+remains consumed. The watched launch is also fenced when the current
+generation already recorded a valid manual native resume.
+
+The private Codex 0.177.4 fixture used `--operator --published-prefix
+--watch-claim` and waited for the exact journal event before issuing each
+explicit claim. Generations 3 and 5 resumed the original thread and kept
+both report acknowledgments in ten scripted loopback calls. With
+`--withdraw-watch`, the claim still committed, the pending report survived
+and the launcher sent zero resume requests. Natural quota transitions and
+authenticated triggering through the ordinary installed runtime remain open.
 
 The authenticated preflight passed with codex-cli 0.177.3 and `gpt-6.2-sol`
 on 2026-12-12. The normal launcher resumed the original thread and rollout

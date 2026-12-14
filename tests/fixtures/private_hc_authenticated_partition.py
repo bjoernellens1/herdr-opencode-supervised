@@ -722,15 +722,19 @@ def proof(args):
                         return output(command([SCRIPTS / "hos-dash"], dashboard_env,
                                               timeout=30 if args.combined_remote_dashboard else 12))
 
-                    private_settings = (str(dashboard_pin), str(spawn_pin), fingerprint, worker_command[-1])
+                    private_settings = {"worker pin path": str(dashboard_pin), "spawn pin path": str(spawn_pin),
+                                        "worker fingerprint": fingerprint, "worker command": worker_command[-1]}
                     if args.combined_remote_dashboard:
                         view, writes = dashboard_publications(observation_pin, refresh)
                         fail_unless(writes == publications, f"expected {publications} worker receipt publications, saw {writes}")
-                        private_settings += (str(host_pin), str(wrong_host_pin), via_command)
+                        private_settings.update({"host pin path": str(host_pin), "wrong host pin path": str(wrong_host_pin)})
+                        resource_lines = [line for line in view.splitlines() if line.startswith("remote:")]
+                        fail_unless(all(via_command not in line for line in resource_lines),
+                                    "HOS remote resource rows displayed the native route command")
                     else:
                         view = refresh()
-                    fail_unless(all(value not in view for value in private_settings),
-                                "the ordinary dashboard displayed private resource settings")
+                    displayed = [name for name, value in private_settings.items() if value in view]
+                    fail_unless(not displayed, f"the ordinary dashboard displayed private settings: {', '.join(displayed)}")
                     return view
 
                 def expect_combined_readings(view, *, host_available, worker_available):

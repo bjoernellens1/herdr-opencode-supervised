@@ -169,6 +169,10 @@ def exercise(*, restart, hos, installed, hc, package, profile, runtime, invocati
         if codex_ack:
             assignment = {"name": "codex-review", "task": "recall", "source": "codex", "session": None}
             checkpoint["assignments"].append(assignment)
+            checkpoint["pending_decisions"].append({
+                "id": "follow-up-window", "task": "recall",
+                "question": "Should the operator approve a separate follow-up benchmark after verifying recall?",
+            })
             saved = controller("handover-save", "--holder", cloud, "--generation", "1", "--expect-sequence", "0",
                                data=json.dumps(checkpoint))
             previous_sequence = str(saved["sequence"])

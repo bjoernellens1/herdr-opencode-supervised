@@ -46,7 +46,10 @@ source Herdr socket and HOS supervisor state directory. The exporter
 checks the selected plan, applied spawn, live route and worker identity
 against the receipt using local reads. Agenttrail displays the qualified
 worker address, cgroup memory and observation age on the owning task.
-Observations expire after 20 seconds. Aggregate peer boards omit the
+Observations expire 20 seconds after the source starts the authenticated
+worker-memory sample. Publishing the receipt preserves that timestamp.
+The dashboard and exporter withhold expired or future readings.
+Aggregate peer boards omit the
 worker observation.
 
 The private two-host verification drives the native dashboard, real HOS

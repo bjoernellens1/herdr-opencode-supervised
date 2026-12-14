@@ -996,3 +996,12 @@ and persistent peer inventory were preserved.
 This verifies the authenticated terminal route on the two physical hosts.
 Managed worker spawn, Stop reconciliation after transport loss, and
 resource authority across the physical hosts remain separate gates.
+
+On 2026-12-14, the M5 Pro source and Strix Halo destination passed this
+fixture with Herdr 0.1.23 on both hosts. The qualified send reached the
+Strix terminal exactly once, while the Mac terminal with the same bare
+ID stayed separate. Strix could not read the Mac parent before the
+approved launch. The child retained its PID and parent across a private
+SSH cut and returned one callback after reconnect. The fixture removed
+both private cores and scratch directories. The private evidence receipt
+has SHA-256 `fa4a7c4bbf87578e81d99ab6056cf09c0893cdd82b69e75fe0923ab3ee4e672f`.

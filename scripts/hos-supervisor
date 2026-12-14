@@ -99,6 +99,11 @@ CREATE TABLE IF NOT EXISTS cloud_resume_launches(
     attempt TEXT NOT NULL, checkpoint_sequence INTEGER NOT NULL, enrollment TEXT NOT NULL, session TEXT NOT NULL,
     approval_sha256 TEXT NOT NULL, launch_sha256 TEXT NOT NULL, reserved REAL NOT NULL,
     PRIMARY KEY(project, generation));
+CREATE TABLE IF NOT EXISTS cloud_resume_intents(
+    project TEXT NOT NULL, generation INTEGER NOT NULL, intent TEXT NOT NULL, holder TEXT NOT NULL,
+    provider TEXT NOT NULL, attempt TEXT NOT NULL, checkpoint_sequence INTEGER NOT NULL,
+    approval_sha256 TEXT NOT NULL, launch_sha256 TEXT NOT NULL, expires REAL NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('armed', 'consumed', 'withdrawn')), PRIMARY KEY(project, generation));
 CREATE TABLE IF NOT EXISTS cloud_capture_publications(
     project TEXT NOT NULL, generation INTEGER NOT NULL, enrollment TEXT NOT NULL, publication TEXT NOT NULL,
     PRIMARY KEY(project, generation));
@@ -2641,13 +2646,21 @@ def cloud_enrollment_origin(db, project, holder, source, generation):
         generation, expected = activation["cloud_generation"], target
 
 
-def cloud_resume_snapshot(db, args):
-    require_cloud_owner(db, args)
+def cloud_resume_snapshot(db, args, *, staged=False):
+    if not staged:
+        require_cloud_owner(db, args)
     claimed = handback_row(db, "managed_handbacks", args.project, args.generation - 1)
+    state = "pending" if staged else "claimed"
     if (claimed is None or (claimed["state"], claimed["activation_id"], claimed["cloud_holder"],
                            claimed["checkpoint_sequence"]) !=
-            ("claimed", args.attempt, args.holder, args.expect_sequence)):
-        raise Fenced("FENCED: resume requires the exact claimed quota handback")
+            (state, args.attempt, args.holder, args.expect_sequence)):
+        required = "staged" if staged else "claimed"
+        raise Fenced(f"FENCED: resume requires the exact {required} quota handback")
+    if staged:
+        owner = owner_row(db, args.project)
+        if owner is None or tuple(owner[key] for key in ("holder", "generation", "state", "pending_holder")) != (
+                claimed["local_holder"], claimed["generation"], "managed_handback_pending", args.holder):
+            raise Fenced("FENCED: staged resume no longer has the exact pending handback owner")
     activation, table = find_activation(db, args.project, args.attempt)
     if (table != "activations" or activation["state"] != "active"
             or (activation["cloud_holder"], activation["source"], activation["local_holder"]) !=
@@ -2672,10 +2685,10 @@ def cloud_resume_snapshot(db, args):
     return claimed, activation, checkpoint, original, published, lineage
 
 
-def read_cloud_resume_snapshot(args):
+def read_cloud_resume_snapshot(args, *, staged=False):
     with closing(connect(args.project, readonly=True)) as db, db:
         db.execute("BEGIN")
-        return cloud_resume_snapshot(db, args)
+        return cloud_resume_snapshot(db, args, staged=staged)
 
 
 def record_cloud_continuation(args, snapshot, verify_files, filesystem):
@@ -2741,11 +2754,48 @@ def resume_transcript_identity(path, digest=None):
         os.close(directory)
 
 
-def reserve_cloud_resume(args, approved, snapshot, verify_files, filesystem):
-    """Consume the launch allowance even if the caller loses the commit response."""
+def require_resume_digests(args, approved):
     digest = hashlib.sha256(json.dumps(approved, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     if digest != args.approval_sha256:
-        raise Conflict("approved native resume changed before reserving its launch")
+        raise Conflict("approved native resume no longer matches the launch scope")
+    return digest
+
+
+def resume_intent(db, args):
+    intent = db.execute("SELECT * FROM cloud_resume_intents WHERE project=? AND generation=?",
+                        (args.project, args.generation)).fetchone()
+    if intent is None or tuple(intent[key] for key in ("intent", "holder", "provider", "attempt", "checkpoint_sequence")) != (
+            args.intent, args.holder, args.source, args.attempt, args.expect_sequence):
+        raise Fenced("FENCED: no matching cloud resume intent")
+    return intent
+
+
+def arm_cloud_resume(args, approved, snapshot, verify_files, filesystem):
+    digest = require_resume_digests(args, approved)
+    with closing(connect(args.project)) as db, db:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        if cloud_resume_snapshot(db, args, staged=True) != snapshot:
+            raise Conflict("staged handback or enrollment changed before arming resume")
+        if db.execute("SELECT 1 FROM cloud_resume_intents WHERE project=? AND generation=?",
+                      (args.project, args.generation)).fetchone() is not None:
+            raise Conflict("a cloud resume intent already exists for this generation")
+        if verify_files() != filesystem:
+            raise Conflict("original enrollment checkout or transcript identity changed")
+        expiry = time.time() + args.watch_seconds
+        receipt = {key: approved[key] for key in ("project", "generation", "holder", "provider", "attempt",
+                                                 "checkpoint_sequence")}
+        receipt.update(intent=args.intent, approval_sha256=digest, launch_sha256=args.launch_sha256, expires=expiry,
+                       state="armed")
+        db.execute("INSERT INTO cloud_resume_intents (project, generation, holder, provider, attempt, checkpoint_sequence, "
+                   "intent, approval_sha256, launch_sha256, expires, state) VALUES (?,?,?,?,?,?,?,?,?,?,?)", tuple(receipt.values()))
+        journal(db, args.project, "cloud_resume_intent_armed", receipt)
+    return receipt
+
+
+def reserve_cloud_resume(args, approved, snapshot, verify_files, filesystem):
+    """Consume the launch allowance even if the caller loses the commit response."""
+    digest = require_resume_digests(args, approved)
     with closing(connect(args.project)) as db, db:
         db.execute("PRAGMA synchronous=FULL")
         db.execute("BEGIN IMMEDIATE")
@@ -2756,22 +2806,40 @@ def reserve_cloud_resume(args, approved, snapshot, verify_files, filesystem):
             raise Conflict("one-shot cloud resume already reserved for this generation")
         if verify_files() != filesystem:
             raise Conflict("original enrollment checkout or transcript identity changed")
+        if args.intent is not None:
+            intent = resume_intent(db, args)
+            if (intent["state"] != "armed" or time.time() >= intent["expires"]
+                    or (intent["approval_sha256"], intent["launch_sha256"]) != (digest, args.launch_sha256)):
+                raise Fenced("FENCED: cloud resume intent was withdrawn, expired or changed")
+            if cloud_continuation(db, args.project, args.generation) is not None:
+                raise Fenced("FENCED: this cloud generation already has a native resume attestation")
+            db.execute("UPDATE cloud_resume_intents SET state='consumed' WHERE project=? AND generation=?",
+                       (args.project, args.generation))
         receipt = {key: approved[key] for key in ("project", "generation", "holder", "provider", "attempt",
                                                  "checkpoint_sequence", "enrollment", "session")}
         receipt.update(approval_sha256=digest, launch_sha256=args.launch_sha256)
         db.execute("INSERT INTO cloud_resume_launches (project, generation, holder, provider, attempt, "
                    "checkpoint_sequence, enrollment, session, approval_sha256, launch_sha256, reserved) "
                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (*receipt.values(), time.time()))
-        journal(db, args.project, "cloud_resume_launch_reserved", receipt)
+        journal(db, args.project, "cloud_resume_launch_reserved",
+                dict(receipt, intent=args.intent) if args.intent is not None else receipt)
+        if args.intent is not None and time.time() >= intent["expires"]:
+            raise Fenced("FENCED: cloud resume intent expired before launch reservation committed")
 
 
-def verified_cloud_resume(args, event=None, *, reserve_launch=False):
+def cloud_resume_scope(args):
     cloud_scope(args)
-    require_policy_transition("cloud_handback")
     if (args.generation < 3 or not re.fullmatch(r"[a-f0-9]{32}", args.attempt)
             or not 1 <= args.expect_sequence <= 2**63 - 1):
         raise Usage("cloud resume requires the exact claimed generation, handback attempt and checkpoint sequence")
-    snapshot = read_cloud_resume_snapshot(args)
+    if getattr(args, "intent", None) is not None and not handover_match(args.intent, CLOUD_ENROLLMENT_ID):
+        raise Usage("cloud resume intent must be 32 lowercase hexadecimal characters")
+
+
+def verified_cloud_resume(args, event=None, *, staged=False, arm=False, reserve_launch=False):
+    cloud_resume_scope(args)
+    require_policy_transition("cloud_handback")
+    snapshot = read_cloud_resume_snapshot(args, staged=staged)
     _, _, row, original, published, _ = snapshot
     checkpoint, pins = json.loads(row["checkpoint"]), json.loads(original["pins"])
     expected = {"name": pins["assignment"], "task": pins["task"], "source": args.source, "session": original["session"]}
@@ -2807,15 +2875,17 @@ def verified_cloud_resume(args, event=None, *, reserve_launch=False):
     filesystem = verify_files()
     if event is not None:
         record_cloud_continuation(args, snapshot, verify_files, filesystem)
+    elif arm:
+        return arm_cloud_resume(args, approved, snapshot, verify_files, filesystem)
     elif reserve_launch:
         reserve_cloud_resume(args, approved, snapshot, verify_files, filesystem)
-    elif read_cloud_resume_snapshot(args) != snapshot:
-        raise Conflict("claimed handback or enrollment changed during resume verification")
+    elif read_cloud_resume_snapshot(args, staged=staged) != snapshot:
+        raise Conflict("handback or enrollment changed during resume verification")
     return approved
 
 
 def cmd_cloud_resume_check(args):
-    print(json.dumps(verified_cloud_resume(args)))
+    print(json.dumps(verified_cloud_resume(args, staged=args.cmd == "cloud-session-resume-watch-check")))
     return EXIT_OK
 
 
@@ -2830,8 +2900,58 @@ def cmd_cloud_resume_attest(args):
 def cmd_cloud_resume_reserve(args):
     if not all(handover_match(digest, HANDOVER_DIGEST) for digest in (args.approval_sha256, args.launch_sha256)):
         raise Usage("cloud resume reservation requires exact approval and launch SHA-256 digests")
+    if args.cmd == "cloud-session-resume-arm":
+        if not 1 <= args.watch_seconds <= 3600:
+            raise Usage("cloud resume intent requires a watch window between 1 and 3600 seconds")
+        print(json.dumps(verified_cloud_resume(args, staged=True, arm=True)))
+        return EXIT_OK
     approved = verified_cloud_resume(args, reserve_launch=True)
-    print(json.dumps(dict(approved, approval_sha256=args.approval_sha256, launch_sha256=args.launch_sha256)))
+    result = dict(approved, approval_sha256=args.approval_sha256, launch_sha256=args.launch_sha256)
+    if args.intent is not None:
+        result["intent"] = args.intent
+    print(json.dumps(result))
+    return EXIT_OK
+
+
+def cmd_cloud_resume_watch_status(args):
+    cloud_resume_scope(args)
+    require_policy_transition("cloud_handback")
+    with closing(connect(args.project, readonly=True)) as db, db:
+        db.execute("BEGIN")
+        intent = resume_intent(db, args)
+        state = intent["state"]
+        if state == "armed":
+            state = "expired" if time.time() >= intent["expires"] else "stale"
+            if state == "stale":
+                staged = handback_row(db, "managed_handbacks", args.project, args.generation - 1)
+                owner = owner_row(db, args.project)
+                if (staged is not None and owner is not None
+                        and tuple(staged[key] for key in ("activation_id", "checkpoint_sequence", "cloud_holder")) ==
+                        (args.attempt, args.expect_sequence, args.holder)):
+                    current = tuple(owner[key] for key in ("holder", "generation", "state", "pending_holder"))
+                    if staged["state"] == "pending" and current == (staged["local_holder"], args.generation - 1,
+                                                                      "managed_handback_pending", args.holder):
+                        state = "staged"
+                    elif staged["state"] == "claimed" and current == (args.holder, args.generation, "active", None):
+                        state = "claimed"
+    print(json.dumps({"intent": args.intent, "state": state}))
+    return EXIT_OK
+
+
+def cmd_cloud_resume_withdraw(args):
+    cloud_resume_scope(args)
+    with closing(connect(args.project)) as db, db:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        intent = resume_intent(db, args)
+        state = intent["state"]
+        if state == "armed":
+            state = "withdrawn"
+            db.execute("UPDATE cloud_resume_intents SET state='withdrawn' WHERE project=? AND generation=?",
+                       (args.project, args.generation))
+            journal(db, args.project, "cloud_resume_intent_withdrawn", {"intent": args.intent,
+                                                                       "generation": args.generation})
+    print(json.dumps({"intent": args.intent, "state": state}))
     return EXIT_OK
 
 
@@ -3549,6 +3669,10 @@ def main(argv=None):
         ("cloud-session-resume-check", "verify the original native session of an approved quota handback", ("codex", "claude")),
         ("cloud-session-resume-attest", "match a native resume hook on stdin to the approved quota handback", ("codex", "claude")),
         ("cloud-session-resume-reserve", "reserve one approved native launch after an exact quota handback", ("codex", "claude")),
+        ("cloud-session-resume-watch-check", "preflight the native session of an exact staged quota handback", ("codex", "claude")),
+        ("cloud-session-resume-arm", "arm one approved native launch for an exact staged quota handback", ("codex", "claude")),
+        ("cloud-session-resume-watch-status", "read the exact handback and launch-intent state", ("codex", "claude")),
+        ("cloud-session-resume-withdraw", "withdraw an unconsumed native launch intent", ("codex", "claude")),
     ):
         s = sub.add_parser(command, help=purpose)
         s.add_argument("--holder", required=True)
@@ -3559,9 +3683,14 @@ def main(argv=None):
         s.add_argument("--approve", action="store_true", required=True, help="review this exact resume")
         if command == "cloud-session-resume-attest":
             s.add_argument("--nonce", required=True, help="32 lowercase hexadecimal characters identifying the launch")
-        elif command == "cloud-session-resume-reserve":
+        if command in ("cloud-session-resume-reserve", "cloud-session-resume-arm"):
             s.add_argument("--approval-sha256", required=True)
             s.add_argument("--launch-sha256", required=True)
+        if command in ("cloud-session-resume-reserve", "cloud-session-resume-arm", "cloud-session-resume-watch-status",
+                       "cloud-session-resume-withdraw"):
+            s.add_argument("--intent", required=command != "cloud-session-resume-reserve")
+        if command == "cloud-session-resume-arm":
+            s.add_argument("--watch-seconds", type=int, required=True)
     for command, purpose in (
         ("cloud-capture-propose", "print a checkpoint proposal from a published capture receipt on stdin"),
         ("cloud-capture-attach", "apply one explicitly approved published capture receipt from stdin"),
@@ -3628,6 +3757,9 @@ def main(argv=None):
                 "cloud-session-enroll": cmd_cloud_enroll, "cloud-session-bind": cmd_cloud_bind,
                 "cloud-session-resume-check": cmd_cloud_resume_check, "cloud-session-resume-attest": cmd_cloud_resume_attest,
                 "cloud-session-resume-reserve": cmd_cloud_resume_reserve,
+                "cloud-session-resume-watch-check": cmd_cloud_resume_check, "cloud-session-resume-arm": cmd_cloud_resume_reserve,
+                "cloud-session-resume-watch-status": cmd_cloud_resume_watch_status,
+                "cloud-session-resume-withdraw": cmd_cloud_resume_withdraw,
                 "cloud-capture-propose": cmd_cloud_capture_propose, "cloud-capture-attach": cmd_cloud_capture_attach,
                 "handback-stage": cmd_managed_handback, "handback-claim": cmd_managed_handback,
                 "handback-abort": cmd_managed_handback,

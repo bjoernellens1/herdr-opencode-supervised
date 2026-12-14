@@ -2,7 +2,7 @@
 """Open the approved native cloud session after an explicitly claimed HOS handback."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
@@ -80,9 +80,9 @@ def pin_npu_delegation(approved, action_id, worktree_path, executable):
                 opencode_identity=mcp["resume_npu_executable_identity"](executable, checkout, worktree))
 
 
-def helper_json(program, arguments, env, *, cwd=None):
+def helper_json(program, arguments, env, *, cwd=None, timeout=15):
     result = subprocess.run((sys.executable, "-I", "-B", str(HERE / program), *arguments), cwd=cwd,
-                            env=env, capture_output=True, timeout=15)
+                            env=env, capture_output=True, timeout=timeout)
     if result.returncode or not 1 <= len(result.stdout) <= 524288:
         raise RuntimeError(f"{program} refused the approved resume request")
     value = json.loads(result.stdout)
@@ -91,9 +91,10 @@ def helper_json(program, arguments, env, *, cwd=None):
     return value
 
 
-def resume_preflight(args, env, provider="claude"):
+def resume_preflight(args, env, provider="claude", *, staged=False):
     scope = ("--holder", args.holder, "--generation", str(args.generation), "--expect-sequence", str(args.expect_sequence))
-    approved = helper_json("hos-supervisor", ("--project", args.project, "cloud-session-resume-check", *scope,
+    check = "cloud-session-resume-watch-check" if staged else "cloud-session-resume-check"
+    approved = helper_json("hos-supervisor", ("--project", args.project, check, *scope,
                          "--source", provider, "--attempt", args.attempt, "--approve"), env)
     if (approved["project"], approved["holder"], approved["provider"], approved["generation"],
             approved["attempt"], approved["checkpoint_sequence"]) != (
@@ -110,6 +111,8 @@ def resume_preflight(args, env, provider="claude"):
     revision, branch = checkout_ref()
     if revision != approved["revision"]:
         raise ValueError("The approved checkout no longer matches the handback revision")
+    if staged:
+        return approved
     verified = helper_json("hos-supervisor", ("--project", args.project, "handover-context", *scope,
                                              "--artifact-root", env["HOS_HANDOVER_ARTIFACT_ROOT"]), env)
     branch_bound = mcp["require_verified_handover"](verified, args.project, args.holder, args.generation,
@@ -350,34 +353,93 @@ def claude_command(args, executable, approved, checkout, env, mcp_env, manifest_
     return command
 
 
-def reserve_once(args, approved, executable, identity, env, policy):
-    provider = approved["provider"]
+def require_once_profile(executable, identity, env, provider, policy):
     if executable_identity(executable) != identity:
         raise ValueError("The approved one-shot executable changed during verification")
-    if resume_preflight(args, env, provider) != approved:
-        raise ValueError("The approved one-shot handback changed during verification")
     if provider == "codex" and codex_user_config_pin(env) != policy["config"]:
         raise ValueError("The Codex profile config changed during launch verification")
+
+
+def once_digests(args, approved, executable, identity, env, policy):
     approval = hashlib.sha256(json.dumps(approved, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     semantic = {"mode": "headless-cloud-resume-v1", "approval_sha256": approval, "executable": str(executable),
                 "executable_identity": identity, "model": args.model, "prompt": args.prompt, "tools": RESUME_NAMES,
                 "artifact_root": env["HOS_HANDOVER_ARTIFACT_ROOT"], "policy": policy,
-                "profile": env.get("CODEX_HOME" if provider == "codex" else "CLAUDE_CONFIG_DIR")}
+                "profile": env.get("CODEX_HOME" if approved["provider"] == "codex" else "CLAUDE_CONFIG_DIR")}
     digest = hashlib.sha256(json.dumps(semantic, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return approval, digest
+
+
+def launch_scope(args, approved):
+    return ("--holder", args.holder, "--generation", str(args.generation), "--source", approved["provider"],
+            "--attempt", args.attempt, "--expect-sequence", str(args.expect_sequence), "--approve")
+
+
+def reserve_once(args, approved, executable, identity, env, policy, *, intent=None):
+    provider = approved["provider"]
+    if resume_preflight(args, env, provider) != approved:
+        raise ValueError("The approved one-shot handback changed during verification")
+    require_once_profile(executable, identity, env, provider, policy)
+    approval, digest = once_digests(args, approved, executable, identity, env, policy)
+    expected = dict(approved, approval_sha256=approval, launch_sha256=digest)
+    intent_scope = ("--intent", intent) if intent is not None else ()
     try:
         reserved = helper_json("hos-supervisor", ("--project", args.project, "cloud-session-resume-reserve",
-                               "--holder", args.holder, "--generation", str(args.generation), "--source", provider,
-                               "--attempt", args.attempt, "--expect-sequence", str(args.expect_sequence), "--approve",
+                               *launch_scope(args, approved), *intent_scope,
                                "--approval-sha256", approval, "--launch-sha256", digest), env)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         raise RuntimeError("One-shot cloud resume reservation was refused or could not be confirmed") from exc
-    if reserved != dict(approved, approval_sha256=approval, launch_sha256=digest):
+    if intent is not None:
+        expected["intent"] = intent
+    if reserved != expected:
         raise RuntimeError("The controller did not confirm the exact one-shot cloud resume reservation")
+
+
+@contextmanager
+def wait_for_claim(args, approved, executable, identity, env, policy):
+    intent = secrets.token_hex(16)
+    scope = (*launch_scope(args, approved), "--intent", intent)
+    deadline = time.monotonic() + args.watch_timeout
+    confirmation = False
+    require_once_profile(executable, identity, env, approved["provider"], policy)
+    approval, digest = once_digests(args, approved, executable, identity, env, policy)
+    try:
+        status = helper_json("hos-supervisor", ("--project", args.project, "cloud-session-resume-arm", *scope,
+                             "--watch-seconds", str(args.watch_timeout), "--approval-sha256", approval,
+                             "--launch-sha256", digest), env, timeout=min(15, args.watch_timeout))
+        expected = {key: approved[key] for key in ("project", "generation", "holder", "provider", "attempt",
+                                                   "checkpoint_sequence")}
+        expected.update(intent=intent, approval_sha256=approval, launch_sha256=digest, state="armed")
+        if any(status.get(key) != value for key, value in expected.items()):
+            raise RuntimeError("The controller did not confirm the exact staged cloud resume intent")
+        confirmation = True
+        while (remaining := deadline - time.monotonic()) > 0:
+            status = helper_json("hos-supervisor", ("--project", args.project, "cloud-session-resume-watch-status",
+                                                  *scope), env, timeout=min(15, remaining))
+            if status.get("intent") != intent:
+                raise RuntimeError("The controller returned a different cloud resume intent")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if status.get("state") == "claimed":
+                yield intent
+                return
+            if status.get("state") != "staged":
+                raise RuntimeError("The watched cloud resume intent is no longer available")
+            time.sleep(min(args.poll_interval, remaining))
+        raise RuntimeError("The cloud resume watch expired before the approved handback was claimed")
+    finally:
+        try:
+            helper_json("hos-supervisor", ("--project", args.project, "cloud-session-resume-withdraw", *scope), env)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            if confirmation:
+                print("The one-shot cloud resume intent withdrawal could not be confirmed.", file=sys.stderr)
 
 
 def launch(args, approved, executable, env, guard_fd, *, pi=None, npu=None, once_identity=None):
     checkout = canonical_directory(Path(approved["worktree"]))
     provider, state = approved["provider"], env["HOS_SUPERVISOR_STATE_DIR"]
+    watching = getattr(args, "watch_claim", False)
     env = {key: value for key, value in env.items() if key not in DELEGATION_MCP_ONLY}
     hook = runpy.run_path(str(HERE / "hos-cloud-session-hook"))
     with tempfile.TemporaryDirectory(prefix=f"hos-{provider}-resume-") as temp:
@@ -385,7 +447,7 @@ def launch(args, approved, executable, env, guard_fd, *, pi=None, npu=None, once
         nonce = secrets.token_hex(16)
         manifest_path = directory / "manifest.json"
         manifest = {key: value for key, value in approved.items() if key != "original_generation"}
-        private_json(manifest_path, dict(manifest, nonce=nonce, state_dir=state))
+        manifest_bytes = private_json(manifest_path, dict(manifest, nonce=nonce, state_dir=state))
         mcp_env = {"HOS_SUPERVISOR_PROJECT": approved["project"], "HOS_SUPERVISOR_ID": approved["holder"],
                    "HOS_SUPERVISOR_GEN": str(approved["generation"]), "HOS_SUPERVISOR_STATE_DIR": state,
                    "HOS_HANDOVER_ARTIFACT_ROOT": env["HOS_HANDOVER_ARTIFACT_ROOT"], "HOS_MCP_LOCAL_SUPERVISOR": "0",
@@ -413,27 +475,44 @@ def launch(args, approved, executable, env, guard_fd, *, pi=None, npu=None, once
                 settings = argv.index("--settings") + 1
                 argv[settings] = argv[settings].replace(str(manifest_path), "<private manifest>")
                 argv[argv.index("--mcp-config") + 1] = "<private MCP configuration>"
-            reserve_once(args, approved, executable, once_identity, env, policy)
-            if provider == "codex":
-                if (codex_hook_scope(executable, checkout, env, expected_hook) != hook_scope
-                        or codex_user_config_pin(env) != config_pin):
-                    raise ValueError("The Codex hook or profile config changed after reserving the launch")
-            if executable_identity(executable) != once_identity:
-                raise ValueError("The approved one-shot executable changed after reserving the launch")
-        result = subprocess.run(command, cwd=checkout, env=env, pass_fds=(guard_fd,))
-        if result.returncode:
+        if watching and provider == "claude":
+            mcp_path = manifest_path.with_name("mcp.json")
+            mcp_pin = file_pin(mcp_path, os.geteuid(), label="Claude MCP configuration")
+        watch = wait_for_claim(args, approved, executable, once_identity, env, policy) if watching else nullcontext(None)
+        guard = session_guard(Path(state), approved["session"], provider) if watching else nullcontext(guard_fd)
+        with watch as intent, guard as active_guard:
+            if watching:
+                require_once_profile(executable, once_identity, env, provider, policy)
+                with hook["load_resume_manifest"](manifest_path, provider=provider) as (_, directory_fd, _):
+                    raw_manifest, _ = hook["read_owner_file"](directory_fd, manifest_path.name, hook["MANIFEST_BYTES"])
+                    if raw_manifest != manifest_bytes:
+                        raise ValueError("The private cloud resume manifest changed while waiting for the claim")
+                if provider == "codex" and codex_command(args, executable, approved, checkout, env, mcp_env, manifest_path) != (
+                        command, env, expected_hook, hook_scope):
+                    raise ValueError("The Codex launch policy changed while waiting for the claim")
+                if provider == "claude" and file_pin(mcp_path, os.geteuid(), label="Claude MCP configuration") != mcp_pin:
+                    raise ValueError("The Claude MCP configuration changed while waiting for the claim")
             if once_identity is not None:
-                print("The one-shot cloud resume remains reserved. No automatic retry.", file=sys.stderr)
-            return result.returncode if result.returncode > 0 else 128 - result.returncode
-        if provider == "codex" and codex_hook_scope(executable, checkout, env, expected_hook) != hook_scope:
-            raise ValueError("Codex hook scope changed during the approved resume")
-        with hook["load_resume_manifest"](manifest_path, provider=provider) as (_, directory_fd, _):
-            try:
-                raw, _ = hook["read_owner_file"](directory_fd, hook["RESUME_ARTIFACT"], hook["EVENT_BYTES"])
-            except FileNotFoundError as exc:
-                raise RuntimeError(f"{provider.title()} exited without a launch attestation") from exc
-            if hook["json_object"](raw) != dict(approved, nonce=nonce):
-                raise RuntimeError(f"{provider.title()} exited without the exact launch attestation")
+                reserve_once(args, approved, executable, once_identity, env, policy, intent=intent)
+                if provider == "codex" and (codex_hook_scope(executable, checkout, env, expected_hook) != hook_scope
+                                            or codex_user_config_pin(env) != config_pin):
+                    raise ValueError("The Codex hook or profile config changed after reserving the launch")
+                if executable_identity(executable) != once_identity:
+                    raise ValueError("The approved one-shot executable changed after reserving the launch")
+            result = subprocess.run(command, cwd=checkout, env=env, pass_fds=(active_guard,))
+            if result.returncode:
+                if once_identity is not None:
+                    print("The one-shot cloud resume remains reserved. No automatic retry.", file=sys.stderr)
+                return result.returncode if result.returncode > 0 else 128 - result.returncode
+            if provider == "codex" and codex_hook_scope(executable, checkout, env, expected_hook) != hook_scope:
+                raise ValueError("Codex hook scope changed during the approved resume")
+            with hook["load_resume_manifest"](manifest_path, provider=provider) as (_, directory_fd, _):
+                try:
+                    raw, _ = hook["read_owner_file"](directory_fd, hook["RESUME_ARTIFACT"], hook["EVENT_BYTES"])
+                except FileNotFoundError as exc:
+                    raise RuntimeError(f"{provider.title()} exited without a launch attestation") from exc
+                if hook["json_object"](raw) != dict(approved, nonce=nonce):
+                    raise RuntimeError(f"{provider.title()} exited without the exact launch attestation")
     return 0
 
 
@@ -447,6 +526,9 @@ def main(argv=None):
     parser.add_argument("--artifact-root", required=True, type=Path)
     parser.add_argument("--approve", required=True, action="store_true", help="approve this exact native resume launch")
     parser.add_argument("--once", action="store_true", help="durably allow one approved headless launch per generation")
+    parser.add_argument("--watch-claim", action="store_true", help="arm one approved headless launch while its claim is staged")
+    parser.add_argument("--watch-timeout", type=int, help="maximum watch window in seconds (1..3600, default 300)")
+    parser.add_argument("--poll-interval", type=int, help="claim polling interval in seconds (1..30, default 2)")
     engines = parser.add_mutually_exclusive_group()
     engines.add_argument("--claude", type=Path, help="absolute qualified Claude CLI path (default engine)")
     engines.add_argument("--codex", type=Path, help="absolute qualified Codex CLI path")
@@ -469,6 +551,14 @@ def main(argv=None):
         parser.error("each resume can enable one worker route")
     provider = "codex" if args.codex is not None else "claude"
     explicit = getattr(args, provider)
+    if args.watch_claim:
+        args.once = True
+        args.watch_timeout = 300 if args.watch_timeout is None else args.watch_timeout
+        args.poll_interval = 2 if args.poll_interval is None else args.poll_interval
+        if not 1 <= args.watch_timeout <= 3600 or not 1 <= args.poll_interval <= 30:
+            parser.error("claim watch timeout and poll interval must be in 1..3600 and 1..30 seconds")
+    elif args.watch_timeout is not None or args.poll_interval is not None:
+        parser.error("--watch-timeout and --poll-interval require --watch-claim")
     if args.once and (explicit is None or not explicit.is_absolute() or args.prompt is None or not args.prompt.strip()
                       or args.pi_action is not None or args.npu_action is not None):
         parser.error("--once requires an explicit absolute native CLI, a nonempty --prompt and no worker delegation")
@@ -478,8 +568,10 @@ def main(argv=None):
         state = canonical_directory(Path(configured))
         env["HOS_SUPERVISOR_STATE_DIR"] = str(state)
         env["HOS_HANDOVER_ARTIFACT_ROOT"] = str(canonical_directory(args.artifact_root))
-        approved = resume_preflight(args, env, provider)
-        with session_guard(state, approved["session"], provider) as guard_fd:
+        approved = (resume_preflight(args, env, provider, staged=True) if args.watch_claim
+                    else resume_preflight(args, env, provider))
+        guard = nullcontext(None) if args.watch_claim else session_guard(state, approved["session"], provider)
+        with guard as guard_fd:
             once_identity = executable_identity(explicit.resolve(strict=True)) if args.once else None
             pi = pin_pi_delegation(approved, *pi_scope) if args.pi_action is not None else None
             npu = pin_npu_delegation(approved, *npu_scope) if args.npu_action is not None else None

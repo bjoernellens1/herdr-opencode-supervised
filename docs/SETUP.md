@@ -128,6 +128,12 @@ restricted tools, and one local model route. Existing OpenCode assignments
 continue through their original harness. Production qualification is tracked
 in [PLAN.md](../PLAN.md#native-pi).
 
+Pi implementers and testers can run `python3 -m pytest` or `pytest` when
+pytest is installed for the host's `/usr/bin/python3`. If it is installed in
+that interpreter's user site, HOS exposes only pytest and its allowlisted
+runtime dependencies as read-only imports and disables automatic plugin
+loading. Workers keep their private home and use the system interpreter.
+
 Explicit standalone Pi also supports the pinned Q8/MTP profile at 256K and
 one slot. Select the [Q8 text profile](GPU_PROFILES.md#q8-candidate)
 with `HOS_GPU_VISION=0`, and pass `--harness pi` on the job. The worker verifies

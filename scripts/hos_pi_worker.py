@@ -43,6 +43,7 @@ PNG_DATA_URL = "data:image/png;base64,"
 BASE_TOOLS = ("read", "grep", "find", "ls", "bash")
 ROLES = {"implementer", "tester", "reviewer", "explorer", "triage", "documenter", "light-editor"}
 WRITE_ROLES = {"implementer", "tester", "documenter", "light-editor"}
+TEST_ROLES = {"implementer", "tester"}
 PRIVATE_ENTRIES = {".git", ".pi"}
 SESSION_BOOT = """
 import {SessionManager} from 'file:///package/node_modules/@earendil-works/pi-coding-agent/dist/index.js';
@@ -780,6 +781,37 @@ def verify_retired_seal(state, name, size, digest, *, may_create):
         os.fsync(state)
 
 
+def pytest_user_packages():
+    """Find only pytest's runtime packages for the sandbox's system Python."""
+    home = Path.home().resolve()
+    try:
+        site = Path(sp.check_output(
+            ["/usr/bin/python3", "-I", "-S", "-c", "import site; print(site.getusersitepackages())"],
+            env={"HOME": str(home)}, text=True, timeout=5,
+        ).strip())
+        if not site.is_relative_to(home / ".local") or site.resolve(strict=True) != site:
+            return ()
+    except (OSError, sp.SubprocessError, RuntimeError):
+        return ()
+
+    names = ("pytest", "_pytest", "iniconfig", "packaging", "pluggy", "pygments", "py.py")
+    if site.parent.name == "python3.10":
+        names += ("exceptiongroup", "tomli", "typing_extensions.py")
+    packages = []
+    for name in names:
+        path = site / name
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        expected = stat.S_ISREG(info.st_mode) and info.st_nlink == 1 if name.endswith(".py") else stat.S_ISDIR(info.st_mode)
+        if expected and info.st_uid == os.getuid():
+            packages.append(path)
+    if not {"pytest", "_pytest"} <= {path.name for path in packages}:
+        return ()
+    return tuple(packages)
+
+
 def configure(control, spec):
     policy = role_policy(spec.role)
     config = control / "pi"
@@ -800,6 +832,14 @@ def configure(control, spec):
         model["input"].append("image")
     write_json(config / "models.json", {"providers": {"hos": {"baseUrl": f"http://127.0.0.1:{BRIDGE_PORT}/v1",
                "apiKey": "local-placeholder", "api": "openai-completions", "models": [model]}}})
+    packages = pytest_user_packages() if spec.role in TEST_ROLES else ()
+    if packages:
+        tools = control / "bin"
+        tools.mkdir(mode=0o700)
+        launcher = tools / "pytest"
+        launcher.write_text('#!/bin/sh\nexec /usr/bin/python3 -m pytest "$@"\n')
+        launcher.chmod(0o500)
+    return packages
 
 
 def snapshot_workspace(spec, view, policy, mounts, *, initial_images=False):
@@ -860,7 +900,7 @@ def snapshot_workspace(spec, view, policy, mounts, *, initial_images=False):
     return omitted, writable
 
 
-def sandbox(spec, control, argv, relay=None, *, writable=None):
+def sandbox(spec, control, argv, relay=None, *, writable=None, pytest_packages=()):
     args = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled",
             "--die-with-parent", "--new-session", "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
             "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local", "--symlink", "usr/bin", "/bin",
@@ -878,6 +918,10 @@ def sandbox(spec, control, argv, relay=None, *, writable=None):
            "PI_CODING_AGENT_DIR": "/agent", "XDG_CACHE_HOME": "/tmp", "XDG_STATE_HOME": "/tmp",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
            "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    if pytest_packages:
+        for path in pytest_packages:
+            args += ["--ro-bind", str(path), "/pytest-deps/" + path.name]
+        env.update(PATH="/control/bin:/usr/bin:/bin", PYTHONPATH="/pytest-deps", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     if (control / "git").is_dir():
         env.update(GIT_DIR="/control/git", GIT_WORK_TREE="/work")
     for key, value in env.items():
@@ -1252,7 +1296,7 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
             "Pi cannot append without the exact pending continuation and committed transcript")
         control = Path(directory) / "control"
         control.mkdir(mode=0o700)
-        configure(control, spec)
+        pytest_packages = configure(control, spec)
         policy = role_policy(spec.role)
         view = control / "work"
         omitted, writable = snapshot_workspace(spec, view, policy, mounts, initial_images=owner is None)
@@ -1286,7 +1330,8 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
         relay = Path(directory) / "model.sock"
         with model_relay(relay, spec, tools, session_id, timeout, target=target, image_digests=image_digests,
                          require_images=bool(file_arguments)), tempfile.TemporaryFile() as raw:
-            child = sp.Popen(sandbox(spec, control, cli, relay, writable=writable), stdin=sp.DEVNULL,
+            command = sandbox(spec, control, cli, relay, writable=writable, pytest_packages=pytest_packages)
+            child = sp.Popen(command, stdin=sp.DEVNULL,
                              stdout=raw, stderr=stderr, env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
                              pass_fds=tuple(writable.values()))
             try:

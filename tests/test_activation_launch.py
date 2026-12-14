@@ -44,8 +44,11 @@ class NativeActivation(SupBase):
         self.env.pop(launcher.DELEGATION_SCOPE, None)
         self.root = Path(self.tmp.name)
         self.calls = []
+        self.run_calls = []
         self.candidate = None
         self.other = {"address": "t2", "name": "existing-worker", "state": "live", "labels": {}}
+        self.parent = {"address": "t4", "name": "native-parent", "state": "live", "labels": {},
+                       "pid": 129, "created_ms": 4321}
         self.lock_held = False
         self.blocked = False
         self.block_after_reservation = False
@@ -82,7 +85,7 @@ class NativeActivation(SupBase):
             require_local_gpu_model=lambda: None, record_path=lambda _name: self.record,
             proc_start=lambda _pid: "7" if self.child_alive else None,
             authenticated_herdr_connection=self.cancellation_connection, herdr_status_call=self.cancellation_rpc,
-            herdr_source_core=lambda connection, deadline: self.cancellation_rpc(connection, "server.status", {}, deadline)["core"]["id"],
+            herdr_source_core=lambda connection, deadline: self.hos.herdr_status_call(connection, "server.status", {}, deadline)["core"]["id"],
         )
         self.call("init", "--holder", "codex:main")
         self.call("signal", "--source", "codex", "--kind", "quota_exhausted", "--dedupe", "fixture")
@@ -97,7 +100,6 @@ class NativeActivation(SupBase):
     def native(self, *argv):
         self.calls.append(argv)
         command = argv[0]
-        code = 0
         if command == "server":
             payload = {"core": {"id": self.core}}
         elif command == "ls":
@@ -108,39 +110,50 @@ class NativeActivation(SupBase):
                 label, expected = argv[argv.index("--label") + 1].split("=", 1)
                 rows = [row for row in rows if row["labels"].get(label) == expected]
             payload = {"terminals": [{key: row[key] for key in ("address", "name", "state")} for row in rows]}
-        elif command == "run":
-            name = argv[argv.index("--name") + 1]
-            label = argv[argv.index("--label") + 1].split("=", 1)[1]
-            child = list(argv[argv.index("--") + 1:])
-            variables = dict(item.split("=", 1) for item in child if item.startswith("HOS_SUPERVISOR_") and "=" in item)
-            self.assertEqual(variables["HOS_SUPERVISOR_ACTIVATION_ID"], label)
-            self.assertEqual(variables["HOS_SUPERVISOR_POLICY"], self.env.get("HOS_SUPERVISOR_POLICY", "auto-failover"))
-            legacy = "1" if "HOS_SUPERVISOR_POLICY" not in self.env else None
-            self.assertEqual(variables.get("HOS_SUPERVISOR_AUTO_FAILOVER"), legacy)
-            self.assertEqual(child[-1], str(self.root))
-            self.assertIn("--exit-after-idle", child)
-            if self.run_invisible:
-                return subprocess.CompletedProcess(["hc", *argv], 1, "", "lost response")
-            self.candidate = {"address": "t9", "name": name, "state": "live", "labels": {launcher.LABEL: label},
-                              "argv": child, "cwd": str(self.root), "keep": False,
-                              "pid": os.getpid() + int(self.wrong_slot), "created_ms": 1234,
-                              "reported": True, "status": {"app": self.app, "state": "idle"}}
-            record = {"name": name, "role": "local-supervisor", "worktree": str(self.root),
-                      "interactive": True, "state": "running", "pid": 129, "start": "7", "backend": "gpu",
-                      "supervisor": {"project": self.project, "holder": "local-supervisor",
-                                     "generation": int(variables["HOS_SUPERVISOR_GEN"]),
-                                     "attempt": label, "profile": "q8", "terminal": "t8" if self.wrong_record else "t9"}}
-            self.record.write_text(json.dumps(record))
-            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.lock_held = True
-            code = int(self.run_lost)
-            payload = {"address": self.candidate["address"]}
         elif command == "get":
             self.assertEqual(argv[1], "t9")
             payload = dict(self.candidate, address="t8") if self.wrong_get else self.candidate
         else:
             self.fail(f"unexpected native command {argv}")
-        return subprocess.CompletedProcess(["hc", *argv], code, json.dumps(payload), "")
+        return subprocess.CompletedProcess(["hc", *argv], 0, json.dumps(payload), "")
+
+    def run_terminal(self, params):
+        self.run_calls.append(params)
+        name, labels, child = (params[key] for key in ("name", "labels", "argv"))
+        label = labels[launcher.LABEL]
+        self.assertEqual(labels, {launcher.LABEL: label})
+        expected = {"name", "labels", "argv", "cwd", "no_notify"}
+        if params.get("no_parent") is True:
+            self.assertEqual(params.keys(), expected | {"no_parent"})
+        else:
+            self.assertEqual(params.keys(), expected | {"parent", "caller", "outlive_parent"})
+            self.assertEqual((params["parent"], params["caller"], params["outlive_parent"]), ("t4", "t4", True))
+        self.assertIs(params["no_notify"], True)
+        self.assertEqual(params["cwd"], str(self.root))
+        variables = dict(item.split("=", 1) for item in child if item.startswith("HOS_SUPERVISOR_") and "=" in item)
+        self.assertEqual(variables["HOS_SUPERVISOR_ACTIVATION_ID"], label)
+        self.assertEqual(variables["HOS_SUPERVISOR_POLICY"], self.env.get("HOS_SUPERVISOR_POLICY", "auto-failover"))
+        legacy = "1" if "HOS_SUPERVISOR_POLICY" not in self.env else None
+        self.assertEqual(variables.get("HOS_SUPERVISOR_AUTO_FAILOVER"), legacy)
+        self.assertEqual(child[-1], str(self.root))
+        self.assertIn("--exit-after-idle", child)
+        if self.run_invisible:
+            raise OSError("fixture lost the launch response and inventory")
+        self.candidate = {"address": "t9", "name": name, "state": "live", "labels": labels,
+                          "argv": list(child), "cwd": str(self.root), "keep": False, "parent": params.get("parent"),
+                          "pid": os.getpid() + int(self.wrong_slot), "created_ms": 1234,
+                          "reported": True, "status": {"app": self.app, "state": "idle"}}
+        record = {"name": name, "role": "local-supervisor", "worktree": str(self.root),
+                  "interactive": True, "state": "running", "pid": 129, "start": "7", "backend": "gpu",
+                  "supervisor": {"project": self.project, "holder": "local-supervisor",
+                                 "generation": int(variables["HOS_SUPERVISOR_GEN"]),
+                                 "attempt": label, "profile": "q8", "terminal": "t8" if self.wrong_record else "t9"}}
+        self.record.write_text(json.dumps(record))
+        fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.lock_held = True
+        if self.run_lost:
+            raise OSError("fixture lost the native launch response")
+        return {"address": self.candidate["address"]}
 
     @contextlib.contextmanager
     def cancellation_connection(self, timeout):
@@ -159,11 +172,18 @@ class NativeActivation(SupBase):
         if method == "server.status":
             return {"core": {"id": self.cancel_core or self.core}}
         if method == "terminal.list":
-            rows = [self.other, *self.cancel_other_rows] + ([self.candidate] if self.candidate else [])
+            if self.block_after_reservation:
+                self.blocked = any((self.state / "launches").glob("*.json"))
+            rows = [self.other, self.parent, *self.cancel_other_rows] + ([self.candidate] if self.candidate else [])
             return {"terminals": [row.copy() for row in rows]}
+        if method == "terminal.run":
+            return self.run_terminal(params)
+        if method == "terminal.get" and params == {"terminal": "t4"}:
+            return self.parent.copy()
         self.assertEqual(params, {"terminal": "t9"})
         if method == "terminal.get":
-            return {**self.candidate, **self.cancel_row_changes}
+            row = {**self.candidate, **self.cancel_row_changes}
+            return dict(row, address="t8") if self.wrong_get else row
         self.assertEqual(method, "terminal.kill")
         self.finish("killed")
         if self.cancel_reply_lost:
@@ -244,8 +264,8 @@ class NativeActivation(SupBase):
         self.assertEqual(attempt["state"], "active")
         self.assertEqual(sleeps, ["active", "active", "active", "activation_pending"])
         self.assertEqual(len(reservations), 1)
-        launch, = (call for call in self.calls if call[0] == "run")
-        self.assertIn("--no-parent", launch)
+        launch, = self.run_calls
+        self.assertIs(launch["no_parent"], True)
         intent = json.loads(self.intent_path(attempt).read_text())
         self.assertTrue(intent["verified_feed"])
         self.assertEqual((intent["core"], intent["revision"]), (self.core, "a" * 40))
@@ -259,7 +279,7 @@ class NativeActivation(SupBase):
         self.assertIn("signal_id", decision)
         self.assertIsNone(self.call("activation-status"))
         self.assertEqual(self.call("owner")["generation"], 1)
-        self.assertFalse(any(call[0] == "run" for call in self.calls))
+        self.assertEqual(self.run_calls, [])
 
     def test_watch_stops_when_owner_rotates_or_policy_is_revoked(self):
         self.blocked = True
@@ -272,7 +292,7 @@ class NativeActivation(SupBase):
                         self.call("transfer", "--from", "codex:main", "--to", "codex:other")
                 self.assertEqual(self.watch(after_sleep=wake), {"status": "idle", "reason": reason})
         self.assertIsNone(self.call("activation-status"))
-        self.assertFalse(any(call[0] == "run" for call in self.calls))
+        self.assertEqual(self.run_calls, [])
 
     def test_watch_requires_auto_failover_and_approved_head_before_polling(self):
         self.env["HOS_SUPERVISOR_POLICY"] = "local-first"
@@ -296,7 +316,7 @@ class NativeActivation(SupBase):
         self.assertEqual(attempt["state"], "rolled_back")
         self.assertEqual(json.loads(self.intent_path(attempt).read_text())["phase"], "prepared")
         self.assertEqual(self.call("owner")["generation"], 3)
-        self.assertFalse(any(call[0] == "run" for call in self.calls))
+        self.assertEqual(self.run_calls, [])
 
     def test_watch_refuses_a_replaced_core_before_reserve(self):
         self.blocked = True
@@ -305,9 +325,9 @@ class NativeActivation(SupBase):
             self.core = "different-native-core"
             self.blocked = False
 
-        self.assertIn("Herdr server changed", self.watch(status=1, after_sleep=wake))
+        self.assertIn("Herdr server does not match", self.watch(status=1, after_sleep=wake))
         self.assertIsNone(self.call("activation-status"))
-        self.assertFalse(any(call[0] == "run" for call in self.calls))
+        self.assertEqual(self.run_calls, [])
 
     def test_watch_preserves_lost_reserve_without_automatic_retry(self):
         def intercept(controller, project, command, *args):
@@ -321,7 +341,7 @@ class NativeActivation(SupBase):
         self.assertEqual(attempt["state"], "reserved")
         self.assertEqual(json.loads(self.intent_path(attempt).read_text())["phase"], "prepared")
         self.assertEqual(self.watch(), {"status": "idle", "reason": "owner_changed"})
-        self.assertFalse(any(call[0] == "run" for call in self.calls))
+        self.assertEqual(self.run_calls, [])
 
     def worker_checkout(self, repository):
         def git(*args):
@@ -357,7 +377,7 @@ class NativeActivation(SupBase):
         self.bootstrap_revision = "a" * 40
         self.assertEqual(self.command("reconcile", "--attempt", attempt["id"])["state"], "active")
         self.assertEqual(self.call("owner")["holder"], "local-supervisor")
-        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+        self.assertEqual(len(self.run_calls), 1)
 
     def test_proactive_local_launch_queues_unqualified_lane_without_grant(self):
         self.project = "fresh-unqualified"
@@ -373,7 +393,7 @@ class NativeActivation(SupBase):
         self.assertEqual(self.call("owner")["holder"], "local-supervisor")
         self.assertEqual(self.start()["reason"], "owner_changed")
         self.assertEqual(self.command("reconcile", "--attempt", result["id"]), result)
-        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+        self.assertEqual(len(self.run_calls), 1)
 
     def test_scoped_launch_attests_canonical_worker_and_reconcile_uses_saved_argv(self):
         worker = self.worker_checkout(self.root)
@@ -395,7 +415,7 @@ class NativeActivation(SupBase):
         self.assertEqual(self.command("reconcile", "--attempt", result["id"])["state"], "needs_reconciliation")
         self.candidate["argv"] = saved["argv"]
         self.assertEqual(self.command("reconcile", "--attempt", result["id"])["state"], "active")
-        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+        self.assertEqual(len(self.run_calls), 1)
 
     def test_absent_scope_clears_native_environment_and_old_intent_still_reconciles(self):
         self.app = "hos"
@@ -513,7 +533,7 @@ class NativeActivation(SupBase):
         launcher.save_intent(path, intent)
         self.assertEqual(self.command(*reconcile, "--cancel-scope")["state"], "needs_reconciliation")
         self.assertEqual(self.command(*reconcile)["state"], "active")
-        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+        self.assertEqual(len(self.run_calls), 1)
 
     def finished_private_scope(self):
         fake_root, groups = self.private_scope()
@@ -552,7 +572,7 @@ class NativeActivation(SupBase):
         self.assertEqual(rolled_back["state"], "rolled_back")
         self.assertEqual(self.call("owner")["generation"], 3)
         self.assertEqual(launcher.scoped_json(receipt)["observation"], "anchored_recursive_population_zero")
-        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+        self.assertEqual(len(self.run_calls), 1)
         self.assertNotIn("kill", [call[0] for call in self.calls])
 
     def test_scope_cancel_leaves_busy_missing_or_indeterminate_scope_pending(self):
@@ -685,7 +705,8 @@ class NativeActivation(SupBase):
             listening.bind(str(native_hc))
             env = dict(self.env, HC_TERMINAL_ID=self.candidate["address"], HC_TERMINAL_SOCKET=str(native_hc))
             with patch.dict(os.environ, env, clear=True), patch.object(Path, "cwd", return_value=self.root), \
-                    patch.object(launcher, "hc", self.native), patch.object(os, "execv") as execute:
+                    patch.object(launcher, "hc", self.native), patch.object(launcher, "load_hos", return_value=self.hos), \
+                    patch.object(os, "execv") as execute:
                 def inspect_witness(executable, command):
                     self.assertEqual((executable, command), (argv[0], argv))
                     self.assertEqual(launcher.scoped_json(proof), launcher.scope_identity(intent, self.candidate))
@@ -761,7 +782,8 @@ class NativeActivation(SupBase):
             listening.bind(str(native_hc))
             env = dict(self.env, HC_TERMINAL_ID=self.candidate["address"], HC_TERMINAL_SOCKET=str(native_hc))
             with patch.dict(os.environ, env, clear=True), patch.object(Path, "cwd", return_value=self.root), \
-                    patch.object(launcher, "hc", self.native), patch.object(os, "execve") as execute:
+                    patch.object(launcher, "hc", self.native), patch.object(launcher, "load_hos", return_value=self.hos), \
+                    patch.object(os, "execve") as execute:
                 with patch.object(launcher, "same_scope_bus_namespace", side_effect=RuntimeError("different PID namespace")):
                     with self.assertRaisesRegex(RuntimeError, "different PID namespace"):
                         launcher.start_scope(path, command)
@@ -785,7 +807,7 @@ class NativeActivation(SupBase):
     def test_explicit_local_first_reaches_native_launch_with_pin(self):
         self.env.update(HOS_SUPERVISOR_POLICY="local-first", HOS_SUPERVISOR_AUTO_FAILOVER="0")
         self.assertEqual(self.start()["state"], "active")
-        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+        self.assertEqual(len(self.run_calls), 1)
 
     def test_explicit_cloud_only_overrides_legacy_and_keeps_reconciliation_available(self):
         self.app = "hos"
@@ -810,7 +832,105 @@ class NativeActivation(SupBase):
         self.candidate["status"]["app"] = "opencode"
         active = self.command("reconcile", "--attempt", result["id"])
         self.assertEqual(active["state"], "active")
-        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+        self.assertEqual(len(self.run_calls), 1)
+
+    def test_native_launch_uses_exact_grant_and_held_core_and_parent(self):
+        self.env["HC_TERMINAL_ID"] = self.parent["address"]
+        rpc, wire = self.hos.herdr_status_call, []
+
+        def verify_delivery(connection, method, params, deadline, *, request_id=1):
+            wire.append((connection, method, params))
+            if method == "terminal.run":
+                attempt = self.call("activation-status")
+                intent = json.loads(self.intent_path(attempt).read_text())
+                pin = launcher.launch_pin(attempt, intent)
+                launch = self.call("activation-launch-status", "--attempt", attempt["id"])
+                self.assertEqual(launch, {**pin, "state": "submitted", "submission_id": launch["submission_id"]})
+                self.assertRegex(launch["submission_id"], launcher.ATTEMPT_ID)
+                self.assertEqual(intent["phase"], "submitted")
+                self.assertIsNone(intent["terminal"])
+                self.assertEqual(intent["native_launch"]["parent"],
+                                 {key: self.parent[key] for key in ("address", "pid", "created_ms")})
+                self.assertEqual((params["argv"], params["labels"]), (intent["argv"], {launcher.LABEL: attempt["id"]}))
+                self.assertEqual([(name, args) for owner, name, args in wire if owner is connection],
+                                 [("server.status", {}), ("terminal.list", {"all": True}),
+                                  ("terminal.get", {"terminal": "t4"}), ("terminal.list", {"all": True}),
+                                  ("terminal.get", {"terminal": "t4"}), ("terminal.run", params)])
+                identity = {key: attempt[key] for key in launcher.IDENTITY}
+                for outcome, terminal in (("ready", "t9"), ("absent", None)):
+                    receipt = json.dumps(dict(identity, outcome=outcome, terminal=terminal))
+                    self.sup("--project", self.project, "activation-finalize", "--receipt", receipt, expect=4)
+            return rpc(connection, method, params, deadline, request_id=request_id)
+
+        with patch.object(self.hos, "herdr_status_call", side_effect=verify_delivery):
+            active = self.start()
+        self.assertEqual((active["state"], active["terminal"]), ("active", "t9"))
+        self.assertEqual(self.call("activation-launch-status", "--attempt", active["id"])["state"], "ready")
+        self.assertEqual(len(self.run_calls), 1)
+
+    def test_lost_committed_native_grant_does_not_dispatch_or_roll_back_from_empty_inventory(self):
+        real_controller = launcher.controller
+
+        def lose_reply(project, action, *argv):
+            value = real_controller(project, action, *argv)
+            if action == "activation-launch-grant":
+                self.assertIs(value["granted"], True)
+                raise RuntimeError("fixture lost the committed native launch grant")
+            return value
+
+        with patch.object(launcher, "controller", side_effect=lose_reply):
+            self.assertIn("lost the committed native launch grant", self.start(status=1))
+        attempt = self.call("activation-status")
+        intent = json.loads(self.intent_path(attempt).read_text())
+        self.assertEqual(intent["phase"], "submitted")
+        stored = self.call("activation-launch-status", "--attempt", attempt["id"])
+        self.assertEqual(stored["state"], "submitted")
+        self.assertIsNotNone(stored["submission_id"])
+        self.assertEqual(self.call("activation-launch-grant", "--receipt", json.dumps(launcher.launch_pin(attempt, intent))),
+                         {"granted": False, "launch": stored})
+        self.assertEqual(self.start(), {"status": "idle", "reason": "activation_pending"})
+        self.assertEqual(self.command("reconcile", "--attempt", attempt["id"], "--cancel")["state"], "needs_reconciliation")
+        self.assertEqual(self.call("owner")["generation"], 2)
+        self.assertEqual(self.run_calls, [])
+
+    def test_native_launch_requires_exact_parent_or_independently_observed_parent_exit(self):
+        self.env["HC_TERMINAL_ID"] = self.parent["address"]
+        native_run = self.run_terminal
+
+        def unexpected_parent(params):
+            receipt = native_run(params)
+            self.candidate["parent"] = self.other["address"]
+            return receipt
+
+        with patch.object(self, "run_terminal", side_effect=unexpected_parent):
+            pending = self.start()
+        self.assertEqual((pending["state"], pending["terminal"]), ("needs_reconciliation", None))
+        self.assertIsNone(json.loads(self.intent_path(pending).read_text())["terminal"])
+        reconcile = ("reconcile", "--attempt", pending["id"])
+        self.candidate["parent"] = None
+        self.assertEqual(self.command(*reconcile)["state"], "needs_reconciliation")
+        self.parent.update(state="finished", pid=None)
+        self.assertEqual(self.command(*reconcile)["state"], "active")
+        self.assertEqual(len(self.run_calls), 1)
+
+    def test_changed_native_core_after_preparation_never_receives_launch(self):
+        real_controller = launcher.controller
+
+        def replace_core(project, action, *argv):
+            value = real_controller(project, action, *argv)
+            if action == "activation-reserve":
+                self.cancel_core = "c" * 32
+            if action == "activation-launch-grant":
+                self.fail("a replacement core must never reach the submission grant")
+            return value
+
+        with patch.object(launcher, "controller", side_effect=replace_core):
+            attempt = self.start()
+        self.assertEqual(attempt["state"], "needs_reconciliation")
+        self.assertEqual(self.call("activation-launch-status", "--attempt", attempt["id"])["state"], "prepared")
+        self.assertEqual(self.run_calls, [])
+        self.cancel_core = None
+        self.assertEqual(self.command("reconcile", "--attempt", attempt["id"])["state"], "rolled_back")
 
     def test_lost_reserve_reply_keeps_prepared_intent_for_verified_rollback(self):
         controller = launcher.controller
@@ -869,7 +989,8 @@ class NativeActivation(SupBase):
         self.assertEqual((owner["holder"], owner["generation"], owner["state"]), ("codex:main", 3, "active"))
         self.assertIsNone(self.candidate)
         self.assertFalse(self.record.exists())
-        self.assertFalse({"run", "kill"}.intersection(call[0] for call in self.calls))
+        self.assertEqual(self.run_calls, [])
+        self.assertFalse(any(call[0] == "kill" for call in self.calls))
 
     def test_conflicting_reservation_reply_cannot_submit_native_launch(self):
         controller = launcher.controller
@@ -885,7 +1006,8 @@ class NativeActivation(SupBase):
         attempt = self.call("activation-status")
         self.assertEqual(json.loads(self.intent_path(attempt).read_text())["phase"], "prepared")
         self.assertEqual(self.call("owner")["state"], "activation_pending")
-        self.assertFalse({"run", "kill"}.intersection(call[0] for call in self.calls))
+        self.assertEqual(self.run_calls, [])
+        self.assertFalse(any(call[0] == "kill" for call in self.calls))
 
     def test_unrecognized_reservation_status_retains_prepared_intent(self):
         controller = launcher.controller
@@ -899,7 +1021,8 @@ class NativeActivation(SupBase):
         attempt = self.call("activation-status")
         self.assertEqual(json.loads(self.intent_path(attempt).read_text())["phase"], "prepared")
         self.assertEqual(self.call("owner")["state"], "activation_pending")
-        self.assertFalse({"run", "kill"}.intersection(call[0] for call in self.calls))
+        self.assertEqual(self.run_calls, [])
+        self.assertFalse(any(call[0] == "kill" for call in self.calls))
 
     def test_prepared_attempt_id_cannot_be_reused_across_reservation_tables(self):
         project = self.project
@@ -926,11 +1049,13 @@ class NativeActivation(SupBase):
         self.app = "hos"
         pending = self.start()
         self.cancel_other_rows = [{"address": "peer/t9", "state": "starting", "name": "unrelated"}]
+        self.cancel_calls.clear()
         observed = []
         real_controller = launcher.controller
 
         def controller(project, action, *argv):
-            observed.append((action, [method for method, *_ in self.cancel_calls]))
+            if action in ("activation-status", "activation-cancel-reserve"):
+                observed.append((action, [method for method, *_ in self.cancel_calls]))
             return real_controller(project, action, *argv)
 
         with patch.object(launcher, "controller", side_effect=controller):
@@ -943,6 +1068,8 @@ class NativeActivation(SupBase):
         self.assertEqual(self.cancel_calls, [("server.status", {}, 1), ("terminal.list", {"all": True}, 2),
                                              ("terminal.get", {"terminal": "t9"}, 3), ("terminal.get", {"terminal": "t9"}, 4),
                                              ("terminal.kill", {"terminal": "t9"}, 5),
+                                             ("server.status", {}, 1), ("terminal.list", {"all": True}, 2),
+                                             ("terminal.get", {"terminal": "t9"}, 3),
                                              ("server.status", {}, 1), ("terminal.get", {"terminal": "t9"}, 2)])
         self.assertFalse(any(call[0] == "kill" for call in self.calls))
         self.assertEqual(self.other["state"], "live")
@@ -961,6 +1088,7 @@ class NativeActivation(SupBase):
     def test_cancel_refuses_changed_core_or_process_before_dispatch(self):
         self.app = "hos"
         pending = self.start()
+        self.cancel_calls.clear()
         reconcile = ("reconcile", "--attempt", pending["id"], "--cancel")
         with patch.object(self.hos, "authenticated_herdr_connection", side_effect=OSError("socket identity changed")):
             self.assertIn("socket identity changed", self.command(*reconcile, status=1))
@@ -1069,4 +1197,4 @@ class NativeActivation(SupBase):
         pending = self.start()
         self.assertEqual(pending["state"], "needs_reconciliation")
         self.assertEqual(self.command("reconcile", "--attempt", pending["id"])["state"], "needs_reconciliation")
-        self.assertEqual([call[0] for call in self.calls].count("run"), 1)
+        self.assertEqual(len(self.run_calls), 1)

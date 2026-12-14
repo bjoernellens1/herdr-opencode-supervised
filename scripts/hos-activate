@@ -24,6 +24,7 @@ import uuid
 HERE = Path(__file__).resolve().parent
 PENDING = {"reserved", "needs_reconciliation"}
 IDENTITY = ("id", "project", "generation", "local_holder", "backend", "profile")
+LAUNCH_PIN = (*IDENTITY, "core", "intent_sha256")
 CANCEL_PIN = (*IDENTITY, "core", "terminal", "pid", "created_ms", "intent_sha256")
 ATTEMPT_ID = re.compile(r"[a-f0-9]{32}")
 PROJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -419,6 +420,35 @@ def scope_intent(intent):
     return scope_json({key: value for key, value in intent.items() if key not in ("phase", "terminal")})
 
 
+def launch_pin(attempt, intent):
+    return {**{key: attempt[key] for key in IDENTITY}, "core": intent["core"],
+            "intent_sha256": hashlib.sha256(scope_intent(intent).encode()).hexdigest()}
+
+
+def verify_launch(attempt, intent, launch):
+    pin = launch_pin(attempt, intent)
+    if (not isinstance(launch, dict) or launch.keys() != set(LAUNCH_PIN) | {"state", "submission_id"}
+            or any(launch[key] != value for key, value in pin.items()) or type(launch["generation"]) is not int
+            or launch["state"] not in ("prepared", "submitted", "ready", "absent")):
+        raise RuntimeError("controller launch record does not match the durable launch intent")
+    submission = launch["submission_id"]
+    if (submission is None and launch["state"] not in ("prepared", "absent")
+            or submission is not None and (not isinstance(submission, str) or not ATTEMPT_ID.fullmatch(submission)
+                                            or launch["state"] == "prepared")):
+        raise RuntimeError("controller launch record has no valid submission identity")
+    return launch
+
+
+def activation_launch(attempt, intent):
+    observed = controller(attempt["project"], "activation-launch-status", "--attempt", attempt["id"])
+    managed = "native_launch" in intent
+    if not managed and observed is None:
+        return None
+    if not managed or observed is None:
+        raise RuntimeError("controller launch record and durable launch mode differ")
+    return verify_launch(attempt, intent, observed)
+
+
 def scope_exit_witness(path, intent, row):
     scoped_argv(intent, path)
     if scope_json(scoped_json(path)) != scope_json(intent):
@@ -502,7 +532,7 @@ def killed_scope_unlinked(directory, location, witness):
     return False
 
 
-def scope_cancel_tree(attempt, intent, row, path, witness, location, deadline, *, witness_digest):
+def scope_cancel_tree(hos, attempt, intent, row, path, witness, location, deadline, *, witness_digest):
     with contextlib.ExitStack() as pinned:
         directory, events = pinned_scope_events(pinned, location, witness)
         exit_scope_manager(witness, active=True)
@@ -516,7 +546,7 @@ def scope_cancel_tree(attempt, intent, row, path, witness, location, deadline, *
             # by systemd unit name could instead address a replacement scope.
             kill = os.open("cgroup.kill", os.O_WRONLY | os.O_NOFOLLOW, dir_fd=directory)
             pinned.callback(os.close, kill)
-            if (native_candidate(attempt, intent) != row
+            if (native_candidate(attempt, intent, hos=hos) != row
                     or scope_exit_witness(path, intent, row) != (witness, location)):
                 raise scope_failure("native cancellation evidence changed before cgroup kill")
             exit_scope_manager(witness, active=True)
@@ -539,7 +569,7 @@ def scope_cancel_tree(attempt, intent, row, path, witness, location, deadline, *
                 if remaining <= 0:
                     return None
                 time.sleep(min(.025, remaining))
-        if (native_candidate(attempt, intent) != row
+        if (native_candidate(attempt, intent, hos=hos) != row
                 or scope_exit_witness(path, intent, row) != (witness, location)):
             raise scope_failure("native cancellation evidence changed before recording exit")
         # Preserve the pinned kernel observation before later checks can race scope unload.
@@ -548,13 +578,13 @@ def scope_cancel_tree(attempt, intent, row, path, witness, location, deadline, *
         return observation
 
 
-def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
+def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel, launch):
     path = (launch_dir() / (attempt["id"] + ".json")).absolute()
     receipt = scope_exit_path(path)
     if not cancel and not receipt.exists():
         return None
     scope_host()
-    row = native_candidate(attempt, intent)
+    row = native_candidate(attempt, intent, hos=hos)
     if (row is None or row.get("address") != address or row.get("state") != "finished"
             or row.get("reason") not in {"holder_lost", "exited", "killed", "signaled", "stopped_by_restart"}):
         return None
@@ -589,11 +619,11 @@ def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
                 cancellation, _ = reserve_cancellation(attempt, intent, pin)
             if any(cancellation[key] != value for key, value in pin.items()):
                 raise scope_failure("scope exit does not match the reserved cancellation")
-            observation = scope_cancel_tree(attempt, intent, row, path, witness, location, deadline,
+            observation = scope_cancel_tree(hos, attempt, intent, row, path, witness, location, deadline,
                                             witness_digest=witness_digest)
             if observation is None:
                 return None
-        if (native_candidate(attempt, intent) != row
+        if (native_candidate(attempt, intent, hos=hos) != row
                 or scope_exit_witness(path, intent, row) != (witness, location)):
             raise scope_failure("native cancellation evidence changed before finalization")
         if exit_scope_manager(witness):
@@ -613,14 +643,21 @@ def reconcile_scoped_exit(hos, attempt, intent, address, deadline, *, cancel):
             if cancellation["pid"] != witness["pid"] or not cancelled_terminal(hos, attempt, intent, cancellation):
                 raise scope_failure("scope exit does not match the reserved terminal")
             return resolve_cancellation(attempt, cancellation, {"scope": witness_digest, "observation": observation})
-        return finalize(attempt, "absent")
+        return finalize(attempt, "absent", launch=launch, observed_terminal=row["address"])
 
 
 def scope_reservation(intent, address):
     attempt = controller(intent["project"], "activation-status", "--attempt", intent["id"])
     if (not isinstance(attempt, dict) or attempt.get("state") != "reserved"
             or any(attempt.get(key) != intent.get(key) for key in IDENTITY)
-            or attempt.get("terminal") not in (None, address) or core_id() != intent["core"]):
+            or attempt.get("terminal") not in (None, address)):
+        raise scope_failure("reservation or native core no longer matches the scope intent")
+    if "native_launch" in intent:
+        if activation_launch(attempt, intent)["state"] != "submitted":
+            raise scope_failure("native launch has no durable submission grant")
+        with launch_connection(load_hos(), core=intent["core"]):
+            pass
+    elif core_id() != intent["core"]:
         raise scope_failure("reservation or native core no longer matches the scope intent")
     return attempt
 
@@ -666,8 +703,11 @@ def scope_native_candidate(intent, path):
     os.environ.update(HOS_HC=intent["scope"]["hc"], HC_SOCKET=str(socket_path), HOS_SUPERVISOR_STATE_DIR=str(path.parent.parent))
     attempt = scope_reservation(intent, address)
     deadline = time.monotonic() + 4
+    hos = load_hos() if "native_launch" in intent else None
     while True:
-        row = object_output(hc("get", address, "--json"))
+        row = native_candidate(attempt, intent, hos=hos) if hos is not None else object_output(hc("get", address, "--json"))
+        if row is None:
+            raise scope_failure("the submitted native terminal is absent")
         if (row.get("address") != address or row.get("state") != "live" or not matching_terminal(attempt, intent, row)
                 or (row.get("pid") is not None and row["pid"] != os.getpid())):
             raise scope_failure("the native launch is not this exact terminal process")
@@ -721,10 +761,47 @@ def matching_assignment(attempt, intent, address, rec):
             and rec.get("interactive") is True and rec.get("supervisor") == expected)
 
 
-def native_candidate(attempt, intent):
-    if core_id() != intent["core"]:
-        raise RuntimeError("Herdr server does not match the recorded launch")
-    addresses = candidate_addresses(attempt)
+def native_launch_inventory(hos, connection, deadline, *, request_id=2):
+    snapshot = hos.herdr_status_call(connection, "terminal.list", {"all": True}, deadline, request_id=request_id)
+    rows = snapshot.get("terminals") if isinstance(snapshot, dict) else None
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("address"), str) for row in rows):
+        raise RuntimeError("Herdr terminal inventory unavailable")
+    local = [row for row in rows if TERMINAL.fullmatch(row["address"])]
+    if len({row["address"] for row in local}) != len(local):
+        raise RuntimeError("Herdr inventory has conflicting local terminal identities")
+    return local
+
+
+def launch_candidate_addresses(attempt, rows):
+    return {row["address"] for row in rows if row.get("name") == attempt["launch_name"]
+            or (isinstance(row.get("labels"), dict) and row["labels"].get(LABEL) == attempt["id"])}
+
+
+def matching_launch_parent(intent, row, inventory=None):
+    pinned = intent["native_launch"]["parent"]
+    expected = pinned["address"] if pinned is not None else None
+    observed = row.get("parent")
+    if observed == expected:
+        return True
+    if observed is not None or inventory is None:
+        return False
+    # Herdr can clear the parent of an outliving terminal after parent exit.
+    return all(parent["address"] != expected or (parent.get("state") == "finished"
+               and parent.get("created_ms") == pinned["created_ms"] and parent.get("pid") in (None, pinned["pid"]))
+               for parent in inventory)
+
+
+@contextlib.contextmanager
+def launch_connection(hos, *, core=None, timeout=5):
+    with hos.authenticated_herdr_connection(timeout) as (connection, deadline):
+        observed_core = hos.herdr_source_core(connection, deadline)
+        if (not isinstance(observed_core, str) or not ATTEMPT_ID.fullmatch(observed_core)
+                or core is not None and observed_core != core):
+            raise RuntimeError("Herdr server does not match the recorded launch")
+        yield connection, deadline, observed_core
+
+
+def verified_candidate(attempt, intent, addresses, read_terminal):
     if not addresses:
         return None
     if len(addresses) != 1:
@@ -734,33 +811,51 @@ def native_candidate(attempt, intent):
         raise RuntimeError("native terminal address is not local")
     if any(value not in (None, address) for value in (attempt.get("terminal"), intent.get("terminal"))):
         raise RuntimeError("terminal address does not match the recorded launch")
-    row = object_output(hc("get", address, "--json"))
-    if row.get("address") != address or not matching_terminal(attempt, intent, row):
+    row = read_terminal(address)
+    if not isinstance(row, dict) or row.get("address") != address or not matching_terminal(attempt, intent, row):
         raise RuntimeError("native terminal changed during lookup")
     return row
 
 
-def observe(hos, attempt, intent):
-    row = native_candidate(attempt, intent)
+def native_candidate(attempt, intent, *, hos=None):
+    if "native_launch" in intent:
+        hos = load_hos() if hos is None else hos
+        with launch_connection(hos, core=intent["core"]) as (connection, deadline, _):
+            inventory = native_launch_inventory(hos, connection, deadline)
+            addresses = launch_candidate_addresses(attempt, inventory)
+            row = verified_candidate(attempt, intent, addresses, lambda address: hos.herdr_status_call(
+                connection, "terminal.get", {"terminal": address}, deadline, request_id=3))
+            if row is not None and not matching_launch_parent(intent, row, inventory):
+                raise RuntimeError("native terminal parent differs from the recorded launch")
+            return row
+    if core_id() != intent["core"]:
+        raise RuntimeError("Herdr server does not match the recorded launch")
+    return verified_candidate(attempt, intent, candidate_addresses(attempt),
+                              lambda address: object_output(hc("get", address, "--json")))
+
+
+def observe(hos, attempt, intent, launch):
+    row = native_candidate(attempt, intent, hos=hos)
     rec = assignment(hos, attempt["launch_name"])
     if row is None:
-        # A submitted RPC may have been accepted even when its caller lost the response.
-        return ("absent", None) if intent["phase"] == "prepared" and rec is None else ("unknown", None)
-    if intent["phase"] != "submitted":
-        return "unknown", None
+        # A durable submission can still arrive after an empty inventory.
+        prepared = launch["state"] == "prepared" if launch is not None else intent["phase"] == "prepared"
+        return ("absent", None, None) if prepared and rec is None else ("unknown", None, None)
+    if intent["phase"] != "submitted" or launch is not None and launch["state"] != "submitted":
+        return "unknown", None, None
     address = row["address"]
     if rec is not None and not matching_assignment(attempt, intent, address, rec):
-        return "unknown", None
+        return "unknown", None, None
     if row.get("state") == "finished":
         # Even a normal terminal exit can leave a scoped descendant active.
         if scope_requested(intent):
-            return "unknown", address
+            return "unknown", address, address
         if (row.get("reason") in {"exited", "killed", "signaled", "stopped_by_restart"}
                 and (rec is None or not running_pid(hos, rec))
                 and hos.lease_status("agent-" + attempt["backend"]) == "free"
                 and worktree_available(hos, intent["root"])):
-            return "absent", None
-        return "unknown", address
+            return "absent", None, address
+        return "unknown", address, address
     status = row.get("status")
     pid = row.get("pid")
     if (row.get("state") != "live" or not isinstance(status, dict)
@@ -768,7 +863,7 @@ def observe(hos, attempt, intent):
             or status.get("state") not in ("idle", "done")
             or row.get("reported") is not True or type(pid) is not int or pid < 1
             or rec is None or rec.get("state") != "running" or not running_pid(hos, rec)):
-        return "unknown", address
+        return "unknown", address, address
     if scope_requested(intent):
         path = (launch_dir() / (attempt["id"] + ".json")).resolve()
         scoped_argv(intent, path)
@@ -776,19 +871,26 @@ def observe(hos, attempt, intent):
             raise scope_failure("the durable launch intent changed before readiness")
         verify_scope_witness(path, intent, row, child=rec)
     if attempt.get("trigger") == "bootstrap" and not checkout_matches(hos, intent["root"], attempt["revision"]):
-        return "unknown", address
+        return "unknown", address, address
     if intent.get("verified_feed") is True and (
-            not checkout_matches(hos, intent["root"], intent["revision"], clean_env=True) or core_id() != intent["core"]):
-        return "unknown", address
+            not checkout_matches(hos, intent["root"], intent["revision"], clean_env=True)
+            or (launch is None and core_id() != intent["core"])):
+        return "unknown", address, address
     env, lanes = qualified_lanes(hos)
     if (lanes.get(attempt["backend"]) != attempt["profile"]
             or lane_state(hos, attempt["backend"], attempt["profile"], env, agent_pid=pid) != "ready"):
-        return "unknown", address
-    return "ready", address
+        return "unknown", address, address
+    return "ready", address, address
 
 
-def finalize(attempt, outcome, address=None):
+def finalize(attempt, outcome, address=None, *, launch=None, observed_terminal=None):
     receipt = {key: attempt[key] for key in IDENTITY}
+    if launch is not None:
+        if outcome != "unknown" or address is not None and address == observed_terminal:
+            pin = {key: launch[key] for key in (*LAUNCH_PIN, "submission_id")}
+            return controller(attempt["project"], "activation-launch-finalize", "--receipt",
+                              json.dumps(dict(pin, outcome=outcome, terminal=address, observed_terminal=observed_terminal)))
+        address = None
     return controller(attempt["project"], "activation-finalize", "--receipt",
                       json.dumps(dict(receipt, outcome=outcome, terminal=address)))
 
@@ -947,7 +1049,9 @@ def reconcile(hos, attempt, intent, wait, *, cancel=False, cancel_scope=False, l
         with launch_lock(lock) if lock else contextlib.nullcontext(True) as acquired:
             if not acquired:
                 raise RuntimeError("launcher busy before activation cancellation")
-            cancel_native_candidate(hos, attempt, intent)
+            launch = activation_launch(attempt, intent)
+            if launch is None or launch["state"] == "submitted":
+                cancel_native_candidate(hos, attempt, intent)
     deadline = time.monotonic() + wait
     force_once = cancel_scope
     while True:
@@ -960,13 +1064,15 @@ def reconcile(hos, attempt, intent, wait, *, cancel=False, cancel_scope=False, l
                     if current["state"] != "reserved":
                         return current
                     attempt = current
+                launch = activation_launch(attempt, intent)
                 try:
-                    outcome, address = observe(hos, attempt, intent)
-                except (OSError, RuntimeError, ValueError, sp.SubprocessError):
-                    outcome, address = "unknown", None
+                    outcome, address, observed_terminal = observe(hos, attempt, intent, launch)
+                except (OSError, RuntimeError, ValueError, TypeError, AttributeError, RecursionError, sp.SubprocessError):
+                    outcome, address, observed_terminal = "unknown", None, None
                 if outcome == "unknown" and address is not None and scope_requested(intent):
                     try:
-                        settled = reconcile_scoped_exit(hos, attempt, intent, address, deadline, cancel=force_once)
+                        settled = reconcile_scoped_exit(hos, attempt, intent, address, deadline, cancel=force_once,
+                                                        launch=launch)
                     except (hos.Busy, OSError, RuntimeError, ValueError, sp.SubprocessError):
                         settled = None
                     if settled is not None:
@@ -985,9 +1091,11 @@ def reconcile(hos, attempt, intent, wait, *, cancel=False, cancel_scope=False, l
                 if (cancel or cancel_scope) and outcome == "ready":
                     outcome = "unknown"
                 if lock and outcome != "absent" and not watch_allowed(controller(attempt["project"], "policy")):
-                    return finalize(attempt, "unknown", address)
+                    return finalize(attempt, "unknown", address, launch=launch, observed_terminal=observed_terminal)
                 if outcome != "unknown" or time.monotonic() >= deadline:
-                    return finalize(attempt, outcome, address)
+                    if launch is None:
+                        return finalize(attempt, outcome, address)
+                    return finalize(attempt, outcome, address, launch=launch, observed_terminal=observed_terminal)
         remaining = deadline - time.monotonic()
         if remaining <= 0 and not acquired:
             raise RuntimeError(f"launcher busy after native submission; reconcile attempt {attempt['id']}")
@@ -1016,6 +1124,82 @@ def watch_allowed(policy):
 
 def idle(reason):
     return {"status": "idle", "reason": reason}
+
+
+def native_launch_parent(hos, connection, deadline, address, *, request_id):
+    row = hos.herdr_status_call(connection, "terminal.get", {"terminal": address}, deadline, request_id=request_id)
+    if (not isinstance(row, dict) or row.get("address") != address or row.get("state") != "live"
+            or any(type(row.get(key)) is not int or row[key] <= 0 for key in ("pid", "created_ms"))):
+        raise RuntimeError("activation parent has no exact live native identity")
+    return {key: row[key] for key in ("address", "pid", "created_ms")}
+
+
+def dispatch_native_launch(hos, attempt, intent, path, *, watching, bootstrap):
+    launch = activation_launch(attempt, intent)
+    if launch is None or launch["state"] != "prepared":
+        raise RuntimeError("controller did not reserve the exact prepared native launch")
+    parent = intent["native_launch"]["parent"]
+    with contextlib.ExitStack() as socket_guard:
+        try:
+            connection, deadline, _ = socket_guard.enter_context(launch_connection(hos, core=intent["core"], timeout=60))
+            rows = native_launch_inventory(hos, connection, deadline)
+            if launch_candidate_addresses(attempt, rows):
+                return None
+            if parent is not None and native_launch_parent(hos, connection, deadline, parent["address"], request_id=3) != parent:
+                return None
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, RecursionError):
+            return None
+        root = intent["root"]
+        env, profiles = qualified_lanes(hos)
+        backend, profile = attempt["backend"], attempt["profile"]
+        if (profiles.get(backend) != profile or lane_state(hos, backend, profile, env) != "ready"
+                or not worktree_available(hos, root)
+                or (bootstrap and not checkout_matches(hos, root, intent["revision"]))
+                or (watching and (not checkout_matches(hos, root, intent["revision"], clean_env=True)
+                                  or not watch_allowed(controller(attempt["project"], "policy"))))):
+            return None
+        if scoped_json(path) != intent:
+            raise RuntimeError("durable native launch intent changed before submission")
+        intent["phase"] = "submitted"
+        save_intent(path, intent)
+        pin = launch_pin(attempt, intent)
+        result = controller(attempt["project"], "activation-launch-grant", "--receipt", json.dumps(pin))
+        if not isinstance(result, dict) or type(result.get("granted")) is not bool:
+            raise RuntimeError("controller returned no valid native launch grant")
+        submitted = verify_launch(attempt, intent, result.get("launch"))
+        if not result["granted"]:
+            return None
+        if submitted["state"] != "submitted" or scoped_json(path) != intent:
+            raise RuntimeError("controller grant does not match the exact submitted launch")
+
+        params = {"name": intent["native_launch"]["name"], "cwd": root, "argv": intent["argv"],
+                  "labels": {LABEL: attempt["id"]}, "no_notify": True}
+        if parent is None:
+            params["no_parent"] = True
+        else:
+            params.update(caller=parent["address"], parent=parent["address"], outlive_parent=True)
+        try:
+            if launch_candidate_addresses(attempt, native_launch_inventory(hos, connection, deadline, request_id=4)):
+                return None
+            if parent is not None and native_launch_parent(hos, connection, deadline, parent["address"], request_id=5) != parent:
+                return None
+            row = hos.herdr_status_call(connection, "terminal.run", params, deadline, request_id=6)
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, RecursionError, sp.SubprocessError):
+            return None  # Only independent readback can settle a granted launch.
+        if row is None:
+            return None
+        address = row.get("address")
+        if not isinstance(address, str) or not TERMINAL.fullmatch(address) or row.get("name", params["name"]) != params["name"]:
+            return finalize(attempt, "unknown")
+        try:
+            observed = hos.herdr_status_call(connection, "terminal.get", {"terminal": address}, deadline, request_id=7)
+            if (isinstance(observed, dict) and observed.get("address") == address
+                    and matching_terminal(attempt, intent, observed) and matching_launch_parent(intent, observed)):
+                intent["terminal"] = address
+                save_intent(path, intent)
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, RecursionError, sp.SubprocessError):
+            pass  # The immutable launch label remains available for lookup.
+    return None
 
 
 def submit_activation(args, hos, directory, *, watched_core=None, watch_deadline=None):
@@ -1054,11 +1238,12 @@ def submit_activation(args, hos, directory, *, watched_core=None, watch_deadline
         if (type(plan.get("signal_id")) is not int or plan["signal_id"] <= 0 or not isinstance(backend, str)
                 or states.get(backend) != {"profile": plan.get("profile"), "qualified": True, "state": "ready"}):
             raise RuntimeError("watch received a plan without an exact ready lane and quota signal")
-    core = core_id()
-    terminals()  # Confirm a reachable, parseable native inventory before fencing.
+    parent = None if watching else os.environ.get("HC_TERMINAL_ID")
+    with launch_connection(hos, core=watched_core) as (connection, deadline, core):
+        native_launch_inventory(hos, connection, deadline)  # Verify local native inventory before fencing.
+        parent_pin = (native_launch_parent(hos, connection, deadline, parent, request_id=3)
+                      if parent and TERMINAL.fullmatch(parent) else None)
     if watching:
-        if core != watched_core or core_id() != watched_core:
-            raise RuntimeError("Herdr server changed while watching for activation")
         if not checkout_matches(hos, args.worktree, args.revision, clean_env=True):
             raise RuntimeError("watch requires the operator-approved full Git HEAD in a linked worktree")
         if not watch_allowed(controller(args.project, "policy")):
@@ -1074,7 +1259,8 @@ def submit_activation(args, hos, directory, *, watched_core=None, watch_deadline
     intent = {key: planned[key] for key in IDENTITY}
     scope_options = {"state_dir": path.parent.parent} if getattr(args, "linux_scope", False) else {}
     intent.update(core=core, root=root, argv=launch_argv(planned, root, args.policy, delegation, **scope_options),
-                  phase="prepared", terminal=None)
+                  phase="prepared", terminal=None,
+                  native_launch={"version": 1, "name": planned["launch_name"], "parent": parent_pin})
     if bootstrap or watching:
         intent["revision"] = args.revision
     if watching:
@@ -1087,7 +1273,10 @@ def submit_activation(args, hos, directory, *, watched_core=None, watch_deadline
     if watching and time.monotonic() >= watch_deadline:
         path.unlink()
         return idle("watch_timeout"), None
-    result = controller(args.project, kind + "-reserve", *request, *approval, "--attempt-id", attempt_id)
+    full_pin = launch_pin(planned, intent)
+    pin = {key: full_pin[key] for key in ("core", "intent_sha256")}
+    result = controller(args.project, kind + "-reserve", *request, *approval, "--attempt-id", attempt_id,
+                        "--launch-pin", json.dumps(pin))
     if not isinstance(result, dict):
         raise RuntimeError("reservation returned an invalid result; prepared launch intent retained")
     status = result.get("status")
@@ -1104,36 +1293,11 @@ def submit_activation(args, hos, directory, *, watched_core=None, watch_deadline
             or (watching and (attempt.get("source"), attempt.get("cloud_holder"), attempt.get("cloud_generation"),
                               attempt.get("signal_id")) != (args.source, args.cloud_holder, args.generation, plan["signal_id"]))):
         raise RuntimeError("reservation does not match the prepared launch intent")
-    env, profiles = qualified_lanes(hos)
-    backend, profile = attempt["backend"], attempt["profile"]
-    collision = candidate_addresses(attempt)
-    if (core_id() != core or profiles.get(backend) != profile or lane_state(hos, backend, profile, env) != "ready"
-            or not worktree_available(hos, root) or collision or
-            (bootstrap and not checkout_matches(hos, root, args.revision)) or
-            (watching and (not checkout_matches(hos, args.worktree, args.revision, clean_env=True)
-                           or not watch_allowed(controller(args.project, "policy")) or core_id() != watched_core))):
+    result = dispatch_native_launch(hos, attempt, intent, path, watching=watching, bootstrap=bootstrap)
+    if result is not None:
+        return result, None
+    if intent["phase"] == "prepared":
         return reconcile(hos, attempt, intent, 0), None
-    intent["phase"] = "submitted"
-    save_intent(path, intent)
-    if watching and core_id() != watched_core:
-        return finalize(attempt, "unknown"), None
-    try:
-        parent = None if watching else os.environ.get("HC_TERMINAL_ID")
-        ancestry = ("--parent", parent, "--outlive-parent") if parent and TERMINAL.fullmatch(parent) else ("--no-parent",)
-        row = object_output(hc("run", "--json", "--bg", "--name", attempt["launch_name"], "--cwd", root,
-                               "--no-notify", *ancestry, "--label", f"{LABEL}={attempt['id']}", "--", *intent["argv"]))
-        address = row.get("address")
-        # Some CLI versions return a compact acknowledgement. It can pin the
-        # native address, while only a fresh detailed get can prove readiness.
-        if (isinstance(address, str) and TERMINAL.fullmatch(address)
-                and ("name" not in row or row["name"] == attempt["launch_name"])):
-            intent["terminal"] = address
-            save_intent(path, intent)
-        else:
-            # A contradictory successful reply is not equivalent to a lost reply.
-            return finalize(attempt, "unknown"), None
-    except (OSError, RuntimeError, ValueError, sp.SubprocessError):
-        pass  # The response alone cannot establish that the native mutation failed.
     return attempt, intent
 
 
@@ -1161,7 +1325,8 @@ def watch(args, hos, directory, lock):
         if (owner["holder"], owner["generation"], owner["state"]) != (args.cloud_holder, args.generation, "active"):
             return idle("owner_changed")
         if core is None:
-            core = core_id()
+            with launch_connection(hos) as (_, _, observed_core):
+                core = observed_core
         with launch_lock(lock) as acquired:
             if time.monotonic() >= deadline:
                 break
@@ -1280,7 +1445,10 @@ def main(argv=None):
                     if attempt is None:
                         raise RuntimeError("no such activation in this project")
                     try:
-                        intent = json.loads((directory / (args.attempt + ".json")).read_text())
+                        path = directory / (args.attempt + ".json")
+                        intent = json.loads(path.read_text())
+                        if isinstance(intent, dict) and "native_launch" in intent:
+                            intent = scoped_json(path)
                     except FileNotFoundError as exc:
                         raise RuntimeError("activation has no durable launch intent; verify candidate and resources "
                                            "independently before manual reconciliation") from exc

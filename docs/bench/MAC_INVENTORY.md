@@ -679,6 +679,17 @@ scratch-owned process. This qualifies bounded text requests through the
 open. The private Herdr receipt SHA-256 is
 `b364bb48b6bd84e394514f450efd8728424798dec7c73b977ea71398c52700ab`.
 
+On 2026-12-14, the M5 Pro passed native idle eviction using a three-second
+model TTL. The 6,000-token control streamed for 17.14 seconds. The
+model remained loaded past the idle interval while the stream was active.
+The model became unloaded 11.09 seconds after stream completion, with
+both accelerator leases and the original loopback listener still held.
+A subsequent exact marker request opened a distinct completion on that
+same listener and reloaded the existing model. Explicit stop then
+released both leases and rollback removed the private runtime. The
+native status check observes eviction on oMLX's polling cadence. The
+private verification receipt SHA-256 is `be049ae9e6c7071d7ddc7333fad6b8e14d75cd798fe70bf71f8cf8bd1caa1dad`.
+
 #### Matched native oMLX speculation benchmark
 
 [The artifact pins](mac-omlx-qwen4-pins.json) select oMLX 0.8.6rc2 and the

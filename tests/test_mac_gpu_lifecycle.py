@@ -342,18 +342,62 @@ class MacGpuLifecycle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "model identity"):
                 MAC.verify_listener(412, port)
 
-    def test_start_registers_only_private_job_and_running_start_is_idempotent(self):
+    def test_running_start_is_idempotent(self):
         profile = self.prepare()
-        with patch.object(self.agent, "job", side_effect=[None, {"pid": None}, {"pid": 412}]), \
-                patch.object(self.agent, "snapshot", return_value={"state": "ready"}), patch.object(MAC, "command") as run:
-            self.assertEqual(self.agent.start(profile), {"state": "ready"})
-            self.assertEqual([call.args for call in run.call_args_list], [
-                (MAC.LAUNCHCTL, "bootstrap", self.agent.domain, str(self.agent.plist)),
-                (MAC.LAUNCHCTL, "kickstart", self.agent.target)])
         with patch.object(self.agent, "job", return_value={"pid": 412}), \
                 patch.object(self.agent, "snapshot", return_value={"state": "ready"}), patch.object(MAC, "command") as run:
             self.assertEqual(self.agent.start(profile), {"state": "ready"})
             run.assert_not_called()
+
+    def test_explicit_kickstart_waits_for_receipt_and_retries_native_io_wait(self):
+        profile = self.prepare()
+        active = {"supervisor_pid": 412, "port": profile["port"]}
+        process_reads = []
+        sleeps = []
+
+        def run(*args, **kwargs):
+            if args[0] != "/bin/ps":
+                return self.output()
+            self.assertTrue(self.agent.ready_file.is_file())
+            pid = int(args[args.index("-p") + 1])
+            process_reads.append(pid)
+            state = "U" if len(process_reads) == 1 else "S"
+            parent = 412 if pid == 437 else 1
+            return self.output(f"{pid} {parent} {os.getuid()} {state} Mon Dec 14 01:53:13 2026\n")
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 1:
+                MAC.write_json(self.agent.active_file, active)
+                MAC.write_json(self.agent.ready_file, {**active, "pid": 437})
+
+        running = {"pid": 412}
+        with patch.object(self.agent, "job", side_effect=[None, {"pid": None}, *[running] * 4]), \
+                patch.object(MAC, "command", side_effect=run) as command, \
+                patch.object(MAC.time, "sleep", side_effect=sleep), patch.object(MAC, "verify_listener") as probe:
+            self.assertEqual(self.agent.start(profile)["pid"], 437)
+        self.assertEqual(sleeps, [0.25, 0.25])
+        self.assertEqual(process_reads, [412, 412, 437, 412, 437])
+        probe.assert_called_once_with(437, profile["port"])
+        self.assertEqual([call.args for call in command.call_args_list if call.args[0] == MAC.LAUNCHCTL], [
+            (MAC.LAUNCHCTL, "bootstrap", self.agent.domain, str(self.agent.plist)),
+            (MAC.LAUNCHCTL, "kickstart", self.agent.target)])
+
+    def test_existing_unverified_job_does_not_get_startup_wait_or_launchd_mutation(self):
+        profile = self.prepare()
+        running = {"pid": 412}
+        for state, error in (("U", "not runnable"), ("T+", "suspended")):
+            with self.subTest(state=state), patch.object(self.agent, "job", return_value=running), \
+                    patch.object(MAC, "command", return_value=self.output(
+                        f"412 1 {os.getuid()} {state} Mon Dec 14 01:53:13 2026\n")) as command, \
+                    patch.object(MAC.time, "sleep") as sleep, patch.object(MAC, "verify_listener") as probe:
+                with self.assertRaisesRegex(ValueError, error):
+                    self.agent.start(profile)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.agent.snapshot(profile, running)
+                self.assertEqual([call.args[0] for call in command.call_args_list], ["/bin/ps", "/bin/ps"])
+                sleep.assert_not_called()
+                probe.assert_not_called()
 
     def test_start_failure_boots_out_only_new_service(self):
         profile = self.prepare()

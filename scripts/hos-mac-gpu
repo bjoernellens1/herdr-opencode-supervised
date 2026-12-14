@@ -62,6 +62,10 @@ class CleanupFailed(RuntimeError):
     """Keep the original reservation when native process cleanup is unproven."""
 
 
+class NativeProcessWait(ValueError):
+    """An otherwise identified process is in a native uninterruptible wait."""
+
+
 def require_owned(path, mode_test, private=False):
     if path != path.resolve(strict=True):
         raise ValueError(f"{path} must be a canonical path")
@@ -339,6 +343,8 @@ def runnable_process(pid, name):
     state = fields[3][0]
     if state in "Tt":
         raise ValueError(f"{name} is suspended")
+    if state in "DU":
+        raise NativeProcessWait(f"{name} process is not runnable")
     if state not in "RSI":
         raise ValueError(f"{name} process is not runnable")
     try:
@@ -604,7 +610,7 @@ class LaunchAgent:
             return {"state": "stopped", **details}
         supervisor_pid = job["pid"]
         supervisor = runnable_process(supervisor_pid, "Mac GPU supervisor") if supervisor_pid else None
-        if not self.ready_file.exists():
+        if not self.ready_file.exists() and not self.ready_file.is_symlink():
             if supervisor is None:
                 self.require_idle(None)
             return {"state": "starting" if supervisor else "registered", **details}
@@ -640,17 +646,32 @@ class LaunchAgent:
                     log.touch(mode=0o600, exist_ok=False)
             command(LAUNCHCTL, "bootstrap", self.domain, str(self.plist))
         try:
-            job = self.job()
+            if new_service:
+                job = self.job()
             if job is None:
                 raise RuntimeError("approved launchd job disappeared")
-            if job["pid"] is None:
+            kicked = job["pid"] is None
+            if kicked:
                 if self.has_run_records():
                     raise RuntimeError("launchd service has stale process state")
                 command(LAUNCHCTL, "kickstart", self.target)
             deadline = time.monotonic() + START_SECONDS
             registration_grace = time.monotonic() + 3
             while time.monotonic() < deadline:
-                result = self.snapshot(profile, self.job())
+                current = self.job()
+                # The first kickstart can spend time hashing inputs or mounting the image
+                # before its supervisor can publish a receipt. Do not poll process state yet.
+                if (kicked and current is not None and current["pid"] is not None
+                        and not self.ready_file.exists() and not self.ready_file.is_symlink()):
+                    time.sleep(0.25)
+                    continue
+                try:
+                    result = self.snapshot(profile, current)
+                except NativeProcessWait:
+                    if not kicked:
+                        raise
+                    time.sleep(0.25)
+                    continue
                 if result["state"] == "ready":
                     return result
                 if result["state"] != "starting" and not (

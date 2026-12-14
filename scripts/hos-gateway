@@ -405,6 +405,17 @@ def reported_opencode_session_sha256(headers):
     return hashlib.sha256(session.encode("ascii")).hexdigest()
 
 
+def reported_pi_session_sha256(headers):
+    """Correlate usage with a reported native Pi UUID, without granting authority."""
+    values = headers.get_all("X-Session-Id", [])
+    if len(values) != 1:
+        return None
+    session = values[0]
+    if not re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", session):
+        return None
+    return hashlib.sha256(session.encode("ascii")).hexdigest()
+
+
 def record_metric(hos, backend, seconds, status, usage, request=None, source="agent"):
     row = {"t": time.time(), "backend": backend, "source": source, "seconds": round(seconds, 3), "status": status,
            "req_reasoning_effort": None, "req_output_limit": None, "req_reasoning_budget": None, "reasoning_tokens": None,
@@ -1139,6 +1150,10 @@ class Handler(BaseHTTPRequestHandler):
                     reported_session = reported_opencode_session_sha256(self.headers)
                     if reported_session is not None:
                         request["reported_opencode_session_sha256"] = reported_session
+                    if pi_stream is not None and self.path in (PI_MANAGED_CHAT_POST, PI_SHARED_CHAT):
+                        reported_pi_session = reported_pi_session_sha256(self.headers)
+                        if reported_pi_session is not None:
+                            request["reported_pi_session_sha256"] = reported_pi_session
                 record_metric(lane.hos, lane.backend, time.monotonic() - started, res.status,
                               extract_usage(bytes(tail), strict=(source == "observer")), request, source)
         except _WatchdogAborted as exc:

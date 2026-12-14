@@ -307,6 +307,25 @@ class ProxyTests(Base):
             with self.subTest(case=index):
                 self.assertIsNone(capture(headers))
 
+    def test_native_pi_session_digest_requires_one_canonical_uuid7(self):
+        session = "019b0000-00ab-7000-8000-0123456789ab"
+        headers = Message()
+        headers["x-session-id"] = session
+        self.assertEqual(gw.reported_pi_session_sha256(headers), hashlib.sha256(session.encode("ascii")).hexdigest())
+        headers["X-Session-Id"] = session
+        self.assertIsNone(gw.reported_pi_session_sha256(headers))
+        invalid = (
+            "", session.upper(), session.replace("-7000-", "-4000-"), session.replace("-8000-", "-c000-"),
+            session.replace("-", ""), session.replace("00ab-", "00ab-ffff-"), session + " ", session + "," + session,
+            "ses_0123456789ABCDEFGHIJKLMNop",
+        )
+        self.assertIsNone(gw.reported_pi_session_sha256(Message()))
+        for value in invalid:
+            with self.subTest(value=value):
+                headers = Message()
+                headers["X-Session-Id"] = value
+                self.assertIsNone(gw.reported_pi_session_sha256(headers))
+
     def test_gpu_request_limit_preserves_exact_boundary_and_npu_forwarding(self):
         class DigestUpstream(Upstream):
             def do_POST(self):

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Canonical HOS runtime activation: backup -> activate -> rollback.
 #   hos-install backup   [--repo DIR]                     snapshot every file activate would replace
-#   hos-install activate [--repo DIR] [--backup DIR] [--config FILE] [--expect SHA]
+#   hos-install activate [--repo DIR] [--backup DIR] [--config FILE] [--expect SHA] [--ci-run ID]
 #   hos-install rollback [--backup DIR]                   restore the snapshot (latest if omitted)
 # Refuses to touch the runtime while any HOS agent or accelerator lease is active.
 # Host settings (host.env) are never replaced. opencode.json is replaced only with --config.
@@ -41,11 +41,14 @@ die() {
 }
 cmd="${1:-}"; [[ -n "$cmd" ]] && shift || true
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; backup=""; config=""; expect=""
-release=""; revision=""; scratch=""
+release=""; revision=""; scratch=""; ci_run=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo) repo="$2"; shift 2;; --backup) backup="$2"; shift 2;;
     --config) config="$2"; shift 2;; --expect) expect="$2"; shift 2;;
+    --ci-run)
+      [[ "$cmd" == activate && "${2:-}" =~ ^[1-9][0-9]{0,19}$ ]] || die "--ci-run requires a numeric run ID for activate"
+      ci_run="$2"; shift 2;;
     *) die "unknown option $1";;
   esac
 done
@@ -400,6 +403,60 @@ run_activation_tests() {
   fi
 }
 
+verify_ci_run() {
+  # Match the running installer too, even when invoked with --repo from elsewhere.
+  git --no-replace-objects -C "$repo" show "$revision:scripts/hos-install" 2>/dev/null |
+    cmp -s -- "${BASH_SOURCE[0]}" - || return 1
+  # A PR run can report a head SHA while testing a different merge commit.
+  # The canonical workflow checks out the pushed main SHA for push events.
+  python3 -B - "$ci_run" "$revision" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+run_id, revision = sys.argv[1:]
+repository = "bjoernellens1/herdr-opencode-supervised"
+endpoint = f"repos/{repository}/actions/runs/{run_id}"
+env = dict(os.environ, GH_PROMPT_DISABLED="1")
+
+
+def get(path):
+    response = subprocess.run(
+        ["gh", "api", "--hostname", "github.com", path],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        check=True, timeout=7, env=env,
+    )
+    return json.loads(response.stdout)
+
+
+try:
+    run = get(endpoint)
+    completion = {"head_sha": revision, "status": "completed", "conclusion": "success"}
+    expected_run = {
+        **completion,
+        "id": int(run_id),
+        "event": "push",
+        "head_branch": "main",
+        "path": ".github/workflows/check.yml",
+    }
+    if any(run[key] != value for key, value in expected_run.items()):
+        sys.exit(1)
+    if any(run[key]["full_name"] != repository for key in ("repository", "head_repository")):
+        sys.exit(1)
+    attempt = run["run_attempt"]
+    if type(attempt) is not int or attempt < 1:
+        sys.exit(1)
+    jobs = get(f"{endpoint}/attempts/{attempt}/jobs")["jobs"]
+    checks = [job for job in jobs if job["name"] == "checks"]
+    expected_job = {**completion, "run_id": int(run_id), "run_attempt": attempt}
+    if len(checks) != 1 or any(checks[0][key] != value for key, value in expected_job.items()):
+        sys.exit(1)
+except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+    sys.exit(1)
+PY
+}
+
 mutating=0; finished=0
 on_exit() {
   if (( mutating && ! finished )); then
@@ -440,7 +497,18 @@ do_activate() {
   stage="activation snapshot verification"
   verify_inventory "$backup" saved <(targets) || die "backup in $backup is missing or incomplete"
   stage="activation tests"
-  run_activation_tests
+  if [[ -n "$ci_run" ]] && verify_ci_run; then
+    bash -n "$release/scripts/gpu-server" && bash -n "$release/scripts/npu-server" ||
+      die "staged server launchers failed syntax validation"
+    python3 -B -m json.tool "$release/config/opencode.json" >/dev/null ||
+      die "staged release configuration is not valid JSON"
+    printf 'Verified offline checks for %s in GitHub Actions run %s\n' "$revision" "$ci_run"
+  else
+    if [[ -n "$ci_run" ]]; then
+      printf 'GitHub Actions run %s could not verify this revision; running local offline tests\n' "$ci_run"
+    fi
+    run_activation_tests
+  fi
   stage="activation final idle check"
   require_idle
   stage="activation final repository check"

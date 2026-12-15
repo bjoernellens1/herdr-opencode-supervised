@@ -12,13 +12,32 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  checks:
+  test-shards:
+    name: unittest shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # Frozen context fixtures read a pinned HOS revision.
-      - run: python3 -m unittest discover -s tests -v
+      - run: python3 tests/run_shard.py ${{ matrix.shard }} ${{ strategy.job-total }}
+  checks:
+    needs: test-shards
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every unittest shard to pass
+        env:
+          SHARD_RESULT: ${{ needs.test-shards.result }}
+        run: |
+          if [[ "$SHARD_RESULT" != success ]]; then
+            echo "Unittest shards ended with status $SHARD_RESULT"
+            exit 1
+          fi
+      - uses: actions/checkout@v7
       - run: node --test tests/test_managed_agent_chat_state.mjs
       - run: >-
           python3 -m py_compile scripts/hos scripts/hos-gateway scripts/hos-context scripts/hos-context-eval

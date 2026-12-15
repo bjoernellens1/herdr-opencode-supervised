@@ -77,7 +77,7 @@ FLM needs a large locked-memory limit. `flm validate` in an ordinary shell may r
 
 ## 5. Acceptance
 
-Follow VALIDATION.md. Services are never enabled at login. Start workers only through hos. To inspect logs use journalctl --user -u hos-gpu.service or hos-npu.service. For upgrades stop all jobs/experiments, install updated files, review config diffs, and repeat validation. To remove managed inference: stop both user units, delete only the installed HOS unit files and launcher files, daemon-reload; preserve logs/models unless explicitly deleting them. Remove the HOS config entries and supervisor skills manually to avoid erasing unrelated settings.
+Follow [VALIDATION.md](VALIDATION.md) for the path you changed. Services are never enabled at login. Start workers only through hos. To inspect logs use journalctl --user -u hos-gpu.service or hos-npu.service. For upgrades, use the installer at an idle maintenance boundary, review config diffs, and smoke-test the affected installed behavior. To remove managed inference: stop both user units, delete only the installed HOS unit files and launcher files, daemon-reload; preserve logs/models unless explicitly deleting them. Remove the HOS config entries and supervisor skills manually to avoid erasing unrelated settings.
 
 References: [Gufo 0.41 install](https://gufo.blog/docs/0.41.0/install), [Gufo Qwen4](https://gufo.blog/docs/0.41.0/models/qwen4-35b-a3b), [Gufo CLI](https://gufo.blog/docs/0.41.0/cli), [OpenCode custom models](https://opencode.ai/docs/models/), [Herdr integrations](https://github.com/herdrdev/herdr), [FastFlowLM](https://github.com/ROCm/FastFlowLM).
 
@@ -87,15 +87,20 @@ References: [Gufo 0.41 install](https://gufo.blog/docs/0.41.0/install), [Gufo Qw
 
 ```bash
 scripts/hos-install backup                       # snapshot with manifest + sha256
-scripts/hos-install activate --expect <sha> [--config staged-opencode.json]
+scripts/hos-install activate --expect <sha> [--config staged-opencode.json] [--ci-run RUN_ID]
 scripts/hos-install rollback [--backup DIR]      # latest snapshot if omitted
 ```
 
 It refuses to run while any HOS agent or accelerator lease is active, runs the
-offline test suite before activating, never touches `host.env`, and replaces
+offline test suite by default, preserves `host.env`, and replaces
 `opencode.json` only when `--config` is given. Backup and activation use the
 same package inventory from the selected commit. Activation checks the revision
-and tracked files again after the test suite. Release staging and activation
+and tracked files again after validation. If passing CI already exists, pass
+`--ci-run` with the numeric ID of a successful canonical **Offline checks**
+main-push run for the exact release commit. The installer uses `gh` to verify
+the run and its `checks` job. PR and manual runs, mismatched revisions, and
+unavailable evidence fall back to the local suite. Both routes run the idle,
+inventory, rollback and health checks. Release staging and activation
 tests use a private scratch directory on the HOS runtime filesystem when its
 parent is an owned, private `XDG_RUNTIME_DIR` or the default `/run/user/<uid>`.
 When that directory is unavailable, the installer uses the standard `mktemp`

@@ -453,6 +453,89 @@ cat <<'STATUS'"""))
         self.assertFalse(list((self.tmp / "state/repair-backups").glob("*/activation-tests.*.log")))
         self.assertEqual((self.tmp / "lib/hos").read_text(), "old-hos\n")
 
+    def ci_release(self):
+        repo = self.make_full_repo("ci-release")
+        (repo / "scripts/hos-install").write_bytes(SCRIPT.read_bytes())
+        (repo / "tests/test_ok.py").write_text(
+            "import unittest\nclass LocalSuite(unittest.TestCase):\n"
+            "    def test_local_suite_ran(self): self.fail()\n"
+        )
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-qm", "CI fixture release"], check=True)
+        revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        repository = "bjoernellens1/herdr-opencode-supervised"
+        endpoint = f"repos/{repository}/actions/runs/42"
+        gh = self.bin / "gh"
+        gh.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            "if sys.argv[1:4] != ['api', '--hostname', 'github.com']: sys.exit(1)\n"
+            "print(json.dumps(json.loads(os.environ['TEST_CI_RESPONSES'])[sys.argv[4]]))\n"
+        )
+        gh.chmod(0o755)
+        completion = {"head_sha": revision, "status": "completed", "conclusion": "success"}
+        run = {**completion, "id": 42, "event": "push", "head_branch": "main",
+               "path": ".github/workflows/check.yml", "run_attempt": 2,
+               "repository": {"full_name": repository}, "head_repository": {"full_name": repository}}
+        job = {**completion, "name": "checks", "run_id": 42, "run_attempt": 2}
+        return repo, endpoint, run, job
+
+    def test_activation_reuses_exact_ci_checks_and_keeps_final_idle_check(self):
+        repo, endpoint, run, job = self.ci_release()
+        env = dict(self.env, TEST_CI_RESPONSES=json.dumps({
+            endpoint: run, f"{endpoint}/attempts/2/jobs": {"jobs": [job]},
+        }))
+        status = self.hos.read_text()
+        marker = self.tmp / "checked-initial-idle"
+        self.hos.write_text(status.replace("status) cat <<'STATUS'", f"""status)
+test ! -e '{marker}' || exit 1
+touch '{marker}'
+cat <<'STATUS'"""))
+        args = ("activate", "--repo", str(repo), "--ci-run", "42")
+        result = self.run_cmd(*args, env=env)
+        self.assertIn(f"Verified offline checks for {run['head_sha']}", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("activation final idle check", result.stderr)
+        self.assertEqual((self.tmp / "lib/hos").read_text(), "old-hos\n")
+
+        self.hos.write_text(status)
+        other_installer = self.tmp / "other-hos-install"
+        other_installer.write_bytes(SCRIPT.read_bytes() + b"\n")
+        other_installer.chmod(0o755)
+        result = subprocess.run([str(other_installer), *args], env=env, capture_output=True, text=True)
+        self.assertIn("running local offline tests", result.stdout)
+        self.assertIn("test suite failed", result.stderr)
+
+        result = self.run_cmd(*args, env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.tmp / "lib/hos").read_bytes(), (repo / "scripts/hos").read_bytes())
+
+    def test_activation_reruns_local_suite_when_ci_does_not_prove_release(self):
+        repo, endpoint, run, job = self.ci_release()
+        cases = {
+            "wrong revision": ({**run, "head_sha": "1" * 40}, [job]),
+            "PR merge checkout": ({**run, "event": "pull_request"}, [job]),
+            "other workflow": ({**run, "path": ".github/workflows/other.yml"}, [job]),
+            "fork": ({**run, "head_repository": {"full_name": "other/repo"}}, [job]),
+            "failed run": ({**run, "conclusion": "failure"}, [job]),
+            "skipped gate": (run, [{**job, "conclusion": "skipped"}]),
+            "stale attempt": (run, [{**job, "run_attempt": 1}]),
+            "missing gate": (run, []),
+            "API unavailable": (None, []),
+        }
+        backup = self.tmp / "ci-fallback-backup"
+        before = self.run_cmd("backup", "--repo", str(repo), "--backup", str(backup))
+        self.assertEqual(before.returncode, 0, before.stderr)
+        for label, (response, jobs) in cases.items():
+            with self.subTest(label=label):
+                responses = {endpoint: response, f"{endpoint}/attempts/2/jobs": {"jobs": jobs}} if response else {}
+                env = dict(self.env, TEST_CI_RESPONSES=json.dumps(responses))
+                result = self.run_cmd("activate", "--repo", str(repo), "--backup", str(backup), "--ci-run", "42", env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("running local offline tests", result.stdout)
+                self.assertIn("test suite failed", result.stderr)
+                self.assertEqual((self.tmp / "lib/hos").read_text(), "old-hos\n")
+
     def test_activate_installs_context_scripts_data_and_bin_links(self):
         repo = self.make_full_repo("ctxrepo")
         r = self.run_cmd("activate", "--repo", str(repo)); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

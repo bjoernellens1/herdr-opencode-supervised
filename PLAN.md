@@ -35,6 +35,9 @@ Reference: [evidence and runtime notes](docs/SETUP.md).
 - [x] Verify runtime files, provider routing, templates, skills and host-specific permissions {#deploy-verify}
   by: codex
   tech: The installed 4d13b6f runtime matched all 36 scripts and both Pi extensions, preserved both configuration digests and passed gateway restart, idle lease and doctor checks. See docs/VALIDATION.md.
+- [x] Parallelize the offline CI gate and reuse matching CI for activation {#deploy-fast-validation}
+  by: codex
+  tech: Four shards match all 1,589 serially discovered tests. The installer verifies exact main-push evidence or runs the local suite. See SETUP.md.
 
 ## Live plan overview (P0) {#plan-ui}
 needs: [foundation]

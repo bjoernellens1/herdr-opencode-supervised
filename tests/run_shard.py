@@ -67,7 +67,10 @@ def main():
     if not 1 <= args.shard <= args.count:
         parser.error("shard index must be between 1 and the total shard count")
 
-    discovered = unittest.TestLoader().discover("tests")
+    loader = unittest.TestLoader()
+    discovered = loader.discover("tests")
+    if loader.errors:
+        parser.exit(1, "\n".join(loader.errors) + "\n")
     selected = partition(discovered, args.count)[args.shard - 1]
     if not selected.countTestCases():
         parser.error("no tests assigned to this shard")

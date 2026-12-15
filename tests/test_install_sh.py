@@ -24,6 +24,8 @@ class InstallShTest(unittest.TestCase):
         systemctl.chmod(0o755)
         self.env = dict(os.environ, PATH=f"{fakebin}:{os.environ['PATH']}", HOME=str(self.home))
         self.env.pop("CLAUDE_CONFIG_DIR", None)
+        self.env.pop("HOS_HOST_ENV", None)
+        self.env.pop("HOS_WORKER_HARNESS_POLICY", None)
 
     def run_install(self):
         return subprocess.run(["bash", str(INSTALL)], env=self.env, capture_output=True, text=True)

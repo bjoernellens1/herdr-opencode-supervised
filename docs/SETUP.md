@@ -216,7 +216,8 @@ back to `mixed` and restart the gateway to restore mixed routing.
   rejects an oversized prompt, `hos logs` and the assignment record show
   `context_exhausted` with the requested and allowed token counts.
 - `hos chat` and the `local-chat` Herdr template open a tool-free Pi conversation
-  on the active supported GPU profile. Legacy auto-closing worker templates such
+  on the active supported GPU profile. In a terminal, Pi opens its full-screen
+  editor. Legacy auto-closing worker templates such
   as `hc run implementer <task>` are rejected before launch if they select Pi.
   Use `hos assign --harness pi` or an approved managed Pi spawn for worktree tasks.
   Managed Agent Chat keeps its separate project-owner approval and exact Send

@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 from http.server import BaseHTTPRequestHandler
 import json
 import os
@@ -10,6 +11,7 @@ import signal
 import socket
 from socketserver import ThreadingUnixStreamServer
 import stat
+import struct
 import subprocess
 import tempfile
 import termios
@@ -246,6 +248,79 @@ class PiSupervisor(unittest.TestCase):
                     if process.poll() is None:
                         process.terminate()
                         process.wait(timeout=8)
+
+    def test_stock_pi_foreground_uses_native_editor_for_multiple_turns(self):
+        prefix = os.environ.get("HOS_TEST_PI_PREFIX")
+        if not prefix:
+            self.skipTest("set HOS_TEST_PI_PREFIX to the pinned Pi 1.10.0 npm directory")
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            scratch = Path(directory).resolve()
+            state = scratch / "state"
+            state.mkdir(mode=0o700)
+            model, diagnostics = scratch / "model.sock", scratch / "stderr"
+            master, slave = pty.openpty()
+            stack.callback(os.close, master)
+            stack.callback(os.close, slave)
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+            provider = stack.enter_context(relay(model, tools=()))
+            err = stack.enter_context(diagnostics.open("wb"))
+            process = stack.enter_context(subprocess.Popen(
+                [LAUNCHER, "--interactive", "--backend", "gpu", "--profile", "q4", "--package", prefix,
+                 "--state-dir", state, "--model-socket", model, "--session-id", SESSION, "--effort", "off"],
+                env={"HOME": str(scratch), "PATH": "/usr/bin:/bin", "TERM": "xterm-256color"}, cwd=scratch,
+                stdin=slave, stdout=slave, stderr=err,
+            ))
+            screen = bytearray()
+
+            def read_screen():
+                while select.select([master], [], [], 0)[0]:
+                    screen.extend(os.read(master, 65536))
+                return screen
+
+            try:
+                wait_for(lambda: b"\x1b[?1049h" in read_screen(), 15)
+                wait_for(lambda: b"\x1b]0;" in read_screen())
+                self.assertIsNone(process.poll(), diagnostics.read_text())
+                self.assertEqual(provider.prompts, [])
+                os.write(master, b"first prompt")
+                wait_for(lambda: b"first prompt" in read_screen())
+                self.assertEqual(provider.prompts, [])
+                os.write(master, b"\r")
+                try:
+                    wait_for(lambda: b"first answer" in read_screen())
+                except AssertionError:
+                    self.fail((provider.prompts, provider.errors, diagnostics.read_text(), bytes(screen[-3000:])))
+                self.assertNotIn(FAKE.encode(), read_screen())
+
+                before_resize = len(screen)
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 72, 0, 0))
+
+                def redrawn_with_smaller_size():
+                    frames = read_screen()[before_resize:].split(b"\x1b[?2026l")[:-1]
+                    return any(b"\x1b[2J" in frame and b"\x1b[12;1H" in frame and b"\x1b[13;1H" not in frame
+                               for frame in frames)
+
+                wait_for(redrawn_with_smaller_size)
+                os.write(master, b"second prompt")
+                wait_for(lambda: b"second prompt" in read_screen()[before_resize:])
+                self.assertEqual(provider.prompts, [("first prompt",)])
+                os.write(master, b"\r")
+                wait_for(lambda: b"second answer" in read_screen())
+                self.assertEqual(provider.prompts, [("first prompt",), ("first prompt", "second prompt")])
+                self.assertEqual(provider.errors, [])
+                self.assertIsNone(process.poll())
+
+                os.write(master, b"\x04")
+                self.assertEqual(process.wait(timeout=10), 0, diagnostics.read_text())
+                self.assertIn(b"\x1b[?1049l", read_screen())
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
 
     def run_native(self, prefix, state, model, bridge, env, provider):
         command = [

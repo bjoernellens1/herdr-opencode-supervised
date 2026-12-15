@@ -279,13 +279,18 @@ class PiSupervisor(unittest.TestCase):
 
             try:
                 wait_for(lambda: b"\x1b[?1049h" in read_screen(), 15)
+                wait_for(lambda: b"\x1b]0;" in read_screen())
                 self.assertIsNone(process.poll(), diagnostics.read_text())
                 self.assertEqual(provider.prompts, [])
                 os.write(master, b"first prompt")
                 wait_for(lambda: b"first prompt" in read_screen())
                 self.assertEqual(provider.prompts, [])
                 os.write(master, b"\r")
-                wait_for(lambda: b"first answer" in read_screen())
+                try:
+                    wait_for(lambda: b"first answer" in read_screen())
+                except AssertionError:
+                    self.fail((provider.prompts, provider.errors, diagnostics.read_text(), bytes(screen[-3000:])))
+                self.assertNotIn(FAKE.encode(), read_screen())
 
                 before_resize = len(screen)
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 72, 0, 0))

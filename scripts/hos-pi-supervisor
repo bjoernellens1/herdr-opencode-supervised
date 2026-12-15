@@ -30,6 +30,38 @@ PROMPT_LIMIT = 24000
 RPC_LIMIT = 8 * 1024 * 1024
 START_LIMIT = 12
 DISABLED = "Pi supervisor requires an exact managed GPU Q8 activation"
+CHAT_GUARDS = r'''
+    const textOnly = (text) => stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+    const sanitize = ({ message }) => {
+        if (message.role !== "assistant") return;
+        if (typeof message.errorMessage === "string") message.errorMessage = textOnly(message.errorMessage);
+        for (const part of message.content) {
+            if (part.type === "text") part.text = textOnly(part.text);
+            if (part.type === "thinking") part.thinking = textOnly(part.thinking);
+        }
+    };
+    pi.on("message_update", sanitize);
+    pi.on("message_end", sanitize);
+
+    pi.on("input", (event, ctx) => {
+        if (Buffer.byteLength(event.text) > PROMPT_LIMIT || event.text.includes("\0") || event.images?.length) {
+            ctx.ui.notify("Use a text prompt of at most PROMPT_LIMIT bytes.", "warning");
+            return { action: "handled" };
+        }
+    });
+    let deadline;
+    const clearDeadline = () => clearTimeout(deadline);
+    pi.on("agent_start", (_event, ctx) => {
+        clearDeadline();
+        deadline = setTimeout(() => {
+            ctx.abort();
+            ctx.ui.notify("Pi chat turn timed out.", "warning");
+        }, TURN_TIMEOUT).unref();
+    });
+    pi.on("agent_settled", clearDeadline);
+    pi.on("session_shutdown", clearDeadline);
+}
+'''
 
 
 def require(condition, detail):
@@ -174,8 +206,8 @@ def exact_node(child, native, *, terminal_fds=None):
             # The pinned stock CLI sets process.title to "pi", overwriting argv.
             # Match both actual input/output inodes and the executable inside our process tree.
             if (raw.rstrip(b"\0") == b"pi" and os.path.samestat((tree / "exe").stat(), expected_binary)
-                    and all(os.path.samestat((tree / "fd" / str(index)).stat(), pipe)
-                            for index, pipe in enumerate(expected_io))):
+                    and all(os.path.samestat((tree / "fd" / str(index)).stat(), descriptor)
+                            for index, descriptor in enumerate(expected_io))):
                 matches.append(process(pid)[0])
             pending.extend(map(int, (tree / "task" / str(pid) / "children").read_text().split()))
         except (FileNotFoundError, ProcessLookupError):
@@ -199,11 +231,12 @@ def stop_child(child):
             child.wait()
 
 
-def native_chat(command, native, sockets, signals):
+def native_chat(command, native, sockets, relay_fd, signals):
     terminal_fds = (sys.stdin.fileno(), sys.stdout.fileno())
     settings = termios.tcgetattr(terminal_fds[0])
     try:
-        with subprocess.Popen(command, env={"PATH": "/usr/bin:/bin"}, start_new_session=True, umask=0o077) as child:
+        with subprocess.Popen(command, env={"PATH": "/usr/bin:/bin"}, pass_fds=(relay_fd,),
+                              start_new_session=True, umask=0o077) as child:
             try:
                 deadline = time.monotonic() + START_LIMIT
                 while child.poll() is None and not signals.stop:
@@ -540,12 +573,22 @@ def launch(args, worker, signals):
         configure(worker, control, extension, args)
         native_ui = args.interactive and sys.stdin.isatty() and sys.stdout.isatty()
         if native_ui:
-            (control / "hos-terminal-guard.mjs").write_text(
-                "export default function (pi) {\n" + worker["TUI_GUARDS"] + "}\n"
+            guards = CHAT_GUARDS.replace("PROMPT_LIMIT", str(PROMPT_LIMIT)).replace(
+                "TURN_TIMEOUT", str(args.turn_timeout * 1000)
             )
-        command, native = build_command(worker, spec, control, args, model, bridge, native_ui=native_ui)
-        if native_ui:
-            return native_chat(command, native, sockets, signals)
+            (control / "hos-terminal-guard.mjs").write_text(
+                'import { stripVTControlCharacters } from "node:util";\n'
+                "export default function (pi) {\n" + worker["TUI_GUARDS"] + guards
+            )
+            relay_fd = os.open(model, os.O_PATH | os.O_NOFOLLOW)
+            try:
+                require(os.path.samestat(os.fstat(relay_fd), model_info), "Pi chat model socket changed before launch")
+                command, native = build_command(worker, spec, control, args, Path(f"/proc/self/fd/{relay_fd}"),
+                                                bridge, native_ui=True)
+                return native_chat(command, native, sockets, relay_fd, signals)
+            finally:
+                os.close(relay_fd)
+        command, native = build_command(worker, spec, control, args, model, bridge)
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               env={"PATH": "/usr/bin:/bin"}, start_new_session=True, umask=0o077) as child:
             try:

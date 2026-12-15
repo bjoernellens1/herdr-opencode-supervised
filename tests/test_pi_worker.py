@@ -62,6 +62,24 @@ class PiWorkerTests(unittest.TestCase):
         self.spec = pi.PiWorkerSpec(self.worktree, self.root / "state", package, "implementer",
                                     262144, "medium", 16384, 200, (Path("target.txt"),))
 
+    def test_pi_exposes_only_the_canonical_package_fd(self):
+        helper = self.spec.package_prefix / "bin/fd"
+        helper.parent.mkdir()
+
+        def run():
+            return pi.sandbox(self.spec, self.root, ["/usr/bin/true"])
+
+        self.assertNotIn("/agent/bin/fd", run())
+        helper.write_text("#!/bin/sh\nexit 0\n")
+        helper.chmod(0o755)
+        command = run()
+        bound = command.index("/agent/bin/fd")
+        self.assertEqual(command[bound - 2:bound + 1], ["--symlink", "/package/bin/fd", "/agent/bin/fd"])
+        helper.unlink()
+        helper.symlink_to("/usr/bin/true")
+        with self.assertRaisesRegex(ValueError, "owned executable at bin/fd"):
+            run()
+
     def test_scoped_existing_writes_and_closed_backend(self):
         identity = pi.validate(self.spec)
         self.assertEqual(identity["writable_files"], ["target.txt"])

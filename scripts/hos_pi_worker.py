@@ -1023,6 +1023,14 @@ def sandbox(spec, control, argv, relay=None, *, writable=None, test_packages=(),
             "--tmpfs", "/agent", "--tmpfs", "/home/pi", "--chdir", "/work"]
     for name in ("models.json", "settings.json"):
         args += ["--ro-bind", str(control / "pi" / name), "/agent/" + name]
+    fd_tool = spec.package_prefix / "bin/fd"
+    if fd_tool.exists() or fd_tool.is_symlink():
+        info = fd_tool.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid())
+                and not info.st_mode & 0o022 and os.access(fd_tool, os.X_OK)
+                and fd_tool.resolve(strict=True) == fd_tool, "Pi requires an owned executable at bin/fd")
+        # Pi checks its private bin before the system PATH.
+        args += ["--dir", "/agent/bin", "--symlink", "/package/bin/fd", "/agent/bin/fd"]
     for path, descriptor in (writable or {}).items():
         require((control / "work" / path).is_file() and not (control / "work" / path).is_symlink(),
                 "Pi writable file was excluded by the workspace policy")

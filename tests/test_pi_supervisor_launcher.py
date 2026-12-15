@@ -15,6 +15,7 @@ import tempfile
 import termios
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -112,6 +113,22 @@ def relay(path, *, tools=("hos_handover", "hos_rebind")):
 
 
 class PiSupervisor(unittest.TestCase):
+    def test_roleless_launches_keep_worker_test_settings_out_of_the_sandbox(self):
+        launcher = runpy.run_path(str(LAUNCHER))
+        worker = runpy.run_path(str(SCRIPTS / "hos_pi_worker.py"))
+        worker["package_cli"] = lambda _: ["/usr/bin/node", "/package/pi.js"]
+        spec = SimpleNamespace(package_prefix=Path("/fixture/package"), state_dir=Path("/fixture/state"))
+        for interactive in (True, False):
+            with self.subTest(interactive=interactive):
+                args = SimpleNamespace(interactive=interactive, effort="off", session_id=None)
+                command, native = launcher["build_command"](
+                    worker, spec, Path("/fixture/control"), args, Path("/fixture/model.sock"),
+                    None if interactive else Path("/fixture/bridge.sock"),
+                )
+                self.assertNotIn("PYTEST_ADDOPTS", command)
+                self.assertNotIn("/test-deps", command)
+                self.assertIn("--no-tools" if interactive else "--no-builtin-tools", native)
+
     def test_scope_and_output_boundary(self):
         launcher = runpy.run_path(str(LAUNCHER))
         with patch.dict(os.environ, SCOPE, clear=True):

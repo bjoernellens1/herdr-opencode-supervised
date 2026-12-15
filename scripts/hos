@@ -1155,11 +1155,13 @@ def check_worktree(path):
         raise ValueError("Use a linked Git worktree root created with hos worktree.")
     return root
 
-def read_task(path):
-    task = Path(path).resolve(strict=True).read_text()
-    if len(task.encode()) > 24000 or not task.strip():
+def bounded_task(task):
+    if len(task.encode()) > 24000 or not task.strip() or "\0" in task:
         raise ValueError("Task must contain 1–24000 bytes; use a bounded assignment.")
     return task
+
+def read_task(path):
+    return bounded_task(Path(path).resolve(strict=True).read_text())
 
 def worktree_lock(stack, root):
     """One writer per worktree: a second worker/chat on the same directory is refused (Busy)."""
@@ -2493,9 +2495,12 @@ def agent(args):
     elif pi_interactive:
         # Herdr worker templates set a positive idle cutoff and expect tool execution.
         if (getattr(args, "exit_after_idle", None) or 0) > 0:
-            raise ValueError("Pi foreground sessions are text-only. For worker tasks use `hos assign --harness pi` "
-                             "with `--pi-writable-file` for each approved existing write target, or an approved "
-                             "managed Pi spawn. Use `hos chat` for conversation.")
+            raise ValueError(
+                f"Legacy Herdr {role} template selects foreground chat under Pi. "
+                f"Launch the worker with `hos assign {role} --harness pi --worktree DIR --task TASK.md`. "
+                "For a writing role, repeat `--pi-writable-file PATH` for approved existing files. "
+                "Use the managed spawn interface when a project has an active managed supervisor."
+            )
         if backend != "gpu" or not pi_package or args.opencode or args.npu_profile:
             raise ValueError("Interactive Pi requires GPU and a pinned Pi package. Use hos worker for the NPU.")
     elif harness == "pi":
@@ -4108,7 +4113,8 @@ def launch(rec):
 
 def assign(args):
     root = check_worktree(args.worktree)
-    task = read_task(args.task)
+    inline = getattr(args, "task_text", None)
+    task = bounded_task(inline) if inline is not None else read_task(args.task)
     harness = worker_harness(args)
     pi_job_id = pi_options = pi_request = None
     if harness == "pi":
@@ -6646,7 +6652,10 @@ def main():
     t = ms.add_parser("tier"); t.add_argument("--unused-days", type=int, default=14); t.add_argument("--dry-run", action="store_true")
     a = subs.add_parser("assign", help="Start a worker in a named hc terminal and return at once")
     a.add_argument("role", choices=ROLES)
-    a.add_argument("--worktree", required=True); a.add_argument("--task", required=True)
+    a.add_argument("--worktree", required=True)
+    brief = a.add_mutually_exclusive_group(required=True)
+    brief.add_argument("--task", help="path to a task brief")
+    brief.add_argument("--task-text", help="short task brief supplied directly")
     a.add_argument("--name", help="1-32 of a-z 0-9 - _ (default ROLE-xxxxxx)")
     a.add_argument("--backend", choices=("gpu","npu","auto"), default="gpu")
     a.add_argument("--timeout", type=int, metavar="SECONDS", default=1800)

@@ -220,10 +220,20 @@ back to `mixed` and restart the gateway to restore mixed routing.
   editor. Pi uses the system `fd` or `fdfind` for file lookup. For a user-only
   installation, put a trusted executable at `$HOS_PI_PACKAGE/bin/fd` to make it
   available inside the offline sandbox. Legacy auto-closing worker templates such
-  as `hc run implementer <task>` are rejected before launch if they select Pi.
-  Use `hos assign --harness pi` or an approved managed Pi spawn for worktree tasks.
+  as `hc run implementer <task>` are OpenCode entry points. Launch standalone
+  work from the supervisor with `hos assign --harness pi` and explicit scope,
+  or use an approved managed Pi spawn.
   Managed Agent Chat keeps its separate project-owner approval and exact Send
   and Stop controls.
+
+  ```bash
+  hos assign implementer --backend gpu --harness pi --worktree "$worktree" \
+    --pi-writable-file src/example.py --task-text 'Update the named file and report the check.'
+  ```
+
+  HOS supplies the verified Git HEAD of the projected checkout to Pi. Its shell
+  starts at `/work`. Use individual calls to `git rev-parse HEAD` and
+  `git status --short` to check the revision and worktree state.
 - The local Pi supervisor requires the qualified Q8/MTP 256K one-slot text
   profile. It reports ready only after the actual Pi session and tool bridge are
   live. Automatic failover has no eligible local supervisor on a Q4-only host.

@@ -125,7 +125,8 @@ class PiWorkerTests(unittest.TestCase):
                 self.assertFalse((view / name).exists())
                 self.assertFalse((view / name).is_symlink())
         git = self.root / "git-view"
-        aliases = pi.git_view(self.worktree, git, policy, omitted)
+        head, aliases = pi.git_view(self.worktree, git, policy, omitted)
+        self.assertEqual(head, sp.check_output(["git", "rev-parse", "HEAD"], cwd=self.worktree, text=True).strip())
         self.assertEqual(aliases, {Path("git-alias.txt")})
         for name in (".env", "private.pem", ".ssh/key", "git-alias.txt", "hardlink"):
             result = sp.run(["git", "--git-dir", str(git), "show", f"HEAD:{name}"], timeout=5,
@@ -275,7 +276,10 @@ class PiWorkerTests(unittest.TestCase):
                "content": [{"type": "text", "text": answer}]}}
         output = io.StringIO()
         self.assertTrue(pi.normalized_output([json.dumps(row)], output, UUID))
-        self.assertEqual(json.loads(output.getvalue())["part"]["text"], answer)
+        text, failure = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual(text["part"]["text"], answer)
+        self.assertEqual(failure["type"], "pi_failure")
+        self.assertEqual(failure["part"]["text"], "blocked: docs/LED.md is outside the approved write scope.")
 
     def test_only_exact_initial_user_images_cross_the_relay(self):
         def image(url):
@@ -470,8 +474,16 @@ class PiWorkerTests(unittest.TestCase):
                         editor_before_submit.set()
                     os.write(input_fd, b"\r")
                     time.sleep(.15)
-                    delta = {"tool_calls": [{"index": 0, "id": "pane-read", "type": "function",
-                                             "function": {"name": "read", "arguments": '{"path":"target.txt"}'}}]}
+                    calls = (
+                        ("pane-read", "read", {"path": "target.txt"}),
+                        ("pane-revision", "bash", {"command": "git rev-parse HEAD"}),
+                        ("pane-compound", "bash", {"command": "git rev-parse HEAD && git status --short"}),
+                    )
+                    delta = {"tool_calls": [
+                        {"index": i, "id": identifier, "type": "function",
+                         "function": {"name": name, "arguments": json.dumps(arguments)}}
+                        for i, (identifier, name, arguments) in enumerate(calls)
+                    ]}
                     reason = "tool_calls"
                 else:
                     delta, reason = {"content": "Report after typed guidance."}, "stop"
@@ -508,6 +520,12 @@ class PiWorkerTests(unittest.TestCase):
         self.assertTrue(editor_before_submit.is_set(), "Pi did not render typed text before submission")
         self.assertIn(b"Read the sample.", screen)
         self.assertIn(b"Report after typed guidance.", screen)
+        head = sp.check_output(["git", "rev-parse", "HEAD"], cwd=self.worktree, text=True).strip()
+        self.assertIn(f"at Git HEAD {head} and projected it at /work", json.dumps(requests[0]["messages"]))
+        results = {row["tool_call_id"]: json.dumps(row["content"]) for row in requests[1]["messages"]
+                   if row["role"] == "tool"}
+        self.assertIn(head, results["pane-revision"])
+        self.assertIn("Run one allowed command per call from /work", results["pane-compound"])
         self.assertIn(typed, json.dumps(requests[1]["messages"]))
         self.assertIn("Pi is reading target.txt.", output.getvalue())
         self.assertIn("Report after typed guidance.", output.getvalue())

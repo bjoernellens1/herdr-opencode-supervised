@@ -1380,8 +1380,9 @@ def probe(outside_netns, shared, operator_default, scoped, physical=False, paren
                 if parent_recovery:
                     parent = json.loads(run(HC, "run", "--json", "--bg", "--name", "disposable-pi-parent", "--no-parent",
                                             "--cwd", str(checkout), "--", "/usr/bin/sleep", "90").stdout)["address"]
+                brief = ("--task-text", task.read_text()) if operator_default else ("--task", str(task))
                 run(HOS, "assign", *runtime, "--name", NAME,
-                    "--worktree", str(checkout), "--task", str(task), "--timeout", "30" if physical else "25",
+                    "--worktree", str(checkout), *brief, "--timeout", "30" if physical else "25",
                     *(("--share",) if shared else ()), env=dict(os.environ, HC_TERMINAL_ID=parent) if parent else None)
                 recovery = lose_parent(host, hos, lane, parent, checkout, assignment) if parent else {}
                 first = wait_for(finished, "First native HOS Pi assignment did not finish", timeout=35 if physical else 12)

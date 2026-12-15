@@ -24,6 +24,8 @@ class InstallShTest(unittest.TestCase):
         systemctl.chmod(0o755)
         self.env = dict(os.environ, PATH=f"{fakebin}:{os.environ['PATH']}", HOME=str(self.home))
         self.env.pop("CLAUDE_CONFIG_DIR", None)
+        self.env.pop("HOS_HOST_ENV", None)
+        self.env.pop("HOS_WORKER_HARNESS_POLICY", None)
 
     def run_install(self):
         return subprocess.run(["bash", str(INSTALL)], env=self.env, capture_output=True, text=True)
@@ -91,6 +93,16 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual(os.stat(home / LIB / "context" / "extensions.json").st_mode & 0o777, 0o600)
         # systemd units
         self.assertTrue((home / ".config" / "systemd" / "user" / "hos-gateway.service").is_file())
+
+    def test_pi_only_does_not_seed_opencode_launchers(self):
+        config = self.home / ".config/hos"
+        config.mkdir(parents=True)
+        (config / "host.env").write_text("HOS_WORKER_HARNESS_POLICY=pi-only\n")
+        installed = self.run_install()
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        self.assertFalse((self.home / ".local/bin/opencode").exists())
+        names = {path.stem for path in (self.home / ".config/herdr-core/templates").glob("*.md")}
+        self.assertEqual(names, {"local-chat", "supervisor-claude", "supervisor-codex"})
 
     def test_rerun_preserves_user_files(self):
         self.assertEqual(self.run_install().returncode, 0)

@@ -79,8 +79,8 @@ import re
 import shlex
 import sys
 
-def refuse():
-    sys.exit("HOS Pi role denied the shell command")
+def refuse(detail=""):
+    sys.exit("HOS Pi role denied the shell command" + detail)
 
 if len(sys.argv) != 3 or sys.argv[1] != "-c":
     refuse()
@@ -96,7 +96,9 @@ except ValueError:
     refuse()
 # One native read/test command per tool call. No shell expansion or compound
 # commands. Execute argv directly after applying the trusted HOS role rules.
-if not args or any(re.fullmatch(r"[();<>|&]+", token) for token in args):
+if any(re.fullmatch(r"[();<>|&]+", token) for token in args):
+    refuse(". Run one allowed command per call from /work, for example: git rev-parse HEAD")
+if not args:
     refuse()
 if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*", args[0]):
     refuse()
@@ -1109,7 +1111,8 @@ def git_view(worktree, target, policy, omitted):
     if hidden:
         sp.run(git + ["update-index", "--skip-worktree", "-z", "--stdin"], env=env,
                input=b"\0".join(hidden) + b"\0", check=True, timeout=10)
-    return {Path(os.fsdecode(path)) for oid, path, blocked in blobs if not blocked and oid in denied}
+    aliases = {Path(os.fsdecode(path)) for oid, path, blocked in blobs if not blocked and oid in denied}
+    return head, aliases
 
 
 def stage_image_files(control, image_files):
@@ -1441,7 +1444,11 @@ def normalized_output(lines, stream, session_id, *, require_settled=False):
             continue
         if stop != "toolUse":
             reported = any(text.strip() for text in parts)
-            error |= "\n".join(parts).lstrip().startswith("BLOCKED:")
+            report = "\n".join(parts).lstrip()
+            if report.startswith("BLOCKED:"):
+                error = True
+                reason = "".join(char for char in report.splitlines()[0][8:] if char.isprintable()).strip()[:300]
+                request_failure = request_failure or "blocked: " + (reason or "See the worker report.")
         for text in parts:
             emit(text)
     if request_failure:
@@ -1542,7 +1549,15 @@ def run(spec, prompt, stdout, stderr, *, session_id=None, timeout=None, lease_fd
                           "python_dependency: Pi could not import the requested Python packages in its sandbox: "
                           + ", ".join(spec.python_packages), "pi_failure")
                 return PiRunResult(1, session_id)
-        for alias in git_view(spec.worktree, control / "git", policy, omitted):
+        head, aliases = git_view(spec.worktree, control / "git", policy, omitted)
+        with (control / "role.txt").open("a") as instructions:
+            instructions.write(
+                f"\n\nHOS verified the assigned checkout at Git HEAD {head} and projected it at /work. "
+                "Compare any revision requested in the task against this verified HEAD. "
+                "The shell already starts in /work. Run git rev-parse HEAD or git status --short "
+                "as separate calls, without cd, chaining, or pipes."
+            )
+        for alias in aliases:
             entry = view / alias
             if entry.is_file() or entry.is_symlink():
                 entry.unlink()

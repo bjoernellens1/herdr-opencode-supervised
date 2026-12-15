@@ -39,10 +39,17 @@ ln -sfn "$lib/hos-context-eval" "$HOME/.local/bin/hos-context-eval"
 # Backend-aware OpenCode wrapper (routes `opencode --backend <gpu|npu>` through
 # hos agent). An existing ~/.local/bin/opencode is preserved; compare it with
 # scripts/opencode-wrapper.sh if this is not the HOS wrapper.
-if [[ -e "$HOME/.local/bin/opencode" ]]; then
-  echo "Existing ~/.local/bin/opencode preserved; review scripts/opencode-wrapper.sh if this is not the HOS wrapper."
-else
-  install -m 755 scripts/opencode-wrapper.sh "$HOME/.local/bin/opencode"
+policy=$(
+  host_env="${HOS_HOST_ENV:-$HOME/.config/hos/host.env}"
+  [[ ! -f "$host_env" ]] || source "$host_env" >/dev/null
+  printf '%s' "${HOS_WORKER_HARNESS_POLICY:-mixed}"
+)
+if [[ "$policy" != pi-only ]]; then
+  if [[ -e "$HOME/.local/bin/opencode" || -L "$HOME/.local/bin/opencode" ]]; then
+    echo "Existing ~/.local/bin/opencode preserved; review scripts/opencode-wrapper.sh if this is not the HOS wrapper."
+  else
+    install -m 755 scripts/opencode-wrapper.sh "$HOME/.local/bin/opencode"
+  fi
 fi
 # Shared context instructions are inert until invoked; never overwrite existing skills.
 for dest in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/shared-context" "$HOME/.agents/skills/shared-context"; do
@@ -53,7 +60,11 @@ done
 hc_templates="$HOME/.config/herdr-core/templates"
 mkdir -p "$hc_templates"
 for t in herdr/templates/*.md; do
-  [[ -e "$hc_templates/$(basename "$t")" ]] || install -m 644 "$t" "$hc_templates/"
+  if [[ "$policy" == pi-only ]] && grep -Eq '^command: hos agent --role [a-z-]+ --backend (gpu|npu|auto) --exit-after-idle [1-9][0-9]*$' "$t"; then
+    continue
+  fi
+  dest="$hc_templates/$(basename "$t")"
+  [[ -e "$dest" || -L "$dest" ]] || install -m 644 "$t" "$dest"
 done
 # Don't overwrite host settings, existing OpenCode config, or Claude skill.
 [[ -e "$HOME/.config/hos/host.env" ]] || install -m 600 config/host.env.example "$HOME/.config/hos/host.env"

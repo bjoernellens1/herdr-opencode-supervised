@@ -984,6 +984,15 @@ class PiHeadless(Base):
         self.assertFalse(self.terminals)
         self.assertFalse(hos.record_path("pi1").exists())
 
+    def test_inline_pi_task_uses_the_same_explicit_write_scope(self):
+        brief = "Update only editable.txt and report the change."
+        self.out(hos.assign, self.args(task=None, task_text=brief, pi_writable_file=["editable.txt"]))
+        rec = hos.load_record("pi1")
+        self.assertEqual(Path(rec["task_file"]).read_text(), brief)
+        self.assertEqual(rec["pi_options"]["writable_files"], ["editable.txt"])
+        with self.assertRaisesRegex(ValueError, "Task must contain"):
+            hos.assign(self.args(task=None, task_text=" " * 24001))
+
     def test_refuses_missing_or_changed_native_session_before_stopping_worker(self):
         self.out(hos.assign, self.args())
         rec = hos.load_record("pi1")

@@ -3,7 +3,8 @@
 `hos worker` blocks until the worker is done. `hos assign` starts the same worker in a named terminal of [herdr-core](https://github.com/herdrdev/herdr) (`hc`) and returns at once, so a supervisor can dispatch, keep working, check progress, redirect or cancel. No new terminal orchestrator: `hc` provides the terminal, `hc attach` lets a human watch, and HOS keeps ownership of leases and models.
 
 ```bash
-hos assign implementer --worktree ABS_WT --task ABS_TASK [--name fix-parser] [--backend gpu|npu|auto]
+hos assign implementer --harness pi --worktree ABS_WT --task ABS_TASK \
+  --backend gpu --pi-writable-file src/parser.py --name fix-parser
 hos agents [--json]                 # name, role, state, lease holder, age; plus gpu/npu lease status
 hos logs NAME [--follow] [--raw]    # rendered worker events (text and tool names); --raw prints the JSON log
 hos steer NAME "also handle empty input"
@@ -19,11 +20,18 @@ for the separate event log, and `hos steer NAME "message"` to resume the
 assignment's pinned session after it exits. `hos cancel NAME` stops a running
 assignment from the supervisor terminal.
 
+Use `--task-text` for a short inline brief. HOS gives Pi the verified HEAD
+of its projected checkout. Its shell starts in `/work`, and Git checks such
+as `git rev-parse HEAD` run as individual calls.
+
 ## How the lease stays correct
 
-`hos assign` validates the worktree and task, copies the task to `~/.local/state/hos/assignments/NAME.task.md`, writes `NAME.json` (state, log path, pid) and runs `hc run --bg --name NAME --cwd WT --no-notify -- python hos _lease-hold --name NAME` (with `--parent $HC_TERMINAL_ID --outlive-parent` when started from an hc terminal, else `--no-parent`). The assigning process takes no lease. `hos _lease-hold` is `worker()` plus progress records: it acquires the flock leases, stops/starts the model unit, runs OpenCode as its child, and on exit stops the model and drops the leases. Everything lives and dies with that one process:
+`hos assign` validates the worktree and task and saves the task and assignment
+record in `~/.local/state/hos/assignments/`. It starts the worker in a Herdr
+terminal. The worker holds the admitted leases and releases them on exit:
 
-- terminal closed or `hc kill`: SIGHUP/SIGTERM become `KeyboardInterrupt`, the OpenCode process group is killed, the model unit is stopped, the leases are released;
+- terminal closed or `hc kill`: HOS stops the assigned worker and releases
+  its leases. A shared inference server follows its owner's lifecycle.
 - process crashed or SIGKILLed: the kernel drops the flocks; `hos agents` shows state `lost`, and `hos cancel NAME` stops a model unit that was left running (only if it can take the leases, i.e. nobody else owns them);
 - `hos experiment` keeps waiting on the leases exactly as for `hos worker`, so a running assignment drains before an experiment starts and new assignments are BUSY while one runs.
 
@@ -33,7 +41,7 @@ BUSY or an early failure shows up as state `busy`/`failed` in `hos agents` (the 
 
 For a live interactive assignment, `hos steer` sends input to the existing
 native Herdr terminal. For a headless assignment, it stops a live worker and
-starts a new turn with `opencode run --session SESSION_ID` and the new task
+starts a new turn with the assigned harness, pinned session and new task
 text. A finished headless assignment starts the follow-up directly. Both
 headless paths need the persisted session ID for the assigned harness. If the worker has not
 reported one, `hos steer` refuses the follow-up. The new headless turn uses the

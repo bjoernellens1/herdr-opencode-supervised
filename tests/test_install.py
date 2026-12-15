@@ -608,6 +608,39 @@ cat <<'STATUS'"""))
         self.assertEqual((self.tmp / "agents-cfg" / "skills" / "shared-context" / "SKILL.md").read_text(),
                          "shared context repo\n")
 
+    def test_pi_only_retires_stock_opencode_launchers_and_rollback_restores_them(self):
+        repo = self.make_full_repo("pi-templates")
+        shipped = repo / "herdr" / "templates"
+        templates = self.tmp / "home/.config/herdr-core/templates"
+        templates.mkdir(parents=True)
+        for role in ("implementer", "tester"):
+            (shipped / f"{role}.md").write_bytes(
+                (SCRIPT.parent.parent / "herdr/templates" / f"{role}.md").read_bytes()
+            )
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(git + ["add", "herdr/templates"], check=True)
+        subprocess.run(git + ["commit", "-qm", "Include old worker templates"], check=True)
+        stock = (shipped / "implementer.md").read_bytes()
+        stock_wrapper = (repo / "scripts/opencode-wrapper.sh").read_bytes()
+        wrapper = self.tmp / "bin/opencode"
+        wrapper.write_bytes(stock_wrapper)
+        (templates / "implementer.md").write_bytes(stock)
+        (templates / "tester.md").write_text("operator override\n")
+        (self.tmp / "host.env").write_text("HOS_WORKER_HARNESS_POLICY=pi-only\n")
+
+        activation = self.run_cmd("activate", "--repo", str(repo))
+        self.assertEqual(activation.returncode, 0, activation.stderr)
+        self.assertFalse((templates / "implementer.md").exists())
+        self.assertFalse(wrapper.exists())
+        self.assertEqual((templates / "tester.md").read_text(), "operator override\n")
+        self.assertTrue((templates / "newrole.md").is_file())
+
+        rollback = self.run_cmd("rollback")
+        self.assertEqual(rollback.returncode, 0, rollback.stderr)
+        self.assertEqual((templates / "implementer.md").read_bytes(), stock)
+        self.assertEqual(wrapper.read_bytes(), stock_wrapper)
+        self.assertEqual((templates / "tester.md").read_text(), "operator override\n")
+
     def test_backup_and_activate_use_the_same_reviewed_package_inventory(self):
         repo = self.make_full_repo("pinned-package")
         git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]

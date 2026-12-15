@@ -1,28 +1,33 @@
 # Herdr-core agents and the inference gateway
 
-> Current development workflow: [AGENTS.md](../AGENTS.md). For installed Pi-only or mixed routing, use [SETUP.md](SETUP.md); older OpenCode examples below describe the legacy path. Managed projects use [SCOPED_DELEGATION.md](SCOPED_DELEGATION.md), not raw terminal actions to bypass approvals. Run only the relevant feature-specific validation.
+> Current development workflow is in [AGENTS.md](../AGENTS.md). Use [SETUP.md](SETUP.md)
+> for runtime configuration and [SCOPED_DELEGATION.md](SCOPED_DELEGATION.md) for
+> managed projects.
 
-Herdr-core (`hc`) owns agent orchestration: starting agents, the parent/child tree, messaging, attach/takeover. HOS adds what `hc` does not have: accelerator leases, model load/unload, OpenCode role permissions.
+Herdr-core (`hc`) starts and displays agent terminals, tracks the parent-child
+tree, and handles attachment and messaging. HOS manages scope, accelerator
+leases, and model lifecycle.
 
-## Templates
+## Pi assignments
 
-`scripts/install.sh` copies `herdr/templates/*.md` into `~/.config/herdr-core/templates/` (existing files are kept). Roles: `implementer tester reviewer` (GPU), `explorer triage documenter` (NPU), `local-chat` (NPU), plus `supervisor-claude` / `supervisor-codex`.
-
-The following legacy worker-template example uses the mixed OpenCode policy. On
-a Pi-only host, submit a linked-worktree task with `hos assign --harness pi`, or
-use the exact approved managed Pi spawn. Grant any writes by listing existing
-files with `--pi-writable-file`. `local-chat` remains available for conversation.
+Start `supervisor-claude` or `supervisor-codex` in Herdr and use the exact
+approved managed Pi spawn for managed projects. For standalone work submit
+a linked-worktree task with `hos assign --harness pi`. Grant writes by listing
+existing files with `--pi-writable-file`. Use `local-chat` for conversation.
 
 ```sh
-hc run --bg --name impl --cwd /path/to/worktree implementer "Add the regression test. Report with hos report when done."
-hc send impl "Preserve the existing API."   # steer
-hc attach impl                              # human takeover (ctrl+\ detaches)
-hc ls --all                                 # tree of every agent
+hos assign implementer --harness pi --backend gpu --worktree /path/to/worktree \
+  --pi-writable-file tests/test_example.py --task-text 'Add the regression test.' --name impl
+hos steer impl "Preserve the existing API."
+hc attach impl
+hos agents
 ```
 
-Each template runs `hos agent --role R --backend B`: an interactive OpenCode terminal. Agents started from a supervisor terminal appear beneath it. `hos assign` (headless, lease held per turn) still works, and now registers as a child of the calling terminal (`--parent $HC_TERMINAL_ID --outlive-parent`) when started from one.
+Assignments started from a supervisor terminal appear beneath it. Pi-only
+activation retires stock OpenCode worker templates, leaving any operator
+customizations in place.
 
-## No accelerator while idle
+## Mixed OpenCode workflow reference
 
 `hos agent` does not take a lease. Its OpenCode provider points at **hos-gateway** (`systemctl --user enable --now hos-gateway`), which listens on 127.0.0.1:18090 (GPU) and :18091 (NPU) and forwards to the model servers on 18080/18081:
 
@@ -92,7 +97,6 @@ Gotcha found live: hc's `status` is an object (`{"app":"hos","state":"idle"}`) f
 
 ## Not done / unverified
 
-- `hos chat` still holds its lease for its whole lifetime; use `hos agent` for idle-friendly sessions.
 - The Codex rollout format is undocumented and may change; the mirror ignores files it cannot parse.
 - `hos acp` has not been run against a real ACP client or the ACP conformance kit; `hos experiment` was not run live against a warm gateway model on the GPU lane (its preempt flag was exercised by hand on the NPU lane).
 - OpenCode's native `steer`/`queue` delivery was not exercised. Interactive agents are steered with `hc send` (typed into the live TUI, held back while a human is typing); `hos steer` on a headless `assign` worker still uses cancel-and-resume.

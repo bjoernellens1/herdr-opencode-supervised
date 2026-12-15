@@ -35,7 +35,7 @@ terminal. The worker holds the admitted leases and releases them on exit:
 - process crashed or SIGKILLed: the kernel drops the flocks; `hos agents` shows state `lost`, and `hos cancel NAME` stops a model unit that was left running (only if it can take the leases, i.e. nobody else owns them);
 - `hos experiment` keeps waiting on the leases exactly as for `hos worker`, so a running assignment drains before an experiment starts and new assignments are BUSY while one runs.
 
-BUSY or an early failure shows up as state `busy`/`failed` in `hos agents` (the exit code of `_lease-hold` is 75 for BUSY), not as a result of `hos assign`, which only reports that the terminal was started. States: `starting`, `running`, `done`, `failed`, `busy`, `cancelled`, `lost`.
+A busy attempt ends with exit code 75. HOS reports the reason in `hos agents` and `hos logs NAME`. A worktree lock can deny a worker even when its accelerator is free. Early launch errors show up as `failed`, and an unexpected worker exit without a result shows up as `lost`. States: `starting`, `running`, `done`, `failed`, `busy`, `cancelled`, `lost`.
 
 ## Steering and persistent sessions
 

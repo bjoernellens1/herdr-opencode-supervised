@@ -1163,9 +1163,15 @@ def bounded_task(task):
 def read_task(path):
     return bounded_task(Path(path).resolve(strict=True).read_text())
 
+WORKTREE_BUSY_REASON = "Another HOS session holds the worktree lock. Retry after it exits or use a separate worktree."
+
+
 def worktree_lock(stack, root):
     """One writer per worktree: a second worker/chat on the same directory is refused (Busy)."""
-    return acquire(stack, ["wt-" + hashlib.sha1(str(root).encode()).hexdigest()[:16]])
+    try:
+        return acquire(stack, ["wt-" + hashlib.sha1(str(root).encode()).hexdigest()[:16]])
+    except Busy:
+        raise Busy(WORKTREE_BUSY_REASON) from None
 
 def pi_driver():
     path = Path(__file__).resolve().with_name("hos_pi_worker.py")
@@ -3980,7 +3986,34 @@ def foreground_terminal_pin():
     return None
 
 def holder_alive(rec):
-    return bool(rec.get("pid")) and proc_start(rec["pid"]) == rec.get("start")
+    return bool(rec.get("pid") and rec.get("start")) and proc_start(rec["pid"], live=True) == rec["start"]
+
+
+def assignment_diagnostic(rec):
+    state, error = rec["state"], rec.get("error")
+    if state == "busy":
+        if isinstance(error, str) and re.fullmatch(r"wt-[0-9a-f]{16}", error):
+            error = WORKTREE_BUSY_REASON
+        message = "Attempt ended without starting a worker."
+        return f"{message} {error}" if error else message
+    if state == "lost":
+        return "Worker process exited without reporting a result."
+    return error if state == "failed" and isinstance(error, str) else None
+
+
+def log_assignment_diagnostic(rec):
+    message = assignment_diagnostic(rec)
+    if not message:
+        return
+    event = {"type": "assignment_diagnostic", "part": {"text": pane_text(message)}}
+    # Keep successful turns' log creation unchanged for transcript attestation.
+    # The assignment record still exposes the reason if the log is unavailable.
+    with contextlib.suppress(OSError):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(rec["log"], flags, 0o600), "a", encoding="utf-8") as stream:
+            if stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                stream.write(json.dumps(event) + "\n")
+
 
 def session_id(log):
     """First OpenCode session id in the JSON event log, or None."""
@@ -4076,40 +4109,48 @@ def retire_pi_terminal(rec):
 
 def launch(rec):
     """Start the lease-holding wrapper in a named hc terminal and return at once."""
-    argv = [sys.executable, str(Path(__file__).resolve()), "_lease-hold", "--name", rec["name"]]
-    pi = assignment_harness(rec) == "pi"
-    if not pi and worker_harness_policy() == "pi-only":
-        raise ValueError("Pi-only policy forbids restarting a headless OpenCode session")
-    native = []
-    if pi:
-        if pi_core() != rec["pi_core"]:
-            raise RuntimeError("Pi assignment Herdr core changed before launch")
-        argv.extend(("--pi-turn", rec["pi_turn"]))
-        native = ["--json", "--label", "hos-pi-turn=" + rec["pi_turn"]]
-    update_record(rec["name"], launched=time.time())
-    if not pi:
-        hc("rm", rec["name"], check=False)  # a finished terminal of an earlier turn would block the name
-    # Child of the calling Herdr terminal (when there is one) so it shows up under its supervisor in the agent tree;
-    # it outlives that terminal, as the lease and model must be cleaned up by the worker itself.
-    parent = os.environ.get("HC_TERMINAL_ID")
-    ownership = ["--parent", parent, "--outlive-parent"] if parent else ["--no-parent"]
-    result = hc("run", *native, "--bg", "--name", rec["name"], "--cwd", rec["worktree"], *ownership, "--no-notify",
-                "--label", "hos=assignment", "--", *argv, check=False)
-    if result.returncode:
-        update_record(rec["name"], state="failed", error="hc run failed: " + (result.stderr or result.stdout).strip())
-        raise RuntimeError("hc run failed: " + (result.stderr or result.stdout).strip())
-    if pi:
-        address = managed_object(result.stdout).get("address")
-        if not isinstance(address, str) or not re.fullmatch(r"t[0-9a-z]+", address) or pi_core() != rec["pi_core"]:
-            raise RuntimeError("Pi assignment did not receive an exact native launch receipt")
-        candidate = dict(rec, pi_terminal=address, pi_native_pid=None)
-        terminal = pi_terminal(candidate)
-        pid = terminal.get("pid") if terminal and terminal["state"] == "live" else None
-        start = proc_start(pid) if type(pid) is int and pid > 0 else None
-        if not start:
-            raise RuntimeError("Pi assignment launch process is unavailable")
-        update_record(rec["name"], expected_pi_turn=rec["pi_turn"], pi_terminal=address,
-                      pi_native_pid=pid, pi_native_start=start)
+    result = None
+    try:
+        argv = [sys.executable, str(Path(__file__).resolve()), "_lease-hold", "--name", rec["name"]]
+        pi = assignment_harness(rec) == "pi"
+        if not pi and worker_harness_policy() == "pi-only":
+            raise ValueError("Pi-only policy forbids restarting a headless OpenCode session")
+        native = []
+        if pi:
+            if pi_core() != rec["pi_core"]:
+                raise RuntimeError("Pi assignment Herdr core changed before launch")
+            argv.extend(("--pi-turn", rec["pi_turn"]))
+            native = ["--json", "--label", "hos-pi-turn=" + rec["pi_turn"]]
+        update_record(rec["name"], launched=time.time())
+        if not pi:
+            hc("rm", rec["name"], check=False)  # a finished terminal of an earlier turn would block the name
+        # Child of the calling Herdr terminal (when there is one) so it shows up under its supervisor in the agent tree;
+        # it outlives that terminal, as the lease and model must be cleaned up by the worker itself.
+        parent = os.environ.get("HC_TERMINAL_ID")
+        ownership = ["--parent", parent, "--outlive-parent"] if parent else ["--no-parent"]
+        result = hc("run", *native, "--bg", "--name", rec["name"], "--cwd", rec["worktree"], *ownership, "--no-notify",
+                    "--label", "hos=assignment", "--", *argv, check=False)
+        if result.returncode:
+            raise RuntimeError("hc run failed: " + (result.stderr or result.stdout).strip())
+        if pi:
+            address = managed_object(result.stdout).get("address")
+            if not isinstance(address, str) or not re.fullmatch(r"t[0-9a-z]+", address) or pi_core() != rec["pi_core"]:
+                raise RuntimeError("Pi assignment did not receive an exact native launch receipt")
+            candidate = dict(rec, pi_terminal=address, pi_native_pid=None)
+            terminal = pi_terminal(candidate)
+            pid = terminal.get("pid") if terminal and terminal["state"] == "live" else None
+            start = proc_start(pid) if type(pid) is int and pid > 0 else None
+            if not start:
+                raise RuntimeError("Pi assignment launch process is unavailable")
+            update_record(rec["name"], expected_pi_turn=rec["pi_turn"], pi_terminal=address,
+                          pi_native_pid=pid, pi_native_start=start)
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as exc:
+        rc = result.returncode if result is not None and result.returncode else 1
+        failed = update_record(rec["name"], expected_pi_turn=rec.get("pi_turn"),
+                               state="failed", error=str(exc), rc=rc, finished=time.time())
+        log_assignment_diagnostic(failed)
+        raise
+
 
 def assign(args):
     root = check_worktree(args.worktree)
@@ -4283,7 +4324,8 @@ def lease_hold(args):
         finish(state="done" if rc == 0 else "failed", rc=rc, session=session, **extra)
         return rc
     except Busy as exc:
-        update(state="busy", error=str(exc), finished=time.time())
+        denied = update(state="busy", error=str(exc), rc=75, finished=time.time())
+        log_assignment_diagnostic(denied)
         print("BUSY: " + str(exc), file=sys.stderr)
         return 75
     except KeyboardInterrupt:
@@ -4291,7 +4333,8 @@ def lease_hold(args):
         print("Cancelled; lease released and model stopped.", file=sys.stderr)
         return 130
     except BaseException as exc:
-        update(state="failed", error=str(exc), finished=time.time())
+        failed = update(state="failed", error=str(exc), finished=time.time())
+        log_assignment_diagnostic(failed)
         raise
 
 def effective_state(rec):
@@ -5507,8 +5550,10 @@ def agents(args):
     for rec in sorted(rows, key=lambda r: r["created"]):
         age = f"{int((time.time() - rec['created']) / 60)}m"
         term = (rec["terminal"] or {}).get("status") or ("live" if rec["terminal"] else "-")
+        diagnostic = assignment_diagnostic(rec)
+        suffix = "  " + " ".join(pane_text(diagnostic).split()) if diagnostic else ""
         print(f"{rec['name']:20s} {rec['role']:12s} {rec['backend']:7s} {rec['state']:10s} "
-              f"{'held' if rec['holds_lease'] else '-':6s} {age:>6s} {term:8s} {rec['worktree']}")
+              f"{'held' if rec['holds_lease'] else '-':6s} {age:>6s} {term:8s} {rec['worktree']}{suffix}")
     for o in others:
         print(f"{o['name']:20s} {o['agent'] or '-':12s} {'-':7s} {'(herdr)':10s} {'-':6s} {'':>6s} {o['status'] or 'live':8s} parent={o['parent'] or '-'}")
 
@@ -5520,7 +5565,7 @@ def render_event(line):
     if not isinstance(event, dict):
         return line.rstrip()
     part = event.get("part")
-    if event.get("type") in {"text", "pi_progress", "pi_failure"} and isinstance(part, dict) and isinstance(part.get("text"), str):
+    if event.get("type") in {"text", "pi_progress", "pi_failure", "assignment_diagnostic"} and isinstance(part, dict) and isinstance(part.get("text"), str):
         return part["text"].rstrip()
     tool = part.get("tool") if isinstance(part, dict) else None
     return f"[{event.get('type')}] {tool}" if tool else f"[{event.get('type')}]"
@@ -5575,9 +5620,15 @@ def logs(args):
             out = line if args.raw else render_event(line)
             if out:
                 print(out, flush=True)
+        current = load_record(args.name) if args.follow else rec
+        if not pos and not args.raw:
+            diagnostic = assignment_diagnostic(dict(current, state=effective_state(current)))
+            if diagnostic:
+                print(pane_text(diagnostic), flush=True)
+                return
         if not args.follow:
             return
-        if holder_alive(load_record(args.name)):
+        if holder_alive(current):
             time.sleep(1)
         elif not data:
             return  # worker gone and everything it wrote has been shown

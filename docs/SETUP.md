@@ -99,11 +99,10 @@ and tracked files again after the test suite. Release staging and activation
 tests use a private scratch directory on the HOS runtime filesystem when its
 parent is an owned, private `XDG_RUNTIME_DIR` or the default `/run/user/<uid>`.
 When that directory is unavailable, the installer uses the standard `mktemp`
-location, which honors `TMPDIR`. Herdr templates and supervisor
-skills are added only: files a revision introduces arrive in
-`~/.config/herdr-core/templates/` and the skill directories, while
-user-modified existing files are preserved (rerun `scripts/install.sh` to seed
-anything else). Rollback restores files, removes
+location, which honors `TMPDIR`. Activation installs new templates and skills
+and preserves existing customizations. For Pi-only hosts it retires the installed
+OpenCode wrapper and worker templates that exactly match the stock copies.
+Rollback restores files, removes
 files that did not exist before, and verifies checksums. Backups live in
 `~/.local/state/hos/repair-backups/` (mode 700) and are never committed.
 

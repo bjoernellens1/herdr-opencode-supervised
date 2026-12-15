@@ -5,7 +5,7 @@
 #   hos-install rollback [--backup DIR]                   restore the snapshot (latest if omitted)
 # Refuses to touch the runtime while any HOS agent or accelerator lease is active.
 # Host settings (host.env) are never replaced. opencode.json is replaced only with --config.
-# Herdr templates and supervisor skills are added only; existing files are preserved.
+# Supervisor skills and customized templates are preserved.
 set -euo pipefail
 
 LIB_DIR="${HOS_LIB_DIR:-$HOME/.local/lib/herdr-opencode-supervised}"
@@ -178,8 +178,7 @@ targets() {
   printf 'context/managed-chat-opencode.json\t%s\n' "$LIB_DIR/context/managed-chat-opencode.json"
   printf 'config/opencode.json\t%s\n' "$CONFIG_DIR/opencode.json"
   printf 'config/host.env\t%s\n' "$HOST_ENV"   # reference copy only; never replaced
-  # Herdr agent templates and supervisor skills activate adds only; snapshot them
-  # so rollback removes files activate added and restores any the repo shipped.
+  # Snapshot Herdr templates and skills so rollback restores the original inventory.
   for t in "$release"/herdr/templates/*.md; do
     [[ -e "$t" ]] && printf 'templates/%s\t%s\n' "$(basename "$t")" "$TEMPLATES_DIR/$(basename "$t")"
   done
@@ -446,6 +445,11 @@ do_activate() {
   require_idle
   stage="activation final repository check"
   require_reviewed_checkout
+  local policy
+  policy=$(
+    [[ ! -f "$HOST_ENV" ]] || source "$HOST_ENV" >/dev/null
+    printf '%s' "${HOS_WORKER_HARNESS_POLICY:-mixed}"
+  )
   mutating=1
   mkdir -p "$LIB_DIR" "$BIN_DIR" "$SYSTEMD_DIR" "$CONFIG_DIR"
   for s in "${SCRIPTS[@]}"; do install -m 755 "$release/scripts/$s" "$LIB_DIR/$s"; done
@@ -462,7 +466,14 @@ do_activate() {
   done
   ln -sfn "$LIB_DIR/hos-context" "$BIN_DIR/hos-context"
   ln -sfn "$LIB_DIR/hos-context-eval" "$BIN_DIR/hos-context-eval"
-  install -m 755 "$release/scripts/opencode-wrapper.sh" "$BIN_DIR/opencode"
+  if [[ "$policy" == pi-only ]]; then
+    if [[ -f "$BIN_DIR/opencode" && ! -L "$BIN_DIR/opencode" ]] &&
+       cmp -s -- "$release/scripts/opencode-wrapper.sh" "$BIN_DIR/opencode"; then
+      unlink -- "$BIN_DIR/opencode"
+    fi
+  else
+    install -m 755 "$release/scripts/opencode-wrapper.sh" "$BIN_DIR/opencode"
+  fi
   # Context data the installed scripts/hos-context reads via HERE/"context" (= $LIB_DIR/context).
   # Never clobber files already present at runtime (the preserve pattern install.sh uses for skills/host.env).
   install -d -m 700 "$LIB_DIR/context"
@@ -471,13 +482,21 @@ do_activate() {
   done
   install -m 600 "$release/context/extensions.json" "$LIB_DIR/context/release-extensions.json"
   install -m 600 "$release/config/opencode.json" "$LIB_DIR/context/managed-chat-opencode.json"
-  # Herdr agent templates (hc run <role> reads these): additive only, so new
-  # roles in a revision arrive while user-modified templates are preserved.
-  local t; mkdir -p "$TEMPLATES_DIR"
+  # Retire exact stock OpenCode worker templates under Pi-only policy.
+  # The snapshot contains their previous bytes. Preserve overrides.
+  stage="activation Herdr templates"
+  local t
+  mkdir -p "$TEMPLATES_DIR"
   for t in "$release"/herdr/templates/*.md; do
     [[ -f "$t" ]] || continue
-    local base; base="$(basename "$t")"
-    [[ -e "$TEMPLATES_DIR/$base" ]] || install -m 644 "$t" "$TEMPLATES_DIR/$base"
+    local live="$TEMPLATES_DIR/$(basename "$t")"
+    if [[ "$policy" == pi-only ]] && grep -Eq '^command: hos agent --role [a-z-]+ --backend (gpu|npu|auto) --exit-after-idle [1-9][0-9]*$' "$t"; then
+      if [[ -f "$live" && ! -L "$live" ]] && cmp -s -- "$t" "$live"; then
+        unlink -- "$live"
+      fi
+      continue
+    fi
+    [[ -e "$live" || -L "$live" ]] || install -m 644 "$t" "$live"
   done
   # Supervisor skills (Claude/Codex local-worker, shared-context): additive only.
   put_skill "claude/skills/local-worker/SKILL.md" "$CLAUDE_CFG/skills/local-worker/SKILL.md"

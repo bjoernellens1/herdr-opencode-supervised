@@ -92,6 +92,16 @@ class InstallShTest(unittest.TestCase):
         # systemd units
         self.assertTrue((home / ".config" / "systemd" / "user" / "hos-gateway.service").is_file())
 
+    def test_pi_only_does_not_seed_opencode_launchers(self):
+        config = self.home / ".config/hos"
+        config.mkdir(parents=True)
+        (config / "host.env").write_text("HOS_WORKER_HARNESS_POLICY=pi-only\n")
+        installed = self.run_install()
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        self.assertFalse((self.home / ".local/bin/opencode").exists())
+        names = {path.stem for path in (self.home / ".config/herdr-core/templates").glob("*.md")}
+        self.assertEqual(names, {"local-chat", "supervisor-claude", "supervisor-codex"})
+
     def test_rerun_preserves_user_files(self):
         self.assertEqual(self.run_install().returncode, 0)
         home = self.home

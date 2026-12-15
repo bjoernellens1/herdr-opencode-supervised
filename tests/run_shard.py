@@ -2,6 +2,8 @@
 
 import argparse
 from collections import Counter
+from pathlib import Path
+import sys
 import unittest
 
 
@@ -67,6 +69,9 @@ def main():
     if not 1 <= args.shard <= args.count:
         parser.error("shard index must be between 1 and the total shard count")
 
+    # Keep both the tests directory and the repository on sys.path, as when
+    # invoking unittest discovery with python -m from the repository root.
+    sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
     loader = unittest.TestLoader()
     discovered = loader.discover("tests")
     if loader.errors:

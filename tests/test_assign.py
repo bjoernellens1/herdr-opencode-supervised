@@ -128,10 +128,17 @@ class Assign(Base):
             hos.assign(self.ns())
 
     def test_hc_failure_is_recorded_and_raised(self):
-        with patch.object(hos, "hc", return_value=subprocess.CompletedProcess([], 1, "", "no server")):
-            with self.assertRaises(RuntimeError):
-                hos.assign(self.ns())
-        self.assertEqual(hos.load_record("job-1")["state"], "failed")
+        for result, exception, message, rc in (
+            (subprocess.CompletedProcess([], 2, "", "no server"), RuntimeError, "hc run failed: no server", 2),
+            (FileNotFoundError("hc is unavailable"), FileNotFoundError, "hc is unavailable", 1),
+        ):
+            with self.subTest(message=message):
+                with patch.object(hos, "hc", side_effect=[None, result]), self.assertRaises(exception):
+                    hos.assign(self.ns())
+                rec = hos.load_record("job-1")
+                self.assertEqual((rec["state"], rec["rc"]), ("failed", rc))
+                self.assertEqual(self.out(hos.logs, argparse.Namespace(name="job-1", follow=False, raw=False)),
+                                 message + "\n")
 
     def test_hc_binary_override(self):
         exe = self.root / "fake-hc"
@@ -184,6 +191,20 @@ class LeaseHold(Base):
             with self.assertRaises(RuntimeError):
                 self.run_hold()
         self.assertEqual((hos.load_record("w1")["state"], hos.load_record("w1")["error"]), ("failed", "boom"))
+
+    def test_worktree_denial_is_terminal_and_logged_before_accelerator_admission(self):
+        with contextlib.ExitStack() as owner, contextlib.redirect_stderr(io.StringIO()):
+            hos.worktree_lock(owner, self.worktree)
+            self.assertEqual(self.run_hold(backend="npu", role="documenter"), 75)
+            self.assertEqual((hos.lease_status("gpu"), hos.lease_status("npu")), ("free", "free"))
+        rec = hos.load_record("w1")
+        self.assertEqual((rec["state"], rec["rc"]), ("busy", 75))
+        self.assertIn("worktree lock", rec["error"])
+        self.assertIn("Attempt ended", self.out(hos.agents, argparse.Namespace(json=False)))
+        self.assertIn("worktree lock", self.out(hos.agents, argparse.Namespace(json=False)))
+        event = json.loads(Path(rec["log"]).read_text())
+        self.assertEqual(event["type"], "assignment_diagnostic")
+        self.assertIn("worktree lock", self.out(hos.logs, argparse.Namespace(name="w1", follow=False, raw=False)))
 
     def test_resume_session_appends_to_log(self):
         log = self.root / "w1.log"
@@ -302,6 +323,15 @@ class Listing(Base):
         self.assertIn('"tool"', self.out(hos.logs, argparse.Namespace(name="w1", follow=True, raw=True)))
         with self.assertRaises(ValueError):
             hos.logs(argparse.Namespace(name="nope", follow=False, raw=False))
+
+    def test_missing_logs_explain_old_worktree_denial_and_lost_process(self):
+        self.record("denied", state="busy", pid=999999, start="1", error="wt-3c3604f1b163249d")
+        self.record("exited", state="starting", pid=999999, start=None)
+        denied = self.out(hos.logs, argparse.Namespace(name="denied", follow=True, raw=False))
+        self.assertIn("Attempt ended", denied)
+        self.assertIn("worktree lock", denied)
+        exited = self.out(hos.logs, argparse.Namespace(name="exited", follow=False, raw=False))
+        self.assertIn("without reporting a result", exited)
 
 class CancelSteer(Base):
     def test_killed_holder_keeps_orphaned_child_lease_and_resumes_after_exit(self):
